@@ -1,9 +1,12 @@
 // Fork-only: a comment skipped by the rewake cooldown must be delivered once the cooldown ends.
 // test-budget:allow-standalone-db: exercises the real comment route and maintenance wake path with an isolated embedded Postgres.
 import { createHash, randomUUID } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  activityLog,
   agentApiKeys,
   agentWakeupRequests,
   agents,
@@ -152,8 +155,9 @@ async function postAgentComment(
   runId: string,
   issueId: string,
   body = COMMENT_BODY,
+  resume?: boolean,
 ) {
-  return server.api<{ id: string }>("POST", `/issues/${issueId}/comments`, { body }, {
+  return server.api<{ id: string }>("POST", `/issues/${issueId}/comments`, { body, resume }, {
     Authorization: `Bearer ${token}`,
     "X-Paperclip-Run-Id": runId,
   });
@@ -175,6 +179,15 @@ async function waitForWake(
     expect(rows.length).toBeGreaterThan(0);
     return rows[0]!;
   }, { timeout: 5_000 });
+}
+
+async function waitForDisposition(fixture: ReturnType<typeof createDb>, wakeId: string) {
+  return vi.waitFor(async () => {
+    const [receipt] = await fixture.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+    expect(receipt.status).not.toBe("deferred_issue_execution");
+    return receipt;
+  }, { timeout: 15_000 });
 }
 
 function wakeCommentIdsOf(contextSnapshot: unknown): string[] {
@@ -358,6 +371,94 @@ describeDatabase("issue comment rewake cooldown delivery", () => {
       await server.stop();
     }
   }, 240_000);
+
+  rewakeTest("retires a throttled resume for the idle former assignee when the new owner releases", async ({ databaseUrl }) => {
+    const server = await startMaintenanceServer(databaseUrl, { clock: true });
+    const fixture = createDb(databaseUrl, { maxConnections: 2 });
+    const gate = join(home.home, randomUUID());
+    try {
+      await settleClock(server);
+      const company = await seedCompany(server, fixture);
+      const { assignee, task, token, commenterRunId } = await seedAgentsAndTask(server, fixture, company.id);
+      await seedNoProgressRuns(server, fixture, company.id, assignee.id, task.id);
+      const comment = await postAgentComment(server, token, commenterRunId, task.id, COMMENT_BODY, true);
+      const wake = await waitForWake(fixture, assignee.id, comment.id);
+      expect(wake).toMatchObject({ status: "deferred_issue_execution", payload: { _paperclipWakeContext: { resumeIntent: true } } });
+      const due = cooldownEnd(wake);
+      const [owner] = await fixture.insert(agents).values({ companyId: company.id, name: "New owner", status: "idle",
+        lifecycleState: "ready", adapterType: "process", runtimeConfig: { heartbeat: { wakeOnDemand: true } },
+        adapterConfig: { command: process.execPath, cwd: home.home, timeoutSec: 60, args: ["-e", `
+          const fs = require("node:fs");
+          const gate = process.argv[1];
+          const watch = fs.watch(".", () => { if (fs.existsSync(gate)) watch.close(); });
+          fs.writeFileSync(gate + ".started", process.env.PAPERCLIP_RUN_ID);
+          if (fs.existsSync(gate)) watch.close();
+        `, gate] } }).returning();
+      await server.api("PATCH", `/issues/${task.id}`, { assigneeAgentId: owner!.id });
+      await server.realtime();
+      const currentRunId = await vi.waitFor(async () => {
+        const id = await readFile(`${gate}.started`, "utf8");
+        expect(id).toBeTruthy();
+        return id;
+      }, { timeout: 15_000 });
+      expect((await server.freeze()).now).toBeLessThan(due);
+      await reachDeadline(server, due);
+      const [current] = await fixture.select().from(issues).where(eq(issues.id, task.id));
+      expect(current).toMatchObject({ assigneeAgentId: owner!.id, executionRunId: currentRunId });
+      await writeFile(gate, "finish");
+      await server.realtime();
+      expect(await waitForDisposition(fixture, wake.id)).toEqual({ status: "cancelled", runId: null });
+      expect(await runsCarryingComment(fixture, company.id, assignee.id, [comment.id])).toEqual([]);
+    } finally {
+      await writeFile(gate, "finish");
+      await fixture.$client.end({ timeout: 5 });
+      await server.stop();
+    }
+  }, 240_000);
+
+  for (const closer of ["user", "agent"] as const) {
+    rewakeTest(`checks who marked the task Done during a throttled resume: ${closer}`, async ({ databaseUrl }) => {
+      const server = await startMaintenanceServer(databaseUrl, { clock: true });
+      const fixture = createDb(databaseUrl, { maxConnections: 2 });
+      try {
+        await settleClock(server);
+        const company = await seedCompany(server, fixture);
+        const { assignee, task, token, commenterRunId } = await seedAgentsAndTask(server, fixture, company.id);
+        // Idle, person-created task: the commenter can edit it but isn't a watcher.
+        await fixture.update(issues).set({ status: "todo", createdByUserId: "local-board" }).where(eq(issues.id, task.id));
+        await seedNoProgressRuns(server, fixture, company.id, assignee.id, task.id);
+        const comment = await postAgentComment(server, token, commenterRunId, task.id, COMMENT_BODY, true);
+        const wake = await waitForWake(fixture, assignee.id, comment.id);
+        expect(wake).toMatchObject({ status: "deferred_issue_execution", payload: { _paperclipWakeContext: { resumeIntent: true } } });
+        const due = cooldownEnd(wake);
+        await server.api("PATCH", `/issues/${task.id}`, { status: "done" }, closer === "agent" ? {
+          Authorization: `Bearer ${token}`, "X-Paperclip-Run-Id": commenterRunId,
+        } : undefined);
+        const [close] = await fixture.select({ actor: activityLog.actorType }).from(activityLog).where(and(
+          eq(activityLog.companyId, company.id), eq(activityLog.entityId, task.id), eq(activityLog.action, "issue.updated"),
+          sql`(${activityLog.details}->>'status' = 'done' OR ${activityLog.details}->>'toStatus' = 'done')`));
+        expect(close.actor).toBe(closer);
+        await reachDeadline(server, due);
+        await server.realtime();
+        const receipt = await waitForDisposition(fixture, wake.id);
+        const [current] = await fixture.select().from(issues).where(eq(issues.id, task.id));
+        if (closer === "agent") {
+          expect(current.status).not.toBe("done");
+          await vi.waitFor(async () => {
+            expect(await runsCarryingComment(fixture, company.id, assignee.id, [comment.id]))
+              .toMatchObject([{ id: receipt.runId, status: "succeeded" }]);
+          }, { timeout: 15_000 });
+        } else {
+          expect(current.status).toBe("done");
+          expect(await runsCarryingComment(fixture, company.id, assignee.id, [comment.id])).toEqual([]);
+          expect(receipt).toEqual({ status: "cancelled", runId: null });
+        }
+      } finally {
+        await fixture.$client.end({ timeout: 5 });
+        await server.stop();
+      }
+    }, 240_000);
+  }
 
   rewakeTest("never throttles a person's comment", async ({ databaseUrl }) => {
     const server = await startMaintenanceServer(databaseUrl, { clock: true });
