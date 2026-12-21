@@ -446,7 +446,7 @@ async function unlinkOwn(path: string) {
  */
 async function verifiedMember(input: {
   ref: NativeHarnessObjectReference; cipher: { decrypt(material: never): string }; binding: Binding; signal: AbortSignal;
-  expectedProvider: string | null; source: () => Promise<Readable>; checkHeld?: () => Promise<void>;
+  expectedProvider: string; source: () => Promise<Readable>; checkHeld?: () => Promise<void>;
   project: (body: Readable, observer: Transform) => Promise<void>;
 }) {
   const { ref, binding, signal } = input;
@@ -514,7 +514,7 @@ async function verifiedMember(input: {
     }
     if (binding.nativeIssueId !== binding.issueId || binding.nativeSessionId !== found.normalizedSessionId
       || binding.runnerInstanceId !== found.runnerInstanceId) return refuse("export_run_binding_mismatch");
-    if (input.expectedProvider !== null && sessionId !== input.expectedProvider) return refuse("export_session_mapping_conflict");
+    if (sessionId !== input.expectedProvider) return refuse("export_session_mapping_conflict");
     return { projected, sessionId };
   } finally { key?.fill(0); }
 }
@@ -526,7 +526,8 @@ function storageReplay(storage: StorageService, ref: NativeHarnessObjectReferenc
   const hashes: string[] = [];
   let verified = false;
   async function* blocks() {
-    const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
+    const object = await storage.getObject(ref.companyId, ref.objectKey, { signal })
+      .catch(() => refuse("export_storage_unavailable"));
     const size = 256 * 1024;
     let block = Buffer.allocUnsafe(size), used = 0, total = 0, index = 0;
     const checked = (bytes: Buffer) => {
@@ -554,6 +555,9 @@ function storageReplay(storage: StorageService, ref: NativeHarnessObjectReferenc
       }
       if (used) yield checked(block.subarray(0, used));
       verified = true;
+    } catch (error) {
+      if (error instanceof NativeHarnessSessionExportError) throw error;
+      return refuse("export_storage_unavailable");
     } finally { object.stream.destroy(); }
   }
   return async () => Readable.from(blocks(), { objectMode: false });
@@ -562,7 +566,7 @@ function storageReplay(storage: StorageService, ref: NativeHarnessObjectReferenc
 /** Read just the authenticated parent Pi history. No export, restore or scratch files. */
 export async function verifiedPiSession(input: {
   db: Db; storage: StorageService; cipher: { decrypt(material: never): string }; signal: AbortSignal;
-  backup: typeof nativeHarnessBackups.$inferSelect; agentId: string; expectedProvider: string | null;
+  backup: typeof nativeHarnessBackups.$inferSelect; agentId: string; expectedProvider: string;
 }) {
   const { backup } = input;
   const pin = { backupId: backup.id, scopeDigest: backup.scopeDigest, manifestSha256: backup.manifestSha256 };
@@ -576,13 +580,19 @@ export async function verifiedPiSession(input: {
     return binding;
   };
   const binding = await load();
-  const ref = reference(backup);
+  const ref = (() => {
+    try { return reference(backup); }
+    catch { return refuse("export_reference_invalid"); }
+  })();
   if (binding.reference !== JSON.stringify(backup.reference)) return refuse("export_binding_mismatch");
   const parts: Buffer[] = [];
   await verifiedMember({ ...input, binding, ref, source: storageReplay(input.storage, ref, input.signal),
     project: (body, observer) => pipeline(body, observer, new Writable({
       write(bytes, _encoding, done) { parts.push(Buffer.from(bytes)); done(); },
-    }), { signal: input.signal }) });
+    }), { signal: input.signal }) }).catch(error => {
+      if (input.signal.aborted) return refuse("export_deadline");
+      return refuse(rowCode(error));
+    });
   if (JSON.stringify(binding) !== JSON.stringify(await load())) return refuse("export_binding_mismatch");
   return Buffer.concat(parts);
 }
