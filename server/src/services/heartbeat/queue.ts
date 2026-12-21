@@ -196,7 +196,7 @@ import {
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
-import { stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
+import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -7200,9 +7200,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // saved comments. Do not promote their carrier as another primary.
             if (savedPerson?.kind === "comment") savedPerson = null;
             // A follow-up stopped before any provider work left the session as its
-            // predecessor did: no reset is added for it. A reset the wake asked for stays.
+            // predecessor did: no reset is added for it. Nor for the person's own next
+            // message after their Stop landed while the run was still starting. A reset
+            // the wake asked for stays.
+            const startupStopper = opts.requestedByActorType === "user" && opts.requestedByActorId
+              && explicitContinuation.commentId && !explicitContinuation.taskRetryRequestId
+              ? { userId: opts.requestedByActorId, commentId: explicitContinuation.commentId } : null;
             if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
-              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
+              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
+              && !(startupStopper && await personStartupStopDidNoProviderWork(tx as unknown as Db,
+                { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper })))
+              enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
