@@ -4117,6 +4117,13 @@
       "when": 1797793488468,
       "tag": "0596_primary_agent_listed",
       "breakpoints": true
+    },
+    {
+      "idx": 597,
+      "version": "7",
+      "when": 1797839161608,
+      "tag": "0597_activity_log_acted_via",
+      "breakpoints": true
     }
   ]
 }

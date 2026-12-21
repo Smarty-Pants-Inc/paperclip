@@ -943,7 +943,7 @@ function ActorIdentity({
     const profile = userProfileMap?.get(id);
     const name = profile?.label ?? "User";
     // A change through one of the person's API keys or a connected assistant names it beside them.
-    const actedVia = formatActivityActedVia(evt.details);
+    const actedVia = formatActivityActedVia(evt.actedVia);
     return (
       <Identity
         name={actedVia ? `${name} ${actedVia}` : name}

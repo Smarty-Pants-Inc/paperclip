@@ -94,6 +94,8 @@ export function materializeLiveEvent(entry: RowEntry, rows: LiveEventSourceRows)
   if (!stored) return undefined;
   if (entry[0] === "a") {
     const payload = Object.fromEntries(Object.entries(activityFields).map(([key, column]) => [key, stored[column]]));
+    // The row's origin, from its server-only column, as the publishing process sent it: only when the row has one.
+    if (stored.acted_via != null) payload.actedVia = stored.acted_via;
     return { id, companyId, createdAt, type: "activity.logged", payload: { ...payload, issueId: entry[5] } };
   }
   if (((entry[5] & hasMessage) && stored.message == null) || ((entry[5] & hasPayload) && stored.payload == null)) return undefined;

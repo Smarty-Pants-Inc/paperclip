@@ -245,9 +245,11 @@ function formatToolLabel(details: ActivityDetails): string {
  * How a person's change reached the server, shown beside their name: "via key “Build bot”" for one of their API keys,
  * "via assistant “Example Client”" for an assistant they connected. The names are labels: a key's name is what its
  * owner typed, an assistant's is the name it registered for itself.
+ *
+ * Pass the entry's top-level `actedVia`, which only the server sets. Never pass anything from `details`: an older
+ * entry's `details.actedVia` may have been written by a caller, so it is not an origin.
  */
-export function formatActivityActedVia(details?: Record<string, unknown> | null): string | null {
-  const via = details?.actedVia;
+export function formatActivityActedVia(via?: unknown): string | null {
   if (!via || typeof via !== "object" || Array.isArray(via)) return null;
   const record = via as Record<string, unknown>;
   if (record.kind === "user_key") {

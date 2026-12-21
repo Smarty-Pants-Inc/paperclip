@@ -57,7 +57,7 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
   const userProfile = event.actorType === "user" ? userProfileMap?.get(event.actorId) : null;
   const personName = actor?.name ?? (event.actorType === "system" ? "System" : userProfile?.label ?? (event.actorType === "user" ? "User" : event.actorId || "Unknown"));
   // A person's change through one of their API keys or a connected assistant names it beside them.
-  const actedVia = event.actorType === "user" ? formatActivityActedVia(event.details) : null;
+  const actedVia = event.actorType === "user" ? formatActivityActedVia(event.actedVia) : null;
   const actorName = actedVia ? `${personName} ${actedVia}` : personName;
   const actorAvatarUrl = userProfile?.image ?? null;
   const avatar = event.actorType === "agent" ? (

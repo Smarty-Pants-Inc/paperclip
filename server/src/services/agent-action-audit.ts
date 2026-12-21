@@ -63,6 +63,7 @@ const auditBaseSelect = {
   agentId: activityLog.agentId,
   runId: activityLog.runId,
   details: activityLog.details,
+  actedVia: activityLog.actedVia,
   createdAt: activityLog.createdAt,
   cursorCreatedAt: sql<string>`to_char(${activityLog.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.as("cursor_created_at"),
 };
@@ -252,6 +253,8 @@ export function agentActionAuditService(db: Db) {
             ?? (row.runId ? fallbackRunResponsibleUsers.get(row.runId) ?? null : null),
           createdAt: row.createdAt,
           details: isIssueDerived && !issueSnippet ? null : redactDetails(row.details),
+          // The row's origin, from the server-only column; hidden wherever its details are.
+          actedVia: isIssueDerived && !issueSnippet ? null : redactDetails(row.actedVia ?? null),
           entity: {
             issue: issueSnippet,
             comment: comment ? { id: comment.id, excerpt: excerpt(comment.body) } : null,

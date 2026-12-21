@@ -34,6 +34,8 @@ export interface AuditActionRecord {
   runId: string | null;
   responsibleUserId: string | null;
   details: Record<string, unknown> | null;
+  /** How a person's change reached the server, set only by the server; null when unknown or hidden. */
+  actedVia?: Record<string, unknown> | null;
   createdAt: string;
   entity: AuditEntitySnippet;
 }

@@ -146,7 +146,7 @@ function AuditActor({
     const profile = userProfileMap.get(record.actorId);
     const name = profile?.label ?? "User";
     // A change through one of the person's API keys or a connected assistant names it beside them.
-    const actedVia = formatActivityActedVia(record.details);
+    const actedVia = formatActivityActedVia(record.actedVia);
     return (
       <Identity
         name={actedVia ? `${name} ${actedVia}` : name}

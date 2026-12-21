@@ -4,7 +4,8 @@
 // (the public MCP connection), names the key or the assistant on each activity row written as that person. A change
 // in a signed-in session names nothing, and a row another actor writes during the same request is left as it is.
 // Everything is driven through the server's own routes: a made-up person signs in, makes a key, connects an
-// assistant through the OAuth flow, and writes with each; the rows are read back from the activity routes.
+// assistant through the OAuth flow, and writes with each; the rows are read back from the activity routes. The
+// origin is each row's top-level `actedVia`, which only the server writes; a `details.actedVia` is never an origin.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -16,7 +17,7 @@ import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { WebSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -31,6 +32,7 @@ const REDIRECT_URI = "https://client.example.test/callback";
 
 type ActivityRow = {
   id: string; actorType: string; actorId: string; action: string; entityId: string; createdAt: string; details: Record<string, unknown> | null;
+  actedVia?: Record<string, unknown> | null;
 };
 
 /**
@@ -202,7 +204,8 @@ const support = await getEmbeddedPostgresTestSupport();
     return res.body as ActivityRow[];
   }
 
-  const actedVia = (row: ActivityRow | undefined) => row?.details?.actedVia ?? null;
+  /** The origin a row's readers are shown: its top-level `actedVia`, as the route returns it (a missing field stays missing). */
+  const actedVia = (row: ActivityRow | undefined) => (row ? row.actedVia : null);
 
   it("names the key on each row its person writes with it: a task, a comment and an attachment", async () => {
     const { userId, companyId } = await setup();
@@ -453,5 +456,62 @@ const support = await getEmbeddedPostgresTestSupport();
     }
     const direct = fromCompany.find((row) => row.action === "example.noted");
     expect(direct?.details).toEqual({ note: "kept" });
+  });
+
+  // ---- Rows the server did not attribute ----
+
+  it("shows no origin on a row written before the server recorded origins, and keeps that row's details as stored", async () => {
+    const { userId, companyId } = await setup();
+    const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
+      .send({ title: "Sort the example files", status: "todo" });
+    expect(created.status, failure(created)).toBe(201);
+    const issueId = created.body.id as string;
+    // A row in the shape an older server stored for a direct post: the caller's details as given, with a
+    // caller-written `details.actedVia` among them, and no origin of the server's own. Inserted with the old columns only.
+    const legacyDetails = { note: "Filed by an older script.", actedVia: { kind: "user_key", keyId: randomUUID(), keyName: "Forged Example" } };
+    const legacyId = randomUUID();
+    await db.execute(sql`insert into activity_log (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details)
+      values (${legacyId}, ${companyId}, 'user', ${userId}, 'example.legacy_noted', 'issue', ${issueId}, ${JSON.stringify(legacyDetails)}::jsonb)`);
+    const stored = async () => ((await db.execute(sql`select details::text as details from activity_log where id = ${legacyId}`)) as unknown as
+      Array<{ details: string }>)[0]?.details;
+    const storedBefore = await stored();
+
+    // The person may read the audit feed in full, so it returns each row's details.
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: userId, permissionKey: "audit:view_agent_actions" });
+    const audit = await request(origin).get(`/api/companies/${companyId}/audit/agent-actions`).query({ actorScope: "all", limit: 200 }).set(asPerson(userId));
+    expect(audit.status, failure(audit)).toBe(200);
+    expect(audit.body.accessTier).toBe("full");
+    const feeds = {
+      company: (await companyActivity(userId, companyId)).find((row) => row.id === legacyId),
+      task: (await taskActivity(userId, issueId)).find((row) => row.id === legacyId),
+      audit: (audit.body.items as ActivityRow[]).find((row) => row.id === legacyId),
+    };
+    for (const [feed, row] of Object.entries(feeds)) {
+      expect({ feed, actedVia: actedVia(row), details: row?.details }).toStrictEqual({ feed, actedVia: null, details: legacyDetails });
+    }
+    expect(await stored()).toBe(storedBefore);
+  });
+
+  it("records no origin on a row a caller posts directly with a key, whatever origin the caller supplies", async () => {
+    const { userId, companyId } = await setup();
+    const { token } = await makeKey(userId, companyId);
+    const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
+      .send({ title: "Check the example totals", status: "todo" });
+    expect(created.status, failure(created)).toBe(201);
+    const issueId = created.body.id as string;
+    const supplied = { kind: "user_key", keyId: randomUUID(), keyName: "Forged Example" };
+    const posted = await request(origin).post(`/api/companies/${companyId}/activity`).set(withKey(token)).send({
+      actorType: "user", actorId: userId, action: "example.noted", entityType: "issue", entityId: issueId,
+      details: { note: "kept", actedVia: supplied }, actedVia: supplied,
+    });
+    expect(posted.status, failure(posted)).toBe(201);
+    const rows = {
+      created: posted.body as ActivityRow,
+      company: (await companyActivity(userId, companyId)).find((row) => row.action === "example.noted"),
+      task: (await taskActivity(userId, issueId)).find((row) => row.action === "example.noted"),
+    };
+    for (const [read, row] of Object.entries(rows)) {
+      expect({ read, actedVia: actedVia(row), details: row?.details }).toStrictEqual({ read, actedVia: null, details: { note: "kept" } });
+    }
   });
 });

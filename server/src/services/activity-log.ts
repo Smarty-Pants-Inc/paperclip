@@ -1,5 +1,5 @@
 import { isDashboardActivity } from "./responsibility-privacy.js";
-import { ACTED_VIA_FIELD, activityOriginFor, withoutActedVia, type ActivityOrigin } from "./activity-origin.js";
+import { activityOriginFor, withoutActedVia, type ActivityOrigin } from "./activity-origin.js";
 import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
@@ -89,7 +89,7 @@ export interface LogActivityInput {
   /**
    * The origin of the request that made this input, captured inside that request (null: it had none). Set it when
    * the row is written later or together with other requests' rows; without it the row takes the origin of the
-   * request running when it is written. Never stored as such: it decides `details.actedVia` only.
+   * request running when it is written. Never stored as such: it decides the row's `acted_via` column only.
    */
   activityOrigin?: ActivityOrigin | null;
 }
@@ -208,10 +208,16 @@ function buildRawActivityDetails(input: LogActivityInput): Record<string, unknow
         ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
       }
     : (input.details ?? null);
-  // How the change reached the server (a person's key or assistant) comes only from the verified request, never
-  // from the details a caller supplied.
-  const actedVia = activityOriginFor(input, input.activityOrigin);
-  return actedVia ? { ...details, [ACTED_VIA_FIELD]: actedVia } : withoutActedVia(details);
+  // A row's origin lives in its own column (below); a supplied `details.actedVia` is dropped.
+  return withoutActedVia(details);
+}
+
+/**
+ * How the change reached the server (a person's key or assistant), for the row's `acted_via` column. It comes only
+ * from the verified request, never from the details a caller supplied.
+ */
+function buildRawActedVia(input: LogActivityInput): Record<string, unknown> | null {
+  return activityOriginFor(input, input.activityOrigin);
 }
 
 async function prepareActivityRows(
@@ -221,7 +227,8 @@ async function prepareActivityRows(
 ) {
   if (inputs.length === 0) return [];
   const rawDetailsList = inputs.map(buildRawActivityDetails);
-  const needsRedactor = rawDetailsList.some((raw) => raw !== null);
+  const rawActedViaList = inputs.map(buildRawActedVia);
+  const needsRedactor = rawDetailsList.some((raw) => raw !== null) || rawActedViaList.some((raw) => raw !== null);
   const [redactor, responsibleUserIds] = await Promise.all([
     needsRedactor
       ? (options?.redactor
@@ -232,12 +239,15 @@ async function prepareActivityRows(
   ]);
   return inputs.map((input, index) => {
     const rawDetails = rawDetailsList[index]!;
-    if (rawDetails !== null && !redactor) {
+    const rawActedVia = rawActedViaList[index]!;
+    if ((rawDetails !== null || rawActedVia !== null) && !redactor) {
       throw new Error("Activity details redactor is required for non-null activity details");
     }
     return {
       input,
       redactedDetails: rawDetails === null ? null : redactor!(rawDetails),
+      // The label passes the same redaction as the details it used to sit in.
+      redactedActedVia: rawActedVia === null ? null : redactor!(rawActedVia),
       responsibleUserId: responsibleUserIds[index]!,
     };
   });
@@ -272,6 +282,7 @@ function buildActivityPublication(
   redactedDetails: Record<string, unknown> | null,
   responsibleUserId: string | null,
   activityId?: string,
+  actedVia: Record<string, unknown> | null = null,
 ): ActivityPublication {
   const payload = {
     issueId: input.issueId ?? (input.entityType === "issue" ? input.entityId : null),
@@ -284,6 +295,8 @@ function buildActivityPublication(
     runId: input.runId ?? null,
     responsibleUserId,
     details: redactedDetails,
+    // The row's origin (its server-only `acted_via` column), when it has one.
+    ...(actedVia ? { actedVia } : {}),
   };
   const pluginEventType = eventTypeForActivityAction(input.action);
   const pluginEvent: PluginEvent | null = pluginEventType
@@ -301,6 +314,7 @@ function buildActivityPublication(
           agentId: input.agentId ?? null,
           runId: input.runId ?? null,
           responsibleUserId,
+          ...(actedVia ? { actedVia } : {}),
         },
       }
     : null;
@@ -313,7 +327,7 @@ function buildActivityLogRow(
   prepared: Awaited<ReturnType<typeof prepareActivityRow>>,
   receipt?: { id: string },
 ) {
-  const { input, redactedDetails, responsibleUserId } = prepared;
+  const { input, redactedDetails, redactedActedVia, responsibleUserId } = prepared;
   return {
     ...(receipt ? { id: receipt.id } : {}),
     companyId: input.companyId,
@@ -326,6 +340,7 @@ function buildActivityLogRow(
     runId: input.runId ?? null,
     responsibleUserId,
     details: redactedDetails,
+    actedVia: redactedActedVia,
   };
 }
 
@@ -376,6 +391,7 @@ export async function persistActivity(
       prepared.redactedDetails,
       prepared.responsibleUserId,
       crossProcessWorkEnabled() ? activity?.id : undefined,
+      prepared.redactedActedVia,
     ),
   };
 }
@@ -432,12 +448,13 @@ export async function logActivitiesBatch(
   const insertedActivities = await writeOwnedActivity(db, hasIssueEntity, insertBatch);
 
   let index = 0;
-  for (const { input, redactedDetails, responsibleUserId } of preparedRows) {
+  for (const { input, redactedDetails, redactedActedVia, responsibleUserId } of preparedRows) {
     const publication = buildActivityPublication(
       input,
       redactedDetails,
       responsibleUserId,
       activityIds?.[index++],
+      redactedActedVia,
     );
     if (postCommitPublications) {
       postCommitPublications.push(publication);
