@@ -376,6 +376,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType', 'personStop', r.result_json->'personStop',
               'executionRecovery', r.result_json->'executionRecovery',
               'providerFailure', r.result_json->'providerFailure',
+              'providerInputRefusal', r.result_json->'providerInputRefusal',
               'workspaceProviderFailure', r.result_json->'workspaceProviderFailure',
               'connectionFailure', r.result_json->'connectionFailure') || case when r.result_json ? 'cancellation'
                 then ${runStopPresentationJson(sql`r.result_json`)} else '{}'::jsonb end as "resultJson"
@@ -505,6 +506,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       finishedAt: heartbeatRuns.finishedAt, retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
       contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
       executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
+      providerInputRefusal: sql<unknown>`${heartbeatRuns.resultJson}->'providerInputRefusal'`,
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
       configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'`,
       workspaceProviderFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceProviderFailure'`,

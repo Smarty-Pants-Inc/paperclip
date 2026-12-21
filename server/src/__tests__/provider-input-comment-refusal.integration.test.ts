@@ -194,7 +194,7 @@ describeEmbeddedPostgres("a comment wake with a secret value in a never-rewritte
       body: "Second unrelated message.",
     }).returning();
     await heartbeatService(ctx.db).wakeup(f.agentId, {
-      source: "issue.comment", triggerDetail: "comment", reason: "issue_commented",
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
       payload: { issueId: f.issueId, commentId: clean!.id, wakeCommentIds: [bad!.id, clean!.id] },
       requestedByActorType: "user", requestedByActorId: f.otherUserId,
       contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.comment", wakeReason: "issue_commented",
@@ -214,7 +214,7 @@ describeEmbeddedPostgres("a comment wake with a secret value in a never-rewritte
   it("gives source-specific guidance on the issue read and never offers Retry", async () => {
     const cases = [
       { fieldPath: "paperclipWake.comments[0].metadata.sections[0].rows[0].agentId",
-        expected: [/comment/i, /edit|delete/i, /change/i, /parked input/i] },
+        expected: [/comment/i, /edit|delete/i, /change/i, /parked input/i] },
       { fieldPath: "paperclipWake.issue.id",
         expected: [/server-generated/i, /admin/i, /cannot be edited/i] },
     ] as const;

@@ -82,7 +82,7 @@ import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, resolveWorkspaceValidationErrorCode, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
 import { isSecretProviderClientError } from "../../secrets/types.js";
-import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRefusalFieldPath, writeUnmaskableAnswerNotice } from "../provider-input-redaction.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRefusalCommentId, providerInputRefusalFieldPath, providerInputRefusalSource, writeUnmaskableAnswerNotice } from "../provider-input-redaction.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
@@ -2492,6 +2492,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const { run, runId, outerErr, signal, providerDispatchStarted, nativeDispatchMayHaveStarted, identityRedactor, readFailureReportSecrets } = input;
     // The masker's refusal carries the safe path of the field whose value was held, never the value.
     const providerInputRefusalPath = providerInputRefusalFieldPath(outerErr);
+    const providerInputRefusalComment = providerInputRefusalPath ? providerInputRefusalCommentId(outerErr) : null;
+    const providerInputRefusalFrom = providerInputRefusalPath ? providerInputRefusalSource(providerInputRefusalPath) : null;
     // The lease watchdog stopped preparation because this host no longer owns
     // the run. That is host infrastructure, not a defect in the agent or setup.
     // A post-dispatch error can also land here (for example a failed usage
@@ -2684,7 +2686,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     logger.error(
       { err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr), stack: outerErr instanceof Error ? outerErr.stack : undefined }), runId,
         errorCode: setupFailureErrorCode, failureCause: thrownFailureCause, ...(setupFailureCauseCode ? { causeCode: setupFailureCauseCode } : {}),
-        ...(providerInputRefusalPath ? { providerInputRefusal: { code: PROVIDER_INPUT_ID_HOLDS_VALUE, fieldPath: providerInputRefusalPath } } : {}),
+        ...(providerInputRefusalPath ? { providerInputRefusal: { code: PROVIDER_INPUT_ID_HOLDS_VALUE, fieldPath: providerInputRefusalPath, ...(providerInputRefusalFrom ? { source: providerInputRefusalFrom } : {}) } } : {}),
         ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}) },
       "heartbeat execution setup failed",
     );
@@ -2729,7 +2731,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(providerInputRefusalPath
-        ? { providerInputRefusal: { code: PROVIDER_INPUT_ID_HOLDS_VALUE, fieldPath: providerInputRefusalPath } }
+        ? { providerInputRefusal: { code: PROVIDER_INPUT_ID_HOLDS_VALUE, fieldPath: providerInputRefusalPath,
+            ...(providerInputRefusalFrom ? { source: providerInputRefusalFrom } : {}) } }
         : {}),
       ...(nativePromptCauseFromError(outerErr) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(outerErr) } : {}),
       ...(nonRetryablePreflightCode === PI_MODEL_PROVIDER_REQUIRED && outerErr instanceof HttpError
@@ -2832,8 +2835,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).issueId,
       );
       if (setupFailureIssueId) {
-        if (providerInputRefusalPath) {
-          await writeProviderInputRefusalNotice(livenessRun, setupFailureIssueId, providerInputRefusalPath).catch((noticeError) => {
+        if (providerInputRefusalPath && providerInputRefusalComment) {
+          await writeProviderInputRefusalNotice(livenessRun, setupFailureIssueId, providerInputRefusalPath,
+            providerInputRefusalComment, providerInputRefusalFrom).catch((noticeError) => {
             logger.warn({ err: noticeError, runId }, "failed to tell a comment author their message was not sent");
           });
         }
@@ -2981,27 +2985,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
   }
 
-  /** Tells the person whose comment woke this run, once per comment, that their message was not sent. */
-  async function writeProviderInputRefusalNotice(run: Run, issueId: string, fieldPath: string) {
-    const context = parseObject(run.contextSnapshot);
-    const wakeCommentId = readNonEmptyString(context.wakeCommentId);
-    const contextCommentId = readNonEmptyString(context.commentId);
-    const wakeCommentIds = Array.isArray(context.wakeCommentIds)
-      ? context.wakeCommentIds.filter((id): id is string => typeof id === "string" && id.length > 0) : [];
-    const commentId = wakeCommentId ?? contextCommentId ?? wakeCommentIds[0] ?? null;
-    if (!commentId) return;
-    const wakeReason = readNonEmptyString(context.wakeReason) ?? "";
-    if (!/comment/i.test(wakeReason) && context.source !== "issue.comment") return;
-    const [comment] = await db.select({ id: issueComments.id, authorType: issueComments.authorType })
+  /** Tells the author of the OFFENDING comment, once per comment, that their message was not sent. */
+  async function writeProviderInputRefusalNotice(run: Run, issueId: string, fieldPath: string,
+    commentId: string, source: string | null) {
+    const [comment] = await db.select({ id: issueComments.id, authorType: issueComments.authorType, authorUserId: issueComments.authorUserId })
       .from(issueComments).where(and(
         eq(issueComments.companyId, run.companyId),
         eq(issueComments.issueId, issueId),
         eq(issueComments.id, commentId),
       )).limit(1);
-    if (!comment || comment.authorType !== "user") return;
+    if (!comment || comment.authorType !== "user" || !comment.authorUserId) return;
     const publications: ActivityPublication[] = [];
     await writeUnmaskableAnswerNotice(db, {
       companyId: run.companyId, issueId, commentId: comment.id, fieldPath, reason: PROVIDER_INPUT_ID_HOLDS_VALUE,
+      ...(source ? { source } : {}),
     }, publications);
     for (const publication of publications) publishActivity(publication);
   }

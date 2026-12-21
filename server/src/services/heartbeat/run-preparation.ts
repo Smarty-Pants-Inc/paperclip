@@ -119,7 +119,7 @@ import {
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
-import { bindProviderField, maskProviderCredentials, providerExcerpt, providerInputRedactor, providerTextPrefix, type ProviderExcerptInput } from "../provider-input-redaction.js";
+import { ProviderInputRefusalError, bindProviderField, maskProviderCredentials, providerExcerpt, providerInputRefusalFieldPath, providerInputRedactor, providerTextPrefix, type ProviderExcerptInput } from "../provider-input-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
@@ -3256,7 +3256,31 @@ export async function buildPaperclipWakePayload(input: {
   };
   if (payload.issue) description?.bind(payload.issue, "description");
   if (payload.continuationSummary) summary?.bind(payload.continuationSummary, "body");
-  return maskForProvider.at("paperclipWake")(payload);
+  try {
+    return maskForProvider.at("paperclipWake")(payload);
+  } catch (error) {
+    if (error instanceof ProviderInputRefusalError) {
+      const fieldPath = providerInputRefusalFieldPath(error);
+      const commentId = fieldPath ? refusedCommentIdForPath(payload.comments, fieldPath) : null;
+      if (commentId) error.commentId = commentId;
+    }
+    throw error;
+  }
+}
+
+/** Bind a refusal to the comment whose own content (not a server-generated id) caused it. */
+function refusedCommentIdForPath(comments: unknown, fieldPath: string): string | null {
+  const match = /^paperclipWake\.comments\[(\d+)\]\.(.+)$/.exec(fieldPath);
+  if (match) {
+    const rest = match[2]!;
+    if (/^(?:metadata|presentation|sourceTrust|body|attachments|author)(?:[.[]|$)/.test(rest)) {
+      const comment = Array.isArray(comments) ? comments[Number(match[1])] : null;
+      const id = comment && typeof comment === "object" ? (comment as { id?: unknown }).id : null;
+      return typeof id === "string" && id.length > 0 ? id : null;
+    }
+    return null;
+  }
+  return null;
 }
 
 function readNonEmptyString(value: unknown): string | null {

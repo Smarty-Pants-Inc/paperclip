@@ -3,6 +3,7 @@ import { isAssignmentRefusal } from "../project-access-denial.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { providerInputRefusalGuidance, providerInputRefusalSource } from "../provider-input-redaction.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import { SSH_WORKSPACE_PATH_NEXT_ACTION, SSH_WORKSPACE_PATH_UNAVAILABLE } from "../ssh-workspace-path-reason.js";
@@ -37,7 +38,7 @@ export type StrandedRecoveryNoticeSeed = {
   nextAction?: string;
 };
 
-export type ProviderInputRefusal = { code: string; fieldPath: string };
+export type ProviderInputRefusal = { code: string; fieldPath: string; source?: string };
 
 /** The safe refusal detail persisted on a run whose provider input held a registered value in a fixed field. */
 export function readProviderInputRefusal(resultJson: unknown): ProviderInputRefusal | null {
@@ -48,26 +49,27 @@ export function readProviderInputRefusal(resultJson: unknown): ProviderInputRefu
   const record = refusal as Record<string, unknown>;
   const fieldPath = typeof record.fieldPath === "string" ? record.fieldPath.trim() : "";
   if (!fieldPath) return null;
+  const storedSource = typeof record.source === "string" && ["comment", "server_generated", "input"].includes(record.source)
+    ? record.source : providerInputRefusalSource(fieldPath);
   return {
     code: typeof record.code === "string" && record.code.trim()
       ? record.code.trim() : "provider_input_id_holds_registered_value",
     fieldPath,
+    source: storedSource,
   };
 }
 
-/** The person must change the field that holds a secret; the same input sent again is refused again, never Retry. */
-export function providerInputRefusalNextAction(fieldPath: string) {
-  return `The message includes the field ${fieldPath}, which holds one of this task's secret values, so nothing was sent. `
-    + "Change that field so it no longer holds the secret, then send the message again.";
+/** The person must change the field that holds a secret, or an admin must for a server-generated value; never Retry. */
+export function providerInputRefusalNextAction(fieldPath: string, source?: string | null) {
+  return providerInputRefusalGuidance(fieldPath, source).short;
 }
 
-export function buildProviderInputRefusalNoticeSeed(fieldPath: string): StrandedRecoveryNoticeSeed {
+export function buildProviderInputRefusalNoticeSeed(fieldPath: string, source?: string | null): StrandedRecoveryNoticeSeed {
   return {
     title: "Message not sent",
     tone: "warning",
-    body: `Your message was not sent to the agent because the field ${fieldPath} holds one of this task's secret values, `
-      + "which would reach the agent with it. Change that field so it no longer holds the secret, then send the message again.",
-    nextAction: providerInputRefusalNextAction(fieldPath),
+    body: providerInputRefusalGuidance(fieldPath, source).body,
+    nextAction: providerInputRefusalNextAction(fieldPath, source),
   };
 }
 
@@ -120,8 +122,7 @@ export function classifiedRunFailure(run: {
     return {
       code: refusal.code,
       title: "Message not sent",
-      detail: `The field ${refusal.fieldPath} holds one of this task's secret values, so the agent did not start. `
-        + "Change that field so it no longer holds the secret, then send the message again.",
+      detail: providerInputRefusalGuidance(refusal.fieldPath, refusal.source).short,
     };
   }
   let code = run.errorCode ?? "run_failed";
@@ -651,7 +652,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     : null;
   const providerInputRefusal = readProviderInputRefusal(input.sourceRun?.resultJson);
   const providerInputRefusalSeed = providerInputRefusal
-    ? buildProviderInputRefusalNoticeSeed(providerInputRefusal.fieldPath) : null;
+    ? buildProviderInputRefusalNoticeSeed(providerInputRefusal.fieldPath, providerInputRefusal.source) : null;
   const seed = inputFailure ?? connectionFailure ?? providerInputRefusalSeed ?? (workspaceScan ? {
     ...workspaceScan,
     body: retriesItself

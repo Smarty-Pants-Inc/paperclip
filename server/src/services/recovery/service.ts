@@ -3240,7 +3240,7 @@ export function recoveryService(
       evidenceOnCreate: refusal
         ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
-      nextAction: providerInputRefusal ? providerInputRefusalNextAction(providerInputRefusal.fieldPath)
+      nextAction: providerInputRefusal ? providerInputRefusalNextAction(providerInputRefusal.fieldPath, providerInputRefusal.source)
         : refusal ? refusal.nextAction
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
@@ -4948,6 +4948,7 @@ export function recoveryService(
           contextSnapshot: (input.latestRun?.contextSnapshot ?? null) as Record<string, unknown> | null,
           runnerProfileJson: input.latestRun?.runnerProfileJson,
           executionRecovery: (parseObject(input.latestRun?.resultJson).executionRecovery ?? null) as StrandedHoldRun["executionRecovery"],
+          providerInputRefusal: parseObject(input.latestRun?.resultJson).providerInputRefusal,
           providerFailure: parseObject(input.latestRun?.resultJson).providerFailure,
           configurationIncomplete: parseObject(input.latestRun?.resultJson).configurationIncomplete,
           workspaceProviderFailure: parseObject(input.latestRun?.resultJson).workspaceProviderFailure,
