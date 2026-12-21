@@ -117,6 +117,22 @@ describe.skipIf(process.platform === "win32")("the finish save check runs the ca
     await expect(capture(workspace, path.join(root, "untouched.pcws"))).resolves.toMatchObject({ entries: expect.any(Number) });
   }, 60_000);
 
+  it("passes check and capture when the only missing object is kept by a partial clone's reflog", async () => {
+    const { workspace } = await blobNoneClone("reflog-only");
+    await portableOrigin(workspace);
+    await fs.writeFile(path.join(workspace, "reflog-only.txt"), "only in the reflog\n");
+    await git(workspace, ["add", "reflog-only.txt"]);
+    await git(workspace, ["commit", "-qm", "Reflog only"]);
+    const dropped = await git(workspace, ["rev-parse", "HEAD"]);
+    await git(workspace, ["reset", "--hard", "HEAD~1"]);
+    await fs.rm(path.join(workspace, ".git", "objects", dropped.slice(0, 2), dropped.slice(2)));
+    expect(await fs.readFile(path.join(workspace, ".git", "logs", "HEAD"), "utf8")).toContain(dropped);
+    expect(await git(workspace, ["rev-list", "--all"])).not.toContain(dropped);
+
+    await expect(check(workspace)).resolves.toMatchObject({ schema: "paperclip.remote-workspace-archive.v1" });
+    await expect(capture(workspace, path.join(root, "reflog-only.pcws"))).resolves.toMatchObject({ entries: expect.any(Number) });
+  }, 60_000);
+
   it("round-trips an unpushed commit through capture and restore with the promisor kept", async () => {
     const { workspace } = await blobNoneClone("unpushed");
     await portableOrigin(workspace);
