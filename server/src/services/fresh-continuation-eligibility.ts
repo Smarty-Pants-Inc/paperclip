@@ -63,7 +63,13 @@ const sqlList = (values: readonly string[]) => sql.join(values.map(value => sql`
 export function supersedingReviewWakeSql(issueId: SQL, lock = false) {
   // Count all possible deliveries BEFORE filtering withdrawn receipts. An
   // older server recorded no choice, so only a single candidate is provable.
-  const candidates = sql`select wake.id, wake.status = 'deferred_issue_execution' and wake.run_id is null
+  // Fork: a repeated old head and a steer without an acknowledgement can
+  // still dispatch. Include them in the batch but never use them to start it.
+  const candidates = sql`select wake.id, newer.created_at,
+      newer.normalized_event#>>'{githubAutomatic,context,headSha}' as head,
+      not (wake.payload ? 'githubSteering') and newer.normalized_event#>>'{githubAutomatic,context,headSha}'
+        <> prior.normalized_event#>>'{githubAutomatic,context,headSha}' as independent,
+      wake.status = 'deferred_issue_execution' and wake.run_id is null
       and replacement.status = 'processed' and newer.state = 'processed' as live
     from ${agentWakeupRequests} wake
     join ${chatActions} replacement on replacement.company_id = wake.company_id and replacement.id = wake.id
@@ -81,7 +87,7 @@ export function supersedingReviewWakeSql(issueId: SQL, lock = false) {
       and original.id = source.wakeup_request_id and original.kind = 'inbound_wakeup' and original.status = 'processed'
       and wake.company_id = source.company_id and wake.agent_id = source.agent_id and wake.requested_by_actor_type = 'user'
       and wake.requested_at <= source.finished_at and wake.requested_by_actor_id = replacement.payload->>'requestedByActorId'
-      and wake.payload->>'issueId' = ${issueId}::text and not (wake.payload ? 'githubSteering')
+      and wake.payload->>'issueId' = ${issueId}::text
       and replacement.kind = 'inbound_wakeup'
       and replacement.payload->>'agentId' = source.agent_id::text and replacement.payload->>'issueId' = ${issueId}::text
       and replacement.payload->>'commentId' = wake.payload->>'wakeCommentId'
@@ -91,12 +97,13 @@ export function supersedingReviewWakeSql(issueId: SQL, lock = false) {
       and newer.created_at > prior.created_at
       and newer.normalized_event#>>'{githubAutomatic,context,repositoryId}' = prior.normalized_event#>>'{githubAutomatic,context,repositoryId}'
       and newer.normalized_event#>>'{githubAutomatic,context,pullNumber}' = prior.normalized_event#>>'{githubAutomatic,context,pullNumber}'
-      and newer.normalized_event#>>'{githubAutomatic,context,headSha}' <> prior.normalized_event#>>'{githubAutomatic,context,headSha}'
     ${lock ? sql`order by wake.id for update of wake` : sql``}`;
   return sql`select id, siblings from (
-      select id, live, count(*) over () as choices, jsonb_agg(id) filter (where live) over () as siblings
+      select candidates.*, count(*) over () as choices,
+        jsonb_agg(jsonb_build_object('id', id, 'head', head, 'independent', independent)) filter (where live)
+          over (order by created_at, id rows between unbounded preceding and unbounded following) as siblings
       from (${candidates}) candidates
-    ) reviews where live and case when source.result_json ? 'supersedingReviewWakeId'
+    ) reviews where live and independent and case when source.result_json ? 'supersedingReviewWakeId'
       then id::text = source.result_json->>'supersedingReviewWakeId' else choices = 1 end`;
 }
 

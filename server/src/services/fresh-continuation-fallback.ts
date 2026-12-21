@@ -56,7 +56,8 @@ import {
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql,
   failureOwnsBlock, freshContinuationCheckDue, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
-  liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey, supersedingReviewWakeSql } from "./fresh-continuation-eligibility.js";
+  liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
+import { lockHeldReview, separateReviewComments, withHeldReviewHead, type HeldReviewObservation } from "./held-github-review.js";
 
 export { BACKLOG_CONTINUATION_MAX_AGE_MS, BACKLOG_CONTINUATION_SOURCE_CODES, FRESH_CONTINUATION_CHECK_KEY,
   FRESH_CONTINUATION_LIMIT_REACHED_REASON, freshContinuationCheckDue, heldExecutionWhere,
@@ -175,6 +176,8 @@ type Input = {
    */
   savedInputOnly?: boolean;
   assignedWorkClaim?: true;
+  // Fork: only the held worker observes the live head, outside its transaction.
+  heldReview?: HeldReviewObservation;
 };
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -600,7 +603,8 @@ export function sourceRunPersonOwnedReason(run: Pick<typeof heartbeatRuns.$infer
 }
 
 export async function ensureFreshContinuation(db: Db, input: Input): Promise<FreshContinuationResult> {
-  return db.transaction(tx => continueFreshInTransaction(tx as unknown as Db, input));
+  return withHeldReviewHead(db, input.companyId, heldReview =>
+    db.transaction(tx => continueFreshInTransaction(tx as unknown as Db, { ...input, heldReview })));
 }
 
 /**
@@ -860,10 +864,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // continuation would run after it.
   // Fork: recheck and lock the independent head's receipt under the task lock.
   // Losing that receipt never grants a replay of the superseded review.
-  const [review] = supersededReview ? await tx.execute<{ id: string; siblings: string[] }>(sql`select replacement.id, replacement.siblings
-    from ${heartbeatRuns} source cross join lateral (${supersedingReviewWakeSql(sql`${issue.id}`, true)}) replacement
-    where source.company_id = ${companyId} and source.id = ${run.id}`) : [];
-  if (supersededReview && !review && !personAsked) return { kind: "person_owned", reason: "retry_needed" };
+  const review = supersededReview ? await lockHeldReview(tx, input, input.heldReview) : null;
+  if (supersededReview && !review && (!personAsked || input.heldReview !== undefined)) return { kind: "person_owned", reason: "retry_needed" };
   const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
     personOwn: sql<boolean>`${personOwnWake()}` }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -1018,6 +1020,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   // Fork: release wakes the entire task. Retire only the other locked automatic
   // review receipts from this pull request; never fold their input into the chosen review.
+  if (review) await separateReviewComments(tx, { companyId, issueId: issue.id, agentId: run.agentId }, review, now);
   if (review && review.siblings.length > 1) {
     await tx.update(agentWakeupRequests).set({ status: "skipped", error: "github_review_superseded", finishedAt: now, updatedAt: now })
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run.agentId),
@@ -1091,7 +1094,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // The replaced run loses its write authority: its agent may still be alive
   // in an unreachable sandbox, and only the continuation may act on the task.
   await tx.update(heartbeatRuns).set({
-    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ [FRESH_CONTINUATION_SUPERSEDED_KEY]: now.toISOString() })}::jsonb`,
+    // Fork: pin both release paths to the same receipt checked under the lock.
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ [FRESH_CONTINUATION_SUPERSEDED_KEY]: now.toISOString(),
+      ...(review ? { supersedingReviewWakeId: review.id } : {}) })}::jsonb`,
     ...(settleCoordinator ? { nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, executionControlDeadlineAt: null } : {}),
   }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
   // The source is never replayed or replaced exactly after this decision.
@@ -1343,12 +1348,14 @@ export async function continueHeldExecutions(db: Db, now = new Date(), limit = B
     seen.add(candidate.runId);
     times.push(now.getTime());
     try {
-      const result = await db.transaction(async tx => {
+      // Fork: no network while holding the task lock. An unreadable head
+      // leaves the hold in the existing bounded recheck path.
+      const result = await withHeldReviewHead(db, candidate.companyId, heldReview => db.transaction(async tx => {
         const decided = await continueFreshInTransaction(tx as unknown as Db, { companyId: candidate.companyId, runId: candidate.runId,
-          trigger: "held_recovery", now });
+          trigger: "held_recovery", now, heldReview });
         await recordFreshContinuationCheck(tx as unknown as Db, { companyId: candidate.companyId, actionId: candidate.id }, decided, now);
         return decided;
-      });
+      }));
       if (result.kind === "continued") continued += 1;
     } catch (error) {
       logger.warn({ err: error, recoveryActionId: candidate.id }, "Fresh continuation of a held task deferred");

@@ -610,7 +610,8 @@ export function githubChatReviewService(
     };
   }
   async function client(
-    source: Awaited<ReturnType<typeof scope>>,
+    // Fork: held recovery uses the same repository client and bounded pull read as begin_review.
+    source: { endpoint: { companyId: string; id: string }; repositoryId: string; repository: string },
     requestFetch = fetchImpl,
     traceRetryWait?: typeof traceGitHubProviderRetryWait,
   ) {
@@ -631,6 +632,13 @@ export function githubChatReviewService(
       ) =>
         github<T>(`${prefix}${path}`, options),
     };
+  }
+  // Fork: a second push may arrive while Stop is in flight. Never use the
+  // previous observation to choose the next run after a recovery hold.
+  async function heldReviewHead(target: { companyId: string; endpointId: string; repositoryId: string; repository: string; number: number }) {
+    const api = await client({ ...target, endpoint: { companyId: target.companyId, id: target.endpointId } });
+    const pull = await api.request<Pull>(`/pulls/${target.number}`);
+    return pull.number === target.number && pull.state === "open" ? pull.head.sha : null;
   }
   async function supersededAutomaticReview(
     source: Awaited<ReturnType<typeof scope>>,
@@ -2361,5 +2369,5 @@ export function githubChatReviewService(
     ));
     return row?.at ? new Date(row.at).getTime() : null;
   }
-  return { execute, readPublicationReceipt, processPending, nextPendingAt, scope };
+  return { execute, readPublicationReceipt, processPending, nextPendingAt, scope, heldReviewHead };
 }
