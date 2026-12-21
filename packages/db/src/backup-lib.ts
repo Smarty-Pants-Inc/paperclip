@@ -574,7 +574,13 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
   // No connection lifetime: the driver would otherwise end this connection at a random 30 to 60 minutes, and a
   // backup's transaction holds its one connection for as long as the backup runs.
-  const backupConnectionOptions = { max: 1, connect_timeout: connectTimeout, max_lifetime: null };
+  // The session's connection closing before the backup ends it is recorded: a cursor whose connection closed while
+  // it waited for the backup can report its last batch as the end of the table (see the COPY sections below).
+  let backupSessionLost = false;
+  const backupConnectionOptions = {
+    max: 1, connect_timeout: connectTimeout, max_lifetime: null,
+    onclose: () => { if (!sqlClosed) backupSessionLost = true; },
+  };
   let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, backupConnectionOptions);
   let sqlClosed = false;
   const closeSql = async () => {
@@ -634,6 +640,9 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     // session's process id inside the transaction, right after BEGIN and again before COMMIT, and fails if they
     // differ. The COPY sections are read on this session too (below), so the whole archive is one snapshot.
     const sessionProcessId = async () => (await sql<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0]?.pid;
+    // The archive is UTF-8, whatever client encoding the connection string asks for: the driver reads and writes text
+    // as UTF-8, and a COPY section's escapes are written byte by byte, which is safe in UTF-8 only.
+    await sql.unsafe("SET client_encoding TO 'UTF8'");
     await sql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     // Read inside the transaction, so a pooler that serves each transaction on its own backend compares one backend.
     const snapshotSession = await sessionProcessId();
@@ -1015,8 +1024,10 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           // as each column's text output (the type's output function, as COPY TO writes it), and written in COPY's text
           // format. The driver's COPY stream is not used: it can end with its connection's socket paused, after which
           // no later query on that session is answered.
-          const copyCount = await sql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`);
-          if ((copyCount[0]?.n ?? 0) === 0) continue;
+          // ONLY: COPY TO reads the named table alone, not the tables that inherit from it.
+          const copyCount = await sql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ONLY ${qualifiedTableName}`);
+          const copyRowCount = copyCount[0]?.n ?? 0;
+          if (copyRowCount === 0) continue;
           const copyCols = await sql<{ column_name: string }[]>`
             SELECT column_name
             FROM information_schema.columns
@@ -1024,15 +1035,33 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
             ORDER BY ordinal_position
           `;
           const copyColNames = copyCols.map((c) => quoteIdentifier(c.column_name)).join(", ");
-          emit(`-- Data for: ${schema_name}.${tablename} (${copyCount[0]!.n} rows)`);
+          emit(`-- Data for: ${schema_name}.${tablename} (${copyRowCount} rows)`);
           emit(`COPY ${qualifiedTableName} (${copyColNames}) FROM stdin;`);
           await writer.writeRaw("\n");
-          const copyRows = sql
-            .unsafe(`SELECT ${copyColNames} FROM ${qualifiedTableName}`)
+          const copyRows = (sql
+            .unsafe(`SELECT ${copyColNames} FROM ONLY ${qualifiedTableName}`)
             .raw()
-            .cursor(BACKUP_DATA_CURSOR_ROWS) as AsyncIterable<(Buffer | null)[][]>;
-          for await (const rows of copyRows) {
-            await writer.writeRaw(Buffer.concat(rows.map(copyTextRow)));
+            .cursor(BACKUP_DATA_CURSOR_ROWS) as AsyncIterable<(Buffer | null)[][]>)[Symbol.asyncIterator]();
+          // The driver ends a cursor whose connection closed while it waited for the next request as if the table had
+          // ended, so the section is checked against the session and the row count before its terminator is written.
+          // A cursor is closed through the driver only while its session is open: closing one whose connection has
+          // closed throws inside the driver, where the backup cannot catch it.
+          let copyRowsRead = 0;
+          try {
+            for (;;) {
+              const next = await copyRows.next();
+              if (next.done) break;
+              copyRowsRead += next.value.length;
+              await writer.writeRaw(Buffer.concat(next.value.map(copyTextRow)));
+            }
+          } catch (error) {
+            if (!backupSessionLost) await copyRows.return?.().catch(() => undefined);
+            throw error;
+          }
+          if (backupSessionLost || copyRowsRead !== copyRowCount) {
+            throw new Error(
+              `The backup read ${copyRowsRead} of ${copyRowCount} rows of ${schema_name}.${tablename} before its database session ended, so it stopped`,
+            );
           }
           await writer.writeRaw("\\.\n");
           emitStatementBoundary();

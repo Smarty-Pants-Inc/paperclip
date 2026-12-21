@@ -1141,13 +1141,15 @@ describe("what is kept while connection content deletion is off, and its limit, 
       });
       const deadline = Date.now() + DEADLINE_MS;
       // The backup's own wait: its row count of person_stop_receipts, which it reads after companies and the usage row.
-      const countQuery = 'SELECT count(*)::int AS n FROM "public"."person_stop_receipts"';
+      // A COPY section counts the named table alone (FROM ONLY); an INSERT section counts it as before.
+      const countQueries = ['SELECT count(*)::int AS n FROM "public"."person_stop_receipts"',
+        'SELECT count(*)::int AS n FROM ONLY "public"."person_stop_receipts"'];
       for (;;) {
         // Read outside the holder's transaction: within one, pg_stat_activity keeps its first snapshot.
         const waiting = (await db.execute(sql`select a.query from pg_locks l join pg_stat_activity a on a.pid = l.pid
           where l.relation = 'person_stop_receipts'::regclass and not l.granted`) as unknown as Array<{ query: unknown }>)
           .map((row) => String(row.query));
-        if (waiting.includes(countQuery)) break;
+        if (waiting.some((query) => countQueries.includes(query))) break;
         if (Date.now() > deadline) throw new Error("The backup did not wait at person_stop_receipts' row count by the deadline");
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
@@ -1304,7 +1306,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
         connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
         backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
       });
-      const countQuery = 'SELECT count(*)::int AS n FROM "public"."verification"';
+      const countQuery = 'SELECT count(*)::int AS n FROM ONLY "public"."verification"';
       await until((queries) => queries.some((query) => query.endsWith(countQuery)), "the backup counting verification");
       ddlPid = Number((await ddl`select pg_backend_pid() as pid`)[0]?.pid);
       await ddl`begin`;
@@ -1430,18 +1432,22 @@ describe("what is kept while connection content deletion is off, and its limit, 
     // A fixture table holds values COPY's text format must escape or spell out: a tab, a newline, a carriage return, a
     // backslash and the other control characters COPY escapes, a control character it does not, multibyte text, NULL,
     // bytes, an array, JSON, a time with its zone, a float and a number. The archive's section for that table must equal
-    // what COPY TO writes for it, read on a session of the test's own, with no row committed in between.
+    // what COPY TO writes for it, read on a session of the test's own, with no row committed in between. The backup's
+    // connection string asks for the client encoding SJIS, in which the second byte of "ソ" is a backslash; the archive
+    // is still UTF-8 and equal to the UTF-8 session's COPY TO.
     const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-text-"));
     await db.execute(sql.raw(`create table kept_storage_copy_text (
       id int primary key, label text, payload bytea, numbers int[], document jsonb, at timestamptz, ratio float8, amount numeric)`));
     try {
       await db.execute(sql.raw(String.raw`insert into kept_storage_copy_text values
-        (1, E'tab\there\nnew line\rreturn back\\slash \b\f\x0b \x01 é 雪', '\x00ff5c09'::bytea, '{1,NULL,3}',
+        (1, E'tab\there\nnew line\rreturn back\\slash \b\f\x0b \x01 é 雪 ソn', '\x00ff5c09'::bytea, '{1,NULL,3}',
          '{"a": "b\\tc", "n": [1, 2]}', '2026-12-21 04:00:00.123456+00', 0.1, 12345.678900),
         (2, NULL, NULL, NULL, NULL, NULL, 'NaN', NULL),
         (3, '', '\x'::bytea, '{}', '[]', '-infinity', -0.000001, -1)`));
+      const sjis = new URL(database.connectionString);
+      sjis.searchParams.set("client_encoding", "SJIS");
       const { backupFile } = await runDatabaseBackup({
-        connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        connectionString: sjis.toString(), backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
         backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
       });
       const archive = gunzipSync(await readFile(backupFile));
@@ -1467,6 +1473,100 @@ describe("what is kept while connection content deletion is off, and its limit, 
       }
     } finally {
       await db.execute(sql.raw("drop table if exists kept_storage_copy_text"));
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it("fails a COPY backup whose session closes while a table's cursor waits, and keeps no archive", async () => {
+    // verification holds more rows than one cursor batch, each of 200 KiB, so the backup is still writing the first
+    // batch to its file when the connection's close arrives. The backup reaches the database through a relay in this
+    // test. When the database has sent that batch and suspended the cursor, the relay passes the batch on and closes
+    // the connection, as a dropped one would be closed. The backup must not take the batch for the whole table: it must
+    // fail, naming the rows it read, leave no file and call no check before pruning.
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-cursor-drop-"));
+    const ids = Array.from({ length: 101 }, () => randomUUID());
+    const value = "v".repeat(200 * 1024);
+    for (const id of ids) {
+      await db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
+        values (${id}, 'kept-storage-cursor-drop', ${value}, now() + interval '1 hour', now(), now())`);
+    }
+    const target = new URL(database.connectionString);
+    // The rows' query names its columns; the row count's does not.
+    const cursorQuery = /SELECT "[^\0]*FROM (ONLY )?"public"\."verification"/;
+    const portalSuspended = Buffer.from([0x73, 0, 0, 0, 4]);
+    const sockets = new Set<Socket>();
+    let dropped = false;
+    const relay = createNetServer((client) => {
+      sockets.add(client);
+      const upstream = createConnection({ host: target.hostname, port: Number(target.port) });
+      sockets.add(upstream);
+      let sent = Buffer.alloc(0);
+      let watching = false;
+      client.on("data", (chunk: Buffer) => {
+        if (!dropped && !watching) {
+          sent = Buffer.concat([sent, chunk]).subarray(-4096);
+          if (cursorQuery.test(sent.toString("latin1"))) watching = true;
+        }
+        upstream.write(chunk);
+      });
+      let received = Buffer.alloc(0);
+      upstream.on("data", (chunk: Buffer) => {
+        if (!watching || dropped) { client.write(chunk); return; }
+        received = Buffer.concat([received, chunk]).subarray(-16);
+        if (!received.includes(portalSuspended)) { client.write(chunk); return; }
+        dropped = true;
+        client.end(chunk, () => { client.destroy(); upstream.destroy(); });
+      });
+      const close = () => { client.destroy(); upstream.destroy(); };
+      client.on("error", close).on("close", close);
+      upstream.on("error", close).on("close", () => { if (!dropped) close(); });
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = new URL(database.connectionString);
+    relayed.hostname = "127.0.0.1";
+    relayed.port = String((relay.address() as AddressInfo).port);
+    let verified = 0;
+    try {
+      let failure: unknown = null;
+      try {
+        await runDatabaseBackup({
+          connectionString: relayed.toString(), backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+          backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
+          verifyBeforePrune: async () => { verified += 1; },
+        });
+      } catch (error) {
+        failure = error;
+      }
+      expect(dropped, "the relay closed the session after verification's first batch").toBe(true);
+      expect(String(failure), "the backup failed at verification's rows").toMatch(/read \d+ of \d+ rows of public\.verification/);
+      expect(verified, "no archive reached the check before pruning").toBe(0);
+      expect(await readdir(backupDir), "no archive or partial file is left").toEqual([]);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => relay.close(() => resolve()));
+      await db.execute(sql`delete from verification where identifier = 'kept-storage-cursor-drop'`);
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it("writes no row of an excluded inheriting table through its parent's COPY section", async () => {
+    // A fixture parent table has one inheriting table, which holds the only row; the backup excludes the inheriting
+    // table. COPY TO reads the named table alone, so the archive must not hold that row anywhere.
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-only-"));
+    const marker = `inherited-${randomUUID()}`;
+    await db.execute(sql.raw("create table kept_storage_copy_parent (label text)"));
+    try {
+      await db.execute(sql.raw("create table kept_storage_copy_child () inherits (kept_storage_copy_parent)"));
+      await db.execute(sql`insert into kept_storage_copy_child (label) values (${marker})`);
+      const { backupFile } = await runDatabaseBackup({
+        connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes", "kept_storage_copy_child"],
+      });
+      const archive = gunzipSync(await readFile(backupFile)).toString("utf8");
+      expect(archive.includes(marker), "the excluded table's row is in the archive").toBe(false);
+    } finally {
+      await db.execute(sql.raw("drop table if exists kept_storage_copy_child"));
+      await db.execute(sql.raw("drop table if exists kept_storage_copy_parent"));
       await rm(backupDir, { recursive: true, force: true });
     }
   }, 180_000);
