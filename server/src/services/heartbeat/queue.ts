@@ -5462,9 +5462,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
-          // Fork: an agent comment can arrive before the refusal commits but
-          // reach admission afterwards. Mention-only wakes already exit above.
-          if (opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
+          // Fork: recheck late comments, not confirmations or answers sharing
+          // the issue_commented reason. Mention-only wakes already exit above.
+          if (payload?.mutation === "comment" && opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
               [reason, enrichedContextSnapshot.wakeReason].some(value => value === "issue_commented" || value === "issue_reopened_via_comment") &&
               await policyRefusalBlocksAgentComment(tx, issue)) {
             return { kind: "skipped" as const };

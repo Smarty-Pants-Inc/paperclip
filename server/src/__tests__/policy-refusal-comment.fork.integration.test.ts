@@ -47,15 +47,15 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
     return { t, issue, held, person, patch, sender, actorRun, key, app, url, notes, wakes };
   }
 
-  realProcessIt.each(["request_confirmation", "ask_user_questions"] as const)(
-    "delivers an agent's resolution of %s while ordinary agent comments are held", async kind => {
+  realProcessIt.each(["confirmation", "question", "question then release"])(
+    "admits the agent's interaction while ordinary comments are held: %s", async scenario => {
       const { t, issue, held, sender, actorRun, key, app, url, wakes } = await heldTask("peer");
       const { db, companyId, issueId, agentId } = t;
-      const question = kind === "ask_user_questions";
+      const question = scenario !== "confirmation";
       const card = await issueThreadInteractionService(db).create({ id: issueId, companyId }, question ? {
-        kind, continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?",
+        kind: "ask_user_questions", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?",
           selectionMode: "single", required: true, options: [{ id: "current", label: "Current" }, { id: "all", label: "All" }] }] },
-      } : { kind, continuationPolicy: "wake_assignee_on_accept", payload: { version: 1, prompt: "Use the current report?" } }, { agentId });
+      } : { kind: "request_confirmation", continuationPolicy: "wake_assignee_on_accept", payload: { version: 1, prompt: "Use the current report?" } }, { agentId });
       expect(card.effectiveResolverPolicy).toBe("anyone");
       const status = question ? "answered" : "accepted";
       closeProcessRunAdmission();
@@ -74,11 +74,21 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
           expect.soft(delivery?.lastErrorCode).not.toBe("question_response_wake_skipped");
           expect.soft(delivery).toMatchObject({ status: "fallback_queued", targetRunId: receipts[0]?.runId });
         }
+        if (scenario === "question then release") {
+          await issueService(db).update(issueId, { status: "in_progress", actorUserId: t.owner });
+        }
       } finally { resetProcessRunAdmissionForTests(); }
       const runs = await t.drain();
       expect(runs).toHaveLength(3);
-      expect(runs[2]).toMatchObject({ status: "succeeded", wakeupRequestId: (await wakes())[0]?.id, contextSnapshot: { interactionId: card.id } });
-      expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+      expect(runs[2]).toMatchObject({ wakeupRequestId: (await wakes())[0]?.id, contextSnapshot: { interactionId: card.id } });
+      if (scenario === "question") {
+        // Dispatch still requires an answer to own the block; this question did not.
+        expect(runs[2]).toMatchObject({ status: "cancelled", errorCode: "issue_not_in_progress" });
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      } else {
+        expect(runs[2]?.status).toBe("succeeded");
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+      }
     }, 60_000);
 
   realProcessIt.each(["assignee", "peer", "assignee resume", "peer resume", "PATCH resume", "PATCH peer", "PATCH peer resume", "person", "person resume"])(
