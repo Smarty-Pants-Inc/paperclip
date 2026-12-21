@@ -21395,7 +21395,11 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         // Fork: later tries archive a stable copy instead of the live state file.
         const consistentState = attempt > 1;
         const stateExclude = consistentState ? "--exclude=./runner-state.json " : "";
-        const copyState = consistentState ? `cp -p '${escapedState}' '${escapedStateCopy}'; ` : "";
+        // Fork: a copy taken while the file is rewritten in place is no consistent copy; it reads as source_changed.
+        const copyState = consistentState
+          ? `cp -p '${escapedState}' '${escapedStateCopy}'; cmp -s '${escapedState}' '${escapedStateCopy}' || `
+            + `{ echo 'tar: ./runner-state.json: file changed as we read it' >&2; exit 1; }; `
+          : "";
         const restoreState = consistentState ? `cp -p '${escapedStateCopy}' '${escapedSnapshot}/runner-state.json'; ` : "";
         const cleanupState = consistentState ? ` '${escapedStateCopy}'` : "";
         const result = await input.runner.execute({
