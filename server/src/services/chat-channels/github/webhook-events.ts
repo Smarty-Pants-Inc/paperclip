@@ -5,6 +5,7 @@ import { notifyChatDeliveryWork } from "../../chat-work-notifications.js";
 import { parseMarkdown } from "chat";
 import { githubPublicAttachmentsFromMessage } from "../../chat-github-attachments.js";
 import { githubReviewCheckService } from "../../chat-github-checks.js";
+import { claimGitHubReviewRequest, githubReviewSweepDelivery } from "./review-sweep.js";
 import { githubAutomaticReviewEvent, githubAutomaticIssueEvent, githubAutomaticAdmission, githubPreviousAssessment, githubExplicitMentionEvent } from "../../chat-github-events.js";
 import { githubReviewPrompt, githubHeadIsOutsideRepository, GITHUB_CONFIGURED_SKILL_GUIDANCE } from "../../chat-github-review-policy.js";
 import { createHash } from "node:crypto";
@@ -40,6 +41,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       bot_tools_disabled: "This bot's GitHub tools are disabled.",
       fork_head: "The pull request's head is in another repository. Paperclip starts no work for it, so its code never reaches an agent's box.",
       head_already_assessed: "This commit already has an assessment, so marking the pull request ready starts no second review. Mention the bot to request a new one.",
+      review_in_progress: "A review of this commit, started again by the review sweep, is already queued or running, so this event starts no second one.",
     };
     await db.transaction(async (tx) => {
       const current = await runtimeCallbackEndpoint(tx, endpoint.id, runtimeContext, ["verifying", "active"]);
@@ -146,6 +148,13 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
       return false;
     }
     const admission = await githubAutomaticAdmission(db, endpoint, event);
+    // One review request per head across deliveries and the review sweep: while
+    // the other path's request for this head is live, its review and check stand.
+    if (admission?.allowed && !await claimGitHubReviewRequest(db, endpoint, event)) {
+      if (!githubReviewSweepDelivery(event.deliveryId))
+        await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "review_in_progress", runtimeContext);
+      return false;
+    }
     if (admission) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, admission.allowed, admission.reason);
     if (!admission?.allowed) {
       await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", admission?.reason, runtimeContext);

@@ -350,9 +350,21 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
     // An endpoint manager may still lack access to individual private tasks.
     let visibleIds: Set<string> | undefined;
     if (managementContext?.actor.type === "agent") {
+      // A sweep line names a pull request and its head: it follows the conversation
+      // of the review request it made, and with none it shows to no agent.
+      const sweepConversations = githubReviewSweeps.length ? new Map((await db.select({
+        deliveryId: sql<string>`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId'`,
+        conversationId: chatDeliveries.conversationId,
+      }).from(chatDeliveries).where(and(
+        eq(chatDeliveries.companyId, managementContext.resource.companyId), eq(chatDeliveries.endpointId, endpointId),
+        inArray(sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId'`,
+          githubReviewSweeps.map(row => row.providerActionId)),
+      ))).flatMap(row => row.conversationId ? [[row.deliveryId, row.conversationId] as const] : [])) : new Map<string, string>();
       const activityRows = [
         ...deliveries, ...publications, ...slashActions, ...providerEffects,
         ...githubIngressFailures, ...slackSessionActions, ...githubRecoveries.map(row => row.action),
+        ...githubReviewSweeps.flatMap(row => sweepConversations.has(row.providerActionId)
+          ? [{ id: row.id, conversationId: sweepConversations.get(row.providerActionId)! }] : []),
       ];
       // Each source is page-bounded above. Endpoint history does not contribute
       // authorization work unless a conversation appears in these candidates.
@@ -377,7 +389,6 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
       const visible = (row: { id: string; conversationId: string | null }) => !row.conversationId || visibleConversations.has(row.conversationId);
       visibleIds = new Set(activityRows.filter(visible).map(row => row.id));
       githubRecoveryScans.forEach(row => visibleIds!.add(row.id));
-      githubReviewSweeps.forEach(row => visibleIds!.add(row.id));
     }
     const rows = [
       ...deliveries.map((row) => {
@@ -605,7 +616,7 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
           status: row.result?.started === true ? "started" : row.result ? "not_started" : "pending",
           summary: "Paperclip Review started again by the review sweep",
           detail: `${payload.reason === "run_ended" ? `The review of ${target} ended with no assessment, and nothing was running it again.`
-            : `No review had started for ${target}.`} The review sweep started it again on the path a pushed commit takes (attempt ${String(payload.attempt)} of ${GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS}).${row.result?.started === false ? " It did not start: admission refused it or the connection was not ready." : ""}`,
+            : `No review had started for ${target}.`} The review sweep started it again on the path a pushed commit takes (attempt ${String(payload.attempt)} of ${GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS}).${row.result?.started === false ? " It did not start: admission refused it, a review of the head was already on its way, or the connection was not ready." : ""}`,
           createdAt: row.createdAt.toISOString(),
           replayable: false,
           resolutionActions: [],

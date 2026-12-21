@@ -1,7 +1,8 @@
-import { and, asc, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   chatActions,
+  chatDeliveries,
   chatEndpointResources,
   chatEndpoints,
   chatGitHubConfigurations,
@@ -17,7 +18,7 @@ import { effectiveGitHubReviewPolicy } from "../../chat-github-review-policy.js"
 import type { createDeliveryWorkCoordinator } from "../../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../../delivery-work-notifications.js";
 import { FINISHED_RUN_STATUSES } from "./response-run-state.js";
-import type { EndpointRow } from "../runtime-types.js";
+import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
 
 /** One line in the endpoint's activity per review the sweep starts again. */
 export const GITHUB_REVIEW_SWEEP_KIND = "github_review_sweep";
@@ -27,18 +28,25 @@ export const GITHUB_REVIEW_SWEEP_INTERVAL_MS = 5 * 60_000;
 /**
  * The least time an admitted head with no review waits before the sweep starts
  * one. The sweep starts it on its first visit to the head after that, which a
- * list read over several periods or a full start window can make later. Also
- * the least time between two attempts.
+ * list read over several periods or the endpoint's start limit can make later.
+ * Also the least time between two attempts.
  */
 export const GITHUB_REVIEW_SWEEP_GRACE_MS = 15 * 60_000;
 export const GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS = 3;
 /**
- * Reviews the sweep starts per endpoint in one window of five minutes, over every
- * server sharing the database; the rest wait for the next window.
+ * Reviews the sweep starts per endpoint in any five minutes of database time,
+ * over every server sharing the database; the rest wait until fewer were
+ * started in the five minutes before.
  */
 export const GITHUB_REVIEW_SWEEP_MAX_STARTS = 10;
-/** One start slot of an endpoint's window. Its row is reserved with the attempt's claim. */
-export const GITHUB_REVIEW_SWEEP_SLOT_KIND = "github_review_sweep_slot";
+const GITHUB_REVIEW_SWEEP_CAP_WINDOW = "5 minutes";
+/**
+ * One line per review request on the automatic path, from a delivery or from
+ * the sweep. A request is skipped while the other path has a live request for
+ * the same head, so the two never ask for two reviews of one head.
+ */
+export const GITHUB_REVIEW_REQUEST_KIND = "github_review_request";
+const SWEEP_DELIVERY_PREFIX = "review-sweep:";
 /** Pages of open pull requests one tick reads per repository; the next tick goes on from there. */
 const MAX_PAGES = 10;
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
@@ -60,6 +68,104 @@ type Start = (endpoint: EndpointRow, event: GitHubReviewEventContext) => Promise
 class GitHubReviewSweepWindowFull extends Error {}
 
 export const githubReviewSweepDisabled = () => process.env[GITHUB_REVIEW_SWEEP_DISABLED_ENV] === "true";
+
+/** A run of the task that is live or queued, or a wake or retry the task still waits on. */
+async function taskBusy(db: DbOrTransaction, companyId: string, issueId: string) {
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, [...LIVE_RUN_STATUSES]),
+    or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+  )).limit(1);
+  if (run) return true;
+  const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, [...PENDING_WAKE_STATUSES]),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+  )).limit(1);
+  if (wake) return true;
+  const [action] = await db.select({ id: chatActions.id }).from(chatActions).where(and(
+    eq(chatActions.companyId, companyId), inArray(chatActions.kind, ["inbound_wakeup", "failed_run_retry"]),
+    inArray(chatActions.status, ["issued", "processing"]), sql`${chatActions.payload}->>'issueId' = ${issueId}`,
+  )).limit(1);
+  return Boolean(action);
+}
+
+/** The review's own run, or the task's first run after the review was admitted, has ended. */
+async function reviewRunEnded(db: DbOrTransaction, review: typeof chatGitHubReviews.$inferSelect) {
+  const [run] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, review.companyId),
+    review.runId ? eq(heartbeatRuns.id, review.runId) : and(
+      or(eq(heartbeatRuns.issueId, review.issueId), eq(heartbeatRuns.nativeIssueId, review.issueId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${review.issueId}`),
+      sql`${heartbeatRuns.createdAt} >= ${review.createdAt.toISOString()}::timestamptz`),
+  )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  return Boolean(run && (FINISHED_RUN_STATUSES as readonly string[]).includes(run.status));
+}
+
+/** Whether a delivery id is one of the sweep's attempts. */
+export const githubReviewSweepDelivery = (deliveryId: string) => deliveryId.startsWith(SWEEP_DELIVERY_PREFIX);
+
+/**
+ * A request still owns its head: it has no assessment, and its review is
+ * still to run, running or waited on; or it was made less than the grace
+ * period ago and its delivery has not yet made a review nor ended without one.
+ */
+async function reviewRequestLive(db: DbOrTransaction, endpoint: EndpointRow,
+  request: { payload: Record<string, unknown>; fresh: boolean }) {
+  const deliveryId = String(request.payload.deliveryId);
+  const reviews = await db.select().from(chatGitHubReviews).where(and(
+    eq(chatGitHubReviews.companyId, endpoint.companyId), eq(chatGitHubReviews.endpointId, endpoint.id),
+    sql`${chatGitHubReviews.event}->>'deliveryId' = ${deliveryId}`,
+  )).orderBy(asc(chatGitHubReviews.createdAt), asc(chatGitHubReviews.id));
+  if (reviews.some(review => review.assessment)) return false;
+  const latest = reviews.at(-1);
+  if (latest) return !await reviewRunEnded(db, latest) || await taskBusy(db, endpoint.companyId, latest.issueId);
+  const [delivery] = await db.select({ state: chatDeliveries.state }).from(chatDeliveries).where(and(
+    eq(chatDeliveries.companyId, endpoint.companyId), eq(chatDeliveries.endpointId, endpoint.id),
+    sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${deliveryId}`,
+  )).limit(1);
+  if (delivery && ["filtered", "failed"].includes(delivery.state)) return false;
+  return request.fresh;
+}
+
+/** The requests for this head from the other path: deliveries for a sweep attempt, the sweep for a delivery. */
+async function otherPathRequestLive(db: DbOrTransaction, endpoint: EndpointRow, event: GitHubReviewEventContext) {
+  const requests = await db.select({ payload: chatActions.payload,
+    // Made within the grace period, by database time.
+    fresh: sql<boolean>`${chatActions.createdAt} > clock_timestamp() - ${`${GITHUB_REVIEW_SWEEP_GRACE_MS} milliseconds`}::interval`,
+  }).from(chatActions).where(and(
+    eq(chatActions.companyId, endpoint.companyId), eq(chatActions.endpointId, endpoint.id),
+    eq(chatActions.kind, GITHUB_REVIEW_REQUEST_KIND),
+    sql`${chatActions.payload}->>'repositoryId' = ${event.repositoryId}`,
+    sql`${chatActions.payload}->>'pullNumber' = ${String(event.pullNumber)}`,
+    sql`${chatActions.payload}->>'headSha' = ${event.headSha}`,
+    sql`(${chatActions.payload}->>'sweep')::boolean is distinct from ${githubReviewSweepDelivery(event.deliveryId)}`,
+  )).orderBy(desc(chatActions.createdAt)).limit(GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS + 10);
+  for (const request of requests) if (await reviewRequestLive(db, endpoint, request)) return true;
+  return false;
+}
+
+/**
+ * Takes the head for an admitted review request on the automatic path, the
+ * one a `pull_request` delivery and the sweep share. False, with nothing
+ * recorded, when the other path holds a live request for the same head: a
+ * delivery staged or redelivered while the sweep's review runs, or a sweep
+ * attempt while a delivery's review is on its way. One lock per head makes
+ * the check and the record one step across servers.
+ */
+export async function claimGitHubReviewRequest(db: Db, endpoint: EndpointRow, event: GitHubReviewEventContext) {
+  return db.transaction(async tx => {
+    const head = `github-review-request:${endpoint.id}:${event.repositoryId}:${event.pullNumber}:${event.headSha}`;
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${head}, 0))`);
+    if (await otherPathRequestLive(tx, endpoint, event)) return false;
+    await tx.insert(chatActions).values({
+      companyId: endpoint.companyId, endpointId: endpoint.id, kind: GITHUB_REVIEW_REQUEST_KIND,
+      providerActionId: `github-review-request:${event.deliveryId}`, status: "processed",
+      payload: { repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha,
+        deliveryId: event.deliveryId, sweep: githubReviewSweepDelivery(event.deliveryId) },
+    }).onConflictDoNothing();
+    return true;
+  });
+}
 
 /**
  * A review starts only from a `pull_request` delivery. When a delivery is
@@ -125,42 +231,10 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     return times.length ? Math.min(...times) : null;
   }
 
-  /** A run of the task that is live or queued, or a wake or retry the task still waits on. */
-  async function taskBusy(companyId: string, issueId: string) {
-    const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.status, [...LIVE_RUN_STATUSES]),
-      or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
-    )).limit(1);
-    if (run) return true;
-    const [wake] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, companyId), inArray(agentWakeupRequests.status, [...PENDING_WAKE_STATUSES]),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-    )).limit(1);
-    if (wake) return true;
-    const [action] = await db.select({ id: chatActions.id }).from(chatActions).where(and(
-      eq(chatActions.companyId, companyId), inArray(chatActions.kind, ["inbound_wakeup", "failed_run_retry"]),
-      inArray(chatActions.status, ["issued", "processing"]), sql`${chatActions.payload}->>'issueId' = ${issueId}`,
-    )).limit(1);
-    return Boolean(action);
-  }
-
-  /** The review's own run, or the task's first run after the review was admitted, has ended. */
-  async function reviewRunEnded(review: typeof chatGitHubReviews.$inferSelect) {
-    const [run] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.companyId, review.companyId),
-      review.runId ? eq(heartbeatRuns.id, review.runId) : and(
-        or(eq(heartbeatRuns.issueId, review.issueId), eq(heartbeatRuns.nativeIssueId, review.issueId),
-          sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${review.issueId}`),
-        sql`${heartbeatRuns.createdAt} >= ${review.createdAt.toISOString()}::timestamptz`),
-    )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-    return Boolean(run && (FINISHED_RUN_STATUSES as readonly string[]).includes(run.status));
-  }
-
   /** What the sweep does with one admitted head: why it starts a review, or nothing. */
   async function decide(endpoint: EndpointRow, event: GitHubReviewEventContext, now: number) {
     if (await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha)) return null;
-    const prefix = `review-sweep:${event.repositoryId}:${event.pullNumber}:${event.headSha}:`;
+    const prefix = `${SWEEP_DELIVERY_PREFIX}${event.repositoryId}:${event.pullNumber}:${event.headSha}:`;
     const attempts = await db.select({ payload: chatActions.payload, createdAt: chatActions.createdAt }).from(chatActions).where(and(
       eq(chatActions.endpointId, endpoint.id), eq(chatActions.companyId, endpoint.companyId),
       inArray(chatActions.providerActionId, Array.from({ length: GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS }, (_, n) => `${prefix}${n + 1}`)),
@@ -177,9 +251,11 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     )).orderBy(asc(chatGitHubReviews.createdAt), asc(chatGitHubReviews.id));
     if (reviews.some(review => review.assessment)) return null;
     for (const issueId of new Set(reviews.map(review => review.issueId)))
-      if (await taskBusy(endpoint.companyId, issueId)) return null;
+      if (await taskBusy(db, endpoint.companyId, issueId)) return null;
+    // A delivery's review request for this head is still on its way.
+    if (await otherPathRequestLive(db, endpoint, { ...event, deliveryId: prefix })) return null;
     const latest = reviews.at(-1);
-    if (latest && await reviewRunEnded(latest)) return { reason: "run_ended" as const, attempt: attempts.length + 1, prefix };
+    if (latest && await reviewRunEnded(db, latest)) return { reason: "run_ended" as const, attempt: attempts.length + 1, prefix };
     const key = `${endpoint.id}:${prefix}`;
     const seen = firstSeen.get(key) ?? Math.min(now, await firstDeliveryAt(endpoint, event) ?? now);
     firstSeen.set(key, seen);
@@ -188,27 +264,29 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
   }
 
   /**
-   * The attempt's claim and one start slot of the endpoint's window, in one
-   * transaction. Null when another tick or server holds the attempt; throws
-   * GitHubReviewSweepWindowFull, keeping no claim, when every slot is taken.
+   * The attempt's claim, in one transaction with the endpoint's start count:
+   * the claims of the five minutes of database time before this one, read
+   * when the claim is made. Null when another tick or server holds the
+   * attempt; throws GitHubReviewSweepWindowFull, keeping no claim, when the
+   * endpoint already started GITHUB_REVIEW_SWEEP_MAX_STARTS in that time.
    */
-  async function claimAttempt(endpoint: EndpointRow, event: GitHubReviewEventContext, payload: Record<string, unknown>, now: number) {
-    const window = Math.floor(now / GITHUB_REVIEW_SWEEP_INTERVAL_MS);
+  async function claimAttempt(endpoint: EndpointRow, event: GitHubReviewEventContext, payload: Record<string, unknown>) {
     return db.transaction(async tx => {
+      // One claim at a time per endpoint, so the count and the claim are one step across servers.
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`github-review-sweep:${endpoint.id}`}, 0))`);
       const [claim] = await tx.insert(chatActions).values({
         companyId: endpoint.companyId, endpointId: endpoint.id, kind: GITHUB_REVIEW_SWEEP_KIND,
         providerActionId: event.deliveryId, status: "processed", payload,
-      }).onConflictDoNothing().returning({ id: chatActions.id });
+        createdAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()`,
+      }).onConflictDoNothing().returning({ id: chatActions.id, createdAt: chatActions.createdAt });
       if (!claim) return null;
-      for (let slot = 1; slot <= GITHUB_REVIEW_SWEEP_MAX_STARTS; slot++) {
-        const [taken] = await tx.insert(chatActions).values({
-          companyId: endpoint.companyId, endpointId: endpoint.id, kind: GITHUB_REVIEW_SWEEP_SLOT_KIND,
-          providerActionId: `review-sweep-slot:${window}:${slot}`, status: "processed",
-          payload: { window, slot, attempt: event.deliveryId },
-        }).onConflictDoNothing().returning({ id: chatActions.id });
-        if (taken) return claim;
-      }
-      throw new GitHubReviewSweepWindowFull();
+      const [recent] = await tx.select({ count: sql<number>`count(*)::int` }).from(chatActions).where(and(
+        eq(chatActions.companyId, endpoint.companyId), eq(chatActions.endpointId, endpoint.id),
+        eq(chatActions.kind, GITHUB_REVIEW_SWEEP_KIND), ne(chatActions.id, claim.id),
+        sql`${chatActions.createdAt} > ${claim.createdAt.toISOString()}::timestamptz - ${GITHUB_REVIEW_SWEEP_CAP_WINDOW}::interval`,
+      ));
+      if ((recent?.count ?? 0) >= GITHUB_REVIEW_SWEEP_MAX_STARTS) throw new GitHubReviewSweepWindowFull();
+      return claim;
     });
   }
 
@@ -241,9 +319,9 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
       try {
         claim = await claimAttempt(endpoint, event, { repositoryId, repository: event.repository,
           pullNumber: event.pullNumber, headSha: event.headSha, attempt: decision.attempt, reason: decision.reason,
-          sweptAt: now }, now);
+          sweptAt: now });
       } catch (error) {
-        // The endpoint's window is full: the rest waits for the next window.
+        // The endpoint started its most in the last five minutes: the rest waits.
         if (error instanceof GitHubReviewSweepWindowFull) return { started, windowFull: true };
         throw error;
       }
@@ -262,8 +340,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
   }
 
   /** One period: every enabled repository of every GitHub endpoint whose review tools are on. */
-  async function tick(now = Date.now(), canRun: () => boolean = () => true) {
-    if (githubReviewSweepDisabled()) return { started: 0 };
+  async function sweep(now: number, canRun: () => boolean) {
     const endpoints = await db.select({ endpoint: chatEndpoints, configuration: chatGitHubConfigurations.configuration })
       .from(chatEndpoints).innerJoin(chatGitHubConfigurations, and(
         eq(chatGitHubConfigurations.endpointId, chatEndpoints.id),
@@ -279,14 +356,14 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
         eq(chatEndpointResources.enabled, true), eq(chatEndpointResources.availability, "available"),
       ));
       for (const resource of resources) {
-        if (!canRun()) return { started };
+        if (!canRun()) return { started, endpoints: endpoints.length };
         const repositoryId = String(resource.metadata?.providerRepositoryId ?? "");
         if (!/^[1-9][0-9]*$/.test(repositoryId)) continue;
         if (effectiveGitHubReviewPolicy(configuration, repositoryId).invocation === "mentions_only") continue;
         try {
           const swept = await sweepRepository(endpoint, resource, repositoryId, now, canRun, failures);
           started += swept.started;
-          // This endpoint's window is full: its other repositories wait for the next window.
+          // This endpoint started its most in the last five minutes: its other repositories wait too.
           if (swept.windowFull) break;
         } catch (error) {
           failures.push(error);
@@ -294,22 +371,53 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
       }
     }
     if (failures.length) throw new AggregateError(failures, `GitHub review sweep could not read ${failures.length} repositories`);
-    return { started };
+    return { started, endpoints: endpoints.length };
   }
 
+  async function tick(now = Date.now(), canRun: () => boolean = () => true) {
+    if (githubReviewSweepDisabled()) return { started: 0 };
+    return { started: (await sweep(now, canRun)).started };
+  }
+
+  /** Whether any GitHub endpoint with a review configuration could be swept. */
+  async function anyEndpoint() {
+    const [row] = await db.select({ id: chatEndpoints.id }).from(chatEndpoints).innerJoin(chatGitHubConfigurations, and(
+      eq(chatGitHubConfigurations.endpointId, chatEndpoints.id),
+      eq(chatGitHubConfigurations.companyId, chatEndpoints.companyId),
+    )).where(and(eq(chatEndpoints.provider, "github"), inArray(chatEndpoints.status, ["active", "verifying"]),
+      isNotNull(chatEndpoints.botExternalId))).limit(1);
+    return Boolean(row);
+  }
+
+  /**
+   * Periods run only while a GitHub endpoint exists. The first run reads
+   * whether one does, and a GitHub endpoint's configuration change, on any
+   * server, makes the next run read it again. With none, the sweep sets no
+   * timer and reads nothing, so a server with no GitHub channel stays quiet.
+   */
   function register(coordinator: ReturnType<typeof createDeliveryWorkCoordinator>, canRun: () => boolean) {
-    // The first period starts one interval after startup, like every later one.
-    let nextAt = Date.now() + GITHUB_REVIEW_SWEEP_INTERVAL_MS;
+    let armed: boolean | null = null;
+    let recheck = false;
+    let nextAt: number | null = null;
     return coordinator.register(DELIVERY_QUEUES.chatGitHubReviewSweep, {
       retryMs: GITHUB_REVIEW_SWEEP_INTERVAL_MS,
       pausePassiveMaintenance: true,
+      onSettled: () => { recheck = true; },
       run: async (signal) => {
-        if (githubReviewSweepDisabled() || Date.now() < nextAt) return;
+        if (githubReviewSweepDisabled()) return;
+        if (armed === null || recheck) {
+          recheck = false;
+          armed = await anyEndpoint();
+          // The first period starts one interval after the sweep finds an endpoint, like every later one.
+          nextAt = armed ? nextAt ?? Date.now() + GITHUB_REVIEW_SWEEP_INTERVAL_MS : null;
+        }
+        if (!armed || nextAt === null || Date.now() < nextAt) return;
         nextAt = Date.now() + GITHUB_REVIEW_SWEEP_INTERVAL_MS;
-        await tick(Date.now(), () => canRun() && !signal.aborted);
+        const swept = await sweep(Date.now(), () => canRun() && !signal.aborted);
+        if (!swept.endpoints) { armed = false; nextAt = null; }
       },
       hasPending: async () => false,
-      nextRunAt: () => githubReviewSweepDisabled() ? null : nextAt,
+      nextRunAt: () => githubReviewSweepDisabled() || !armed ? null : nextAt,
     });
   }
 

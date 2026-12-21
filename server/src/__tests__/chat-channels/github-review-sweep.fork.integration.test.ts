@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatGitHubReviews, heartbeatRuns } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatGitHubReviews, chatMessageLinks, heartbeatRuns } from "@paperclipai/db";
 import type { ChatChannelService } from "../../services/chat-channels.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
@@ -197,6 +197,108 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       .map(n => [`review-sweep:97531:83:${head}:${n}`, "run_ended"]));
   });
 
+  /** A pull request delivery skipped because the sweep's review of its head is on its way. */
+  const inProgressSkips = (endpointId: string) => db.select().from(chatDeliveries).where(and(eq(chatDeliveries.endpointId, endpointId),
+    sql`${chatDeliveries.normalizedEvent}->'filtering'->>'reason' = 'review_in_progress'`));
+
+  it("asks for no second review when a delivery for the head comes after the sweep started one", async () => {
+    const f = await fixture();
+    const head = "1".repeat(40);
+    const value = pull(85, head);
+    f.setOpen([value]);
+    const t0 = Date.now();
+    expect(await f.sweep(t0)).toEqual({ started: 0 });
+    expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 1 });
+    await expect.poll(async () => (await f.reviewsOf(85, head)).length, { timeout: 10_000 }).toBe(1);
+    await f.queuedWake();
+    // The delivery GitHub sends late, or sends again, while the sweep's review is still queued.
+    await f.deliver("synchronize", value);
+    await expect.poll(async () => (await inProgressSkips(f.endpoint.id)).length, { timeout: 10_000 }).toBe(1);
+    expect(await f.reviewsOf(85, head)).toHaveLength(1);
+    expect((await f.checkActionsOf(head)).map(row => (row.payload.event as { deliveryId: string }).deliveryId)).toEqual([`review-sweep:97531:85:${head}:1`]);
+  });
+
+  it("asks for one review when a delivery and the sweep reach the same head at once", async () => {
+    const f = await fixture();
+    const head = "2".repeat(40);
+    const value = pull(86, head);
+    f.setOpen([value]);
+    const t0 = Date.now();
+    expect(await f.sweep(t0)).toEqual({ started: 0 });
+    const [, swept] = await Promise.all([f.deliver("synchronize", value), f.sweep(t0 + GRACE_MS)]);
+    await expect.poll(async () => (await f.reviewsOf(86, head)).length, { timeout: 10_000 }).toBeGreaterThan(0);
+    // Whichever came second stood down: the sweep started nothing, or the delivery was skipped.
+    if (swept.started) await expect.poll(async () => (await inProgressSkips(f.endpoint.id)).length, { timeout: 10_000 }).toBe(1);
+    await f.queuedWake();
+    expect(await f.reviewsOf(86, head)).toHaveLength(1);
+    expect(await f.checkActionsOf(head)).toHaveLength(1);
+    // The next tick leaves the head alone too.
+    expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 0 });
+    expect(await f.reviewsOf(86, head)).toHaveLength(1);
+  });
+
+  it("binds the check of a review started again to the new run, and ends it with that review's assessment", async () => {
+    const f = await fixture();
+    const head = "3".repeat(40);
+    const value = pull(87, head);
+    f.setOpen([value]);
+    await f.deliver("synchronize", value);
+    await expect.poll(async () => (await f.reviewsOf(87, head)).length, { timeout: 10_000 }).toBe(1);
+    await f.queuedWake();
+    const [first] = await f.reviewsOf(87, head);
+    const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+    const checks = githubReviewCheckService(db, f.providerFetch);
+    /** Runs every check that is due now, as its worker does when a run's state changes. */
+    const publish = async () => {
+      await db.update(chatActions).set({ result: sql`${chatActions.result} - 'retryAt'` }).where(and(
+        eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"), eq(chatActions.status, "received")));
+      await checks.processPending();
+      return f.checkWrites.at(-1)?.output as { title?: string } | undefined;
+    };
+    /** The run the agent starts from a review's own request comment. */
+    const runFrom = async (review: typeof first, status: "running" | "failed") => {
+      const [link] = await db.select().from(chatMessageLinks).where(eq(chatMessageLinks.deliveryId, review!.deliveryId));
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: endpoint!.assignedAgentId,
+        status, contextSnapshot: { issueId: review!.issueId, wakeCommentId: link!.commentId },
+        startedAt: new Date(), ...(status === "failed" ? { finishedAt: new Date() } : {}) }).returning();
+      await db.update(agentWakeupRequests).set({ status: "completed", runId: run!.id, finishedAt: new Date() }).where(and(
+        eq(agentWakeupRequests.companyId, f.companyId),
+        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"])));
+      return run!;
+    };
+    await expect.poll(publish, { timeout: 10_000 }).toMatchObject({ title: "Queued for agent" });
+    // The first review's run ends with no assessment. Its check has not yet run again when the sweep starts the review again.
+    const failed = await runFrom(first, "failed");
+
+    const t0 = Date.now();
+    expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 1 });
+    await expect.poll(async () => (await f.reviewsOf(87, head)).length, { timeout: 10_000 }).toBe(2);
+    await f.queuedWake();
+    const [retried] = (await f.reviewsOf(87, head)).filter(row => row.id !== first!.id);
+    expect(retried!.event).toMatchObject({ deliveryId: `review-sweep:97531:87:${head}:1` });
+    // The head's check reports the new attempt, queued, not the first run's result, and binds no run to it yet.
+    expect(await publish()).toMatchObject({ title: "Queued for agent" });
+    expect(f.checkWrites.map(write => (write.output as { title: string }).title)).not.toContain("Review execution did not complete");
+    expect((await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.id, retried!.id)))[0]!.runId).toBeNull();
+    const running = await runFrom(retried, "running");
+    await expect.poll(publish, { timeout: 10_000 }).toMatchObject({ title: "Agent is reviewing this commit" });
+    expect((await db.select().from(chatGitHubReviews).where(eq(chatGitHubReviews.id, retried!.id)))[0]!.runId).toBe(running.id);
+    expect(running.id).not.toBe(failed.id);
+
+    // The retried review's assessment owns the head's check from here, and no older check writes over it.
+    const writes = f.checkWrites.length;
+    await db.update(chatGitHubReviews).set({ state: "completed", assessment: { reviewedCommit: head, score: 4, complete: true,
+      summary: "Reviewed", rationale: "Reviewed", findings: [], coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] } } as never })
+      .where(eq(chatGitHubReviews.id, retried!.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, running.id));
+    await publish();
+    expect(f.checkWrites).toHaveLength(writes);
+    const settled = (await f.checkActionsOf(head)).sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+    expect(settled.map(row => [(row.payload.event as { deliveryId: string }).deliveryId, row.status])).toEqual([
+      [first!.event.deliveryId, "processed"], [retried!.event.deliveryId, "processed"]]);
+    expect(settled[1]!.result).toMatchObject({ code: "assessment_owns_check", reviewId: retried!.id });
+  });
+
   it("does nothing for a head that is already assessed", async () => {
     // A review of PR 418 assessed through the reviewer's own tools.
     const f = await reviews.toolReplyFixture("github:paperclipai/paperclip:418", true);
@@ -229,7 +331,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     expect(await sweepLines()).toHaveLength(0);
   });
 
-  it("starts at most ten reviews per endpoint in a window, over two servers sharing the database", async () => {
+  it("starts at most ten reviews per endpoint in any five minutes of database time, over two servers sharing the database", async () => {
     const f = await fixture();
     // A second server: its own chat service on the same database.
     const other = h.createService(new FakeChatSdkRuntime(), f.providerFetch).service;
@@ -245,8 +347,14 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       .filter(rows => rows.length).length, { timeout: 20_000 }).toBe(10);
     expect(await f.sweepLines()).toHaveLength(10);
 
-    // The next window starts the other two, and no head gets a second review.
-    const next = await Promise.all([f.sweep(t0 + GRACE_MS + 5 * 60_000), other.processGitHubReviewSweep(t0 + GRACE_MS + 5 * 60_000)]);
+    // Five minutes on by the servers' clocks, but seconds by the database's: the ten
+    // starts are still inside the last five minutes, so nothing more starts.
+    const soon = await Promise.all([f.sweep(t0 + GRACE_MS + 5 * 60_000), other.processGitHubReviewSweep(t0 + GRACE_MS + 5 * 60_000)]);
+    expect(soon[0].started + soon[1].started).toBe(0);
+    // Five minutes of database time later the other two start, and no head gets a second review.
+    await db.update(chatActions).set({ createdAt: sql`${chatActions.createdAt} - interval '5 minutes'` })
+      .where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_sweep")));
+    const next = await Promise.all([f.sweep(t0 + GRACE_MS + 10 * 60_000), other.processGitHubReviewSweep(t0 + GRACE_MS + 10 * 60_000)]);
     expect(next[0].started + next[1].started).toBe(2);
     await expect.poll(async () => (await Promise.all(heads.map((head, i) => f.reviewsOf(100 + i, head))))
       .map(rows => rows.length), { timeout: 20_000 }).toEqual(heads.map(() => 1));
