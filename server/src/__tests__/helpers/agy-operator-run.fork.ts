@@ -5,13 +5,13 @@
 // account database here, so the harness runs only on a disposable hosted CI machine, and there it uses that
 // machine's own account and home. Under that home it writes only ~/.gemini (the two credits-off settings; the
 // stand-in adds its launch log) and refuses if ~/.gemini already exists. Everything else, the server stack's HOME
-// included, is in its own temporary directory. It removes both when it closes. Anywhere else it refuses. The
-// worker (agy-operator-run.fork.test-worker.ts) runs the real server stack and one wake of the agent; the caller
-// reads the run back through the board's HTTP routes.
+// and the copy of Node it runs on included, is in its own temporary directory. It removes both when it closes.
+// Anywhere else it refuses. The worker (agy-operator-run.fork.test-worker.ts) runs the real server stack and one
+// wake of the agent; the caller reads the run back through the board's HTTP routes.
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
@@ -80,6 +80,8 @@ export interface AgyOperatorRun {
   home: string;
   /** The stand-in agy's installed path, in the harness's own temporary directory. */
   agyPath: string;
+  /** Each launch artifact the Runner checks, as `stat -c '%a %n'` prints it: the Node it was given, then the sidecar. */
+  launchArtifacts: string[];
   /** Everything the server stack wrote to stderr, the Runner's and sidecar's output included. */
   stderr(): string;
   /** Everything the server stack wrote to stdout (its logs). */
@@ -114,6 +116,23 @@ function ensureRunnerSidecarBundle() {
   const built = spawnSync(process.execPath, [join(runnerPackage, "scripts/build-verified-provider-entrypoints.mjs")],
     { cwd: runnerPackage, stdio: "inherit", timeout: 300_000 });
   if (built.status !== 0) throw new Error("The Runner's provider entrypoints did not build");
+}
+
+/**
+ * The Runner refuses a group- or world-writable launch artifact, and a local launch must use the Node that runs the
+ * server stack and the checkout's own sidecar bundle. A hosted machine's tool cache or umask can leave either
+ * writable by others. So the stack runs on a copy of Node that only the harness owns, mode 0555, as a provider pack
+ * install leaves it, and the sidecar bundle loses its group and other write bits where it is.
+ */
+async function prepareLaunchArtifacts(root: string) {
+  const node = join(root, "node");
+  await copyFile(process.execPath, node);
+  await chmod(node, 0o555);
+  const sidecar = join(runnerPackage, "dist/cli/acpx-runtime-sidecar.cjs");
+  const mode = (await stat(sidecar)).mode & 0o7777;
+  if (mode & 0o022) await chmod(sidecar, mode & ~0o022);
+  const modes = await Promise.all([node, sidecar].map(async path => `${((await stat(path)).mode & 0o7777).toString(8)} ${path}`));
+  return { node, launchArtifacts: modes };
 }
 
 /** Starts one operator-managed agy run with the given stand-in, and resolves once the run has finished. */
@@ -155,12 +174,13 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
     await mkdir(stackHome, { mode: 0o700 });
     const agyPath = join(bin, options.executableName ?? "agy");
     await writeFile(agyPath, standInAgy(), { mode: 0o500 });
+    const { node, launchArtifacts } = await prepareLaunchArtifacts(root);
 
     database = await startEmbeddedPostgresTestDatabase("agy-operator-run-");
     const operatorKey = randomBytes(32);
     const input: AgyOperatorRunWorkerInput = { root, osUser: username, home, agyPath, connectionString: database.connectionString,
       operatorKey: operatorKey.toString("hex") };
-    const started = spawn(process.execPath, ["--import", createRequire(import.meta.url).resolve("tsx"),
+    const started = spawn(node, ["--import", createRequire(import.meta.url).resolve("tsx"),
       resolve(import.meta.dirname, "agy-operator-run.fork.test-worker.ts")],
     { cwd: resolve(import.meta.dirname, "../../.."), env: { ...stackEnvironment(), HOME: stackHome, PAPERCLIP_AGY_OPERATOR_RUN: JSON.stringify(input) },
       stdio: ["pipe", "pipe", "pipe"] });
@@ -181,7 +201,7 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
     const baseUrl = result.baseUrl as string;
     return {
       baseUrl, companyId: result.companyId as string, agentId: result.agentId as string, runId: result.runId as string,
-      status: result.status as string, errorCode: result.errorCode as string | null, home, agyPath,
+      status: result.status as string, errorCode: result.errorCode as string | null, home, agyPath, launchArtifacts,
       stderr: () => stderr,
       stdout: () => stdout,
       async get(path: string) {

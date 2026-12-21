@@ -43,8 +43,9 @@ async function acpLaunches(run: AgyOperatorRun) {
 
 /**
  * One line of the run's own state, for a failure message: the run's outcome, the stored event types and
- * diagnostic codes, which kinds of start the stand-in saw (argument words only, no paths) and the agy refusal codes
- * the stack printed. It holds no secret and no account path.
+ * diagnostic codes, which kinds of start the stand-in saw (argument words only, no paths), the agy refusal codes
+ * the stack printed and the modes of the launch artifacts the Runner checks. It holds no secret, and the account
+ * home is shown as ~.
  */
 async function runState(run: AgyOperatorRun, events: unknown) {
   const stored = (Array.isArray(events) ? events : []) as StoredRunEvent[];
@@ -59,7 +60,8 @@ async function runState(run: AgyOperatorRun, events: unknown) {
     .filter(code => code !== "AGY_OPERATOR_RUN" && code !== "AGY_CLI_DISABLE_AUTO_UPDATE");
   return `run state: ${JSON.stringify({ status: run.status, errorCode: run.errorCode,
     error: typeof error === "string" ? error.split(run.home).join("~").slice(0, 300) : null,
-    eventTypes, diagnostics, standInStarts: starts, refusals })}`;
+    eventTypes, diagnostics, standInStarts: starts, refusals,
+    launchArtifacts: run.launchArtifacts.map(line => line.split(run.home).join("~")) })}`;
 }
 
 /** The run's events and log over HTTP, both answered and not empty. */
