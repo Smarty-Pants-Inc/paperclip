@@ -24,7 +24,7 @@ import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwns
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
-import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision } from "../fresh-continuation-fallback.js";
+import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, retryCanAdoptSavedInput } from "../fresh-continuation-fallback.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
@@ -4286,8 +4286,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect;
-      newerOwnerCommentId?: string }) {
+    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
     const wakeRequestedAt = new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -5244,6 +5243,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 // Carry provenance, not a second delivery or an exact-run retry.
                 if (origin) enrichedContextSnapshot.originIdentityContextId = origin.identityContextId;
               }
+              if (lockedIssue && !retry.modelCorrection && !await retryCanAdoptSavedInput(tx as unknown as Db, lockedIssue, agentId)) {
+                await tx.update(agentWakeupRequests).set({ status: "failed", error: "saved_session_unverified",
+                  finishedAt: new Date(), updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, pending.id),
+                  eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+                return { kind: "skipped" as const };
+              }
               modelCorrection = retry.modelCorrection;
               if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
               if (retry.boardMessageOrigin) {
@@ -5279,8 +5284,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // The oldest-first chat callback can deliver the same receipt as
             // the resolved-hold sweep, without a queuedCommentRequestId.
             if (lockedIssue && pending.requestedByActorType === "user" && wakeCommentId) {
-              const session = await savedInputSessionDecision(tx as unknown as Db, lockedIssue, agentId, pending.payload, "admission",
-                pending.requestedByActorId === lockedIssue.conversationUserId ? admission?.newerOwnerCommentId : undefined);
+              const session = await savedInputSessionDecision(tx as unknown as Db, lockedIssue, agentId, pending.payload, "admission", pending.id);
               if (session === "wait") return { kind: "deferred" as const };
               afterSessionHandback = session === "fresh";
             }
@@ -7379,9 +7383,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   reason: wake.reason ?? undefined, payload: wake.payload ?? undefined, contextSnapshot: context,
                   requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
                   allowRunCoalescing: false, idempotencyKey: wake.idempotencyKey ?? undefined,
-                }, wake.id, wake.payload?.interactionOrigin, {
-                  newerOwnerCommentId: opts.requestedByActorId === wake.requestedByActorId ? wakeCommentId ?? undefined : undefined,
-                });
+                }, wake.id, wake.payload?.interactionOrigin);
               }
             } catch (err) {
               logger.warn({ err, requestId: wake.id, issueId }, "oldest saved person message could not resume");
