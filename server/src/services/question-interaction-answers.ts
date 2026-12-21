@@ -1,3 +1,4 @@
+// Fork: the stored-only closed stamp for switched-off custom answers.
 import { DISABLED_CUSTOM_ANSWER_STORAGE_STAMP, type AskUserQuestionsAnswer, type AskUserQuestionsPayload, type IssueThreadInteraction, type PaperclipQuestionSetPayload } from "@paperclipai/shared";
 import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isAppQuestionCardKey } from "./mcp-elicitation.js";
@@ -5,6 +6,7 @@ import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
 export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
   if (payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:")) return payload;
+  // Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key. The stamp never leaves the server.
   const { disabledCustomAnswerStamp, ...basePayload } = payload;
   const closedQuestionIds = new Set(
     disabledCustomAnswerStamp?.stamp === DISABLED_CUSTOM_ANSWER_STORAGE_STAMP
@@ -25,6 +27,7 @@ export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, i
         : question.allowOther !== false;
       return { ...question, allowOther };
     }),
+    // Fork: the review read is built from the payload without the stamp.
     ...(basePayload.questionSet ? { questionSet: {
       ...basePayload.questionSet,
       questions: basePayload.questionSet.questions.map(question => {
@@ -49,6 +52,7 @@ function parserQuestionSets(questionSet: PaperclipQuestionSetPayload, storageQue
     ...questionSet,
     questions: questionSet.questions.map((question) => {
       const storage = storageQuestions.find((entry) => entry.id === question.id);
+      // Fork: a legacy question with no allowOther key stays open; only allowOther: false closes it.
       if (question.answerMode !== "text" && !question.customAnswer && storage !== undefined
         && (storage.allowOther !== false || storage.options.some((option) => option.freeText))) {
         return { ...question, customAnswer: { enabled: true as const } };

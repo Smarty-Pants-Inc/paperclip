@@ -51,9 +51,11 @@ export function questionSetToAskUserQuestionsPayload(
 }
 
 
+// Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key.
 export const DISABLED_CUSTOM_ANSWER_STORAGE_STAMP =
   "paperclip.ask_user_questions.v1.disabled-custom-answer" as const;
 
+// Fork: drop customAnswer {enabled: false} for the previous build, write allowOther: false and the stamp for those questions only; a caller's stamp is kept only when it matches.
 /**
  * Normalize a question interaction payload before it is stored. `enabled: false`
  * has the same meaning as an omitted custom answer, and older builds only read
