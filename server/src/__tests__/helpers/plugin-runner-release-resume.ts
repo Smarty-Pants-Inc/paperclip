@@ -370,7 +370,7 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
       expect(await heartbeatService(db).prepareIdleWarmNativeSessionsForSleep({ canRetire: () => true }))
         .toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });
       expect(stops).toBe(0); expect(handle!.isExitConfirmed?.()).toBe(false);
-      if (adopted) {
+      if (adopted && !scenario) {
         if (restart) {
           expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 1, busy: 0, failed: 0, failures: [] });
           expect(await closeIdleWarmNativeSessionsForRestart()).toEqual({ closed: 0, busy: 0, failed: 0, failures: [] });

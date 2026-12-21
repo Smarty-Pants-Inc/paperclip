@@ -21,8 +21,8 @@ const reader = `
 `;
 const idleTimeoutMs = 15 * 60_000;
 
-registerPluginRunnerReleaseResumeSuite("cached", {
-  label: "hands a released %s Runner over without waiting for the %s owner's timeout",
+registerPluginRunnerReleaseResumeSuite("adopted", {
+  label: "hands a released %s Runner over for an %s turn without waiting for the owner's timeout",
   idleTimeoutMs,
   async afterRelease({ db, companyId, runId }) {
     const read = async () => {
@@ -55,7 +55,7 @@ registerPluginRunnerReleaseResumeSuite("cached", {
       warmOwnerHandoverHint({ companyId, runId, controllerBootId: owner.controllerBootId! })));
     await vi.waitFor(async () => expect(warmSessionOwnerClosed(await read())).toBe(true), { timeout: 10_000 });
     expect(await waiting()).toEqual([false, false]);
-    // The existing fixture then executes the next turn, asserting the same
-    // Runner PID and provider thread, one launch and two accepted turns.
+    // The existing fixture then checks adoption and a further cached turn:
+    // same Runner PID and provider thread, one launch and three accepted turns.
   },
 });
