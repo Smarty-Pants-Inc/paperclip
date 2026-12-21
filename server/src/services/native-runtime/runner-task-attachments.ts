@@ -1,10 +1,17 @@
 import { createHash } from "node:crypto";
 import { and, asc, eq, gt } from "drizzle-orm";
-import { assets, issueAttachments, type Db } from "@paperclipai/db";
+import { assets, issueAttachments, issues, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { getStorageService } from "../../storage/index.js";
 import type { StorageService } from "../../storage/types.js";
 import { logActivity } from "../activity-log.js";
+import {
+  attachmentContentWithheldFromReader,
+  attachmentTrustView,
+  buildSourceTrustReader,
+  REDACT_READER,
+  type SourceTrustReader,
+} from "../source-trust.js";
 
 const MAX_READ_BYTES = 16 * 1024 * 1024;
 const PAGE_BYTES = 12000;
@@ -65,17 +72,45 @@ export class TaskAttachmentReadCache {
 
 type Binding = { companyId: string; issueId: string; agentId: string; runId: string };
 const columns = { attachmentId: issueAttachments.id, assetId: assets.id, sourceCommentId: issueAttachments.issueCommentId,
-  filename: assets.originalFilename, contentType: assets.contentType, byteSize: assets.byteSize, sha256: assets.sha256 };
+  filename: assets.originalFilename, contentType: assets.contentType, byteSize: assets.byteSize, sha256: assets.sha256,
+  sourceTrust: issueAttachments.sourceTrust };
 function scope(binding: Binding) {
   return and(eq(issueAttachments.companyId, binding.companyId), eq(issueAttachments.issueId, binding.issueId));
 }
+async function sourceTrustReaderForBinding(db: Db, binding: Binding): Promise<SourceTrustReader> {
+  const [issue] = await db.select({
+    id: issues.id,
+    companyId: issues.companyId,
+    projectId: issues.projectId,
+    executionPolicy: issues.executionPolicy,
+  }).from(issues).where(and(eq(issues.id, binding.issueId), eq(issues.companyId, binding.companyId))).limit(1);
+  if (!issue) return REDACT_READER;
+  return buildSourceTrustReader({
+    db,
+    issue,
+    actor: {
+      actorType: "agent",
+      actorId: binding.agentId,
+      agentId: binding.agentId,
+      runId: binding.runId,
+    },
+  });
+}
 export async function listTaskAttachments(db: Db, binding: Binding, after?: string) {
-  const rows = await db.select(columns).from(issueAttachments)
-    .innerJoin(assets, and(eq(assets.id, issueAttachments.assetId), eq(assets.companyId, binding.companyId)))
-    .where(and(scope(binding), after ? gt(issueAttachments.id, after) : undefined)).orderBy(asc(issueAttachments.id)).limit(51);
+  const [rows, reader] = await Promise.all([
+    db.select(columns).from(issueAttachments)
+      .innerJoin(assets, and(eq(assets.id, issueAttachments.assetId), eq(assets.companyId, binding.companyId)))
+      .where(and(scope(binding), after ? gt(issueAttachments.id, after) : undefined)).orderBy(asc(issueAttachments.id)).limit(51),
+    sourceTrustReaderForBinding(db, binding),
+  ]);
   const page = rows.slice(0, 50);
-  return { attachments: page.map(row => ({ ...row, readable: row.byteSize <= MAX_READ_BYTES })),
-    nextAfter: rows.length > 50 ? page.at(-1)!.attachmentId : null, maximumReadBytes: MAX_READ_BYTES };
+  return { attachments: page.map(row => {
+    const withheld = attachmentContentWithheldFromReader(row.sourceTrust, reader);
+    return {
+      ...attachmentTrustView(row, reader),
+      readable: row.byteSize <= MAX_READ_BYTES && !withheld,
+    };
+  }), nextAfter: rows.length > 50 ? page.at(-1)!.attachmentId : null, maximumReadBytes: MAX_READ_BYTES };
 }
 async function source(db: Db, binding: Binding, attachmentId: string) {
   const [row] = await db.select({ ...columns, objectKey: assets.objectKey }).from(issueAttachments)
@@ -122,6 +157,10 @@ export async function readTaskAttachment(input: {
   const args = TASK_ATTACHMENT_SCHEMAS.read_task_attachment.parse(input.arguments);
   await input.authorize();
   const file = await source(input.db, input.binding, args.attachmentId);
+  const sourceTrustReader = await sourceTrustReaderForBinding(input.db, input.binding);
+  if (attachmentContentWithheldFromReader(file.sourceTrust, sourceTrustReader)) {
+    throw new Error("runner_attachment_quarantined");
+  }
   if (args.expectedSha256 && args.expectedSha256 !== file.sha256.toLowerCase()) throw new Error("runner_attachment_changed");
   if (args.offset > file.byteSize) throw new Error("runner_attachment_offset_invalid");
   const signature = JSON.stringify([file.objectKey, file.sha256, file.byteSize, file.contentType]);

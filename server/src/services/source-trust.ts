@@ -88,6 +88,36 @@ export function sanitizeQuarantinedCommentForHigherTrust<
   return redactComment(comment);
 }
 
+export const LOW_TRUST_ATTACHMENT_QUARANTINED_CODE = "low_trust_attachment_quarantined";
+
+export type SourceTrustAttachmentShape = {
+  sourceTrust?: SourceTrustMetadata | null;
+};
+
+/** Whether an attachment's bytes must be withheld from this reader. */
+export function attachmentContentWithheldFromReader(
+  sourceTrust: SourceTrustMetadata | null | undefined,
+  reader: SourceTrustReader,
+): boolean {
+  return !reader.allowsRaw && isLowTrustQuarantined(sourceTrust);
+}
+
+/**
+ * Adds the quarantine marker to attachment metadata. A reader that may not see
+ * quarantined low-trust output still sees the metadata row and marker, but
+ * never the attachment content.
+ */
+export function attachmentTrustView<T extends SourceTrustAttachmentShape>(
+  attachment: T,
+  reader: SourceTrustReader,
+): T & { quarantined: boolean; contentTrust?: "quarantined" } {
+  const quarantined = isLowTrustQuarantined(attachment.sourceTrust);
+  if (!quarantined) return { ...attachment, quarantined: false };
+  return reader.allowsRaw
+    ? { ...attachment, quarantined: true }
+    : { ...attachment, quarantined: true, contentTrust: "quarantined" };
+}
+
 export type SourceTrustReaderMode = "raw" | "redact";
 
 export interface SourceTrustReader {
@@ -188,7 +218,12 @@ export function buildPromotedSourceTrust(input: {
 
 export type ActorSourceTrustResolution =
   | { kind: "standard"; sourceTrust: null }
-  | { kind: "low_trust_review"; sourceTrust: SourceTrustMetadata }
+  | {
+      kind: "low_trust_review";
+      sourceTrust: SourceTrustMetadata;
+      /** True when the actor's own agent or run policy establishes low trust, not only the issue or project. */
+      actorPositiveLowTrust: boolean;
+    }
   | { kind: "unverified_run"; sourceTrust: SourceTrustMetadata };
 
 export async function resolveActorSourceTrustStateForIssue(input: {
@@ -281,6 +316,16 @@ async function resolveActorSourceTrustState(
   if (resolution.kind !== "low_trust_review") {
     return { kind: "standard", sourceTrust: null };
   }
+  const actorOnlyResolution = resolveCoreTrustPreset({
+    companyId: input.issue.companyId,
+    agent,
+    run: run
+      ? {
+          companyId: run.companyId,
+          executionPolicy: runExecutionPolicy,
+        }
+      : null,
+  });
   return {
     kind: "low_trust_review",
     sourceTrust: buildLowTrustSourceTrust({
@@ -288,6 +333,7 @@ async function resolveActorSourceTrustState(
       runId: input.actor.runId,
       agentId: input.actor.agentId,
     }),
+    actorPositiveLowTrust: actorOnlyResolution.kind === "low_trust_review",
   };
 }
 
@@ -306,5 +352,5 @@ export async function isPositivelyLowTrustReaderForIssue(input: {
   actor: SourceTrustActor;
 }): Promise<boolean> {
   const resolved = await resolveActorSourceTrustStateForIssue(input);
-  return resolved.kind === "low_trust_review";
+  return resolved.kind === "low_trust_review" && resolved.actorPositiveLowTrust;
 }

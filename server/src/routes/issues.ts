@@ -454,9 +454,11 @@ import {
 import { buildExecutionWorkspaceAdapterConfig, parseProjectExecutionWorkspacePolicy, parseIssueExecutionWorkspaceSettings } from "../services/execution-workspace-policy.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import {
+  attachmentContentWithheldFromReader,
   buildPromotedSourceTrust,
   buildSourceTrustReader,
   isLowTrustQuarantined,
+  LOW_TRUST_ATTACHMENT_QUARANTINED_CODE,
   redactQuarantinedBodyForHigherTrust,
   resolveActorSourceTrustForIssue,
   sanitizeQuarantinedCommentForHigherTrust,
@@ -9053,7 +9055,7 @@ export function issueRoutes(
       req.actor.type === "agent"
         ? issueThreadInteractionService(db).listForIssue(issue.id, issue, { withholdHeldAnswers: true })
         : issueThreadInteractionService(db).listForIssue(issue.id, issue),
-      svc.listAttachments(issue.id).then((rows) => rows.map(withContentPath)),
+      svc.listAttachments(issue.id, sourceTrustReader).then((rows) => rows.map(withContentPath)),
       presencePromise,
     ]);
     return {
@@ -10271,7 +10273,7 @@ export function issueRoutes(
         .listReviewAttention(issue.companyId, [issue])
         .then((map) => map.get(issue.id) ?? null),
       svc.getCurrentScheduledRetry(issue.id),
-      svc.listAttachments(issue.id),
+      svc.listAttachments(issue.id, commentReader),
       documentsSvc.getIssueDocumentByKey(
         issue.id,
         ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
@@ -22673,7 +22675,8 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const attachments = await svc.listAttachments(issueId);
+    const sourceTrustReader = await sourceTrustReaderForRequest(req, issue);
+    const attachments = await svc.listAttachments(issueId, sourceTrustReader);
     res.json(attachments.map(withContentPath));
   });
 
@@ -22747,6 +22750,7 @@ export function issueRoutes(
       }
 
       const actor = getActorInfo(req);
+      const sourceTrust = await sourceTrustForActorWrite(issue, actor);
       const stored = await storage.putFile({
         companyId,
         namespace: `issues/${issueId}`,
@@ -22770,6 +22774,7 @@ export function issueRoutes(
           createdByAgentId: actor.agentId,
           createdByUserId: actor.actorType === "user" ? actor.actorId : null,
           createdByRunId: actor.runId,
+          sourceTrust,
         });
       } catch (err) {
         // A known 4xx means the registration transaction definitely rejected
@@ -22851,6 +22856,13 @@ export function issueRoutes(
       return;
     }
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const sourceTrustReader = await sourceTrustReaderForRequest(req, issue);
+    if (attachmentContentWithheldFromReader(attachment.sourceTrust, sourceTrustReader)) {
+      throw forbidden(
+        "Low-trust quarantined attachment content is withheld from this actor",
+        { code: LOW_TRUST_ATTACHMENT_QUARANTINED_CODE },
+      );
+    }
 
     const contentLength = attachment.byteSize;
     const range = parseAttachmentRangeHeader(

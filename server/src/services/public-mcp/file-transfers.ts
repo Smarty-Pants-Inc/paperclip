@@ -9,6 +9,7 @@ import { logger } from "../../middleware/logger.js";
 import type { StorageService } from "../../storage/types.js";
 import { authorizationService } from "../authorization.js";
 import { issueService } from "../issues.js";
+import { attachmentContentWithheldFromReader, buildSourceTrustReader } from "../source-trust.js";
 import { prepareExternalDeliverablePublication, readExternalDeliverablePublication } from "../native-runtime/external-deliverable-publication.js";
 import { logActivity } from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -77,7 +78,33 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
   async function attachmentAccess(p: McpPrincipal, id: string, queryDb?: Db, sessionId?: string) {
     const attachment = await (queryDb ? issueService(queryDb) : svc).getAttachmentById(id);
     if (!attachment || attachment.companyId !== p.grant.companyId) throw unavailable();
-    await taskAccess(p, attachment.issueId, false, queryDb, sessionId);
+    const issue = await taskAccess(p, attachment.issueId, false, queryDb, sessionId);
+    const issueId = typeof issue?.id === "string" ? issue.id : null;
+    const issueCompanyId = typeof issue?.companyId === "string" ? issue.companyId : null;
+    if (!issueId || !issueCompanyId) throw unavailable();
+    const reader = await buildSourceTrustReader({
+      db: queryDb ?? db,
+      issue: {
+        id: issueId,
+        companyId: issueCompanyId,
+        projectId: typeof issue.projectId === "string" ? issue.projectId : null,
+        executionPolicy: issue.executionPolicy,
+      },
+      actor: p.actor.type === "agent"
+        ? {
+            actorType: "agent",
+            actorId: p.actor.agentId ?? "",
+            agentId: p.actor.agentId ?? null,
+            runId: p.actor.runId ?? null,
+          }
+        : {
+            actorType: "user",
+            actorId: p.actor.userId ?? "",
+            agentId: null,
+            runId: null,
+          },
+    });
+    if (attachmentContentWithheldFromReader(attachment.sourceTrust, reader)) throw unavailable();
     return attachment;
   }
   // Each transfer service lives for the app lifetime. Advance this bounded

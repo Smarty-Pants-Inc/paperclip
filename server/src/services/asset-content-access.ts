@@ -4,6 +4,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { canActorReadHeartbeatRun } from "./heartbeat-run-privacy.js";
 import { canActorReadCase } from "./case-access.js";
+import { attachmentContentWithheldFromReader, buildSourceTrustReader, isLowTrustQuarantined } from "./source-trust.js";
 
 type Asset = Pick<typeof assets.$inferSelect, "id" | "companyId" | "objectKey" | "createdByAgentId" | "createdByUserId">;
 
@@ -45,7 +46,10 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
         || (Boolean(actor.userId) && actor.userId === run.responsibleUserId)));
     if (!owns || !run || !(await canActorReadHeartbeatRun(db, access, actor, run))) return false;
   }
-  const attachments = await db.select({ issueId: issueAttachments.issueId }).from(issueAttachments)
+  const attachments = await db.select({
+    issueId: issueAttachments.issueId,
+    sourceTrust: issueAttachments.sourceTrust,
+  }).from(issueAttachments)
     .where(and(eq(issueAttachments.assetId, asset.id), eq(issueAttachments.companyId, asset.companyId)));
   if (isDraft && !attachments.length && !(actor.type === "board"
     ? actor.source === "local_implicit" || actor.isInstanceAdmin || actor.userId === asset.createdByUserId
@@ -55,6 +59,27 @@ export async function canActorReadAssetContent(db: Db, actor: AuthorizationActor
     if (!(await access.decide({ actor, action: "issue:read", resource: {
       type: "issue", companyId: asset.companyId, issueId: attachment.issueId,
     } })).allowed) return false;
+    if (isLowTrustQuarantined(attachment.sourceTrust)) {
+      const [issue] = await db.select({
+        id: issues.id,
+        companyId: issues.companyId,
+        projectId: issues.projectId,
+        executionPolicy: issues.executionPolicy,
+      }).from(issues)
+        .where(and(eq(issues.id, attachment.issueId), eq(issues.companyId, asset.companyId))).limit(1);
+      if (!issue) return false;
+      const reader = await buildSourceTrustReader({
+        db,
+        issue,
+        actor: {
+          actorType: actor.type === "agent" ? "agent" : "user",
+          actorId: actor.type === "agent" ? (actor.agentId ?? "") : (actor.userId ?? ""),
+          agentId: actor.type === "agent" ? (actor.agentId ?? null) : null,
+          runId: actor.type === "agent" ? (actor.runId ?? null) : null,
+        },
+      });
+      if (attachmentContentWithheldFromReader(attachment.sourceTrust, reader)) return false;
+    }
   }
   const caseLinks = await db.select({ caseId: caseAttachments.caseId }).from(caseAttachments)
     .where(and(eq(caseAttachments.assetId, asset.id), eq(caseAttachments.companyId, asset.companyId)));

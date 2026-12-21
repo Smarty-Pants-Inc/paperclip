@@ -1,0 +1,1 @@
+ALTER TABLE "issue_attachments" ADD COLUMN "source_trust" jsonb;

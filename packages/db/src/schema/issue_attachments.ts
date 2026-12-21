@@ -1,4 +1,5 @@
-import { pgTable, uuid, timestamp, boolean, index, uniqueIndex } from "drizzle-orm/pg-core";
+import type { SourceTrustMetadata } from "@paperclipai/shared";
+import { pgTable, uuid, timestamp, boolean, index, uniqueIndex, jsonb } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { issues } from "./issues.js";
 import { assets } from "./assets.js";
@@ -20,6 +21,7 @@ export const issueAttachments = pgTable(
     // the task attachment picker, or the description editor). Comment-composer
     // uploads stay false until they are bound to their comment.
     issueLevel: boolean("issue_level").notNull().default(false),
+    sourceTrust: jsonb("source_trust").$type<SourceTrustMetadata | null>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

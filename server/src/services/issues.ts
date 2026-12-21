@@ -2,7 +2,7 @@ import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
+import type { IssueDisplayStatus, IssueInboxArchiveFilter, SourceTrustMetadata } from "@paperclipai/shared";
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
@@ -67,7 +67,7 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
-import { redactComment, resolveActorSourceTrustForIssue, type SourceTrustReader } from "./source-trust.js";
+import { attachmentTrustView, redactComment, resolveActorSourceTrustForIssue, SYSTEM_READER, type SourceTrustReader } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
@@ -15053,14 +15053,42 @@ export function issueService(db: Db) {
       createdByAgentId?: string | null;
       createdByUserId?: string | null;
       createdByRunId?: string | null;
+      sourceTrust?: SourceTrustMetadata | null;
     }) => {
       const maxChatAttachments = readLimitFromEnv("PAPERCLIP_MAX_CHAT_ATTACHMENTS", 20);
       const issue = await db
-        .select({ id: issues.id, companyId: issues.companyId, createdByUserId: issues.createdByUserId, responsibleUserId: issues.responsibleUserId })
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          projectId: issues.projectId,
+          executionPolicy: issues.executionPolicy,
+          createdByUserId: issues.createdByUserId,
+          responsibleUserId: issues.responsibleUserId,
+        })
         .from(issues)
         .where(eq(issues.id, input.issueId))
         .then((rows) => rows[0] ?? null);
       if (!issue) throw notFound("Issue not found");
+      const resolvedSourceTrust =
+        input.sourceTrust !== undefined
+          ? input.sourceTrust
+          : input.createdByAgentId
+            ? await resolveActorSourceTrustForIssue({
+                db,
+                issue: {
+                  id: issue.id,
+                  companyId: issue.companyId,
+                  projectId: issue.projectId,
+                  executionPolicy: issue.executionPolicy,
+                },
+                actor: {
+                  actorType: "agent",
+                  actorId: input.createdByAgentId,
+                  agentId: input.createdByAgentId,
+                  runId: input.createdByRunId ?? null,
+                },
+              })
+            : null;
 
       return db.transaction(async (tx) => {
         if (input.createdByAgentId && input.issueCommentId) {
@@ -15202,6 +15230,7 @@ export function issueService(db: Db) {
             issueCommentId: input.issueCommentId ?? null,
             issueLevel: input.issueLevel === true && !input.issueCommentId,
             originatingRunId: registeredRunId,
+            sourceTrust: resolvedSourceTrust ?? null,
           })
           .returning();
         const contentPath = `/api/attachments/${attachment.id}/content`;
@@ -15228,6 +15257,7 @@ export function issueService(db: Db) {
                   downloadPath: `${contentPath}?download=1`,
                   originalFilename: asset.originalFilename,
                 },
+                sourceTrust: resolvedSourceTrust ?? null,
                 createdByRunId: registeredRunId,
               })
               .returning({ id: issueWorkProducts.id })
@@ -15290,6 +15320,7 @@ export function issueService(db: Db) {
           originalFilename: asset.originalFilename,
           createdByAgentId: asset.createdByAgentId,
           createdByUserId: asset.createdByUserId,
+          sourceTrust: attachment.sourceTrust ?? null,
           createdAt: attachment.createdAt,
           updatedAt: attachment.updatedAt,
           artifactWorkProductId: artifactWorkProduct?.id ?? null,
@@ -15297,32 +15328,35 @@ export function issueService(db: Db) {
       });
     },
 
-    listAttachments: async (issueId: string) =>
-      db
-        .select({
-          id: issueAttachments.id,
-          companyId: issueAttachments.companyId,
-          issueId: issueAttachments.issueId,
-          issueCommentId: issueAttachments.issueCommentId,
-          originatingRunId: issueAttachments.originatingRunId,
-          assetId: issueAttachments.assetId,
-          provider: assets.provider,
-          objectKey: assets.objectKey,
-          contentType: assets.contentType,
-          byteSize: assets.byteSize,
-          sha256: assets.sha256,
-          originalFilename: assets.originalFilename,
-          createdByAgentId: assets.createdByAgentId,
-          createdByUserId: assets.createdByUserId,
-          createdAt: issueAttachments.createdAt,
-          updatedAt: issueAttachments.updatedAt,
-        })
-        .from(issueAttachments)
-        .innerJoin(assets, eq(issueAttachments.assetId, assets.id))
-        .where(eq(issueAttachments.issueId, issueId))
-        .orderBy(desc(issueAttachments.createdAt)),
+    listAttachments: async (issueId: string, reader: SourceTrustReader = SYSTEM_READER) =>
+      (
+        await db
+          .select({
+            id: issueAttachments.id,
+            companyId: issueAttachments.companyId,
+            issueId: issueAttachments.issueId,
+            issueCommentId: issueAttachments.issueCommentId,
+            originatingRunId: issueAttachments.originatingRunId,
+            assetId: issueAttachments.assetId,
+            provider: assets.provider,
+            objectKey: assets.objectKey,
+            contentType: assets.contentType,
+            byteSize: assets.byteSize,
+            sha256: assets.sha256,
+            originalFilename: assets.originalFilename,
+            createdByAgentId: assets.createdByAgentId,
+            createdByUserId: assets.createdByUserId,
+            sourceTrust: issueAttachments.sourceTrust,
+            createdAt: issueAttachments.createdAt,
+            updatedAt: issueAttachments.updatedAt,
+          })
+          .from(issueAttachments)
+          .innerJoin(assets, eq(issueAttachments.assetId, assets.id))
+          .where(eq(issueAttachments.issueId, issueId))
+          .orderBy(desc(issueAttachments.createdAt))
+      ).map((row) => attachmentTrustView(row, reader)),
 
-    getAttachmentById: async (id: string) =>
+    getAttachmentById: async (id: string, reader: SourceTrustReader = SYSTEM_READER) =>
       db
         .select({
           id: issueAttachments.id,
@@ -15339,13 +15373,14 @@ export function issueService(db: Db) {
           originalFilename: assets.originalFilename,
           createdByAgentId: assets.createdByAgentId,
           createdByUserId: assets.createdByUserId,
+          sourceTrust: issueAttachments.sourceTrust,
           createdAt: issueAttachments.createdAt,
           updatedAt: issueAttachments.updatedAt,
         })
         .from(issueAttachments)
         .innerJoin(assets, eq(issueAttachments.assetId, assets.id))
         .where(eq(issueAttachments.id, id))
-        .then((rows) => rows[0] ?? null),
+        .then((rows) => (rows[0] ? attachmentTrustView(rows[0], reader) : null)),
 
     removeAttachment: async (id: string, options?: { mcpCleanup?: McpAttachmentCleanup | null; actorAgentId?: string | null }) =>
       db.transaction(async (tx) => {
