@@ -39,7 +39,7 @@ export function asRepositoryError(error: unknown): unknown {
 
 export type RepositoryLockOptions = { waitMs?: number; onWait?: (message: string) => void | Promise<void> };
 
-type Shared = { ready: Promise<DatabaseSync>; users: number };
+type Shared = { setup: Promise<DatabaseSync>; ready: Promise<DatabaseSync>; users: number };
 type Hold = { entry: Shared; isOpen: boolean };
 type WantedAlone = { users: number; ended: Promise<void>; end: () => void };
 
@@ -84,13 +84,21 @@ async function withWaitingNotice<T>(options: RepositoryLockOptions, work: () => 
 
 const lockFile = (commonFolder: string) => findLockFile(commonFolder).catch((error: unknown) => { throw asRepositoryError(error); });
 
-async function open(file: string, begin: string, deadline: number): Promise<DatabaseSync> {
-  const startedAt = Date.now();
+async function connect(file: string): Promise<DatabaseSync> {
   let database: DatabaseSync | null = null;
   try {
     database = new DatabaseSync(file, { allowExtension: false });
     await fs.chmod(file, 0o600);
     database.exec("PRAGMA busy_timeout=0;");
+    return database;
+  } catch (error) {
+    database?.close();
+    throw asRepositoryError(error);
+  }
+}
+
+async function acquire(database: DatabaseSync, begin: string, deadline: number, startedAt: number): Promise<DatabaseSync> {
+  try {
     for (;;) {
       try {
         database.exec(begin);
@@ -105,9 +113,15 @@ async function open(file: string, begin: string, deadline: number): Promise<Data
       await new Promise((resolve) => setTimeout(resolve, Math.min(POLL_MS, Math.max(1, deadline - now))));
     }
   } catch (error) {
-    database?.close();
+    database.close();
     throw asRepositoryError(error);
   }
+}
+
+async function open(file: string, begin: string, deadline: number): Promise<DatabaseSync> {
+  const startedAt = Date.now();
+  const database = await connect(file);
+  return await acquire(database, begin, deadline, startedAt);
 }
 
 export async function endsInTime(work: Promise<unknown>, ms: number): Promise<boolean> {
@@ -140,17 +154,32 @@ async function joinShared(commonFolder: string, deadline: number): Promise<{ ent
     let entry = shared.get(commonFolder);
     const isOwner = !entry;
     if (!entry) {
-      entry = { users: 0, ready: lockFile(commonFolder).then((file) => open(file, "BEGIN; SELECT count(*) FROM sqlite_master;", deadline)) };
+      const setup = lockFile(commonFolder).then(connect);
+      setup.catch(() => {});
+      entry = { users: 0, setup, ready: setup.then((database) => acquire(database, "BEGIN; SELECT count(*) FROM sqlite_master;", deadline, Date.now())) };
       entry.ready.catch(() => {});
       shared.set(commonFolder, entry);
     }
     const current = entry;
     const leave = join(commonFolder, current);
     let failure: unknown = null;
-    if (await endsInTime(current.ready, deadline - Date.now()).catch((error: unknown) => {
-      failure = error;
-      return false;
-    })) return { entry: current, leave };
+    let isReady = false;
+    if (isOwner) {
+      isReady = await current.ready.then(() => true, (error: unknown) => {
+        failure = error;
+        return false;
+      });
+    } else {
+      const setupDone = await current.setup.then(() => true, (error: unknown) => {
+        failure = error;
+        return false;
+      });
+      if (setupDone) isReady = await endsInTime(current.ready, deadline - Date.now()).catch((error: unknown) => {
+        failure = error;
+        return false;
+      });
+    }
+    if (isReady) return { entry: current, leave };
     if (failure && shared.get(commonFolder) === current) shared.delete(commonFolder);
     leave();
     if (!failure) throw new RepositoryBusyError(Date.now() - startedAt);
