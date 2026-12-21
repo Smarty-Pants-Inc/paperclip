@@ -834,6 +834,40 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(outcomes).toEqual([refusal, refusal, true, refusal, refusal, true]);
   }, 180_000);
 
+  it("omits a result that fits the exchange but not the complete agent receipt", async () => {
+    await quietLink(1, a, w.localLinkA2);
+    const original = await configuration(a, w.adminA, w.sa2P);
+    // This model is 15,972 bytes in UTF-8. Counting characters would miss the overflow.
+    const model = "large-model-" + "é".repeat(7_980);
+    const save = (value: string | undefined) => request(a.origin).patch(`/api/agents/${w.sa2P}`).set(asPerson(w.adminA))
+      .send({ adapterConfig: { model: value } });
+    expect((await save(model)).status).toBe(200);
+    try {
+      const run = await personMessageRun(a, w.oa, w.saP, w.pA);
+      const input = { operation: "agent.model.read", idempotencyKey: "agent-reply-size" };
+      const first = await act(a, run, w.localLinkA, input);
+      expect(first.status).toBe(201);
+      const { actId } = first.body;
+      const rows = await receiptsOf(a, actId);
+      const received = rows.find((row) => row.direction === "inbound");
+      const sent = rows.find((row) => row.direction === "outbound");
+      expect(received?.projection).toMatchObject({ result: { model } });
+      expect(sent?.answerBytes).toBeLessThanOrEqual(16_384);
+      const get = await readAct(run, w.localLinkA, actId);
+      const repeat = await act(a, run, w.localLinkA, input);
+      expect([get.status, repeat.status]).toEqual([200, 200]);
+      for (const answer of [first, get, repeat]) {
+        expect(Buffer.byteLength(answer.text)).toBeLessThanOrEqual(16_384);
+        expect(answer.body).toMatchObject({ actId, state: "settled", status: 200, result: null, refusal: null,
+          projectionOmitted: true, replayed: answer !== first });
+      }
+      expect(sent?.projection).toEqual({ result: null, projectionOmitted: true });
+      expect(await auditRowsOf(a, actId)).toEqual([["act_received", "settled", 200], ["act_sent", "settled", 200]]);
+    } finally {
+      expect((await save(original.adapterConfig.model)).status).toBe(200);
+    }
+  }, 180_000);
+
   it("leaves B's act outcome_unknown when B stopped between the change and the settlement, and never applies it twice", async () => {
     await quietLink(12);
     const pat = await personMessageRun(a, w.oa, w.saP, w.pA);

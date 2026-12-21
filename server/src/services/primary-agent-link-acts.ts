@@ -22,6 +22,7 @@ import {
   PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS,
   PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_WINDOW_MS,
   PRIMARY_AGENT_LINK_ACTS_PER_HOUR,
+  PRIMARY_AGENT_LINK_EXCHANGE_MAX_ANSWER_BYTES,
   PRIMARY_AGENT_LINK_REFUSAL_CODES as CODES,
   PRIMARY_AGENT_LINK_STORED_BLOCKS,
   isUuidLike,
@@ -344,6 +345,8 @@ function receiptKey(row: Pick<ActRow, "id" | "companyId" | "linkId">) {
     eq(primaryAgentLinkActs.id, row.id));
 }
 
+const omittedProjection = { result: null, projectionOmitted: true } as const;
+
 function receiptOf(row: ActRow, replayed: boolean): PrimaryAgentLinkActReceipt {
   const projection = row.projection ?? null;
   const settled = row.state === "settled";
@@ -353,9 +356,25 @@ function receiptOf(row: ActRow, replayed: boolean): PrimaryAgentLinkActReceipt {
     result: settled && projection && "result" in projection ? redactedProjection(row.operation, projection.result) : null,
     refusal: settled && projection && "refusal" in projection ? refusalOf(projection.refusal) : null,
     projectionExpired: false,
-    projectionOmitted: settled && projection?.projectionOmitted === true,
+    ...(settled && projection?.projectionOmitted === true ? omittedProjection : {}),
     replayed,
   };
+}
+
+// The sender adds its link, state and other receipt fields to the result. Measure what the agent route actually sends.
+function exceedsReplyLimit(receipt: PrimaryAgentLinkActReceipt) {
+  return receipt.result !== null && Buffer.byteLength(JSON.stringify(receipt), "utf8") > PRIMARY_AGENT_LINK_EXCHANGE_MAX_ANSWER_BYTES;
+}
+
+async function agentReceipt(db: Db, row: ActRow, replayed: boolean) {
+  const receipt = receiptOf(row, replayed);
+  if (!exceedsReplyLimit(receipt)) return receipt;
+  // An earlier sender could keep a result that fit only the exchange. Align just its projection on first access;
+  // the settlement, audit, expiry and the receiving half's receipt all stand.
+  await db.update(primaryAgentLinkActs).set({ projection: omittedProjection }).where(and(
+    receiptKey(row), eq(primaryAgentLinkActs.direction, "outbound"), eq(primaryAgentLinkActs.state, "settled"),
+  ));
+  return { ...receipt, ...omittedProjection };
 }
 
 /** A receipt past its retention is expired, whether or not it was purged yet. */
@@ -440,13 +459,17 @@ function statusQueryDue(row: ActRow, now: Date) {
   return row.nextStatusAt ?? new Date(now.getTime() + PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS[step]!);
 }
 
-/** Settles a receipt (and its one audit row with it). A settled receipt never changes again. */
+/** Settles a receipt and its one audit row together. A settled outcome never changes again. */
 async function settle(tx: Db, row: ActRow, outcome: Settlement) {
   const now = new Date();
   // No client body is kept beyond the projection, and the projection is redacted before it is written.
-  const stored = outcome.state !== "settled" ? null : outcome.refusal ? { refusal: outcome.refusal }
-    : outcome.projectionOmitted ? { result: null, projectionOmitted: true }
+  let stored = outcome.state !== "settled" ? null : outcome.refusal ? { refusal: outcome.refusal }
+    : outcome.projectionOmitted ? omittedProjection
     : { result: redactedProjection(row.operation, outcome.projection) };
+  // Size the complete first reply (replayed: false is one byte longer) before writing the sender's result.
+  if (row.direction === "outbound" && outcome.projection && exceedsReplyLimit(receiptOf({
+    ...row, state: outcome.state, httpStatus: outcome.status, projection: stored,
+  }, false))) stored = omittedProjection;
   const [updated] = await tx.update(primaryAgentLinkActs).set({
     state: outcome.state, httpStatus: outcome.status, projection: stored as Record<string, unknown> | null,
     answerBytes: outcome.answerBytes, settledAt: outcome.state === "settled" ? now : null, updatedAt: now,
@@ -772,11 +795,11 @@ export async function sendPrimaryAgentLinkAct(
     }
   }
   const { row, link, action, created } = accepted;
-  if (action === "answer") return { receipt: receiptOf(row, true), created: false };
+  if (action === "answer") return { receipt: await agentReceipt(db, row, true), created: false };
   if (action === "status") {
     const settled = await queryStatus(db, row);
     if (settled.state === "outcome_unknown") scheduleStatusQueries(db, settled);
-    return { receipt: receiptOf(settled, true), created: false };
+    return { receipt: await agentReceipt(db, settled, true), created: false };
   }
 
   const answer = await exchange(db, link, {
@@ -786,7 +809,7 @@ export async function sendPrimaryAgentLinkAct(
   const settled = await applyAnswer(db, row, readAnswer(answer, row));
   if (answer.status !== 0 && answer.status !== 200) await recordPrimaryAgentLinkPeerAnswer(db, link, row.localGeneration, answer);
   if (settled.state === "outcome_unknown") scheduleStatusQueries(db, settled);
-  return { receipt: receiptOf(settled, !created), created };
+  return { receipt: await agentReceipt(db, settled, !created), created };
 }
 
 /** The calling primary agent reads its own receipt of one act, with the same run, person and credential checks as the send. */
@@ -799,7 +822,7 @@ export async function readPrimaryAgentLinkAct(db: Db, actor: PrimaryAgentLinkSen
     const link = evaluation.link;
     const [row] = await tx.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.companyId, link.companyId),
       eq(primaryAgentLinkActs.linkId, link.id), eq(primaryAgentLinkActs.direction, "outbound"), eq(primaryAgentLinkActs.actId, actId)));
-    if (row && !isExpired(row, new Date())) return receiptOf(row, true);
+    if (row && !isExpired(row, new Date())) return agentReceipt(tx, row, true);
     // Past its retention (purged or not), the projection is never answered again: the status stands in the audit row.
     const audited = await auditOf(tx, link, actId, "act_sent");
     if (row || audited) throw receiptExpired(actId, audited, row ?? null);

@@ -68,7 +68,7 @@ export const PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS = 60 * 1000;
 /** After an unanswered attempt the sending server asks what became of the act by itself, with backoff, for this long. */
 export const PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_WINDOW_MS = 10 * 60 * 1000;
 export const PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS = [5_000, 15_000, 45_000, 120_000, 240_000, 600_000] as const;
-/** The largest answer to any exchange call the sender reads, on the HTTP path and in process alike. */
+/** The maximum UTF-8 JSON size of an exchange answer or a complete agent-facing act receipt. */
 export const PRIMARY_AGENT_LINK_EXCHANGE_MAX_ANSWER_BYTES = 16 * 1024;
 /** The keys one half trusts for acts: those recorded at the make and at a re-issue, and those a trusted key signed for. */
 export const PRIMARY_AGENT_LINK_TRUSTED_KEYS_PER_HALF = 8;
@@ -154,11 +154,8 @@ export interface PrimaryAgentLinkActReceipt {
   refusal: PrimaryAgentLinkActRefusal | null;
   /** True when the projection is no longer kept (the receipt outlived it); the status still stands. */
   projectionExpired: boolean;
-  /**
-   * True when the act succeeded but its projection was left out: a receipt kept from an earlier build holds one too
-   * large to answer. The status still stands.
-   */
-  projectionOmitted: boolean;
+  /** Present only for a success whose result did not fit the exchange or this receipt. The status still stands. */
+  projectionOmitted?: true;
   /** True when this call made nothing new: the answer comes from the act's receipt. */
   replayed: boolean;
 }

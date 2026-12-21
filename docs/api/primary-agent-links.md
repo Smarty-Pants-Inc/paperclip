@@ -279,6 +279,14 @@ route runs. If the projection would exceed the 16 KiB exchange answer limit,
 the act settles as `422 act_projection_too_large`. A change reserves space
 for the full prior model before it runs; names are never truncated.
 
+The complete agent receipt also has a 16 KiB limit, measured as UTF-8 JSON
+on POST, GET and repeat POST. A result can fit the exchange but not the
+receipt. The sender then stores and returns the success with its own status,
+`result: null` and `projectionOmitted: true`. It applies the same rule on
+first access to an oversized receipt kept by an earlier sender. Neither
+audit changes and the act does not run again. The flag is absent when the
+result fits.
+
 A model change sends the model alone, on the same harness, provider and AI
 connection, with the configuration revision the caller read; the route's own
 revision check refuses a competing edit. Any other argument is refused
