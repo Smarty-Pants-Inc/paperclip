@@ -84,8 +84,9 @@ const MAX_PENDING_DELTA_RECEIPTS = 256;
 // event is probed. A live command is never cut by a total wall-clock cap.
 // Fork: box-command liveness (bounded probe of an open bash/script tool call; fail-open).
 const DEFAULT_TOOL_COMMAND_LIVENESS_IDLE_MS = 60_000;
-const TOOL_COMMAND_LIVENESS_PROBE_TIMEOUT_MS = 5_000;
+const DEFAULT_TOOL_COMMAND_LIVENESS_PROBE_TIMEOUT_MS = 5_000;
 const TOOL_COMMAND_LIVENESS_STEER_TIMEOUT_MS = 5_000;
+const TOOL_COMMAND_LIVENESS_MAX_PROBE_BACKOFF_MS = 300_000;
 const TOOL_COMMAND_LIVENESS_TOOL_NAMES: ReadonlySet<string> = new Set([
   "bash",
   "run_paperclip_script",
@@ -103,6 +104,23 @@ function toolCommandLivenessIdleMs(): number {
     return DEFAULT_TOOL_COMMAND_LIVENESS_IDLE_MS;
   }
   return Math.max(1, Math.floor(parsed));
+}
+
+// Fork: provider probe timeout default (5 s), read from the runner process env.
+function toolCommandLivenessProbeTimeoutMs(): number {
+  const raw = process.env.PAPERCLIP_TOOL_COMMAND_LIVENESS_PROBE_TIMEOUT_MS?.trim();
+  if (!raw) return DEFAULT_TOOL_COMMAND_LIVENESS_PROBE_TIMEOUT_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_TOOL_COMMAND_LIVENESS_PROBE_TIMEOUT_MS;
+  }
+  return Math.max(1, Math.floor(parsed));
+}
+
+function boxCommandProbeBackoffMs(idleMs: number, failures: number): number {
+  const exponent = Math.min(Math.max(0, failures), 20);
+  const cap = Math.max(idleMs, TOOL_COMMAND_LIVENESS_MAX_PROBE_BACKOFF_MS);
+  return Math.min(idleMs * 2 ** exponent, cap);
 }
 
 function trackedBoxCommandExecution(
@@ -127,19 +145,26 @@ function trackedBoxCommandExecution(
     : null;
 }
 
+// Fork: only an answer bound to this exact turn/execution is actionable.
 function normalizeBoxCommandProbeAnswer(
   answer: unknown,
+  turnId: string,
+  executionId: string,
 ): "running" | "unknown" | "completed" | "invalid" {
-  if (answer === "running" || answer === "unknown" || answer === "completed") {
-    return answer;
-  }
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) {
     return "invalid";
   }
   const value = answer as Record<string, unknown>;
-  if (value.command === "completed") return "completed";
-  if (value.state === "active" || value.command === "running") return "running";
-  if (value.state === "idle" && value.command === "unknown") return "unknown";
+  if (value.turnId !== turnId || value.executionId !== executionId) {
+    return "invalid";
+  }
+  if (
+    value.result === "running" ||
+    value.result === "unknown" ||
+    value.result === "completed"
+  ) {
+    return value.result;
+  }
   return "invalid";
 }
 
@@ -1437,8 +1462,12 @@ async function consumeTurn(
   const boxCommandLivenessIdleMs = probeBoxCommand
     ? toolCommandLivenessIdleMs()
     : 0;
+  const boxCommandProbeTimeoutMs = probeBoxCommand
+    ? toolCommandLivenessProbeTimeoutMs()
+    : 0;
   let activeProviderTurnId: string | null = null;
   let livenessStopped = false;
+  let boxCommandTurnGeneration = 0;
   let rejectLiveness: ((error: unknown) => void) | null = null;
   // Fork: box-command liveness tracking for this turn's open tool executions.
   const livenessFailure = new Promise<never>((_resolve, reject) => {
@@ -1450,6 +1479,9 @@ async function consumeTurn(
     generation: number;
     timer: ReturnType<typeof setTimeout> | undefined;
     probing: boolean;
+    attempts: number;
+    probeController: AbortController | null;
+    retired: boolean;
   }
   const openBoxCommandExecutions = new Map<
     string,
@@ -1459,25 +1491,65 @@ async function consumeTurn(
     if (entry.timer !== undefined) clearTimeout(entry.timer);
     entry.timer = undefined;
   };
-  const finishBoxCommandExecution = (entry: OpenBoxCommandExecution) => {
+  const retireBoxCommandExecution = (entry: OpenBoxCommandExecution) => {
+    entry.retired = true;
     clearBoxCommandTimer(entry);
+    if (entry.probeController !== null) {
+      entry.probeController.abort(
+        new Error("box command liveness probe retired"),
+      );
+      entry.probeController = null;
+    }
     if (openBoxCommandExecutions.get(entry.executionId) === entry) {
       openBoxCommandExecutions.delete(entry.executionId);
     }
   };
+  const finishBoxCommandExecution = retireBoxCommandExecution;
   const stopBoxCommandLiveness = () => {
     livenessStopped = true;
+    boxCommandTurnGeneration += 1;
     for (const entry of openBoxCommandExecutions.values()) {
-      clearBoxCommandTimer(entry);
+      retireBoxCommandExecution(entry);
     }
     openBoxCommandExecutions.clear();
   };
-  const armBoxCommandIdleCheck = (entry: OpenBoxCommandExecution) => {
+  const finishBoxCommandsForTurn = (turnId: string) => {
+    let retired = false;
+    for (const entry of [...openBoxCommandExecutions.values()]) {
+      if (entry.turnId === null || entry.turnId === turnId) {
+        retireBoxCommandExecution(entry);
+        retired = true;
+      }
+    }
+    if (retired) boxCommandTurnGeneration += 1;
+  };
+  const finishBoxCommandsExceptTurn = (turnId: string) => {
+    let retired = false;
+    for (const entry of [...openBoxCommandExecutions.values()]) {
+      if (entry.turnId !== null && entry.turnId !== turnId) {
+        retireBoxCommandExecution(entry);
+        retired = true;
+      }
+    }
+    if (retired) boxCommandTurnGeneration += 1;
+  };
+  const boxCommandEntryIsLive = (entry: OpenBoxCommandExecution) =>
+    !entry.retired &&
+    !livenessStopped &&
+    !stopConsumer &&
+    !appendAbort.signal.aborted &&
+    openBoxCommandExecutions.get(entry.executionId) === entry;
+  const armBoxCommandIdleCheck = (
+    entry: OpenBoxCommandExecution,
+    delayMs = entry.attempts === 0
+      ? boxCommandLivenessIdleMs
+      : boxCommandProbeBackoffMs(boxCommandLivenessIdleMs, entry.attempts),
+  ) => {
     if (
       !probeBoxCommand ||
-      livenessStopped ||
-      stopConsumer ||
-      appendAbort.signal.aborted
+      !boxCommandEntryIsLive(entry) ||
+      entry.probing ||
+      entry.turnId === null
     ) {
       return;
     }
@@ -1486,49 +1558,86 @@ async function consumeTurn(
     entry.timer = setTimeout(() => {
       entry.timer = undefined;
       if (
-        livenessStopped ||
-        stopConsumer ||
-        appendAbort.signal.aborted ||
-        openBoxCommandExecutions.get(entry.executionId) !== entry ||
+        !boxCommandEntryIsLive(entry) ||
         entry.generation !== generation
       ) {
         return;
       }
       void checkBoxCommandLiveness(entry, generation);
-    }, boxCommandLivenessIdleMs);
+    }, delayMs);
     entry.timer.unref?.();
+  };
+  const runBoxCommandProbeAttempt = async (
+    entry: OpenBoxCommandExecution,
+    turnId: string,
+    executionId: string,
+  ): Promise<"running" | "unknown" | "completed" | "invalid"> => {
+    if (!probeBoxCommand) return "invalid";
+    const controller = new AbortController();
+    entry.probeController = controller;
+    const providerCall = Promise.resolve().then(() =>
+      probeBoxCommand({
+        turnId,
+        executionId,
+        signal: controller.signal,
+      }),
+    );
+    const settled = providerCall.then(
+      (answer) => ({ kind: "answer" as const, answer }),
+      () => ({ kind: "error" as const }),
+    );
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<{ kind: "timeout" }>((resolve) => {
+      timeoutHandle = setTimeout(() => {
+        controller.abort(
+          new Error(
+            `tool command liveness probe timed out after ${boxCommandProbeTimeoutMs}ms`,
+          ),
+        );
+        resolve({ kind: "timeout" });
+      }, boxCommandProbeTimeoutMs);
+      timeoutHandle.unref?.();
+    });
+    const outcome = await Promise.race([settled, timeout]);
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+    if (outcome.kind === "timeout") {
+      // Single flight: the only slot stays occupied until the provider call
+      // actually settles, even if the provider ignored the abort signal.
+      await settled;
+      return "invalid";
+    }
+    return outcome.kind === "answer"
+      ? normalizeBoxCommandProbeAnswer(outcome.answer, turnId, executionId)
+      : "invalid";
   };
   const checkBoxCommandLiveness = async (
     entry: OpenBoxCommandExecution,
     generation: number,
   ) => {
-    if (!probeBoxCommand) return;
-    entry.probing = true;
-    let answer: "running" | "unknown" | "completed" | "invalid" = "invalid";
-    try {
-      answer = normalizeBoxCommandProbeAnswer(
-        await withToolCommandLivenessTimeout(
-          Promise.resolve().then(() =>
-            probeBoxCommand({ executionId: entry.executionId }),
-          ),
-          TOOL_COMMAND_LIVENESS_PROBE_TIMEOUT_MS,
-        ),
-      );
-    } catch {
-      // Fail open: a slow, failed or timed-out probe is never proof of loss.
-      answer = "invalid";
-    } finally {
-      entry.probing = false;
-    }
     if (
-      livenessStopped ||
-      stopConsumer ||
-      appendAbort.signal.aborted ||
-      openBoxCommandExecutions.get(entry.executionId) !== entry
+      !probeBoxCommand ||
+      !boxCommandEntryIsLive(entry) ||
+      entry.probing ||
+      entry.turnId === null
     ) {
       return;
     }
+    const turnId = entry.turnId;
+    const executionId = entry.executionId;
+    const turnGeneration = boxCommandTurnGeneration;
+    entry.probing = true;
+    let answer: "running" | "unknown" | "completed" | "invalid" = "invalid";
+    try {
+      answer = await runBoxCommandProbeAttempt(entry, turnId, executionId);
+    } catch {
+      answer = "invalid";
+    } finally {
+      entry.probing = false;
+      entry.probeController = null;
+    }
+    if (!boxCommandEntryIsLive(entry)) return;
     if (entry.generation !== generation) {
+      entry.attempts = 0;
       armBoxCommandIdleCheck(entry);
       return;
     }
@@ -1537,40 +1646,53 @@ async function consumeTurn(
       finishBoxCommandExecution(entry);
       return;
     }
-    if (answer !== "unknown") {
-      // Still running or unproven: keep waiting; a live command has no cap.
+    if (answer === "running") {
+      // Still running: keep waiting; a live command has no cap.
+      entry.attempts = 0;
       armBoxCommandIdleCheck(entry);
       return;
     }
-    finishBoxCommandExecution(entry);
-    const message =
-      `box_command_lost: the box command for tool execution ${entry.executionId} ` +
-      "vanished while the box was idle";
-    const failure = new NativeProviderTerminalFailure(
-      "box_command_lost",
-      false,
-      message,
-    );
-    const turnId = entry.turnId ?? activeProviderTurnId;
-    if (session.steer !== undefined && turnId !== null) {
-      try {
-        await withToolCommandLivenessTimeout(
-          Promise.resolve().then(() =>
-            session.steer!({
-              mode: "steer",
-              turnId,
-              message: { role: "user", text: message },
-            }),
-          ),
-          TOOL_COMMAND_LIVENESS_STEER_TIMEOUT_MS,
-        );
-      } catch {
-        // The turn still ends with the named error the agent must see.
+    if (answer === "unknown") {
+      finishBoxCommandExecution(entry);
+      const message =
+        `box_command_lost: the box command for tool execution ${executionId} ` +
+        "vanished while the box was idle";
+      const failure = new NativeProviderTerminalFailure(
+        "box_command_lost",
+        false,
+        message,
+      );
+      if (session.steer !== undefined) {
+        try {
+          await withToolCommandLivenessTimeout(
+            Promise.resolve().then(() =>
+              session.steer!({
+                mode: "steer",
+                turnId,
+                message: { role: "user", text: message },
+              }),
+            ),
+            TOOL_COMMAND_LIVENESS_STEER_TIMEOUT_MS,
+          );
+        } catch {
+          // The turn still ends with the named error the agent must see.
+        }
       }
+      if (
+        boxCommandTurnGeneration === turnGeneration &&
+        activeProviderTurnId === turnId &&
+        !livenessStopped &&
+        !stopConsumer &&
+        !appendAbort.signal.aborted
+      ) {
+        rejectLiveness?.(failure);
+      }
+      return;
     }
-    if (!livenessStopped && !stopConsumer && !appendAbort.signal.aborted) {
-      rejectLiveness?.(failure);
-    }
+    // Failed, timed-out, unproven or differently-bound answer: fail open and
+    // back off with doubling, capped, without stacking another provider call.
+    entry.attempts = Math.min(entry.attempts + 1, 20);
+    armBoxCommandIdleCheck(entry);
   };
   const noteBoxCommandToolEvent = (
     event: PrpEvent,
@@ -1580,19 +1702,32 @@ async function consumeTurn(
     if (event.eventType === "tool.execution.started") {
       const tracked = trackedBoxCommandExecution(payload);
       if (!tracked) return;
+      const turnId = event.turnId ?? activeProviderTurnId;
       const existing = openBoxCommandExecutions.get(tracked.executionId);
       if (existing) {
-        existing.turnId = event.turnId ?? activeProviderTurnId ?? existing.turnId;
-        existing.generation += 1;
-        if (!existing.probing) armBoxCommandIdleCheck(existing);
-        return;
+        if (
+          existing.turnId !== null &&
+          turnId !== null &&
+          existing.turnId !== turnId
+        ) {
+          finishBoxCommandExecution(existing);
+        } else {
+          existing.turnId = turnId ?? existing.turnId;
+          existing.generation += 1;
+          existing.attempts = 0;
+          if (!existing.probing) armBoxCommandIdleCheck(existing);
+          return;
+        }
       }
       const entry: OpenBoxCommandExecution = {
         executionId: tracked.executionId,
-        turnId: event.turnId ?? activeProviderTurnId,
+        turnId,
         generation: 0,
         timer: undefined,
         probing: false,
+        attempts: 0,
+        probeController: null,
+        retired: false,
       };
       openBoxCommandExecutions.set(entry.executionId, entry);
       armBoxCommandIdleCheck(entry);
@@ -1608,12 +1743,20 @@ async function consumeTurn(
       typeof payload.executionId === "string" ? payload.executionId : null;
     if (!executionId) return;
     const entry = openBoxCommandExecutions.get(executionId);
-    if (!entry) return;
+    if (!entry || entry.retired) return;
+    if (
+      event.turnId &&
+      entry.turnId !== null &&
+      event.turnId !== entry.turnId
+    ) {
+      return;
+    }
     if (event.eventType === "tool.execution.completed") {
       finishBoxCommandExecution(entry);
       return;
     }
     entry.generation += 1;
+    entry.attempts = 0;
     if (!entry.probing) armBoxCommandIdleCheck(entry);
   };
   const clearInputTimer = (requestId: string) => {
@@ -1875,6 +2018,10 @@ async function consumeTurn(
       const event = next.value;
       const payload = event.payload as Record<string, unknown>;
       if (event.turnId) activeProviderTurnId = event.turnId;
+      if (event.eventType === "turn.started" && event.turnId) {
+        // Fork: a new provider turn retires any previous turn's open commands.
+        finishBoxCommandsExceptTurn(event.turnId);
+      }
       const settlingRequestId =
         [
           "runtime_request.resolved",
@@ -1913,6 +2060,10 @@ async function consumeTurn(
         );
       }
       noteBoxCommandToolEvent(event, payload);
+      if (isTurnTerminal(event)) {
+        // Fork: a terminal turn cannot be failed later by its old probe timer.
+        finishBoxCommandsForTurn(event.turnId ?? activeProviderTurnId ?? "");
+      }
       if (payload.transcriptOverflow === true) {
         await settlePendingDeltas();
         throw providerOutputWithoutResult();
