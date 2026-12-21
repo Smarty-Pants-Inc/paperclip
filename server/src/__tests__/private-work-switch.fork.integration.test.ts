@@ -19,6 +19,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 // database with it. Made-up people sign up and act only through its HTTP API. The database is changed only to seed
 // what no route of a fresh server grants (the first instance admin, two members, two agents) and is read only to count
 // what a refused request must not have made.
+// One case also holds, in a database session of its own, a lock the server takes, so that a request stops at a chosen
+// point; it writes nothing. Another reads the HTTP log the server process writes.
 const support = await getEmbeddedPostgresTestSupport();
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const STARTUP_DEADLINE_MS = 180_000;
@@ -90,6 +92,9 @@ async function startServerProcess(databaseUrl: string, home: string, port: numbe
     },
   });
   const output: string[] = [];
+  // Every line the server process writes, as written: its HTTP log is part of it.
+  const log: string[] = [];
+  const logReaders = new Set<() => void>();
   let exited = false;
   const exit = new Promise<void>((resolve) => child.once("exit", () => { exited = true; resolve(); }));
   await new Promise<void>((resolve, reject) => {
@@ -97,6 +102,8 @@ async function startServerProcess(databaseUrl: string, home: string, port: numbe
     void exit.then(() => { clearTimeout(timer); reject(new Error(`The server exited while starting:\n${output.slice(-40).join("\n")}`)); });
     for (const stream of [child.stdout!, child.stderr!]) {
       createInterface({ input: stream }).on("line", (text) => {
+        log.push(text);
+        for (const read of logReaders) read();
         let msg = text;
         try { msg = String((JSON.parse(text) as { msg?: unknown }).msg ?? ""); } catch { /* a plain line */ }
         output.push(msg.slice(0, 300));
@@ -106,6 +113,22 @@ async function startServerProcess(databaseUrl: string, home: string, port: numbe
     }
   });
   return {
+    log,
+    /** The first line from `from` on that `matches`, once the server has written it; one deadline. */
+    readLog(from: number, matches: (line: string) => boolean, deadlineMs = 30_000) {
+      return new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => { logReaders.delete(read); reject(new Error("The server wrote no such line by the deadline")); }, deadlineMs);
+        const read = () => {
+          const line = log.slice(from).find(matches);
+          if (line === undefined) return;
+          clearTimeout(timer);
+          logReaders.delete(read);
+          resolve(line);
+        };
+        logReaders.add(read);
+        read();
+      });
+    },
     async api(cookie: string | null, method: string, path: string, body?: unknown) {
       const response = await fetch(`${origin}/api${path}`, {
         method,
@@ -197,6 +220,60 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
     const action = await ada("POST", `/plugins/${name}/actions/${actionName}`, { companyId, params: { issueId: task.body.id } });
     return { action, task: (await ada("GET", `/issues/${task.body.id}`)).body, child: (await ada("GET", `/issues/${child.body.id}`)).body };
   };
+  /** A plan accepted on a new open task in the open project: its decomposition endpoint and the accepted revision. */
+  const acceptedPlan = async (title: string) => {
+    const ada = as("ada");
+    const source = await ada("POST", `/companies/${companyId}/issues`, { title, projectId: standing.openProjectId });
+    expect(source.status, JSON.stringify(source.body)).toBe(201);
+    const path = `/issues/${source.body.id}`;
+    const plan = await ada("PUT", `${path}/documents/plan`, { format: "markdown", body: "Write it, then publish it." });
+    expect(plan.status, JSON.stringify(plan.body)).toBe(201);
+    const card = await ada("POST", `${path}/interactions`, {
+      kind: "request_confirmation",
+      payload: { version: 1, prompt: "Accept this plan?", target: {
+        type: "issue_document", issueId: source.body.id, key: "plan", documentId: plan.body.id, revisionId: plan.body.latestRevisionId,
+      } },
+    });
+    expect(card.status, JSON.stringify(card.body)).toBe(201);
+    const accepted = await ada("POST", `${path}/interactions/${card.body.id}/accept`, {});
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    return { endpoint: `${path}/accepted-plan-decompositions`, revisionId: plan.body.latestRevisionId as string };
+  };
+  /**
+   * Holds, in a database session of the test's own, the lock the server takes for an agent before it writes a task for
+   * that agent. A request that writes such a task waits there until the test lets it go. Nothing is written.
+   */
+  const holdAgentWork = async (agentId: string) => {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let pid = 0;
+    let held!: () => void;
+    const holding = new Promise<void>((resolve) => { held = resolve; });
+    const done = db.transaction(async (tx) => {
+      const [row] = await tx.execute(sql`select pg_backend_pid() as pid, pg_advisory_xact_lock(hashtextextended(${`agent-work:${agentId}`}, 0))`);
+      pid = Number((row as { pid: number }).pid);
+      held();
+      await released;
+    });
+    await Promise.race([holding, done]);
+    return { pid, release: async () => { release(); await done; } };
+  };
+  /**
+   * Reads the database until `holds` answers true, under one deadline that ends before the case's own: Postgres sends
+   * no event when a session waits on a lock.
+   */
+  const untilDatabase = async (what: string, holds: () => Promise<boolean>, deadlineMs = 20_000) => {
+    const deadline = Date.now() + deadlineMs;
+    while (!(await holds())) {
+      if (Date.now() > deadline) throw new Error(`Timed out waiting until ${what}`);
+    }
+  };
+  /** Sessions that wait on a lock the given session holds. */
+  const sessionsWaitingOn = async (pid: number) => Number((await db.execute(
+    sql`select count(*)::int as n from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))`))[0]!.n);
+  /** Sessions that wait to lock a project's row. */
+  const sessionsWaitingOnProjects = async () => Number((await db.execute(sql`select count(*)::int as n from pg_locks l
+    join pg_class c on c.oid = l.relation where l.locktype = 'tuple' and c.relname = 'projects' and cardinality(pg_blocking_pids(l.pid)) > 0`))[0]!.n);
 
   beforeAll(async () => {
     home = await mkdtemp(join(tmpdir(), "private-work-switch-"));
@@ -237,6 +314,10 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
     const privateProject = await ada("POST", `/companies/${companyId}/projects`, privateProjectRequest);
     expect(privateProject.status, JSON.stringify(privateProject.body)).toBe(201);
     expect(privateProject.body.visibility).toBe("private");
+    // Published by the accepted-plan case below, so no other case files work in it.
+    const launchProject = await ada("POST", `/companies/${companyId}/projects`, { name: "Launch project", visibility: "private" });
+    expect(launchProject.status, JSON.stringify(launchProject.body)).toBe(201);
+    standing.launchProjectId = launchProject.body.id;
     const privateTask = await ada("POST", `/companies/${companyId}/issues`,
       { title: "Standing private task", description: "Only its owner reads this.", visibility: "private" });
     expect(privateTask.status, JSON.stringify(privateTask.body)).toBe(201);
@@ -586,5 +667,110 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
     expect(owner.status).toBe(200);
     expect(owner.body).toMatchObject({ title: standing.privateTask.title, description: standing.privateTask.description, visibility: "private" });
     expect((await as("cy")("GET", `/issues/${standing.privateTask.id}`)).status).toBe(404);
+  });
+
+  it("keeps an accepted plan whole when its private project is published after the first child commits", async () => {
+    const ada = as("ada");
+    const launch = standing.launchProjectId as string;
+    const { endpoint, revisionId } = await acceptedPlan("Plan a launch");
+    // The later child is marked private, and only its project, private when the plan is accepted, lets it through.
+    const request = {
+      acceptedPlanRevisionId: revisionId,
+      children: [
+        { title: "Write launch notes", status: "todo", assigneeAgentId: standing.agentId },
+        { title: "Publish launch notes", status: "backlog", visibility: "private", projectId: launch, assigneeAgentId: standing.errandAgentId },
+      ],
+    };
+    // The server takes the later child's agent's work lock before it reads that child's project. The test holds that
+    // lock, so the request stops after the first child; the project is published; then the request goes on.
+    const hold = await holdAgentWork(standing.errandAgentId);
+    const submitted = ada("POST", endpoint, request);
+    let published: ReturnType<ReturnType<typeof as>> | undefined;
+    try {
+      await untilDatabase("the plan waits on the held lock", async () => (await sessionsWaitingOn(hold.pid)) > 0);
+      let answered = false;
+      published = ada("PATCH", `/projects/${launch}`, { visibility: "open" });
+      published.then(() => { answered = true; }, () => { answered = true; });
+      // The publication either commits now or waits for the plan; the plan goes on only after one or the other.
+      await untilDatabase("the publication is answered or waits", async () => answered || (await sessionsWaitingOnProjects()) > 0);
+    } finally {
+      await hold.release();
+    }
+    const answer = await submitted;
+    const publication = await published!;
+    const claims = await ada("GET", endpoint);
+    const retried = await ada("POST", endpoint, request);
+    // Before this change: the later child was refused after the first had committed. The claim stayed open with one
+    // child, the request never asked to wake that child's agent, and the same request was refused again.
+    expect.soft(answer.status, JSON.stringify(answer.body)).toBe(200);
+    expect.soft(claims.body).toMatchObject([{ status: "completed", childIssueIds: [expect.any(String), expect.any(String)] }]);
+    expect.soft(retried.status, JSON.stringify(retried.body)).toBe(200);
+    const first = (claims.body as Array<{ childIssueIds: string[] }>)[0]!.childIssueIds[0]!;
+    await untilDatabase("the plan's request wakes its first child's agent", async () => (await db.select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, standing.agentId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${first}`,
+        sql`${agentWakeupRequests.payload}->>'mutation' = 'accepted_plan_decomposition'`))).length > 0);
+    expect(publication.status, JSON.stringify(publication.body)).toBe(200);
+    expect((await ada("GET", `/projects/${launch}`)).body.visibility).toBe("open");
+    // The plan commits whole before the publication: the later child is made in the private project and stays private.
+    expect(answer.status).toBe(200);
+    expect(answer.body.newlyCreatedChildIssueIds).toHaveLength(2);
+    expect(retried.body.childIssueIds).toEqual(answer.body.childIssueIds);
+    expect(answer.body.childIssueIds[0]).toBe(first);
+    expect((await ada("GET", `/issues/${answer.body.childIssueIds[1]}`)).body)
+      .toMatchObject({ title: "Publish launch notes", visibility: "private", projectId: launch });
+  });
+
+  it("writes no request body of a refused request to the server's HTTP log", async () => {
+    const ada = as("ada");
+    const from = server.log.length;
+    const { endpoint: planEndpoint, revisionId } = await acceptedPlan("Plan a quiet release");
+    const text = (route: string) => `Private text for ${route} ${randomUUID()}`;
+    const channel = `private-text-${randomUUID()}`;
+    const sent: Array<{ route: string; texts: string[]; line: string }> = [];
+    /** Sends a request this key refuses and reads the line the server's HTTP log writes for it. */
+    const refuse = async (route: string, method: string, path: string, body: Record<string, unknown>, texts: string[], who: keyof typeof people = "ada") => {
+      const mark = server.log.length;
+      expectRefused(await as(who)(method, path, body));
+      const line = await server.readLog(mark, (written) => {
+        try {
+          const entry = JSON.parse(written) as { req?: { method?: string; url?: string }; res?: { statusCode?: number } };
+          return entry.req?.method === method && entry.req?.url === `/api${path}` && entry.res?.statusCode === 403;
+        } catch { return false; }
+      });
+      sent.push({ route, texts, line });
+    };
+    const task = text("a new task");
+    await refuse("POST /companies/:companyId/issues", "POST", `/companies/${companyId}/issues`,
+      { title: task, description: task, visibility: "private" }, [task]);
+    const child = text("a sub-task");
+    await refuse("POST /issues/:id/children", "POST", `/issues/${standing.openTaskId}/children`,
+      { title: child, description: child, visibility: "private" }, [child]);
+    const edit = text("a task's edit");
+    await refuse("PATCH /issues/:id", "PATCH", `/issues/${standing.openTaskId}`, { description: edit, visibility: "private" }, [edit]);
+    const planned = text("a planned child");
+    await refuse("POST /issues/:id/accepted-plan-decompositions", "POST", planEndpoint, {
+      acceptedPlanRevisionId: revisionId, children: [{ title: planned, description: planned, status: "backlog", visibility: "private" }],
+    }, [planned]);
+    const project = text("a new project");
+    await refuse("POST /companies/:companyId/projects", "POST", `/companies/${companyId}/projects`,
+      { name: project, description: project, visibility: "private" }, [project]);
+    const keyed = text("a new project with a key");
+    await refuse("POST /companies/:companyId/projects, keyed", "POST", `/companies/${companyId}/projects`,
+      { name: keyed, description: keyed, visibility: "private", idempotencyKey: randomUUID() }, [keyed]);
+    const projectEdit = text("a project's edit");
+    await refuse("PATCH /projects/:id", "PATCH", `/projects/${standing.openProjectId}`,
+      { description: projectEdit, visibility: "private" }, [projectEdit]);
+    const channelText = text("a new channel");
+    await refuse("POST /companies/:companyId/channels", "POST", `/companies/${companyId}/channels`,
+      { path: channel, description: channelText, visibility: "private" }, [channel, channelText]);
+    // Its body names only a mode and an agent: it may carry no text, so only its body's absence is read.
+    await refuse("POST /companies/:companyId/responsibility-dashboard/conversation", "POST",
+      `/companies/${companyId}/responsibility-dashboard/conversation`, { mode: "create", agentId: standing.agentId }, [], "ben");
+
+    // Each refusal is still in the log with its route and status, and with no request body.
+    const written = server.log.slice(from).join("\n");
+    expect.soft(sent.filter(({ texts }) => texts.some((value) => written.includes(value))).map(({ route }) => route)).toEqual([]);
+    expect(sent.filter(({ line }) => typeof (JSON.parse(line) as { reqBody?: unknown }).reqBody === "object").map(({ route }) => route)).toEqual([]);
   });
 });

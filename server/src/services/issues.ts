@@ -2197,15 +2197,19 @@ type DbReader = Pick<Db, "select">;
 
 async function hasPrivateContainer(
   db: DbReader, companyId: string, { projectId, channelId }: { projectId?: string | null; channelId?: string | null },
+  { lock = false }: { lock?: boolean } = {},
 ): Promise<boolean> {
+  // `lock` keeps each row read until the transaction ends: a project publication (FOR UPDATE) then waits for it.
   if (projectId) {
-    const [project] = await db.select({ visibility: projects.visibility }).from(projects)
+    const query = db.select({ visibility: projects.visibility }).from(projects)
       .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)));
+    const [project] = await (lock ? query.for("key share") : query);
     if (project?.visibility === "private") return true;
   }
   if (!channelId) return false;
-  const [channel] = await db.select({ visibility: channels.visibility }).from(channels)
+  const query = db.select({ visibility: channels.visibility }).from(channels)
     .where(and(eq(channels.id, channelId), eq(channels.companyId, companyId)));
+  const [channel] = await (lock ? query.for("key share") : query);
   return channel?.visibility === "private";
 }
 
@@ -2287,6 +2291,8 @@ type AcceptedPlanDecompositionInput = {
   actorRunId?: string | null;
   /** Route check for a new claim only: runs in the claim transaction once its lookup finds no claim, before any write. */
   assertNewClaimAllowed?: () => Promise<void>;
+  /** Set inside the one transaction that holds a whole plan with a child marked private (`tasks.privacy` set). */
+  inOneTransaction?: true;
 };
 type AcceptedPlanDocumentInteraction = {
   id: string;
@@ -11841,7 +11847,19 @@ export function issueService(db: Db) {
     decomposeAcceptedPlan: async (
       sourceIssueId: string,
       data: AcceptedPlanDecompositionInput,
-    ) => {
+    ): Promise<{
+      decomposition: ReturnType<typeof serializeAcceptedPlanDecomposition>;
+      childIssueIds: string[];
+      childIssues: Array<typeof issues.$inferSelect>;
+      newlyCreatedIssues: Array<typeof issues.$inferSelect>;
+    }> => {
+      // With tasks.privacy set, a child marked private passes only through privacy its claim checks. Each child
+      // otherwise commits on its own, so a container published between two children would refuse a later child after
+      // earlier ones had committed, unwoken, with the claim open. Such a plan commits whole or not at all.
+      if (!data.inOneTransaction && newPrivateRootsDisabled() && data.children.some(child => child.visibility === "private")) {
+        return db.transaction(tx => issueService(tx as unknown as Db)
+          .decomposeAcceptedPlan(sourceIssueId, { ...data, inOneTransaction: true }));
+      }
       const sourceIssue = await db
         .select({
           id: issues.id,
@@ -11861,6 +11879,10 @@ export function issueService(db: Db) {
         });
 
       const initialClaim = await db.transaction(async (tx) => {
+        // In one transaction, the company row comes first, as each child's create takes it, then the source task.
+        if (data.inOneTransaction) {
+          await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, sourceIssue.companyId)).for("no key update");
+        }
         const [parent] = await tx.select({
           visibility: issues.visibility, projectId: issues.projectId, channelId: issues.channelId,
         }).from(issues).where(and(eq(issues.id, sourceIssue.id), eq(issues.companyId, sourceIssue.companyId))).for("update");
@@ -11921,14 +11943,15 @@ export function issueService(db: Db) {
         if (!existing) {
           // An existing claim with the same request resumes or replays below without it, as a keyed replay does.
           await data.assertNewClaimAllowed?.();
-          // Each child commits separately. Check the whole set before reserving the revision, using
-          // createChild's project fallback and the requested parent even when placement flattens it.
+          // Check the whole set before reserving the revision, using createChild's project fallback and the
+          // requested parent even when placement flattens it. The plan runs in one transaction (above), and the
+          // containers read stay locked until it commits, so the privacy checked holds for every child.
           if (newPrivateRootsDisabled() && data.children.some(child => child.visibility === "private") &&
-              parent.visibility !== "private" && !await hasPrivateContainer(tx, sourceIssue.companyId, parent)) {
+              parent.visibility !== "private" && !await hasPrivateContainer(tx, sourceIssue.companyId, parent, { lock: true })) {
             for (const child of data.children) {
               if (child.visibility === "private" && !await hasPrivateContainer(tx, sourceIssue.companyId, {
                 projectId: child.projectId ?? parent.projectId, channelId: child.channelId,
-              })) assertNewPrivateRootAllowed("task");
+              }, { lock: true })) assertNewPrivateRootAllowed("task");
             }
           }
           const [created] = await tx
