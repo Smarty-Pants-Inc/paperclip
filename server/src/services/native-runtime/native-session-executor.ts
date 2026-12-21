@@ -20887,10 +20887,157 @@ export function remoteProviderPackSeal(target: Extract<AdapterExecutionTarget, {
   return { targetKey: `${target.transport}:${target.environmentId}:${lease}` };
 }
 
-/** The normal remote pack installer, without run/session/DB authority. Both
- * native execution and environment Test use the same admitted manifest and
- * complete archive/directory verification before a provider is invoked. */
-export async function prepareRemoteProviderPackOnTarget(input: {
+/** A Pi pack's runtime builds Pi's system prompt from its own installed
+ * directory, so its docs paths are only stable across boxes when the installed
+ * pack path is stable too. Keep uploaded Pi packs at a fixed in-box path keyed
+ * by the manifest digest; different packs never share a directory and a fresh
+ * box recreates the same path. `/opt` is root-owned on non-root sandbox images,
+ * while `/var/tmp` is writable and persists across turns on every Linux box. */
+const FIXED_PI_PROVIDER_PACK_ROOT = "/var/tmp/paperclip/pi-pack";
+const providerPackPreparationLocks = new Map<string, Promise<void>>();
+// Fork: prune staged Pi pack digests that no live lease on the box names.
+const STAGED_PI_PACK_DIGEST_NAME = /^[a-f0-9]{64}$/;
+const STAGED_PI_PACK_SCRIPT = String.raw`
+set -u
+root=$1
+shift
+if [ -L "$root" ] || [ ! -d "$root" ]; then exit 0; fi
+failed=0
+for path in "$root"/*; do
+  [ -e "$path" ] || [ -L "$path" ] || continue
+  name=$(basename "$path")
+  case "$name" in
+    ''|*[!0-9a-f]*) continue ;;
+  esac
+  [ "$(expr length "$name")" -eq 64 ] || continue
+  skip=0
+  for digest in "$@"; do
+    if [ "$name" = "$digest" ]; then skip=1; break; fi
+  done
+  [ "$skip" -eq 0 ] || continue
+  [ -L "$path" ] && continue
+  [ -d "$path" ] || continue
+  if rm -rf -- "$path"; then
+    printf '%s\n' "$name"
+  else
+    failed=1
+  fi
+done
+exit "$failed"
+`;
+
+export function stagedPiProviderPackRootForManifest(manifest: Pick<RemoteProviderPackManifest, "digest">): string {
+  return posix.join(FIXED_PI_PROVIDER_PACK_ROOT, manifest.digest.replace(/^sha256:/, ""));
+}
+
+function stagedPiProviderPackDigestHex(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const prefixed = /^sha256:([a-f0-9]{64})$/.exec(value);
+  if (prefixed) return prefixed[1]!;
+  return STAGED_PI_PACK_DIGEST_NAME.test(value) ? value : null;
+}
+
+function admittedLeaseProviderPackDigest(metadata: unknown, receipt: unknown): string | null {
+  const metadataDigest = record(metadata).providerPackDigest;
+  if (typeof metadataDigest === "string" && /^sha256:[a-f0-9]{64}$/.test(metadataDigest)) return metadataDigest;
+  const receiptDigest = record(receipt).providerPackDigest;
+  return typeof receiptDigest === "string" && /^sha256:[a-f0-9]{64}$/.test(receiptDigest) ? receiptDigest : null;
+}
+
+/** Read the admitted pack identity recorded for every live lease on one box.
+ * A kept warm conversation's retained lease row also holds it, so its staged
+ * digest survives another lease's cleanup. */
+async function livePiProviderPackDigestsOnBox(input: {
+  db: Db; companyId: string; environmentId: string; provider: string | null; providerLeaseId: string;
+}): Promise<string[]> {
+  const rows = await input.db.select({
+    metadata: environmentLeases.metadata,
+    receipt: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'nativeProviderPackAdmission'`,
+  }).from(environmentLeases)
+    .leftJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.id, environmentLeases.heartbeatRunId),
+      eq(heartbeatRuns.companyId, environmentLeases.companyId),
+    ))
+    .where(and(
+      eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.environmentId, input.environmentId),
+      eq(environmentLeases.providerLeaseId, input.providerLeaseId),
+      ...(input.provider ? [eq(environmentLeases.provider, input.provider)] : []),
+      inArray(environmentLeases.status, [...SANDBOX_ALLOCATION_HOLDER_STATUSES]),
+    ));
+  const digests = new Set<string>();
+  for (const row of rows) {
+    const digest = admittedLeaseProviderPackDigest(row.metadata, row.receipt);
+    if (digest) digests.add(digest);
+  }
+  return [...digests];
+}
+
+// Fork: remove only 64-hex digest directories that no live lease names; never follow symlinks.
+async function pruneStagedPiProviderPacks(input: {
+  runner: CommandManagedRuntimeRunner;
+  cwd: string;
+  keepDigests: readonly string[];
+  trace?: NativeRunTrace;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => void | Promise<void>;
+}): Promise<number> {
+  const keep = [...new Set(input.keepDigests.map(stagedPiProviderPackDigestHex)
+    .filter((digest): digest is string => digest !== null))];
+  const startedAtMs = Date.now();
+  let removedDigests = 0;
+  try {
+    const result = await input.runner.execute({
+      command: "sh",
+      args: ["-c", STAGED_PI_PACK_SCRIPT, "paperclip-pi-pack-prune", FIXED_PI_PROVIDER_PACK_ROOT, ...keep],
+      cwd: input.cwd,
+      bypassSession: true,
+      timeoutMs: 10_000,
+    });
+    if (!result.timedOut) {
+      removedDigests = result.stdout.split(/\r?\n/)
+        .filter(name => STAGED_PI_PACK_DIGEST_NAME.test(name)).length;
+    }
+    if (result.exitCode !== 0 || result.timedOut) {
+      try { await input.onLog?.("stderr", "[paperclip-runner] could not prune inactive staged Pi provider packs\n"); } catch {}
+    }
+  } catch {
+    try { await input.onLog?.("stderr", "[paperclip-runner] could not prune inactive staged Pi provider packs\n"); } catch {}
+  }
+  try {
+    await input.trace?.record({
+      name: "provider_pack.prune",
+      startedAtMs,
+      endedAtMs: Date.now(),
+      attributes: { removedDigests },
+    });
+  } catch {}
+  return removedDigests;
+}
+
+function usesFixedPiProviderPackRoot(manifest: Pick<RemoteProviderPackManifest, "payload">, provider?: PackProvider): boolean {
+  if (provider) return provider.kind === "pi_rpc";
+  return (manifest.payload as { pi_rpc?: unknown } | undefined)?.pi_rpc !== undefined;
+}
+
+/** Serialize preparation of one fixed Pi pack path inside this controller, so a
+ * second lease on the same box verifies and reuses the staged pack instead of
+ * racing a fresh upload over it. */
+async function withFixedProviderPackPreparationLock<T>(root: string, work: () => Promise<T>): Promise<T> {
+  const previous = providerPackPreparationLocks.get(root) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const tail = previous.then(() => gate);
+  providerPackPreparationLocks.set(root, tail);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (providerPackPreparationLocks.get(root) === tail) providerPackPreparationLocks.delete(root);
+  }
+}
+
+type PrepareRemoteProviderPackOnTargetInput = {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
   configuredProviderPackRoot: string | null;
@@ -20900,11 +21047,36 @@ export async function prepareRemoteProviderPackOnTarget(input: {
   trace?: NativeRunTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => void | Promise<void>;
   acceptProvenanceDifferences?: boolean;
-}): Promise<{ root: string; manifest: RemoteProviderPackManifest; source: "staged" | "preinstalled" | "uploaded" }> {
+  /** Live leases on this box and their recorded admitted pack digests. Supplying
+   * this (even empty) enables pruning other staged Pi pack digests after the
+   * selected pack is verified; omitted leaves the store untouched. */
+  liveLeaseProviderPackDigests?: readonly string[] | (() => Promise<readonly string[]>);
+  /** Records the verified digest on the current lease before stale digests are
+   * pruned, so a concurrent or later cleanup on this box keeps it. */
+  onPiProviderPackInUse?: (digest: string) => void | Promise<void>;
+};
+
+/** The normal remote pack installer, without run/session/DB authority. Both
+ * native execution and environment Test use the same admitted manifest and
+ * complete archive/directory verification before a provider is invoked. */
+export async function prepareRemoteProviderPackOnTarget(
+  input: PrepareRemoteProviderPackOnTargetInput,
+): Promise<{ root: string; manifest: RemoteProviderPackManifest; source: "staged" | "preinstalled" | "uploaded" }> {
+  if (!usesFixedPiProviderPackRoot(input.manifest, input.provider)) {
+    return prepareRemoteProviderPackOnTargetUnlocked(input);
+  }
+  return withFixedProviderPackPreparationLock(FIXED_PI_PROVIDER_PACK_ROOT, () => prepareRemoteProviderPackOnTargetUnlocked(input));
+}
+
+async function prepareRemoteProviderPackOnTargetUnlocked(
+  input: PrepareRemoteProviderPackOnTargetInput,
+): Promise<{ root: string; manifest: RemoteProviderPackManifest; source: "staged" | "preinstalled" | "uploaded" }> {
   const remoteTarget = input.target, remoteCommandRunner = input.runner;
   const configuredProviderPackRoot = input.configuredProviderPackRoot;
   const expectedProviderPackManifest = input.manifest;
-  const stagedRemoteProviderPackRoot = posix.join(remoteTarget.remoteCwd, ".paperclip-runtime", "paperclip-runner", "provider-pack");
+  const stagedRemoteProviderPackRoot = usesFixedPiProviderPackRoot(expectedProviderPackManifest, input.provider)
+    ? stagedPiProviderPackRootForManifest(expectedProviderPackManifest)
+    : posix.join(remoteTarget.remoteCwd, ".paperclip-runtime", "paperclip-runner", "provider-pack");
   let activeRemoteProviderPackRoot: string | null = null;
   let preinstalledProviderPackRoots: string[] = [];
   let selectedProviderPackManifest = expectedProviderPackManifest;
@@ -21092,6 +21264,40 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       "stderr",
       "[paperclip-runner] reusing manifest-matched provider pack from the workspace\n",
     );
+  }
+  if (usesFixedPiProviderPackRoot(selectedProviderPackManifest, input.provider)
+      && activeRemoteProviderPackRoot === stagedPiProviderPackRootForManifest(selectedProviderPackManifest)) {
+    try { await input.onPiProviderPackInUse?.(selectedProviderPackManifest.digest); } catch {}
+  }
+  if (usesFixedPiProviderPackRoot(selectedProviderPackManifest, input.provider)
+      && activeRemoteProviderPackRoot === stagedPiProviderPackRootForManifest(selectedProviderPackManifest)
+      && input.liveLeaseProviderPackDigests !== undefined) {
+    let liveDigests: readonly string[] | null = null;
+    try {
+      const resolved = typeof input.liveLeaseProviderPackDigests === "function"
+        ? await input.liveLeaseProviderPackDigests()
+        : input.liveLeaseProviderPackDigests;
+      if (Array.isArray(resolved)) liveDigests = resolved;
+    } catch {}
+    if (liveDigests === null) {
+      try { await input.onLog?.("stderr", "[paperclip-runner] could not read live leases while pruning staged Pi provider packs\n"); } catch {}
+      try {
+        await input.trace?.record({
+          name: "provider_pack.prune",
+          startedAtMs: Date.now(),
+          endedAtMs: Date.now(),
+          attributes: { removedDigests: 0 },
+        });
+      } catch {}
+    } else {
+      await pruneStagedPiProviderPacks({
+        runner: remoteCommandRunner,
+        cwd: remoteTarget.remoteCwd,
+        keepDigests: [selectedProviderPackManifest.digest, expectedProviderPackManifest.digest, ...liveDigests],
+        trace: input.trace,
+        onLog: input.onLog,
+      });
+    }
   }
   return { root: activeRemoteProviderPackRoot!, manifest: selectedProviderPackManifest, source: packSource };
 }
@@ -24472,7 +24678,7 @@ async function createRunnerdBackendWithinSessionClaim(
       requiresRemoteProviderPack, configuredProviderPackRoot,
       provider: input.execution.provider,
     });
-  const stagedRemoteProviderPackRoot = remoteRuntimeRoot
+  let stagedRemoteProviderPackRoot = remoteRuntimeRoot
     ? posix.join(remoteRuntimeRoot, "provider-pack")
     : null;
   let activeRemoteProviderPackRoot: string | null = null;
@@ -24571,6 +24777,9 @@ async function createRunnerdBackendWithinSessionClaim(
   let providerPackAuthority = adoptingPersistedRemoteRunner ? null : selectProviderPackAuthority(reattachProviderPack);
   let expectedProviderPackManifest: RemoteProviderPackManifest | null = providerPackAuthority?.manifest
     ?? providerArtifacts?.manifest as RemoteProviderPackManifest ?? null;
+  if (remoteRuntimeRoot && input.execution.provider.kind === "pi_rpc" && expectedProviderPackManifest) {
+    stagedRemoteProviderPackRoot = stagedPiProviderPackRootForManifest(expectedProviderPackManifest);
+  }
   let providerPackVerified = false;
   // Set when a persisted-runner reattachment finds that runner settled and
   // exited. The transport then relaunches it from durable state, which needs
@@ -24874,6 +25083,17 @@ async function createRunnerdBackendWithinSessionClaim(
       const startupSignal = nativeSessionStartups.get(sourceRunId)?.providerPackSourceAbort.signal;
       const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
       const sourceSignals = [startupSignal, contextSignal].filter((signal): signal is AbortSignal => !!signal);
+      // Fork: the live leases on this box name the staged packs that pruning must keep.
+      const livePackBox = remoteTarget.transport === "sandbox"
+        ? (() => {
+            const providerLeaseId = remoteTarget.sandboxLeaseAcquisition?.providerLeaseId ?? remoteTarget.leaseId;
+            return providerLeaseId && remoteTarget.environmentId
+              ? { environmentId: remoteTarget.environmentId, provider: remoteTarget.providerKey ?? null, providerLeaseId }
+              : null;
+          })()
+        : remoteTarget.environmentId && remoteTarget.leaseId
+          ? { environmentId: remoteTarget.environmentId, provider: null, providerLeaseId: remoteTarget.leaseId }
+          : null;
       const prepared = await prepareRemoteProviderPackOnTarget({
         target: remoteTarget, runner: remoteCommandRunner, configuredProviderPackRoot,
         manifest: expectedProviderPackManifest, ...(packProvider ? { provider: packProvider } : {}),
@@ -24881,6 +25101,31 @@ async function createRunnerdBackendWithinSessionClaim(
         signal: sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined,
         acceptProvenanceDifferences: providerPackProvenanceReuseAllowed({ retainProviderPack, explicitProviderPackSelection,
           authoritySelectable: providerPackAuthority !== null }),
+        ...(livePackBox ? {
+          liveLeaseProviderPackDigests: () => livePiProviderPackDigestsOnBox({
+            db: input.db,
+            companyId: input.execution.binding.companyId,
+            ...livePackBox,
+          }),
+          ...(remoteTarget.transport === "sandbox" && remoteTarget.leaseId ? {
+            onPiProviderPackInUse: async (digest: string) => {
+              try {
+                await input.db.update(environmentLeases).set({
+                  metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+                    providerPackDigest: digest,
+                  })}::jsonb`,
+                  updatedAt: new Date(),
+                }).where(and(
+                  eq(environmentLeases.id, remoteTarget.leaseId!),
+                  eq(environmentLeases.companyId, input.execution.binding.companyId),
+                  eq(environmentLeases.heartbeatRunId, input.execution.binding.runId),
+                  eq(environmentLeases.providerLeaseId, livePackBox.providerLeaseId),
+                  inArray(environmentLeases.status, [...SANDBOX_ALLOCATION_HOLDER_STATUSES]),
+                ));
+              } catch {}
+            },
+          } : {}),
+        } : {}),
       });
       if (prepared.manifest.digest !== expectedProviderPackManifest.digest) {
         providerPackAuthority!.select(prepared.manifest);
