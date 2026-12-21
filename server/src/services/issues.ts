@@ -9531,14 +9531,12 @@ export function issueService(db: Db) {
   async function addStopRelayCommentIfNeeded(
     child: Pick<typeof issues.$inferSelect, "id" | "companyId" | "parentId" | "status" | "identifier">,
     dbOrTx: any = db,
-    refusal?: { episode: string; band: number; attempt: number },
-    recipientId = child.parentId,
-    dependencyKey?: string,
+    notice?: { recipientId: string; key: string; relation: "dependency" | "child" },
   ) {
-    if (!recipientId || (!refusal && child.status !== "blocked" && child.status !== "cancelled")) return null;
+    const recipientId = notice?.recipientId ?? child.parentId;
+    if (!recipientId || (!notice && child.status !== "blocked" && child.status !== "cancelled")) return null;
 
-    const episode = refusal ? `refusal:${refusal.episode}:${refusal.band}:${refusal.attempt}` : child.status;
-    const relayKey = dependencyKey ?? `issue-stop-relay:${child.id}:${episode}`;
+    const relayKey = notice?.key ?? `issue-stop-relay:${child.id}:${child.status}`;
     await dbOrTx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${relayKey}, 0))`,
     );
@@ -9546,10 +9544,9 @@ export function issueService(db: Db) {
     const childIdentifier = child.identifier?.trim() || child.id;
     const childPrefix = childIdentifier.split("-")[0] || "PAP";
     // The child may be a low-trust worker. Neither a report nor an error is safe to quote here.
-    const event = refusal ? `could not continue automatically (attempt ${refusal.attempt}, band ${refusal.band})`
-      : `transitioned to \`${child.status}\``;
-    const body = dependencyKey ? "A prerequisite needs attention. Check this task's dependencies."
-      : `System relay: [${childIdentifier}](/${childPrefix}/issues/${childIdentifier}) ${event}.`;
+    const body = !notice ? `System relay: [${childIdentifier}](/${childPrefix}/issues/${childIdentifier}) transitioned to \`${child.status}\`.`
+      : notice.relation === "child" ? "A child task needs attention. Check this task's children."
+      : "A prerequisite needs attention. Check this task's dependencies.";
     const existingRelay = await dbOrTx
       .select({ id: issueComments.id })
       .from(issueComments)
@@ -9560,7 +9557,7 @@ export function issueService(db: Db) {
           eq(issueComments.authorType, "system"),
           // Only unversioned parent reports predate the stored key. The
           // same text on a prior dependency stop cannot settle this one.
-          or(eq(issueComments.clientRequestId, relayKey), refusal || dependencyKey ? undefined : eq(issueComments.body, body)),
+          or(eq(issueComments.clientRequestId, relayKey), notice ? undefined : eq(issueComments.body, body)),
         ),
       )
       .limit(1)
@@ -9591,7 +9588,7 @@ export function issueService(db: Db) {
           }>,
         ) => rows[0] ?? null,
       );
-    if (!parent || (refusal && (!parent.assigneeAgentId || ["done", "cancelled"].includes(parent.status)))) return null;
+    if (!parent || (notice && (!parent.assigneeAgentId || ["done", "cancelled"].includes(parent.status)))) return null;
 
     const [comment] = await insertIssueComment(dbOrTx, {
       companyId: child.companyId,
@@ -14802,9 +14799,9 @@ export function issueService(db: Db) {
           companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
-        if (checkoutRunId && expectedStatuses.includes("blocked") && await isStopRelayDelivery(tx as unknown as Db, {
+        const noticeOnly = checkoutRunId && expectedStatuses.includes("blocked") && await isStopRelayDelivery(tx as unknown as Db, {
           companyId, issueId: id, agentId, runId: checkoutRunId,
-        })) throw conflict("A stop notice cannot release a blocked task", { issueId: id });
+        });
         if (options.savedRun && !await savedRunCurrent(tx as unknown as Db, options.savedRun, "checkout")) {
           throw conflict("Issue checkout conflict", { issueId: id });
         }
@@ -14893,6 +14890,7 @@ export function issueService(db: Db) {
                 sql`${issues.lastStatusDecisionId} is not distinct from ${options.continuationState.lastStatusDecisionId}`,
                 sql`${issues.executionRunId} = ${checkoutRunId}`,
               ) : inArray(issues.status, expectedStatuses),
+              noticeOnly ? ne(issues.status, "blocked") : undefined,
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),

@@ -112,7 +112,11 @@ describe("automatic continuation refusal relay", () => {
     expect(comments).toHaveLength(2);
     const stops = comments.filter(row => row.body.includes("transitioned to `blocked`"));
     expect(stops).toHaveLength(1);
-    expect(comments.every(row => row.body.includes(f.identifier))).toBe(true);
+    expect(stops[0]!.body).toContain(f.identifier);
+    const refusal = comments.find(row => row.id !== stops[0]!.id)!;
+    expect(refusal).toMatchObject({ body: "A child task needs attention. Check this task's children.",
+      clientRequestId: expect.stringMatching(/^dependency-stop:[0-9a-f]{64}$/) });
+    for (const field of [f.identifier, f.childId, f.childAgentId]) expect(JSON.stringify(refusal)).not.toContain(field);
     // The route can coalesce a stop with a queued run. Count deliveries by
     // their comment IDs, not by the possibly coalesced reason or outbox row.
     await vi.waitFor(async () => {
