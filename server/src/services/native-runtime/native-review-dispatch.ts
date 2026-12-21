@@ -4,6 +4,7 @@ import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modul
 import { agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
+import { parseObject } from "../../adapters/utils.js";
 import { assertAgentLocalRunSlotFree, assertServerRunSlotFree } from "../heartbeat/run-slot-admission.js";
 import { claimNativeReviewExecutionLock, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 
@@ -23,13 +24,14 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
       eq(issues.id, issueId), eq(issues.companyId, input.run.companyId),
     )).for("update");
     if (!issue) return null;
+    let wake: typeof agentWakeupRequests.$inferSelect | undefined;
     if (input.run.wakeupRequestId) {
-      const [wake] = await tx.select().from(agentWakeupRequests).where(and(
+      [wake] = await tx.select().from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.id, input.run.wakeupRequestId),
         eq(agentWakeupRequests.companyId, input.run.companyId),
         eq(agentWakeupRequests.agentId, input.run.agentId),
       )).for("update");
-      if (!wake || wake.status !== "queued" || wake.runId !== input.run.id) return null;
+      if (!wake || wake.runId !== input.run.id) return null;
     }
     const [run] = await tx.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, input.run.id), eq(heartbeatRuns.companyId, input.run.companyId),
@@ -37,6 +39,10 @@ export async function claimQueuedNativeReviewRun(db: Db, input: {
     )).for("update");
     if (!run || run.status !== "queued" || run.wakeupRequestId !== input.run.wakeupRequestId) return null;
     if ((run.contextSnapshot as Record<string, unknown> | null)?.issueId !== issueId) return null;
+    // Fork: a configuration-supersession requeue puts back only the run, and its own wake stays
+    // claimed. Accept that wake from the locked run's ready receipt, as the queued-comment claim does.
+    if (wake && wake.status !== "queued" && !(wake.status === "claimed"
+      && parseObject(run.resultJson?.configurationSupersession).state === "ready")) return null;
     await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
       await assertNoExternalOverlap(tx, run.companyId, run.agentId);
       // Review validation below also rejects a missing agent.

@@ -142,6 +142,8 @@ export async function requeueConfigurationSupersession(db: Db, original: Run): P
       completionContractId: null, completionContractSha256: null, nativePhase: null, nativePhaseUpdatedAt: null,
       processPid: null, processGroupId: null, processStartedAt: null,
       controllerBootId: null, controllerLeaseExpiresAt: null,
+      // Fork: the refused attempt's finalization bound; its teardown has finished.
+      executionControlDeadlineAt: null,
       contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - array['paperclipEnvironment','paperclipSecrets','paperclipSecretIdentity','skillVersions','skillSelectionSnapshot','shadowedSkills']`,
       resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'heldNativeConfigurationEnd') || ${JSON.stringify({ configurationSupersession: { ...receipt, state: "ready" } })}::jsonb`,
       usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) - 'budgetDispatch'`,
