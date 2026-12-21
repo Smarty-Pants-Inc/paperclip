@@ -17552,6 +17552,8 @@ export function issueRoutes(
           : (updateFields.assigneeUserId as string | null);
       let expectedPersonalProjectResponsibleUserId: string | undefined;
       if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined) {
+        // This write would start a personal private project, even for a task that is already private.
+        assertNewPrivateRootAllowed("task");
         const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
           previousAssigneeAgentId: existing.assigneeAgentId,
           previousAssigneeUserId: existing.assigneeUserId,

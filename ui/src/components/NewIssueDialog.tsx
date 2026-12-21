@@ -619,7 +619,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const inheritedPrivacyReason = privacyParent?.visibility === "private"
     ? `Subtask of private task ${privacyParent.title || newIssueDefaults.parentTitle || parentIssueLabel}`
     : inheritedPrivateProject ? `In private project ${inheritedPrivateProject.name}` : undefined;
-  const effectivePrivate = (isPrivate && privateControls) || inheritsPrivateAccess
+  const effectivePrivate = isPrivate || inheritsPrivateAccess
     || orderedProjects.some(project => project.id === projectId && project.visibility === "private");
 
   const selectedAssignee = useMemo(() => parseAssigneeValue(assigneeValue), [assigneeValue]);
@@ -1620,7 +1620,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                   options: capabilitiesError ? [] : sandboxSizes, value: sandboxSize, onChange: setSandboxSize, refused: Boolean(sandboxSizeRefusal),
                   unavailableReason: capabilitiesError ? describeError(capabilitiesError).body : undefined,
                 } : undefined,
-                privacy: parentPrivacyUnresolved || (!privateControls && !inheritedPrivacyReason) ? undefined : {
+                privacy: parentPrivacyUnresolved || (!privateControls && !inheritedPrivacyReason && !isPrivate) ? undefined : {
                   private: effectivePrivate,
                   inherited: inheritedPrivacyReason,
                   onChange: (checked) => {

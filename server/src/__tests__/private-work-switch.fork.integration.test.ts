@@ -334,9 +334,23 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
     expect(posted.status, JSON.stringify(posted.body)).toBeLessThan(300);
     const [inChannel] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, "Posted in the private channel")));
     expect(inChannel?.visibility).toBe("private");
-    // The same value on a standing private task is not a new private root either.
+    for (const body of [{ path: "standing-private/nested" }, { path: "standing-private/nested-marked", visibility: "private" }]) {
+      const nested = await ada("POST", `/companies/${companyId}/channels`, body);
+      expect(nested.status, JSON.stringify(nested.body)).toBeLessThan(300);
+      expect(JSON.stringify(nested.body)).toContain("\"visibility\":\"private\"");
+    }
+    // The same value on a standing private task in its project is not a new private root either.
     const same = await ada("PATCH", `/issues/${standing.privateTask.id}`, { visibility: "private" });
     expect(same.status, JSON.stringify(same.body)).toBe(200);
+  });
+
+  it("refuses a private mark that would file a private channel's task into a personal project", async () => {
+    const ada = as("ada");
+    const [inChannel] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, "Posted in the private channel")));
+    expect(inChannel?.projectId ?? null).toBeNull();
+    expectRefused(await ada("PATCH", `/issues/${inChannel!.id}`, { visibility: "private" }));
+    const read = await ada("GET", `/issues/${inChannel!.id}`);
+    expect(read.body).toMatchObject({ visibility: "private", projectId: null });
   });
 
   it("keeps 'Make public' and the child rule", async () => {
