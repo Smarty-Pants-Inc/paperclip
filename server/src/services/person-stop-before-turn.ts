@@ -228,6 +228,47 @@ export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
   }), 3, { shouldRetry: error => postgresErrorCode(error) === "40P01" });
 }
 
+/**
+ * Gives each message of a chat receipt that a Stop has just given input back to, whose own chat receipt the channel coalesced
+ * into it while both waited (`coalescedIntoWakeupRequestId`), back to that own receipt: the chat's owner admits a receipt with
+ * its own message only (chat-channels/inbound/wakeups.ts), so a message left on another's receipt would never get a run. Each
+ * reopened receipt is marked as given back by this run, so it absorbs nothing and is admitted in its saved order after the
+ * ones before it. A receipt left with none of its messages is put back as it was before the release (`before`).
+ * Returns each moved message's own receipt id. The caller holds the issue lock and these wakes' row locks.
+ */
+async function splitMergedChatReceipt(tx: Pick<Db, "select" | "update">, input: { companyId: string; runId: string;
+  receipt: typeof agentWakeupRequests.$inferSelect; now: Date }) {
+  const moved = new Map<string, string>();
+  const { receipt: before } = input;
+  if (before.idempotencyKey?.startsWith("chat-inbound:") !== true) return moved;
+  const [host] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, before.id),
+    eq(agentWakeupRequests.companyId, input.companyId)));
+  if (!host || host.status !== "deferred_issue_execution" || host.runId) return moved;
+  const held = queuedCommentIdsFromWakePayload(host.payload);
+  const own = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
+    eq(agentWakeupRequests.agentId, host.agentId), eq(agentWakeupRequests.status, "coalesced"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
+    sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId' = ${host.id}`))
+    .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
+  for (const receipt of own) {
+    const commentId = asRecord(receipt.payload)?.wakeCommentId;
+    if (typeof commentId !== "string" || !held.includes(commentId) || moved.has(commentId)) continue;
+    const kept = { ...(asRecord(receipt.payload) ?? {}) };
+    delete kept.coalescedIntoWakeupRequestId;
+    await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, finishedAt: null, error: null,
+      updatedAt: input.now, payload: withQueuedCommentIdsInWakePayload({ ...kept, steeredWakeReleasedFromRun: input.runId }, [commentId]) })
+      .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, input.companyId)));
+    moved.set(commentId, receipt.id);
+  }
+  if (!moved.size) return moved;
+  const rest = held.filter(id => !moved.has(id));
+  await tx.update(agentWakeupRequests).set(rest.length
+    ? { updatedAt: input.now, payload: withQueuedCommentIdsInWakePayload(host.payload, rest) }
+    : { status: before.status, finishedAt: before.finishedAt, error: before.error, updatedAt: input.now, payload: before.payload })
+    .where(and(eq(agentWakeupRequests.id, host.id), eq(agentWakeupRequests.companyId, input.companyId)));
+  return moved;
+}
+
 /** A provider's clear_queue receipt cannot move the person's click cutoff. */
 export async function settleProviderReturnedStopInput(db: Db, run: Run, returnedIds: string[]) {
   const issueId = run.nativeIssueId ?? run.issueId ?? asRecord(run.contextSnapshot)?.issueId;
@@ -307,8 +348,12 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         const released = acked ? await releaseSteer(tx, { companyId: run.companyId, runId: run.id, queueId: acked.id,
           commentId: comment.id, now }) : null;
         if (released) {
-          readmitted[comment.id] = released;
-          if (!releases[comment.id]) releases[comment.id] = { wakeId: released, at: now.toISOString(), personStop: true };
+          // A merged receipt holds other messages whose own receipts the channel coalesced into it; the chat's owner admits
+          // it with its own message alone. Each of them goes back to its own receipt, or it is never admitted.
+          const split = await splitMergedChatReceipt(tx, { companyId: run.companyId, runId: run.id, receipt: acked, now });
+          const wakeId = split.get(comment.id) ?? released;
+          readmitted[comment.id] = wakeId;
+          if (!releases[comment.id]) releases[comment.id] = { wakeId, at: now.toISOString(), personStop: true };
           continue;
         }
         const receipt = wakes.find(wake => wake.runId === run.id && wake.status === "coalesced"

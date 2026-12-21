@@ -4,6 +4,7 @@ import { beforeAll, expect, it } from "vitest";
 import { agents, agentWakeupRequests, chatEndpoints, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { extractWakeCommentIds, heartbeatService } from "../../services/heartbeat.js";
 import { settleProviderReturnedStopInput } from "../../services/person-stop-before-turn.js";
+import { queuedCommentIdsFromWakePayload as queuedIds, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { createChatChannelHarness } from "./harness.js";
 import { type TestDb, describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.js";
 
@@ -101,4 +102,96 @@ describeEmbeddedPostgres("a person's Stop on a message their linked chat account
     }
     await heartbeat.drainActiveRunExecutions();
   }, 120_000);
+
+  // Two messages in one thread, A then B, arrive behind the running turn: the channel merges B into A's waiting chat receipt
+  // and marks B's own receipt coalesced into it. The person steers A, B or both, then presses Stop, and Pi hands back what
+  // was steered. Each message must get a run of its own, A then B: B must not stay coalesced into A's receipt, which the
+  // chat's owner admits with A alone.
+  for (const steered of ["A", "B", "both"] as const) {
+    it(`gives each merged message its own run when the person steered ${steered === "both" ? "both" : `only ${steered}`}`, async () => {
+      const fixture = await h.seedCompany();
+      const { companyId, assignedAgentId: agentId } = fixture;
+      await db.update(companies).set({ defaultResponsibleUserId: "owner-user" }).where(eq(companies.id, companyId));
+      const slack = await h.configuredSlackEndpoint(fixture, { linkedBoardUser: true });
+      await db.update(chatEndpoints).set({ status: "active" }).where(eq(chatEndpoints.id, slack.endpoint.id));
+      const deliver = (thread: ReturnType<typeof makeThread>["thread"], id: string, text: string, mentioned = false) => h.deliverMessage({
+        callbacks: slack.callbacks, endpointId: slack.endpoint.id, thread, trigger: mentioned ? "mention" : "subscribed_message",
+        message: makeMessage({ id, text, userId: "UBOARD", mentioned }) });
+      const { thread } = makeThread({ channelId: "CMERGE", id: "slack:CMERGE:200.1", name: "notes" });
+      await deliver(thread, "200.1", "@maya draft the notes", true);
+      const [conversation] = await h.readChatConversationsByEndpointId(slack.endpoint.id);
+      const issueId = conversation!.issueId!;
+      await db.update(agents).set({ adapterType: "paperclip_runner", status: "running",
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+      const [opening] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+      const startedAt = new Date(Date.now() - 60_000);
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId, status: "running",
+        startedAt, runtimeMode: "native", runtimeModeResolvedAt: startedAt, invocationSource: "assignment", responsibleUserId: "owner-user",
+        runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } },
+        contextSnapshot: { issueId, taskId: issueId, chatConversationId: conversation!.id, wakeCommentIds: [opening!.payload?.wakeCommentId] } })
+        .returning();
+      await db.update(agentWakeupRequests).set({ status: "completed", runId: run!.id, finishedAt: new Date() }).where(eq(agentWakeupRequests.id, opening!.id));
+      await db.update(issues).set({ status: "in_progress", executionRunId: run!.id, executionLockedAt: startedAt }).where(eq(issues.id, issueId));
+      const heartbeat = heartbeatService(db);
+      slack.wakeup.mockImplementation(heartbeat.wakeup);
+
+      await deliver(thread, "200.2", "Use the March figures.");
+      await deliver(thread, "200.3", "And add a summary line.");
+      const comments = await h.readIssueCommentsByIssueId(issueId);
+      const a = comments.find(row => row.body.includes("March figures"))!;
+      const b = comments.find(row => row.body.includes("summary line"))!;
+      const chatReceipts = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`, sql`${agentWakeupRequests.id} <> ${opening!.id}::uuid`))
+        .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
+      const [hostBefore, ownB] = await chatReceipts();
+      // The channel merged them: A's receipt holds both, and B's own receipt is coalesced into it.
+      expect(queuedIds(hostBefore!.payload)).toEqual([a.id, b.id]);
+      expect(ownB).toMatchObject({ status: "coalesced", runId: null, payload: { coalescedIntoWakeupRequestId: hostBefore!.id } });
+
+      // The person steers; the provider's ACK names the merged receipt. Steering both cancels it; steering one leaves the
+      // other waiting on it. Then the same person presses Stop, and Pi hands back what was steered.
+      const taken = steered === "A" ? [a.id] : steered === "B" ? [b.id] : [a.id, b.id];
+      const pressedAt = new Date();
+      const left = [a.id, b.id].filter(id => !taken.includes(id));
+      await db.update(agentWakeupRequests).set(left.length ? { payload: withQueuedCommentIdsInWakePayload(hostBefore!.payload, left) }
+        : { status: "cancelled", finishedAt: pressedAt }).where(eq(agentWakeupRequests.id, hostBefore!.id));
+      await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: Object.fromEntries(taken.map(id => [id, {
+        status: "acknowledged", queueId: hostBefore!.id, turnId: randomUUID(), acknowledgedAt: pressedAt.toISOString() }])),
+        personStop: { requestedAt: new Date(pressedAt.getTime() + 1).toISOString(), userId: "owner-user" } } }).where(eq(heartbeatRuns.id, run!.id));
+      const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+      await settleProviderReturnedStopInput(db, stopped!, taken);
+      const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+      expect((settled!.resultJson as { personStop?: { returned?: string[] } }).personStop?.returned ?? [],
+        "neither goes to the input box").toEqual([]);
+
+      // The stopped run ends; the chat's own owner admits what waits.
+      await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, issueId));
+      const later = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`, sql`${heartbeatRuns.id} <> ${run!.id}::uuid`))
+        .orderBy(asc(heartbeatRuns.createdAt));
+      const settle = async () => {
+        for (let pass = 0; pass < 2; pass += 1) {
+          await heartbeat.reconcileStrandedAssignedIssues({ companyId });
+          await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 120_000) }).where(eq(agentWakeupRequests.companyId, companyId));
+          await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+        }
+      };
+      await settle();
+      const first = await later();
+      expect(first, "A's run comes first").toHaveLength(1);
+      expect(extractWakeCommentIds(first[0]!.contextSnapshot)).toEqual([a.id]);
+      // A's run ends; B's turn comes, on its own chat receipt and in its own conversation.
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, first[0]!.id));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, issueId));
+      await settle();
+      const runs = await later();
+      expect(runs.map(row => extractWakeCommentIds(row.contextSnapshot)), "B gets a run of its own, after A's").toEqual([[a.id], [b.id]]);
+      expect(runs[1]!.contextSnapshot).toMatchObject({ chatConversationId: conversation!.id });
+      expect(runs[1]!.responsibleUserId).toBe("owner-user");
+      const [ownBAfter] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ownB!.id));
+      expect(ownBAfter, "B is admitted on its own chat receipt").toMatchObject({ runId: runs[1]!.id });
+      await heartbeat.drainActiveRunExecutions();
+    }, 120_000);
+  }
 });
