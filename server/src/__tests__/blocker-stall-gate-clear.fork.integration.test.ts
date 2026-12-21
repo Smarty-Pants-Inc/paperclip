@@ -67,9 +67,8 @@ const support = await getEmbeddedPostgresTestSupport();
     }, { timeout: 10_000 });
   }
 
-  async function baseFixture(status: "blocked" | "todo" = "blocked") {
-    const companyId = randomUUID(), userId = randomUUID(), agentId = randomUUID(), waiterId = randomUUID(),
-      blockerId = randomUUID(), actionId = randomUUID();
+  async function baseFixture(status: "blocked" | "todo" = "blocked", blockerId = randomUUID()) {
+    const companyId = randomUUID(), userId = randomUUID(), agentId = randomUUID(), waiterId = randomUUID(), actionId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companies).values({ id: companyId, name: "Gate clear", issuePrefix: `G${companyId.replaceAll("-", "").slice(0, 7)}`, defaultResponsibleUserId: userId });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
@@ -357,8 +356,11 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("reaches a waiting parent after a full page of already delivered stalls", async () => {
     const { coordinator: work } = await startWorker();
-    const { companyId, agentId, waiterId, userId } = await baseFixture();
-    const ids = Array.from({ length: 26 }, () => randomUUID()).sort();
+    // The existing blocker sorts just before the last child on page two.
+    // Its wake can occupy the parent while the child's wake is being sent.
+    const ids = Array.from({ length: 27 }, () => randomUUID()).sort();
+    const [blockerId] = ids.splice(25, 1);
+    const { companyId, agentId, waiterId, userId } = await baseFixture("blocked", blockerId);
     const stalled = ids.map(id => ({ id, actionId: randomUUID() }));
     await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
     await db.insert(issues).values(stalled.map(({ id }) => ({ id, companyId, status: "blocked", parentId: waiterId,
@@ -377,8 +379,16 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     const last = stalled.at(-1)!;
     const key = issueBlockerStalledWakeKey({ waiterIssueId: waiterId, stalledIssueId: last.id, recoveryActionId: last.actionId });
-    await vi.waitFor(async () => expect((await stalledWakes(companyId, waiterId)).filter(row => row.idempotencyKey === key))
-      .toHaveLength(1), { timeout: 10_000 });
+    // Promotion changes the receipt's reason to issue_execution_promoted.
+    // The key and the receiving run's stall context must survive either path.
+    await vi.waitFor(async () => {
+      const runs = await db.select({ context: heartbeatRuns.contextSnapshot }).from(agentWakeupRequests)
+        .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, agentWakeupRequests.runId))
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, key),
+          eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+      expect(runs).toMatchObject([{ context: { issueId: waiterId,
+        blockerStall: { stalledIssueId: last.id, recoveryAction: { id: last.actionId } } } }]);
+    }, { timeout: 10_000 });
     expect(errors).toEqual([]);
   }, 60_000);
 
