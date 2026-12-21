@@ -4,7 +4,7 @@ import { companySecrets, companySecretVersions, companySecretProposals, managedA
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
-import { assertCredentialDestination, CONNECTION_SECRET_KEY_PREFIX } from "./connection-credential-destination.js";
+import { assertCredentialDestination, CONNECTION_SECRET_KEY_PREFIX, connectionOwnedSecretProviderMetadata, isConnectionOwnedSecret } from "./connection-credential-destination.js";
 import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "./secrets.js";
 
 function isConnectionOAuthTokenPath(configPath: string) {
@@ -69,7 +69,7 @@ export async function writeConnectionCredential(
     if (existing?.status === "active" && (input.ownerUserId
       ? existing.scope === "user" && Boolean(existing.userSecretDefinitionId)
       : existing.scope === "company")) {
-      const secret = input.ownerUserId
+      let secret = input.ownerUserId
         ? await vault.rotateCurrentUserSecretValue(input.companyId, input.ownerUserId, existing.id,
           { value: input.value, preserveAiSessionEpoch: input.preserveOAuthIdentity }, input.actor)
         : await vault.rotate(existing.id, { value: input.value, preserveAiSessionEpoch: input.preserveOAuthIdentity }, input.actor);
@@ -78,7 +78,14 @@ export async function writeConnectionCredential(
         await db.update(companySecrets).set({ systemPurpose: "connection_oauth" }).where(and(
           eq(companySecrets.id, existing.id), eq(companySecrets.companyId, input.companyId), isNull(companySecrets.systemPurpose),
         ));
-        return { secret: { ...secret, systemPurpose: "connection_oauth" }, created: false, definitionId: null };
+        secret = { ...secret, systemPurpose: "connection_oauth" };
+      }
+      if (!input.ownerUserId && !isConnectionOwnedSecret(existing)) {
+        const providerMetadata = connectionOwnedSecretProviderMetadata(existing.providerMetadata);
+        await db.update(companySecrets).set({ providerMetadata }).where(and(
+          eq(companySecrets.id, existing.id), eq(companySecrets.companyId, input.companyId),
+        ));
+        secret = { ...secret, providerMetadata };
       }
       return { secret, created: false, definitionId: null };
     }
@@ -92,9 +99,10 @@ export async function writeConnectionCredential(
     description: `Credential for ${input.connectionName} (${input.configPath}).`,
   };
   if (!input.ownerUserId) {
+    const companyMetadata = { ...metadata, providerMetadata: connectionOwnedSecretProviderMetadata() };
     const secret = isConnectionOAuthTokenPath(input.configPath)
-      ? await vault.createSystemSecret(input.companyId, { ...metadata, value: input.value }, "connection_oauth", input.actor ?? undefined)
-      : await vault.create(input.companyId, { ...metadata, value: input.value }, input.actor);
+      ? await vault.createSystemSecret(input.companyId, { ...companyMetadata, value: input.value }, "connection_oauth", input.actor ?? undefined)
+      : await vault.create(input.companyId, { ...companyMetadata, value: input.value }, input.actor);
     return { secret, created: true, definitionId: null };
   }
   let definition = input.definitionKey ? (await db.select().from(userSecretDefinitions).where(and(

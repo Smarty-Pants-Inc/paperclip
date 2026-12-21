@@ -32,6 +32,22 @@ export const CREDENTIAL_DESTINATION_CHANGED = "credential_destination_changed";
 /** Connection setup gives every credential it saves a key that starts with this. */
 export const CONNECTION_SECRET_KEY_PREFIX = "tool_app.";
 
+/** providerMetadata key stamped on a company secret that connection setup saved itself. */
+const CONNECTION_OWNED_SECRET_METADATA_KEY = "paperclipConnectionOwned";
+
+export function connectionOwnedSecretProviderMetadata(providerMetadata?: Record<string, unknown> | null): Record<string, unknown> {
+  return { ...(providerMetadata ?? {}), [CONNECTION_OWNED_SECRET_METADATA_KEY]: true };
+}
+
+export function isConnectionOwnedSecret(
+  secret: { key?: string | null; providerMetadata?: unknown } | null | undefined,
+): boolean {
+  if (!secret || typeof secret.key !== "string" || !secret.key.startsWith(CONNECTION_SECRET_KEY_PREFIX)) return false;
+  const metadata = secret.providerMetadata;
+  return Boolean(metadata && typeof metadata === "object" && !Array.isArray(metadata)
+    && (metadata as Record<string, unknown>)[CONNECTION_OWNED_SECRET_METADATA_KEY] === true);
+}
+
 /** Where a person adds an app. */
 export const ADD_APP_URL = "/apps/connect";
 
@@ -490,7 +506,7 @@ export async function assertSecretsIssuedForAddress(
   const destinations = credentialDestinations(target.config);
   for (const secretId of [...new Set(refs.map((ref) => ref.secretId))].sort()) {
     // Two connections that take up the same secret at once check it one after the other.
-    const [secret] = await db.select({ purpose: companySecrets.systemPurpose, key: companySecrets.key }).from(companySecrets)
+    const [secret] = await db.select({ purpose: companySecrets.systemPurpose, key: companySecrets.key, providerMetadata: companySecrets.providerMetadata }).from(companySecrets)
       .where(and(eq(companySecrets.id, secretId), eq(companySecrets.companyId, companyId))).for("no key update");
     const uses = (column: typeof toolConnections.credentialRefs | typeof toolConnections.credentialSecretRefs | typeof connectionGrants.credentialSecretRefs) =>
       sql<boolean>`${column} @> ${JSON.stringify([{ secretId }])}::jsonb`;
@@ -502,7 +518,7 @@ export async function assertSecretsIssuedForAddress(
     ));
     const own = users.some((user) => user.id === target.connectionId);
     // Once no connection uses a credential that setup saved, nothing says where it may go.
-    const orphaned = users.length === 0 && secret?.key.startsWith(CONNECTION_SECRET_KEY_PREFIX);
+    const orphaned = users.length === 0 && isConnectionOwnedSecret(secret);
     const addresses = await Promise.all(users.map((user) => issuedFor(db, user)));
     if ((secret?.purpose && !own) || orphaned || addresses.some((address) => !address || !sameDestinations(address, destinations))) {
       throw conflict("This credential was saved for another app. Enter a credential for this app instead.", {
