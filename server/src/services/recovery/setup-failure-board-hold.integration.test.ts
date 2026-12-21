@@ -274,6 +274,19 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     expect(issue.status).toBe("blocked");
   });
 
+  it("does not suppress the board handoff for a setup failure past the continuation window", async () => {
+    const f = await seed();
+    const hb = heartbeatService(db);
+    const { issueId, run } = await createTask(f);
+    await finishQueuedRun(hb, f.companyId, run.id);
+    await ageIssueIntoRecovery(f.companyId, issueId, 8 * 24 * 60 * 60_000);
+    const result = await hb.reconcileStrandedAssignedIssues({
+      companyId: f.companyId, issueId, skipExternalConversationSettlement: true, skipRelatedRecovery: true,
+    });
+    expect(result.escalated).toBe(1);
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(1);
+  });
+
   it("keeps the board card for a setup failure after provider work started", async () => {
     const f = await seed();
     const hb = heartbeatService(db);
