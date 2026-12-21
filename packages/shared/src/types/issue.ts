@@ -190,6 +190,33 @@ export interface IssueAssigneeAdapterOverrides {
   useProjectWorkspace?: boolean;
 }
 
+/** The list for an existing Pi task or conversation. The server selects one route per model. */
+export interface IssuePiSelectionRow {
+  model: string;
+  family: "anthropic" | "openai" | "deepseek" | "gemini" | null;
+  aiConnection: NonNullable<IssueAssigneeAdapterOverrides["aiConnection"]> | null;
+  harness: "pi_rpc";
+  levels: readonly string[];
+  level: string | null;
+  isAgentDefault: boolean;
+  available: boolean;
+  unavailableReason: string | null;
+  notice?: string | null;
+  carries?: boolean;
+  contextWindow?: number;
+  compactAbove?: number;
+  input?: readonly string[];
+}
+
+/** Only the display fields of the choice recorded when this run started. */
+export interface IssueRunModel {
+  model: string;
+  level: string | null;
+  defaultModel: string | null;
+  source: "agent_default" | "person_pick" | "pool";
+  nativeSessionId: string | null;
+}
+
 export type DocumentFormat = "markdown";
 
 export interface IssueDocumentSummary {

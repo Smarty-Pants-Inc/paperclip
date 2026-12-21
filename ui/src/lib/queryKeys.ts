@@ -479,6 +479,8 @@ export const queryKeys = {
     approvals: (issueId: string) => ["issues", "approvals", issueId] as const,
     liveRuns: (issueId: string) => ["issues", "live-runs", issueId] as const,
     activeRun: (issueId: string) => ["issues", "active-run", issueId] as const,
+    piSelectionRows: (issueId: string, agentId: string) =>
+      ["issues", "pi-selection-rows", issueId, agentId] as const,
     contextUsage: (issueId: string, assigneeAgentId: string | null) =>
       ["issues", "context-usage", issueId, assigneeAgentId] as const,
     runnerGoal: (issueId: string, agentId?: string | null) =>

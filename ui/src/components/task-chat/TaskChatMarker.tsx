@@ -10,6 +10,7 @@ import { useProviderLimitMessage } from "@/hooks/useProviderLimitMessage";
 
 const VARIANT_ICON = {
   session_start: CircleDot,
+  model_switch: Flag,
   interrupted: OctagonX,
   turn_boundary: Flag,
   context_compacted: FoldVertical,
@@ -164,6 +165,8 @@ export function TaskChatMarker({
   return (
     <div
       className={cn(enter && "tc-enter-marker", "flex items-center gap-2 py-1 text-xs text-muted-foreground")}
+      data-testid={item.variant === "model_switch" ? "task-chat-model-switch" : undefined}
+      data-run-id={item.variant === "model_switch" ? item.runId : undefined}
       role={streamlined && item.variant !== "interrupted" ? "separator" : undefined}
       aria-label={streamlined && item.variant !== "interrupted" ? label : undefined}
     >

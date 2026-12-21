@@ -1,3 +1,4 @@
+import { RunModelContext } from "./run-models";
 import { createContext, useContext, useId, useState, type ReactNode } from "react";
 import { AlertCircle, ChevronDown } from "lucide-react";
 import { MarkdownBody } from "@/components/MarkdownBody";
@@ -71,6 +72,7 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
   const answerQuestions = useTaskChatAnswerQuestions();
   const placement = placeAt(recordedAtMs) ?? (answerQuestions && questionId
     ? { questionId, atMs: recordedAtMs ?? Number.MAX_SAFE_INTEGER, runId: runId ?? undefined } : undefined);
+  const model = useContext(RunModelContext).get(runId ?? "");
   const ownedNotice = useContext(TaskChatAnswerNoticeContext);
   const override = failed && !waiting && ownedNotice && ownedNotice.runId === runId ? ownedNotice.content : undefined;
   const [open, setOpen] = useState(false);
@@ -99,6 +101,7 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
         <>{timeOnly ? null : override !== undefined ? <div className="min-w-0 flex-1" data-testid="task-chat-answer-end-state">{override}</div> : expandable ? <button type="button" className={`flex min-w-0 items-center gap-1 rounded-md hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring${wrap ? " text-left" : ""}`} onClick={() => setOpen(value => !value)} aria-expanded={open} aria-controls={detailsId} title={wrap ? undefined : label}>
           <span className={labelClass} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span><ChevronDown className={`size-3 shrink-0${open ? " rotate-180" : ""}`} aria-hidden />
         </button> : <span className={labelClass} title={wrap ? undefined : label} data-testid="task-chat-answer-end-state">{alertIcon}{label}</span>}
+        {model && !failed && !cancelled ? <span className="truncate" title={model} data-testid="task-chat-reply-model" data-run-id={runId}>{model}</span> : null}
         {override !== undefined && duration ? <span className="shrink-0" aria-label={`Run length: ${duration}`}>{duration}</span> : null}
         {override === undefined && retry ? <span className="shrink-0">{retry}</span> : null}</>
       </div>

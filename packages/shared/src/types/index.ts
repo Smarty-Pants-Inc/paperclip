@@ -766,6 +766,8 @@ export type {
   IssueWorkMode,
   IssueAssigneeAdapterOverrides,
   IssueAssigneePersonPick,
+  IssuePiSelectionRow,
+  IssueRunModel,
   IssueBlockerDiagnosticFlag,
   IssueBlockerDiagnosticIssueSummary,
   IssueBlockerDiagnosticNode,

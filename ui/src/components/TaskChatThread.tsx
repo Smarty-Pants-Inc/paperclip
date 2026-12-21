@@ -98,6 +98,7 @@ import {
   TaskChatTurnStatusIsland,
   taskChatTurnStatusModel,
 } from "@/components/task-chat/TaskChatTurnStatusIsland";
+import { RunModelContext, runModelFooters, withModelSwitches } from "@/components/task-chat/run-models";
 import { commentsToTaskChatItems, replyCopyText } from "@/components/task-chat/task-chat-adapter";
 import {
   taskChatStatusRelevance,
@@ -4980,7 +4981,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? settlingRun!.id
       : null;
   // Suggestions retain their stock tail; direct creations live inside turns.
-  const [threadItems, tailSuggestionItems] = useMemo<[TaskChatItem[], TaskChatItem[]]>(() => {
+  const footerModels = useMemo(() => runModelFooters(linkedRunMetaById), [linkedRunMetaById]);
+  const [threadBody, tailSuggestionItems] = useMemo<[TaskChatItem[], TaskChatItem[]]>(() => {
     if (!tailRunId) return [items, []];
     const body: TaskChatItem[] = [];
     const tail: TaskChatItem[] = [];
@@ -4992,6 +4994,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return [body, tail];
   }, [items, coordinatorEnabled, tailRunId, runChainIdsById, liveRun, runnerSegmentsById]);
+  const threadItems = useMemo(() => withModelSwitches(threadBody, linkedRunMetaById), [threadBody, linkedRunMetaById]);
   const tailStreaming = Boolean(liveRun) && !stoppingReply;
   const tailRunSource = tailRunId
     ? runs.find((run) => run.id === tailRunId)
@@ -6756,6 +6759,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>
+    <RunModelContext.Provider value={footerModels}>
     <ToolCallProgressProvider issueId={issueId}>
     <TaskChatExpansionState.Provider value={expansionState.current}>
       <TaskChatInitialOverflow.Provider value={Boolean(issueId) && historyRevealed && initialOverflowRef.current?.key === historyKey && initialOverflowRef.current?.overflow === true}>
@@ -7160,6 +7164,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           conversationMode={conversationMode}
                           reassignOptions={reassignOptions}
                           agentMap={agentMap}
+                          issueId={issueId}
                           modelAgents={agentMap}
                           userProfileMap={userProfileMap}
                           currentAssigneeValue={currentAssigneeValue}
@@ -7205,6 +7210,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       </TaskChatInitialOverflow.Provider>
     </TaskChatExpansionState.Provider>
     </ToolCallProgressProvider>
+    </RunModelContext.Provider>
     </ProviderToolIconsProvider>
     </McpAppIssueProvider>
     </TaskChatQuestionInteractionsContext.Provider>

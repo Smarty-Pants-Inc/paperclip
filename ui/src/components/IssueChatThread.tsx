@@ -548,6 +548,7 @@ export interface IssueChatComposerHandle {
 }
 
 interface IssueChatComposerProps {
+  issueId?: string | null;
   onSend: IssueChatThreadProps["onAdd"];
   confirmedSubmissionIds: ReadonlySet<string>;
   onStop?: () => Promise<void>;
@@ -4710,6 +4711,7 @@ const IssueChatComposer = forwardRef<
     enableReassign = false,
     reassignOptions = [],
     currentAssigneeValue = "",
+    issueId,
     companyId,
     assigneeAdapterOverrides,
     suggestedAssigneeValue,
@@ -5716,6 +5718,7 @@ const IssueChatComposer = forwardRef<
 
         {enableReassign && reassignOptions.length > 0 && companyId && agentMap ? (
           <ComposerRunSettingsPicker
+            issueId={issueId}
             companyId={companyId}
             assigneeValue={reassignTarget}
             currentAssigneeValue={currentAssigneeValue}
@@ -6924,6 +6927,7 @@ export function IssueChatThread({
                 enableReassign={enableReassign}
                 reassignOptions={reassignOptions}
                 currentAssigneeValue={currentAssigneeValue}
+                issueId={issueId}
                 companyId={companyId}
                 assigneeAdapterOverrides={assigneeAdapterOverrides}
                 suggestedAssigneeValue={suggestedAssigneeValue}

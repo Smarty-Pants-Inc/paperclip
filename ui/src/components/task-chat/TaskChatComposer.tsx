@@ -205,6 +205,7 @@ interface TaskChatComposerProps {
   conversationMode?: boolean;
   reassignOptions?: InlineEntityOption[];
   agentMap?: ReadonlyMap<string, import("../AgentAvatar").AvatarAgent & { icon?: string | null }>;
+  issueId?: string | null;
   modelAgents?: ReadonlyMap<string, Agent>;
   companyId?: string | null;
   assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
@@ -417,6 +418,7 @@ export function TaskChatComposer({
   reassignOptions,
   agentMap,
   modelAgents,
+  issueId,
   companyId,
   assigneeAdapterOverrides,
   userProfileMap,
@@ -508,7 +510,9 @@ export function TaskChatComposer({
   const changeLocalRunSettings = useCallback((next: ComposerRunSettings | null) => {
     const current = localRunSettingsRef.current;
     if (current === next || (current && next && current.model === next.model &&
-        current.effort === next.effort && current.fast === next.fast)) return;
+        current.effort === next.effort && current.fast === next.fast &&
+        current.aiConnection?.connectionId === next.aiConnection?.connectionId &&
+        current.aiConnection?.grantId === next.aiConnection?.grantId)) return;
     heldSendRef.current = null;
     localRunSettingsRef.current = next;
     setLocalRunSettings(next);
@@ -1087,6 +1091,7 @@ export function TaskChatComposer({
   const agentModel = modelRetry ? modelAgents?.get(assigneeValue.slice(6))?.adapterConfig?.model : undefined;
   const retryChoice = modelRetry && localRunSettings && taskRetryModelCorrectionSchema.safeParse({
     model: localRunSettings.model ?? agentModel, effort: localRunSettings.effort,
+    aiConnection: localRunSettings.aiConnection ?? null,
   }).data;
   const namespace = typeof agentModel === "string" && agentModel.includes("/") ? agentModel.split("/")[0] : null;
   const selectedModel = retryChoice && namespace && !retryChoice.model.includes("/") ? `${namespace}/${retryChoice.model}` : retryChoice?.model;
@@ -2150,6 +2155,7 @@ export function TaskChatComposer({
 
             {(showAssignee || showConversationModel) && !queuedEdit && companyId && modelAgents ? (
               <ComposerRunSettingsPicker
+                issueId={issueId}
                 companyId={companyId}
                 assigneeValue={assigneeValue}
                 currentAssigneeValue={currentAssigneeValue}

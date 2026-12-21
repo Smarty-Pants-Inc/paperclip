@@ -347,6 +347,8 @@ import {
 } from "../services/runner-goals.js";
 import { ContextCompactionError, contextCompactionService } from "../services/context-compaction.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
+import { listPiSelectionRows } from "../services/pi-selection-eligibility.js";
+import { presentPiSelectionRows } from "../services/issue-pi-selection.js";
 import { queueLiveRunnerPrpCommand } from "../realtime/runner-prp-ws.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { emitAgentTaskRunById, telemetryAdapterType } from "../services/agent-task-run-telemetry.js";
@@ -10808,6 +10810,34 @@ export function issueRoutes(
       }
     },
   );
+
+  router.get("/issues/:id/pi-selection-rows", async (req, res) => {
+    assertBoard(req);
+    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
+    if (!issue) return;
+    const decision = await decideIssueAccess(req, issue, "issue:mutate");
+    if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    const responsibleUserId = issue.conversationAgentId ? issue.conversationUserId : issue.responsibleUserId;
+    if (!responsibleUserId || req.actor.userId !== responsibleUserId) {
+      throw forbidden(issue.conversationAgentId
+        ? "Only the chat owner can choose a model."
+        : "Only the person responsible for this task can choose a model.");
+    }
+    const agentId = issue.conversationAgentId ?? issue.assigneeAgentId;
+    if (!agentId || (req.query.agentId !== undefined && req.query.agentId !== agentId)) {
+      throw unprocessable("The assignee changed. Open the model list again.");
+    }
+    const agent = await agentsSvc.getById(agentId);
+    if (!agent || agent.companyId !== issue.companyId) throw notFound("Agent not found");
+    if (!isNativePiAgent(agent)) throw unprocessable("This agent does not use Pi.");
+    const environmentId = parseIssueExecutionWorkspaceSettings(issue.executionWorkspaceSettings,
+      { includeEnvironmentId: true })?.environmentId ?? agent.defaultEnvironmentId;
+    const rows = await listPiSelectionRows(db, { companyId: issue.companyId, agent, responsibleUserId,
+      issueId: issue.id, environmentId });
+    const usage = rows.some(row => row.contextWindow != null && row.compactAbove != null)
+      ? await issueContextUsage(db, issue.companyId, issue) : null;
+    res.set("Cache-Control", "no-store").json(presentPiSelectionRows(rows, usage?.usedTokens ?? null));
+  });
 
   router.post("/issues/:id/context/compact", async (req, res) => {
     assertBoard(req);

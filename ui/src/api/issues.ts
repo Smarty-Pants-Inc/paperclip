@@ -4,7 +4,7 @@ import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
 import type { IssueSummary } from "@paperclipai/shared";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
-import type { IssueContextUsage } from "@paperclipai/shared";
+import type { IssueContextUsage, IssuePiSelectionRow } from "@paperclipai/shared";
 import type {
   AcceptedPlanDecompositionSummary,
   AskUserQuestionsAnswer,
@@ -443,6 +443,8 @@ export const issuesApi = {
     options
       ? api.get<Issue>(`/issues/${id}`, options)
       : api.get<Issue>(`/issues/${id}`),
+  piSelectionRows: (id: string, agentId: string) =>
+    api.get<IssuePiSelectionRow[]>(`/issues/${encodeURIComponent(id)}/pi-selection-rows?${new URLSearchParams({ agentId })}`),
   getContextUsage: (id: string) => api.get<IssueContextUsage | null>(`/issues/${id}/context-usage`),
   compactContext: (id: string) =>
     api.post<{ requestId: string; runId: string }>(`/issues/${id}/context/compact`, {}),

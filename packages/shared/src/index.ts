@@ -1261,6 +1261,8 @@ export type {
   IssueChanges,
   IssueAssigneeAdapterOverrides,
   IssueAssigneePersonPick,
+  IssuePiSelectionRow,
+  IssueRunModel,
   IssueBlockerDiagnosticFlag,
   IssueBlockerDiagnosticIssueSummary,
   IssueBlockerDiagnosticNode,
