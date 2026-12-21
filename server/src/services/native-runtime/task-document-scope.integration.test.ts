@@ -3,6 +3,7 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { issues } from "@paperclipai/db";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { documentService } from "../documents.js";
+import { SYSTEM_READER } from "../source-trust.js";
 
 type Call = { tool: string; callId: string; arguments: unknown };
 type StartBridge = (options: { tools: Array<Record<string, unknown>>; handler: (call: Call) => Promise<unknown> }) => Promise<{ url: string; secret: string; close(): Promise<void> }>;
@@ -30,7 +31,7 @@ it.each([startRunnerToolBridge, startOpenCodeMcpBridge])("recovers task scope th
   await server.db.insert(issues).values({ id: foreignId, companyId: fixture.foreignCompanyId, title: "Foreign task" });
   await service.upsertIssueDocument({ issueId: foreignId, key: "notes", title: "Foreign notes",
     format: "markdown", body: "Foreign company private body", baseRevisionId: null });
-  expect((await service.getIssueDocumentByKey(foreignId, "notes"))?.body).toBe("Foreign company private body");
+  expect((await service.getIssueDocumentByKey(foreignId, "notes", SYSTEM_READER))?.body).toBe("Foreign company private body");
   const handler = vi.fn((call: Call) => fixture.authority.execute(call));
   const bridge = await start({ tools: fixture.authority.definitions(), handler });
   let id = 0;
@@ -65,6 +66,6 @@ it.each([startRunnerToolBridge, startOpenCodeMcpBridge])("recovers task scope th
     expect(JSON.parse(forbidden.content[0]!.text)).toMatchObject({ ok: false, status: 404 });
     expect(forbidden.content[0]!.text).not.toContain("Foreign company private body");
     expect(forbidden.content[0]!.text).not.toContain("silver-wren");
-    expect((await service.getIssueDocumentByKey(fixture.blockerId, "notes"))?.latestRevisionId).toBe(other.document.latestRevisionId);
+    expect((await service.getIssueDocumentByKey(fixture.blockerId, "notes", SYSTEM_READER))?.latestRevisionId).toBe(other.document.latestRevisionId);
   } finally { await bridge.close(); }
 }, 30_000);

@@ -19,7 +19,7 @@ import { getCaseExecutionContext } from "./case-context.js";
 import { canActorReadCase, retainCaseAccessSource } from "./case-access.js";
 import { buildNativeExecutionInput } from "./native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "./native-runtime/runtime-context.test-fixture.js";
-import { buildLowTrustSourceTrust } from "./source-trust.js";
+import { SYSTEM_READER, buildLowTrustSourceTrust } from "./source-trust.js";
 import { issueService } from "./issues.js";
 import { documentService } from "./documents.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -173,8 +173,8 @@ describe("durable same-task case handoffs", () => {
     const second = await f.service.handoff(f.companyId, board, { ...kickoff, idempotencyKey: randomUUID(), workflowId: a.id });
     await q.worker.sweepPending();
     await definitions.write(f.companyId, board, { name: "Research renamed", prompt: "Research with citations." }, a.id);
-    expect((await docs.getIssueDocumentByKey(first.taskId, "workflow"))?.body).toBe(a.prompt);
-    expect((await docs.getIssueDocumentByKey(second.taskId, "workflow"))?.body).toBe(a.prompt);
+    expect((await docs.getIssueDocumentByKey(first.taskId, "workflow", SYSTEM_READER))?.body).toBe(a.prompt);
+    expect((await docs.getIssueDocumentByKey(second.taskId, "workflow", SYSTEM_READER))?.body).toBe(a.prompt);
     for (const [index, workflowId] of [b.id, a.id, a.id, null].entries()) {
       const [task] = await db.select().from(issues).where(eq(issues.id, first.taskId));
       const input = { case: { id: first.caseId }, idempotencyKey: randomUUID(), workflowId,
@@ -187,8 +187,8 @@ describe("durable same-task case handoffs", () => {
     }
     const [current] = await db.select().from(cases).where(eq(cases.id, first.caseId));
     expect(current).toMatchObject({ workflowId: null, phase: "custom phase 3", workIssueId: first.taskId });
-    expect((await docs.getIssueDocumentByKey(first.taskId, "workflow"))?.body).toBe("Research with citations.");
-    expect(await docs.listIssueDocumentRevisions(first.taskId, "workflow")).toHaveLength(4);
+    expect((await docs.getIssueDocumentByKey(first.taskId, "workflow", SYSTEM_READER))?.body).toBe("Research with citations.");
+    expect(await docs.listIssueDocumentRevisions(first.taskId, "workflow", SYSTEM_READER)).toHaveLength(4);
     const history = await f.service.list(board, first.caseId);
     expect(history.items).toHaveLength(5);
     expect(history.items.at(-1)?.workflowTransition?.to.name).toBe("Research");
@@ -210,7 +210,7 @@ describe("durable same-task case handoffs", () => {
       toAgentId: f.engineer, phase: "arbitrary next phase", instructions: "Adopt on transfer" });
     expect(receipt.state).toBe("awaiting_release");
     await definitions.write(f.companyId, board, { prompt: "Edited shared prompt" }, workflow.id);
-    const original = await docs.getIssueDocumentByKey(first.taskId, "workflow");
+    const original = await docs.getIssueDocumentByKey(first.taskId, "workflow", SYSTEM_READER);
     await docs.upsertIssueDocument({ issueId: first.taskId, key: "workflow", format: "markdown",
       body: "Intervening case edit", baseRevisionId: original!.latestRevisionId });
     await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
@@ -222,8 +222,8 @@ describe("durable same-task case handoffs", () => {
     expect(pending!.lastError).toBe("Document was updated by someone else");
     expect((await db.select().from(cases).where(eq(cases.id, first.caseId)))[0]).toMatchObject({ workflowId: null, phase: "triage" });
     await f.service.cancel(board, first.caseId, receipt.handoffId);
-    expect((await docs.getIssueDocumentByKey(first.taskId, "workflow"))?.body).toBe("Intervening case edit");
-    expect(await docs.listIssueDocumentRevisions(first.taskId, "workflow")).toHaveLength(2);
+    expect((await docs.getIssueDocumentByKey(first.taskId, "workflow", SYSTEM_READER))?.body).toBe("Intervening case edit");
+    expect(await docs.listIssueDocumentRevisions(first.taskId, "workflow", SYSTEM_READER)).toHaveLength(2);
     const next = await caseHandoffService(db).handoff(f.companyId, board, { case: { id: first.caseId }, workflowId: workflow.id,
       idempotencyKey: randomUUID(), expectedHandoffVersion: 2, expectedIssueStatusVersion: task!.statusVersion,
       toAgentId: f.engineer, phase: "retry with current document", instructions: "Adopt after re-reading" });
@@ -232,8 +232,8 @@ describe("durable same-task case handoffs", () => {
     await queue(() => at, true).worker.sweepPending();
     at = new Date(at.getTime() + 120_000);
     await queue(() => at).worker.sweepPending();
-    expect((await docs.getIssueDocumentByKey(first.taskId, "workflow"))?.body).toBe("Edited shared prompt");
-    expect(await docs.listIssueDocumentRevisions(first.taskId, "workflow")).toHaveLength(3);
+    expect((await docs.getIssueDocumentByKey(first.taskId, "workflow", SYSTEM_READER))?.body).toBe("Edited shared prompt");
+    expect(await docs.listIssueDocumentRevisions(first.taskId, "workflow", SYSTEM_READER)).toHaveLength(3);
     expect((await db.select().from(caseHandoffs).where(eq(caseHandoffs.id, next.handoffId)))[0]).toMatchObject({ state: "delivered" });
   });
 
@@ -246,9 +246,9 @@ describe("durable same-task case handoffs", () => {
     expect(replay.body).toMatchObject({ taskId: first.body.taskId, handoffId: first.body.handoffId, replayed: true });
     expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(1);
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, first.body.taskId))).toHaveLength(1);
-    expect(await documentService(db).getIssueDocumentByKey(first.body.taskId, "workflow"))
+    expect(await documentService(db).getIssueDocumentByKey(first.body.taskId, "workflow", SYSTEM_READER))
       .toMatchObject({ key: "workflow", title: "Workflow", format: "markdown", body: f.input.workflow_document_text, latestRevisionNumber: 1 });
-    expect(await documentService(db).listIssueDocumentRevisions(first.body.taskId, "workflow")).toHaveLength(1);
+    expect(await documentService(db).listIssueDocumentRevisions(first.body.taskId, "workflow", SYSTEM_READER)).toHaveLength(1);
     await request(app).post(`/api/companies/${f.companyId}/case-handoffs`).send({ ...f.input, workflow_document_text: "Changed workflow" }).expect(409);
     const second = await f.service.handoff(f.companyId, board, { ...f.input, idempotencyKey: randomUUID() });
     expect(second.taskId).not.toBe(first.body.taskId);
@@ -294,8 +294,8 @@ describe("durable same-task case handoffs", () => {
     const first = await f.service.handoff(f.companyId, board, input);
     expect(await f.service.handoff(f.companyId, board, input)).toMatchObject({ taskId: task!.id, caseId: first.caseId, replayed: true });
     expect((await db.select().from(issues).where(eq(issues.id, task!.id)))[0]).toMatchObject({ title: task!.title, description: task!.description });
-    expect(await documentService(db).getIssueDocumentByKey(task!.id, "workflow")).toMatchObject({ title: "Workflow", body: input.workflow_document_text });
-    expect(await documentService(db).listIssueDocumentRevisions(task!.id, "workflow")).toHaveLength(1);
+    expect(await documentService(db).getIssueDocumentByKey(task!.id, "workflow", SYSTEM_READER)).toMatchObject({ title: "Workflow", body: input.workflow_document_text });
+    expect(await documentService(db).listIssueDocumentRevisions(task!.id, "workflow", SYSTEM_READER)).toHaveLength(1);
     expect(await db.select().from(issues).where(eq(issues.companyId, f.companyId))).toHaveLength(1);
   });
 
@@ -305,8 +305,8 @@ describe("durable same-task case handoffs", () => {
     const before = await documentService(db).upsertIssueDocument({ issueId: task!.id, key: "workflow", title: "Original workflow", format: "markdown", body: "Keep this workflow" });
     await expect(f.service.handoff(f.companyId, board, { ...f.input, bindIssueId: task!.id,
       expectedIssueStatusVersion: task!.statusVersion })).rejects.toMatchObject({ status: 409 });
-    expect(await documentService(db).getIssueDocumentByKey(task!.id, "workflow")).toMatchObject({ body: "Keep this workflow", latestRevisionId: before.document.latestRevisionId });
-    expect(await documentService(db).listIssueDocumentRevisions(task!.id, "workflow")).toHaveLength(1);
+    expect(await documentService(db).getIssueDocumentByKey(task!.id, "workflow", SYSTEM_READER)).toMatchObject({ body: "Keep this workflow", latestRevisionId: before.document.latestRevisionId });
+    expect(await documentService(db).listIssueDocumentRevisions(task!.id, "workflow", SYSTEM_READER)).toHaveLength(1);
     for (const table of [cases, caseHandoffs, caseEvents, issueComments, activityLog, agentWakeupRequests]) {
       expect(await db.select().from(table).where(eq(table.companyId, f.companyId))).toHaveLength(0);
     }
@@ -318,7 +318,7 @@ describe("durable same-task case handoffs", () => {
     const [task] = await db.select().from(issues).where(eq(issues.id, first.taskId));
     await expect(f.service.handoff(f.companyId, board, { ...f.input, case: { id: first.caseId }, idempotencyKey: randomUUID(),
       expectedHandoffVersion: 1, expectedIssueStatusVersion: task!.statusVersion, workflow_document_text: "Overwrite it" })).rejects.toMatchObject({ status: 422 });
-    expect(await documentService(db).getIssueDocumentByKey(first.taskId, "workflow")).toMatchObject({ body: f.input.workflow_document_text, latestRevisionNumber: 1 });
+    expect(await documentService(db).getIssueDocumentByKey(first.taskId, "workflow", SYSTEM_READER)).toMatchObject({ body: f.input.workflow_document_text, latestRevisionNumber: 1 });
     expect(await db.select().from(caseHandoffs).where(eq(caseHandoffs.caseId, first.caseId))).toHaveLength(1);
   });
 
@@ -331,7 +331,7 @@ describe("durable same-task case handoffs", () => {
     const observed = vi.fn(async (_agentId: string, options: any) => {
       expect(await db.select().from(issueDocuments).where(eq(issueDocuments.issueId, first.taskId))).toHaveLength(3);
       expect(await db.select().from(documentRevisions).where(eq(documentRevisions.companyId, f.companyId))).toHaveLength(3);
-      expect(await documentService(db).getIssueDocumentByKey(first.taskId, "workflow"))
+      expect(await documentService(db).getIssueDocumentByKey(first.taskId, "workflow", SYSTEM_READER))
         .toMatchObject({ title: "Workflow", body: input.workflow_document_text, latestRevisionNumber: 1 });
       const receipt = options.durableCaseHandoffRequest;
       await db.insert(agentWakeupRequests).values({ id: receipt.wakeupRequestId, companyId: f.companyId,

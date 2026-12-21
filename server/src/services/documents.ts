@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { documentRevisions, documents, issueDocuments, issues } from "@paperclipai/db";
-import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
+import { ISSUE_DOCUMENT_BATCH_MAX_IDS, LOW_TRUST_REVIEW_PRESET, isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { insertRowsInChunks } from "./batch-insert.js";
@@ -15,6 +15,15 @@ import {
   resolveDocumentRestoreSourceTrust,
   resolveDocumentWriteSourceTrust,
 } from "./document-source-trust.js";
+import {
+  resolveDocumentRevisionTrust,
+  type DocumentRevisionTrustDecision,
+} from "./document-revision-trust.js";
+import {
+  redactDocument,
+  type SourceTrustDocumentShape,
+  type SourceTrustReader,
+} from "./source-trust.js";
 
 // Stay below download_artifact's 10 MiB limit, including JSON escaping and metadata.
 export const ISSUE_DOCUMENT_BATCH_MAX_BYTES = 8 * 1024 * 1024;
@@ -26,6 +35,26 @@ function normalizeDocumentKey(key: string) {
     throw unprocessable("Invalid document key", parsed.error.issues);
   }
   return parsed.data;
+}
+
+function projectDocumentForReader<T extends SourceTrustDocumentShape>(
+  row: T,
+  decision: DocumentRevisionTrustDecision | undefined,
+  reader: SourceTrustReader,
+): T {
+  if (reader.allowsRaw || !decision?.quarantined) return row;
+  const redacted = redactDocument({
+    ...row,
+    sourceTrust: {
+      preset: LOW_TRUST_REVIEW_PRESET,
+      disposition: "quarantined",
+    },
+  });
+  const result = { ...redacted } as Record<string, unknown>;
+  if (decision.withheldBody !== null) result.body = decision.withheldBody;
+  if ("sourceTrust" in row) result.sourceTrust = row.sourceTrust;
+  else delete result.sourceTrust;
+  return result as T;
 }
 
 function nextAvailableDocumentKey(sourceKey: string, existingKeys: string[]) {
@@ -165,7 +194,7 @@ export function documentService(db: Db) {
       return filterSystemDocuments(rows, options.includeSystem ?? false).map((row) => mapIssueDocumentRow(row, true));
     },
 
-    getIssueDocumentByKey: async (issueId: string, rawKey: string) => {
+    getIssueDocumentByKey: async (issueId: string, rawKey: string, reader: SourceTrustReader) => {
       const key = normalizeDocumentKey(rawKey);
       const row = await db
         .select(issueDocumentSelect)
@@ -173,7 +202,23 @@ export function documentService(db: Db) {
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
         .then((rows) => rows[0] ?? null);
-      return row ? mapIssueDocumentRow(row, true) : null;
+      if (!row) return null;
+      const document = mapIssueDocumentRow(row, true);
+      if (reader.allowsRaw) return document;
+      const [decision] = await resolveDocumentRevisionTrust({
+        db,
+        companyId: row.companyId,
+        sourceIssueId: issueId,
+        document: {
+          id: row.id,
+          companyId: row.companyId,
+          issueId: row.issueId,
+          latestRevisionId: row.latestRevisionId,
+          sourceTrust: row.sourceTrust,
+        },
+        revisions: [{ id: row.latestRevisionId, documentId: row.id }],
+      });
+      return projectDocumentForReader(document, decision, reader);
     },
 
     /** Caller authorizes the task set first. One query reads only the requested key. */
@@ -205,9 +250,9 @@ export function documentService(db: Db) {
     },
 
     /** Bounded receipt read: never load every historical body for one revision. */
-    getIssueDocumentRevision: async (issueId: string, rawKey: string, revisionId: string) => {
+    getIssueDocumentRevision: async (issueId: string, rawKey: string, revisionId: string, reader: SourceTrustReader) => {
       const key = normalizeDocumentKey(rawKey);
-      const [revision] = await db.select({
+      const [row] = await db.select({
         id: documentRevisions.id, companyId: documentRevisions.companyId,
         documentId: documentRevisions.documentId, issueId: issueDocuments.issueId, key: issueDocuments.key,
         revisionNumber: documentRevisions.revisionNumber, title: documentRevisions.title,
@@ -215,14 +260,32 @@ export function documentService(db: Db) {
         createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
         createdByRunId: documentRevisions.createdByRunId, createdAt: documentRevisions.createdAt,
         latestRevisionId: documents.latestRevisionId, latestRevisionNumber: documents.latestRevisionNumber,
+        documentSourceTrust: documents.sourceTrust,
       }).from(issueDocuments)
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .innerJoin(documentRevisions, and(eq(documentRevisions.documentId, documents.id), eq(documentRevisions.companyId, documents.companyId)))
         .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key), eq(documentRevisions.id, revisionId))).limit(1);
-      return revision ? { ...revision, isLatest: revision.latestRevisionId === revision.id } : null;
+      if (!row) return null;
+      const { documentSourceTrust, ...revision } = row;
+      const isLatest = revision.latestRevisionId === revision.id;
+      if (reader.allowsRaw) return { ...revision, isLatest };
+      const [decision] = await resolveDocumentRevisionTrust({
+        db,
+        companyId: revision.companyId,
+        sourceIssueId: issueId,
+        document: {
+          id: revision.documentId,
+          companyId: revision.companyId,
+          issueId: revision.issueId,
+          latestRevisionId: revision.latestRevisionId,
+          sourceTrust: documentSourceTrust,
+        },
+        revisions: [{ id: revision.id, documentId: revision.documentId }],
+      });
+      return { ...projectDocumentForReader(revision, decision, reader), isLatest };
     },
 
-    listIssueDocumentRevisions: async (issueId: string, rawKey: string, options: { limit?: number } = {}) => {
+    listIssueDocumentRevisions: async (issueId: string, rawKey: string, reader: SourceTrustReader, options: { limit?: number } = {}) => {
       const key = normalizeDocumentKey(rawKey);
       const query = db
         .select({
@@ -240,6 +303,8 @@ export function documentService(db: Db) {
           createdByUserId: documentRevisions.createdByUserId,
           createdByRunId: documentRevisions.createdByRunId,
           createdAt: documentRevisions.createdAt,
+          documentSourceTrust: documents.sourceTrust,
+          documentLatestRevisionId: documents.latestRevisionId,
         })
         .from(issueDocuments)
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
@@ -247,7 +312,25 @@ export function documentService(db: Db) {
         .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, key)))
         .orderBy(desc(documentRevisions.revisionNumber));
       // Newest first, so a limit keeps the most recent revisions.
-      return options.limit === undefined ? query : query.limit(options.limit);
+      const rows = options.limit === undefined ? await query : await query.limit(options.limit);
+      if (rows.length === 0) return [];
+      const documentMeta = {
+        id: rows[0]!.documentId,
+        companyId: rows[0]!.companyId,
+        issueId: rows[0]!.issueId,
+        latestRevisionId: rows[0]!.documentLatestRevisionId,
+        sourceTrust: rows[0]!.documentSourceTrust,
+      };
+      const revisions = rows.map(({ documentSourceTrust: _sourceTrust, documentLatestRevisionId: _latestRevisionId, ...revision }) => revision);
+      if (reader.allowsRaw) return revisions;
+      const decisions = await resolveDocumentRevisionTrust({
+        db,
+        companyId: rows[0]!.companyId,
+        sourceIssueId: issueId,
+        document: documentMeta,
+        revisions: revisions.map((revision) => ({ id: revision.id, documentId: revision.documentId })),
+      });
+      return revisions.map((revision, index) => projectDocumentForReader(revision, decisions[index], reader));
     },
 
     upsertIssueDocument: async (input: {

@@ -19,6 +19,7 @@ import {
 import { ensureNativePlanReviewCard, planReviewCardIdempotencyKey } from "../services/native-runtime/native-plan-review-card.js";
 import { synchronizeCompletedProviderPlan } from "../services/native-runtime/native-session-executor.js";
 import { documentService } from "../services/documents.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -112,7 +113,7 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
     const binding = (runId: string) => ({ companyId, issueId, agentId, runId });
     const writePlan = async (runId: string, body = PLAN) => documentService(db).upsertIssueDocument({
       issueId, key: "plan", title: "Plan", format: "markdown", body,
-      baseRevisionId: (await documentService(db).getIssueDocumentByKey(issueId, "plan"))?.latestRevisionId ?? undefined,
+      baseRevisionId: (await documentService(db).getIssueDocumentByKey(issueId, "plan", SYSTEM_READER))?.latestRevisionId ?? undefined,
       createdByAgentId: agentId, createdByRunId: runId,
     } as never);
     const cards = () => db.select().from(issueThreadInteractions)
@@ -131,7 +132,7 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
     expect(outcome.kind).toBe("created");
     const cards = await t.cards();
     expect(cards).toHaveLength(1);
-    const plan = await documentService(db).getIssueDocumentByKey(t.issueId, "plan");
+    const plan = await documentService(db).getIssueDocumentByKey(t.issueId, "plan", SYSTEM_READER);
     expect(cards[0]).toMatchObject({ status: "pending", sourceRunId: recovered, createdByAgentId: t.agentId });
     expect(cards[0]!.payload).toMatchObject({
       acceptLabel: "Approve plan", rejectLabel: "Request changes",
@@ -143,7 +144,7 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
 
   // The agent's plan card opened as instructed: bound to the saved plan revision.
   async function agentPlanCard(t: Awaited<ReturnType<typeof seed>>, runId: string, key: string) {
-    const plan = await documentService(db).getIssueDocumentByKey(t.issueId, "plan");
+    const plan = await documentService(db).getIssueDocumentByKey(t.issueId, "plan", SYSTEM_READER);
     return issueThreadInteractionService(db).create({ id: t.issueId, companyId: t.companyId }, {
       kind: "request_confirmation", idempotencyKey: key, sourceRunId: runId, continuationPolicy: "wake_assignee",
       payload: { version: 1, prompt: "Approve the plan?", acceptLabel: "Approve plan", rejectLabel: "Request changes",
@@ -237,7 +238,7 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
     const t = await seed();
     const first = await t.newRun();
     await t.writePlan(first);
-    const revisionOne = await documentService(db).getIssueDocumentByKey(t.issueId, "plan");
+    const revisionOne = await documentService(db).getIssueDocumentByKey(t.issueId, "plan", SYSTEM_READER);
     const second = await t.newRun();
     await t.writePlan(second, `${PLAN}\n3. Revised.`);
     await expect(ensureNativePlanReviewCard(db, t.binding(second))).resolves.toMatchObject({ kind: "created" });
@@ -496,7 +497,7 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
       const t = await seed();
       const runId = await t.newRun();
       await t.writePlan(runId);
-      const plan = await documentService(db).getIssueDocumentByKey(t.issueId, "plan");
+      const plan = await documentService(db).getIssueDocumentByKey(t.issueId, "plan", SYSTEM_READER);
       const resolved = status !== "pending";
       const [card] = await db.insert(issueThreadInteractions).values(<typeof issueThreadInteractions.$inferInsert>{
         companyId: t.companyId, issueId: t.issueId, kind: "request_confirmation", status: status as never,
@@ -534,7 +535,7 @@ describeEmbeddedPostgres("Plan-mode review card on settle", () => {
 
       await Promise.all([second, ...runs].map(runId => ensureNativePlanReviewCard(db, t.binding(runId))));
 
-      const plan = await documentService(db).getIssueDocumentByKey(t.issueId, "plan");
+      const plan = await documentService(db).getIssueDocumentByKey(t.issueId, "plan", SYSTEM_READER);
       const pending = (await t.cards()).filter(card => card.status === "pending");
       expect(pending).toHaveLength(1);
       expect(pending[0]!.payload).toMatchObject({ target: { revisionId: plan!.latestRevisionId } });

@@ -3166,7 +3166,8 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         await requirePluginReadableIssue(params.issueId, companyId);
-        const doc = await documents.getIssueDocumentByKey(params.issueId, params.key);
+        // A plugin is not a reader of quarantined low-trust text: same reader as its comment reads.
+        const doc = await documents.getIssueDocumentByKey(params.issueId, params.key, REDACT_READER);
         return (doc ?? null) as any;
       },
       async upsert(params) {

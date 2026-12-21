@@ -7,6 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { authUsers, companyMemberships, activityLog, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { documentService } from "../documents.js";
+import { SYSTEM_READER } from "../source-trust.js";
 import { issueService } from "../issues.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
@@ -86,7 +87,7 @@ describe("runner backlog task creation", () => {
     expect(receipt).toMatchObject({ scheduledWakeIds: [], task: { status: "backlog", assigneeActorId: f.agentId, parentId: conversation ? null : f.issueId } });
     const [task] = await db.select().from(issues).where(eq(issues.id, receipt.task.id));
     expect(task).toMatchObject({ status: "backlog", executionRunId: null, startedAt: null });
-    expect(await documentService(db).getIssueDocumentByKey(task!.id, "plan")).toMatchObject({ body: call.arguments.initialPlan });
+    expect(await documentService(db).getIssueDocumentByKey(task!.id, "plan", SYSTEM_READER)).toMatchObject({ body: call.arguments.initialPlan });
     expect(f.enqueueWakeup).not.toHaveBeenCalled();
     await expect(f.authority.execute({ ...call, callId: "retry" })).resolves.toEqual(receipt);
 

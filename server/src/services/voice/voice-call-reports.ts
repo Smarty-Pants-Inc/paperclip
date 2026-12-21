@@ -2,6 +2,7 @@ import { and, eq, gte, inArray, isNotNull, lte, ne, or, sql } from "drizzle-orm"
 import { activityLog, chatEndpoints, chatVoiceReports, chatVoiceSessions, issues, type Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { documentService } from "../documents.js";
+import { SYSTEM_READER } from "../source-trust.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
@@ -74,7 +75,8 @@ export function voiceCallReports(db: Db, fetchReport: (session: VoiceSessionRow)
       if (session.callerAuthority === "guest_intake" && (task.sourceTrust?.preset !== "low_trust_review" || task.sourceTrust.disposition !== "quarantined")) return;
       const key = `voice-transcript-${session.id}`;
       const body = retained.transcript.map(turn => `**${turn.speaker === "caller" ? "Caller" : "Agent"}** · ${turn.startedAt}${turn.interrupted ? " · interrupted" : ""}\n\n${turn.text}`).join("\n\n---\n\n");
-      const docs = documentService(tx as unknown as Db), previous = await docs.getIssueDocumentByKey(session.issueId, key);
+      // Internal transcript projection compares the stored body before upserting the next revision.
+      const docs = documentService(tx as unknown as Db), previous = await docs.getIssueDocumentByKey(session.issueId, key, SYSTEM_READER);
       if (previous?.body === body) return;
       await docs.upsertIssueDocument({
         issueId: session.issueId,

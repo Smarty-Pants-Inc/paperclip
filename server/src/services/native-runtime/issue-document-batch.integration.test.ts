@@ -7,6 +7,7 @@ import { agentApiKeys, assets, chatTaskHandoffs, documents, heartbeatRunEvents, 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { documentService } from "../documents.js";
+import { SYSTEM_READER } from "../source-trust.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 const operationId = "GET /api/companies/{companyId}/issue-documents";
@@ -88,9 +89,9 @@ describe("bulk issue documents through native API tools", () => {
   it("returns current revision metadata without bodies and identifies readable tasks with no document", async () => {
     const f = await server.fixture();
     const service = documentService(server.db);
-    const first = await service.getIssueDocumentByKey(f.issueId, "notes");
+    const first = await service.getIssueDocumentByKey(f.issueId, "notes", SYSTEM_READER);
     await service.upsertIssueDocument({ issueId: f.issueId, key: "notes", format: "markdown", body: "Updated content", baseRevisionId: first!.latestRevisionId });
-    const current = await service.getIssueDocumentByKey(f.issueId, "notes");
+    const current = await service.getIssueDocumentByKey(f.issueId, "notes", SYSTEM_READER);
     const receipt = await f.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
       operationId, pathParams: { companyId: f.companyId }, query: { key: " NOTES ", issueIds: [f.blockerId, f.issueId, f.issueId].join(","), includeBody: false },
     } }) as any;
@@ -149,7 +150,7 @@ describe("bulk issue documents through native API tools", () => {
 
   it("rejects an oversized batch without saving a partial artifact, while metadata remains readable", async () => {
     const f = await server.fixture();
-    const document = await documentService(server.db).getIssueDocumentByKey(f.issueId, "notes");
+    const document = await documentService(server.db).getIssueDocumentByKey(f.issueId, "notes", SYSTEM_READER);
     // Escaping expands these bodies in JSON. The cap must use wire bytes.
     await server.db.update(documents).set({ latestBody: "\"".repeat(4 * 1024 * 1024) }).where(eq(documents.id, document!.id));
     const query = { key: "notes", issueIds: f.issueId };

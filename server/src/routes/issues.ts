@@ -10256,6 +10256,7 @@ export function issueRoutes(
       documentsSvc.getIssueDocumentByKey(
         issue.id,
         ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
+        commentReader,
       ),
       currentExecutionWorkspacePromise,
       recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id),
@@ -12076,6 +12077,7 @@ export function issueRoutes(
     const doc = await documentsSvc.getIssueDocumentByKey(
       issue.id,
       keyParsed.data,
+      await sourceTrustReaderForRequest(req, issue),
     );
     if (!doc) {
       res.status(404).json({ error: "Document not found" });
@@ -12814,7 +12816,12 @@ export function issueRoutes(
     const key = issueDocumentKeySchema.safeParse(String(req.params.key ?? "").trim().toLowerCase());
     const revisionId = z.string().uuid().safeParse(req.params.revisionId);
     if (!key.success || !revisionId.success) throw badRequest("Invalid document revision reference");
-    const revision = await documentsSvc.getIssueDocumentRevision(issue.id, key.data, revisionId.data);
+    const revision = await documentsSvc.getIssueDocumentRevision(
+      issue.id,
+      key.data,
+      revisionId.data,
+      await sourceTrustReaderForRequest(req, issue),
+    );
     if (!revision) throw notFound("Document revision not found");
     res.json(revision);
   });
@@ -12844,6 +12851,7 @@ export function issueRoutes(
     const revisions = await documentsSvc.listIssueDocumentRevisions(
       issue.id,
       keyParsed.data,
+      await sourceTrustReaderForRequest(req, issue),
     );
     res.json(revisions);
   });

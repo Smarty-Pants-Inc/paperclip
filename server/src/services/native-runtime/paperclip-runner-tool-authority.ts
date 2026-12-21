@@ -53,7 +53,7 @@ import { assertAssignableAgent } from "../agent-assignability.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
-import { buildLowTrustSourceTrust, buildSourceTrustReader, isLowTrustQuarantined, redactComment, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, type SourceTrustReader } from "../source-trust.js";
+import { SYSTEM_READER, buildLowTrustSourceTrust, buildSourceTrustReader, isLowTrustQuarantined, redactComment, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, type SourceTrustReader } from "../source-trust.js";
 import { resolveDocumentRevisionTrust } from "../document-revision-trust.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
 import { callCreateSkillTool, callUpdateSkillDetailsTool, callUpdateSkillTool } from "../skill-tools.js";
@@ -1360,7 +1360,8 @@ export class PaperclipRunnerToolAuthority {
         return boundedDocumentRead(call.tool, { documents: await this.#visibleMuseDocuments(context.issue,
           await documentService(this.db).listIssueDocuments(this.binding.issueId)) });
       case "read_document": {
-        const document = await documentService(this.db).getIssueDocumentByKey(this.binding.issueId, requiredString(input.key));
+        const reader = await this.#sourceTrustReader(context.issue);
+        const document = await documentService(this.db).getIssueDocumentByKey(this.binding.issueId, requiredString(input.key), reader);
         if (!document) throw new Error("paperclip_runner_document_not_found");
         const [visible] = await this.#visibleMuseDocuments(context.issue, [document]);
         return boundedDocumentRead(call.tool, { document: visible });
@@ -1368,11 +1369,12 @@ export class PaperclipRunnerToolAuthority {
       case "list_document_revisions": {
         const key = requiredString(input.key);
         const service = documentService(this.db);
+        const reader = await this.#sourceTrustReader(context.issue);
         // Honor the advertised limit (default 50, maximum 200), newest first.
-        const revisions = await service.listIssueDocumentRevisions(this.binding.issueId, key,
+        const revisions = await service.listIssueDocumentRevisions(this.binding.issueId, key, reader,
           { limit: boundedLimit(input.limit, 50, 200) });
         if (revisions.length === 0) return boundedDocumentRead(call.tool, { revisions });
-        const document = await service.getIssueDocumentByKey(this.binding.issueId, key);
+        const document = await service.getIssueDocumentByKey(this.binding.issueId, key, reader);
         return boundedDocumentRead(call.tool,
           { revisions: await this.#projectDocumentContent(context.issue, revisions, document ? [document] : []) });
       }
@@ -3532,7 +3534,8 @@ export class PaperclipRunnerToolAuthority {
   async #sourcePlanApproval(context: { issue: typeof issues.$inferSelect; run: Pick<typeof heartbeatRuns.$inferSelect, "responsibleUserId"> }) {
     const plan = await handoffPlanContext(this.db, context.issue, this.#privacyActor(context.run));
     if (!plan) return plan;
-    const document = await documentService(this.db).getIssueDocumentByKey(plan.sourceIssueId, "plan");
+    // Raw metadata/history is projected per revision for the reader below.
+    const document = await documentService(this.db).getIssueDocumentByKey(plan.sourceIssueId, "plan", SYSTEM_READER);
     const [visible] = await this.#projectDocumentContent(context.issue, [{
       id: plan.revisionId, documentId: document?.id ?? "", body: plan.markdown,
     }], document ? [document] : [], plan.sourceIssueId);
@@ -3576,7 +3579,8 @@ export class PaperclipRunnerToolAuthority {
       .limit(1);
     if (!revision) return null;
     const acceptedRevision = { ...revision, ...(approval?.approvedOptions ? { approvedOptions: approval.approvedOptions } : {}) };
-    const document = await documentService(this.db).getIssueDocumentByKey(this.binding.issueId, "plan");
+    // Raw metadata/history is projected per revision for the reader below.
+    const document = await documentService(this.db).getIssueDocumentByKey(this.binding.issueId, "plan", SYSTEM_READER);
     const [visible] = await this.#projectDocumentContent(issue, [{
       id: revision.revisionId, documentId: revision.documentId, body: revision.markdown,
     }], document ? [document] : []);

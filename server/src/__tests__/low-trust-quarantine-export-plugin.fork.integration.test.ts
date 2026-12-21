@@ -15,9 +15,12 @@ import {
   companySkills,
   costEvents,
   createDb,
+  documentRevisions,
+  documents,
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
+  issueDocuments,
   issues,
   principalPermissionGrants,
   projects,
@@ -352,6 +355,9 @@ describeEmbeddedPostgres(
     afterEach(async () => {
       await drainHeartbeatRunsToQuiescence(db, heartbeatService(db));
       await db.delete(issueComments);
+      await db.delete(issueDocuments);
+      await db.delete(documentRevisions);
+      await db.delete(documents);
       await db.delete(activityLog);
       await db.delete(heartbeatRunEvents);
       await deleteHeartbeatRunsAndWakeupsAfterActivityLogDrains(db);
@@ -404,6 +410,34 @@ describeEmbeddedPostgres(
       expect(serialized).not.toContain(QUARANTINE_PROBE);
       expect(serialized).toContain(LOW_TRUST_QUARANTINED_BODY);
       expect(serialized).toContain(PLAIN_PROBE);
+    });
+
+    it("redacts a quarantined document from a plugin host issueDocuments.get read", async () => {
+      const fixture = await seedComments(db);
+      const lowTrustApp = createApp(
+        db,
+        agentActor(fixture, fixture.agents.lowTrust.id, fixture.runs.lowTrust.id),
+      );
+      const written = await request(lowTrustApp)
+        .put(`/api/issues/${fixture.issue.id}/documents/notes`)
+        .send({ title: "Notes", format: "markdown", body: QUARANTINE_PROBE });
+      expect(written.status, JSON.stringify(written.body)).toBe(201);
+      expect(written.body.sourceTrust).toMatchObject({ preset: LOW_TRUST_REVIEW_PRESET, disposition: "quarantined" });
+      const services = buildHostServices(
+        db,
+        "plugin-record-id",
+        "export-plugin-quarantine-test",
+        createEventBusStub(),
+      );
+
+      const doc = await services.issueDocuments.get({
+        issueId: fixture.issue.id,
+        companyId: fixture.company.id,
+        key: "notes",
+      });
+      const serialized = JSON.stringify(doc);
+      expect(serialized).not.toContain(QUARANTINE_PROBE);
+      expect(serialized).toContain(LOW_TRUST_QUARANTINED_BODY);
     });
 
     it("keeps the raw quarantined comment text in an export requested by the board", async () => {

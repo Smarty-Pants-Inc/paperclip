@@ -16,6 +16,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { documentService } from "../services/documents.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -104,17 +105,17 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
 
   it("reads one pinned revision and never substitutes a newer or unrelated document", async () => {
     const { issueId } = await createIssueWithDocuments();
-    const original = await svc.getIssueDocumentByKey(issueId, "plan");
+    const original = await svc.getIssueDocumentByKey(issueId, "plan", SYSTEM_READER);
     await svc.upsertIssueDocument({ issueId, key: "plan", format: "markdown", body: "# Newer plan", baseRevisionId: original!.latestRevisionId });
-    const pinned = await svc.getIssueDocumentRevision(issueId, "plan", original!.latestRevisionId!);
+    const pinned = await svc.getIssueDocumentRevision(issueId, "plan", original!.latestRevisionId!, SYSTEM_READER);
     expect(pinned?.body).toBe("# Plan");
     expect(pinned?.id).toBe(original!.latestRevisionId);
-    const current = await svc.getIssueDocumentByKey(issueId, "plan");
+    const current = await svc.getIssueDocumentByKey(issueId, "plan", SYSTEM_READER);
     expect(pinned).toMatchObject({ isLatest: false, latestRevisionId: current!.latestRevisionId, latestRevisionNumber: 2 });
-    expect(await svc.getIssueDocumentRevision(issueId, "plan", current!.latestRevisionId!)).toMatchObject({ isLatest: true, revisionNumber: 2, body: "# Newer plan" });
-    expect(await svc.getIssueDocumentRevision(issueId, "other-document", original!.latestRevisionId!)).toBeNull();
-    expect(await svc.getIssueDocumentRevision(randomUUID(), "plan", original!.latestRevisionId!)).toBeNull();
-    expect(await svc.getIssueDocumentRevision(issueId, "plan", randomUUID())).toBeNull();
+    expect(await svc.getIssueDocumentRevision(issueId, "plan", current!.latestRevisionId!, SYSTEM_READER)).toMatchObject({ isLatest: true, revisionNumber: 2, body: "# Newer plan" });
+    expect(await svc.getIssueDocumentRevision(issueId, "other-document", original!.latestRevisionId!, SYSTEM_READER)).toBeNull();
+    expect(await svc.getIssueDocumentRevision(randomUUID(), "plan", original!.latestRevisionId!, SYSTEM_READER)).toBeNull();
+    expect(await svc.getIssueDocumentRevision(issueId, "plan", randomUUID(), SYSTEM_READER)).toBeNull();
   });
 
   it("keeps system documents available for includeSystem and direct fetch callers", async () => {
@@ -126,7 +127,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       "plan",
     ]);
 
-    const directHandoff = await svc.getIssueDocumentByKey(issueId, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY);
+    const directHandoff = await svc.getIssueDocumentByKey(issueId, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, SYSTEM_READER);
     expect(directHandoff).toEqual(expect.objectContaining({
       key: ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
       body: "# Handoff",
@@ -144,19 +145,19 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     const second = await svc.upsertIssueDocument({ issueId, key: "receipt", title: "Receipt", format: "markdown",
       body: '{"total":6,"currency":"USD"}', createdByAgentId: agentId, createdByRunId: secondRunId,
       baseRevisionId: first.document.latestRevisionId });
-    expect(await svc.listIssueDocumentRevisions(issueId, "receipt")).toMatchObject([
+    expect(await svc.listIssueDocumentRevisions(issueId, "receipt", SYSTEM_READER)).toMatchObject([
       { id: second.document.latestRevisionId, revisionNumber: 2, createdByAgentId: agentId, createdByRunId: secondRunId,
         body: '{"total":6,"currency":"USD"}' },
       { id: first.document.latestRevisionId, revisionNumber: 1, createdByAgentId: agentId, createdByRunId: firstRunId,
         body: '{"total":6}' },
     ]);
-    expect(await svc.listIssueDocumentRevisions(issueId, "plan")).toMatchObject([{ createdByUserId: "board-user", createdByRunId: null }]);
-    expect(await svc.listIssueDocumentRevisions(randomUUID(), "receipt")).toEqual([]);
+    expect(await svc.listIssueDocumentRevisions(issueId, "plan", SYSTEM_READER)).toMatchObject([{ createdByUserId: "board-user", createdByRunId: null }]);
+    expect(await svc.listIssueDocumentRevisions(randomUUID(), "receipt", SYSTEM_READER)).toEqual([]);
   });
 
   it("explains the revision guard and rejects missing or stale update revisions without changing the document", async () => {
     const { issueId } = await createIssueWithDocuments();
-    const current = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+    const current = (await svc.getIssueDocumentByKey(issueId, "plan", SYSTEM_READER))!;
     const update = {
       issueId,
       key: "plan",
@@ -170,7 +171,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       message: expect.stringContaining("set baseRevisionId to that latestRevisionId"),
       details: { currentRevisionId: current.latestRevisionId },
     });
-    expect(await svc.getIssueDocumentByKey(issueId, "plan")).toMatchObject({
+    expect(await svc.getIssueDocumentByKey(issueId, "plan", SYSTEM_READER)).toMatchObject({
       body: current.body,
       latestRevisionId: current.latestRevisionId,
     });
@@ -183,7 +184,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       body: "# Stale replacement",
       baseRevisionId: current.latestRevisionId,
     })).rejects.toMatchObject({ status: 409, message: "Document was updated by someone else" });
-    expect(await svc.getIssueDocumentByKey(issueId, "plan")).toMatchObject({
+    expect(await svc.getIssueDocumentByKey(issueId, "plan", SYSTEM_READER)).toMatchObject({
       body: saved.document.body,
       latestRevisionId: saved.document.latestRevisionId,
     });
@@ -191,7 +192,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
 
   it("returns the saved document from update and restore exactly as a fresh read returns it", async () => {
     const { issueId } = await createIssueWithDocuments();
-    const original = (await svc.getIssueDocumentByKey(issueId, "plan"))!;
+    const original = (await svc.getIssueDocumentByKey(issueId, "plan", SYSTEM_READER))!;
 
     const updated = await svc.upsertIssueDocument({
       issueId,
@@ -201,7 +202,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       body: "# Second plan",
       baseRevisionId: original.latestRevisionId,
     });
-    expect(updated.document).toEqual(await svc.getIssueDocumentByKey(issueId, "plan"));
+    expect(updated.document).toEqual(await svc.getIssueDocumentByKey(issueId, "plan", SYSTEM_READER));
     expect(updated.document).not.toHaveProperty("latestBody");
 
     const restored = await svc.restoreIssueDocumentRevision({
@@ -210,7 +211,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
       revisionId: original.latestRevisionId!,
     });
     expect(restored.document.body).toBe(original.body);
-    expect(restored.document).toEqual(await svc.getIssueDocumentByKey(issueId, "plan"));
+    expect(restored.document).toEqual(await svc.getIssueDocumentByKey(issueId, "plan", SYSTEM_READER));
     expect(restored.document).not.toHaveProperty("latestBody");
   });
 
@@ -282,13 +283,13 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
     expect("redirectedFromLockedDocument" in fallback ? fallback.redirectedFromLockedDocument : null)
       .toEqual({ id: locked.document.id, key: "plan" });
 
-    const originalPlan = await svc.getIssueDocumentByKey(issueId, "plan");
+    const originalPlan = await svc.getIssueDocumentByKey(issueId, "plan", SYSTEM_READER);
     expect(originalPlan).toEqual(expect.objectContaining({
       body: "# Plan",
       lockedAt: expect.any(Date),
     }));
 
-    const newPlan = await svc.getIssueDocumentByKey(issueId, "plan-2");
+    const newPlan = await svc.getIssueDocumentByKey(issueId, "plan-2", SYSTEM_READER);
     expect(newPlan).toEqual(expect.objectContaining({
       body: "# Agent replacement plan",
       lockedAt: null,

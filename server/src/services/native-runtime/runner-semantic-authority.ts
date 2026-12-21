@@ -2,10 +2,12 @@ import { fastResponseHistoryBody } from "@paperclipai/shared";
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import {
+  buildSourceTrustReader,
   isLowTrustQuarantined,
   resolveActorSourceTrustForIssue,
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
+import { documentService } from "../documents.js";
 import { and, desc, eq, getTableColumns, isNull, sql } from "drizzle-orm";
 import { commentsArrivedDuringRun, recordTaskHistoryRead, taskHistoryHandlingGuidance } from "../queued-comment-delivery.js";
 import { logger } from "../../middleware/logger.js";
@@ -18,7 +20,6 @@ import { nativeRunKeyScope } from "./native-skill-test-scope.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
-  documentRevisions,
   documents,
   heartbeatRuns,
   issueComments,
@@ -247,30 +248,24 @@ export class PaperclipRunnerSemanticAuthority {
           }
           case "read_document": {
             const key = requiredString(input.key);
-            const [row] = await this.#db
-              .select({
-                key: issueDocuments.key,
-                id: documents.id,
-                title: documents.title,
-                format: documents.format,
-                body: documents.latestBody,
-                latestRevisionId: documents.latestRevisionId,
-                latestRevisionNumber: documents.latestRevisionNumber,
-                lockedAt: documents.lockedAt,
-                updatedAt: documents.updatedAt,
-              })
-              .from(issueDocuments)
-              .innerJoin(documents, eq(documents.id, issueDocuments.documentId))
-              .where(
-                and(
-                  eq(issueDocuments.companyId, this.#binding.companyId),
-                  eq(issueDocuments.issueId, this.#binding.issueId),
-                  eq(issueDocuments.key, key),
-                  eq(documents.companyId, this.#binding.companyId),
-                ),
-              )
-              .limit(1);
-            if (!row) throw new Error("paperclip_runner_document_not_found");
+            const reader = await this.#sourceTrustReader(context);
+            const document = await documentService(this.#db).getIssueDocumentByKey(
+              this.#binding.issueId,
+              key,
+              reader,
+            );
+            if (!document) throw new Error("paperclip_runner_document_not_found");
+            const row = {
+              key: document.key,
+              id: document.id,
+              title: document.title,
+              format: document.format,
+              body: document.body,
+              latestRevisionId: document.latestRevisionId,
+              latestRevisionNumber: document.latestRevisionNumber,
+              lockedAt: document.lockedAt,
+              updatedAt: document.updatedAt,
+            };
             return {
               value: jsonValue({ document: row }),
               references: [
@@ -283,33 +278,24 @@ export class PaperclipRunnerSemanticAuthority {
           }
           case "list_document_revisions": {
             const key = requiredString(input.key);
-            const rows = await this.#db
-              .select({
-                id: documentRevisions.id,
-                revisionNumber: documentRevisions.revisionNumber,
-                title: documentRevisions.title,
-                format: documentRevisions.format,
-                body: documentRevisions.body,
-                changeSummary: documentRevisions.changeSummary,
-                createdByAgentId: documentRevisions.createdByAgentId,
-                createdByUserId: documentRevisions.createdByUserId,
-                createdAt: documentRevisions.createdAt,
-              })
-              .from(issueDocuments)
-              .innerJoin(
-                documentRevisions,
-                eq(documentRevisions.documentId, issueDocuments.documentId),
-              )
-              .where(
-                and(
-                  eq(issueDocuments.companyId, this.#binding.companyId),
-                  eq(issueDocuments.issueId, this.#binding.issueId),
-                  eq(issueDocuments.key, key),
-                  eq(documentRevisions.companyId, this.#binding.companyId),
-                ),
-              )
-              .orderBy(desc(documentRevisions.revisionNumber))
-              .limit(boundedLimit(input.limit));
+            const reader = await this.#sourceTrustReader(context);
+            const revisions = await documentService(this.#db).listIssueDocumentRevisions(
+              this.#binding.issueId,
+              key,
+              reader,
+              { limit: boundedLimit(input.limit) },
+            );
+            const rows = revisions.map((revision) => ({
+              id: revision.id,
+              revisionNumber: revision.revisionNumber,
+              title: revision.title,
+              format: revision.format,
+              body: revision.body,
+              changeSummary: revision.changeSummary,
+              createdByAgentId: revision.createdByAgentId,
+              createdByUserId: revision.createdByUserId,
+              createdAt: revision.createdAt,
+            }));
             return {
               value: jsonValue({ revisions: rows }),
               references: rows.map((row) => ({
@@ -321,6 +307,19 @@ export class PaperclipRunnerSemanticAuthority {
         }
       },
     };
+  }
+
+  #sourceTrustReader(context: BoundContext) {
+    return buildSourceTrustReader({
+      db: this.#db,
+      issue: context.issue,
+      actor: {
+        actorType: "agent",
+        actorId: this.#binding.agentId,
+        agentId: this.#binding.agentId,
+        runId: this.#binding.runId,
+      },
+    });
   }
 
   async #context(requestedRunId: string): Promise<PaperclipSemanticRunContext> {

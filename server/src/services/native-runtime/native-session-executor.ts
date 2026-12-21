@@ -379,6 +379,7 @@ import { persistActivity, publishActivity } from "../activity-log.js";
 import { commitNativeStatusDecision } from "./status-decision-committer.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { documentService } from "../documents.js";
+import { SYSTEM_READER } from "../source-trust.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueService } from "../issues.js";
 import { nativeFinishRefusedReplyResult } from "./native-finish-refused.js";
@@ -2628,7 +2629,8 @@ async function proposalBaseRevisionId(input: {
   proposal: boolean;
 }): Promise<string | null> {
   if (!input.proposal) return input.pinnedRevisionId;
-  const latest = await documentService(input.db).getIssueDocumentByKey(input.issueId, "plan");
+  // Internal sync compares the stored body with this same run's proposal, not a reader response.
+  const latest = await documentService(input.db).getIssueDocumentByKey(input.issueId, "plan", SYSTEM_READER);
   if (!latest?.latestRevisionId || latest.latestRevisionId === input.pinnedRevisionId) {
     return input.pinnedRevisionId;
   }
@@ -2688,6 +2690,7 @@ export async function synchronizeCompletedProviderPlan(input: {
         await documentService(input.db).getIssueDocumentByKey(
           input.execution.binding.issueId,
           "plan",
+          SYSTEM_READER,
         )
       )?.latestRevisionId ?? null);
   const planId = proposal
@@ -2747,6 +2750,7 @@ export async function synchronizeCompletedProviderPlan(input: {
     const latest = await documents.getIssueDocumentByKey(
       input.execution.binding.issueId,
       "plan",
+      SYSTEM_READER,
     );
     if (latest?.latestRevisionId && latest.body === body) {
       const sameRunRevision = await input.db
@@ -2788,6 +2792,7 @@ export async function synchronizeCompletedProviderPlan(input: {
     const latest = await documents.getIssueDocumentByKey(
       input.execution.binding.issueId,
       "plan",
+      SYSTEM_READER,
     );
     return {
       eventId: input.event.sourceEventId,
@@ -2804,6 +2809,7 @@ export async function synchronizeCompletedProviderPlan(input: {
   const current = await documents.getIssueDocumentByKey(
     input.execution.binding.issueId,
     "plan",
+    SYSTEM_READER,
   );
   if (!current || !revision?.id || current.latestRevisionId !== revision.id) {
     return {

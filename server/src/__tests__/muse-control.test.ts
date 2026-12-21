@@ -33,7 +33,7 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
-import { LOW_TRUST_QUARANTINED_BODY, buildLowTrustSourceTrust, buildPromotedSourceTrust, sanitizeQuarantinedCommentForHigherTrust } from "../services/source-trust.js";
+import { SYSTEM_READER, LOW_TRUST_QUARANTINED_BODY, buildLowTrustSourceTrust, buildPromotedSourceTrust, sanitizeQuarantinedCommentForHigherTrust } from "../services/source-trust.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { documentService } from "../services/documents.js";
@@ -479,9 +479,9 @@ describe("personal Muse control plane",()=>{
       if(fault==="unchanged"){
         expect(outcome.error).toBeUndefined();expect(outcome.result).toMatchObject({disposition:"applied",document:{body:call.arguments.body}});
         expect(receipts?.[idempotencyKey]).toMatchObject({operationId:"write_document",input:call.arguments,result:outcome.result});
-        expect(await documentService(db).getIssueDocumentByKey(f.issue.id,"report")).toMatchObject({body:call.arguments.body});
+        expect(await documentService(db).getIssueDocumentByKey(f.issue.id,"report", SYSTEM_READER)).toMatchObject({body:call.arguments.body});
         expect(await authority.execute({...call,callId:randomUUID()})).toEqual(outcome.result);
-        expect(await documentService(db).listIssueDocumentRevisions(f.issue.id,"report")).toHaveLength(1);
+        expect(await documentService(db).listIssueDocumentRevisions(f.issue.id,"report", SYSTEM_READER)).toHaveLength(1);
       }else{
         expect(outcome.error).toMatchObject({status:403});expect(outcome.result).toBeUndefined();
         expect(await db.select({id:issueDocuments.id}).from(issueDocuments).where(eq(issueDocuments.issueId,f.issue.id))).toEqual([]);
@@ -515,13 +515,13 @@ describe("personal Muse control plane",()=>{
         priorResult=await authority.execute(call);
         expect(priorResult).toMatchObject({disposition:"applied",document:{body:call.arguments.body}});
         expect(await authority.execute({...call,callId:randomUUID()})).toEqual(priorResult);
-        expect(await documentService(db).listIssueDocumentRevisions(f.issue.id,"report")).toHaveLength(1);
+        expect(await documentService(db).listIssueDocumentRevisions(f.issue.id,"report", SYSTEM_READER)).toHaveLength(1);
       }
       const snapshot=async()=>({
         run:await db.select({status:heartbeatRuns.status,resultJson:heartbeatRuns.resultJson}).from(heartbeatRuns).where(eq(heartbeatRuns.id,f.runId)),
         issueDocuments:await db.select().from(issueDocuments).where(eq(issueDocuments.issueId,f.issue.id)).orderBy(issueDocuments.id),
         documents:await db.select().from(documents).where(eq(documents.companyId,f.company.id)).orderBy(documents.id),
-        revisions:await documentService(db).listIssueDocumentRevisions(f.issue.id,"report"),
+        revisions:await documentService(db).listIssueDocumentRevisions(f.issue.id,"report", SYSTEM_READER),
         activity:await db.select({id:activityLog.id,action:activityLog.action,entityId:activityLog.entityId}).from(activityLog).where(eq(activityLog.companyId,f.company.id)).orderBy(activityLog.id),
         assignment:await db.select({status:assignments.status,acceptedResultAt:assignments.acceptedResultAt,finalizedAt:assignments.finalizedAt}).from(assignments).where(eq(assignments.id,f.assignment.id)),
       });
@@ -579,7 +579,7 @@ describe("personal Muse control plane",()=>{
       const call={tool:"write_document",callId:randomUUID(),arguments:{key:"report",title:"Report",body:"Ordinary native document",baseRevisionId:null,idempotencyKey:randomUUID()}};
       const result=await authority.execute(call);expect(result).toMatchObject({disposition:"applied",document:{body:call.arguments.body}});
       expect(await authority.execute({...call,callId:randomUUID()})).toEqual(result);
-      expect(await documentService(db).listIssueDocumentRevisions(f.issue.id,"report")).toHaveLength(1);expect(assertBridgeAuthority).not.toHaveBeenCalled();
+      expect(await documentService(db).listIssueDocumentRevisions(f.issue.id,"report", SYSTEM_READER)).toHaveLength(1);expect(assertBridgeAuthority).not.toHaveBeenCalled();
     }finally{await f.detach();}
   });
   it.each(["prepare","commit","replay"] as const)("rejects contended Muse reassignment targets without an idle-comment deadlock (%s)",async phase=>{
@@ -830,9 +830,9 @@ describe("personal Muse control plane",()=>{
       write=authority.execute(call).then(result=>(outcome={result}),error=>(outcome={error}));
       await expect.poll(()=>outcome!==undefined,{timeout:5000,interval:25}).toBe(true);
       expect(outcome?.error).toBeUndefined();expect(outcome?.result).toMatchObject({disposition:"applied",document:{body:call.arguments.body}});
-      expect(await documentService(db).getIssueDocumentByKey(f.issue.id,"report")).toMatchObject({body:call.arguments.body});
+      expect(await documentService(db).getIssueDocumentByKey(f.issue.id,"report", SYSTEM_READER)).toMatchObject({body:call.arguments.body});
       expect(await authority.execute({...call,callId:randomUUID()})).toEqual(outcome?.result);
-      expect(await documentService(db).listIssueDocumentRevisions(f.issue.id,"report")).toHaveLength(1);
+      expect(await documentService(db).listIssueDocumentRevisions(f.issue.id,"report", SYSTEM_READER)).toHaveLength(1);
     }finally{release();await Promise.allSettled([holder,write]);await f.detach();}
   });
   it.each(["report_progress","set_task_title","submit_complaint","submit_suggestion"].flatMap(tool=>[

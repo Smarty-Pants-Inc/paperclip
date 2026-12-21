@@ -122,7 +122,12 @@ export async function buildSourceTrustReader(input: {
   if (input.actor.actorType !== "agent") return RAW_READER;
   if (!input.actor.agentId) return REDACT_READER;
   const resolved = await resolveActorSourceTrustStateForIssue(input);
-  return resolved.kind === "low_trust_review" ? RAW_READER : REDACT_READER;
+  if (resolved.kind !== "low_trust_review") return REDACT_READER;
+  // A task's low-trust execution policy does not make every reader of that task
+  // low trust. Raw stays only for a reader positively established low-trust by
+  // its own agent or run policy; every other agent reader fails closed.
+  const own = await resolveActorSourceTrustState(input, { ignoreIssueExecutionPolicy: true });
+  return own.kind === "low_trust_review" ? RAW_READER : REDACT_READER;
 }
 
 export const sourceTrustReaderForIssue = buildSourceTrustReader;
@@ -174,6 +179,17 @@ export async function resolveActorSourceTrustStateForIssue(input: {
   issue: SourceTrustIssueContext;
   actor: SourceTrustActor;
 }): Promise<ActorSourceTrustResolution> {
+  return resolveActorSourceTrustState(input);
+}
+
+async function resolveActorSourceTrustState(
+  input: {
+    db: Db;
+    issue: SourceTrustIssueContext;
+    actor: SourceTrustActor;
+  },
+  options: { ignoreIssueExecutionPolicy?: boolean } = {},
+): Promise<ActorSourceTrustResolution> {
   if (input.actor.actorType !== "agent" || !input.actor.agentId) {
     return { kind: "standard", sourceTrust: null };
   }
@@ -232,7 +248,7 @@ export async function resolveActorSourceTrustStateForIssue(input: {
     project,
     issue: {
       companyId: input.issue.companyId,
-      executionPolicy: input.issue.executionPolicy,
+      executionPolicy: options.ignoreIssueExecutionPolicy ? null : input.issue.executionPolicy,
     },
     run: run
       ? {

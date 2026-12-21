@@ -1,6 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import type { CaseWorkflowTransition } from "@paperclipai/shared";
 import { documentService } from "./documents.js";
+import { SYSTEM_READER } from "./source-trust.js";
 import { getWorkflow, getWorkflowMetadata } from "./workflows.js";
 import { persistActivity, type ActivityPublication } from "./activity-log.js";
 import type { CaseHandoffRow } from "./case-handoffs.js";
@@ -11,7 +12,8 @@ export async function captureCaseWorkflow(db: Db, companyId: string,
   const previous = current.workflowId ? await getWorkflowMetadata(db, companyId, current.workflowId) : null;
   const selected = workflowId ? await getWorkflow(db, companyId, workflowId) : null;
   const next = workflowId === undefined ? previous : selected;
-  const document = await documentService(db).getIssueDocumentByKey(issueId, "workflow");
+  // Internal workflow bookkeeping reads only the current revision id.
+  const document = await documentService(db).getIssueDocumentByKey(issueId, "workflow", SYSTEM_READER);
   const revisionId = document?.latestRevisionId ?? null;
   const transition: CaseWorkflowTransition = {
     from: { workflowId: previous?.id ?? null, name: previous?.name ?? null, phase: current.phase },
@@ -39,7 +41,8 @@ export async function applyCaseWorkflow(db: Db, row: CaseHandoffRow, publication
       entityType: "issue", entityId: row.issueId, details: { key: "workflow", documentId: saved.document.id,
         revisionNumber: saved.document.latestRevisionNumber, source: "case_handoff", handoffId: row.id } })).publication);
   } else {
-    revisionId = (await documentService(db).getIssueDocumentByKey(row.issueId, "workflow"))?.latestRevisionId ?? null;
+    // Internal workflow bookkeeping reads only the current revision id.
+    revisionId = (await documentService(db).getIssueDocumentByKey(row.issueId, "workflow", SYSTEM_READER))?.latestRevisionId ?? null;
   }
   return { ...row.workflowTransition, documentRevisionId: revisionId };
 }

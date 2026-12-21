@@ -15,6 +15,7 @@ import {
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
 import { documentService } from "../services/documents.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
@@ -108,8 +109,8 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
     expect(receipt.issueId).toBe(originId);
     expect(receipt.target).toMatchObject({ kind: "issue_document", issueId: documentOwnerId, revisionId: reviewed.latestRevisionId });
     expect(receipt.href).toBe(`/XDR/issues/XDR-1#document-plan&revision=${reviewed.latestRevisionId}&interaction=${interactionId}&documentIssue=${documentOwnerId}`);
-    expect(await documents.getIssueDocumentRevision(originId, "plan", reviewed.latestRevisionId!)).toBeNull();
-    expect((await documents.getIssueDocumentRevision(documentOwnerId, "plan", reviewed.latestRevisionId!))?.body).toBe("Approved v1 body");
+    expect(await documents.getIssueDocumentRevision(originId, "plan", reviewed.latestRevisionId!, SYSTEM_READER)).toBeNull();
+    expect((await documents.getIssueDocumentRevision(documentOwnerId, "plan", reviewed.latestRevisionId!, SYSTEM_READER))?.body).toBe("Approved v1 body");
   });
 
   it("filters item reviews by recorded verdicts before pagination and keeps mixed reviews in both outcomes", async () => {

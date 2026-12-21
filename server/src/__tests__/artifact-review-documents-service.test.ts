@@ -20,6 +20,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { artifactReviewDocumentService } from "../services/artifact-review-documents.js";
 import { documentService } from "../services/documents.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 import { HttpError } from "../errors.js";
 import type { StorageService } from "../storage/types.js";
 
@@ -184,6 +185,7 @@ describeEmbeddedPostgres("artifactReviewDocumentService", () => {
     const listed = await documentService(db).getIssueDocumentByKey(
       fixture.issueId,
       artifactReviewDocumentKey(fixture.workProduct.id),
+    SYSTEM_READER,
     );
     expect(listed?.id).toBe(result.document.id);
   });

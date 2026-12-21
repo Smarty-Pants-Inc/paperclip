@@ -7,6 +7,7 @@ import { buildAgentMentionHref } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueService } from "../services/issues.js";
 import { documentService } from "../services/documents.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 import { workProductService } from "../services/work-products.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { withPluginInteractionOrigin } from "../services/plugin-interaction-context.js";
@@ -113,7 +114,7 @@ describe("agent interaction mutation boundaries", () => {
     await restrict(f.recipient, { canReceiveTaskEditsFromAgents: false });
     const created = await issueService(db).create(f.companyId, { title: "New assigned work", createdByAgentId: f.sender,
       assigneeAgentId: f.recipient, initialPlan: "Initial instructions", status: "todo" });
-    expect((await documentService(db).getIssueDocumentByKey(created.id, "plan"))?.body).toBe("Initial instructions");
+    expect((await documentService(db).getIssueDocumentByKey(created.id, "plan", SYSTEM_READER))?.body).toBe("Initial instructions");
     await expect(documentService(db).upsertIssueDocument({ issueId: created.id, key: "notes", format: "markdown",
       body: "Later instructions", createdByAgentId: f.sender })).rejects.toMatchObject(denied("canEditOtherTasks"));
   });
@@ -229,7 +230,7 @@ describe("agent interaction mutation boundaries", () => {
     await expect(svc.upsertIssueDocument({ issueId: f.issueId, key: "plan", format: "markdown", body: "Peer instructions",
       baseRevisionId: original.document.latestRevisionId, createdByAgentId: f.sender })).rejects.toMatchObject(denied("canReceiveTaskEditsFromAgents"));
     await expect(svc.deleteIssueDocument(f.issueId, "plan", f.sender)).rejects.toMatchObject(denied("canReceiveTaskEditsFromAgents"));
-    expect((await svc.getIssueDocumentByKey(f.issueId, "plan"))?.body).toBe("Original");
+    expect((await svc.getIssueDocumentByKey(f.issueId, "plan", SYSTEM_READER))?.body).toBe("Original");
   });
 
   it("checks mentions in documents and work products, and permits a human write", async () => {

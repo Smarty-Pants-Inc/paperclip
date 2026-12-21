@@ -46,7 +46,7 @@ import { createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import type { ToolGatewayService } from "../tool-gateway.js";
 import { CURRENT_WAKE_COMMENTS_BINDING_SCHEMA, READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "./current-wake-comments.js";
 import { NativeChatAttachmentReadScope, READ_CHAT_ATTACHMENT_TOOL_NAME } from "./chat-attachment-read.js";
-import { buildLowTrustSourceTrust, buildPromotedSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
+import { SYSTEM_READER, buildLowTrustSourceTrust, buildPromotedSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { CAPABILITY_SEMANTIC_TOOL_CATALOG, runnerCodexDynamicToolsFit } from "../../vendor/paperclip-runner/index.js";
 import { resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
@@ -1148,13 +1148,13 @@ describe("PaperclipRunnerToolAuthority", () => {
         taskId, key: "notes", title: "Notes", body: "# First revision", baseRevisionId: null,
       } };
       expect(await authority.execute(first)).toMatchObject({ ok: true, status: 200 });
-      const saved = await service.getIssueDocumentByKey(taskId, "notes");
+      const saved = await service.getIssueDocumentByKey(taskId, "notes", SYSTEM_READER);
       expect(saved).toMatchObject({ format: "markdown", body: "# First revision" });
       expect(await authority.execute({ ...first, callId: "cross-task-document-update", arguments: {
         ...first.arguments, body: "# Second revision", baseRevisionId: saved!.latestRevisionId,
       } })).toMatchObject({ ok: true, status: 200 });
-      expect(await service.getIssueDocumentByKey(taskId, "notes")).toMatchObject({ body: "# Second revision" });
-      expect(await service.listIssueDocumentRevisions(taskId, "notes")).toHaveLength(2);
+      expect(await service.getIssueDocumentByKey(taskId, "notes", SYSTEM_READER)).toMatchObject({ body: "# Second revision" });
+      expect(await service.listIssueDocumentRevisions(taskId, "notes", SYSTEM_READER)).toHaveLength(2);
       const tooLong = await authority.execute({ ...first, callId: "cross-task-document-long-title", arguments: {
         ...first.arguments, title: "x".repeat(201),
       } });
@@ -1162,7 +1162,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       expect(fetchMock).toHaveBeenCalledTimes(2);
     } finally {
       fetchMock.mockRestore();
-      const saved = await service.getIssueDocumentByKey(taskId, "notes");
+      const saved = await service.getIssueDocumentByKey(taskId, "notes", SYSTEM_READER);
       if (saved) await db.delete(documents).where(eq(documents.id, saved.id));
       await db.delete(issues).where(eq(issues.id, taskId));
     }
@@ -1674,7 +1674,7 @@ describe("PaperclipRunnerToolAuthority", () => {
         .from(documents)
         .where(eq(documents.companyId, companyId)),
     ).toHaveLength(1);
-    expect(await documentService(db).getIssueDocumentByKey(issueId, "plan"))
+    expect(await documentService(db).getIssueDocumentByKey(issueId, "plan", SYSTEM_READER))
       .toMatchObject({ body: credentialDocumentBody });
     const documentActivity = await db
       .select()
@@ -1749,13 +1749,13 @@ describe("PaperclipRunnerToolAuthority", () => {
     const recovered = await authority.recover(notApplied);
     expect(recovered).toMatchObject({ result: { disposition: "applied", created: true, document: { key: "orphan-brief" } } });
     expect(recovered?.isError).not.toBe(true);
-    const applied = await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief");
+    const applied = await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief", SYSTEM_READER);
     expect(applied).toMatchObject({ body: "Recovered once.", latestRevisionNumber: 1 });
     // A second recovery, and the original callback arriving late, both replay
     // the receipt instead of writing again.
     expect(await authority.recover(notApplied)).toEqual(recovered);
     expect(await authority.execute(notApplied)).toEqual(recovered!.result);
-    expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief"))
+    expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief", SYSTEM_READER))
       .toMatchObject({ latestRevisionNumber: 1 });
 
     // Receipt present: the write applied before the restart. Recovery returns
@@ -1768,7 +1768,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     };
     const original = await authority.execute(update);
     expect(await authority.recover(update)).toEqual({ result: original });
-    expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief"))
+    expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief", SYSTEM_READER))
       .toMatchObject({ body: "Second revision.", latestRevisionNumber: 2 });
 
     // A write whose base moved on cannot apply. Recovery reports the definite
@@ -1787,7 +1787,7 @@ describe("PaperclipRunnerToolAuthority", () => {
         arguments: { ...notApplied.arguments, idempotencyKey: "orphaned-write-ask", key: "orphan-ask" } });
       expect(JSON.stringify(askMode)).toContain("paperclip_runner_tool_mode_denied");
       expect(askMode).toMatchObject({ isError: true });
-      expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-ask")).toBeNull();
+      expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-ask", SYSTEM_READER)).toBeNull();
       expect(await authority.recover(update)).toEqual({ result: original });
     } finally {
       await db.update(issues).set({ workMode: "standard" }).where(eq(issues.id, issueId));
@@ -1796,7 +1796,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     const conflict = await authority.recover(stale);
     expect(conflict).toMatchObject({ isError: true, result: { success: false } });
     expect(JSON.stringify(conflict)).toContain("Document was updated by someone else");
-    expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief"))
+    expect(await documentService(db).getIssueDocumentByKey(issueId, "orphan-brief", SYSTEM_READER))
       .toMatchObject({ body: "Second revision.", latestRevisionNumber: 2 });
   });
 
@@ -1804,6 +1804,7 @@ describe("PaperclipRunnerToolAuthority", () => {
     const plan = await documentService(db).getIssueDocumentByKey(
       issueId,
       "plan",
+    SYSTEM_READER,
     );
     expect(plan).not.toBeNull();
     const authority = new PaperclipRunnerToolAuthority(db, {

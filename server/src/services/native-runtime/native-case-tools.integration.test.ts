@@ -8,6 +8,7 @@ import { instanceSettingsService } from "../instance-settings.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { documentService } from "../documents.js";
+import { SYSTEM_READER } from "../source-trust.js";
 
 describe("native case tools through authenticated production routes", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
@@ -184,7 +185,7 @@ describe("native case tools through authenticated production routes", () => {
     expect(JSON.parse(text)).toMatchObject({ id: created.data.id, prompt });
     const receipt = await f.call("create_case", { idempotencyKey: "reusable-kickoff", title: "Reusable receipt", caseType: "loose",
       workflowId: created.data.id, kickoff: { toAgentId: f.agentId, phase: "custom phase", instructions: "Read workflow" } }) as { taskId: string; caseId: string };
-    expect((await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "workflow"))?.body).toBe(prompt);
+    expect((await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "workflow", SYSTEM_READER))?.body).toBe(prompt);
     await expect(f.call("read_workflow", { workflowId: created.data.id, responseText: { offsetBytes: 8192 } })).rejects.toThrow("Invalid tool input for read_workflow: A nonzero responseText.offsetBytes continues an earlier read: also send the snapshot it returned");
     const updated = await f.call("update_workflow", { workflowId: created.data.id, idempotencyKey: "workflow-edit", prompt: prompt.replaceAll("Reusable", "Adjusted") });
     expect(updated).toMatchObject({ ok: true, apiOperationId: "PATCH /api/workflows/{id}" });
@@ -195,7 +196,7 @@ describe("native case tools through authenticated production routes", () => {
     expect(restarted.snapshot).toMatch(/^[a-f0-9]{64}$/);
     expect(restarted.snapshot).not.toBe(snapshot);
     expect(Buffer.byteLength(restarted.data)).toBeLessThanOrEqual(4);
-    expect((await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "workflow"))?.body).toBe(prompt);
+    expect((await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "workflow", SYSTEM_READER))?.body).toBe(prompt);
     const foreign = await fixture();
     expect(await foreign.call("read_workflow", { workflowId: created.data.id })).toMatchObject({ ok: false, status: 404 });
     expect(await foreign.call("update_workflow", { workflowId: created.data.id, idempotencyKey: "foreign", name: "No" })).toMatchObject({ ok: false, status: 404 });
@@ -275,8 +276,8 @@ describe("native case tools through authenticated production routes", () => {
     expect(saved.documentRevisions.filter(revision => revision.createdByRunId === f.runId))
       .toEqual(expect.arrayContaining([expect.objectContaining({ revisionNumber: 1, createdByAgentId: f.agentId })]));
     const { documentService } = await import("../documents.js");
-    expect(await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "brief")).toMatchObject({ title: "Brief", body: "Objective\nDetails" });
-    expect(await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "workflow"))
+    expect(await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "brief", SYSTEM_READER)).toMatchObject({ title: "Brief", body: "Objective\nDetails" });
+    expect(await documentService(server.db).getIssueDocumentByKey(receipt.taskId, "workflow", SYSTEM_READER))
       .toMatchObject({ issueId: receipt.taskId, key: "workflow", title: "Workflow", format: "markdown", body: input.workflow_document_text, latestRevisionNumber: 1 });
     expect(await server.db.select().from(caseDocuments).where(eq(caseDocuments.caseId, receipt.caseId))).toHaveLength(0);
     expect(await server.db.select().from(caseHandoffs).where(eq(caseHandoffs.caseId, receipt.caseId))).toHaveLength(1);

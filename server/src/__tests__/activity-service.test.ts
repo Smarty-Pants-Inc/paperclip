@@ -25,6 +25,7 @@ import { activityService } from "../services/activity.ts";
 import { issueReadSqlCondition } from "../services/authorization.ts";
 import { issueService } from "../services/issues.ts";
 import { documentService } from "../services/documents.ts";
+import { SYSTEM_READER } from "../services/source-trust.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -104,7 +105,7 @@ describeEmbeddedPostgres("activity service", () => {
     if (workMode === "standard") {
       await documentService(db).upsertIssueDocument({ issueId: task.id, key: "plan", title: "Requested plan", format: "markdown", body: "1. Inspect files.\n2. Implement the exporter.", createdByAgentId: agentId });
       expect((await service.getById(task.id))?.workMode).toBe("standard");
-      expect(await documentService(db).getIssueDocumentByKey(task.id, "plan")).toBeTruthy();
+      expect(await documentService(db).getIssueDocumentByKey(task.id, "plan", SYSTEM_READER)).toBeTruthy();
     }
     const nextMode = workMode === "planning" ? "standard" : "planning";
     await service.update(task.id, { workMode: nextMode });

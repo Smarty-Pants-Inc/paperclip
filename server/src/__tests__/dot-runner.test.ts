@@ -37,6 +37,7 @@ import { executePaperclipNativeSession } from "../services/native-runtime/native
 import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import type { ToolGatewayService } from "../services/tool-gateway.js";
 import { documentService } from "../services/documents.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 import { setupRunnerPrpWebSocketServer } from "../realtime/runner-prp-ws.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { resolveHeartbeatNativeRuntimeMode, resolveNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
@@ -1428,7 +1429,7 @@ describe("durable Dot Runner integration", () => {
           });
           const uploaded = await concurrentUpload!;
           expect(uploaded.status).toBe(200);
-          expect((await documentService(db).getIssueDocumentByKey(issue!.id, "upload-overlap"))?.body)
+          expect((await documentService(db).getIssueDocumentByKey(issue!.id, "upload-overlap", SYSTEM_READER))?.body)
             .toBe("Saved while the file is uploading.");
           uploadedDeliverableId = uploaded.body.attachment.id;
           expect(uploaded.body.publication).toMatchObject({ evidenceRef: `deliverable:${uploadedDeliverableId}`,
@@ -1505,7 +1506,7 @@ describe("durable Dot Runner integration", () => {
         await vi.waitFor(async () => expect(await f.broker.operationStatus(f.principal, assignment!.id, writeId)).toMatchObject({ status: "completed", isError: false }), { timeout: 10000 });
         await f.broker.operation(f.principal, assignment!.id, writeId, "tool", args);
         await expect(f.broker.operation(f.principal, assignment!.id, writeId, "tool", { ...args, arguments: { ...args.arguments, body: "changed" } })).rejects.toThrow("different arguments");
-        const document = await documentService(db).getIssueDocumentByKey(issue!.id, "report");
+        const document = await documentService(db).getIssueDocumentByKey(issue!.id, "report", SYSTEM_READER);
         expect(document?.body).toBe("17 + 25 = 42.");
         const result = { reportedWorkDisposition: "completed", summary: "Saved the arithmetic report.",
           completionClaim: { contractRevision: execution.completionContract.contract.revision, objectiveSatisfied: true,

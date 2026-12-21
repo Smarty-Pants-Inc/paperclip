@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { issueDocumentKeySchema } from "@paperclipai/shared";
 import { documentService } from "../documents.js";
+import { SYSTEM_READER } from "../source-trust.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions } from "./runner-bridge-tools.js";
 
@@ -60,7 +61,7 @@ describe("ordinary task-document key contract parity", () => {
       expect(RUNNER_BRIDGE_SCHEMAS.get(operation)!.safeParse(args).success).toBe(expected);
       const select = vi.fn(() => { throw new Error("synthetic_database_boundary"); });
       const service = documentService({ select } as unknown as Db);
-      const call = operation === "read_task_document" ? service.getIssueDocumentByKey(binding.issueId, key)
+      const call = operation === "read_task_document" ? service.getIssueDocumentByKey(binding.issueId, key, SYSTEM_READER)
         : service.upsertIssueDocument({ issueId: binding.issueId, key, title: "Synthetic", format: "markdown", body: "Synthetic", baseRevisionId: null });
       await expect(call).rejects.toThrow(validServiceKey ? "synthetic_database_boundary" : "Invalid document key");
       expect(select).toHaveBeenCalledTimes(validServiceKey ? 1 : 0);
@@ -77,9 +78,9 @@ describe("ordinary task-document key contract parity", () => {
       });
       const service = documentService({ select } as unknown as Db);
       const call = operation === "read_document"
-        ? service.getIssueDocumentByKey(binding.issueId, key)
+        ? service.getIssueDocumentByKey(binding.issueId, key, SYSTEM_READER)
         : operation === "list_document_revisions"
-          ? service.listIssueDocumentRevisions(binding.issueId, key)
+          ? service.listIssueDocumentRevisions(binding.issueId, key, SYSTEM_READER)
           : service.upsertIssueDocument({
             issueId: binding.issueId,
             key,

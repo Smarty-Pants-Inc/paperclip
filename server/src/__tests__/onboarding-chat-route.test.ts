@@ -9,6 +9,7 @@ import { onboardingChatRoutes } from "../routes/onboarding-chat.js";
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { documentService } from "../services/documents.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../services/onboarding-chat-prompt.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
@@ -171,7 +172,7 @@ describeEmbeddedPostgres("onboarding chat", () => {
     expect(accepted.createdIssues).toHaveLength(1);
     const [task] = await issueService(ctx.db).list(companyId);
     expect(task).toMatchObject({ title: "Draft the editorial plan", parentId: null, assigneeAgentId: agent.id, issueNumber: 1 });
-    expect((await documentService(ctx.db).getIssueDocumentByKey(task.id, "plan"))?.body).toBe(plan);
+    expect((await documentService(ctx.db).getIssueDocumentByKey(task.id, "plan", SYSTEM_READER))?.body).toBe(plan);
     await expect(interactions.acceptInteraction(chat, proposal.id, {}, { userId })).rejects.toThrow("already been resolved");
     expect(await issueService(ctx.db).list(companyId)).toHaveLength(1);
   });

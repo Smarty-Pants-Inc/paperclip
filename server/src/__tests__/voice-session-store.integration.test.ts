@@ -19,6 +19,7 @@ import { issueThreadInteractionService } from "../services/issue-thread-interact
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { documentService } from "../services/documents.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 import { applyConnectorSkills, prepareConnectorSkillDelivery, resolveConnectorAssignments } from "../services/connector-runtime.js";
 import { VOICE_RESULT_NOTIFICATION } from "@paperclipai/shared";
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -204,10 +205,10 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       await f.service.registerReportWork(coordinator, () => true).ready; await settle();
       const [saved] = await db.select().from(chatVoiceReports).where(eq(chatVoiceReports.sessionId, f.call.sessionId!));
       expect(saved.status).toBe("available"); expect(saved.transcript).toHaveLength(1);
-      expect((await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key))!.body).toBe("Older transcript");
+      expect((await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key, SYSTEM_READER))!.body).toBe("Older transcript");
       await docs.unlockIssueDocument(f.call.intakeIssueId!, key);
       await vi.advanceTimersByTimeAsync(saved.nextCheckAt.getTime() - Date.now() + 1000); await settle();
-      const projected = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key);
+      const projected = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key, SYSTEM_READER);
       expect(projected!.body).toContain("A test request");
       expect(projected!.sourceTrust).toMatchObject({ preset: "low_trust_review", disposition: "quarantined" });
       expect(f.transport.callReport).toHaveBeenCalledTimes(2); expect(onError).not.toHaveBeenCalled();
@@ -1734,13 +1735,13 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await f.service.inbound.lifecycle(f.endpoint.publicId, ended.body, ended.headers);
     await f.service.reconcile(1000);
     const docs = documentService(db), key = `voice-transcript-${f.call.sessionId}`;
-    const first = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key);
+    const first = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key, SYSTEM_READER);
     expect(first).toMatchObject({sourceTrust: {preset: "low_trust_review", disposition: "quarantined"}});
     expect(first?.body).toContain("**Caller**"); expect(first?.body).toContain("**Agent**");
     expect(first?.body).toContain("Here is your draft"); expect(first?.body).toContain("interrupted");
     await db.update(chatVoiceReports).set({nextCheckAt: new Date(0)}).where(eq(chatVoiceReports.sessionId, f.call.sessionId!));
     await f.service.reconcile(1000);
-    const repeated = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key);
+    const repeated = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key, SYSTEM_READER);
     expect(repeated?.latestRevisionId).toBe(first?.latestRevisionId);
     expect(await docs.listIssueDocuments(f.call.intakeIssueId!)).toHaveLength(1);
   });
@@ -2319,14 +2320,14 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     })) as unknown) as never);
     await f.service.reconcile(1000);
     const docs = documentService(db);
-    const transcriptDoc = await docs.getIssueDocumentByKey(f.issueId, `voice-transcript-${outbound[0]!.id}`);
+    const transcriptDoc = await docs.getIssueDocumentByKey(f.issueId, `voice-transcript-${outbound[0]!.id}`, SYSTEM_READER);
     expect(transcriptDoc?.title).toBe("Outbound phone call transcript");
     expect(transcriptDoc?.body).toContain(message);
     expect(transcriptDoc?.body).toContain("Yes, go ahead and deploy to prod.");
     // Reconciling an unchanged report keeps a single revision.
     await db.update(chatVoiceReports).set({ nextCheckAt: new Date(0) }).where(eq(chatVoiceReports.sessionId, outbound[0]!.id));
     await f.service.reconcile(1000);
-    const repeatedDoc = await docs.getIssueDocumentByKey(f.issueId, `voice-transcript-${outbound[0]!.id}`);
+    const repeatedDoc = await docs.getIssueDocumentByKey(f.issueId, `voice-transcript-${outbound[0]!.id}`, SYSTEM_READER);
     expect(repeatedDoc?.latestRevisionId).toBe(transcriptDoc?.latestRevisionId);
   });
 

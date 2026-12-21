@@ -47,6 +47,7 @@ import {
 } from "@paperclipai/db";
 import { getStartupTracer } from "../../instrumentation.js";
 import { documentService } from "../documents.js";
+import { buildSourceTrustReader } from "../source-trust.js";
 import { readPortableTaskReseed } from "../plugin-task-ownership.js";
 import type { PluginTaskDescription } from "../environment-task-runtime.js";
 import { managedAgentProfileService } from "../managed-agent-profiles.js";
@@ -829,6 +830,16 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           ? await documentService(db).getIssueDocumentByKey(
               issueRef.id,
               "plan",
+              await buildSourceTrustReader({
+                db,
+                issue: {
+                  id: issueRef.id,
+                  companyId: agent.companyId,
+                  projectId: (issueRef as { projectId?: string | null }).projectId ?? null,
+                  executionPolicy: (issueRef as { executionPolicy?: unknown }).executionPolicy ?? null,
+                },
+                actor: { actorType: "agent", actorId: agent.id, agentId: agent.id, runId: run.id },
+              }),
             )
           : null;
       const pinnedReviewContext =

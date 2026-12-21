@@ -17,6 +17,7 @@ import {
 } from "@paperclipai/db";
 import { synchronizeCompletedProviderPlan } from "../services/native-runtime/native-session-executor.js";
 import { documentService } from "../services/documents.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -98,7 +99,7 @@ describeEmbeddedPostgres("harness-proposed plan synchronization", () => {
     const result = await synchronizeCompletedProviderPlan({ db, execution, event: proposalEvent(PLAN) });
 
     expect(result).toMatchObject({ status: "synchronized", planId: "toolu_plan", documentRevision: 1 });
-    expect((await documentService(db).getIssueDocumentByKey(issueId, "plan"))?.body).toBe(PLAN);
+    expect((await documentService(db).getIssueDocumentByKey(issueId, "plan", SYSTEM_READER))?.body).toBe(PLAN);
     const [interaction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
     expect(interaction).toMatchObject({ kind: "request_confirmation", status: "pending", sourceRunId: binding.runId });
     expect(interaction?.payload).toMatchObject({
@@ -122,7 +123,7 @@ describeEmbeddedPostgres("harness-proposed plan synchronization", () => {
     const result = await synchronizeCompletedProviderPlan({ db, execution, event: proposalEvent(PLAN) });
 
     expect(result).toMatchObject({ status: "synchronized", documentRevision: 2 });
-    expect((await documentService(db).getIssueDocumentByKey(issueId, "plan"))?.body).toBe(PLAN);
+    expect((await documentService(db).getIssueDocumentByKey(issueId, "plan", SYSTEM_READER))?.body).toBe(PLAN);
   });
 
   it("lets a planning run's full proposal supersede its own earlier checklist sync", async () => {
@@ -148,7 +149,7 @@ describeEmbeddedPostgres("harness-proposed plan synchronization", () => {
     const proposal = await synchronizeCompletedProviderPlan({ db, execution, event: proposalEvent(PLAN) });
 
     expect(proposal).toMatchObject({ status: "synchronized", documentRevision: 2 });
-    expect((await documentService(db).getIssueDocumentByKey(issueId, "plan"))?.body).toBe(PLAN);
+    expect((await documentService(db).getIssueDocumentByKey(issueId, "plan", SYSTEM_READER))?.body).toBe(PLAN);
     const pending = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.status, "pending"));
     expect(pending.map((row) => (row.payload as { target?: { revisionNumber?: number } }).target?.revisionNumber)).toContain(2);
   });
@@ -169,7 +170,7 @@ describeEmbeddedPostgres("harness-proposed plan synchronization", () => {
     const result = await synchronizeCompletedProviderPlan({ db, execution, event: proposalEvent(PLAN) });
 
     expect(result).toMatchObject({ status: "conflict" });
-    expect((await documentService(db).getIssueDocumentByKey(issueId, "plan"))?.body).toBe("# Human edit");
+    expect((await documentService(db).getIssueDocumentByKey(issueId, "plan", SYSTEM_READER))?.body).toBe("# Human edit");
   });
 
   it("never writes the Plan document from an Ask-mode run", async () => {
@@ -177,7 +178,7 @@ describeEmbeddedPostgres("harness-proposed plan synchronization", () => {
     const execution = { binding, provider: { kind: "acpx" }, task: { workMode: "ask" } } as never;
 
     expect(await synchronizeCompletedProviderPlan({ db, execution, event: proposalEvent(PLAN) })).toBeNull();
-    expect(await documentService(db).getIssueDocumentByKey(issueId, "plan")).toBeNull();
+    expect(await documentService(db).getIssueDocumentByKey(issueId, "plan", SYSTEM_READER)).toBeNull();
     expect(await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId))).toEqual([]);
   });
 
@@ -195,6 +196,6 @@ describeEmbeddedPostgres("harness-proposed plan synchronization", () => {
         payload: { schema: "paperclip.plan.updated.v1", planId: "turn-1", revision: 1, complete: true, steps: [{ stepId: "s1", body: "Done", status: "completed" }] },
       },
     })).toBeNull();
-    expect(await documentService(db).getIssueDocumentByKey(issueId, "plan")).toBeNull();
+    expect(await documentService(db).getIssueDocumentByKey(issueId, "plan", SYSTEM_READER)).toBeNull();
   });
 });

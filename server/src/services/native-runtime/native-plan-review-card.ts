@@ -2,6 +2,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { documentRevisions, documents, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { logActivity, publishActivity } from "../activity-log.js";
 import { documentService } from "../documents.js";
+import { SYSTEM_READER } from "../source-trust.js";
 import { HttpError } from "../../errors.js";
 import { logger } from "../../middleware/logger.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
@@ -164,7 +165,8 @@ export async function ensureNativePlanReviewCard(db: Db, binding: Binding): Prom
       issue.assigneeAgentId !== binding.agentId || ["done", "cancelled"].includes(issue.status)) {
       return { kind: "not_applicable" } as const;
     }
-    const plan = await documentService(tx).getIssueDocumentByKey(binding.issueId, "plan");
+    // Internal plan review bookkeeping reads revision metadata, not a reader-facing body.
+    const plan = await documentService(tx).getIssueDocumentByKey(binding.issueId, "plan", SYSTEM_READER);
     if (!plan?.latestRevisionId) return { kind: "no_plan" } as const;
     const [revision] = await tx.select({
       id: documentRevisions.id, revisionNumber: documentRevisions.revisionNumber,

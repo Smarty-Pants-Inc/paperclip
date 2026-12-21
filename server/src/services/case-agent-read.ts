@@ -6,7 +6,7 @@ import { isSystemIssueDocumentKey, issueDocumentKeySchema } from "@paperclipai/s
 import { badRequest, conflict, notFound, unprocessable } from "../errors.js";
 import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { documentService } from "./documents.js";
-import { isLowTrustQuarantined } from "./source-trust.js";
+import { SYSTEM_READER, isLowTrustQuarantined } from "./source-trust.js";
 
 export const CASE_READ_PAGE_BYTES = 8 * 1024;
 export const caseReadPageShape = {
@@ -57,7 +57,8 @@ export async function loadAgentCaseDocument(db: Db, input: {
     )).limit(1);
     if (!task || !(await authorizationService(db).decide({ actor, action: "issue:read",
       resource: { type: "issue", companyId: caseRow.companyId, issueId: task.id } })).allowed) throw notFound("Case document not found");
-    const value = await documentService(db).getIssueDocumentByKey(task.id, key);
+    // The case reader below applies its own quarantine not-found guard; raw is needed to inspect sourceTrust.
+    const value = await documentService(db).getIssueDocumentByKey(task.id, key, SYSTEM_READER);
     if (value?.companyId === caseRow.companyId && typeof value.body === "string") {
       document = { ...value, body: value.body, sourceKind: "issue", sourceIssueId: task.id };
     }
