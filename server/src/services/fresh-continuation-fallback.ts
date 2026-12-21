@@ -212,25 +212,23 @@ const RUNNER_STAGE_SPANS = ["runner.artifact.stage", "runner.runtime.stage"];
 const RUNNER_SPAN_EVENT_TYPE = "run.performance.span";
 const RUNNER_SPAN_SCHEMA = "paperclip.run-performance-span.v1";
 
-/** Fork: the durable failed stage span and absence of any Runner process launch prove the failure was in the stage. */
+/** Fork: the run's LATEST stage span failed, and no Runner process was dispatched or launched: the failure was in the
+ * stage. A stage that failed and was then retried successfully is not the run's last stage, and a dispatch can start a
+ * detached Runner before its launch is recorded, so either one refuses the proof. */
 async function runnerStageFailedBeforeLaunch(tx: Pick<Db, "select">, runId: string): Promise<boolean> {
-  const span = (name: string, outcome?: "failed") => and(
+  const spanRows = (names: string[]) => and(
     eq(heartbeatRunEvents.runId, runId),
     eq(heartbeatRunEvents.eventType, RUNNER_SPAN_EVENT_TYPE),
     sql`${heartbeatRunEvents.payload} ->> 'schema' = ${RUNNER_SPAN_SCHEMA}`,
-    sql`${heartbeatRunEvents.payload} ->> 'span' = ${name}`,
-    ...(outcome ? [sql`${heartbeatRunEvents.payload} ->> 'outcome' = ${outcome}`] : []),
+    or(...names.map(name => sql`${heartbeatRunEvents.payload} ->> 'span' = ${name}`)),
   );
-  const [stage] = await tx.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
-    .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, RUNNER_SPAN_EVENT_TYPE),
-      sql`${heartbeatRunEvents.payload} ->> 'schema' = ${RUNNER_SPAN_SCHEMA}`,
-      sql`${heartbeatRunEvents.payload} ->> 'outcome' = 'failed'`,
-      or(...RUNNER_STAGE_SPANS.map(name => sql`${heartbeatRunEvents.payload} ->> 'span' = ${name}`))))
-    .limit(1);
-  if (!stage) return false;
-  const [launch] = await tx.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
-    .where(span("runner.process.launch")).limit(1);
-  return !launch;
+  const [latestStage] = await tx.select({ outcome: sql<string | null>`${heartbeatRunEvents.payload} ->> 'outcome'` })
+    .from(heartbeatRunEvents).where(spanRows(RUNNER_STAGE_SPANS))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  if (latestStage?.outcome !== "failed") return false;
+  const [runnerStarted] = await tx.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
+    .where(spanRows(["runner.process.dispatch", "runner.process.launch"])).limit(1);
+  return !runnerStarted;
 }
 
 /** Fork: a generic Boat API refusal counts as a stage failure only when the run proves the stage failed before launch. */

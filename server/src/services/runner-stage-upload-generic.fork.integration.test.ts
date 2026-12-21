@@ -145,6 +145,17 @@ suite("generic Boat API refusal at the Runner stage upload", () => {
     { label: "a failed stage after an earlier Runner launch", spans: [
       { span: "runner.process.launch" }, { span: "runner.runtime.stage", outcome: "failed" },
     ] as SpanShape[] },
+    // A stage that failed, was retried successfully, and whose Runner was dispatched (a detached Runner may be alive)
+    // before its launch was recorded.
+    { label: "a stage retried successfully and a dispatch before any launch", spans: [
+      { span: "runner.runtime.stage", outcome: "failed" }, { span: "runner.runtime.stage" }, { span: "runner.process.dispatch" },
+    ] as SpanShape[] },
+    { label: "a Runner dispatch after the failed stage", spans: [
+      { span: "runner.runtime.stage", outcome: "failed" }, { span: "runner.process.dispatch" },
+    ] as SpanShape[] },
+    { label: "a stage retried successfully with no dispatch", spans: [
+      { span: "runner.artifact.stage", outcome: "failed" }, { span: "runner.artifact.stage" },
+    ] as SpanShape[] },
   ])("does not keep a generic refusal with $label", async ({ spans }) => {
     const f = await unfinishedRun({ error: "Boat API call failed (429) (rate limited).", spans });
     expect(await nativeSessionUntouchedBySourceRun(db, { companyId, runId: f.runId })).toBe(false);
