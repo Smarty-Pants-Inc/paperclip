@@ -13909,6 +13909,13 @@ export function issueService(db: Db) {
             agentId: actorAgentId, runId: actorRunId, stopId: actorRunStopId,
           });
           assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
+          // A notification can reply, not move its own task or replace the
+          // board's instruction through a direct agent update instead of checkout.
+          if ((patch.status !== undefined || patch.unblockDescriptor !== undefined) &&
+              await isStopRelayDelivery(tx as unknown as Db, { companyId: receiptExisting.companyId,
+                issueId: id, agentId: actorAgentId, runId: actorRunId })) {
+            throw conflict("This notification cannot change the task status or its unblock instruction.");
+          }
         }
         if (blockedByIssueIds !== undefined) {
           await assertOnboardingFirstTaskDependenciesAllowed(tx as Db, {

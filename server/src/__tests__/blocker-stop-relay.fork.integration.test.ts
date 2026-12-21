@@ -16,7 +16,7 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../s
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/assigned-work-sweep.js";
 import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
 import { routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
-import { acknowledgeBlockedNotice, scheduleNoticeRetry } from "./helpers/stop-relay.fork.js";
+import { acknowledgeBlockedNotice, agentIssueApp, scheduleNoticeRetry } from "./helpers/stop-relay.fork.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
 
@@ -526,6 +526,23 @@ describe("blocker stop relay for dependents", () => {
     await request(app).patch(`/api/issues/${f.cId}`).send({ blockedByIssueIds: [],
       unblockDescriptor: { owner: "board", action: "Wait for signature" } }).expect(200);
     await acknowledgeBlockedNotice(ctx.db, f.companyId, f.cId, path.replace("retry ", ""), path.startsWith("retry ") ? "workspace_busy" : undefined);
+  });
+
+  it.each(["person", "independent agent"])("allows an independent instruction update: %s", async actor => {
+    const f = await seed();
+    const db = ctx.db, board = routeApp(db, f.actor, issueRoutes);
+    await request(board).patch(`/api/issues/${f.wId}`).send({ status: "cancelled" }).expect(200);
+    await request(board).patch(`/api/issues/${f.cId}`).send({ blockedByIssueIds: [],
+      unblockDescriptor: { owner: "board", action: "Wait for signature" } }).expect(200);
+    await acknowledgeBlockedNotice(db, f.companyId, f.cId, "PATCH status");
+    const ownRun = randomUUID();
+    if (actor !== "person") await db.insert(heartbeatRuns).values({ id: ownRun, companyId: f.companyId,
+      agentId: f.parentAgentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
+    const app = actor === "person" ? board : agentIssueApp(db, f.companyId, f.parentAgentId, ownRun);
+    const unblockDescriptor = { owner: actor === "person" ? "board" : { agentId: f.parentAgentId }, action: "Check signature" };
+    const response = await request(app).patch(`/api/issues/${f.cId}`).send({ unblockDescriptor });
+    expect(response.status, response.body.error).toBe(200);
+    expect(await f.issue(f.cId)).toMatchObject({ status: "blocked", unblockDescriptor });
   });
 
   it("keeps the parent-only second refusal private even if a dependency is added before the cap", async () => {

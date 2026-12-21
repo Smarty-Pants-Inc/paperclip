@@ -44,6 +44,18 @@ export async function scheduleNoticeRetry(db: Db, companyId: string, issueId: st
   return retry.run;
 }
 
+export function agentIssueApp(db: Db, companyId: string, agentId: string, runId: string) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = { type: "agent", companyId, agentId, runId, source: "agent_jwt" };
+    next();
+  });
+  app.use("/api", issueRoutes(db, {} as never));
+  app.use(errorHandler);
+  return app;
+}
+
 /** Start from a real outbox delivery with process admission closed. Supply
  * the recipient's runtime binding, not a manufactured stop marker or intent. */
 export async function acknowledgeBlockedNotice(db: Db, companyId: string, issueId: string, path: string, wait?: string) {
@@ -60,14 +72,7 @@ export async function acknowledgeBlockedNotice(db: Db, companyId: string, issueI
   await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
   await db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: new Date() }).where(eq(agentWakeupRequests.id, wakeupRequestId!));
   if (path === "checkout" || path.startsWith("PATCH")) {
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      req.actor = { type: "agent", companyId, agentId, runId, source: "agent_jwt" };
-      next();
-    });
-    app.use("/api", issueRoutes(db, {} as never));
-    app.use(errorHandler);
+    const app = agentIssueApp(db, companyId, agentId, runId);
     if (path === "checkout") {
       await request(app).post(`/api/issues/${issueId}/checkout`).send({ agentId, expectedStatuses: ["blocked"] }).expect(409);
     } else {

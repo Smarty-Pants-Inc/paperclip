@@ -2155,7 +2155,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             issueId, agentId: run.agentId, context }),
           monitorWakeVerified,
         ) &&
-        // An AI wait changed the reason on this reply-only comment. The
+        // A setup wait changed the reason on this reply-only comment. The
         // dispatch receipt, not the copied marker, must still prove it.
         !((context.stopRelay === true || run.retryOfRunId) && await isStopRelayDelivery(db, {
           companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
@@ -5321,6 +5321,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 inArray(heartbeatRuns.status, ["failed", "cancelled", "timed_out", "interrupted"])));
               if (failed) {
                 automaticParentRunId = failed.id;
+                // Promotion rebuilds the run from context. Retain the hint
+                // there too; only the bound system receipt proves the scope.
+                enrichedContextSnapshot.stopRelay = true;
                 payload = { ...payload, deliveryMode: "notice_only", noticeSourceRunId: failed.id };
               }
             }
