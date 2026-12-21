@@ -7,6 +7,7 @@ import {
   toolInvocations, toolPolicies,
 } from "@paperclipai/db";
 import { agentService } from "../services/agents.js";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { toolActionDeliveryService } from "../services/tool-action-delivery.js";
 
 // As in every test on this harness: a new agent's activation would verify a Paperclip Runner binary, which this test does
@@ -84,19 +85,30 @@ describe("a connection's call text is read only by the agents that hold it", () 
     };
 
     // The holder calls the tools through its own gateway session.
-    const session = await f.request("POST", "/tool-gateway/sessions", {}, f.jwt);
-    expect(session, JSON.stringify(session)).toMatchObject({ status: 201 });
-    const gateway = async (path: string, body?: unknown) => {
-      const response = await fetch(`${server.apiUrl}/api${path}`, { method: body === undefined ? "GET" : "POST",
-        headers: { "x-paperclip-tool-gateway-token": session.body.token, "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-      return { status: response.status, body: await response.json() };
+    const openSession = async (jwt: string) => {
+      const session = await f.request("POST", "/tool-gateway/sessions", {}, jwt);
+      expect(session, JSON.stringify(session)).toMatchObject({ status: 201 });
+      const gateway = async (path: string, body?: unknown) => {
+        const response = await fetch(`${server.apiUrl}/api${path}`, { method: body === undefined ? "GET" : "POST",
+          headers: { "x-paperclip-tool-gateway-token": session.body.token, "Content-Type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+        return { status: response.status, body: await response.json() };
+      };
+      return async (connection: { entryId: string }, note: string) => {
+        const listed = await gateway("/tool-gateway/tools");
+        expect(listed).toMatchObject({ status: 200 });
+        const tool = listed.body.find((item: { catalogEntryId: string }) => item.catalogEntryId === connection.entryId);
+        expect(tool, JSON.stringify(listed.body)).toBeTruthy();
+        return gateway("/tool-gateway/tools/call", { tool: tool.name, parameters: { note }, idempotencyKey: randomUUID() });
+      };
     };
-    const call = async (connection: { entryId: string }, note: string) => {
-      const listed = await gateway("/tool-gateway/tools");
-      expect(listed).toMatchObject({ status: 200 });
-      const tool = listed.body.find((item: { catalogEntryId: string }) => item.catalogEntryId === connection.entryId);
-      expect(tool, JSON.stringify(listed.body)).toBeTruthy();
-      return gateway("/tool-gateway/tools/call", { tool: tool.name, parameters: { note }, idempotencyKey: randomUUID() });
+    const call = await openSession(f.jwt);
+    /** Another run of the holder on the same task, started by `wakeupRequestId` when given, and a gateway session of it. */
+    const runCall = async (wakeupRequestId: string | null) => {
+      const runId = randomUUID();
+      await server.db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "running",
+        responsibleUserId: f.userId, runtimeMode: "native", nativeIssueId: f.issueId, invocationSource: "assignment", triggerDetail: "system",
+        wakeupRequestId, contextSnapshot: { issueId: f.issueId } });
+      return openSession(createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", runId, f.userId)!);
     };
     // The stored record of a connection's calls: invocations, events, approval requests and their cards.
     const stored = async (connectionId: string) => {
@@ -108,7 +120,7 @@ describe("a connection's call text is read only by the agents that hold it", () 
       const cards = await server.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.companyId, f.companyId));
       return { invocations, events, requests, cards };
     };
-    return { server, f, cookie, otherKey, connect, gateway, call, stored };
+    return { server, f, cookie, otherKey, connect, call, runCall, stored };
   }
 
   it("withholds a connection's argument and result text from an agent that does not hold it, and keeps none for another Paperclip", async () => {
@@ -240,7 +252,7 @@ describe("a connection's call text is read only by the agents that hold it", () 
   }, 180_000);
 
   it("tells the agent to collect an unkept approved result when its wake carries it past the first eight outcomes", async () => {
-    const { server, f, cookie, connect, call } = await setUp();
+    const { server, f, cookie, connect, call, runCall } = await setUp();
     const client = await startMcpServer("/mcp/paperclip", CLIENT_TEXT);
     const own = await startMcpServer("/mcp", OWN_TEXT);
     try {
@@ -267,11 +279,11 @@ describe("a connection's call text is read only by the agents that hold it", () 
 
       // The run ends, and its nine outcomes go to the agent in one wake. The ninth is past the wake's inline results.
       await server.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
-      const wakes: Array<{ payload: Record<string, any> }> = [];
+      const wakes: Array<{ id: string; payload: Record<string, any> }> = [];
       const deliveries = toolActionDeliveryService(server.db, { wakeup: async (agentId: string, input: any) => {
-        wakes.push(input);
         const [wake] = await server.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId, source: input.source,
           idempotencyKey: input.idempotencyKey, payload: input.payload }).returning();
+        wakes.push({ id: wake!.id, payload: input.payload });
         return wake as any;
       } });
       await deliveries.deliverForRun({ companyId: f.companyId, runId: f.runId });
@@ -284,8 +296,12 @@ describe("a connection's call text is read only by the agents that hold it", () 
       const text: string = wake.paperclipAgentMessage.text;
       expect(text).toContain(clientRequestId);
       expect(text).toMatch(/make the same call once more, with the same arguments/);
-      await server.db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, f.runId));
-      const delivered = await call(clientConnection, note);
+      // Another run of the same agent on the same task, not woken for these outcomes, gets the notice, not the result.
+      const unrelated = await (await runCall(null))(clientConnection, note);
+      expect(unrelated, JSON.stringify(unrelated)).toMatchObject({ status: 200 });
+      expect(JSON.stringify(unrelated.body)).not.toContain(CLIENT_TEXT);
+      // The run that the wake starts makes the same call and gets the result, once; the tool still ran once.
+      const delivered = await (await runCall(wakes[0]!.id))(clientConnection, note);
       expect(delivered, JSON.stringify(delivered)).toMatchObject({ status: 200 });
       expect(JSON.stringify(delivered.body)).toContain(CLIENT_TEXT);
       expect(client.calls()).toBe(1);

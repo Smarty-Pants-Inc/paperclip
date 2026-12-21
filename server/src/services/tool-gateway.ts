@@ -12378,11 +12378,36 @@ export function createToolGatewayService(
     );
   }
 
-  /** What an approved call returns to the agent that made it: the live result held for it (unkeptResults), once, or else
-   *  the stored one. */
-  function deliveredInvocationResult(invocation: typeof toolInvocations.$inferSelect): unknown {
-    const live = takeUnkeptResult(invocation.id);
-    return live === undefined ? storedInvocationResult(invocation) : live;
+  /**
+   * What a repeated approved call returns: the live result held for it (unkeptResults), or else the stored one. Only the
+   * call's own run, or the run woken to take its run's outcomes, gets the held result, and it gets it once: `held` is set
+   * when the caller took it, and a caller that then fails its own checks puts it back (`holdUnkeptResult`).
+   */
+  async function deliveredInvocationResult(session: ToolGatewaySession, invocation: typeof toolInvocations.$inferSelect,
+    actionRequestId: string): Promise<{ result: unknown; held?: unknown }> {
+    if (unkeptResults.get(invocation.id) === undefined || !(await runMayTakeHeldResult(session, invocation, actionRequestId))) {
+      return { result: storedInvocationResult(invocation) };
+    }
+    const held = takeUnkeptResult(invocation.id);
+    return held === undefined ? { result: storedInvocationResult(invocation) } : { result: held, held };
+  }
+
+  /** The call's own run, or a run woken for its outcome: by the outcome delivery of that run (tool-action-delivery.ts,
+   *  `sourceRunId`), or by the accepted approval itself (routes/issues.ts, `toolAction.actionRequestId`). */
+  async function runMayTakeHeldResult(session: ToolGatewaySession, invocation: typeof toolInvocations.$inferSelect, actionRequestId: string) {
+    if (!session.runId || !session.agentId || session.agentId !== invocation.agentId) return false;
+    if (session.runId === invocation.runId) return true;
+    if (!invocation.runId) return false;
+    const [wake] = await db.select({ id: agentWakeupRequests.id }).from(heartbeatRuns)
+      .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
+        eq(agentWakeupRequests.companyId, session.companyId), eq(agentWakeupRequests.agentId, session.agentId)))
+      .where(and(eq(heartbeatRuns.id, session.runId), eq(heartbeatRuns.companyId, session.companyId),
+        eq(heartbeatRuns.agentId, session.agentId),
+        or(and(sql`${agentWakeupRequests.payload}->>'sourceRunId' = ${invocation.runId}`,
+          sql`${agentWakeupRequests.idempotencyKey} like 'tool-action-response:%'`),
+        sql`${agentWakeupRequests.payload}->'toolAction'->>'actionRequestId' = ${actionRequestId}`)))
+      .limit(1);
+    return Boolean(wake);
   }
 
   function takeUnkeptResult(invocationId: string): unknown {
@@ -13293,7 +13318,7 @@ export function createToolGatewayService(
     if (actionRequest.status === "executed") {
       return {
         matched: true as const,
-        result: deliveredInvocationResult(invocation),
+        ...(await deliveredInvocationResult(input.session, invocation, actionRequest.id)),
         invocationId: invocation.id,
       };
     }
@@ -13307,7 +13332,7 @@ export function createToolGatewayService(
       if (settled?.status === "executed" && settledInvocation) {
         return {
           matched: true as const,
-          result: deliveredInvocationResult(settledInvocation),
+          ...(await deliveredInvocationResult(input.session, settledInvocation, actionRequest.id)),
           invocationId: invocation.id,
         };
       }
@@ -13322,9 +13347,10 @@ export function createToolGatewayService(
         actionRequest,
         invocation,
       });
-      // This caller ran the approved call or waited for it: the result held for it is delivered here, and not again.
-      const live = takeUnkeptResult(invocation.id);
-      return { matched: true as const, result: live === undefined ? result : live, invocationId: invocation.id };
+      if (unkeptResults.get(invocation.id) === undefined) return { matched: true as const, result, invocationId: invocation.id };
+      // This caller ran the approved call or waited for it. Its held result goes only where a repeated call's would.
+      const [settledInvocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, invocation.id)).limit(1);
+      return { matched: true as const, ...(await deliveredInvocationResult(input.session, settledInvocation ?? invocation, actionRequest.id)), invocationId: invocation.id };
     }
     return null;
   }
@@ -15631,9 +15657,15 @@ export function createToolGatewayService(
           let replayResult: unknown = replay.result;
           const publication = tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "");
           if (input.runTarget || publication) {
-            await assertReviewedToolAccess(session, tool, effectiveParameters, {
-              sharedRateDecision: completedRead?.id === replay.invocationId ? completedRead : undefined,
-            });
+            try {
+              await assertReviewedToolAccess(session, tool, effectiveParameters, {
+                sharedRateDecision: completedRead?.id === replay.invocationId ? completedRead : undefined,
+              });
+            } catch (error) {
+              // This caller may not have the result after all: a held result stays for its run.
+              if ("held" in replay && replay.held !== undefined) holdUnkeptResult(replay.invocationId, replay.held);
+              throw error;
+            }
           }
           if (publication) {
             const receipt = await githubChatReviewService(db).readPublicationReceipt(session, tool.upstreamToolName ?? "", effectiveParameters, replay.invocationId);
