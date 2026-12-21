@@ -157,7 +157,7 @@ describePostgres("low-trust child stop relay on every path", () => {
 
     const fixture: RelayFixture = {
       companyId,
-      boardActor,
+      boardActor: boardActor as unknown as Express.Request["actor"],
       parentAgentId: parentAgent!.id,
       childAgentId: childAgent!.id,
       parentId: parent!.id,
@@ -378,11 +378,11 @@ describePostgres("low-trust child stop relay on every path", () => {
   it("RED: a low-trust child's own native status decision to blocked relays to its parent and wakes the parent's assignee", async () => {
     const fixture = await seedRelayFixture({ nativeRun: true });
 
-    const committed = await commitNativeStatus(fixture, "blocked");
+    const committed = await commitNativeStatus(fixture as NativeRelayFixture, "blocked");
     expect(committed.replayed).toBe(false);
     await expectOneRelay(fixture, "blocked");
 
-    const replayed = await commitNativeStatus(fixture, "blocked");
+    const replayed = await commitNativeStatus(fixture as NativeRelayFixture, "blocked");
     expect(replayed.replayed).toBe(true);
     await expectOneRelay(fixture, "blocked");
   }, 60_000);
@@ -390,11 +390,11 @@ describePostgres("low-trust child stop relay on every path", () => {
   it("RED: a low-trust child's own native status decision to cancelled relays to its parent and wakes the parent's assignee", async () => {
     const fixture = await seedRelayFixture({ nativeRun: true });
 
-    const committed = await commitNativeStatus(fixture, "cancelled");
+    const committed = await commitNativeStatus(fixture as NativeRelayFixture, "cancelled");
     expect(committed.replayed).toBe(false);
     await expectOneRelay(fixture, "cancelled");
 
-    const replayed = await commitNativeStatus(fixture, "cancelled");
+    const replayed = await commitNativeStatus(fixture as NativeRelayFixture, "cancelled");
     expect(replayed.replayed).toBe(true);
     await expectOneRelay(fixture, "cancelled");
   }, 60_000);
@@ -425,7 +425,7 @@ describePostgres("low-trust child stop relay on every path", () => {
 
   it("RED: a second native block of the same child writes no second relay (the key dedupes)", async () => {
     const fixture = await seedRelayFixture({ nativeRun: true });
-    const committed = await commitNativeStatus(fixture, "blocked");
+    const committed = await commitNativeStatus(fixture as NativeRelayFixture, "blocked");
     expect(committed.replayed).toBe(false);
     await expectOneRelay(fixture, "blocked");
 
