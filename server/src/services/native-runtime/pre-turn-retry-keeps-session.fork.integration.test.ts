@@ -247,10 +247,8 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     }
   }, 60_000);
 
-  realProcessIt.each(["resume", "reset", "replaced before promotion"])("a promoted saved comment is bound to the receiver: %s", async mode => {
-    const t = await open("chat");
+  async function saveCommentBeforeRelease(t: Task, id: string) {
     const { db, companyId, issueId, agentId, owner, heartbeat } = t;
-    const id = await neverAttached(t);
     await remoteWriter(t, id);
     // The message arrives while the earlier run still owns execution. Release
     // then leaves its receipt for the normal stranded-queue promotion pass.
@@ -267,6 +265,14 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(waiting?.agentId).toBe(agentId);
     await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    return waiting!;
+  }
+
+  realProcessIt.each(["resume", "reset", "replaced before promotion"])("a promoted saved comment is bound to the receiver: %s", async mode => {
+    const t = await open("chat");
+    const { db, issueId, companyId, agentId, heartbeat } = t;
+    const id = await neverAttached(t);
+    const waiting = await saveCommentBeforeRelease(t, id);
     const decision = await ensureFreshContinuation(db, { companyId, runId: id, trigger: "recovery_refused" });
     expect(decision).toMatchObject({ kind: "continued", delivery: "saved_input" });
     if (mode === "replaced before promotion") {
@@ -288,6 +294,75 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(await t.opens()).toEqual(mode === "replaced before promotion" ? ["thread/start:-"] : ["thread/start:-", t.resume]);
     if (mode !== "resume") expect(receiver?.errorCode).toBe("native_checkpoint_resume_refused");
     else expect(receiver?.status).toBe("succeeded");
+  }, 60_000);
+
+  realProcessIt.each(["resume", "reset", "replaced"])("upgrade with a saved comment from the previous writer: %s", async mode => {
+    const t = await open("chat");
+    const { db, issueId, companyId, agentId, heartbeat } = t;
+    t.edits.beforeResume = async execution => {
+      delete t.edits.beforeResume;
+      await refuseRetirement(t, execution.binding.runId);
+    };
+    const [, failed] = await t.wake();
+    expect(failed?.resultJson?.failureCause).toBe("native_predecessor_retirement_unproven");
+    const waiting = await saveCommentBeforeRelease(t, failed!.id);
+    const decision = await ensureFreshContinuation(db, { companyId, runId: failed!.id, trigger: "recovery_refused",
+      now: new Date(Date.now() + 20 * 60_000) });
+    expect(decision).toMatchObject({ kind: "continued", delivery: "saved_input" });
+    if (decision.kind !== "continued") return;
+    const [old] = await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} #- '{freshContinuation,preTurnWriter}'` })
+      .where(eq(issueRecoveryActions.id, decision.recoveryActionId)).returning();
+    expect(old!.evidence).toMatchObject({ freshContinuation: { session: "kept", delivery: "saved_input" }, continuationDelivery: "not_requested" });
+    const [pointer] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
+    if (mode !== "resume") expect((await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }))?.clearedTaskSessions).toBe(1);
+    if (mode === "replaced") await db.insert(agentTaskSessions).values({ ...pointer!, id: randomUUID(), createdAt: new Date(), updatedAt: new Date() });
+    const runs = await t.drain();
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting!.id));
+    if (mode === "resume") {
+      expect(wake).toMatchObject({ reason: "issue_execution_promoted", runId: runs[2]?.id });
+      expect(runs[2]).toMatchObject({ status: "succeeded", contextSnapshot: { preTurnRetrySession: { id: pointer!.id, receivingRunId: runs[2]!.id } } });
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
+    } else {
+      expect(await t.opens()).toEqual(["thread/start:-"]);
+      const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(task?.status).toBe("blocked");
+      expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      expect(runs).toHaveLength(2);
+      const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, old!.id));
+      expect(action).toMatchObject({ outcome: "blocked", evidence: { continuationDelivery: "exhausted" } });
+      expect(action?.nextAction).toMatch(/conversation/);
+      expect(await t.drain()).toHaveLength(2);
+    }
+  }, 60_000);
+
+  realProcessIt("run-detail Retry adopts a queued pre-turn recovery without resetting the conversation", async () => {
+    const t = await open(undefined, true);
+    const source = await neverAttached(t);
+    t.edits.holdClaim = true;
+    const decision = await ensureFreshContinuation(t.db, { companyId: t.companyId, runId: source, trigger: "recovery_refused",
+      now: new Date(Date.now() + 20 * 60_000) });
+    expect(decision).toMatchObject({ kind: "continued", delivery: "recorded" });
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    const queued = (await t.runs())[2]!;
+    expect(queued).toMatchObject({ status: "queued", retryOfRunId: source, contextSnapshot: {
+      wakeReason: "issue_recovery_action_restored", preTurnRetrySession: { receivingRunId: queued.id, lastRunId: t.first.id } } });
+    const click = () => t.heartbeat.wakeup(t.agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run",
+      failedRunId: source, requestedByActorType: "user", requestedByActorId: t.owner, payload: { issueId: t.issueId },
+      contextSnapshot: { triggeredBy: "board", actorId: t.owner, responsibleUserId: t.owner, forceFreshSession: false } });
+    expect((await click())?.id).toBe(queued.id);
+    expect((await click())?.id).toBe(queued.id);
+    const after = (await t.runs())[2]!;
+    t.edits.holdClaim = false;
+    const runs = await t.drain();
+    expect.soft(after.contextSnapshot).toEqual(queued.contextSnapshot);
+    expect.soft(runs[2]?.status).toBe("succeeded");
+    const receipts = await t.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.runId, queued.id),
+      eq(agentWakeupRequests.reason, "retry_failed_run")));
+    expect.soft(receipts).toMatchObject([{ status: "coalesced", requestedByActorId: t.owner, payload: { runDetailRetryOfRunId: source } }]);
+    expect(runs).toHaveLength(3);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
   }, 60_000);
 
   realProcessIt.each(["resume", "reset", "replaced"])("upgrade with a pending keep from the previous writer: %s", async mode => {
