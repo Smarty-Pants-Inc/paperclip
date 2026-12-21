@@ -4119,10 +4119,10 @@
       "breakpoints": true
     },
     {
-      "idx": 597,
+      "idx": 598,
       "version": "7",
       "when": 1797838111384,
-      "tag": "0597_replica_identity_for_logical_replication",
+      "tag": "0598_replica_identity_for_logical_replication",
       "breakpoints": true
     }
   ]
