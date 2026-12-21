@@ -1421,6 +1421,7 @@ export function heartbeatService(
           issue: rows.issueRow,
           previousStatus: input.previousStatus,
           latestRun: rows.runRow,
+          checkSetupContinuation: input.noticeKind === "immediate_execution_path",
           notice,
           recoveryCause,
         });

@@ -137,7 +137,7 @@ import {
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
-import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { canContinueRecoveryRunAutomatically, continuesAutomatically, isSetupFailureBeforeProviderWork } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
@@ -4736,6 +4736,36 @@ export function recoveryService(
       && current.updatedAt.getTime() === observed.updatedAt.getTime();
   }
 
+  // Dedicated preparation retries keep their own exhaustion policy. A channel
+  // task needs its blocked state for the assigned-work sweep to see it.
+  async function setupFailureOwnedBySweep(tx: Db, issue: RecoveryIssue, latest: LatestIssueRun) {
+    if (!latest?.finishedAt || latest.status !== "failed" || latest.errorCode !== "setup_failed"
+      || !["todo", "in_progress"].includes(issue.status) || issue.assigneeUserId || issue.assigneeAgentId !== latest.agentId
+      || issue.conversationAgentId || issue.originKind === "chat_channel" || isStrandedIssueRecoveryIssue(issue)) return false;
+
+    // The sweep projection omits the bootstrap and explicit-continuation evidence.
+    // Read this run under the task lock instead of assuming that no work started.
+    const [run] = await tx.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, latest.agentId), eq(heartbeatRuns.id, latest.id),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+        ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issue.id}`,
+    ));
+    if (!run || run.status !== "failed" || run.errorCode !== latest.errorCode || !run.finishedAt
+      || run.contextSnapshot?.explicitUserContinuation || run.contextSnapshot?.wakeReason === "task_retry"
+      || run.contextSnapshot?.taskRetryRequestId || !isSetupFailureBeforeProviderWork(run) || !continuesAutomatically(run)
+      || await failedRunWorkspaceHoldRefusesStart(tx, run)) return false;
+    const [agent] = await tx.select(strandedAgentFields).from(agents).where(and(
+      eq(agents.companyId, issue.companyId), eq(agents.id, latest.agentId),
+    ));
+    if (!agent || isAgentAwaitingSetup(agent) || agent.lifecycleHolds.length > 0
+      || !(await evaluateAgentInvokabilityFromDb(tx, agent)).invokable
+      || await budgetServiceInTransaction(tx).getInvocationBlock(issue.companyId, agent.id, { issueId: issue.id, projectId: issue.projectId })) return false;
+    const now = new Date();
+    const attempts = await taskAutomaticAttempts(tx, issue.companyId, issue.id, now);
+    const allowance = continuationAllowance(attempts.started, now, attempts.all);
+    return allowance.allowed || !allowance.capped;
+  }
+
   async function escalateStrandedAssignedIssue(input: {
     issue: RecoveryIssue;
     previousStatus: StrandedPreviousStatus;
@@ -4746,6 +4776,7 @@ export function recoveryService(
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
     workspaceWait?: StrandedWorkspaceRetry;
     refusals?: StagedRunEvent[];
+    checkSetupContinuation?: boolean;
   }) {
     const publishRefusals: Array<() => void> = [];
     const publications: ActivityPublication[] = [];
@@ -4760,6 +4791,7 @@ export function recoveryService(
       )).for("update").limit(1).then((rows) => rows[0] ?? null);
       if (!current || !sameStrandedIssue(current, input.issue)) return null;
       if (input.workspaceWait && !await input.workspaceWait.stillNeeded(tx as unknown as Db)) return null;
+      if (input.checkSetupContinuation && await setupFailureOwnedBySweep(tx as unknown as Db, current, input.latestRun)) return null;
 
       if (input.latestRun && await projectGitAuthorizationService(tx as unknown as Db).hasAcceptedPreparationAuthorization(
         current.companyId, current.id, input.latestRun)) return null;
@@ -6966,6 +6998,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_progress",
             latestRun,
+            checkSetupContinuation: true,
             notice: nonRetryableContinuationNotice(),
           });
           if (updated) {
