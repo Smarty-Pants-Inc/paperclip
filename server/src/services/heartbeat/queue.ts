@@ -49,6 +49,7 @@ import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-noti
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { decisionReceipts, refreshCrashDecision } from "../resolved-veto-decision.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery, notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
@@ -439,6 +440,10 @@ const touchDeferredWakeupStatement = preparedStatement<any, Db>((db) =>
     .prepare("heartbeat_touch_deferred_wakeup"),
 );
 
+// Stop can return a receipt with its original pause trigger intact. The text
+// still belongs to its author, but the receipt can no longer start a run.
+const resumableReceipt = sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`;
+
 const deferredPauseLiftedStatements = preparedStatements<DeferredScopeShape, any, Db>((db, shape) =>
   db
     .select({ wake: agentWakeupRequests })
@@ -456,6 +461,7 @@ const deferredPauseLiftedStatements = preparedStatements<DeferredScopeShape, any
       shape[1] === "r" ? eq(agentWakeupRequests.id, sql.placeholder("requestId")) : undefined,
       sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
       isNull(agentWakeupRequests.runId),
+      resumableReceipt,
       sql`${agentWakeupRequests.payload}->'executionWait'->>'trigger' in ('pause_lifted', 'reconciler_backstop')`,
       sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('company.inactive', 'agent.not_invokable', 'wake_lost') or coalesce(${agentWakeupRequests.payload}->'executionWait'->'savedAtPauseStop' = 'true'::jsonb, false))`,
       sql`${agentWakeupRequests.requestedByActorType} = 'user'`,
@@ -3153,6 +3159,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
               scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
               sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, isNull(agentWakeupRequests.runId),
+              resumableReceipt,
               // Only messages the pause path saved (never a chat-inbound receipt,
               // which resumes through its own live authorization), and only pauses
               // this query can see lifted. A refusal by any other gate rewrites the
@@ -5152,6 +5159,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
               eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              // Stop can win after selection. Recheck under the task lock;
+              // an explicit Interrupt has its own persisted actor check below.
+              opts.queuedCommentInterruptId === executionWaitRequestId ? undefined : resumableReceipt,
               // A user message can join a queue originally created by a
               // system wake. Admission validates the saved user comment or board click.
               (opts.queuedCommentInterruptId ?? opts.queuedCommentRequestId) === executionWaitRequestId
@@ -5787,6 +5797,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 idempotencyKey: opts.idempotencyKey ?? null,
               },
             });
+            if (deferred.admitted && executionBlocker.recoveryActionId && executionBlocker.cause === "native_continuation_requires_reconciliation"
+              && ((reason === "issue_blockers_resolved" && opts.requestedByActorType === "system")
+                || (reason === "issue_commented" && opts.requestedByActorType === "agent"))) {
+              await refreshCrashDecision(tx as unknown as Db, issue.companyId, issue.id, executionBlocker.recoveryActionId);
+            }
+            // Comments already notify the disposition worker on admission.
+            if (opts.requestedByActorType === "system" && executionBlocker.recoveryActionId
+              && (await decisionReceipts(tx as unknown as Db, issue.companyId, issue.id, [executionBlocker.recoveryActionId])).some(r => r.reason))
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
             // The hourly back-off paces only Paperclip's own attempts: once the
             // person's own message or Retry is saved, its backed-off task continues now.
             if (opts.requestedByActorType === "user") {
