@@ -205,7 +205,12 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
     if (previousClientWidth != null && previousClientWidth !== el.clientWidth && !pinnedRef.current) {
       const top = el.getBoundingClientRect().top;
       const delta = threadScrollAnchorDelta(el, anchorRef.current, top);
-      if (delta) el.scrollTop += delta;
+      if (delta) {
+        el.scrollTop += delta;
+        // Our own width compensation is not a reader scroll: don't let its
+        // scroll event recapture the reading anchor from the new layout.
+        previousScrollTop.current = el.scrollTop;
+      }
       refreshThreadScrollAnchor(el, anchorRef.current, top);
       return true;
     }

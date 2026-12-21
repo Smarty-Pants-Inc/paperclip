@@ -75,6 +75,8 @@ export interface PersistedNativeSession {
    * sequence for this driver, when the checkpoint's cursor is above it.
    */
   transcriptSourceSeq?: number;
+  /** Disambiguates a repeat accepted in an active turn from an earlier terminal. */
+  activeSemanticTurnId?: string;
   terminal?: PrpTerminalState | null;
   activeTurnId?: string | null;
   terminalTurns?: PersistedHarnessTurnTerminal[];

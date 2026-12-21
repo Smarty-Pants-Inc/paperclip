@@ -2,10 +2,11 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { controllerInstances, type Db } from "@paperclipai/db";
 import { controllerInstanceDispatchExpirySql, holdOwnControllerInstanceForClaim } from "./controller-instance-lease.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
+import { readRunControllerReadiness, subscribeRunControllerReadiness } from "./run-start-handover.js";
 import { postgresErrorCode } from "./transient-lock-contention.js";
 
 /** The instance-wide scans that run on one controller at a time, each with its own lease row. */
-export const INSTANCE_SCAN_KINDS = ["accounting", "environment_cleanup"] as const;
+export const INSTANCE_SCAN_KINDS = ["accounting", "environment_cleanup", "terminal_workspaces", "ownership_report"] as const;
 export type InstanceScanKind = (typeof INSTANCE_SCAN_KINDS)[number];
 
 /**
@@ -34,7 +35,7 @@ export async function provisionInstanceScanLease(db: Pick<Db, "transaction">): P
   }, { isolationLevel: "read committed" });
 }
 
-type Denial = { retryAt: number | null };
+type Denial = { retryAt: number | null; holder?: string };
 
 /**
  * Admission to start a pass of one shared scan, not authority over a pass already in progress.
@@ -73,7 +74,7 @@ export function createInstanceScanLease(db: Db, kind: InstanceScanKind, ttlMs: n
             isNull(controllerInstances.fencedAt),
             isNull(controllerInstances.fencedByEpoch),
           ));
-          if (holder?.remainingMs != null && holder.remainingMs > 0) return { retryAt: performance.now() + holder.remainingMs };
+          if (holder?.remainingMs != null && holder.remainingMs > 0) return { retryAt: performance.now() + holder.remainingMs, holder: lease.holder_boot_id };
         }
 
         await tx.execute(sql`update instance_scan_leases set holder_boot_id = ${bootId},
@@ -102,8 +103,42 @@ export function createInstanceScanLease(db: Db, kind: InstanceScanKind, ttlMs: n
         pending = null;
       }
     },
+    deniedHolder: () => denial?.holder,
     // Use a monotonic countdown for admission; translate to local wall time only for the scheduler.
     nextCheckAt: (): Date | null => denial?.retryAt == null ? null
       : new Date(Date.now() + Math.ceil(denial.retryAt - performance.now())),
   };
 }
+
+// Longer than the dispatch lease plus one peer refresh (20 s + 5 s).
+// A peer disappearance wakes a parked worker even if no producer writes.
+// Readiness can keep a standby quiet, never admit it: only the database
+// decides whether the previous holder's lease has actually lapsed.
+export function createRecoverableScanLease(db: Db, kind: "terminal_workspaces" | "ownership_report") {
+  const ttlMs = 30_000;
+  const lease = createInstanceScanLease(db, kind, ttlMs);
+  let continueUntil = 0;
+  function holderReady() {
+    const boot = lease.deniedHolder();
+    return boot && readRunControllerReadiness().peers.some(peer => peer.bootId === boot);
+  }
+  return {
+    async admit(continuation = false) {
+      // A rotation is one pass, not a new transaction per page. Renew
+      // long rotations, and never carry admission across a readiness loss.
+      const start = performance.now();
+      if (continuation && start < continueUntil) return true;
+      continueUntil = 0;
+      if (holderReady() || !await lease.tryAcquire()) return false;
+      continueUntil = start + ttlMs;
+      return true;
+    },
+    retryAt: () => holderReady() ? null : lease.nextCheckAt()?.getTime() ?? null,
+    subscribe: (wake: () => void) => subscribeRunControllerReadiness(() => {
+      if (!readRunControllerReadiness().self) continueUntil = 0;
+      if (lease.deniedHolder() && !holderReady()) wake();
+    }),
+  };
+}
+
+export type RecoverableScanLease = ReturnType<typeof createRecoverableScanLease>;
