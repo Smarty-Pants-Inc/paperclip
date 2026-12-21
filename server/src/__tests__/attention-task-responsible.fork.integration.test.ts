@@ -3,11 +3,14 @@ import { and, eq } from "drizzle-orm";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
 import {
-  agents, authUsers, budgetIncidents, budgetPolicies, companies, companyMemberships,
-  issues, issueThreadInteractions, projects,
+  agents, approvals, authUsers, budgetIncidents, budgetPolicies, channelAccessMembers, channels, companies, companyMemberships,
+  issueApprovals, issues, issueThreadInteractions, projects,
 } from "@paperclipai/db";
 import type { AttentionFeed } from "@paperclipai/shared";
 import { attentionRoutes } from "../routes/attention.js";
+import { approvalRoutes } from "../routes/approvals.js";
+import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
+import { resolveAttentionCardAudience } from "../services/attention-receipts.js";
 import { routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describe("attention on agent-held tasks", () => {
@@ -21,19 +24,21 @@ describe("attention on agent-held tasks", () => {
       id, name: id, email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date(),
     })));
     await db.insert(companyMemberships).values([responsible, other].map(principalId => ({
-      companyId, principalId, principalType: "user", membershipRole: "admin", status: "active",
+      companyId, principalId, principalType: "user", membershipRole: principalId === responsible ? "member" : "admin", status: "active",
     })));
     await db.update(companies).set({ defaultDecisionOwnerUserId: decisionOwner, budgetOwnerUserId: other })
       .where(eq(companies.id, companyId));
     const [worker] = await db.insert(agents).values({ companyId, name: "Worker", status: "idle", adapterType: "process" }).returning();
-    const api = (userId: string) => request(routeApp(db, { ...actor, userId }, attentionRoutes));
+    const api = (userId: string) => request(routeApp(db, { ...actor, userId, memberships: [{ companyId, status: "active",
+      membershipRole: userId === decisionOwner ? "owner" : userId === responsible ? "member" : "admin" }] },
+    attentionRoutes, approvalRoutes, headlessChannelsSchemasRoutes));
     const path = `/api/companies/${companyId}/attention`;
     const feed = async (userId: string, view = "mine") =>
       (await api(userId).get(`${path}?all=true&view=${view}`).expect(200)).body as AttentionFeed;
-    const card = async (opts: { responsibleId?: string | null; projectId?: string; parentId?: string; addressee?: string } = {}) => {
+    const card = async (opts: { responsibleId?: string | null; projectId?: string; parentId?: string; addressee?: string; channelId?: string } = {}) => {
       const [task] = await db.insert(issues).values({ companyId, title: "Check the result", status: "in_progress",
         identifier: `T-${randomUUID().slice(0, 8)}`, createdByAgentId: worker.id, assigneeAgentId: worker.id,
-        projectId: opts.projectId, parentId: opts.parentId,
+        projectId: opts.projectId, parentId: opts.parentId, channelId: opts.channelId,
         responsibleUserId: opts.responsibleId === undefined ? responsible : opts.responsibleId,
       }).returning();
       const [interaction] = await db.insert(issueThreadInteractions).values({ companyId, issueId: task.id,
@@ -44,7 +49,7 @@ describe("attention on agent-held tasks", () => {
       return interaction.id;
     };
     const audience = async (user: string, id: string) => (await feed(user)).items.find(item => item.subject.id === id)?.audience;
-    return { companyId, decisionOwner, responsible, other, api, path, feed, card, audience };
+    return { companyId, decisionOwner, responsible, other, workerId: worker.id, api, path, feed, card, audience };
   }
 
   it("places the request and badge with the responsible person instead of the default decision owner", async () => {
@@ -96,6 +101,74 @@ describe("attention on agent-held tasks", () => {
     for (const id of ids) expect(mine.items.find(item => item.subject.id === id)?.audience)
       .toMatchObject({ userId: f.decisionOwner, reason: "escalation_owner" });
   });
+
+  it("moves the card, count and receipt to the fallback after removal from a private channel", async () => {
+    const f = await fixture();
+    const [channel] = await pg.db.insert(channels).values({ companyId: f.companyId, path: "private/decisions",
+      visibility: "private", createdByUserId: f.decisionOwner }).returning();
+    await pg.db.insert(channelAccessMembers).values([f.responsible, f.other].map(subjectId => ({
+      companyId: f.companyId, channelId: channel.id, subjectType: "user", subjectId,
+    })));
+    const id = await f.card({ channelId: channel.id });
+    const count = async (user: string) => (await f.api(user).get(`${f.path}/summary`).expect(200)).body.deskBadgeCount;
+    expect(await f.audience(f.responsible, id)).toMatchObject({ reason: "responsible" });
+    expect(await count(f.responsible)).toBe(1);
+    expect(await count(f.decisionOwner)).toBe(0);
+    const removed = await f.api(f.decisionOwner).delete(`/api/companies/${f.companyId}/channels/members`)
+      .send({ channel: channel.id, userId: f.responsible }).expect(200);
+    expect(removed.body.removed).toBe(true);
+    expect(await f.audience(f.responsible, id)).toBeUndefined();
+    expect.soft(await f.audience(f.decisionOwner, id)).toMatchObject({ userId: f.decisionOwner, reason: "escalation_owner" });
+    expect.soft(await count(f.responsible)).toBe(0);
+    expect.soft(await count(f.decisionOwner)).toBe(1);
+    await f.api(f.other).post(`${f.path}/issue_thread_interaction/${id}/close`)
+      .send({ mode: "withdraw", reason: "No longer needed" }).expect(200);
+    expect((await f.feed(f.responsible)).receipts).toEqual([]);
+    expect((await f.feed(f.decisionOwner)).receipts).toMatchObject([{ sourceId: id, actorUserId: f.other }]);
+  });
+
+  it.each(["link", "issueId", "sourceIssueId", "private project", "private ancestor", "readable"])(
+    "checks the responsible member's access to every task on each approval: %s", async reference => {
+      const f = await fixture();
+      const [first, second] = [randomUUID(), randomUUID()].sort();
+      const [project] = await pg.db.insert(projects).values({ companyId: f.companyId, name: "Restricted", visibility: "private" }).returning();
+      const [parent] = await pg.db.insert(issues).values({ companyId: f.companyId, title: "Private work", visibility: "private",
+        responsibleUserId: f.decisionOwner }).returning();
+      const payloadRef = reference === "issueId" || reference === "sourceIssueId";
+      await pg.db.insert(issues).values([
+        { id: first, companyId: f.companyId, title: "Shared", status: "in_progress", createdByAgentId: f.workerId,
+          assigneeAgentId: f.workerId, responsibleUserId: f.responsible },
+        { id: second, companyId: f.companyId, title: "Additional task", status: "todo",
+          visibility: reference === "link" || payloadRef ? "private" : "open",
+          projectId: reference === "private project" ? project.id : null,
+          privacyParentIssueId: reference === "private ancestor" ? parent.id : null,
+          responsibleUserId: reference === "private ancestor" ? null : f.decisionOwner },
+      ]);
+      const [approval, sibling] = await pg.db.insert(approvals).values([
+        { companyId: f.companyId, type: "request_board_approval", status: "pending", requestedByAgentId: f.workerId,
+          payload: { title: "Check both", ...(payloadRef ? { [reference]: second } : {}) } },
+        { companyId: f.companyId, type: "request_board_approval", status: "pending", requestedByAgentId: f.workerId,
+          payload: { title: "Only the first" } },
+      ]).returning();
+      await pg.db.insert(issueApprovals).values([
+        { companyId: f.companyId, issueId: first, approvalId: approval.id },
+        { companyId: f.companyId, issueId: first, approvalId: sibling.id },
+        ...(payloadRef ? [] : [{ companyId: f.companyId, issueId: second, approvalId: approval.id }]),
+      ]);
+      const canRead = reference === "readable";
+      await f.api(f.decisionOwner).get(`/api/approvals/${approval.id}`).expect(200);
+      await f.api(f.responsible).get(`/api/approvals/${approval.id}`).expect(canRead ? 200 : 404);
+      if (!canRead) await f.api(f.responsible).post(`/api/approvals/${approval.id}/approve`).send({}).expect(404);
+      const expected = canRead ? f.responsible : f.decisionOwner;
+      expect.soft(await f.audience(expected, approval.id)).toMatchObject({ userId: expected });
+      expect.soft(await f.audience(canRead ? f.decisionOwner : f.responsible, approval.id)).toBeUndefined();
+      expect(await f.audience(f.responsible, sibling.id)).toMatchObject({ userId: f.responsible, reason: "responsible" });
+      const summary = await f.api(f.responsible).get(`${f.path}/summary`).expect(200);
+      expect.soft(summary.body.deskBadgeCount).toBe(canRead ? 2 : 1);
+      const target = await resolveAttentionCardAudience(pg.db, f.companyId, { sourceKind: "approval", sourceId: approval.id });
+      expect(target?.audience).toMatchObject({ userId: expected });
+    },
+  );
 
   it("keeps company alerts and the budget owner's hard stop in their own views", async () => {
     const f = await fixture();
