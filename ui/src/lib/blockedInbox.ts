@@ -26,6 +26,7 @@ const VARIANT_BY_REASON: Record<IssueBlockedInboxReason, BlockedReasonVariant> =
   open_recovery_issue: "recovery_required",
   external_owner_action: "external_wait",
   blocked_by_uninvokable_assignee: "owner_paused",
+  review_rounds_exhausted: "needs_attention",
 };
 
 export const BLOCKED_REASON_VARIANT_ORDER: BlockedReasonVariant[] = [
@@ -59,6 +60,7 @@ const REASON_LABELS: Record<IssueBlockedInboxReason, string> = {
   open_recovery_issue: "Recovery in progress",
   external_owner_action: "External owner action",
   blocked_by_uninvokable_assignee: "Owner paused",
+  review_rounds_exhausted: "Review rounds exhausted",
 };
 
 const SEVERITY_RANK: Record<IssueBlockedInboxSeverity, number> = {
