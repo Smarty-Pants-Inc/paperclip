@@ -214,25 +214,30 @@ test("a second change of the mark while the first read is in flight is not lost"
     await live;
     const unpin = pins(page).getByRole("button", { name: `Unpin ${marked.name}`, exact: true });
 
-    // The read the first change starts gets its real answer, but the page receives it late.
-    let reads = 0;
-    let release: (() => void) | null = null;
-    const held = new Promise<void>(done => { release = done; });
-    await page.route(url => principalsRead(url), async route => {
-      reads += 1;
-      if (reads !== 1) return route.continue();
-      const answer = await route.fetch();
-      await held;
-      return route.fulfill({ response: answer });
-    });
+    // Fetch the real answer before changing the mark again, but hold it back from the page.
+    type Route = import("@playwright/test").Route;
+    let hold!: (route: Route) => void;
+    const firstRead = new Promise<Route>(resolve => { hold = resolve; });
+    await page.route(principalsRead, hold, { times: 1 });
     await setMark(request, [marked.id]);
-    await expect.poll(() => reads, { timeout: 30_000 }).toBe(1);
+    const route = await firstRead;
+    const answer = await route.fetch();
+    expect(await json(answer)).toEqual({ agentIds: [marked.id] });
+
     // The second change lands while that read is still in flight, and the page's refresh for it has run.
     const readsBefore = listReads.count;
     await setMark(request, []);
     await expect.poll(() => listReads.count, { timeout: 30_000 }).toBeGreaterThan(readsBefore);
-    release!();
-    // The page reads again after the first read settles: nothing is marked now.
+    // Listen for the next GET as soon as the stale response reaches the page, before reading its body.
+    const stale = page.waitForResponse(r => r.request() === route.request());
+    const reread = stale.then(response => page.waitForRequest(
+      r => r.method() === "GET" && r.url() === response.url(), { timeout: 30_000 },
+    ));
+    await route.fulfill({ response: answer });
+    expect(await (await stale).json()).toEqual({ agentIds: [marked.id] });
+    const fresh = await (await reread).response();
+    expect(fresh?.ok()).toBe(true);
+    expect(await fresh?.json()).toEqual({ agentIds: [] });
     await expect(unpin).toHaveCount(0, { timeout: 10_000 });
     await expect(rowFor(recents(page), marked.name)).toHaveCount(0);
     await expect(rowFor(recents(page), unmarked.name)).toHaveCount(0);
