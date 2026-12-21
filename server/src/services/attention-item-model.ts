@@ -40,6 +40,8 @@ export type AttentionAudienceInput = {
   /** Absent for other cards. Null means no eligible responsible member for this approval. */
   readableApprovalUserId?: string | null;
   ownerUserId?: string | null;
+  /** The person whose Stop left this card waiting for them (stopped_on_request). */
+  stoppedOnRequestByUserId?: string | null;
   reviewParticipantUserId?: string | null;
   companyScoped?: boolean;
   escalatesToBudgetOwner?: boolean;
@@ -440,6 +442,7 @@ export function resolveAttentionAudience(
   if (input.addresseeUserId) return { kind: "user", userId: input.addresseeUserId, reason: "addressee" };
   if (input.requestedByUserId) return { kind: "user", userId: input.requestedByUserId, reason: "requester" };
   if (input.ownerUserId) return { kind: "user", userId: input.ownerUserId, reason: "assignee" };
+  if (input.stoppedOnRequestByUserId) return { kind: "user", userId: input.stoppedOnRequestByUserId, reason: "stopped_on_request" };
   if (ctx?.conversationUserId) return { kind: "user", userId: ctx.conversationUserId, reason: "conversation" };
   if (input.reviewParticipantUserId) return { kind: "user", userId: input.reviewParticipantUserId, reason: "reviewer" };
   if (ctx?.assigneeUserId) return { kind: "user", userId: ctx.assigneeUserId, reason: "assignee" };

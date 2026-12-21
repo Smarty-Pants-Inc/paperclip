@@ -24,7 +24,13 @@ import { notifyNativeStatusReassessment } from "../../../services/native-status-
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
 import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
-import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
+import {
+  isAcknowledgedNativePersonStopBeforeProviderTurn, isAcknowledgedNativePersonStopWithoutDispatch,
+  isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop,
+} from "../../../services/acknowledged-native-stop.js";
+import {
+  hasNativeProviderWorkEvidence, hasNativeRunnerOriginatedEvidence,
+} from "../../../services/native-runtime/native-restart-recovery.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
 import { nativeRunHasStopRequest } from "../../../services/native-runtime/native-tool-receipt-limit.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
@@ -1324,7 +1330,14 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status) &&
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
-  if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
+  if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
+      || isAcknowledgedNativePersonStopBeforeProviderTurn(run)) return false;
+  // A person's acknowledged run-only Stop without dispatch and without the
+  // before-turn stamp is still a pre-turn Stop when the run's own events show
+  // no provider or runner work; such a Stop left nothing to reconcile.
+  if (isAcknowledgedNativePersonStopWithoutDispatch(run)
+      && !await hasNativeProviderWorkEvidence(tx, run)
+      && !await hasNativeRunnerOriginatedEvidence(tx, run)) return false;
   // A stale automatic start that never reserved a turn cannot replace the
   // person's newer decision with a reconciliation hold during release.
   if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, run)) return true;

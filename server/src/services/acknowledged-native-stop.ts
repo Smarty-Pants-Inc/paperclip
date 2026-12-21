@@ -29,6 +29,36 @@ export function hasAcknowledgedNativeRunStopReceipt(run: Parameters<typeof hasAc
     (run.resultJson?.nativeCancellation as Record<string, unknown>).dispatched === true;
 }
 
+function isAcknowledgedNativePersonRunStop(
+  run: Parameters<typeof hasAcknowledgedNativeRunStopRequest>[0] & { status: string },
+): boolean {
+  if (run.status !== "cancelled" || !hasAcknowledgedNativeRunStopRequest(run)) return false;
+  const result = run.resultJson;
+  return result?.cancelledByActorType === "user"
+    && typeof result.cancelledByUserId === "string" && Boolean(result.cancelledByUserId);
+}
+
+/** A person's acknowledged run-only Stop that recorded no provider turn: whether
+ * it dispatched nothing or dispatched to a session that never started a turn,
+ * there is no provider work to reconcile, so release leaves the task as a
+ * dispatched acknowledged Stop does. */
+export function isAcknowledgedNativePersonStopBeforeProviderTurn(
+  run: Parameters<typeof hasAcknowledgedNativeRunStopRequest>[0] & { status: string },
+): boolean {
+  if (!isAcknowledgedNativePersonRunStop(run)) return false;
+  return (run.resultJson!.nativeCancellation as Record<string, unknown>).beforeProviderTurn === true;
+}
+
+/** A person's acknowledged run-only Stop acknowledged without dispatch, whose
+ * run record has no beforeProviderTurn stamp. Release may still exempt it when
+ * the run's own events prove no provider or runner work. */
+export function isAcknowledgedNativePersonStopWithoutDispatch(
+  run: Parameters<typeof hasAcknowledgedNativeRunStopRequest>[0] & { status: string },
+): boolean {
+  if (!isAcknowledgedNativePersonRunStop(run)) return false;
+  return (run.resultJson!.nativeCancellation as Record<string, unknown>).dispatched === false;
+}
+
 export function hasAcknowledgedNativeStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
   const result = run.resultJson;
   // Only the issue-comment interrupt records an agent's Stop, and it admits only the run agent's

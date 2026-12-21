@@ -14,6 +14,7 @@ export const ATTENTION_AUDIENCE_REASON_TEXT: Record<AttentionAudienceReason, str
   instigator: "You created the original task",
   responsible: "You are responsible for this task",
   requester: "You requested this",
+  stopped_on_request: "You stopped this",
   // Escalation owners (Rule 2 step 5): the project's decision owner comes
   // before the company's default decision owner; the budget owner gets budget
   // hard stops.
