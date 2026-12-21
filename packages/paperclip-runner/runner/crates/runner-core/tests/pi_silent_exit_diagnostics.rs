@@ -11,9 +11,12 @@ use paperclip_runner_core::provider_backend::CodexCommandExecutor;
 use serde_json::{json, Value};
 
 fn temporary_directory() -> PathBuf {
+    // One directory per call: the tests run in parallel threads of one process.
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let directory = std::env::temp_dir().join(format!(
-        "paperclip-runner-pi-silent-exit-{}",
-        std::process::id()
+        "paperclip-runner-pi-silent-exit-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let _ = fs::remove_dir_all(&directory);
     fs::create_dir_all(&directory).expect("create the test directory");
@@ -63,19 +66,125 @@ fn command(id: &str, sequence: u64, command_type: &str, payload: Value) -> Comma
 // The Pi RPC protocol, version 1: the only providerVersion the Runner admits for pi_rpc.
 const PI_RPC_PROTOCOL: &str = concat!("pi-rpc-v", 1);
 
-fn pi_config(directory: &Path) -> CodexProviderConfig {
+fn pi_config(directory: &Path, close_stderr_first: bool) -> CodexProviderConfig {
+    let mut args = vec![json!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/pi-silent-exit-with-frames.fork.mjs"
+    ))];
+    if close_stderr_first {
+        args.push(json!("--close-stderr-first"));
+    }
+    args.extend([
+        json!(env!("CARGO_BIN_EXE_fake-codex-app-server")),
+        json!("--state-file"),
+        json!(directory.join("fake-state.json")),
+        json!("--call-log"),
+        json!(directory.join("calls.log")),
+    ]);
     serde_json::from_value(json!({
         "provider": "pi_rpc", "driver": "pi_rpc", "providerVersion": PI_RPC_PROTOCOL,
         "command": "node",
-        "args": [
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pi-silent-exit-with-frames.fork.mjs"),
-            env!("CARGO_BIN_EXE_fake-codex-app-server"),
-            "--state-file", directory.join("fake-state.json"),
-            "--call-log", directory.join("calls.log"),
-        ],
+        "args": args,
         "cwd": directory, "model": "openai/fixture",
     }))
     .expect("a Pi provider config")
+}
+
+/// Runs one Pi turn that exits 1 with nothing on stderr; returns the exit diagnostic's payload.
+fn silent_exit_diagnostic(close_stderr_first: bool) -> Value {
+    let directory = temporary_directory();
+    let mut executor =
+        CodexCommandExecutor::with_runner_config(&directory, &durable_config(&directory));
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({"provider": pi_config(&directory, close_stderr_first)}),
+        ))
+        .unwrap();
+    executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .unwrap();
+    executor
+        .execute(&command(
+            "turn",
+            3,
+            "turn.start",
+            json!({"text": "Exit silently after the Pi turn starts."}),
+        ))
+        .unwrap();
+
+    let mut events: Vec<PolledEvent> = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        let batch = executor.poll_events().unwrap();
+        executor.acknowledge_events(batch.len()).unwrap();
+        let exited = batch
+            .iter()
+            .any(|event| event.event_type == "session.failed");
+        events.extend(batch);
+        if exited {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let payload = events
+        .iter()
+        .find(|event| {
+            event.event_type == "harness.diagnostic"
+                && event.payload["code"] == "provider_process_exited"
+        })
+        .unwrap_or_else(|| panic!("expected provider_process_exited diagnostic, saw {events:#?}"))
+        .payload
+        .clone();
+    executor.shutdown().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+    payload
+}
+
+fn close_order(payload: &Value) -> Vec<String> {
+    payload["exitPath"]["closeOrder"]
+        .as_array()
+        .unwrap_or_else(|| panic!("exitPath kept no closeOrder: {payload}"))
+        .iter()
+        .map(|end| {
+            end.as_str()
+                .unwrap_or_else(|| panic!("closeOrder entry {end}"))
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn the_exit_path_keeps_the_order_in_which_the_runner_saw_the_process_ends() {
+    // A plain exit: both ends close at exit, each named once.
+    let plain = close_order(&silent_exit_diagnostic(false));
+    for end in ["stdoutEof", "stderrEof"] {
+        assert_eq!(
+            plain.iter().filter(|seen| *seen == end).count(),
+            1,
+            "{plain:?}"
+        );
+    }
+
+    // Stderr closed at start, stdout only at exit: stderr's end comes first.
+    let stderr_first = close_order(&silent_exit_diagnostic(true));
+    let position = |end: &str| {
+        stderr_first
+            .iter()
+            .position(|seen| seen == end)
+            .unwrap_or_else(|| panic!("{end} missing from {stderr_first:?}"))
+    };
+    assert_eq!(
+        stderr_first.first().map(String::as_str),
+        Some("stderrEof"),
+        "{stderr_first:?}"
+    );
+    assert!(
+        position("stderrEof") < position("stdoutEof"),
+        "{stderr_first:?}"
+    );
 }
 
 #[test]
@@ -88,7 +197,7 @@ fn a_silent_pi_exit_keeps_last_rpc_frames_and_exit_path_in_the_harness_diagnosti
             "prepare",
             1,
             "run.prepare",
-            json!({"provider": pi_config(&directory)}),
+            json!({"provider": pi_config(&directory, false)}),
         ))
         .unwrap();
     executor
@@ -128,7 +237,10 @@ fn a_silent_pi_exit_keeps_last_rpc_frames_and_exit_path_in_the_harness_diagnosti
     let payload = &diagnostic.payload;
     let serialized = payload.to_string();
     assert!(!serialized.contains("SECRET_PI_FRAME_TEXT"), "{serialized}");
-    assert!(!serialized.contains("SECRET_PI_RESULT_TEXT"), "{serialized}");
+    assert!(
+        !serialized.contains("SECRET_PI_RESULT_TEXT"),
+        "{serialized}"
+    );
 
     let frames = payload["lastRpcFrames"]
         .as_array()
@@ -146,10 +258,9 @@ fn a_silent_pi_exit_keeps_last_rpc_frames_and_exit_path_in_the_harness_diagnosti
         "{frames:#?}"
     );
     assert!(
-        !frames
-            .iter()
-            .any(|frame| frame["type"] == "warning" && frame["id"].is_null()
-                && frame.as_object().is_some_and(|object| object.len() != 3)),
+        !frames.iter().any(|frame| frame["type"] == "warning"
+            && frame["id"].is_null()
+            && frame.as_object().is_some_and(|object| object.len() != 3)),
         "frames must carry only direction, type and id: {frames:#?}"
     );
 
@@ -158,8 +269,16 @@ fn a_silent_pi_exit_keeps_last_rpc_frames_and_exit_path_in_the_harness_diagnosti
         .unwrap_or_else(|| panic!("diagnostic kept no exitPath: {payload}"));
     assert_eq!(exit_path.get("exitCode"), Some(&json!(1)), "{payload}");
     assert_eq!(exit_path.get("signal"), Some(&Value::Null), "{payload}");
-    assert_eq!(exit_path.get("stdoutReaderEof"), Some(&json!(true)), "{payload}");
-    assert_eq!(exit_path.get("stderrReaderEof"), Some(&json!(true)), "{payload}");
+    assert_eq!(
+        exit_path.get("stdoutReaderEof"),
+        Some(&json!(true)),
+        "{payload}"
+    );
+    assert_eq!(
+        exit_path.get("stderrReaderEof"),
+        Some(&json!(true)),
+        "{payload}"
+    );
 
     executor.shutdown().unwrap();
     fs::remove_dir_all(directory).unwrap();

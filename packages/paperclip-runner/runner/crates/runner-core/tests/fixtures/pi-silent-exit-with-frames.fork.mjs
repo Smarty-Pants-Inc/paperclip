@@ -3,9 +3,17 @@
 // frames carrying private message text and a final response with a known id,
 // and exits 1 with an empty stderr.
 import { spawn } from 'node:child_process';
+import { closeSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
-const [server, ...args] = process.argv.slice(2);
+// --close-stderr-first: close stderr at start, long before stdout ends, so the
+// Runner sees the two ends in the opposite order from a plain exit.
+const argv = process.argv.slice(2);
+if (argv[0] === '--close-stderr-first') {
+  argv.shift();
+  closeSync(2);
+}
+const [server, ...args] = argv;
 const child = spawn(server, args, { stdio: ['pipe', 'pipe', 'ignore'] });
 process.stdin.pipe(child.stdin);
 
