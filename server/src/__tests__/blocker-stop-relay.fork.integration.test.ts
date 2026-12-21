@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { issueService } from "../services/issues.js";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -133,7 +135,7 @@ describe("blocker stop relay for dependents", () => {
     expect(comments).toHaveLength(1);
     expect(comments[0]).toMatchObject({
       authorType: "system",
-      clientRequestId: `issue-stop-relay:${f.wId}:cancelled`,
+      clientRequestId: `issue-stop-relay:${f.wId}:cancelled:${(await f.issue(f.wId))!.statusVersion}`,
       body: `System relay: [${f.wIdentifier}](/${f.prefix}/issues/${f.wIdentifier}) transitioned to \`cancelled\`.`,
     });
     const wakes = await f.wakes(f.cAgentId);
@@ -161,7 +163,7 @@ describe("blocker stop relay for dependents", () => {
     expect(comments).toHaveLength(1);
     expect(comments[0]).toMatchObject({
       authorType: "system",
-      clientRequestId: `issue-stop-relay:${f.wId}:blocked`,
+      clientRequestId: `issue-stop-relay:${f.wId}:blocked:${(await f.issue(f.wId))!.statusVersion}`,
       body: `System relay: [${f.wIdentifier}](/${f.prefix}/issues/${f.wIdentifier}) transitioned to \`blocked\`.`,
     });
     const wakes = await f.wakes(f.cAgentId);
@@ -170,6 +172,79 @@ describe("blocker stop relay for dependents", () => {
     expect(wakes[0]!.payload).toMatchObject({ issueId: f.cId, commentId: comments[0]!.id });
     expect(JSON.stringify([comments, wakes])).not.toContain(raw);
     expect(await f.issue(f.cId)).toMatchObject({ status: "blocked" });
+  });
+
+  it.each(["blocked", "cancelled"])("reopening and stopping again records both %s transitions, not a reassertion", async status => {
+    const f = await seed();
+    const patch = (body: object) => request(routeApp(ctx.db, f.actor, issueRoutes)).patch(`/api/issues/${f.wId}`).send(body).expect(200);
+    const stop = { status, ...(status === "blocked" && { unblockDescriptor: { owner: "board", action: "Inspect" } }) };
+    await patch(stop);
+    const first = await f.issue(f.wId);
+    await patch(stop);
+    await issueService(ctx.db).update(f.wId, { status: "todo", actorUserId: f.userId });
+    await patch(stop);
+    const last = await f.issue(f.wId);
+    const keys = [first, last].map(row => `issue-stop-relay:${f.wId}:${status}:${row!.statusVersion}`);
+    const comments = await f.comments(f.cId);
+    expect(comments).toHaveLength(2);
+    expect(comments.map(c => c.clientRequestId).sort()).toEqual(keys.sort());
+    expect((await f.wakes(f.cAgentId)).map(w => w.idempotencyKey).sort()).toEqual(keys.map(k => `${k}:dependent:${f.cId}`));
+  });
+
+  it("restarts the stop transaction when a concurrent dependency edit holds the recipient first", async () => {
+    const f = await seed();
+    const db = ctx.db;
+    const extra = randomUUID();
+    await db.insert(issues).values({ companyId: f.companyId, id: extra, title: "Another prerequisite", status: "todo" });
+    // Sequence changes survive rollback. Let the blocker write reach the relay
+    // before the caller-owned dependency edit asks for that blocker's lock.
+    await db.execute(sql`create sequence blocker_write_seen`);
+    await db.execute(sql.raw(`create function signal_blocker_write() returns trigger language plpgsql as $$begin
+      if new.id = '${f.wId}' and new.status = 'blocked' then perform nextval('blocker_write_seen'); end if;
+      return new; end$$`));
+    await db.execute(sql`create trigger signal_blocker_write after update on issues for each row execute function signal_blocker_write()`);
+    let stop!: Promise<number>;
+    try {
+      await db.transaction(async tx => {
+        await tx.select().from(issues).where(eq(issues.id, f.cId)).for("update");
+        stop = request(routeApp(db, f.actor, issueRoutes)).patch(`/api/issues/${f.wId}`).send({
+          status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect" },
+        }).then(response => response.status);
+        await vi.waitFor(async () => expect((await tx.execute(sql`select is_called from blocker_write_seen`))[0]?.is_called).toBe(true));
+        await tx.execute(sql`set local lock_timeout = '500ms'`);
+        await issueService(db).update(f.cId, { blockedByIssueIds: [f.wId, extra], actorUserId: f.userId }, tx);
+      });
+    } finally {
+      if (stop) expect(await stop).toBe(200);
+      await db.execute(sql`drop trigger signal_blocker_write on issues`);
+      await db.execute(sql`drop function signal_blocker_write()`);
+      await db.execute(sql`drop sequence blocker_write_seen`);
+    }
+    expect(await f.comments(f.cId)).toHaveLength(1);
+    expect(await f.wakes(f.cAgentId)).toHaveLength(1);
+    expect(await db.select().from(issueRelations).where(eq(issueRelations.relatedIssueId, f.cId))).toHaveLength(2);
+  });
+
+  it("delivers both stop comments to the same dependent in one native batch", async () => {
+    const f = await seed();
+    const other = randomUUID();
+    await ctx.db.insert(issues).values({ companyId: f.companyId, id: other, identifier: `${f.prefix}-3`,
+      title: "Another prerequisite", status: "in_progress", assigneeAgentId: f.wAgentId, responsibleUserId: f.userId });
+    await ctx.db.insert(issueRelations).values({ companyId: f.companyId, issueId: other, relatedIssueId: f.cId, type: "blocks" });
+    const app = routeApp(ctx.db, f.actor, issueRoutes);
+    for (const id of [f.wId, other]) await request(app).patch(`/api/issues/${id}`).send({ status: "cancelled" }).expect(200);
+    const heartbeat = heartbeatService(ctx.db);
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+    resetProcessRunAdmissionForTests();
+    await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.cAgentId);
+    await heartbeat.drainActiveRunExecutions();
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+    await heartbeat.drainActiveRunExecutions();
+    const comments = await f.comments(f.cId);
+    expect(comments).toHaveLength(2);
+    const runs = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId));
+    expect(runs.map(r => r.contextSnapshot?.wakeCommentId).sort()).toEqual(comments.map(c => c.id).sort());
+    expect(runs.map(r => r.status)).toEqual(["succeeded", "succeeded"]);
   });
 
   it("notifies a dependent once when its blocker is blocked at the refusal cap", async () => {
@@ -285,6 +360,11 @@ describe("blocker stop relay for dependents", () => {
       expect(links.filter(w => w.requestedByActorId !== "native-status-committer")).toHaveLength(1);
       const turns = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
       expect(turns).toMatchObject([{ id: links[0]!.runId, status: "succeeded", contextSnapshot: { wakeCommentId: comments[0]!.id } }]);
+      const context = turns[0]!.contextSnapshot!;
+      const prompt = renderPaperclipWakePrompt(context.paperclipWake);
+      expect(prompt).toContain(f.wIdentifier);
+      expect(prompt).not.toContain(raw);
+      expect(JSON.stringify(context)).not.toContain(raw);
       expect((await f.issue(issueId))?.status).toBe("blocked");
     }
     expect(await f.wakes(f.cAgentId, "issue_blockers_resolved")).toEqual([]);
