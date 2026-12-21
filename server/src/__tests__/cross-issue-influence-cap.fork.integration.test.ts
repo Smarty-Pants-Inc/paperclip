@@ -235,6 +235,24 @@ describe.skipIf(!support.supported)("cross-issue write cap: acts on others' work
     expect(rows.observed.map((row) => row.entityId)).toEqual([handedOff.id]);
   }, 60_000);
 
+  it("counts a comment four levels below the source and names the three-level exemption in the refusal", async () => {
+    process.env[LIMIT_ENV] = "1";
+    const w = await world();
+    const child = await w.addTask({ parentId: w.ordinary.sourceIssueId, assigneeAgentId: w.peerA.id });
+    const grandchild = await w.addTask({ parentId: child.id, assigneeAgentId: w.peerA.id });
+    const third = await w.addTask({ parentId: grandchild.id, assigneeAgentId: w.peerA.id });
+    const fourth = await w.addTask({ parentId: third.id, assigneeAgentId: w.peerA.id });
+
+    expect((await w.comment(w.ordinary, third.id, "Progress at level three.")).status).toBe(201);
+    expect((await w.comment(w.ordinary, fourth.id, "Progress at level four.")).status).toBe(201);
+    const rows = await w.capRows(w.ordinary.runId);
+    expect(rows.observed.map((row) => row.entityId)).toEqual([fourth.id]);
+
+    const refused = await w.comment(w.ordinary, fourth.id, "One more");
+    expectCapRefusal(refused, 1);
+    expect(refused.body.error).toContain("up to 3 levels under the task the run is working on");
+  }, 60_000);
+
   it.each([
     ["unset", undefined],
     ["0", "0"],

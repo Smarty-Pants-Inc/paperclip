@@ -240,6 +240,12 @@ export const MAX_ISSUE_REQUEST_DEPTH = 1024;
  * users are not limited, and existing deeper trees stay valid.
  */
 export const MAX_AGENT_TASK_HIERARCHY_DEPTH = 2;
+/**
+ * Parent links to follow from a target when checking whether a comment or
+ * update falls under the run's source task. This covers agent-created children
+ * and leaves room for deeper trees created on the board.
+ */
+export const CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT = 3;
 
 export const SUMMARY_SLOT_SCOPE_KINDS = [
   "project",

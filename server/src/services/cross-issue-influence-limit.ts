@@ -1,7 +1,7 @@
 import { and, count, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, heartbeatRuns, issues } from "@paperclipai/db";
-import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
+import { CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT, isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
@@ -18,13 +18,6 @@ export const CROSS_ISSUE_INFLUENCE_LOW_TRUST_AGENT_LIMIT = 20;
 /** The built-in default cap: the ordinary agent's number. */
 export const CROSS_ISSUE_INFLUENCE_LIMIT = CROSS_ISSUE_INFLUENCE_ORDINARY_AGENT_LIMIT;
 export const CROSS_ISSUE_INFLUENCE_LIMIT_ENV = "PAPERCLIP_CROSS_ISSUE_INFLUENCE_LIMIT";
-/**
- * Parent links walked up from a target task when looking for the run's source
- * task. Agents nest one level (a task and its children), so three links cover
- * every agent-made child with room for a deeper board-made tree; a task further
- * down counts like any other task.
- */
-export const CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT = 3;
 
 function configuredCrossIssueInfluenceLimit(env: NodeJS.ProcessEnv): number | null {
   const raw = env[CROSS_ISSUE_INFLUENCE_LIMIT_ENV]?.trim();
