@@ -8,13 +8,32 @@ export type RunWorkMark = { at: string } & (
   | { kind: "reasoning"; name: null }
   /** A context compaction that divides the run's work (body-free: its token sizes only). */
   | { kind: "compaction"; name: null; eventSeq?: number; preTokens?: number | null; postTokens?: number | null }
+  /** An earlier answer of a turn that wrote a later one: not work; the run is read in full on open. */
+  | { kind: "answer"; name: string | null; eventSeq?: number }
 );
+
+export interface RunAnswerCarrier {
+  /** The saved comment that owns one of the run's finals. */
+  commentId: string;
+  /** Native item id named by the comment's reply key, when it has one. */
+  itemId?: string | null;
+  /** True when the carrier comment was deleted; ids only, never a body. */
+  deleted: boolean;
+  /** True when the carrier comment row was masked or quarantined in place. */
+  masked?: boolean;
+  /** True when recorded metadata or a native reply key names this comment as owner. */
+  recorded?: boolean;
+}
 
 export interface RunForIssue {
   runId: string;
   workPreview?: RunWorkMark[];
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
   nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
+  /** Saved reply carriers and their deleted/masked flags, read independently of the comment page. */
+  answerCarriers?: RunAnswerCarrier[] | null;
+  /** False when the carrier/tombstone read failed or was skipped: fail closed on unsaved finals. */
+  answerCarriersComplete?: boolean;
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;

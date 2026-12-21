@@ -13,7 +13,12 @@ import { captureClientQueries, flattenRawPlan } from "./helpers/query-plan.js";
 
 type Plan = { "Relation Name"?: string; Alias?: string; "Actual Rows": number; "Actual Loops": number; Plans?: Plan[] };
 function previewRows(plan: Plan): number {
-  const rows = plan["Relation Name"] === "heartbeat_run_events" && ["e", "c"].includes(plan.Alias ?? "")
+  // PostgreSQL renames the work-event scan (e to e_1, e_2, ...) when the
+  // planner materializes the intermediate subquery; it is still the same
+  // heartbeat_run_events scan the guard counts. Compaction scans are c.
+  const alias = plan.Alias ?? "";
+  const rows = plan["Relation Name"] === "heartbeat_run_events" &&
+    (alias === "c" || /^e(?:_\d+)?$/.test(alias))
     ? plan["Actual Rows"] * plan["Actual Loops"] : 0;
   return rows + (plan.Plans ?? []).reduce((sum, child) => sum + previewRows(child), 0);
 }

@@ -290,6 +290,8 @@ function RunnerTurnContent({
   finalResponse,
   savedFinalIsStopMarker = false,
   nativeStopMarkerId,
+  hiddenNativeFinalIds,
+  unsavedNativeFinalIds,
   savedStopMarkerId,
   finalCommentAnchorId,
   savedResponseAnchorIds,
@@ -336,6 +338,9 @@ function RunnerTurnContent({
   savedFinalIsStopMarker?: boolean;
   /** The exact native and saved copies may also be present outside the final slot. */
   nativeStopMarkerId?: string;
+  /** Native finals that no saved comment of the run carries (the thread's answer matcher). */
+  unsavedNativeFinalIds?: readonly string[];
+  hiddenNativeFinalIds?: readonly string[];
   savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
@@ -399,6 +404,7 @@ function RunnerTurnContent({
   const placeWorkAt = useTaskChatRunItemPlacement(runId, true);
   const crossesAnswer = useTaskChatAnswerBoundary(runId);
   const { failures: mcpStartupFailures, rest: turnItems } = partitionRunHealthItems(items);
+  const hiddenNativeFinals = new Set(hiddenNativeFinalIds);
   const terminal = isTerminalRunStatus(status);
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, preparationLabel, startedAtMs });
   const waitingLabel = runnerWaitingLabel({ runId, status, execution, preparationLabel, startedAtMs }, waitingToStart);
@@ -457,10 +463,21 @@ function RunnerTurnContent({
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
   const savedIds = new Set(savedResponses?.map(reply => reply.id));
   const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
-    item.kind !== "message" || (item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
+    item.kind !== "message" || (!hiddenNativeFinals.has(item.id) &&
+      item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
   ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
+  // A turn can write several answers, and each was readable. An earlier one
+  // that no saved comment carries stays as prose when the turn settles,
+  // instead of being skipped as the answer and drawn nowhere. It changes
+  // channel only in the settled rows, after the prose dedupe: that dedupe is
+  // for progress that repeats the answer, never for an answer the agent wrote.
+  const unsavedFinals = new Set(terminal ? unsavedNativeFinalIds : undefined);
+  const answerPosition = turnItems.findLastIndex(item => item.kind === "message" && item.channel === "final" && Boolean(item.text.trim()));
+  const unsavedFinalsAsProse = (items: readonly TaskChatItem[]) => unsavedFinals.size === 0 ? items : items.map(item =>
+    item.kind === "message" && item.channel === "final" && unsavedFinals.has(item.id) &&
+      turnItems.findIndex(candidate => candidate.id === item.id) < answerPosition ? { ...item, channel: "progress" as const } : item);
   // The latest streaming prose may acquire its final channel only at seal.
   // Give it the answer's shell now instead of replacing a timeline paragraph.
   const latestItem = timelineItems.at(-1);
@@ -486,7 +503,7 @@ function RunnerTurnContent({
   const replacesSavedStopMarker = showFooter && personStopped && duration != null && pendingWait == null && !footerNotice;
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const timelineRows = groupImageResources(buildTurnTimelineRows(
-    omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text),
+    unsavedFinalsAsProse(omitProgressRepeatedByResponse(timelineItems, nativeMarkerResponse || savedMarkerResponse ? undefined : response?.text)),
     !terminal && status !== "stopping",
     Boolean(final),
   ));
@@ -670,6 +687,11 @@ function RunnerTurnContent({
   const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length) ||
     compactWorkDisclosure;
   // A response wake can complete the answer while leaving the conversation open.
+  // Fork: Copy carries only prose this turn shows: a final whose saved reply was deleted stays out (split reply).
+  const visibleForCopy = (items: readonly TaskChatItem[]): TaskChatItem[] => items.flatMap((item): TaskChatItem[] =>
+    item.kind === "message" && hiddenNativeFinals.has(item.id) ? [] :
+      item.kind === "activity_phase" && item.interstitial && hiddenNativeFinals.has(item.interstitial.id)
+        ? [{ ...item, interstitial: undefined }] : [item]);
   const answerRunClock = final && !failed && !personStopped && !savedMarkerResponse && !pendingWait &&
     !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
   // A person's Stop has one run ending, even if the provider seals its answer
@@ -688,7 +710,7 @@ function RunnerTurnContent({
       ? "" : answerEndState({ duration, failed, cancelled, personStopped,
         waitingLabel: waitingForContinuation ? continuationLabel : null }))}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
-    timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
+    timestamp={final?.timestamp} copyText={final?.text || answerCopyText(visibleForCopy(turnItems))}
     notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;
   if (response) {
     // Saving changes the answer's identity, not where its prose was authored.

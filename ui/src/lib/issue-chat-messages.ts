@@ -10,6 +10,7 @@ import type {
 } from "@assistant-ui/react";
 import type { Agent, IssueComment } from "@paperclipai/shared";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
+import type { RunAnswerCarrier } from "../api/activity";
 import { formatAssigneeUserLabel } from "./assignees";
 import { isOperatorInterruptedRun } from "./interrupt-handoff";
 import {
@@ -64,6 +65,8 @@ export interface IssueChatLinkedRun {
   workPreview?: import("@/api/activity").RunWorkMark[];
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
   nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
+  answerCarriers?: RunAnswerCarrier[] | null;
+  answerCarriersComplete?: boolean;
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";

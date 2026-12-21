@@ -3,6 +3,9 @@ import type {
   RunPresentationSource,
 } from "@paperclipai/shared";
 import { redactNativeReplyText } from "../redaction.js";
+import { mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
+// Fork: the run's heard steering slots; a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
+import { steeringSlotForCommentTime, steeringSlotForRunEvent, type RunSteeringSlot } from "./heartbeat-run-steering.js";
 
 export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
 export const HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS = 4_096;
@@ -201,6 +204,11 @@ export interface ResolvedHeartbeatRunResponse {
   /** The text as chosen, before masking: compare it, never the masked text, with comments already posted. */
   sourceText?: string | null;
   decision: RunPresentationDecision;
+  /**
+   * A reused comment that holds the run's final answer as whole lines, and every final's source event it holds
+   * (ids only). The resolver proves the pair; a reader matches the saved reply to its finals by them, not by text.
+   */
+  heldFinal?: { commentId: string; sourceEventId: string; sourceEventIds?: string[] };
 }
 
 export interface CompletedFinalAgentMessageCandidate {
@@ -213,6 +221,9 @@ export interface CompletedFinalAgentMessageCandidate {
   stopMarker?: { turnId: string; sourceEventId: string; replyKey: string };
   /** The run log kept only a display preview of this message. */
   bounded?: boolean;
+  // Fork: the final's wall time places it in a steering slot (split reply).
+  /** The event's wall time (from its envelope), for steering-slot comparison. */
+  atMs?: number;
 }
 
 /**
@@ -359,6 +370,8 @@ export function readCompletedAssistantMessageCandidate(input: {
     prpEvent.itemId === `${turnId}:stopped` && payload.kind === "agentMessage" &&
     payload.channel === "final" && !proposed && payload.text === "Stopped."
       ? { turnId, sourceEventId, replyKey } : undefined;
+  // Fork: the final's wall time places it in a steering slot (split reply).
+  const emittedAt = typeof prpEvent.emittedAt === "string" ? Date.parse(prpEvent.emittedAt) : Number.NaN;
   return {
     seq: input.seq,
     text,
@@ -367,6 +380,8 @@ export function readCompletedAssistantMessageCandidate(input: {
     ...(replyKey ? { replyKey } : {}),
     ...(stopMarker ? { stopMarker } : {}),
     ...(isBoundedRunEventText(payload.text) ? { bounded: true } : {}),
+    // Fork: carry the final's wall time (split reply).
+    ...(Number.isFinite(emittedAt) ? { atMs: emittedAt } : {}),
   };
 }
 
@@ -521,10 +536,75 @@ function decision(
 
 /** The text holds every line of `part`, as whole lines in order (spacing ignored). A short answer such as
  * "42" is not held by "Checking ticket 142": a part inside another word or line does not count. */
+/** The saved form of a comment body: made-up-host links rewritten by the same shared rule issues.ts uses. */
+function savedCommentText(text: string, input?: Pick<HeartbeatRunResponseInput, "inventedHostLinkContext">): string {
+  if (!mayContainInventedHostLink(text)) return text;
+  return relativizeInventedHostLinks(text, {
+    companyPrefix: input?.inventedHostLinkContext?.companyPrefix ?? null,
+    ownOrigin: input?.inventedHostLinkContext?.ownOrigin ?? null,
+  });
+}
+
 function holdsWholeLines(text: string, part: string): boolean {
   const lines = (value: string) => value.split(/\r?\n/).map(line => line.trim().replace(/\s+/g, " ")).filter(Boolean).join("\n");
   const whole = lines(part);
   return whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`);
+}
+
+// Fork: one distinct whole-line span per held final, so an earlier answer that only repeats a line inside a later one is not held (split reply).
+type WholeLineSpan = { start: number; end: number };
+
+function wholeLineSpans(text: string, part: string): WholeLineSpan[] {
+  const normalizeLine = (line: string) => line.trim().replace(/\s+/g, " ");
+  const partLines = part.split(/\r?\n/).map(normalizeLine).filter(Boolean);
+  if (partLines.length === 0) return [];
+  const textLines = text.split(/\r?\n/).filter(line => line.trim());
+  const spans: WholeLineSpan[] = [];
+  for (let start = 0; start + partLines.length <= textLines.length; start += 1) {
+    if (partLines.every((line, index) => normalizeLine(textLines[start + index]!) === line))
+      spans.push({ start, end: start + partLines.length });
+  }
+  return spans;
+}
+
+function spansOverlap(a: WholeLineSpan, b: WholeLineSpan): boolean {
+  return a.start < b.end && b.start < a.end;
+}
+
+/** One whole-line span per final; the required final always gets one when it fits. */
+function allocateWholeLineSpans(
+  candidates: readonly { key: string; required: boolean; spans: readonly WholeLineSpan[] }[],
+): Map<string, WholeLineSpan> {
+  const ordered = [...candidates].sort((a, b) =>
+    a.spans.length - b.spans.length || Number(b.required) - Number(a.required));
+  const requiredWeight = ordered.length + 1;
+  let best = new Map<string, WholeLineSpan>();
+  let bestScore = -1;
+  let visited = 0;
+  const visit = (index: number, taken: WholeLineSpan[], assigned: Map<string, WholeLineSpan>) => {
+    if (visited++ > 10_000) return;
+    if (index === ordered.length) {
+      let required = 0;
+      let open = 0;
+      for (const [key] of assigned) {
+        if (ordered.find(candidate => candidate.key === key)?.required) required += 1;
+        else open += 1;
+      }
+      const score = required * requiredWeight + open;
+      if (score > bestScore) { bestScore = score; best = new Map(assigned); }
+      return;
+    }
+    const candidate = ordered[index]!;
+    for (const span of candidate.spans) {
+      if (taken.some(other => spansOverlap(span, other))) continue;
+      assigned.set(candidate.key, span);
+      visit(index + 1, [...taken, span], assigned);
+      assigned.delete(candidate.key);
+    }
+    visit(index + 1, taken, assigned);
+  };
+  visit(0, [], new Map());
+  return best;
 }
 
 /**
@@ -555,7 +635,8 @@ function chooseHeartbeatRunResponse(input: {
   conversationTurnFinished?: boolean;
   /** Server-owned Board comment response wait on an ordinary task, after confirming this run did not create a pending interaction card. */
   boardResponseTurnFinished?: boolean;
-  existingComment?: { id: string; body?: string | null } | null;
+  // Fork: the comment's time gives its steering slot (split reply).
+  existingComment?: { id: string; body?: string | null; createdAt?: string | Date | null } | null;
   interactionOwnsResponse?: boolean;
   preferFinalResponseOverExistingComment?: boolean;
   nativeConversationFinalResponse?: boolean;
@@ -563,9 +644,15 @@ function chooseHeartbeatRunResponse(input: {
   chatProseBesideCard?: boolean;
   /** A native run: its completed final answer is saved even after an earlier, different explicit comment. */
   nativeFinalAnswer?: boolean;
+  /** The company prefix and origin issues.ts uses when it stores an agent's comment links. */
+  inventedHostLinkContext?: { companyPrefix: string | null; ownOrigin?: string | null } | null;
+  // Fork: the comment's time gives its steering slot (split reply).
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
    * answer stands for it, not only `existingComment`. */
-  runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null }> | null;
+  runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null; createdAt?: string | Date | null }> | null;
+  // Fork: a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
+  /** The run's heard steering slots, in read order (see readRunSteeringSlots). */
+  steeringSlots?: readonly RunSteeringSlot[] | null;
   externalChatResponseWakeSummaryAuthorized?: boolean;
   /** Server-only proof of the exact accepted response after durable status
    * finalization. Never read this capability from provider/context JSON. */
@@ -577,7 +664,20 @@ function chooseHeartbeatRunResponse(input: {
     channel: "final" | "unknown";
     reasonCode?: string;
     bounded?: boolean;
+    // Fork: a final's order and wall time place it in a steering slot (split reply).
+    seq?: number;
+    atMs?: number;
   } | null;
+  /** All completed final messages of the run, transcript order or reverse; held reuse records each one the comment holds. */
+  runFinalMessages?: ReadonlyArray<{
+    text: string;
+    sourceEventId?: string | null;
+    channel?: "final" | "unknown";
+    bounded?: boolean;
+    // Fork: a final's order and wall time place it in a steering slot (split reply).
+    seq?: number;
+    atMs?: number;
+  }> | null;
 }): ResolvedHeartbeatRunResponse {
   const resultJson = record(input.resultJson);
   const continuationSummary = readAcceptedTaskContinuationSummary(resultJson);
@@ -610,6 +710,15 @@ function chooseHeartbeatRunResponse(input: {
   const explicitProviderFinal = input.finalAgentMessage?.channel === "final";
   const compatibleTerminalAssistant =
     input.finalAgentMessage?.channel === "unknown";
+  // Fork: a reused reply stands for the chosen final only in its own heard steering slot (split reply).
+  const chosenFinalSlot = input.finalAgentMessage && input.steeringSlots?.length
+    ? steeringSlotForRunEvent(input.finalAgentMessage, input.steeringSlots)
+    : undefined;
+  // Fork: check the chosen final's slot before assigning it to an existing comment (split reply).
+  const commentCanHoldChosenFinal = (createdAt?: string | Date | null) =>
+    !input.steeringSlots?.length ||
+    (input.finalAgentMessage !== undefined &&
+      steeringSlotForCommentTime(createdAt, input.steeringSlots) === chosenFinalSlot);
   const resolveCompletedUpstreamResponse = (
     allowCompatibility = true,
     allowYieldedSemanticSummary = false,
@@ -777,7 +886,9 @@ function chooseHeartbeatRunResponse(input: {
             commentAction: "create", reasonCodes: ["server_finished_conversation_terminal_message"] }),
         } : null);
     if (final) {
-      const reuse = !!input.existingComment && final.text === existingText;
+      // Fork: reuse an existing comment only when it shares the chosen final's slot (split reply).
+      const reuse = !!input.existingComment && commentCanHoldChosenFinal(input.existingComment.createdAt) && (final.text === existingText ||
+        savedCommentText(final.text ?? "", input) === savedCommentText(existingText ?? "", input));
       return { ...final, decision: { ...final.decision,
         commentAction: reuse ? "reuse" : "create",
         commentId: reuse ? input.existingComment!.id : null,
@@ -792,17 +903,74 @@ function chooseHeartbeatRunResponse(input: {
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
   // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
-  const comparableFinal = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
-    !isStructuredSemanticResultText(finalAgentText);
+  const savedFinalText = finalAgentText ? savedCommentText(finalAgentText, input) : null;
+  const comparableFinal = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!savedFinalText &&
+    !isStructuredSemanticResultText(finalAgentText!);
   // Only this resolver proves that a saved comment holds the final. Keep the exact event
   // on reuse so a later input handback need not repeat that comparison on stored text.
-  const existingHoldsFinal = comparableFinal && holdsWholeLines(existingText, finalAgentText);
+  // The comparison uses the saved form of the final (links rewritten as storage rewrites them).
+  // Fork: an existing comment holds the final only when it shares the chosen final's slot (split reply).
+  const existingHoldsFinal = comparableFinal && commentCanHoldChosenFinal(input.existingComment?.createdAt) &&
+    holdsWholeLines(existingText, savedFinalText!);
   const finalOutsideExisting = comparableFinal && !existingHoldsFinal &&
     !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
   // An earlier comment of the same run may already hold the final answer, with a later note after it.
+  // Fork: a comment in another heard steering slot cannot hold this chosen final (split reply).
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
-    .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", finalAgentText!)), input.resultJson) : null;
+    .filter(comment => commentCanHoldChosenFinal(comment.createdAt) &&
+      holdsWholeLines(readCommentText(comment.body) ?? "", savedFinalText!)), input.resultJson) : null;
   const answerText = readCommentText(answerComment?.body);
+  // Every final this reused comment holds, as whole lines (the rule above): readers pair the comment
+  // to each of them by these source events, not by text (which deletion removes).
+  const finalSourceEventId = readCommentText(input.finalAgentMessage?.sourceEventId);
+  // Fork: a reused reply holds an inferred final only in the comment's own heard steering slot (split reply). Held ids come from distinct whole-line spans.
+  const heldFinal = (commentId: string, text: string, createdAt?: string | Date | null) => {
+    if (!explicitProviderFinal || !finalAgentText || !finalSourceEventId || !savedFinalText ||
+      !holdsWholeLines(text, savedFinalText)) return {};
+    const commentSlot = steeringSlotForCommentTime(createdAt, input.steeringSlots);
+    // Fork: never record the chosen final on a comment in another heard steering slot (split reply).
+    if (input.steeringSlots?.length && (commentSlot === undefined || commentSlot !== chosenFinalSlot)) return {};
+    const chosenSpans = wholeLineSpans(text, savedFinalText);
+    if (chosenSpans.length === 0) return {};
+    type HeldCandidate = { key: string; required: boolean; spans: readonly WholeLineSpan[] };
+    const bySourceEventId = new Map<string, HeldCandidate>();
+    bySourceEventId.set(finalSourceEventId, { key: finalSourceEventId, required: true, spans: chosenSpans });
+    for (const candidate of input.runFinalMessages ?? [input.finalAgentMessage]) {
+      if (!candidate || candidate.channel !== "final" || candidate.bounded) continue;
+      const candidateText = readCommentText(candidate.text);
+      const savedCandidateText = candidateText ? savedCommentText(candidateText, input) : null;
+      const sourceEventId = readCommentText(candidate.sourceEventId);
+      // Fork: a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
+      if (!savedCandidateText || !sourceEventId || bySourceEventId.has(sourceEventId)) continue;
+      // An inferred held final belongs to this reused reply only in the
+      // comment's heard steering slot, where the thread will draw it.
+      if (input.steeringSlots?.length && (commentSlot === undefined ||
+          steeringSlotForRunEvent(candidate, input.steeringSlots) !== commentSlot)) continue;
+      if (!holdsWholeLines(text, savedCandidateText)) continue;
+      const spans = wholeLineSpans(text, savedCandidateText);
+      if (spans.length === 0) continue;
+      bySourceEventId.set(sourceEventId, { key: sourceEventId, required: false, spans });
+    }
+    // Fork: allocate distinct spans before recording held ids (split reply).
+    // Reserve one whole-line span per final, starting with the chosen final, so
+    // an earlier answer that only repeats a line inside a later one is not held.
+    const assigned = allocateWholeLineSpans([...bySourceEventId.values()]);
+    if (!assigned.has(finalSourceEventId)) return {};
+    // Fork: a final that is the comment's whole body is held too, even where the chosen final's line
+    // sits inside it, so a reader draws the saved body once and a deletion closes both (split reply).
+    const bodyLineCount = text.split(/\r?\n/).filter(line => line.trim()).length;
+    const holdsWholeBody = (sourceEventId: string) => Boolean(bySourceEventId.get(sourceEventId)?.spans
+      .some(span => span.start === 0 && span.end === bodyLineCount));
+    const sourceEventIds: string[] = [];
+    for (const candidate of input.runFinalMessages ?? [input.finalAgentMessage]) {
+      const sourceEventId = readCommentText(candidate?.sourceEventId);
+      if (sourceEventId && (assigned.has(sourceEventId) || holdsWholeBody(sourceEventId)) && !sourceEventIds.includes(sourceEventId))
+        sourceEventIds.push(sourceEventId);
+    }
+    if (!sourceEventIds.includes(finalSourceEventId)) sourceEventIds.push(finalSourceEventId);
+    return { heldFinal: { commentId, sourceEventId: finalSourceEventId,
+      ...(sourceEventIds.length > 1 ? { sourceEventIds } : {}) } };
+  };
   if (answerComment && answerText) {
     return {
       text: answerText,
@@ -812,6 +980,8 @@ function chooseHeartbeatRunResponse(input: {
         sourceEventId: input.finalAgentMessage?.sourceEventId,
         reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
       }),
+      // Fork: pass the comment's time for its steering slot (split reply).
+      ...heldFinal(answerComment.id, answerText, answerComment.createdAt),
     };
   }
   if (input.existingComment && existingText && !finalOutsideExisting) {
@@ -823,6 +993,8 @@ function chooseHeartbeatRunResponse(input: {
         sourceEventId: existingHoldsFinal ? input.finalAgentMessage?.sourceEventId : null,
         reasonCodes: ["explicit_non_progress_comment_precedence"],
       }),
+      // Fork: pass the comment's time for its steering slot (split reply).
+      ...heldFinal(input.existingComment.id, existingText, input.existingComment.createdAt),
     };
   }
 

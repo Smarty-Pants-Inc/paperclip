@@ -537,6 +537,7 @@ import {
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { attachAnswerCarriersForIssue, attachAnswerCarriersForIssues } from "../services/answer-carriers.js";
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import {
   crossIssueInfluenceLimitError,
@@ -9437,7 +9438,7 @@ export function issueRoutes(
           precomputedExecutionProjections: executionProjectionsPromise,
           precomputedExecutionProjectionsLiveOnly: true,
           conversationIssueIds,
-        }),
+        }).then((runsByIssue) => attachAnswerCarriersForIssues(db, companyId, runsByIssue)),
       ),
       limitBatch(() => documentsSvc.getIssueDocumentPayloads(companyId, readableIssues)),
       limitBatch(() => workProductsSvc.listForIssues(companyId, issueIds)),
@@ -9605,7 +9606,7 @@ export function issueRoutes(
               precomputedExecutionProjections: presencePromise.then((result) => result.executionProjections),
               precomputedExecutionProjectionsLiveOnly: true,
               conversationIssueIds,
-            })
+            }).then((rows) => attachAnswerCarriersForIssue(db, issue.companyId, issue.id, rows))
         ).then((rows) => withoutGoogleRuns(rows, (run) => run.runId)),
       ),
       preloaded?.interactions !== undefined

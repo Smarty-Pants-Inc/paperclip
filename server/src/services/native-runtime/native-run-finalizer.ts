@@ -128,6 +128,8 @@ import {
   selectHeartbeatRunFinalAgentMessage,
 } from "../heartbeat-run-summary.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
+// Fork: the run's heard steering slots; the recovery finalizer uses the same resolver as the completion writer (split reply).
+import { readRunSteeringSlots } from "../heartbeat-run-steering.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
 import { chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD } from "../chat-prose-beside-card.js";
@@ -600,6 +602,7 @@ async function recordRetryableFailure(input: {
     const issue = await tx
       .select({
         lastStatusDecisionId: issues.lastStatusDecisionId,
+        identifier: issues.identifier,
         status: issues.status, statusVersion: issues.statusVersion,
         assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
       })
@@ -1464,11 +1467,12 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.runId, run.id),
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
+        const completedFinalMessages = rows.flatMap((row) => {
+          const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
+          return candidate ? [candidate] : [];
+        });
         let finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
-          candidates: rows.flatMap((row) => {
-            const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
-            return candidate ? [candidate] : [];
-          }),
+          candidates: completedFinalMessages,
         });
         // A parked turn has no final. Only the accepted chat turn can supply display text for its own card.
         if (!finalAgentMessage && !input.steeredRepliesOnly && currentConversation && accepted.turnId && run.nativeSessionId &&
@@ -1479,14 +1483,19 @@ async function recoverCommittedNativeChatResponseInScope(
           });
         }
         if (!finalAgentMessage && !blockedTaskReply && !boardResponseTaskReply) return false;
+        // Fork: the run's comments carry createdAt for their steering slot (split reply).
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
-          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
+          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId, createdAt: issueComments.createdAt })
           .from(issueComments).where(and(
             eq(issueComments.companyId, input.companyId),
             eq(issueComments.issueId, input.issueId),
             eq(issueComments.createdByRunId, run.id),
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
         const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
+        // Fork: read the run's heard steering slots, as the completion writer does (split reply).
+        const steeringSlots = await readRunSteeringSlots(tx, {
+          companyId: input.companyId, runId: run.id, resultJson: run.resultJson,
+        });
         const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
         const responseInput = {
           // Chosen from the accepted result as written; the resolver masks the text it posts.
@@ -1503,6 +1512,13 @@ async function recoverCommittedNativeChatResponseInScope(
           interactionOwnsResponse: conversation && await hasChatRunOwnedProviderInteraction(tx, input),
           existingComment,
           finalAgentMessage,
+          runFinalMessages: completedFinalMessages,
+          // Fork: a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
+          steeringSlots,
+          inventedHostLinkContext: {
+            companyPrefix: issue?.identifier?.replace(/-[^-]+$/, "") ?? null,
+            ownOrigin: null,
+          },
         };
         // An external-chat reply presents its final answer, as on the live
         // path, over an earlier run comment such as a progress note. A saved
@@ -1581,6 +1597,8 @@ async function recoverCommittedNativeChatResponseInScope(
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
               presentationDecision: { ...(displayOnly ? displayOnlyDecision(resolved.decision) : resolved.decision),
                 reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_reused"] },
+              // The final the reused reply holds (resolver-proven, ids only): the thread pairs them by it.
+              ...(resolved.heldFinal?.commentId === resolved.decision.commentId ? { presentationHeldFinal: resolved.heldFinal } : {}),
             })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
           }).where(eq(heartbeatRuns.id, run.id));
           return false;
