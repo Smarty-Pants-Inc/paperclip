@@ -79,6 +79,33 @@ let runLivenessArchiveReads = 0;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const normalizeAgentActorUuid = (actorId: string) => (UUID_PATTERN.test(actorId) ? actorId.toLowerCase() : null);
 
+function resultCarrierCommentIds(resultJson: Record<string, unknown> | null | undefined): string[] {
+  if (!resultJson) return [];
+  const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : {};
+  const ids = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value === "string" && UUID_PATTERN.test(value)) ids.add(value);
+  };
+  for (const key of ["presentationDecision", "presentationHeldFinal", "presentationSource", "stoppedFinalReceipt", "boardResponseReply"]) {
+    add(record(resultJson[key]).commentId);
+  }
+  for (const receipt of Object.values(record(resultJson.continuousReplies))) add(record(receipt).commentId);
+  return [...ids];
+}
+
+function carrierItemId(runId: string, clientRequestId: string | null | undefined): string | null {
+  const prefix = `native-final:${runId}:`;
+  if (!clientRequestId?.startsWith(prefix)) return null;
+  const rest = clientRequestId.slice(prefix.length);
+  if (!rest) return null;
+  const separator = rest.lastIndexOf(":");
+  if (separator < 0) return rest;
+  const suffix = rest.slice(separator + 1);
+  const questionOnly = suffix === "opening" || suffix.split(",").every(id => UUID_PATTERN.test(id));
+  return questionOnly ? rest.slice(0, separator) : rest;
+}
+
 function resolveActivityActorName(
   row: { actorType: string; actorId: string },
   agentName: string | null | undefined,
@@ -499,8 +526,29 @@ export function activityService(db: Db) {
           preloadedRuns: runIds.map((id) => preloadedByRunId.get(id)!),
         });
 
-    const [exhaustionRows, leaseRows, executionByRunId, savedPlans, retryWakes, workPreviewsByRunId] = await Promise.all([
-      exhaustionRowsQuery, leaseRowsQuery, executionProjectionsPromise, savedPlansQuery, retryWakesQuery, workPreviewsQuery,
+    const carrierIdsByRunId = new Map(allRuns.map((run) => [run.runId, resultCarrierCommentIds(run._resultBundle?.resultJson ?? null)]));
+    const carrierQueryIssueIds = [...runsByIssue.keys()].filter((id) => UUID_PATTERN.test(id));
+    const carrierCommentIds = [...new Set([...carrierIdsByRunId.values()].flat())];
+    const carrierKeyPatterns = runIds.map((runId) => `native-final:${runId}:%`);
+    // One bounded, indexed read per thread load carries saved-reply ownership
+    // and deletion independently of the comment page depth. Bodies stay out.
+    const answerCarriersQuery = carrierQueryIssueIds.length > 0
+      ? db.select({
+          id: issueComments.id,
+          clientRequestId: issueComments.clientRequestId,
+          deleted: sql<boolean>`${issueComments.deletedAt} is not null`,
+        }).from(issueComments).where(and(
+          eq(issueComments.companyId, companyId),
+          inUuidArray(issueComments.issueId, carrierQueryIssueIds),
+          or(
+            sql`${issueComments.id} = any(${sql.param(carrierCommentIds)}::uuid[])`,
+            sql`${issueComments.clientRequestId} like any(${sql.param(carrierKeyPatterns)}::text[])`,
+          ),
+        ))
+      : Promise.resolve([]);
+
+    const [exhaustionRows, leaseRows, executionByRunId, savedPlans, retryWakes, workPreviewsByRunId, answerCarrierRows] = await Promise.all([
+      exhaustionRowsQuery, leaseRowsQuery, executionProjectionsPromise, savedPlansQuery, retryWakesQuery, workPreviewsQuery, answerCarriersQuery,
     ]);
     const savedPlanByIssueId = new Map(savedPlans.map((plan) => [plan.issueId, plan]));
     const retryWakeById = new Map(retryWakes.map((wake) => [wake.id, wake]));
@@ -532,6 +580,18 @@ export function activityService(db: Db) {
         leaseByRunId.set(row.lease.heartbeatRunId, row);
       }
     }
+    const answerCarriersByRunId = new Map<string, Array<{ commentId: string; itemId: string | null; deleted: boolean }>>();
+    for (const run of allRuns) {
+      const recordedIds = new Set(carrierIdsByRunId.get(run.runId) ?? []);
+      const keyPrefix = `native-final:${run.runId}:`;
+      answerCarriersByRunId.set(run.runId, answerCarrierRows
+        .filter((row) => recordedIds.has(row.id) || (row.clientRequestId?.startsWith(keyPrefix) ?? false))
+        .map((row) => ({
+          commentId: row.id,
+          itemId: carrierItemId(run.runId, row.clientRequestId),
+          deleted: Boolean(row.deleted),
+        })));
+    }
     function formatRun(issueId: string, run: ProjectedRunRow) {
       const savedPlan = savedPlanByIssueId.get(issueId);
       const leaseRow = leaseByRunId.get(run.runId);
@@ -548,6 +608,7 @@ export function activityService(db: Db) {
       } = run;
       const rawResultJson = _resultBundle?.resultJson ?? null;
       const rawFailureCause = _resultBundle?.failureCause ?? null;
+      const answerCarriers = answerCarriersByRunId.get(run.runId);
       return {
         ...publicRun,
         wakeCommentIds: _ctxBundle?.wakeCommentIds ?? null,
@@ -560,6 +621,7 @@ export function activityService(db: Db) {
         taskRetryRequestId: _ctxBundle?.taskRetryRequestId ?? null,
         workPreview: run.runtimeMode === "native" ? (workPreviewsByRunId.get(run.runId) ?? []) : [],
         nativeAnswerCompletions: decodeNativeAnswerCompletions(_resultBundle?.nativeAnswerCompletions),
+        ...(answerCarriers?.length ? { answerCarriers } : {}),
         failureCause: normalizeRunFailureCause(rawFailureCause),
         resultJson: rawResultJson ? {
           ...rawResultJson,

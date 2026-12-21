@@ -201,6 +201,11 @@ export interface ResolvedHeartbeatRunResponse {
   /** The text as chosen, before masking: compare it, never the masked text, with comments already posted. */
   sourceText?: string | null;
   decision: RunPresentationDecision;
+  /**
+   * A reused comment that holds the run's final answer as whole lines, and every final's source event it holds
+   * (ids only). The resolver proves the pair; a reader matches the saved reply to its finals by them, not by text.
+   */
+  heldFinal?: { commentId: string; sourceEventId: string; sourceEventIds?: string[] };
 }
 
 export interface CompletedFinalAgentMessageCandidate {
@@ -578,6 +583,13 @@ function chooseHeartbeatRunResponse(input: {
     reasonCode?: string;
     bounded?: boolean;
   } | null;
+  /** All completed final messages of the run, transcript order or reverse; held reuse records each one the comment holds. */
+  runFinalMessages?: ReadonlyArray<{
+    text: string;
+    sourceEventId?: string | null;
+    channel?: "final" | "unknown";
+    bounded?: boolean;
+  }> | null;
 }): ResolvedHeartbeatRunResponse {
   const resultJson = record(input.resultJson);
   const continuationSummary = readAcceptedTaskContinuationSummary(resultJson);
@@ -803,6 +815,23 @@ function chooseHeartbeatRunResponse(input: {
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
     .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", finalAgentText!)), input.resultJson) : null;
   const answerText = readCommentText(answerComment?.body);
+  // Every final this reused comment holds, as whole lines (the rule above): readers pair the comment
+  // to each of them by these source events, not by text (which deletion removes).
+  const finalSourceEventId = readCommentText(input.finalAgentMessage?.sourceEventId);
+  const heldFinal = (commentId: string, text: string) => {
+    if (!explicitProviderFinal || !finalAgentText || !finalSourceEventId || !holdsWholeLines(text, finalAgentText)) return {};
+    const sourceEventIds: string[] = [];
+    for (const candidate of input.runFinalMessages ?? [input.finalAgentMessage]) {
+      if (!candidate || candidate.channel !== "final" || candidate.bounded) continue;
+      const candidateText = readCommentText(candidate.text);
+      const sourceEventId = readCommentText(candidate.sourceEventId);
+      if (candidateText && sourceEventId && holdsWholeLines(text, candidateText) && !sourceEventIds.includes(sourceEventId))
+        sourceEventIds.push(sourceEventId);
+    }
+    if (!sourceEventIds.includes(finalSourceEventId)) sourceEventIds.push(finalSourceEventId);
+    return { heldFinal: { commentId, sourceEventId: finalSourceEventId,
+      ...(sourceEventIds.length > 1 ? { sourceEventIds } : {}) } };
+  };
   if (answerComment && answerText) {
     return {
       text: answerText,
@@ -812,6 +841,7 @@ function chooseHeartbeatRunResponse(input: {
         sourceEventId: input.finalAgentMessage?.sourceEventId,
         reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
       }),
+      ...heldFinal(answerComment.id, answerText),
     };
   }
   if (input.existingComment && existingText && !finalOutsideExisting) {
@@ -823,6 +853,7 @@ function chooseHeartbeatRunResponse(input: {
         sourceEventId: existingHoldsFinal ? input.finalAgentMessage?.sourceEventId : null,
         reasonCodes: ["explicit_non_progress_comment_precedence"],
       }),
+      ...heldFinal(input.existingComment.id, existingText),
     };
   }
 
