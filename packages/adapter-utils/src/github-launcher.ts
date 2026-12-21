@@ -132,6 +132,7 @@ ${options.brokerFile ? String.raw`
   // Set when the broker was asked and failed, not when it refused or has no identity.
   let brokerFault = '';
   let gitCommand;
+  let gitOperationMode = false;
   let localOperation = false;
   let closeAskpass = () => {};
   let credentialInput;
@@ -187,6 +188,10 @@ ${options.brokerFile ? String.raw`
       break;
     }
     if (program === 'git') gitCommand = args[commandIndex];
+    // Only the mode itself, as the command's sole argument, ends or shows an operation
+    // in progress; the same text as a message, a path or an option's value does not.
+    const modeArgs = program === 'git' ? args.slice(commandIndex + 1) : [];
+    gitOperationMode = modeArgs.length === 1 && (['--abort', '--quit', '--show-current-patch'].includes(modeArgs[0]) || modeArgs[0].startsWith('--show-current-patch='));
     const credentialFill = program === 'git' && args[commandIndex] === 'credential' && args[commandIndex + 1] === 'fill';
     let credentialRepository;
     if (credentialFill) {
@@ -623,7 +628,7 @@ ${options.brokerFile ? String.raw`
   // Ending or showing an operation in progress writes no commit, but git am checks
   // the committer even to abort, so those keep the fallback.
   const identityWithheld = Boolean(brokerFault) && !askpassPrompt && ['commit', 'merge', 'cherry-pick', 'revert', 'rebase', 'am', 'pull'].includes(gitCommand)
-    && !process.argv.slice(2).some(arg => ['--abort', '--quit', '--show-current-patch'].includes(arg) || arg.startsWith('--show-current-patch='));
+    && !gitOperationMode;
   if (identityWithheld) env.GIT_CONFIG_GLOBAL = '/dev/null';
   if (askpassPrompt) {
     // Without an answer, Git fails as it did before.
