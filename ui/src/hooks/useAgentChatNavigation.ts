@@ -21,7 +21,7 @@ import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 
 /**
  * `principalFilter`: also read which agents the instance operator marks as principals' agents (the sidebar's chat
- * filter). A failed refresh keeps the last good list; only a failed first read reports `failed`.
+ * filter). A failed refresh keeps the last good list and shows no alert; only a failed first read reports `failed`.
  */
 export function useAgentChatNavigation({ principalFilter = false }: { principalFilter?: boolean } = {}) {
   const { selectedCompanyId: companyId } = useCompany();
@@ -56,7 +56,7 @@ export function useAgentChatNavigation({ principalFilter = false }: { principalF
   });
   const principalView = useQueryView(principals);
   const chatFilter = principalFilter
-    ? { agentIds: principalView.data?.agentIds, failed: principalView.kind === "error", retrying: principalView.isFetching, retry: principalView.retry }
+    ? { agentIds: principalView.data?.agentIds, failed: principalView.kind === "error" && principalView.data === undefined, retrying: principalView.isFetching, retry: principalView.retry }
     : null;
   return { companyId, userId, enabled, loaded, agents, chats, session, chatFilter };
 }

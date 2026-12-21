@@ -26,6 +26,10 @@ async function pinFromRecents(page: Page, name: string) {
   await expect(pins(page).getByRole("button", { name: `Unpin ${name}`, exact: true })).toBeVisible();
 }
 
+/** Resolves when the page's live updates are subscribed: a change made before that is not announced to the page. */
+const liveSubscribed = (page: Page) => new Promise<void>(done => page.on("websocket", socket => socket.on("framereceived", frame => {
+  if (String(frame.payload).includes("live.subscribed")) done();
+})));
 const principalsRead = (url: URL) => url.pathname.endsWith("/principal-agents");
 const settleFrames = (page: Page) => page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true)))));
 
@@ -157,10 +161,12 @@ test("an open sidebar's pins and Recents follow a change of the mark without a r
   const [, pinnedMarked, pinnedUnmarked, recentMarked, recentUnmarked] = f.agents;
   try {
     for (const agent of [pinnedMarked, pinnedUnmarked, recentMarked, recentUnmarked]) await chatWith(request, f, agent.id);
+    const live = liveSubscribed(page);
     await page.goto(`/${f.company.issuePrefix}/issues`);
     await expect(rowFor(recents(page), recentUnmarked.name)).toBeVisible({ timeout: 45_000 });
     await pinFromRecents(page, pinnedMarked.name);
     await pinFromRecents(page, pinnedUnmarked.name);
+    await live;
     const unpin = (agent: { name: string }) => pins(page).getByRole("button", { name: `Unpin ${agent.name}`, exact: true });
     const everyChatShown = async () => {
       await expect(unpin(pinnedMarked)).toBeVisible({ timeout: 30_000 });
@@ -185,6 +191,85 @@ test("an open sidebar's pins and Recents follow a change of the mark without a r
     // Clearing the mark brings every chat back.
     await setMark(request, null);
     await everyChatShown();
+  } finally {
+    await setMark(request, null).catch(() => undefined);
+    await f.restore();
+  }
+});
+
+test("a second change of the mark while the first read is in flight is not lost", async ({ page, request }) => {
+  const f = await setup(request, { agentCount: 3 });
+  const [, marked, unmarked] = f.agents;
+  try {
+    for (const agent of [marked, unmarked]) await chatWith(request, f, agent.id);
+    // Every flush of the page's live refresh also reads the list of other people's main agents (same key prefix):
+    // a new read of it shows that the flush for a change has run.
+    const listReads = { count: 0 };
+    page.on("request", r => { if (new URL(r.url()).pathname.endsWith("/primary-agents")) listReads.count += 1; });
+    const live = liveSubscribed(page);
+    await page.goto(`/${f.company.issuePrefix}/issues`);
+    await expect(rowFor(recents(page), marked.name)).toBeVisible({ timeout: 45_000 });
+    await expect(rowFor(recents(page), unmarked.name)).toBeVisible();
+    await pinFromRecents(page, marked.name);
+    await live;
+    const unpin = pins(page).getByRole("button", { name: `Unpin ${marked.name}`, exact: true });
+
+    // The read the first change starts gets its real answer, but the page receives it late.
+    let reads = 0;
+    let release: (() => void) | null = null;
+    const held = new Promise<void>(done => { release = done; });
+    await page.route(url => principalsRead(url), async route => {
+      reads += 1;
+      if (reads !== 1) return route.continue();
+      const answer = await route.fetch();
+      await held;
+      return route.fulfill({ response: answer });
+    });
+    await setMark(request, [marked.id]);
+    await expect.poll(() => reads, { timeout: 30_000 }).toBe(1);
+    // The second change lands while that read is still in flight, and the page's refresh for it has run.
+    const readsBefore = listReads.count;
+    await setMark(request, []);
+    await expect.poll(() => listReads.count, { timeout: 30_000 }).toBeGreaterThan(readsBefore);
+    release!();
+    // The page reads again after the first read settles: nothing is marked now.
+    await expect(unpin).toHaveCount(0, { timeout: 10_000 });
+    await expect(rowFor(recents(page), marked.name)).toHaveCount(0);
+    await expect(rowFor(recents(page), unmarked.name)).toHaveCount(0);
+  } finally {
+    await setMark(request, null).catch(() => undefined);
+    await f.restore();
+  }
+});
+
+test("a refresh that answers with an error keeps the filter and shows no alert", async ({ page, request }) => {
+  const f = await setup(request, { agentCount: 3 });
+  const [, marked, unmarked] = f.agents;
+  try {
+    for (const agent of [marked, unmarked]) await chatWith(request, f, agent.id);
+    await setMark(request, [marked.id]);
+    let failing = false;
+    await page.route(url => principalsRead(url), async route => {
+      if (!failing) return route.continue();
+      // A refusal is not a transient failure: the page does not retry it, and reports it as an error.
+      return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ error: "The list could not be read." }) });
+    });
+    const live = liveSubscribed(page);
+    await page.goto(`/${f.company.issuePrefix}/issues`);
+    await expect(rowFor(recents(page), marked.name)).toBeVisible({ timeout: 45_000 });
+    await expect(rowFor(recents(page), unmarked.name)).toHaveCount(0);
+    await live;
+
+    // After the good read, the next one is refused. The cached filter is still the right one.
+    failing = true;
+    const refused = page.waitForResponse(r => principalsRead(new URL(r.url())) && r.status() === 403, { timeout: 30_000 });
+    await setMark(request, [marked.id]);
+    await refused;
+    await settleFrames(page);
+    await expect(rowFor(recents(page), marked.name)).toBeVisible();
+    await expect(rowFor(sidebar(page), unmarked.name)).toHaveCount(0);
+    await expect(sidebar(page).getByRole("alert")).toHaveCount(0);
+    await expect(sidebar(page).getByRole("button", { name: "Retry", exact: true })).toHaveCount(0);
   } finally {
     await setMark(request, null).catch(() => undefined);
     await f.restore();
