@@ -829,9 +829,10 @@ describe("blocker stop relay for dependents", () => {
     expect(parentComments).toHaveLength(1);
     expect(parentComments[0]).toMatchObject({
       authorType: "system",
-      clientRequestId: `issue-stop-relay:${f.wId}:blocked`,
+      clientRequestId: expect.stringMatching(opaqueKey),
       body: `System relay: [${f.wIdentifier}](/${f.prefix}/issues/${f.wIdentifier}) transitioned to \`blocked\`.`,
     });
+    expect(parentComments[0]!.clientRequestId).not.toContain(f.wId);
     const dependentComments = await f.comments(f.cId);
     expect(dependentComments).toHaveLength(1);
     await vi.waitFor(async () => {

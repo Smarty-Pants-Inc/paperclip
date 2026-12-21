@@ -222,15 +222,23 @@ async function readBoardMessageRetrySource(db: Db, input: {
 export async function retireSupersededTaskRetry(db: Db, input: {
   companyId: string; issueId: string; requestId: string; sourceRunId: string;
 }) {
-  const [latest] = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
+  const attempts = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
-  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-  if (latest?.id === input.sourceRunId) return false;
-  // A timer that only redelivers a notice has not answered the click.
-  if (latest && await isStopRelayDelivery(db, { companyId: input.companyId, issueId: input.issueId,
-    agentId: latest.agentId, runId: latest.id }, input.sourceRunId)) return false;
+  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(64);
+  // A notice-only turn, independent of the clicked run or descended from it,
+  // has not answered the click. Skip every verified notice until a real turn
+  // or the clicked run itself decides whether the Retry was superseded.
+  let latest: { id: string; agentId: string } | undefined;
+  for (const attempt of attempts) {
+    if (attempt.id === input.sourceRunId) { latest = attempt; break; }
+    if (await isStopRelayDelivery(db, { companyId: input.companyId, issueId: input.issueId,
+      agentId: attempt.agentId, runId: attempt.id })) continue;
+    latest = attempt;
+    break;
+  }
+  if (!latest || latest.id === input.sourceRunId) return false;
   const [wake] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
     inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),

@@ -18073,24 +18073,35 @@ export function issueRoutes(
       // A stop only needs the status transaction when it can relay to a
       // parent or an assigned dependent. The locked receipt inside the
       // transaction still decides the relay.
-      const stopNeedsRelayTransaction = stopRequested && (
-        Boolean(plannedParentId === undefined ? existing.parentId : plannedParentId) ||
-        (await db
-          .select({ blockingDependentId: issueRows.id })
+      const plannedParentRelays = Boolean(plannedParentId === undefined ? existing.parentId : plannedParentId);
+      let blockingDependentRelays = false;
+      if (stopRequested && !plannedParentRelays) {
+        const dependentEdges = await db
+          .select({ blockingDependentId: issueRelations.relatedIssueId })
           .from(issueRelations)
-          .innerJoin(issueRows, eq(issueRows.id, issueRelations.relatedIssueId))
           .where(and(
             eq(issueRelations.companyId, existing.companyId),
             eq(issueRelations.issueId, id),
             eq(issueRelations.type, "blocks"),
-            eq(issueRows.companyId, existing.companyId),
-            ne(issueRows.id, id),
-            isNotNull(issueRows.assigneeAgentId),
-            notInArray(issueRows.status, ["done", "cancelled"]),
-          ))
-          .limit(1)
-        ).some(row => typeof row.blockingDependentId === "string")
-      );
+            ne(issueRelations.relatedIssueId, id),
+          ));
+        const dependentIds = dependentEdges
+          .map(row => row.blockingDependentId)
+          .filter((value): value is string => typeof value === "string");
+        if (dependentIds.length > 0) {
+          const assignedOpenDependents = await db
+            .select({ id: issueRows.id })
+            .from(issueRows)
+            .where(and(
+              eq(issueRows.companyId, existing.companyId),
+              inArray(issueRows.id, dependentIds),
+              isNotNull(issueRows.assigneeAgentId),
+              notInArray(issueRows.status, ["done", "cancelled"]),
+            ));
+          blockingDependentRelays = assignedOpenDependents.length > 0;
+        }
+      }
+      const stopNeedsRelayTransaction = stopRequested && (plannedParentRelays || blockingDependentRelays);
       const shouldUseTransactionalIssueUpdate =
         Boolean(commentAttachmentIds?.length) ||
         agentCommentUpdate ||

@@ -97,6 +97,7 @@ import {
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
+import { dependencyStopKey } from "./recovery/dependency-stop.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import {
@@ -9269,6 +9270,10 @@ export function issueService(db: Db) {
       ]);
       const stale =
         !existingRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(existingRun.status);
+      if (await isStopRelayDelivery(tx as unknown as Db, {
+        companyId: lockedIssue.companyId, issueId: input.issueId,
+        agentId: input.actorAgentId, runId: input.actorRunId,
+      })) return { adopted: null, latest: lockedIssue };
       if (isExplicitContinuationRetryClaim(lockedIssue, existingRun) || await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
         { companyId: lockedIssue.companyId, runId: input.expectedCheckoutRunId, issueId: input.issueId })) {
         return { adopted: null, latest: lockedIssue };
@@ -9359,6 +9364,10 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
       if (!actorRun || TERMINAL_HEARTBEAT_RUN_STATUSES.has(actorRun.status))
         return null;
+      if (await isStopRelayDelivery(tx as unknown as Db, {
+        companyId: actorRun.companyId, issueId: input.issueId,
+        agentId: input.actorAgentId, runId: input.actorRunId,
+      })) return null;
 
       await notifyStatusCardIssueChange(tx, actorRun.companyId);
       const now = new Date();
@@ -9537,6 +9546,9 @@ export function issueService(db: Db) {
     if (!recipientId || (!notice && child.status !== "blocked" && child.status !== "cancelled")) return null;
 
     const relayKey = notice?.key ?? `issue-stop-relay:${child.id}:${child.status}`;
+    // The parent comment is readable after the child becomes private; keep the
+    // child's raw UUID and stop status out of its visible request id.
+    const commentRequestId = notice?.key ?? dependencyStopKey(recipientId, child.id, `parent:${child.status}`);
     await dbOrTx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${relayKey}, 0))`,
     );
@@ -9557,7 +9569,11 @@ export function issueService(db: Db) {
           eq(issueComments.authorType, "system"),
           // Only unversioned parent reports predate the stored key. The
           // same text on a prior dependency stop cannot settle this one.
-          or(eq(issueComments.clientRequestId, relayKey), notice ? undefined : eq(issueComments.body, body)),
+          or(
+            eq(issueComments.clientRequestId, commentRequestId),
+            eq(issueComments.clientRequestId, relayKey),
+            notice ? undefined : eq(issueComments.body, body),
+          ),
         ),
       )
       .limit(1)
@@ -9594,7 +9610,7 @@ export function issueService(db: Db) {
       companyId: child.companyId,
       issueId: parent.id,
       authorType: "system",
-      clientRequestId: relayKey,
+      clientRequestId: commentRequestId,
       body,
     });
     await dbOrTx
@@ -15285,6 +15301,15 @@ export function issueService(db: Db) {
           existing.assigneeAgentId !== actorAgentId
         ) {
           throw conflict("Only assignee can release issue");
+        }
+        if (
+          actorAgentId &&
+          actorRunId &&
+          await isStopRelayDelivery(tx as unknown as Db, {
+            companyId: existing.companyId, issueId: id, agentId: actorAgentId, runId: actorRunId,
+          })
+        ) {
+          throw conflict("This notification cannot release the task.");
         }
         if (
           actorAgentId &&
