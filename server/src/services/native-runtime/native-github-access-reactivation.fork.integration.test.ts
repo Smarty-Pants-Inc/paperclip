@@ -1,93 +1,96 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { describe, expect, it, vi } from "vitest";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { expect, it, vi } from "vitest";
 import { createNativeGitHubAccess } from "./native-github-access.js";
 
-// Control for the warm managed-GitHub file bridge: an active run still polls,
-// deactivation stops polling, and activating a later run resumes polling. Real
-// bridge worker, real file queue, real execution-target bridge server: only the
-// sandbox command runner is a local stand-in that counts calls.
-describe("warm managed GitHub file bridge reactivation (fork)", () => {
-  it("polls while active and resumes polling when a later run activates", async () => {
-    vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_POLL_INTERVAL_MS", "50");
-    vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS", "50");
-    const directory = await mkdtemp(join(tmpdir(), "paperclip-fork-github-bridge-resume-"));
-    const callTimes: number[] = [];
-    const runner = {
-      execute: async (command: {
-        command: string;
-        args?: string[];
-        cwd?: string;
-        env?: Record<string, string>;
-        stdin?: string;
-      }) => {
-        callTimes.push(Date.now());
-        const startedAt = new Date().toISOString();
-        const child = promisify(execFile)(command.command, command.args ?? [], {
-          cwd: command.cwd ?? directory,
-          env: { ...process.env, ...command.env },
-          timeout: 15_000,
-          maxBuffer: 4 * 1024 * 1024,
+// A real gateway and host, with the sandbox commands executed in a temporary
+// directory. Run B asks just after an empty scan: the next scan is further
+// away than the idle gateway's two-second grace, but well inside its normal SLA.
+it.each([false, true])("serves the next GitHub run from the host (one failed marker removal: %s)", async (failOnce) => {
+  vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_POLL_INTERVAL_MS", "3500");
+  vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS", "3500");
+  const directory = await mkdtemp(join(tmpdir(), "paperclip-fork-github-bridge-resume-"));
+  const scope = { companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID() };
+  const runB = randomUUID();
+  const hostRuns: string[] = [];
+  let scans = 0;
+  let queue = "";
+  let commandCount = 0;
+  let resuming = false;
+  let attempts = 0;
+  const execute: CommandManagedRuntimeRunner["execute"] = async (command) => {
+    commandCount++;
+    const script = command.args?.[1] ?? "";
+    if (resuming && script === `rm -rf '${queue}/inactive'`) {
+      attempts++;
+      if (failOnce && attempts === 1) throw new Error("fixture: sandbox command interrupted");
+      if (failOnce) {
+        // Let the gateway observe the old marker before the retry succeeds.
+        await vi.waitFor(async () => {
+          expect((await readdir(join(queue, "requests"))).some((name) => name.endsWith(".json"))).toBe(true);
         });
-        child.child.stdin?.on("error", () => undefined);
-        child.child.stdin?.end(command.stdin ?? "");
-        const result = await child;
-        return { ...result, startedAt, exitCode: 0, signal: null, timedOut: false, pid: null };
-      },
-    };
-    const target = {
-      kind: "remote" as const,
-      transport: "sandbox" as const,
-      providerKey: "fake-boat",
-      remoteCwd: directory,
-      runner,
-      streamRunLogs: false,
-    };
-    const scope = {
-      companyId: randomUUID(),
-      agentId: randomUUID(),
-      issueId: randomUUID(),
-    };
-    let broker: Awaited<ReturnType<typeof createNativeGitHubAccess>> | null = null;
-    try {
-      await promisify(execFile)("/usr/bin/git", ["init", "-q", directory]);
-      broker = await createNativeGitHubAccess({
-        scope,
-        target,
-        cwd: directory,
-        env: { PATH: process.env.PATH },
-        resolveCredentials: async () => ({ status: "available", env: { GH_TOKEN: "fixture-token" } }),
-      });
-      expect(broker).not.toBeNull();
-      const startupCalls = callTimes.length;
-
-      const releaseA = broker!.activate({ ...scope, runId: randomUUID() });
-      await vi.waitFor(() => expect(callTimes.length).toBeGreaterThan(startupCalls), {
-        timeout: 5_000,
-        interval: 20,
-      });
-      releaseA();
-
-      // The pause marker write lands and the loop stops; no new command follows.
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      const pausedAt = callTimes.length;
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
-      expect(callTimes.length, "sandbox commands while no run is active").toBe(pausedAt);
-
-      const releaseB = broker!.activate({ ...scope, runId: randomUUID() });
-      await vi.waitFor(() => expect(callTimes.length).toBeGreaterThan(pausedAt), {
-        timeout: 5_000,
-        interval: 20,
-      });
-      releaseB();
-    } finally {
-      await broker?.stop();
-      vi.unstubAllEnvs();
-      await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+      }
     }
-  }, 45_000);
-});
+    const startedAt = new Date().toISOString();
+    const child = promisify(execFile)(command.command, command.args ?? [], {
+      cwd: command.cwd ?? directory, env: { ...process.env, ...command.env },
+      timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
+    });
+    child.child.stdin?.on("error", () => undefined);
+    child.child.stdin?.end(command.stdin ?? "");
+    const result = await child;
+    if (queue && script.includes(`${queue}/requests'/*.json`)) scans++;
+    return { ...result, startedAt, exitCode: 0, signal: null, timedOut: false, pid: null };
+  };
+  let broker: Awaited<ReturnType<typeof createNativeGitHubAccess>> | undefined;
+  try {
+    await promisify(execFile)("/usr/bin/git", ["init", "-q", directory]);
+    broker = await createNativeGitHubAccess({
+      scope, cwd: directory, env: { PATH: process.env.PATH },
+      target: { kind: "remote", transport: "sandbox", providerKey: "fake-boat", remoteCwd: directory,
+        runner: { execute }, streamRunLogs: false },
+      resolveCredentials: async ({ runId }) => { hostRuns.push(runId); return { status: "unavailable", runId }; },
+    });
+    expect(broker.ready).toBe(true);
+    const { env } = broker;
+    queue = join(env.PAPERCLIP_GITHUB_LAUNCHER_DIR, "paperclip-bridge", "queue");
+    const request = () => fetch(`${env.PAPERCLIP_GITHUB_BROKER_URL}/runtime-tools/github/credentials`, {
+      method: "POST", body: "{}", headers: {
+        authorization: `Bearer ${env.PAPERCLIP_GITHUB_BRIDGE_TOKEN}`, "content-type": "application/json",
+      },
+    });
+    const marker = join(queue, "inactive");
+    const releaseA = broker.activate({ ...scope, runId: randomUUID() });
+    await vi.waitFor(() => expect(scans > 0 && !existsSync(marker)).toBe(true));
+    releaseA();
+    await vi.waitFor(() => expect(existsSync(marker)).toBe(true));
+    const pausedAt = commandCount;
+    const idle = await request();
+    expect(idle.status).toBe(403);
+    expect(await idle.json()).toEqual({ error: "No active GitHub run" });
+    expect(commandCount).toBe(pausedAt);
+    expect(hostRuns).toEqual([]);
+
+    resuming = true;
+    const beforeResume = scans;
+    const releaseB = broker.activate({ ...scope, runId: runB });
+    await vi.waitFor(() => expect(scans > beforeResume && attempts > 0).toBe(true));
+    const active = await request();
+    expect(active.status).toBe(200);
+    expect(await active.json()).toEqual({ status: "unavailable", runId: runB });
+    expect(hostRuns).toEqual([runB]);
+    expect(attempts).toBe(failOnce ? 2 : 1);
+    expect(existsSync(marker)).toBe(false);
+    releaseB();
+  } finally {
+    await broker?.stop();
+    vi.unstubAllEnvs();
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 45_000);
