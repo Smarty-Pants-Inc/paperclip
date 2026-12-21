@@ -2258,6 +2258,12 @@ export async function commitNativeStatusDecision(input: {
         actual = expected ? await readNativePreservedMonitorWait(tx as unknown as Db, {
           companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: expected.agentId,
         }, issue, true) : null;
+        // Fork: a prerequisite can reopen after arbitration. Lock its sources
+        // before lifting a block, including when restoring an in-review task.
+        if (actual?.restore) {
+          const readiness = await issueService(tx as unknown as Db).getDependencyReadiness(input.issueId, tx, { lockSources: true });
+          if (readiness.unresolvedBlockerCount > 0) throw new NativeStatusRaceError();
+        }
       } catch (error) {
         if (isExternalChatWaitAuthorizationContention(error)) throw new NativeStatusRaceError();
         throw error;
