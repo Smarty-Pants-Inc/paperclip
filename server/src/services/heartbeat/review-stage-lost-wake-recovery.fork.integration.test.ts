@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import {
   agentWakeupRequests,
   agents,
   authUsers,
+  companyMemberships,
   completionContracts,
   heartbeatRuns,
   issueExecutionDecisions,
@@ -19,6 +21,7 @@ import {
   useEmbeddedPostgres,
 } from "../../__tests__/helpers/route-test-harness.js";
 import { issueRoutes } from "../../routes/issues.js";
+import { errorHandler } from "../../middleware/index.js";
 import { heartbeatService } from "../heartbeat.js";
 import { recoveryService } from "../recovery/service.js";
 import { finalizeNativeRun } from "../native-runtime/native-run-finalizer.js";
@@ -500,6 +503,65 @@ describe("lost review-stage wake recovery (fork)", () => {
     const runs = await reviewerRuns(f.companyId, f.reviewerId);
     expect(runs).toHaveLength(1);
     expect(runs[0]!.contextSnapshot?.executionStage).toMatchObject({ stageAttemptId: newAttempt });
+  });
+
+  it.each(["lost", "undecided", "decided"])("checks a %s review after approval and reopen of the same stage", async kind => {
+    const f = await seedReviewTask();
+    const { companyId, reviewerId, workerId, issueId, stageId } = f;
+    const path = `/api/issues/${issueId}`;
+    const board = routeApp(ctx.db, f.actor, issueRoutes);
+    await ctx.db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: reviewerId,
+      membershipRole: "member", status: "active" });
+    await ctx.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: false } } })
+      .where(inArray(agents.id, [workerId, reviewerId]));
+    const first = await request(board).patch(path).send({ status: "done" }).expect(200);
+    const original = first.body.executionState.currentStageAttemptId;
+    await vi.waitFor(async () => expect(await reviewerWakes(companyId, reviewerId)).toHaveLength(1));
+    const [prior] = await ctx.db.insert(heartbeatRuns).values({ companyId, agentId: reviewerId, issueId,
+      status: "running", startedAt: new Date(), invocationSource: "assignment", contextSnapshot: { issueId,
+        executionStage: { stageId, stageAttemptId: original }, wakeReason: "execution_review_requested" } }).returning();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "agent", companyId, agentId: reviewerId, runId: prior!.id };
+      next();
+    });
+    app.use("/api", issueRoutes(ctx.db, {} as Parameters<typeof issueRoutes>[1]));
+    app.use(errorHandler);
+    const approved = await request(app).patch(path).send({ status: "done", comment: "Approved the first version.",
+      expectedExecutionStageId: stageId, expectedExecutionStageAttemptId: original });
+    expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+    expect(approved.body.status).toBe("done");
+    await ctx.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, prior!.id));
+    const reopened = await request(board).patch(path).send({ status: "todo", assigneeAgentId: workerId }).expect(200);
+    expect(reopened.body.executionState).toBeNull();
+    const again = await request(board).patch(path).send({ status: "done" }).expect(200);
+    const attempt = again.body.executionState.currentStageAttemptId;
+    expect(again.body.executionState).toMatchObject({ status: "pending", currentStageId: stageId, lastDecisionOutcome: null });
+    expect(attempt).not.toBe(original);
+    await vi.waitFor(async () => expect((await reviewerWakes(companyId, reviewerId)).some(w =>
+      w.status === "skipped" && (w.payload?.executionStage as { stageAttemptId?: string })?.stageAttemptId === attempt)).toBe(true));
+    await ctx.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, reviewerId));
+    if (kind === "decided") await ctx.db.insert(issueExecutionDecisions).values({
+      companyId, issueId, stageId, stageType: "review", actorAgentId: reviewerId, outcome: "changes_requested", body: "Revise again.",
+    });
+    const undecidedId = kind === "undecided" ? randomUUID() : null;
+    if (undecidedId) await ctx.db.insert(heartbeatRuns).values({ id: undecidedId, companyId, agentId: reviewerId, issueId,
+      status: "succeeded", startedAt: new Date(), finishedAt: new Date(), invocationSource: "assignment",
+      contextSnapshot: { issueId, executionStage: { stageId, stageAttemptId: attempt }, wakeReason: "execution_review_requested" } });
+    const { heartbeat, startedRunIds } = makeHeartbeatProbe();
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+    await heartbeat.drainActiveRunExecutions();
+    const starts = (await reviewerRuns(companyId, reviewerId)).filter(r => r.id !== prior!.id && r.id !== undecidedId);
+    if (kind === "decided") {
+      expect(starts).toEqual([]);
+      expect(startedRunIds).toEqual([]);
+      return;
+    }
+    expect(starts).toHaveLength(1);
+    expect(startedRunIds).toEqual([starts[0]!.id]);
+    expect(starts[0]!.retryOfRunId).toBe(undecidedId);
+    expect(starts[0]!.contextSnapshot?.wakeReason).toBe(undecidedId ? "execution_review_participant_recovery" : "execution_review_requested");
   });
 
   it("never wakes a reviewer that already decided for the current stage", async () => {
