@@ -390,7 +390,11 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
 
   it("refuses a private mark that would file a private channel's task into a personal project", async () => {
     const ada = as("ada");
-    const [inChannel] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, "Posted in the private channel")));
+    // This case posts its own task, so it does not depend on the inheritance case.
+    const title = "Posted in the private channel, then marked private";
+    const posted = await ada("POST", `/companies/${companyId}/channels/posts`, { channel: "standing-private", title, text: "Still private." });
+    expect(posted.status, JSON.stringify(posted.body)).toBeLessThan(300);
+    const [inChannel] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, title)));
     expect(inChannel?.projectId ?? null).toBeNull();
     expectRefused(await ada("PATCH", `/issues/${inChannel!.id}`, { visibility: "private" }));
     const read = await ada("GET", `/issues/${inChannel!.id}`);
@@ -567,7 +571,11 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
     const published = await ada("PATCH", `/issues/${standing.toPublishId}`, { visibility: "open" });
     expect(published.status, JSON.stringify(published.body)).toBe(200);
     expect((await ada("GET", `/issues/${standing.toPublishId}`)).body.visibility).toBe("open");
-    const [child] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, "Inherited child, unmarked")));
+    // This case makes its own unmarked child, so it does not depend on the inheritance case.
+    const title = "Inherited child to make public";
+    const made = await ada("POST", `/issues/${standing.privateTask.id}/children`, { title });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    const [child] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.title, title)));
     const childPublic = await ada("PATCH", `/issues/${child!.id}`, { visibility: "open" });
     expect(childPublic.status, JSON.stringify(childPublic.body)).toBe(422);
     expect((await ada("GET", `/issues/${child!.id}`)).body.visibility).toBe("private");
