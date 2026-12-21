@@ -90,6 +90,7 @@ import {
   setPreloadedHeartbeatRunRedaction,
   type ProjectedListExtras,
 } from "./run-list-preloaded.js";
+import { workspaceRestoreResultSql, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
 
 export { readPreloadedHeartbeatRunReadDecisions, readPreloadedHeartbeatRunRedactions };
 
@@ -436,11 +437,13 @@ function boundedRunDiagnosticText(field: "title" | "details", maxBytes: number) 
       || E'\\n[truncated for run retrieval; full text in run error/transcript]' end`;
 }
 
+// A save recorded after the result was stored is read with it, whatever the result's size.
 const heartbeatRunSafeResultJsonColumn = sql<Record<string, unknown> | null>`
   case
-    when ${heartbeatRuns.resultJson} is null then null
+    when ${workspaceRestoreResultSql()} is null then null
     when pg_column_size(${heartbeatRuns.resultJson}) <= ${HEARTBEAT_RUN_SAFE_RESULT_JSON_MAX_BYTES}
-      then ${heartbeatRuns.resultJson}
+      or ${heartbeatRuns.resultJson} is null
+      then ${workspaceRestoreResultSql()}
     else jsonb_strip_nulls(
       jsonb_build_object(
         'summary', left(${heartbeatRuns.resultJson} ->> 'summary', ${HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS}),
@@ -471,11 +474,11 @@ const heartbeatRunSafeResultJsonColumn = sql<Record<string, unknown> | null>`
             'errorMessage', left(${heartbeatRuns.resultJson} #>> '{instructionSave,errorMessage}', 1024),
             'storageWarning', left(${heartbeatRuns.resultJson} #>> '{instructionSave,storageWarning}', 1024)
           )) end,
-        'workspaceRestoreRecovery', case when ${heartbeatRuns.resultJson} #>> '{workspaceRestoreRecovery,schema}' = 'paperclip.workspace-restore-recovery.v1'
+        'workspaceRestoreRecovery', case when ${workspaceRestoreResultSql()} #>> '{workspaceRestoreRecovery,schema}' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
           then jsonb_build_object('schema', 'paperclip.workspace-restore-recovery.v1') end,
-        'workspaceRestoreFailure', case when ${heartbeatRuns.resultJson} ->> 'workspaceRestoreFailure'
+        'workspaceRestoreFailure', case when ${workspaceRestoreResultSql()} ->> 'workspaceRestoreFailure'
           in (${workspaceRestoreFailureCodesSql})
-          then ${heartbeatRuns.resultJson} -> 'workspaceRestoreFailure' end,
+          then ${workspaceRestoreResultSql()} -> 'workspaceRestoreFailure' end,
         'cancellation', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'cancellation') = 'object'
           then jsonb_strip_nulls(jsonb_build_object(
             'source', case when ${heartbeatRuns.resultJson} #>> '{cancellation,source}'
@@ -546,13 +549,13 @@ const heartbeatRunSafeResultJsonColumn = sql<Record<string, unknown> | null>`
 // projection omits resultJson (SQL_ASCII or oversized provider output). Select
 // only the evidence used by eligibility; never retrieve provider diagnostics.
 const heartbeatRunExecutionEvidenceColumn = sql<Record<string, unknown> | null>`
-  case when ${heartbeatRuns.resultJson} is null then null else jsonb_build_object(
+  case when ${workspaceRestoreResultSql()} is null then null else jsonb_build_object(
     'startupCancellation', ${heartbeatRuns.resultJson} -> 'startupCancellation',
     'startupPreparationSettledAt', ${heartbeatRuns.resultJson} -> 'startupPreparationSettledAt',
     'stopReason', ${heartbeatRuns.resultJson} -> 'stopReason',
     'timeoutSource', ${heartbeatRuns.resultJson} -> 'timeoutSource',
-    'workspaceRestoreFailure', ${heartbeatRuns.resultJson} -> 'workspaceRestoreFailure',
-    'workspaceRestoreRecovery', ${heartbeatRuns.resultJson} -> 'workspaceRestoreRecovery',
+    'workspaceRestoreFailure', ${workspaceRestoreResultSql()} -> 'workspaceRestoreFailure',
+    'workspaceRestoreRecovery', ${workspaceRestoreResultSql()} -> 'workspaceRestoreRecovery',
     'executionRecovery', jsonb_build_object(
       'kind', ${heartbeatRuns.resultJson} #> '{executionRecovery,kind}',
       'providerWorkStarted', ${heartbeatRuns.resultJson} #> '{executionRecovery,providerWorkStarted}'),

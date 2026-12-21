@@ -3,7 +3,7 @@ import { notifyExecutionRunWork } from "../../../services/execution-control-noti
 import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
 import { wakeWorkspaceWaitersAfterCommit } from "../../../services/workspace-busy-wake-after-run-end.js";
 import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
-import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
 import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
@@ -1256,7 +1256,7 @@ export function createPostgresRunDispatchAdapter(
     const baseline = readNativeWorkspaceSyncReference(source.runnerProfileJson?.nativeWorkspaceSync);
     // Copyback from a native baseline replays the saved turn. Without one, only
     // a message sent after the Stop is saved; admission still applies all gates.
-    const copybackReplay = hasRequiredWorkspaceRecovery(source.resultJson) && !!baseline && baseline.state !== "finalized" &&
+    const copybackReplay = hasRequiredWorkspaceRecovery(workspaceRestoreResult(source)) && !!baseline && baseline.state !== "finalized" &&
       preservation.fingerprint === `native-workspace:${source.id}`;
     const runContext = parseObject(run.contextSnapshot), commentId = deriveCommentId(runContext);
     const commentIds = queuedCommentIdsFromRunContext(runContext);

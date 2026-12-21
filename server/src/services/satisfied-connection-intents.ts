@@ -25,7 +25,7 @@ import {
 } from "./native-local-process-stop.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
-import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 import { latestHeartbeatRunIdForIssueSubquery } from "./heartbeat-run-issue-lookup.js";
 
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "status" | "assigneeAgentId" | "assigneeUserId" | "responsibleUserId">;
@@ -284,7 +284,7 @@ export async function currentAiBlockedTaskRecovery(
     || latest.status !== "failed"
     || latest.agentId !== issue.assigneeAgentId
     || !isAiAuthenticationRepairable(latest)
-    || hasRequiredWorkspaceRecovery(latest.resultJson)
+    || hasRequiredWorkspaceRecovery(workspaceRestoreResult(latest))
   ) {
     return null;
   }

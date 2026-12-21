@@ -13,7 +13,7 @@ import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { toExecutionWorkspace } from "./execution-workspaces.js";
 import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
-import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 import { isBoundIsolatedTaskDirectory } from "./isolated-task-directory.js";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { readFailedPreparationSettlement } from "./failed-preparation-settlement.js";
@@ -130,7 +130,7 @@ export function recoveryGenerationSettled(evidence: Record<string, unknown> | nu
  * Pass one `gitProbes` map when checking several holds for the same run. */
 export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   companyId: string; issueId: string; agentId: string; successorRunId: string; cause: string | null;
-  source: Pick<typeof heartbeatRuns.$inferSelect, "id" | "resultJson" | "status" | "finishedAt" | "controllerLeaseExpiresAt">;
+  source: Pick<typeof heartbeatRuns.$inferSelect, "id" | "resultJson" | "runnerProfileJson" | "status" | "finishedAt" | "controllerLeaseExpiresAt">;
   evidence: Record<string, unknown> | null; gitProbes?: Map<string, Promise<boolean>>;
   verifyProviderWorkspace?: (workspace: typeof executionWorkspaces.$inferSelect) => Promise<boolean>;
   sourceRetryIntentId?: unknown;
@@ -144,7 +144,7 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
   if (!terminalRunStatuses.includes(input.source.status) || !input.source.finishedAt ||
       adapterExecutionControls.has(input.source.id) ||
       (input.source.controllerLeaseExpiresAt && input.source.controllerLeaseExpiresAt > new Date())) return keepFresh("source_not_settled");
-  if (sourceNeedsWorkspaceRepair(input.cause, input.source.resultJson)) return keepFresh("workspace_repair_required");
+  if (sourceNeedsWorkspaceRepair(input.cause, workspaceRestoreResult(input.source) ?? null)) return keepFresh("workspace_repair_required");
   // Remote storage: Retry continues the task's own workspace at its next epoch, as a
   // person's message does. Preparation keeps the saved root when the sandbox that holds it
   // resumes; otherwise it restores the last committed save into a root on the new sandbox.
@@ -606,7 +606,7 @@ export async function verifyRetryWorkspace(
       eq(issueRecoveryActions.sourceIssueId, issueId),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${source.id}`));
   if (holds.some(hold => !recoveryGenerationSettled(hold.evidence, source.id) ||
-      sourceNeedsWorkspaceRepair(hold.cause, source.resultJson))) return readiness;
+      sourceNeedsWorkspaceRepair(hold.cause, workspaceRestoreResult(source) ?? null))) return readiness;
   const retained = await retainedIssueWorkspaceForRetry(db, {
     companyId: run.companyId, issueId, agentId: run.agentId, successorRunId: run.id,
     source, cause: null, evidence: null,

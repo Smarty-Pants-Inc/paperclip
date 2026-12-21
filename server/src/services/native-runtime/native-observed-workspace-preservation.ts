@@ -9,7 +9,7 @@ import { recordRequiredWorkspaceRestoreFailure } from "../legacy-execution-recov
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { hasConfirmedSandboxStopAndRetain, hasStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
-import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "../workspace-restore-recovery-state.js";
 import { nativeSha256 } from "./canonical.js";
 import { NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "./native-runner-ownership.js";
 
@@ -144,7 +144,7 @@ async function lockSource(db: Db, companyId: string, runId: string) {
 
 function fenceMatches(fence: Fence, source: NonNullable<Awaited<ReturnType<typeof lockSource>>>, evidence: Record<string, unknown> | undefined) {
   const { run, coordinator, lease } = source;
-  const recorded = run.resultJson?.workspaceRestoreRecovery as { schema?: unknown; leaseIds?: unknown } | undefined;
+  const recorded = workspaceRestoreResult(run)?.workspaceRestoreRecovery as { schema?: unknown; leaseIds?: unknown } | undefined;
   const action = evidence?.workspaceRestoreRecovery as { schema?: unknown; leaseIds?: unknown } | undefined;
   const retained = lease.metadata?.workspaceRestoreRecovery as { schema?: unknown; runId?: unknown } | undefined;
   const exact = (value: typeof recorded) => value?.schema === "paperclip.workspace-restore-recovery.v1"
@@ -164,7 +164,7 @@ export async function pinFailedObservedWorkspace(db: Db, companyId: string, runI
     const { run, task, coordinator, workspace, lease } = source;
     const [existing] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, task.id), eq(issueRecoveryActions.fingerprint, `native-workspace:${run.id}`))).for("update", { noWait: true });
-    if (hasRequiredWorkspaceRecovery(run.resultJson)) {
+    if (hasRequiredWorkspaceRecovery(workspaceRestoreResult(run))) {
       const fence = readFence(existing?.evidence[FIELD]);
       return Boolean(fence?.state === "stop_pending" && fenceMatches(fence, source, existing?.evidence));
     }
@@ -176,8 +176,10 @@ export async function pinFailedObservedWorkspace(db: Db, companyId: string, runI
     if (!active) return false;
     await notifyNativeEnvironmentSettlement(tx, { companyId, runId, issueId: task.id });
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.ownershipInvariantReport, JSON.stringify({ companyId, runId }));
-    const retained = await recordRequiredWorkspaceRestoreFailure(tx, run, { workspaceRestoreFailure: "restore_failed" }, lease);
-    if (!retained || !hasRequiredWorkspaceRecovery(retained.resultJson)) throw new Error("observed_workspace_retention_missing");
+    // Only the orphan lease sweep pins a failed run here, after its result was stored: the result stays as it is.
+    const retained = await recordRequiredWorkspaceRestoreFailure(tx, run, { workspaceRestoreFailure: "restore_failed" }, lease,
+      { keepRunResult: true });
+    if (!retained || !hasRequiredWorkspaceRecovery(workspaceRestoreResult(retained))) throw new Error("observed_workspace_retention_missing");
     const [action] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, task.id), eq(issueRecoveryActions.fingerprint, `native-workspace:${run.id}`))).for("update", { noWait: true });
     if (!action) throw new Error("observed_workspace_retention_action_missing");
@@ -202,7 +204,7 @@ export async function settleStoppedObservedWorkspace(db: Db, companyId: string, 
     const [action] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, task.id), eq(issueRecoveryActions.fingerprint, `native-workspace:${run.id}`))).for("update", { noWait: true });
     const fence = readFence(action?.evidence[FIELD]);
-    if (!fence || fence.state !== "stop_pending" || !hasRequiredWorkspaceRecovery(run.resultJson)
+    if (!fence || fence.state !== "stop_pending" || !hasRequiredWorkspaceRecovery(workspaceRestoreResult(run))
       || !fenceMatches(fence, source, action?.evidence)
       || !hasRemoteTerminationReceipt(lease) || !hasConfirmedSandboxStopAndRetain(lease)) return false;
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);

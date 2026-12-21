@@ -9,7 +9,7 @@ import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
 import { hasConfirmedSandboxStopAndRetain, hasStopOnlyCleanup, prepareUnconfirmedSourceSandboxStop,
   SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { logActivity } from "../activity-log.js";
-import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult, workspaceRestoreResultSql } from "../workspace-restore-recovery-state.js";
 
 /** The finalizer's verdict for a result a newer run already decided (see native-run-finalizer). */
 const SUPERSEDED = "native_finalization_superseded";
@@ -64,7 +64,7 @@ export function supersededWorkspaceExportUnpreservedCondition() {
     eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "failed"),
     sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}' = 'prepared'`,
     sql`${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync' is null`,
-    sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)->'workspaceRestoreRecovery' is null`,
+    sql`coalesce(${workspaceRestoreResultSql()}, '{}'::jsonb)->'workspaceRestoreRecovery' is null`,
     sql`exists (select 1 from execution_workspaces workspace where workspace.company_id = ${heartbeatRuns.companyId}
       and workspace.id::text = ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,workspaceId}'
       and workspace.metadata#>>'{remoteWorkspace,writerRunId}' = ${heartbeatRuns.id}::text
@@ -90,7 +90,7 @@ export async function preserveSupersededWorkspaceExport(db: Db, runId: string,
     .where(and(eq(nativeRunFinalizations.runId, runId), supersededWorkspaceExportUnpreservedCondition()));
   if (!row) return { recheckAt: null };
   const preserved = await preserve(db, row.run) as typeof heartbeatRuns.$inferSelect | undefined;
-  if (preserved && hasRequiredWorkspaceRecovery(preserved.resultJson)) return { recheckAt: null };
+  if (preserved && hasRequiredWorkspaceRecovery(workspaceRestoreResult(preserved))) return { recheckAt: null };
   const reference = remoteWorkspaceRunReferenceSchema.safeParse(row.run.runnerProfileJson?.remoteWorkspace);
   if (!reference.success) return { recheckAt: null };
   const [lease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, row.run.companyId),

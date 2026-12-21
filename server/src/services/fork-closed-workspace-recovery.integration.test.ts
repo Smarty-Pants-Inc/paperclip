@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { action, db, makeRetryDue, run, seed, useWorkspaceRecoveryFixture } from "./__tests__/workspace-recovery-fixture.js";
 import { heartbeatService } from "./heartbeat.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -14,6 +14,8 @@ import { failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, S
 import { recoverRetainedWorkspace, requestWorkspaceRecovery, retainedWorkspaceCandidates } from "./workspace-recovery.js";
 import { adoptHistoricalWorkspaceRecoveries } from "./workspace-recovery-backfill.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
+import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
+import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, WORKSPACE_RESTORE_RETENTION_KEY } from "./workspace-restore-recovery-state.js";
 
 // Use the workspace fixture's temporary directories in place of a remote sandbox.
 const targets = vi.hoisted(() => new Map<string, AdapterSandboxExecutionTarget>());
@@ -77,6 +79,53 @@ describe("workspace recovery after a hold closes", () => {
       : await handOffExhaustedSystemRecovery(db, f, spent);
     expect(await action(f.actionId)).toEqual(closed);
     expect(written).toBe(false);
+  });
+
+  // A save recorded after the run's result was stored (the durable preservation work, Retry, a person's message)
+  // keeps that result byte for byte: its facts live beside it. The recovery still saves the files it retained.
+  it("saves the files a save recorded after the run's result was stored retained, and leaves that result as it was", async () => {
+    const f = await seed();
+    // The run as the failure path stored it, before any save: no retention facts, no hold.
+    const seeded = await run(f.runId);
+    const { workspaceRestoreFailure: _failure, workspaceRestoreRecovery: _recovery, ...stored } = seeded.resultJson!;
+    await db.update(heartbeatRuns).set({ resultJson: stored }).where(eq(heartbeatRuns.id, f.runId));
+    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
+    // The stopped sandbox is already kept for this run (the lease release's stop-and-retain marker).
+    await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, runId: f.runId } })}::jsonb` })
+      .where(eq(environmentLeases.id, f.lease.id));
+    const storedText = async () => (await db.select({ text: sql<string>`${heartbeatRuns.resultJson}::text` })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!.text;
+    const before = await storedText();
+
+    const saved = await preserveNativeFailedWorkspace(db, await run(f.runId), { keepRunResult: true });
+
+    expect(saved).toBeTruthy();
+    expect(await storedText()).toBe(before);
+    const kept = await run(f.runId);
+    expect(hasRequiredWorkspaceRecovery(kept.resultJson)).toBe(false);
+    expect(kept.runnerProfileJson?.[WORKSPACE_RESTORE_RETENTION_KEY]).toEqual({ workspaceRestoreFailure: "restore_failed",
+      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, leaseIds: [f.lease.id] } });
+    const [hold] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, f.companyId),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${f.runId}`));
+    expect(hold).toMatchObject({ ownerType: "system", evidence: { workspaceRestoreFailure: "restore_failed",
+      workspaceRestoreRecovery: { leaseIds: [f.lease.id] } } });
+
+    await recoverRetainedWorkspace({ ...f.input, actionId: hold!.id });
+
+    expect(readSystemRecovery((await action(hold!.id)).evidence)?.state).toBe("complete");
+    expect(await readFile(path.join(f.host, "saved.txt"), "utf8")).toBe("finished work\n");
+    expect(await readFile(path.join(f.host, "newer.txt"), "utf8")).toBe("newer local work\n");
+    // The run's detail shows the save beside its small stored result.
+    expect((await heartbeatService(db).getRun(f.runId))?.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed",
+      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA } });
+    // Historical adoption finds the run through its hold, also when its sandbox lease is a stopped reusable one
+    // (no retention policy on the lease), and writes its note beside the facts, never into the result.
+    await db.update(environmentLeases).set({ leasePolicy: "reuse_by_environment" }).where(eq(environmentLeases.id, f.lease.id));
+    await adoptHistoricalWorkspaceRecoveries(db);
+    expect(await storedText()).toBe(before);
+    expect((await run(f.runId)).runnerProfileJson?.[WORKSPACE_RESTORE_RETENTION_KEY])
+      .toMatchObject({ systemRecoveryAdoption: { policyVersion: 1, actionId: hold!.id } });
   });
 
   it("preserves a historical source created after the task finished", async () => {

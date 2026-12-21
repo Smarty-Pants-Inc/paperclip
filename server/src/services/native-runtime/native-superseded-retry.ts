@@ -1,7 +1,7 @@
 import { and, desc, eq, gt, isNotNull, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
-import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, nativeRunHasNoWorkspaceAccess, workspaceRestoreResult } from "../workspace-restore-recovery-state.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 
@@ -48,8 +48,9 @@ export async function retireSupersededNativeRetry(db: Db, input: {
   const [retired] = await db.update(heartbeatRuns).set({ nativePhase: "terminal_failure",
     nativePhaseUpdatedAt: now, updatedAt: now,
   }).where(eq(heartbeatRuns.id, run.id)).returning();
-  const preserved = await preserveNativeFailedWorkspace(db, retired!);
-  if (!preserved || !hasRequiredWorkspaceRecovery(preserved.resultJson)) {
+  // The retired run's result was stored when it failed: its save leaves that result as it is.
+  const preserved = await preserveNativeFailedWorkspace(db, retired!, { keepRunResult: true });
+  if (!preserved || !hasRequiredWorkspaceRecovery(workspaceRestoreResult(preserved))) {
     throw new Error("superseded_native_retry_preservation_not_recorded");
   }
   return preserved;

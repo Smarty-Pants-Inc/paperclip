@@ -4,7 +4,7 @@ import {
   nativeRunnerCheckpoints, nativeRunResults, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, remoteWorkspaceRunReferenceSchema, type RemoteWorkspaceAuthority } from "@paperclipai/shared";
-import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { runOwnerFenceHeldSql } from "./remote-workspace-writer-hold.js";
 import { carriesInheritedRunnerIdentity } from "./native-runtime/native-inherited-runner-retry.js";
@@ -90,7 +90,7 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   // with workspace_reference_mismatch. Only the save/recovery path itself may
   // fast-path an unchanged writer that already carries a restore hold.
   if (!input.allowWithRequiredWorkspaceRecovery
-    && (hasRequiredWorkspaceRecovery(run.resultJson) || hasWorkspaceRestoreFailure(run.resultJson))) {
+    && (hasRequiredWorkspaceRecovery(workspaceRestoreResult(run)) || hasWorkspaceRestoreFailure(workspaceRestoreResult(run)))) {
     return { proven: false, reason: "workspace_recovery_required" };
   }
   const failedBeforeTurn = readFailedBeforeProviderTurnRecord(run.runnerProfileJson);

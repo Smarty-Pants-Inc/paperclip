@@ -2,6 +2,8 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, heartbeatRuns, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { adoptSystemRecovery } from "./system-recovery.js";
 import { awaitingWorkspaceAdoption, terminalWorkspaceRunStates, workspaceExportCauses } from "./workspace-recovery-source.js";
+import { hasLateWorkspaceRestoreRetention, LEGACY_WORKSPACE_RECOVERY_SCHEMA, WORKSPACE_RESTORE_RETENTION_KEY, workspaceRestoreResult,
+  workspaceRestoreResultSql } from "./workspace-restore-recovery-state.js";
 
 /** Progress lives on each source, so restarts and additional servers neither
  * restart a global scan nor grant a second policy-adoption budget. */
@@ -24,13 +26,19 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     select heartbeat_run_id from ${environmentLeases}
       where lease_policy = 'retain_on_failure' and heartbeat_run_id is not null
       and not (coalesce(metadata, '{}'::jsonb) ? 'systemRecoveryAdoption')
+    union
+    select run.id from ${issueRecoveryActions} action join ${heartbeatRuns} run
+      on run.company_id = action.company_id and run.id::text = action.evidence->>'runId'
+      where action.evidence->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
+      and jsonb_typeof(run.runner_profile_json->${WORKSPACE_RESTORE_RETENTION_KEY}::text) = 'object'
+      and not (run.runner_profile_json->${WORKSPACE_RESTORE_RETENTION_KEY}::text ? 'systemRecoveryAdoption')
   )`;
   const missing = await db.select({ run: heartbeatRuns, issue: issues }).from(heartbeatRuns).innerJoin(issues, and(
     eq(issues.companyId, heartbeatRuns.companyId),
     sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
   )).where(and(inArray(heartbeatRuns.status, terminalWorkspaceRunStates),
     sql`${heartbeatRuns.id} in ${candidates}`,
-    sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'systemRecoveryAdoption')`,
+    sql`not (coalesce(${workspaceRestoreResultSql()}, '{}'::jsonb) ? 'systemRecoveryAdoption')`,
   )).orderBy(asc(heartbeatRuns.id)).limit(remaining);
   for (const { run, issue } of missing) await db.transaction(async tx => {
     // Issue, then run. NO KEY UPDATE, not UPDATE: this changes no key column and deletes neither row, and
@@ -41,7 +49,8 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issue.id)).for("no key update");
     const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
       eq(heartbeatRuns.id, run.id))).for("no key update");
-    if (!current || current.resultJson?.systemRecoveryAdoption) return;
+    if (!current || workspaceRestoreResult(current)?.systemRecoveryAdoption) return;
+    const facts = workspaceRestoreResult(current);
     const [existing] = await tx.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
@@ -67,8 +76,8 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
       status: active || ["done", "cancelled"].includes(issue.status) ? "resolved" : "active",
       outcome: active ? "blocked" : null,
       nextAction: "Paperclip owns preservation of this historical source.",
-      evidence: { runId: run.id, workspaceRestoreRecovery: current.resultJson?.workspaceRestoreRecovery,
-        workspaceRestoreFailure: current.resultJson?.workspaceRestoreFailure, historicalWorkspaceSource,
+      evidence: { runId: run.id, workspaceRestoreRecovery: facts?.workspaceRestoreRecovery,
+        workspaceRestoreFailure: facts?.workspaceRestoreFailure, historicalWorkspaceSource,
         automaticRecovery: { replay: "blocked" } },
     }).returning())[0];
     if (existing && !existing.evidence.historicalWorkspaceSource) await tx.update(issueRecoveryActions).set({
@@ -76,9 +85,13 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     }).where(eq(issueRecoveryActions.id, action.id));
     await adoptSystemRecovery(tx as unknown as Db, { companyId: run.companyId, issueId: issue.id, runId: run.id, actionId: action.id });
     const adoption = { policyVersion: 1, actionId: action.id };
-    await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+    // A save recorded after the run's result was stored keeps its adoption beside its other facts, not in the result.
+    if (hasLateWorkspaceRestoreRetention(current)) await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(
+      ${heartbeatRuns.runnerProfileJson}, ${`{${WORKSPACE_RESTORE_RETENTION_KEY},systemRecoveryAdoption}`}::text[], ${JSON.stringify(adoption)}::jsonb, true)` })
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+    else await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       ${JSON.stringify({ systemRecoveryAdoption: adoption })}::jsonb` })
-      .where(eq(heartbeatRuns.id, run.id));
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
     if (retained.length) await tx.update(environmentLeases).set({
       metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ systemRecoveryAdoption: adoption })}::jsonb`,
     }).where(and(eq(environmentLeases.companyId, run.companyId), inArray(environmentLeases.id, retained.map(lease => lease.id))));

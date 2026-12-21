@@ -2,7 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { readRunCancellation } from "../run-cancellation.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
-import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "../workspace-restore-recovery-state.js";
 import { isNativeRunnerOwnershipHeld } from "./native-runner-ownership.js";
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { nativeSessionProviderEvidence } from "./native-session-resume.js";
@@ -37,7 +37,7 @@ function endedOnlyByStartupTimeout(run: Run): NativeStartupCleanup | null {
     PERSON_OR_POLICY_STOP_KEYS.every(key => result[key] === undefined || result[key] === null) &&
     object(result.startupCancellation).budgetEnforcement === undefined &&
     (nativeCancellation === undefined || object(nativeCancellation).scope === "run") &&
-    result.workspaceRestoreFailure === undefined && !hasRequiredWorkspaceRecovery(run.resultJson) &&
+    result.workspaceRestoreFailure === undefined && !hasRequiredWorkspaceRecovery(workspaceRestoreResult(run)) &&
     UNSETTLED_PROFILE_KEYS.every(key => profile[key] === undefined || profile[key] === null) ? marker : null;
 }
 
