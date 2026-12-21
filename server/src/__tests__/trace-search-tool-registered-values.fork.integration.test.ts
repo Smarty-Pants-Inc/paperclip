@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { eq, sql } from "drizzle-orm";
@@ -64,6 +64,8 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_BUCKET", "trace-search-test-bucket");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_REGION", "eu-central-1");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(directory, "storage"));
     database = await startEmbeddedPostgresTestDatabase("trace-search-registered-");
     db = schema.createDb(database.connectionString);
 
@@ -90,6 +92,12 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       })),
     ).returning();
     [runs.caller, runs.outputOwner, runs.registryOwner, runs.quoting, runs.broken] = rows.map(row => row.id);
+    // A valid empty deny list: these cases search unfiltered apart from the deny list, which lists no run.
+    await mkdir(join(directory, "storage", "trace-search"), { recursive: true });
+    await writeFile(join(directory, "storage", "trace-search", "deny.json"), JSON.stringify({
+      format: "trace-search-deny/v1", company_id: companyId, runs: {},
+    }));
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_KEYS", `${companyId}=trace-search/deny.json`);
   });
 
   beforeEach(() => {

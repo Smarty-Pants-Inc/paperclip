@@ -36,7 +36,7 @@ type StoredVector = {
 };
 type VectorMatch = { vector: StoredVector; bm25?: number; distance?: number; fused?: number };
 
-const tokens = (text: string) => text.toLowerCase().match(/[a-z0-9_]+/g) ?? [];
+const tokens = (text: string): string[] => text.toLowerCase().match(/[a-z0-9_]+/g) ?? [];
 
 function deterministicEmbedding(text: string): Float32Array {
   const vector = new Float32Array(VECTOR_DIMENSION);
