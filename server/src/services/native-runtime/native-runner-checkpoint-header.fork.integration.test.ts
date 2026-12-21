@@ -810,8 +810,15 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
       let captured: DurablePrpCheckpoint | null = null;
       let measuredChangeLogBytes = 0;
       const newEvent = eventRecord(targetIdentity, 1, "evt_red_1", { kind: "item", note: "one new made-up event" });
-      restored.store.commit({
-        ...restored.store.state,
+      // The public `store` is the read surface; the RED drives the real core
+      // store's commit, the same call the runner makes when an event lands.
+      const coreStore = restored.store as unknown as {
+        readonly state: object;
+        commit(candidate: object, checkpointRequired: boolean, eventDelta: { kind: "append"; added: unknown }): void;
+      };
+      expect(typeof coreStore.commit).toBe("function");
+      coreStore.commit({
+        ...coreStore.state,
         ackedSourceSeq: 1,
         committedEvents: [newEvent],
       }, true, { kind: "append", added: newEvent });
