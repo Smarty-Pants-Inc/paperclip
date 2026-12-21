@@ -54,8 +54,10 @@ function samePath(configPath: string) {
 
 /**
  * The config paths at which `next` names another secret or version than
- * `previous`, or names none: each mapped to the ref `next` holds there, or to
- * null where `next` holds none.
+ * `previous`, stores its ref under another spelling of the path, or names
+ * none: each mapped to the ref `next` holds there, or to null where `next`
+ * holds none. A grant ref left at a bare name no reader matches against a
+ * header named by its full path, so a change of spelling is a change too.
  */
 export function changedCredentialPaths(
   previous: ToolCredentialSecretRef[],
@@ -67,7 +69,7 @@ export function changedCredentialPaths(
   for (const path of new Set([...before.keys(), ...after.keys()])) {
     const left = before.get(path);
     const right = after.get(path);
-    if (left && right && left.secretId === right.secretId
+    if (left && right && left.configPath === right.configPath && left.secretId === right.secretId
       && (left.versionSelector ?? "latest") === (right.versionSelector ?? "latest")) continue;
     changes.set(path, right ?? null);
   }
