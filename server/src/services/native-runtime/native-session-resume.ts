@@ -24,6 +24,7 @@ import { hasNativeExecutionStartEvidence } from "./native-execution-start-eviden
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
+import { stalledCheckpointReader } from "../stalled-run-session-keep.fork.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
@@ -767,6 +768,11 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       warnNativeCheckpointNotAccepted("barrier_or_empty_search", input.currentRunId, input.normalizedSessionId, "present", "unknown");
     }
   } catch { /* measuring only */ }
+  // Fork: retain the superseded barrier. Only the stall's own delivered successor may read it.
+  if (run?.supersededByFreshContinuation && run.errorCode === "run_stalled" && input.currentRunId && !input.includeProgressBarrier) {
+    const stallReaderId = await stalledCheckpointReader(db, run, input.currentRunId);
+    if (stallReaderId) return { ...run, stallReaderId };
+  }
   return run ?? null;
 }
 
@@ -1230,6 +1236,7 @@ export function rebindNativeSessionCheckpoint(input: {
     nativeSessionId: string | null;
     errorCode?: string | null;
     supersededByFreshContinuation?: boolean;
+    stallReaderId?: string;
     runnerProfileJson: unknown;
   };
   currentExecution: NativeExecutionInput;
@@ -1288,10 +1295,10 @@ export function rebindNativeSessionCheckpoint(input: {
   if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) return null;
   if (input.previousRun.errorCode === NATIVE_RESTART_RECOVERY_BLOCKED) return null;
   const previousProfile = record(input.previousRun.runnerProfileJson);
-  // Preserve the superseded writer fence. Only the exact successor named by the system's
-  // kept Pi crash decision may read that failed start's checkpoint; all ordinary checks still apply.
+  // The exact stall reader or the existing kept Pi crash delivery still faces every ordinary check.
   const crash = input.keptPiCrash;
-  if (input.previousRun.supersededByFreshContinuation === true || crash !== undefined) {
+  const stallReader = input.previousRun.errorCode === "run_stalled" && input.previousRun.stallReaderId === input.currentExecution.binding.runId;
+  if ((input.previousRun.supersededByFreshContinuation === true && !stallReader) || crash !== undefined) {
     const { binding, provider, session } = input.currentExecution;
     const saved = record(previousProfile.sessionCheckpoint);
     if (!crash || !input.requireSameSession || input.previousRun.supersededByFreshContinuation !== true

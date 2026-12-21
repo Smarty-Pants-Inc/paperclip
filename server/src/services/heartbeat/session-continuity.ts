@@ -1,7 +1,7 @@
 // Ours: name the final fresh selection; never change session/reset eligibility.
 import { and, eq, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
-import { agentTaskSessions, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agentTaskSessions, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { publishActivity, type ActivityPublication } from "../activity-log.js";
 import { writeFreshSessionMarker } from "../native-runtime/fresh-session-notice.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -64,7 +64,34 @@ export async function describeFreshSessionSelection(db: Db, input: {
   const resetRecorded = [admission, parseObject(parseObject(result.configFreshness).session)].some(session =>
     session.credentialIdentityResetRunId === run.id || (session.reset === true && !reportedResetReason));
   if (input.hasCheckpoint || profile.sessionContinuity || result.sessionContinuity ||
-      profile.continuityBreak || result.continuityBreak || resetRecorded) return null;
+      profile.continuityBreak || result.continuityBreak) return null;
+  // Only the disclosure changes. Configuration and credential resets normally have no named-start
+  // marker. If they overruled a stall keep, name that refusal on the confirmed start, not just in a run log.
+  const context = parseObject(run.contextSnapshot);
+  const source = context.previousRunId;
+  const savedInput = parseObject(context.savedInputFreshContinuation);
+  if (!input.persistedInput && (resetRecorded || context.forceFreshSession === true) &&
+      typeof source === "string" && isUuidLike(source) && isUuidLike(input.taskKey) &&
+      (typeof context.recoveryActionId === "string" || savedInput.sourceRunId === source)) {
+    const [decision] = await db.select({ id: issueRecoveryActions.id, fresh: sql<unknown>`${issueRecoveryActions.evidence}->'freshContinuation'` })
+      .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, run.companyId),
+        eq(issueRecoveryActions.sourceIssueId, input.taskKey), eq(issueRecoveryActions.returnOwnerAgentId, run.agentId),
+        sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${source}`,
+        sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,failureCode}' = 'run_stalled'`,
+        sql`${issueRecoveryActions.evidence}#>'{freshContinuation,stall}' is not null`)).limit(1);
+    const fresh = parseObject(decision?.fresh);
+    if (decision && (fresh.delivery === "saved_input" ? savedInput.sourceRunId === source : context.recoveryActionId === decision.id)) {
+      const refusal = parseObject(fresh.sessionKeepRefusal);
+      const reason = typeof refusal.code === "string" ? refusal.code
+        : admission.credentialIdentityResetRunId === run.id ? "The AI account changed after the previous run stalled."
+        : context.forceFreshSession === true ? "A new session was requested."
+        : "The session configuration changed after the previous run stalled.";
+      const priorId = parseObject(parseObject(fresh.stall).point).nativeSessionId;
+      return { freshWithPriorConversation: true, reason, previousProviderSessionId: null,
+        previousNativeSessionId: isNativeSessionId(priorId) ? priorId : null };
+    }
+  }
+  if (resetRecorded) return null;
   // Bootstrap/harness-ready evidence used by the selector is not proof that
   // a provider conversation opened. Only an actual own-run session receipt is.
   const [started] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
