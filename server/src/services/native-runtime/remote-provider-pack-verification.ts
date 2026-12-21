@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import type { Db } from "@paperclipai/db";
+import { providerPackSeals } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
 import { runRemoteProviderVerification } from "./remote-provider-pack.js";
 
 import { canonicalProviderPackJson, providerPackIncompatible, compatibleProviderPackInstallation, piRpcOnlyPackPayload, requiredProviderAssetNames,
@@ -29,7 +32,8 @@ async function withProviderPackCheck<T>(step: "pack" | "opencode", verify: () =>
  * so an unchanged identity proves bytes unchanged since they were hashed.
  */
 export const PROVIDER_PACK_IDENTITY_FUNCTION = [
-  "const packIdentity=(root)=>{const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');const h=crypto.createHash('sha256');let boot='none';try{boot=fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim()}catch{}",
+  "const packBootId=()=>{try{return require('node:fs').readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim()}catch{return 'none'}};",
+  "const packIdentity=(root)=>{const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');const h=crypto.createHash('sha256');const boot=packBootId();",
   "const real=fs.realpathSync(root);h.update('boot\\0'+boot+'\\nroot\\0'+real+'\\n');const id=(s)=>[s.mode,s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs,s.nlink,s.uid].join('\\0');h.update('.\\0'+id(fs.lstatSync(real,{bigint:true}))+'\\n');",
   "const visit=(d,prefix)=>{for(const name of fs.readdirSync(d).sort()){const a=path.join(d,name),r=prefix?prefix+'/'+name:name,s=fs.lstatSync(a,{bigint:true});h.update(r+'\\0'+id(s)+'\\n');if(s.isSymbolicLink()){let t='missing';try{t=id(fs.statSync(a,{bigint:true}))}catch{}h.update('link\\0'+fs.readlinkSync(a)+'\\0'+t+'\\n')}else if(s.isDirectory())visit(a,r)}};visit(real,'');return h.digest('hex')}",
 ].join("");
@@ -38,9 +42,87 @@ type SealedPackRecord = { identity: string; manifest: ProviderPackIdentity };
 /** Fully verified packs this server process has sealed, by target and expected identity. */
 const sealedPacks = new Map<string, SealedPackRecord>();
 const MAX_SEALED_PACKS = 512;
+type ProviderPackSeal = { targetKey: string; db?: Db; companyId?: string };
 
 /** Test seam: forget every sealed pack record. */
 export function clearSealedProviderPacksForTest(): void { sealedPacks.clear(); }
+
+const requiredAssetsKey = (requiredAssets: readonly string[] | null) => requiredAssets === null ? "all" : canonicalProviderPackJson(requiredAssets);
+
+function persistedSealKey(
+  seal: ProviderPackSeal,
+  packRoot: string,
+  manifest: ProviderPackIdentity,
+  acceptProvenance: boolean,
+  requiredAssets: readonly string[] | null,
+  bootId: string | null,
+) {
+  if (!seal.db || !seal.companyId || !bootId) return null;
+  return {
+    companyId: seal.companyId,
+    targetKey: seal.targetKey,
+    bootId,
+    packRoot,
+    expectedDigest: manifest.digest,
+    acceptProvenance,
+    requiredAssets: requiredAssetsKey(requiredAssets),
+  };
+}
+
+async function readPersistedSeal(seal: ProviderPackSeal, key: ReturnType<typeof persistedSealKey>, identity: string): Promise<SealedPackRecord | null> {
+  if (!key || !seal.db) return null;
+  try {
+    const row = (await seal.db.select({ identity: providerPackSeals.identity, manifest: providerPackSeals.manifest })
+      .from(providerPackSeals)
+      .where(and(
+        eq(providerPackSeals.companyId, key.companyId),
+        eq(providerPackSeals.targetKey, key.targetKey),
+        eq(providerPackSeals.bootId, key.bootId),
+        eq(providerPackSeals.packRoot, key.packRoot),
+        eq(providerPackSeals.expectedDigest, key.expectedDigest),
+        eq(providerPackSeals.acceptProvenance, key.acceptProvenance),
+        eq(providerPackSeals.requiredAssets, key.requiredAssets),
+      ))
+      .limit(1))[0];
+    if (!row || row.identity !== identity) return null;
+    const manifest = row.manifest as ProviderPackIdentity | null;
+    if (!manifest || typeof manifest !== "object" || typeof manifest.schema !== "string" || typeof manifest.digest !== "string") return null;
+    if (!key.acceptProvenance && manifest.digest !== key.expectedDigest) return null;
+    return { identity, manifest: structuredClone(manifest) };
+  } catch {
+    return null;
+  }
+}
+
+async function writePersistedSeal(seal: ProviderPackSeal, key: ReturnType<typeof persistedSealKey>, record: SealedPackRecord): Promise<void> {
+  if (!key || !seal.db) return;
+  try {
+    await seal.db.transaction(async (tx) => {
+      // One persisted seal per box/pack/scope; a boot or identity change replaces the old row.
+      await tx.delete(providerPackSeals).where(and(
+        eq(providerPackSeals.companyId, key.companyId),
+        eq(providerPackSeals.targetKey, key.targetKey),
+        eq(providerPackSeals.packRoot, key.packRoot),
+        eq(providerPackSeals.expectedDigest, key.expectedDigest),
+        eq(providerPackSeals.acceptProvenance, key.acceptProvenance),
+        eq(providerPackSeals.requiredAssets, key.requiredAssets),
+      ));
+      await tx.insert(providerPackSeals).values({
+        companyId: key.companyId,
+        targetKey: key.targetKey,
+        bootId: key.bootId,
+        packRoot: key.packRoot,
+        expectedDigest: key.expectedDigest,
+        acceptProvenance: key.acceptProvenance,
+        requiredAssets: key.requiredAssets,
+        identity: record.identity,
+        manifest: structuredClone(record.manifest) as unknown as Record<string, unknown>,
+      });
+    });
+  } catch {
+    // A persistence failure only loses reuse; the verified bytes were still checked in this process.
+  }
+}
 
 function sealKeyFor(
   seal: { targetKey: string } | undefined,
@@ -54,6 +136,7 @@ function sealKeyFor(
 }
 
 const reportedIdentity = (stdout: string) => /paperclip-pack-identity=([a-f0-9]{64})/.exec(stdout)?.[1] ?? null;
+const reportedBootId = (stdout: string) => /paperclip-pack-boot=([A-Za-z0-9_.:-]+)/.exec(stdout)?.[1] ?? null;
 
 export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal }: {
   runner: CommandManagedRuntimeRunner;
@@ -71,7 +154,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
    * server keeps the pack's kernel identity; later runs on the same sandbox
    * re-check only that identity instead of re-hashing every byte.
    */
-  seal?: { targetKey: string };
+  seal?: ProviderPackSeal;
 }): Promise<T> {
   if (installation) {
     if (!provider) throw new Error("runner_remote_provider_artifact_incompatible: provider interface is required");
@@ -83,18 +166,45 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
   );
   const requiredAssets = requiredProviderAssetNames(provider, manifest);
   const sealKey = sealKeyFor(seal, packRoot, manifest, acceptProvenance, requiredAssets);
+  const sealTarget = seal?.targetKey ? seal : undefined;
+  let identityChecked = false;
+  let currentIdentity: string | null = null;
+  let currentBootId: string | null = null;
+  const checkCurrentIdentity = async (): Promise<string | null> => {
+    if (identityChecked) return currentIdentity;
+    identityChecked = true;
+    // A cheap stat walk, well under the full re-hash's 30 s budget.
+    const current = await runner.execute({
+      command: providerNodeCommand,
+      args: ["-e", `${PROVIDER_PACK_IDENTITY_FUNCTION};process.stdout.write('\\npaperclip-pack-identity='+packIdentity(process.argv[1])+'\\npaperclip-pack-boot='+packBootId()+'\\n')`, packRoot],
+      cwd, bypassSession: true, timeoutMs: 30_000,
+    }).catch(() => null);
+    if (current && current.exitCode === 0 && !current.timedOut) {
+      currentIdentity = reportedIdentity(current.stdout);
+      currentBootId = reportedBootId(current.stdout);
+    }
+    return currentIdentity;
+  };
   const sealed = sealKey ? sealedPacks.get(sealKey) : undefined;
   if (sealKey && sealed) {
     // Any failure or difference falls through to the full verification.
-    const current = await runner.execute({
-      command: providerNodeCommand,
-      args: ["-e", `${PROVIDER_PACK_IDENTITY_FUNCTION};process.stdout.write('\\npaperclip-pack-identity='+packIdentity(process.argv[1])+'\\n')`, packRoot],
-      cwd, bypassSession: true, timeoutMs: 30_000,
-    }).catch(() => null);
-    if (current && current.exitCode === 0 && !current.timedOut && reportedIdentity(current.stdout) === sealed.identity) {
+    if (await checkCurrentIdentity() === sealed.identity) {
       return structuredClone(sealed.manifest) as T;
     }
     sealedPacks.delete(sealKey);
+  }
+  if (sealKey && sealTarget?.db && sealTarget.companyId) {
+    // Memory miss (for example after a controller host change): ask the persisted
+    // seal for the same box, boot, root, expected digest and scope. Reuse only
+    // when the cheap stat walk reports the exact sealed identity.
+    const identity = await checkCurrentIdentity();
+    const key = identity ? persistedSealKey(sealTarget, packRoot, manifest, acceptProvenance, requiredAssets, currentBootId) : null;
+    const persisted = identity ? await readPersistedSeal(sealTarget, key, identity) : null;
+    if (persisted) {
+      if (sealedPacks.size >= MAX_SEALED_PACKS) sealedPacks.delete(sealedPacks.keys().next().value!);
+      sealedPacks.set(sealKey, persisted);
+      return structuredClone(persisted.manifest) as T;
+    }
   }
   const expected = Buffer.from(
     canonicalProviderPackJson(manifest),
@@ -134,7 +244,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     "for(const [pkg,version] of Object.entries(expectedPackages))if(!(piOnly&&version===undefined)&&packageVersion(pkg)!==version)fail('package_version:'+pkg,pkg+' version mismatch')",
     "if(provenance)process.stdout.write('\\npaperclip-pack-manifest='+Buffer.from(canonical(manifest)).toString('base64')+'\\n')",
     // Seal only when no entry changed while it was being hashed.
-    ...(sealKey ? ["let identityAfter=null;try{identityAfter=packIdentity(root)}catch{}if(identityBefore&&identityBefore===identityAfter)process.stdout.write('\\npaperclip-pack-identity='+identityAfter+'\\n')"] : []),
+    ...(sealKey ? ["let identityAfter=null;try{identityAfter=packIdentity(root)}catch{}if(identityBefore&&identityBefore===identityAfter)process.stdout.write('\\npaperclip-pack-identity='+identityAfter+'\\npaperclip-pack-boot='+packBootId()+'\\n')"] : []),
   ].join(";");
   const verifyArgs = requiredAssets !== null
     ? ["-e", verifyScript, packRoot, expected, acceptProvenance ? "provenance" : "", JSON.stringify(requiredAssets)]
@@ -147,8 +257,22 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     timeoutMs: 30_000,
   }), "provider pack verification"));
   const selected = acceptProvenance ? sameContentManifest(manifest, verified.stdout) : manifest;
+  const rememberSeal = async () => {
+    const identity = sealKey ? reportedIdentity(verified.stdout) : null;
+    if (!sealKey || !identity) return;
+    const record = { identity, manifest: structuredClone(selected) };
+    if (sealedPacks.size >= MAX_SEALED_PACKS) sealedPacks.delete(sealedPacks.keys().next().value!);
+    sealedPacks.set(sealKey, record);
+    if (sealTarget?.db && sealTarget.companyId) {
+      const key = persistedSealKey(sealTarget, packRoot, manifest, acceptProvenance, requiredAssets, reportedBootId(verified.stdout));
+      await writePersistedSeal(sealTarget, key, record);
+    }
+  };
   // A pi_rpc-only pack (Smarty seam) has no OpenCode to start.
-  if (piRpcOnlyPackPayload(manifest.payload)) return structuredClone(selected);
+  if (piRpcOnlyPackPayload(manifest.payload)) {
+    await rememberSeal();
+    return structuredClone(selected);
+  }
   const opencodeCommand = posix.join(
     packRoot,
     manifest.payload.artifacts.opencodeCommand.path,
@@ -165,11 +289,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
   ) {
     throw providerPackIncompatible("opencode_version", "OpenCode version mismatch");
   }
-  const identity = sealKey ? reportedIdentity(verified.stdout) : null;
-  if (sealKey && identity) {
-    if (sealedPacks.size >= MAX_SEALED_PACKS) sealedPacks.delete(sealedPacks.keys().next().value!);
-    sealedPacks.set(sealKey, { identity, manifest: structuredClone(selected) });
-  }
+  await rememberSeal();
   return structuredClone(selected);
 }
 
