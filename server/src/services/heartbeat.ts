@@ -381,6 +381,7 @@ import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { StaleExecutionContinuationError } from "./execution-continuation.js";
 import { automaticCrashResume } from "./native-runtime/native-terminal-hold.js";
+import { codexDecision, configuredForCodex } from "./native-runtime/codex-resume-decision.fork.js";
 import { handOffChangedCrashProvider } from "./native-interruption-continuation.js";
 import { deferUndeliveredCommentsOfStaleRun } from "./heartbeat/stale-comment-continuation.js";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
@@ -2522,6 +2523,9 @@ export function heartbeatService(
       // The claimed adapter identity is immutable recovery evidence. Do not
       // execute a newly selected adapter under a previous adapter's claim.
       const selectedAdapter = claimedAdapterType(run);
+      // Fork: the automatic Codex receipt never authorizes a direct adapter or a switched provider.
+      const codexResume = codexDecision(run);
+      if (codexResume && !configuredForCodex(agent)) throw new StaleExecutionContinuationError("continuation_provider_changed");
       // A direct adapter never enters native selection. Reject a changed provider
       // before either path can prepare work or publish a different session.
       if (dispatchIssueId && run.contextSnapshot?.requireSameSession === true && run.runtimeMode !== "native" &&
@@ -2720,7 +2724,7 @@ export function heartbeatService(
       const automaticCrash = automaticCrashResume(context);
       const saved = savedDecision(run);
       const dependency = saved?.kind === "dependency" ? saved : null;
-      const savedCheckout = saved && (dependency || (!dependencyResponse && saved.kind === "answer") ||
+      const savedCheckout = saved && (codexResume || dependency || (!dependencyResponse && saved.kind === "answer") ||
         (saved.kind === "comment" && issueContext && shouldAutoCheckoutIssueForWake({ contextSnapshot: context,
           issueStatus: issueContext.status, issueAssigneeAgentId: issueContext.assigneeAgentId,
           issueExecutionState: issueContext.executionState, isDependencyReady: issueDependencyReadiness?.isDependencyReady ?? true,
@@ -4364,8 +4368,8 @@ export function heartbeatService(
           workspaceId: persistedExecutionWorkspace?.id ?? null,
         });
         // Routing may also replace the configured provider during preparation.
-        if (context.requireSameSession === true && (nativeRuntimeResolution.kind !== "native" ||
-            nativeRuntimeResolution.profile.backend !== "pi_rpc")) {
+        if ((context.requireSameSession === true || codexResume) && (nativeRuntimeResolution.kind !== "native" ||
+            nativeRuntimeResolution.profile.backend !== (codexResume ? "codex_app_server" : "pi_rpc"))) {
           throw new StaleExecutionContinuationError("continuation_provider_changed");
         }
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"

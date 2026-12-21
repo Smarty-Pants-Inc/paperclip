@@ -940,7 +940,9 @@ export class CodexAppServerDriver implements HarnessDriver {
       // None of them is proof that the saved session is bad, so all take the
       // road that keeps it. Without this class a timeout was unclassified and
       // the runtime replaced the conversation at once.
-      const startFailure = classified || resumeStateUnavailable ? null : providerStartFailure(providerFailure, error);
+      // Fork: other drivers share this facade. Only Codex can attest a Codex resume timeout.
+      const startFailure = classified || resumeStateUnavailable ? null
+        : providerStartFailure(providerFailure, error, this.#options.driverIdentity?.kind ?? DRIVER_KIND);
       const failureClass = classified ?? (resumeStateUnavailable ? PROVIDER_STATE_INCOMPATIBLE
         : startFailure ? PROVIDER_PROCESS_CRASHED : undefined);
       const providerFailedStage = (providerFailure ? providerStartupFailedStage(error) : null) ?? startFailure?.failedStage ?? null;

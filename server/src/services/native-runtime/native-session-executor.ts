@@ -9,6 +9,8 @@ import { isAntigravitySwarmExecution } from "../antigravity-swarm.js";
 import { settleStartupStop } from "../person-stop-before-turn.js";
 import { applyNativeAcceptedOutcome, nativeRetainsWarmSession, readNativeAcceptedOutcome, type NativeAcceptedOutcome } from "./native-accepted-outcome.js";
 import { settleReattachRun } from "../heartbeat/run-admission.js";
+import { persistFreshSessionSelection } from "../heartbeat/session-continuity.js";
+import { codexResumeTimedOut, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { remoteRecoveryLeaseMismatch } from "./remote-recovery-lease-mismatch.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { postgresErrorCode, retryTransientLockContention } from "../transient-lock-contention.js";
@@ -115,7 +117,7 @@ import {
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
-import { savedRunCurrent } from "../saved-receipt-authority.js";
+import { savedDecision, savedRunCurrent } from "../saved-receipt-authority.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
@@ -12251,12 +12253,14 @@ export function nativeSessionRecoveryProjection(input: {
   agentId: string;
   /** Only a first crash with a saved Pi checkpoint can be continued. */
   sessionKeptOnContinuation?: boolean;
+  // Fork: system-owned until the interrupted run's ordinary continuation is delivered.
+  codexResumeTimeout?: boolean;
 }) {
   const exhausted = input.phase === "terminal_failure";
   // Only the saved Pi session continues without blocking. An ambiguous interruption
   // still blocks the task while the system recovers its saved work.
   const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true;
-  const terminalOwner = systemContinues || isAmbiguousNativeInterruption(input.failureCode, input.recoveryMode)
+  const terminalOwner = systemContinues || input.codexResumeTimeout || isAmbiguousNativeInterruption(input.failureCode, input.recoveryMode)
     ? "system" as const : "board" as const;
   return {
     exhausted,
@@ -12904,6 +12908,49 @@ export function nativeProviderCrashesOnSandbox(
     crashes += 1;
   }
   return crashes;
+}
+
+// Fork: count a repeat only from the immediately preceding committed attempt
+// on the same Codex thread. A different start failure does not spend the keep.
+export async function applyProviderCrashHistory(
+  db: Db, execution: NativeExecutionInput, snapshot: PersistedNativeSession, providerLeaseId: string | null,
+  failure: Awaited<ReturnType<NonNullable<NativeSessionBackend["recoverSession"]>>>,
+) {
+  if (failure.recovered || failure.failureClass !== "provider_process_crashed") return failure;
+  const { companyId, agentId, issueId, runId } = execution.binding;
+  const timeout = execution.provider.kind === "codex" && failure.providerStartFailureKind === "timeout"
+    && failure.providerFailedStage === "thread_open";
+  const allowed = (timeout || !providerLeaseId) ? 1 : NATIVE_PROVIDER_CRASHES_AFTER_STOP_BEFORE_REPLACEMENT;
+  const earlier = await db.select({ id: heartbeatRuns.id, errorCode: heartbeatRuns.errorCode,
+    providerLeaseId: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerCrash,providerLeaseId}'`,
+    kind: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerCrash,kind}'`,
+    status: heartbeatRuns.status, crash: sql<unknown>`${heartbeatRuns.resultJson}->'providerCrash'`,
+    thread: sql<string>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,sessionId}'`,
+    provider: sql<string>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}'`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.nativeSessionId, snapshot.identity.sessionId), sql`${heartbeatRuns.id} <> ${runId}`,
+    timeout ? and(eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (select current_run.created_at, current_run.id from heartbeat_runs current_run
+        where current_run.company_id = ${companyId} and current_run.id = ${runId})`) : undefined,
+  )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(allowed);
+  const previous = earlier[0];
+  const priorTimeout = timeout && previous?.status === "failed" && !!snapshot.sessionId && !!snapshot.providerSessionId
+    && previous.thread === snapshot.sessionId && previous.provider === snapshot.providerSessionId
+    && codexResumeTimedOut({ errorCode: previous.errorCode, resultJson: { providerCrash: previous.crash } })
+    && await readProviderAttemptOutcome(db, { runId: previous.id, sinceSeq: 0 }) === "provider_not_started";
+  const crashesBefore = timeout ? Number(priorTimeout) : nativeProviderCrashesOnSandbox(earlier, providerLeaseId);
+  const repeated = crashesBefore >= allowed && (timeout
+    ? snapshot.providerRecoveryPolicy === "allow_replacement_after_resume_failure"
+    : snapshot.providerRecoveryPolicy !== "same_session_only");
+  logger.warn({ runId, nativeSessionId: snapshot.identity.sessionId, providerLeaseId,
+    providerFailureCode: failure.providerFailure?.providerCode ?? null, providerFailedStage: failure.providerFailedStage ?? null,
+    providerStartFailureKind: failure.providerStartFailureKind ?? "signal", crashesBefore, repeated,
+    kindsBefore: earlier.slice(0, crashesBefore).map(run => run.kind ?? "signal") },
+    timeout ? repeated ? "Codex resume timed out again on this thread; replacement allowed"
+      : "Codex resume timed out; saved session kept"
+    : repeated ? "provider failed to start again on this saved session in the same sandbox; replacement allowed"
+      : "provider failed to start on resume; saved session kept, sandbox will be stopped and kept");
+  return repeated ? { ...failure, repeatedProviderCrash: true as const } : failure;
 }
 
 const NATIVE_PROVIDER_SIDE_EFFECT_PENDING_ACTION =
@@ -15534,6 +15581,7 @@ async function executePaperclipNativeSessionAttempt(
   let scheduledResumeContinuation = false;
   let requireSameSession = false;
   let keptCrash: KeptPiCrash | null = null;
+  let automaticCodexResume = false;
   let crashResumeOpened = false;
   const startupContextBeforeClaim = nativeSessionStartups.get(input.execution.binding.runId)?.executionContext;
   try {
@@ -15584,6 +15632,7 @@ async function executePaperclipNativeSessionAttempt(
             .select({
               retryOfRunId: heartbeatRuns.retryOfRunId,
               requireSameSession: sql<boolean>`coalesce(${heartbeatRuns.contextSnapshot}->'requireSameSession' = 'true'::jsonb, false)`,
+              codexResume: sql<boolean>`${heartbeatRuns.contextSnapshot}#>>'{codexResumeDecision,wakeId}' = ${heartbeatRuns.wakeupRequestId}::text`,
               scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
               agentId: heartbeatRuns.agentId,
               companyId: heartbeatRuns.companyId,
@@ -15608,6 +15657,7 @@ async function executePaperclipNativeSessionAttempt(
             throw new Error("native_execution_binding_changed");
           }
           requireSameSession = boundRun.requireSameSession === true;
+          automaticCodexResume = boundRun.codexResume === true && !boundRun.resultJson?.firstTurnDispatchCommitted;
           // A cancellation can win after heartbeat dispatch admission but
           // before this claim. Never revive a terminal run or a settled startup.
           const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
@@ -17848,6 +17898,8 @@ async function executePaperclipNativeSessionAttempt(
                 if (run?.status === "running" && beforeCapTurn(run) &&
                     await capStart(tx as unknown as Db, run, "check", capPublications) !== "quiet") return null;
                 if (run && (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx as unknown as Db, run, "dispatch"))) {
+                  if (automaticCodexResume) throw new NativeCheckpointResumeRefusedError("codex_resume_refused",
+                    "The task or the saved Codex conversation changed before the resumed turn could start.");
                   if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
@@ -17887,6 +17939,17 @@ async function executePaperclipNativeSessionAttempt(
               issueId: input.execution.binding.issueId,
             }),
             onSessionAdmission: async () => {
+              if (automaticCodexResume) {
+                // Fork: backend setup can outlast Reset Sessions or a board edit.
+                // Recheck under the task lock, including a retained Runner. No I/O under it.
+                const binding = input.execution.binding;
+                const allowed = await input.db.transaction(async tx => {
+                  const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+                    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running")));
+                  return current && savedDecision(current)?.kind === "codex" && await savedRunCurrent(tx as unknown as Db, current, "dispatch");
+                });
+                if (!allowed) throw new NativeCheckpointResumeRefusedError("codex_resume_refused", "The saved Codex conversation changed before Runner launch.");
+              }
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // A new Runner receives the consumed environment now, not at the gate: re-admit it first.
               else await input.admitFreshRunnerLaunch?.();
@@ -18089,6 +18152,18 @@ async function executePaperclipNativeSessionAttempt(
               );
             },
             onContinuityBreak: async (continuity) => {
+              // Fork: preparation selected a checkpoint. Only runtime knows it
+              // was replaced. Never copy provider diagnostics into the thread.
+              const nativeSessionId = nativeSessionKey(input.execution);
+              await persistFreshSessionSelection(input.db, { ...input.execution.binding, nativeSessionId, continuity: {
+                freshWithPriorConversation: true, previousNativeSessionId: nativeSessionId,
+                previousProviderSessionId: continuity.previousProviderSessionId,
+                reason: continuity.replacementCause === "repeated_codex_timeout"
+                  ? "Codex did not answer two consecutive attempts to resume the saved conversation."
+                  : continuity.replacementCause === "state_unavailable"
+                    ? "The saved provider state was unavailable when the conversation resumed."
+                    : "The provider could not resume the saved conversation.",
+              } });
               const atMs = Date.now();
               await trace.record({
                 name: "provider.session.continuity_break",
@@ -18875,11 +18950,22 @@ async function executePaperclipNativeSessionAttempt(
         && error.providerCode === "notification_transport_failed"
         && error.transportCode === NATIVE_ADOPTED_RUNNER_EXITED_CODE
         ? input.restartRecovery.process : null;
-      const classifiedSourceFailureCode = adopted ? "native_runner_process_exited" : initialSourceFailureCode;
+      // Fork: an authenticated Codex resume timeout has no turn to replay.
+      // End this run and route its successor through ordinary interruption
+      // recovery, not the Pi-only same-session crash authority.
+      const codexTimeout = initialSourceFailureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.execution.provider.kind === "codex"
+        && !requireSameSession && !input.sessionCompaction && !input.sessionGoalControl && !input.resumeSessionGoalHeartbeat
+        && error instanceof NativeProviderProcessCrashedError && error.providerCrash?.kind === "timeout"
+        && error.providerCrash.failedStage === "thread_open" && !recoveryEvidence.providerEventsExist
+        && recoveryEvidence.checkpointExists && recoveryEvidence.providerSessionEstablished
+        && await readProviderAttemptOutcome(input.db, { runId: input.execution.binding.runId, sinceSeq: 0 }) === "provider_not_started";
+      const codexRetryAction = "Codex did not answer in time. Paperclip will retry the saved conversation.";
+      const classifiedSourceFailureCode = codexTimeout ? "native_session_interrupted"
+        : adopted ? "native_runner_process_exited" : initialSourceFailureCode;
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
         && input.restartRecovery?.kind === "reattach_remote_runner"
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);
-      const disposition = configurationTurnTimedOut
+      const disposition = configurationTurnTimedOut || codexTimeout
         ? { phase: "terminal_failure" as const, failureCode: "native_session_interrupted" as const, nextAttemptAt: null }
         : nativeUnansweredRunnerReplacementDisposition(nativeSessionFailureDisposition(
         attempt,
@@ -18934,7 +19020,8 @@ async function executePaperclipNativeSessionAttempt(
       const providerFailedStage = providerFailure || recoveryProviderFailure ? providerStartupFailedStage(error) : null;
       // The sandbox the provider process crashed in, the signal and the stage: the next crash on this session counts against it.
       const providerCrash = error instanceof NativeProviderProcessCrashedError && error.providerCrash
-        ? { ...error.providerCrash, providerLeaseId: error.providerCrash.providerLeaseId ?? sandboxProviderLeaseId(input.runnerExecutionTarget) } : null;
+        ? { ...error.providerCrash, ...(codexTimeout ? { provider: "codex" } : {}),
+          providerLeaseId: error.providerCrash.providerLeaseId ?? sandboxProviderLeaseId(input.runnerExecutionTarget) } : null;
       // The run's message says only "Provider request failed": the server log names the typed refusal.
       const providerRefusal = nativeProviderRefusalEvidence({ providerFailure: providerFailure ?? recoveryProviderFailure, providerFailedStage });
       const startupFailureSignature = recoveryEvidence.recoveryMode === "bootstrap_retry" || remoteStartupRejection
@@ -19131,6 +19218,7 @@ async function executePaperclipNativeSessionAttempt(
         const recoveryProjection = nativeSessionRecoveryProjection({
           phase, failureCode, recoveryMode: recoveryEvidence.recoveryMode,
           agentId: input.execution.binding.agentId, sessionKeptOnContinuation: crashSession !== null,
+          codexResumeTimeout: codexTimeout,
         });
         const { exhausted } = recoveryProjection;
         const unusedTerminal = !!recoveryEvidence.unclaimedBootstrap && phase === "terminal_failure"
@@ -19288,7 +19376,7 @@ async function executePaperclipNativeSessionAttempt(
               ...(providerLimit?.plan.resetAt ? { providerLimitResetAt: providerLimit.plan.resetAt.toISOString() } : {}),
               recoveryOwner: recoveryProjection.recoveryOwner,
               nextAction:
-                capExit ? CAP_START_MESSAGE : providerLimit
+                codexTimeout ? codexRetryAction : capExit ? CAP_START_MESSAGE : providerLimit
                   ? providerLimit.nextAction
                   : sourceFailureCode === "native_provider_output_without_result"
                   ? "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent."
@@ -19517,7 +19605,8 @@ async function executePaperclipNativeSessionAttempt(
             } } : {}),
           },
           nextAction:
-            providerLimit
+            codexTimeout ? codexRetryAction
+            : providerLimit
               ? providerLimit.nextAction
               : sourceFailureCode === "native_provider_output_without_result"
               ? "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent."
@@ -27674,34 +27763,15 @@ async function createRunnerdBackendWithinSessionClaim(
           : nativeProviderRefusalEvidence(result as { providerFailure?: unknown; providerFailedStage?: unknown });
         if (refusal) logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
           ...refusal.attributes }, "native session resume refused by provider");
-        // A provider crash keeps the saved session and stops the sandbox (the
-        // hook below). It is a repeat only when the runs just before this one
-        // on this same session ended with the same crash in this same sandbox:
-        // counted on the session's own run rows
-        // (heartbeat_runs_company_native_session_idx), never on a clock.
-        if (!result.recovered && result.failureClass === "provider_process_crashed") {
+        // Fork: count failures on the session's own rows (heartbeat_runs_company_native_session_idx),
+        // never on a clock. A Codex timeout cannot override a pending attachment or a failed state read.
+        const codexTimeout = !result.recovered && input.execution.provider.kind === "codex" &&
+          result.providerStartFailureKind === "timeout" && result.providerFailedStage === "thread_open";
+        if (!result.recovered && result.failureClass === "provider_process_crashed" &&
+            !(codexTimeout && (transientResumeProviderStateReadFailure || unsentAttachPending()))) {
           const providerLeaseId = sandboxProviderLeaseId(input.runnerExecutionTarget);
-          const allowed = providerLeaseId ? NATIVE_PROVIDER_CRASHES_AFTER_STOP_BEFORE_REPLACEMENT : 1;
-          const earlier = await input.db.select({ errorCode: heartbeatRuns.errorCode,
-            providerLeaseId: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerCrash,providerLeaseId}'`,
-            kind: sql<string | null>`${heartbeatRuns.resultJson}#>>'{providerCrash,kind}'`,
-          }).from(heartbeatRuns).where(and(
-            eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-            eq(heartbeatRuns.nativeSessionId, snapshot.identity.sessionId),
-            sql`${heartbeatRuns.id} <> ${input.execution.binding.runId}`,
-          )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(allowed);
-          const crashesBefore = nativeProviderCrashesOnSandbox(earlier, providerLeaseId);
-          // A kept session has no replacement budget, including on a host without a sandbox lease.
-          const repeated = crashesBefore >= allowed && snapshot.providerRecoveryPolicy !== "same_session_only";
-          logger.warn({ runId: input.execution.binding.runId, nativeSessionId: snapshot.identity.sessionId,
-            providerLeaseId, providerFailureCode: result.providerFailure?.providerCode ?? null,
-            providerFailedStage: result.providerFailedStage ?? null,
-            // This failure's kind, and the kinds of the counted ones before it (a row written before kinds existed was a signal).
-            providerStartFailureKind: result.providerStartFailureKind ?? "signal",
-            kindsBefore: earlier.slice(0, crashesBefore).map(run => run.kind ?? "signal"), crashesBefore, repeated },
-            repeated ? "provider failed to start again on this saved session in the same sandbox; replacement allowed"
-              : "provider failed to start on resume; saved session kept, sandbox will be stopped and kept");
-          if (repeated) return { ...result, repeatedProviderCrash: true as const };
+          const counted = await applyProviderCrashHistory(input.db, input.execution, snapshot, providerLeaseId, result);
+          if (counted.repeatedProviderCrash) return counted;
         }
         if (!result.recovered && transientResumeProviderStateReadFailure) {
           throw new Error(`native_session_recovery_failed: ${result.reason ?? "unknown"}`, { cause: transientResumeProviderStateReadFailure });

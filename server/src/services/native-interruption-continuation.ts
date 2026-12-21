@@ -10,6 +10,8 @@ import { issueService } from "./issues.js";
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
+import { codexDecision, codexResumeRefusal, codexTaskCurrent } from "./native-runtime/codex-resume-decision.fork.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { crashDecisionCurrent, isAmbiguousNativeInterruption, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
   systemHeldNativeTerminalHoldCondition, systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
 
@@ -47,27 +49,35 @@ export async function handOffProviderCrash(tx: Db, candidate: typeof issueRecove
 
 /** A delivered keep has consumed its one attempt. If the adapter changed, return
  * its own watchdog to the board, never another run's or a later task decision's. */
-export async function handOffChangedCrashProvider(db: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+export async function handOffChangedCrashProvider(db: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string,
+  cancelledAtGate = false) {
   const { companyId, agentId, retryOfRunId } = run;
   if (!retryOfRunId) return;
+  const codex = codexDecision(run);
   await db.transaction(async tx => {
     const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
-    if (!task || task.assigneeAgentId !== agentId || task.assigneeUserId || task.executionRunId !== run.id
-      || (task.checkoutRunId && task.checkoutRunId !== run.id)) return;
+    if (!task || task.assigneeAgentId !== agentId || task.assigneeUserId ||
+        (task.executionRunId !== run.id && (!cancelledAtGate || task.executionRunId !== null)) ||
+        (task.checkoutRunId && task.checkoutRunId !== run.id)) return;
+    // Fork: cancellation can win before checkout. A changed task belongs to
+    // the board already. Only a lost session or provider needs a new hold.
+    const reason = cancelledAtGate && codex
+      ? await codexResumeRefusal(tx as unknown as Db, { companyId, issueId, agentId }, codex) : "provider_changed";
+    if (!reason || (cancelledAtGate && !codex)) return;
     const [current] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, run.id),
-      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, "running"),
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.status, cancelledAtGate ? "cancelled" : "running"),
       eq(heartbeatRuns.retryOfRunId, retryOfRunId))).for("update");
     if (!current || await hasNewerIssueRun(tx as unknown as Db, { companyId, issueId, runId: run.id })) return;
     const [action] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.returnOwnerAgentId, agentId),
-      eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
+      eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.cause, codex ? "native_session_interrupted" : NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
       eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.status, "resolved"),
       sql`${issueRecoveryActions.id}::text = ${run.contextSnapshot?.recoveryActionId}`,
       sql`${issueRecoveryActions.evidence}->>'runId' = ${retryOfRunId}`,
       sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${run.id}`,
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'delivered'`)).for("update");
-    if (!action || !crashDecisionCurrent(task, action.evidence)) return;
-    await blockForProviderCrash(tx as unknown as Db, task, action, retryOfRunId, "provider_changed", new Date());
+    if (!action || !(codex ? codexTaskCurrent(task, codex, task.checkoutRunId === run.id) : crashDecisionCurrent(task, action.evidence))) return;
+    await blockForProviderCrash(tx as unknown as Db, task, action, retryOfRunId, reason, new Date());
   });
 }
 
@@ -77,14 +87,18 @@ export async function blockForProviderCrash(tx: Db, task: Pick<typeof issues.$in
   const { companyId, id: issueId } = task;
   const blocked = await issueService(tx).update(issueId, { status: "blocked" }, tx);
   if (blocked?.status !== "blocked") throw new Error("provider_crash_block_not_recorded");
+  // Fork: a revoked Codex resume is not another system-owned interruption.
+  const codex = action.cause === "native_session_interrupted";
   await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
+    ...(codex ? { cause: NATIVE_CHECKPOINT_RESUME_REFUSED } : {}),
     ...(reason === "provider_changed" || reason === "session_changed" ? {
       status: "active", outcome: null, resolvedAt: null, resolutionNote: null,
       nextAction: reason === "session_changed"
         ? "The saved conversation changed or was reset. Review the task before retrying."
+        : codex ? "The provider or saved Codex conversation changed. Review the task before retrying."
         : "The agent's provider changed. Restore the Pi provider before retrying the saved conversation." } : {}),
     evidence: { ...action.evidence, nativeFailureBlock: { runId, statusVersion: blocked.statusVersion },
-      ...(reason === "session_changed" ? { continuationDelivery: "invalidated", continuationInvalidatedReason: reason } : {}) },
+      ...(codex || reason === "session_changed" ? { continuationDelivery: "invalidated", continuationInvalidatedReason: reason } : {}) },
   }).where(eq(issueRecoveryActions.id, action.id));
   await logActivityAfterCommit(tx, { companyId, actorType: "system", actorId: "execution-recovery",
     action: "issue.updated", entityType: "issue", entityId: issueId, runId,
