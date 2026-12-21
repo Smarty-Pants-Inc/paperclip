@@ -24,6 +24,7 @@ import { failSystemRecovery, readStopProofRecovery, readSystemRecovery, reserveS
   STOP_PROOF_MAX_REARMS, SYSTEM_RECOVERY_MAX_RETRIES } from "../services/system-recovery-state.js";
 import { rearmExhaustedStopProof } from "../services/workspace-recovery-stop-proof.js";
 import { retainedWorkspaceCandidates } from "../services/workspace-recovery.js";
+import { adoptHistoricalWorkspaceRecoveries } from "../services/workspace-recovery-backfill.js";
 import { continueHeldExecutions, recordFreshContinuationCheck, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
@@ -402,6 +403,57 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     expect((hold.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeLessThan(Date.now());
     await checkSave(f, !overdue);
   });
+
+  it.each(["scheduled", "running", "awaiting_evidence", "exhausted", "not adopted", "overdue", "complete"])(
+    "checks a continuation hold's own file save alongside a spent save: %s", async phase => {
+      const f = await fileRecovery("none", phase === "overdue"
+        ? { finishedAt: Date.now() - SAVED_WORK_RECOVERY_START_BOUND_MS - 60_000 } : {});
+      const { companyId, issueId, runId } = f;
+      const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const action = await issueRecoveryActionService(h.db).upsertSourceScoped({
+        companyId, sourceIssueId: issueId, returnOwnerAgentId: run.agentId, kind: "active_run_watchdog", ownerType: "system",
+        cause: NATIVE_TERMINAL_HOLD_CAUSE, fingerprint: `native-continuation:${runId}`,
+        evidence: { runId, originalFailureCode: run.errorCode }, nextAction: "The run stopped before it finished.",
+        maxAttempts: 3, wakePolicy: null, supersedeOnIdentityChange: true,
+      });
+      const [lease] = await h.db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
+        provider: "daytona", providerLeaseId: randomUUID(), status: "active", leasePolicy: "retain_on_failure",
+        metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } }).returning();
+      // Backfill can adopt this existing incident before the separate file writer lands.
+      // Never rely on the order in which two rows for the same run are scanned.
+      if (phase !== "not adopted") await adoptHistoricalWorkspaceRecoveries(h.db);
+      const read = async (id: string) => (await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)))[0]!;
+      const continuation = await read(action.id);
+      expect(continuation).toMatchObject({ status: "active", ownerType: "system", cause: NATIVE_TERMINAL_HOLD_CAUSE });
+      if (phase === "not adopted") expect(continuation.evidence).not.toHaveProperty("systemRecovery");
+      else expect(continuation.evidence).toMatchObject({ systemRecovery: { state: "scheduled", sourceRunId: runId },
+        historicalWorkspaceSource: { runId, leaseIds: [lease.id] } });
+      await recordRequiredWorkspaceRestoreFailure(h.db, run, { workspaceRestoreFailure: "restore_failed" }, lease, { ownedBySystem: true });
+      const [files] = await h.db.select().from(issueRecoveryActions).where(and(holdScope(f),
+        eq(issueRecoveryActions.fingerprint, `native-workspace:${runId}`)));
+      async function advance(id: string, target: "running" | "awaiting_evidence" | "exhausted" | "complete") {
+        const source = { companyId, issueId, runId, actionId: id };
+        const scheduled = readSystemRecovery((await read(id)).evidence)!;
+        const running = reserveSystemRecoveryAttempt(scheduled)!;
+        expect(await updateSystemRecovery(h.db, source, scheduled, running)).toBe(true);
+        if (target === "running") return;
+        const next = target === "complete" ? { ...running, revision: running.revision + 1, state: "complete" as const }
+          : failSystemRecovery(running, target === "exhausted"
+            ? new SystemRecoveryFailure("allocation_ownership_ambiguous", "service_required")
+            : new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"));
+        expect(next.state).toBe(target);
+        expect(await updateSystemRecovery(h.db, source, running, next)).toBe(true);
+      }
+      await advance(files.id, "exhausted");
+      expect(await read(files.id)).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "board" });
+      if (phase === "running" || phase === "awaiting_evidence" || phase === "exhausted" || phase === "complete") await advance(action.id, phase);
+      if (phase === "exhausted") {
+        expect(await cards(companyId)).toMatchObject([{ sourceKind: "recovery_action", subject: { id: action.id } }]);
+        return;
+      }
+      // An unadopted terminal hold is still the disposition worker's own work.
+      await checkSave(f, phase !== "overdue" && phase !== "complete");
+    });
 
   it.each(["scheduled", "running", "awaiting evidence", "complete", "different run"])(
     "an adopted active export covers only its own pending save: %s", async phase => {
