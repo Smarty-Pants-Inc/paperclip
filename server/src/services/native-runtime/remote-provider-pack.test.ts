@@ -152,7 +152,7 @@ describe("remote provider pack reuse", () => {
       stageAndVerify: async () => {},
     })).resolves.toBe("uploaded");
     expect(annotate).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      stateSource: "uploaded", reason: "cached_packs_unverified", check: "manifest_mismatch:runnerSourceRevision" }));
+      stateSource: "uploaded", reason: "cached_packs_unverified", check: "manifest_mismatch" }));
     annotate.mockClear();
     await prepareVerifiedRemoteProviderPack({ trace, verifyStaged: async () => { throw new Error("missing"); },
       usePreinstalled: async () => false, stageAndVerify: async () => {} });
