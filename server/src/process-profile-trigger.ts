@@ -1,5 +1,6 @@
 import { Session } from "node:inspector/promises";
-import { link, lstat, open, readdir, readFile, realpath, statfs, unlink } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { type FileHandle, link, lstat, open, readdir, realpath, statfs, unlink } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { PerformanceObserver, constants, performance } from "node:perf_hooks";
 import { getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
@@ -16,7 +17,8 @@ import { resolvePaperclipHomeDir } from "./home-paths.js";
 // every instance's data and agent workspaces). Any other directory is refused
 // once, in the log, and nothing runs. The request file must be a regular file of
 // this user with no group or other write access, at most 1 KiB; the same file is
-// read again only after it changes.
+// read again only after it changes. The trigger reads no file whole: it reads the
+// request and any reservation up to 1 KiB, never through a link or from a pipe.
 //
 // The directory's budget, PROCESS_PROFILE_DIR_MAX_BYTES, holds across all the
 // server's processes with no lock. Before a capture a process writes its own
@@ -27,11 +29,20 @@ import { resolvePaperclipHomeDir } from "./home-paths.js";
 // capture. Of any two processes, at least one counts the other's reservation, so
 // together they never pass the budget; two racing near the limit may both refuse.
 // A capture's files are written only if both fit its reservation, and the
-// reservation is removed after both are published. A reservation from a process
-// that was killed expires PROCESS_PROFILE_RESERVATION_GRACE_MS after its capture
-// would have ended: from then on it is neither counted nor kept. Partial files
-// left by a killed capture still count, because they use the disk; the operator
-// removes them. The disk must also keep PROCESS_PROFILE_MIN_FREE_BYTES free.
+// reservation is removed after both are published. The disk must also keep
+// PROCESS_PROFILE_MIN_FREE_BYTES free.
+//
+// The trigger removes only what it created in the same capture: its own
+// reservation and its own .partial files, each only while it is still the file
+// it created. It removes, replaces and changes no other file in the directory.
+// A file is a live reservation only if its content says so: the record
+// paperclip.process-profile-reservation.v1, with an expiry in the future and no
+// later than a capture asked now could have. Its name and its time do not decide
+// it. Every other file with one of the trigger's names counts by its own size and
+// is not touched. A reservation from a process that was killed is counted until it
+// expires, PROCESS_PROFILE_RESERVATION_GRACE_MS after its capture would have
+// ended; from then on it counts by its own size and stays in the directory, as
+// the .partial file the killed capture left does, until the operator removes it.
 //
 // Every ten
 // seconds each server process checks for `<dir>/request`, a JSON file such as
@@ -61,7 +72,37 @@ export const PROCESS_PROFILE_CAPTURE_RESERVE_BYTES = 48 * 1024 * 1024;
 export const PROCESS_PROFILE_RESERVATION_GRACE_MS = 5 * 60_000;
 export const PROCESS_PROFILE_MIN_FREE_BYTES = 1024 * 1024 * 1024;
 const REQUEST_MAX_BYTES = 1024;
+const RESERVATION_SCHEMA = "paperclip.process-profile-reservation.v1";
+const RESERVATION_MAX_MS = PROCESS_PROFILE_MAX_SECONDS * 1000 + PROCESS_PROFILE_RESERVATION_GRACE_MS;
 const OUTPUT_RE = /^([a-z0-9][a-z0-9-]{0,47}-\d+)\.(cpuprofile|json|reserve)(?:\.partial)?$/;
+
+type FileIdentity = { dev: number; ino: number };
+const sameFile = (a: FileIdentity | null, b: FileIdentity | null) => !!a && !!b && a.dev === b.dev && a.ino === b.ino;
+
+/** Removes `path` only while it is still `own`, the file this capture created there.
+ * The caller holds that file open until then, so no other file can have its inode. */
+async function removeOwn(path: string, own: FileIdentity | null) {
+  if (own && sameFile(await lstat(path).catch(() => null), own)) await unlink(path).catch(() => undefined);
+}
+
+/** Up to `max` bytes of the regular file at `path`, opened without following a link
+ * and without waiting on a pipe; null if it is not a regular file, not `expected`
+ * (when given), or longer than `max`. It never reads more than `max` + 1 bytes. */
+async function readSmallFile(path: string, max: number, expected?: FileIdentity): Promise<string | null> {
+  const handle = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    const st = await handle.stat();
+    if (!st.isFile() || st.size > max || (expected && !sameFile(st, expected))) return null;
+    const buffer = Buffer.alloc(max + 1);
+    let length = 0;
+    while (length <= max) {
+      const { bytesRead } = await handle.read(buffer, length, max + 1 - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    return length > max ? null : buffer.subarray(0, length).toString("utf8");
+  } finally { await handle.close().catch(() => undefined); }
+}
 
 /** Why the directory may not be used, or null when it is the operator's own private directory. */
 export async function refuseProfileDir(dir: string, home = resolvePaperclipHomeDir()): Promise<string | null> {
@@ -79,16 +120,20 @@ export async function refuseProfileDir(dir: string, home = resolvePaperclipHomeD
   return null;
 }
 
-/** When a reservation stops counting: from its own record, or from its file's time if the record is unreadable. */
-async function reservationExpiry(path: string, mtimeMs: number): Promise<number> {
-  const fallback = mtimeMs + PROCESS_PROFILE_MAX_SECONDS * 1000 + PROCESS_PROFILE_RESERVATION_GRACE_MS;
+/** Whether the file at `path` is a live reservation of this profiler. Its content
+ * decides, read up to 1 KiB: the reservation record, with an expiry in the future
+ * and no later than a capture asked now could have. */
+async function isLiveReservation(path: string, now: number): Promise<boolean> {
   try {
-    const value = JSON.parse(await readFile(path, "utf8")) as { expiresAt?: unknown };
-    return typeof value.expiresAt === "number" && Number.isFinite(value.expiresAt) ? Math.min(value.expiresAt, fallback) : fallback;
-  } catch { return fallback; }
+    const value = JSON.parse(await readSmallFile(path, REQUEST_MAX_BYTES) ?? "") as { schema?: unknown; expiresAt?: unknown } | null;
+    return value?.schema === RESERVATION_SCHEMA && typeof value.expiresAt === "number"
+      && value.expiresAt > now && value.expiresAt <= now + RESERVATION_MAX_MS;
+  } catch { return false; }
 }
 
-/** Bytes this trigger holds in the directory: for each capture, the larger of its files and its live reservation. */
+/** Bytes this trigger holds in the directory: for each capture, the larger of its
+ * files and its live reservation. It reads only names, sizes and reservations, and
+ * removes nothing. */
 async function directoryUse(dir: string, now = Date.now()): Promise<number> {
   const captures = new Map<string, { files: number; reserved: number }>();
   for (const name of await readdir(dir)) {
@@ -99,10 +144,9 @@ async function directoryUse(dir: string, now = Date.now()): Promise<number> {
     const path = join(dir, name);
     const st = await lstat(path).catch(() => null);
     if (!st?.isFile()) continue;
-    if (match[2] !== "reserve" || name.endsWith(".partial")) { capture.files += st.size; continue; }
-    // An expired reservation belongs to a capture that cannot still be writing: drop it.
-    if (await reservationExpiry(path, st.mtimeMs) <= now) { await unlink(path).catch(() => undefined); continue; }
-    capture.reserved += PROCESS_PROFILE_CAPTURE_RESERVE_BYTES;
+    if (match[2] === "reserve" && !name.endsWith(".partial") && await isLiveReservation(path, now))
+      capture.reserved += PROCESS_PROFILE_CAPTURE_RESERVE_BYTES;
+    else capture.files += st.size;
   }
   let used = 0;
   for (const capture of captures.values()) used += Math.max(capture.files, capture.reserved);
@@ -127,10 +171,14 @@ export function parseProfileRequest(text: string): ProfileRequest | null {
   return { id, seconds };
 }
 
-/** Gives `<path>.partial` its final name. link, not rename: it refuses to
- * replace a file that is already there. The .partial name goes either way. */
-async function publish(path: string) {
-  try { await link(`${path}.partial`, path); } finally { await unlink(`${path}.partial`).catch(() => undefined); }
+/** Gives `<path>.partial`, while it is still `own`, its final name. link, not
+ * rename: it refuses to replace a file that is already there. The .partial name
+ * this capture made goes either way. */
+async function publish(path: string, own: FileIdentity) {
+  try {
+    if (!sameFile(await lstat(`${path}.partial`), own)) throw new Error("process_profile_partial_not_own");
+    await link(`${path}.partial`, path);
+  } finally { await removeOwn(`${path}.partial`, own); }
 }
 
 type GcTotals = Record<"major" | "minor" | "incremental" | "weakcb" | "other", { count: number; ms: number }>;
@@ -156,8 +204,9 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
   // Claim the profile's .partial name first: an unwritable directory or a name
   // already taken fails here, before any sampling.
   const profileFile = await open(`${base}.cpuprofile.partial`, "wx", 0o600);
+  let jsonFile: FileHandle | null = null;
   // Only the .partial files this capture made are removed if it stops early.
-  let profilePartial = true, jsonPartial = false;
+  let profilePartial: FileIdentity | null = null, jsonPartial: FileIdentity | null = null;
   const session = new Session();
   session.connect();
   const startedAt = new Date().toISOString();
@@ -165,6 +214,7 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
   const elu = performance.eventLoopUtilization();
   const t0 = performance.now();
   try {
+    profilePartial = await profileFile.stat();
     observer.observe({ entryTypes: ["gc"] });
     await session.post("Profiler.enable");
     await session.post("Profiler.setSamplingInterval", { interval: SAMPLING_INTERVAL_US });
@@ -193,22 +243,21 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
     if (Buffer.byteLength(profileText) + Buffer.byteLength(summaryText) > PROCESS_PROFILE_CAPTURE_RESERVE_BYTES)
       throw new Error("process_profile_larger_than_reservation");
     await profileFile.writeFile(profileText);
-    await profileFile.close();
-    profilePartial = false;
-    await publish(`${base}.cpuprofile`);
-    const jsonFile = await open(`${base}.json.partial`, "wx", 0o600);
-    jsonPartial = true;
-    try { await jsonFile.writeFile(summaryText); } finally { await jsonFile.close(); }
-    jsonPartial = false;
-    await publish(`${base}.json`);
+    await publish(`${base}.cpuprofile`, profilePartial);
+    jsonFile = await open(`${base}.json.partial`, "wx", 0o600);
+    jsonPartial = await jsonFile.stat();
+    await jsonFile.writeFile(summaryText);
+    await publish(`${base}.json`, jsonPartial);
     log("process profile written", { id: request.id, seconds: request.seconds, file: `${base}.cpuprofile` });
   } finally {
     observer.disconnect();
     await session.post("Profiler.disable").catch(() => undefined);
     session.disconnect();
+    // Each file is closed only after its .partial name is gone (see removeOwn).
+    await removeOwn(`${base}.cpuprofile.partial`, profilePartial);
+    await removeOwn(`${base}.json.partial`, jsonPartial);
     await profileFile.close().catch(() => undefined);
-    if (profilePartial) await unlink(`${base}.cpuprofile.partial`).catch(() => undefined);
-    if (jsonPartial) await unlink(`${base}.json.partial`).catch(() => undefined);
+    await jsonFile?.close().catch(() => undefined);
   }
 }
 
@@ -247,7 +296,10 @@ export function startProcessProfileTrigger(options: {
       const identity = [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(":");
       if (identity === seen) return;
       seen = identity;
-      const request = parseProfileRequest(await readFile(requestPath, "utf8"));
+      // Read up to 1 KiB of the file just checked, not of one put in its place since.
+      const text = await readSmallFile(requestPath, REQUEST_MAX_BYTES, st);
+      if (text === null) { options.log("process profile request refused", { reason: "request_file_not_trusted" }); return; }
+      const request = parseProfileRequest(text);
       if (!request) { options.log("process profile request refused", { reason: "invalid_request" }); return; }
       // At most one attempt for each id in this process, whether it works or not.
       if (answered.has(request.id)) return;
@@ -255,17 +307,21 @@ export function startProcessProfileTrigger(options: {
       // Reserve first, count second: see the note at the top of this file.
       const reservation = join(dir, `${request.id}-${process.pid}.reserve`);
       const reserved = await open(reservation, "wx", 0o600);
+      let ownReservation: FileIdentity | null = null;
       try {
-        try {
-          await reserved.writeFile(JSON.stringify({ schema: "paperclip.process-profile-reservation.v1", pid: process.pid,
-            bytes: PROCESS_PROFILE_CAPTURE_RESERVE_BYTES,
-            expiresAt: Date.now() + request.seconds * 1000 + PROCESS_PROFILE_RESERVATION_GRACE_MS }));
-        } finally { await reserved.close(); }
+        ownReservation = await reserved.stat();
+        await reserved.writeFile(JSON.stringify({ schema: RESERVATION_SCHEMA, pid: process.pid,
+          bytes: PROCESS_PROFILE_CAPTURE_RESERVE_BYTES,
+          expiresAt: Date.now() + request.seconds * 1000 + PROCESS_PROFILE_RESERVATION_GRACE_MS }));
         const refusal = await directoryUse(dir) > PROCESS_PROFILE_DIR_MAX_BYTES ? "directory_budget_full"
           : await freeDiskBytes(dir) < PROCESS_PROFILE_MIN_FREE_BYTES ? "disk_nearly_full" : null;
         if (refusal) { options.log("process profile request refused", { reason: refusal, id: request.id }); return; }
         await profileOnce(dir, request, options.log);
-      } finally { await unlink(reservation).catch(() => undefined); }
+      } finally {
+        // Closed only after its name is gone (see removeOwn).
+        await removeOwn(reservation, ownReservation);
+        await reserved.close().catch(() => undefined);
+      }
     } catch (error) {
       options.log("process profile failed", { error: error instanceof Error ? error.message : String(error) });
     } finally {
