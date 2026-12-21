@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -4410,6 +4411,8 @@ type IssueBlockerAttentionActivePathRow = {
 type IssueBlockerAttentionAgentRow = {
   id: string;
   companyId: string;
+  name?: string;
+  reportsTo?: string | null;
   status: string;
 };
 
@@ -5911,22 +5914,22 @@ async function readIssueBlockerAttentionBatch(
         })(),
     preloaded?.agents !== undefined
       ? Promise.resolve(
-          preloaded.agents.filter(
-            (row) => row.companyId === companyId && agentIds.has(row.id),
-          ),
+          agentIds.size === 0
+            ? []
+            : preloaded.agents.filter((row) => row.companyId === companyId),
         )
-      : (async () => {
-          const out: IssueBlockerAttentionAgentRow[] = [];
-          for (const chunk of chunkList([...agentIds], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-            out.push(
-              ...(await dbOrTx
-                .select({ id: agents.id, companyId: agents.companyId, status: agents.status })
-                .from(agents)
-                .where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk)))),
-            );
-          }
-          return out;
-        })(),
+      : agentIds.size === 0
+        ? Promise.resolve([] as IssueBlockerAttentionAgentRow[])
+        : (dbOrTx
+            .select({
+              id: agents.id,
+              companyId: agents.companyId,
+              name: agents.name,
+              reportsTo: agents.reportsTo,
+              status: agents.status,
+            })
+            .from(agents)
+            .where(eq(agents.companyId, companyId)) as Promise<IssueBlockerAttentionAgentRow[]>),
   ]);
 
   for (const row of activeRunRows) {
@@ -6056,15 +6059,33 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
-  const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
-  const scheduledMonitorNow = Date.now();
-  for (const node of evidenceNodes.values()) {
-    const assignee = node.assigneeAgentId ? agentsById.get(node.assigneeAgentId) : undefined;
-    if (
-      blockerHasLiveScheduledReviewMonitor(node, scheduledMonitorNow) &&
+  const companyAgents = agentRows.map((agent) => ({
+    id: agent.id,
+    companyId: agent.companyId,
+    name: agent.name ?? agent.id,
+    reportsTo: agent.reportsTo ?? null,
+    status: agent.status,
+  }));
+  const agentsById = new Map(companyAgents.map((agent) => [agent.id, agent]));
+  const invokableAgentIds = new Map<string, boolean>();
+  const isAgentInvokable = (agentId: string | null | undefined) => {
+    if (!agentId) return false;
+    const cached = invokableAgentIds.get(agentId);
+    if (cached !== undefined) return cached;
+    const assignee = agentsById.get(agentId);
+    const invokable = Boolean(
       assignee &&
       assignee.companyId === companyId &&
-      BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES.has(assignee.status)
+      evaluateAgentInvokability(assignee, companyAgents).invokable,
+    );
+    invokableAgentIds.set(agentId, invokable);
+    return invokable;
+  };
+  const scheduledMonitorNow = Date.now();
+  for (const node of evidenceNodes.values()) {
+    if (
+      blockerHasLiveScheduledReviewMonitor(node, scheduledMonitorNow) &&
+      isAgentInvokable(node.assigneeAgentId)
     ) {
       explicitWaitingIssueIds.add(node.id);
     }
