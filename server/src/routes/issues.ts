@@ -4942,6 +4942,8 @@ export function issueRoutes(
     }
   }
 
+  type RecoveryRevalidationDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
+
   async function classifySourceRecoveryRevalidation(input: {
     issue: IssueRouteSnapshot;
     trigger: RecoveryRevalidationTrigger;
@@ -4955,7 +4957,7 @@ export function issueRoutes(
     resumeRequested?: boolean;
     reopened?: boolean;
     blockedToTodoRecovery?: boolean;
-  }): Promise<string | null> {
+  }, dbOrTx: RecoveryRevalidationDb = db): Promise<string | null> {
     const { issue } = input;
     if (issue.status === "done" || issue.status === "cancelled") {
       return `Recovery action became stale because the source issue reached ${issue.status}.`;
@@ -4987,7 +4989,7 @@ export function issueRoutes(
     if (!durableSourceChange) return null;
 
     if (issue.status === "blocked") {
-      const readiness = await svc.getDependencyReadiness(issue.id);
+      const readiness = await svc.getDependencyReadiness(issue.id, dbOrTx);
       if (readiness.unresolvedBlockerCount > 0) {
         return "Recovery action became stale because the source issue now has unresolved first-class blockers.";
       }
@@ -5074,12 +5076,13 @@ export function issueRoutes(
     blockedToTodoRecovery?: boolean;
     /** The caller reads on someone's behalf: say what the stale action's projection is, change nothing. */
     projectOnly?: boolean;
-  }) {
+  }, dbOrTx: RecoveryRevalidationDb = db) {
     const activeRecoveryAction =
       input.activeRecoveryAction === undefined
         ? await recoveryActionsSvc.getActiveForIssue(
             input.issue.companyId,
             input.issue.id,
+            dbOrTx,
           )
         : input.activeRecoveryAction;
     if (!activeRecoveryAction) return null;
@@ -5096,11 +5099,11 @@ export function issueRoutes(
       return activeRecoveryAction;
     }
 
-    if (await hasUnverifiedNativeWorkspaceFinalizationOwner(db, activeRecoveryAction)) {
+    if (await hasUnverifiedNativeWorkspaceFinalizationOwner(dbOrTx as Db, activeRecoveryAction)) {
       return activeRecoveryAction;
     }
 
-    const resolutionNote = await classifySourceRecoveryRevalidation(input);
+    const resolutionNote = await classifySourceRecoveryRevalidation(input, dbOrTx);
     if (!resolutionNote) return activeRecoveryAction;
     if (input.projectOnly) return null;
 
@@ -5111,10 +5114,10 @@ export function issueRoutes(
       status: "cancelled",
       outcome: "cancelled",
       resolutionNote,
-    });
+    }, dbOrTx);
     if (!resolved) return activeRecoveryAction;
 
-    await logActivity(db, {
+    await logActivity(dbOrTx, {
       companyId: input.issue.companyId,
       actorType: "system",
       actorId: "recovery",
@@ -5156,7 +5159,67 @@ export function issueRoutes(
     input: Parameters<typeof revalidateActiveSourceRecovery>[0],
   ) {
     try {
-      return await revalidateActiveSourceRecovery(input);
+      if (input.trigger !== "comment") {
+        return await revalidateActiveSourceRecovery(input);
+      }
+      const snapshotAction = input.activeRecoveryAction;
+      if (snapshotAction === null) {
+        // No recovery hold existed before the comment write. Any active hold
+        // now was written after that snapshot and is not ours to cancel.
+        return null;
+      }
+      return await db.transaction(async (tx) => {
+        const txDb = tx as unknown as RecoveryRevalidationDb;
+        // The comment route snapshots the issue before its write. Re-read the
+        // task under its row lock so a recovery hold committed after that
+        // snapshot (and its blocked status) is what this decision sees.
+        const [lockedIssue] = await tx
+          .select()
+          .from(issueRows)
+          .where(and(
+            eq(issueRows.companyId, input.issue.companyId),
+            eq(issueRows.id, input.issue.id),
+          ))
+          .for("update")
+          .limit(1);
+        if (!lockedIssue) return null;
+        const currentAction = await recoveryActionsSvc.getActiveForIssue(
+          input.issue.companyId,
+          input.issue.id,
+          txDb,
+        );
+        if (!currentAction) return null;
+        // Never cancel a hold written or refreshed after the snapshot: cancel
+        // only the exact action the comment route observed before its write.
+        if (snapshotAction !== undefined) {
+          if (!snapshotAction || currentAction.id !== snapshotAction.id) {
+            return currentAction;
+          }
+          const snapshotUpdatedAt = snapshotAction.updatedAt
+            ? new Date(snapshotAction.updatedAt).getTime()
+            : null;
+          const currentUpdatedAt = currentAction.updatedAt
+            ? new Date(currentAction.updatedAt).getTime()
+            : null;
+          if (
+            snapshotUpdatedAt !== null &&
+            currentUpdatedAt !== null &&
+            currentUpdatedAt > snapshotUpdatedAt
+          ) {
+            return currentAction;
+          }
+        }
+        return await revalidateActiveSourceRecovery({
+          ...input,
+          issue: lockedIssue,
+          activeRecoveryAction: currentAction,
+          // A stale "blocked -> todo" intent no longer applies if the locked
+          // task is blocked now.
+          blockedToTodoRecovery:
+            input.blockedToTodoRecovery === true &&
+            lockedIssue.status === "todo",
+        }, txDb);
+      });
     } catch (err) {
       logger.warn(
         { err, issueId: input.issue.id, trigger: input.trigger },
@@ -22926,6 +22989,8 @@ export function issueRoutes(
       let reopenFromStatus: string | null = null;
       let interruptedRunId: string | null = null;
       let currentIssue = issue;
+      const activeRecoveryActionBeforeCommentWrite =
+        await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
       // Clear the reopen-pending flag if this comment leaves the issue terminal, so
       // the rebuilt worktree does not leak. A comment reopens the workspace but only
       // moves the issue out of the terminal state when it resumes the work. The
@@ -23441,6 +23506,7 @@ export function issueRoutes(
             issue: currentIssue,
             trigger: "comment",
             actor,
+            activeRecoveryAction: activeRecoveryActionBeforeCommentWrite,
             statusChanged: reopened || scheduledRetrySupersededByComment,
             resumeRequested: resumeRequested === true,
             reopened,
