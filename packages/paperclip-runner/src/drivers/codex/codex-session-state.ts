@@ -19,7 +19,7 @@ import {
   harnessRuntimeRequestOutcome,
 } from "../../contracts/harness-driver.js";
 import type { CodexTaskEnvelope } from "../../contracts/codex.js";
-import { NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
+import { NativeSessionProtocolIntegrityError, type NativeNotificationTransportFailureCode } from "../../contracts/native-session-backend.js";
 import {
   validatePrpStructuredRunResult,
   type PrpEvent,
@@ -173,6 +173,7 @@ export abstract class CodexSessionState {
   protocolFailed = false;
   protocolFailureCode: string | null = null;
   protocolFailureMessage: string | null = null;
+  protocolFailureTransportCode: NativeNotificationTransportFailureCode | null = null;
   protocolIntegrityFailure: NativeSessionProtocolIntegrityError | null = null;
   terminal = false;
   dispositionOnlyRecoveryAvailable = false;
@@ -577,6 +578,7 @@ export abstract class CodexSessionState {
     this.protocolFailed = true;
     this.protocolFailureCode = this.protocolIntegrityFailure.code;
     this.protocolFailureMessage = this.protocolIntegrityFailure.message;
+    this.protocolFailureTransportCode = null;
     this.terminal = true;
     this.result = null;
     this.resultFingerprint = null;
@@ -590,16 +592,18 @@ export abstract class CodexSessionState {
     // The owning runtime still performs and awaits exact transport cleanup.
   }
 
-  failProtocol(code: string, message: string): void {
+  failProtocol(code: string, message: string, transportCode: NativeNotificationTransportFailureCode | null = null): void {
     if (this.protocolFailed) return;
     this.protocolFailed = true;
     this.protocolFailureCode = code;
     this.protocolFailureMessage = redactCodexDiagnostic(message);
+    this.protocolFailureTransportCode = transportCode;
     this.cancelPendingRequests("protocol_failed");
     this.emit("session.failed", {
       code,
       message: redactCodexDiagnostic(message),
       recoverable: false,
+      ...(transportCode ? { transportCode } : {}),
     });
     if (!this.terminal && this.activeTurnId !== null) {
       const turnId = this.activeTurnId;
