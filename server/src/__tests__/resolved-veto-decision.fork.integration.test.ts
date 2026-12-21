@@ -562,6 +562,35 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     }
   });
 
+  it.each(["peer first", "decision before dependency", "dependency before peer"])("provider crash: one updated decision with both saved reasons (%s)", async order => {
+    const f = await fixture("no later attempt");
+    const crash = "native_provider_process_crashed";
+    await h.db.update(heartbeatRuns).set({ errorCode: crash })
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+    await f.approve();
+    const peerFirst = order !== "dependency before peer";
+    if (peerFirst) await f.peer(); else await f.intent();
+    if (order !== "peer first") {
+      await f.sweep();
+      const first = await f.readAction();
+      expect(first.nextAction).toContain(peerFirst ? "An agent message is waiting." : "A dependency was resolved.");
+      expect(first.nextAction).not.toContain(peerFirst ? "A dependency was resolved." : "An agent message is waiting.");
+    }
+    if (peerFirst) await f.intent(); else await f.peer();
+    await f.sweep();
+    await f.sweep(true);
+    expect(await f.runs()).toHaveLength(0);
+    expect((await f.wakes()).filter(w => w.status === "deferred_issue_execution" && !w.runId).map(w => w.reason).sort())
+      .toEqual(["issue_blockers_resolved", "issue_commented"]);
+    const action = await f.readAction();
+    expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, title: action.nextAction, status: "active" } }]);
+    expect(action.nextAction).toContain("The provider process crashed before the task finished. An agent message is waiting. A dependency was resolved.");
+    const handoffs = await h.db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.execution_recovery_handed_off"),
+      sql`${activityLog.details}->>'recoveryActionId' = ${f.actionId}`, sql`${activityLog.details}->>'reason' = ${crash}`));
+    expect(handoffs).toHaveLength(1);
+  });
+
   it.each(["provider crash", "no crash", "no receipt", "Stop"])("completed save without a later attempt: %s", async scenario => {
     const f = await fixture("no later attempt");
     const crash = "native_provider_process_crashed";
