@@ -68,14 +68,24 @@ passes only public facts: an address, a company id and a user id.
 
 The receiver accepts a statement from `iat` − 30 s to `exp` + 30 s, a window of at
 most 120 seconds. It refuses a `hello` or `stop` whose `jti` it has already seen.
-That store survives restarts and is shared by every server process: one row per
-fresh statement id that verified, kept about 91 seconds. A half holds at most 20
-current ones, and a statement beyond that is refused with `429 statement_limit`
-before anything is written. Hellos and stops come on transitions, so real ones
-stay well below that; a switch turned on again while a pass is still running can
-send a second `hello` at the same generation. Two statements of this server
-refused in a row by the other server mark the half "needs re-issue"; that run is
-counted on the half itself, so a restart or a second process does not lose it. The
+The replay store survives restarts and is shared by every server process. A half
+holds at most 20 keys (kind, generation and a digest of the statement id). They
+normally last about 91 seconds. A switch turned on again during a pass can send
+another `hello` at the same generation. An extra `hello` at capacity gets
+`429 statement_limit`.
+
+A new stop advances the generation. It replaces older keys and any hello at its
+own generation **before** the limit is applied, in the same transaction as the
+stop. The stop key lasts at least until all replaced keys would have expired.
+Even after re-issue the receiver refuses earlier generations and a hello at the
+stopped generation while that key is live. A repeated id still held gets
+`409 statement_replayed`; superseded statements get `409 stale_generation`.
+Repeated stops with fresh ids at one unchanged generation still have the limit.
+Restart advances again, so its hello can confirm the link.
+
+Two refused `hello` statements of this server in a row mark the half "needs
+re-issue"; that run is counted on the half itself, so a restart or a second
+process does not lose it. The
 body is at most 128 KiB, checked before anything parses it, on HTTP and on the
 in-process path alike.
 
@@ -105,8 +115,11 @@ generations (this half's and the other's) are confirmed only by a successful
 generations it was accepted on. It may be sent only while they are still the
 confirmed ones, and the receiver checks them again.
 
-- A stop tells the other server once, only while contact is on here. With contact
-  off nothing is sent: the other side learns at its next call.
+- Stop takes effect here before its one notice. With contact off here nothing is
+  sent. A missing or negative acknowledgement logs a warning but cannot undo the
+  stop. A server that missed the notice can still show Open indefinitely. It
+  sends no periodic hello. A later exchange, such as a hello after a switch
+  cycle there, can reveal the stop. Restart here sends a hello if usable.
 - Turning a switch back on says `hello` to every half that is usable again and not
   confirmed now, in batches of ten: one batch inside the call that changed the
   switch, and the rest in later passes, one batch each second. A half the person
@@ -208,6 +221,7 @@ link was last confirmed. So nothing the other server sends writes an audit row o
 its own, and switch cycles add only the company-level row for each real change. A
 `hello` that confirms generations already confirmed, a `stop` already recorded,
 and a refusal with the same reason and generations as the last one change nothing
-on the half and write no audit row; only their statement ids are kept, within the
-cap above. Every write to a half, its audit and its seen statements also matches
-its company.
+on the half and write no audit row. A repeated refusal at a new local generation
+updates its time, generation and count. A late refusal from a previous local
+generation cannot replace newer state. Every write to a half, its audit and its
+replay keys also matches its company.

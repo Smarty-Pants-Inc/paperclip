@@ -156,8 +156,8 @@ export const primaryAgentLinkSigningKeys = pgTable("primary_agent_link_signing_k
 }));
 
 /**
- * Statement ids already accepted for `hello` and `stop`, kept until the statement could no longer verify, so a
- * replay is refused across restarts and server processes.
+ * Replay keys for accepted controls. The jti field holds kind, generation and an id digest. A newer
+ * stop can cover older keys through their expiry, across restarts and server processes.
  */
 export const primaryAgentLinkSeenStatements = pgTable("primary_agent_link_seen_statements", {
   id: uuid("id").primaryKey().defaultRandom(),
