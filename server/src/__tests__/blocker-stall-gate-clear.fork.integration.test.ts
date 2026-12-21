@@ -9,6 +9,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { agentRoutes } from "../routes/agents.js";
+import { createAgentLifecycleEffects } from "../services/agent-lifecycle.js";
 import { errorHandler } from "../middleware/index.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "../services/remote-workspace-epoch-abandonment.js";
 import { notifyEnvironmentCleanup } from "../services/environment-cleanup-notifications.js";
@@ -187,6 +188,10 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.transaction(async tx => {
       for (const { agentId } of [waiters[0]!, waiters[1]!, waiters[3]!]) await notifyAgentRecovery(tx, { companyId, agentId });
       for (const { agentId } of waiters.slice(0, 3)) await tx.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+      // Taking unrelated work isn't a gate opening. Keep this refusal's timer.
+      const unrelated = waiters[2]!.agentId;
+      await createAgentLifecycleEffects().beforeStatusChange(tx as unknown as typeof db, companyId, unrelated, "idle", "running");
+      await tx.update(agents).set({ status: "running" }).where(eq(agents.id, unrelated));
     });
     const counts = () => Promise.all(waiters.map(async waiter => (await stalledWakes(companyId, waiter.id)).length));
     await vi.waitFor(async () => expect(await counts()).toEqual([1, 1, 0, 0]), { timeout: 5_000 });
