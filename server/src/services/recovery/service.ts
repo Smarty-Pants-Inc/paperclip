@@ -1,6 +1,7 @@
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import type { RecoveryActionScope } from "../issue-recovery-notifications.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
@@ -4138,7 +4139,15 @@ export function recoveryService(
     return { kind: "reconcile", wakePolicy, wakePolicyType };
   }
 
-  async function reconcileActiveRecoveryActions(opts?: { companyId?: string }) {
+  async function reconcileActiveRecoveryActions(opts?: Partial<RecoveryActionScope>) {
+    if (opts?.companyId && opts.stallTarget) {
+      // Only inspect this pair. The ordinary pass owns all other actions
+      // and keeps its original deadline if the gate is still closed.
+      const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup,
+        { companyId: opts.companyId, stallTarget: opts.stallTarget });
+      return { requeued: 0, escalated: 0, resolved: 0, skipped: 0, issueIds: [] as string[],
+        blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed, blockerStallRetryAt: null };
+    }
     // A blocked subtask that an older release bound to a relative's held
     // workspace moves to its own workspace and continues (its board escalation
     // is an active recovery action, so this company-scoped sweep reaches it).
