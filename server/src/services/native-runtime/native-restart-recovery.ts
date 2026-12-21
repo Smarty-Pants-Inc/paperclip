@@ -206,6 +206,7 @@ export function warmSessionOwnerClosed(owner: { controllerBootId: string | null;
     && (closed as Record<string, unknown>).controllerBootId === owner.controllerBootId;
 }
 
+// Fork: a warm owner whose close has started counts as held until the close settles.
 /**
  * Record that the live controller holding the run's warm session started closing it. Until the close settles (its
  * success or a proven end), the owner counts as held: a waiting run must not read "closed" or "not held" from the
@@ -250,6 +251,7 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   // The owner closed the session (for example, handing it over to this waiting run): nothing is left to wait for,
   // although its process is still alive.
   if (warmSessionOwnerClosed(owner)) return null;
+  // Fork: a closing owner stays held (warmSessionOwnerClosing).
   // A close that started but has not settled is still held past the idle bound; the waiter's own hand-over bound
   // ends it with native_warm_owner_handover_timeout when the close never settles.
   const closing = warmSessionOwnerClosing(owner);

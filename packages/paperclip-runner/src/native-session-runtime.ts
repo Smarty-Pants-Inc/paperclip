@@ -431,6 +431,7 @@ export interface ExecuteNativeSessionOptions {
   /** Trusted cleanup observer, called only after the owned close completes.
    * Requires requireSessionCloseBeforeReturn; never called for a live warm session. */
   onSessionClosed?: () => Promise<void>;
+  // Fork: lets the server keep a warm session owner held until its close settles.
   /** The runtime started closing its admitted session. The promise settles when
    * the close (including its bounded recovery attempts) ends, successfully or
    * with the final failure. */
@@ -3222,6 +3223,7 @@ export async function executeNativeSession(
         }
       })();
       sessionCloseRecoveryPromise = recovery;
+      // Fork: report the started close so the owner stays held until it settles.
       try {
         options.onSessionCloseStarted?.(recovery);
       } catch {

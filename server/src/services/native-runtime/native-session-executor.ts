@@ -1895,6 +1895,7 @@ const settledWarmRunnerRelaunchBackends = new WeakSet<object>();
 // Closing a remote owner saves its checkpoint asynchronously. A new turn must
 // not inspect or quarantine that owner's state until the save has finished.
 const closingWarmNativeSessions = new Map<string, Promise<void>>();
+// Fork: track a closing warm session owner so a waiting run sees it held until the close settles.
 // The session close removed the owner from warmNativeSessions before the provider close settled. Keep the owner held
 // for a waiting run until the close succeeds or its failure proves the owner gone.
 type ClosingWarmSessionOwner = {
