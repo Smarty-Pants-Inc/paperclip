@@ -1606,6 +1606,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             runnerProfileJson: {
               ...nativeRuntimeResolution.profile,
               ...lockedProfile,
+              // Fork: only the verified board pick can bind an exact Resume. Keep
+              // it with the execution input through a controller handover.
+              ...(!lockedProfile.nativeExecutionInput && input.session.selectedRunId && nativeResumeCheckpoint
+                ? { nativeSelectedResume: { sourceRunId: input.session.selectedRunId, nativeSessionId,
+                    sessionId: nativeResumeCheckpoint.sessionId, providerSessionId: nativeResumeCheckpoint.providerSessionId ?? null } }
+                : {}),
               ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
               ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
               nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId

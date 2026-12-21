@@ -4897,6 +4897,7 @@ export function heartbeatService(
           return;
         }
         const failed = await runCompletion.failRun({
+          selectedRunId: preparedSession.selectedRunId,
           run, agent, issueId, issueRef, signal: executionControl.controller.signal,
           output: runOutput,
           session: { runtimeForAdapter, previousSessionParams, taskKey, configuredModel, sessionConfigMetadata },

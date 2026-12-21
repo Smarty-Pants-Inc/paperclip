@@ -221,6 +221,7 @@ export interface CompleteHeartbeatRunInput extends RunCompletionInput {
 }
 
 export interface FailHeartbeatRunInput extends RunCompletionInput {
+  selectedRunId?: string;
   configFreshnessResultMetadata?: Record<string, unknown>;
   runId: string;
   err: unknown;
@@ -2380,8 +2381,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           const sessionParams = goalCheckpointSession.current?.params ??
             previousSessionParams ??
             (nativeOpened ? { sessionId: nativeOpened.sessionId } : null);
+          // Fork: the selected checkpoint is a proposal, not the task's previous
+          // pointer. A rebound header alone does not prove a turn opened.
+          const selectionUnopened = (input.selectedRunId || livenessRun.runnerProfileJson?.nativeSelectedResume) &&
+            (!nativeOpened || livenessRun.resultJson?.firstTurnDispatchCommitted !== true);
           if (
-            taskKey && !sessionUntouched &&
+            taskKey && !sessionUntouched && !selectionUnopened &&
             (goalCheckpointSession.current ||
               previousSessionParams ||
               previousSessionDisplayId ||
