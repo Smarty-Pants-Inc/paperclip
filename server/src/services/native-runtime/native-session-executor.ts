@@ -18813,7 +18813,10 @@ async function executePaperclipNativeSessionAttempt(
       // run's providerFailure and the received one is stored beside it, never lost.
       const receivedFailure = providerFailureFromError(error);
       const typedErrorFailure = withAntigravityAccountRefusal(error, receivedFailure);
-      const receivedProviderFailure = receivedFailure && typedErrorFailure !== receivedFailure ? receivedFailure : null;
+      // Kept for operators as the Runner sent it, with any credential-shaped text in it masked, as the run's other
+      // provider text is; both records then also mask the run's registered secrets.
+      const receivedProviderFailure = receivedFailure && typedErrorFailure !== receivedFailure
+        ? redactNativeResultText(receivedFailure) : null;
       const attemptFailure = nativeAttemptProviderFailure({
         sourceFailureCode,
         errorFailure: typedErrorFailure,
