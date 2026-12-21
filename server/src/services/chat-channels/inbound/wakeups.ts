@@ -502,6 +502,22 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       eq(agentWakeupRequests.agentId, scope.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     ));
     if (!receipt || receipt.runId) return;
+    // Messages a person's Stop handed back together go back to their own receipts (person-stop-before-turn.ts), and are
+    // admitted in their saved order: while an earlier one from the same Stop still waits, a later one waits too. Its
+    // turn comes when the earlier one's run releases the task, or at a later sweep.
+    const releasedFrom = receipt.payload?.steeredWakeReleasedFromRun;
+    if (typeof releasedFrom === "string") {
+      const [earlier] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+        sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+        sql`${agentWakeupRequests.payload}->>'steeredWakeReleasedFromRun' = ${releasedFrom}`,
+        // Dispatch order (wake-queue/dispatch-order.ts): a chat receipt keeps its saved time and id.
+        sql`(${agentWakeupRequests.requestedAt}, ${agentWakeupRequests.id}) < (select later.requested_at, later.id
+          from agent_wakeup_requests later where later.id = ${receipt.id}::uuid and later.company_id = ${scope.companyId}::uuid)`)).limit(1);
+      if (earlier) return;
+    }
     const sweep = scope.recoverySweep === true;
     if (["preparing", "issued", "processing"].includes(source.status)) return sweep ? { retry: "source_pending" } : undefined;
     if (source.status !== "processed" || source.payload.agentId !== scope.agentId ||
