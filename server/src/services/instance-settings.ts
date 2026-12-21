@@ -232,6 +232,7 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
   if (parsed.success) {
     return {
       censorUsernameInLogs: parsed.data.censorUsernameInLogs ?? false,
+      operatorManaged: parsed.data.operatorManaged ?? false,
       feedbackDataSharingPreference:
         parsed.data.feedbackDataSharingPreference ?? DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
@@ -241,9 +242,21 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
   }
   return {
     censorUsernameInLogs: false,
+    operatorManaged: false,
     feedbackDataSharingPreference: DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
     backupRetention: DEFAULT_BACKUP_RETENTION,
   };
+}
+
+export type InstanceSettingsReadDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
+
+/**
+ * Read the instance-level operator-managed marker through the shared
+ * instance-settings read-through cache, so it sees a write in this request
+ * cycle like the other general settings do.
+ */
+export async function isOperatorManagedInstance(db: InstanceSettingsReadDb): Promise<boolean> {
+  return (await instanceSettingsService(db).getGeneral()).operatorManaged;
 }
 
 export function normalizeExperimentalSettings(raw: unknown): InstanceExperimentalSettings {
