@@ -3152,6 +3152,21 @@ export async function executeNativeSession(
     throw error;
   }
   sessionOriginRunnerInstances.set(session, options.runnerInstanceId);
+  const pendingTurnAdmissions: Array<{ abandon?(): Promise<void> }> = [];
+  const startAdmittedTurn: NativeSession["startTurn"] = async (...args) => {
+    const admission = await options.controlPlane.admitTurnDispatch?.();
+    if (admission) pendingTurnAdmissions.push(admission);
+    try {
+      return await session.startTurn(...args);
+    } catch (error) {
+      if (admission) {
+        const index = pendingTurnAdmissions.indexOf(admission);
+        if (index >= 0) pendingTurnAdmissions.splice(index, 1);
+        try { await admission.abandon?.(); } catch { /* The start failure remains authoritative. */ }
+      }
+      throw error;
+    }
+  };
   let sessionClosePromise: Promise<void> | null = null;
   let sessionQuarantined = false;
   const quarantineSession = (reason: string) => {
@@ -3384,7 +3399,7 @@ export async function executeNativeSession(
         // The fenced checkpoint proves this controller still owns the run
         // right before the submit; input preparation above may have taken a while.
         await checkpoint(signal);
-        const started = await session.startTurn(restartContinuation(steeredMessages, attachmentPrompt));
+        const started = await startAdmittedTurn(restartContinuation(steeredMessages, attachmentPrompt));
         restartContinuationTurnId = started.turnId;
         if (started.borrowedDispositionMarker === true) borrowedContinuationTurnId = started.turnId;
         await checkpoint(signal);
@@ -3405,7 +3420,7 @@ export async function executeNativeSession(
       dispositionRecoveryAttempted = true;
       await persistCheckpoint(snapshot, signal);
       signal.throwIfAborted();
-      const dispositionTurn = await session.startTurn(continuationDispositionTurn());
+      const dispositionTurn = await startAdmittedTurn(continuationDispositionTurn());
       recordedDispositionRecoveryTurnId = dispositionTurn.turnId;
       await checkpoint(signal);
       return true;
@@ -3732,7 +3747,7 @@ export async function executeNativeSession(
               "native_context_compaction_unavailable: the agent has no idle resumed session to compact",
             );
           }
-          if (shouldStartFreshTurn) maintenanceTurn = (await session.startTurn({
+          if (shouldStartFreshTurn) maintenanceTurn = (await startAdmittedTurn({
             message: { role: "user", text: "" },
             continuation: true,
             compact: true,
@@ -3818,7 +3833,7 @@ export async function executeNativeSession(
             modelEnvelope.schema === NATIVE_MODEL_ENVELOPE_SCHEMA
             ? withClippedChatWakeComment(modelEnvelope, originalText, options.clippedChatWakeComment, input.binding.issueId, input.provider)
             : originalText;
-          const startedTaskTurn = await session.startTurn({
+          const startedTaskTurn = await startAdmittedTurn({
             message: { role: "user", text: turnText },
             ...(recovered && modelEnvelope.schema === "paperclip.native-continuation.v1"
               ? { continuation: true as const } : {}),
@@ -4244,6 +4259,9 @@ export async function executeNativeSession(
     executionFailure = { error };
     throw error;
   } finally {
+    for (const admission of pendingTurnAdmissions) {
+      try { await admission.abandon?.(); } catch { /* Unclaimed admission cleanup cannot replace the run outcome. */ }
+    }
     const shouldClose =
       !options.keepSessionOpen || !executionSucceeded || sessionQuarantined || goalCheckpointRequiresSuspension;
     if (shouldClose && options.requireSessionCloseBeforeReturn) {
