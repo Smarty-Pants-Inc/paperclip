@@ -126,6 +126,13 @@ test("a person hides and shows their own Smarty in SMARTIES, and nobody else can
     await b.page.goto(`/${company.issuePrefix}/agents/${annSmarty.id}/instructions`);
     await expect(b.page.getByRole("heading", { name: "Ann's Smarty" })).toBeVisible({ timeout: 45_000 });
     await expect(b.page.getByRole("switch", { name: SWITCH })).toHaveCount(0);
+    // Hidden, it is still Ann's Smarty, so its name is still fixed for Bea: the page says so and offers no rename,
+    // and the server refuses a rename.
+    await expect(b.page.getByRole("heading", { name: "Ann's Smarty. This Smarty's name is fixed.", exact: true })).toBeVisible();
+    expect((await ok<{ nameFixed?: boolean }>(b.page, "GET", `/api/agents/${annSmarty.id}`)).nameFixed).toBe(true);
+    const rename = await call(b.page, "PATCH", `/api/agents/${annSmarty.id}`, { name: "Renamed by Bea" });
+    expect(rename.status).toBe(403);
+    expect(await ok(b.page, "GET", `/api/agents/${annSmarty.id}`)).toMatchObject({ name: "Ann's Smarty" });
     expect((await call(b.page, "PUT", `/api/companies/${company.id}/primary-agents/${encodeURIComponent(annId)}/listing`, { listed: true })).status).toBe(404);
     // Bea's own switch changes only her own Smarty.
     expect((await call(b.page, "PUT", `/api/companies/${company.id}/primary-agent/me/listing`, { listed: true })).status).toBe(200);

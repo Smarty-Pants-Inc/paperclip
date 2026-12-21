@@ -342,6 +342,7 @@ import { assertEnvironmentSelectionForCompany } from "./environment-selection.js
 import { recoveryService } from "../services/recovery/service.js";
 import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { readObject } from "../lib/objects.js";
+import { agentNameFixed } from "../lib/primary-owner.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
 import { logger } from "../middleware/logger.js";
 import {
@@ -1510,9 +1511,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
     agent: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
     options?: { restricted?: boolean },
   ) {
-    const [chainOfCommand, accessState] = await Promise.all([
+    const [chainOfCommand, accessState, nameFixed] = await Promise.all([
       svc.getChainOfCommand(agent.id),
       buildAgentAccessState(agent),
+      // The rename check's own answer, for a caller who may read the agent's configuration (every company member):
+      // the UI cannot learn it from the SMARTIES list, which leaves out a person who took their primary agent off it.
+      options?.restricted ? undefined : agentNameFixed(db, agent),
     ]);
 
     const baseAgent = redactAgentRowForResponse(
@@ -1523,6 +1527,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ...baseAgent,
       chainOfCommand,
       access: accessState,
+      ...(nameFixed === undefined ? {} : { nameFixed }),
     };
   }
 
