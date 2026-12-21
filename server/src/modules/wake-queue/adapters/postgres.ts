@@ -52,7 +52,8 @@ import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
-import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
+import { randomUUID } from "node:crypto";
+import { bindSavedInputContinuation, savedInputSessionDecision } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -350,6 +351,7 @@ async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
   onlyWakeIds?: readonly string[], task?: IssueRow): WakeQueueTransaction {
   const decisions = new Map<string, SavedDecision>();
+  const freshAfterHandback = new Set<string>();
   const treeControlSvc = issueTreeControlService(tx);
   const issuesSvc = issueService(tx);
   const interruptQueueId = run.runtimeMode !== "native" && run.status === "cancelled"
@@ -611,13 +613,18 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async handedBackInputRefusal({ companyId, issueId, agentId, wakeId, payload, activePauseHold }) {
+      if (task && !activePauseHold) {
+        const session = await savedInputSessionDecision(tx, task, agentId, payload, "release", wakeId);
+        if (session === "wait") return "saved_session_unverified";
+        if (session === "fresh") freshAfterHandback.add(wakeId);
+      }
       const decision = handedBackDecision(wakeId, payload);
       if (!decision) return null;
       // A pause hold keeps handed-back input saved: it is not a verified interaction, and the pause must not cancel it.
       if (activePauseHold) return "pause_hold";
-      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
-      if (!task) return "task_missing";
-      return await handedBackReceiptCurrent(tx, task, agentId, decision) ? null : "not_current";
+      const [current] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+      if (!current) return "task_missing";
+      return await handedBackReceiptCurrent(tx, current, agentId, decision) ? null : "not_current";
     },
 
     async recheckSavedStoppedInput({ companyId, issueId, candidate, now }) {
@@ -867,8 +874,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async finalizePromotedWake(input) {
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
+      const receivingRunId = randomUUID();
+      if (freshAfterHandback.has(input.wakeId)) input.contextSnapshot.forceFreshSession = true;
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
-        wakeId: input.wakeId, context: input.contextSnapshot });
+        wakeId: input.wakeId, receivingRunId, context: input.contextSnapshot });
       await notifyQueuedRunDispatch(tx, {
         companyId: input.deferredAgent.companyId,
         agentId: input.deferredAgent.id,
@@ -887,6 +896,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
+          id: receivingRunId,
           companyId: input.deferredAgent.companyId,
           agentId: input.deferredAgent.id,
           invocationSource: input.source,
