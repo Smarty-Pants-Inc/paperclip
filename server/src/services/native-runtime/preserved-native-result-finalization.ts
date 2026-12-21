@@ -39,7 +39,7 @@ export function preservedResultHasStop(result: Record<string, unknown> | null) {
 
 export async function readPreservedNativeResultFinalization(db: Db, binding: {
   companyId: string; issueId: string; runId: string; agentId: string;
-}, lockProof = false): Promise<PreservedNativeResultFinalization | null> {
+}, lockProof = false, continuation: "response_wake" | "monitor" = "response_wake"): Promise<PreservedNativeResultFinalization | null> {
   const query = db.select({
     issue: { status: issues.status, statusVersion: issues.statusVersion, decisionId: issues.lastStatusDecisionId,
       assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
@@ -105,7 +105,8 @@ export async function readPreservedNativeResultFinalization(db: Db, binding: {
     || row.run.runnerProfileJson.nativeWorkspaceFinalizationOwner || !row.hasRecoveryHistory
     || row.run.contractSha256 !== row.contract.sha256 || row.result.disposition !== "yielded"
     || row.result.terminalDisposition !== "yielded" || row.result.terminalState !== "succeeded"
-    || row.result.continuation !== "response_wake") return null;
+    // Fork: only the monitor reader opts in. Response and chat callers still require a response wake.
+    || row.result.continuation !== continuation) return null;
   const recovery = readSystemRecovery(row.evidence), workspace = readWorkspaceRecovery(row.evidence);
   if (recovery?.state !== "complete" || recovery.sourceRunId !== binding.runId || !recovery.preservationOperationIds.length
     || workspace?.status !== "recovered" || workspace.runId !== binding.runId) return null;
