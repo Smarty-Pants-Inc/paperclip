@@ -115,6 +115,29 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(attention.map((run) => run.id)).not.toContain(f.runId);
   }, 90_000);
 
+  it("requires effective completion evidence for a cancelled run with an open question", async () => {
+    const failed = { runTerminalState: "failed", turnTerminalState: "failed" };
+    const acceptedOutcome = { schema: "paperclip.native-accepted-outcome.v1", cause: "transient_provider_refusal_after_finish",
+      runTerminalState: "succeeded", turnTerminalState: "completed", providerFailure: { provider: "pi_rpc", category: "unknown" } };
+    const f = await seed({ status: "cancelled", resultJson: { terminal: failed, acceptedOutcome: { ...acceptedOutcome, schema: "other" } } });
+    await db.insert(issueThreadInteractions).values({
+      companyId: f.companyId, issueId: f.issueId, sourceRunId: f.runId, createdByAgentId: f.agentId,
+      kind: "ask_user_questions", status: "pending", title: "Pick a release window",
+      payload: { version: 1, questions: [] }, addresseeUserId: "local-board",
+    });
+    const project = () => executionProjectionForRun(db, f.companyId, f.runId);
+    expect(await project()).toMatchObject({ phase: "failed", label: "Cancelled" });
+    for (const resultJson of [
+      { terminal: failed, acceptedOutcome },
+      { prpRunTerminalState: "succeeded" },
+      { terminal: { runTerminalState: "succeeded", turnTerminalState: "completed" } },
+      { terminal: { stopReason: { code: "completed" } } },
+    ]) {
+      await db.update(heartbeatRuns).set({ resultJson }).where(eq(heartbeatRuns.id, f.runId));
+      expect(await project()).toMatchObject({ phase: "waiting_for_answer", label: "Waiting for your answer" });
+    }
+  });
+
   it("keeps a person's Stop cancelled even when a card is open", async () => {
     const f = await seed({
       status: "cancelled",
