@@ -1,4 +1,3 @@
-import { runContextKeepingAdmission } from "./admitted-project.js";
 import { createHash } from "node:crypto";
 import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -328,7 +327,7 @@ async function registerEncryptedValues(db: Db, key: string, companyId: string, r
       : [];
     await tx.update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextKeepingAdmission({ ...contextSnapshot, [key]: [...currentEntries, ...added] }),
+        contextSnapshot: { ...contextSnapshot, [key]: [...currentEntries, ...added] },
         updatedAt: new Date(),
       })
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
@@ -396,7 +395,7 @@ export function createRunOutputSecretStore(db: Db) {
           : [];
         await tx.update(heartbeatRuns)
           .set({
-            contextSnapshot: runContextKeepingAdmission({ ...contextSnapshot, [OUTPUT_SECRET_KEY]: [...currentEntries, ...added] }),
+            contextSnapshot: { ...contextSnapshot, [OUTPUT_SECRET_KEY]: [...currentEntries, ...added] },
             updatedAt: new Date(),
           })
           .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));

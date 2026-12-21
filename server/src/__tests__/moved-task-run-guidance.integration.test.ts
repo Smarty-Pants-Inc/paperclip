@@ -277,7 +277,7 @@ describePostgres("a moved task's run: guidance, environment and directory", () =
   it("keeps the admission a run saves at its start when a wake that read the run before that save joins it afterwards", async () => {
     const f = await seed();
     const t = await f.task();
-    let read = false, atSetup = false, storedAtSetup: unknown, second: Promise<unknown> | undefined;
+    let read = false, atSetup = false, secondSettled = false, storedAtSetup: unknown, second: Promise<unknown> | undefined;
     // The task moves as the start's preparation applies its pending workspace move, before the start reads the task,
     // so the start admits the run again under P2 and saves that (heartbeat.ts). A wake on the task reads the live run
     // before that save, and writes after it, before the run's setup reads its connection guidance.
@@ -290,11 +290,12 @@ describePostgres("a moved task's run: guidance, environment and directory", () =
       afterLiveRunRead.set(t.issueId, async () => { read = true; await waitFor(async () => atSetup); });
       second = heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
         payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId } });
+      void second.finally(() => { secondSettled = true; });
       await waitFor(async () => read, 5_000);
     });
     beforeFingerprint.set(t.issueId, async () => {
       atSetup = true;
-      await Promise.race([second, new Promise(r => setTimeout(r, 10_000))]);
+      await waitFor(async () => secondSettled, 10_000);
       const [row] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "running")));
       storedAtSetup = (row?.context as Record<string, unknown> | undefined)?.admittedProjectId;
