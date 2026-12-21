@@ -256,7 +256,15 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     : digest && taskSession?.sessionParamsJson?.[SESSION_OMITTED_CATALOG_KEY] === digest ? withoutCatalog(sessionConfigMetadataInput) : null;
   const priorRouting = differsFromPrimary && alternate && storedConfig?.version === sessionConfigMetadata.version
     ? await buildEffectiveRunSessionConfigMetadata(alternate) : null;
-  const storedFingerprintDiffers = differsFromPrimary && (!priorRouting || priorRouting.fingerprint !== storedConfig?.fingerprint);
+  // Fork: the expanded blank-key writer existed both before and after catalog
+  // omission. Replay only the shapes allowed above, never a removed catalog.
+  // An exact writer-only match still checks the selected checkpoint's skills.
+  const differsFromRouting = differsFromPrimary && (!priorRouting || priorRouting.fingerprint !== storedConfig?.fingerprint);
+  const expandedWriters = managedAiRuntime && differsFromRouting && storedConfig?.version === sessionConfigMetadata.version
+    ? (alternate ? [primary, alternate] : [primary]).map(candidate => ({ ...candidate, retainExpandedAuthPlaceholders: true }))
+    : [];
+  const expandedMetadata = await Promise.all(expandedWriters.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)));
+  const storedFingerprintDiffers = differsFromRouting && !expandedMetadata.some(candidate => candidate.fingerprint === storedConfig?.fingerprint);
   const compatibleInputs: SessionMetadataInput[] = [];
   const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const binding = { companyId: agent.companyId, agentId: agent.id, responsibleUserId: input.config.responsibleUserId ?? null };
@@ -343,18 +351,18 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleInputs.push(alternate, ...compatibleInputs.map(withoutCatalog));
   }
   const compatibleCandidateInputs: SessionMetadataInput[] = [...compatibleInputs, ...legacyInputs, ...previousPiInputs];
-  // Fork: read the short-lived expanded writer only on a miss. Always save
-  // the primary fingerprint so older servers can resume this turn too.
-  if (managedAiRuntime && storedFingerprintDiffers) {
-    const expanded = { ...sessionConfigMetadataInput, retainExpandedAuthPlaceholders: true };
-    compatibleCandidateInputs.push(expanded);
-    if (skillVersionChanges) compatibleCandidateInputs.push({ ...expanded,
-      previousSkillVersions: Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from])) });
+  // Fork: a published skill can change at the same time as the writer.
+  if (skillVersionChanges && expandedWriters.length) {
+    const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
+    compatibleCandidateInputs.push(...expandedWriters.map(candidate => ({ ...candidate, previousSkillVersions })));
   }
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
     compatibleCandidateInputs.map(candidate => candidate === alternate && priorRouting
       ? priorRouting : buildEffectiveRunSessionConfigMetadata(candidate)),
   );
+  // Fork: keep the candidate and its metadata at the same index. Never publish a replay.
+  compatibleCandidateInputs.push(...expandedWriters);
+  compatibleConfigMetadata.push(...expandedMetadata);
   const keptByExactSkillVersionReplay = Boolean(skillVersionChanges && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
     candidate.previousSkillVersions && compatibleConfigMetadata[index]!.version === storedConfig.version
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
