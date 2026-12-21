@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
+// Fork design difference (Ruling C, signed)
 export function createMaintenanceS3Boundary(hooks: {
   beforePut?: (key: string) => Promise<void> | void;
   failPut?: (key: string) => boolean;
