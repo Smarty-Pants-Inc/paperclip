@@ -4387,14 +4387,14 @@ async function verifiedBackupNamesSuspendedPriorRun(input: {
   backupRoot: string;
   identity: RunnerdDurableIdentity;
   execution: NativeExecutionInput;
-}): Promise<boolean> {
+}): Promise<Record<string, unknown> | null> {
   try {
     const state = record(JSON.parse(readBoundedNativeFile(resolve(input.backupRoot, "runner", "runner-state.json"),
       NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")));
     if (state.schema !== RUNNERD_STATE_SCHEMA || state.lifecycle !== "suspended"
       || state.normalizedSessionId !== input.identity.normalizedSessionId
       || state.runnerInstanceId !== input.identity.runnerInstanceId
-      || typeof state.runId !== "string" || !state.runId || state.runId === input.identity.runId) return false;
+      || typeof state.runId !== "string" || !state.runId || state.runId === input.identity.runId) return null;
     const [prior] = await input.db.select({ status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt,
       startedAt: heartbeatRuns.startedAt, runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, state.runId),
@@ -4402,7 +4402,7 @@ async function verifiedBackupNamesSuspendedPriorRun(input: {
         eq(heartbeatRuns.agentId, input.execution.binding.agentId),
         eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)),
         eq(heartbeatRuns.runnerInstanceId, input.identity.runnerInstanceId))).limit(1);
-    if (!prior || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status)) return false;
+    if (!prior || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status)) return null;
     // Any other run of this session that STARTED after the predecessor (created later, or queued earlier and claimed
     // later) may hold turns this save does not; keep the refusal. A run that never started holds none.
     const [later] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
@@ -4412,14 +4412,40 @@ async function verifiedBackupNamesSuspendedPriorRun(input: {
       isNotNull(heartbeatRuns.startedAt),
       or(gt(heartbeatRuns.createdAt, prior.createdAt), gt(heartbeatRuns.startedAt, prior.startedAt ?? prior.createdAt)),
       notInArray(heartbeatRuns.id, [state.runId, input.execution.binding.runId]))).limit(1);
-    if (later) return false;
+    if (later) return null;
     const persisted = record(prior.runnerProfileJson).nativeExecutionInput;
-    if (persisted === undefined) return false;
+    if (persisted === undefined) return null;
     const priorExecution = parseNativeExecutionInput(persisted);
     return priorExecution.binding.runId === state.runId
       && nativeSessionKey(priorExecution) === state.normalizedSessionId
-      && nativeSessionScopeKey(priorExecution) === nativeSessionScopeKey(input.execution);
-  } catch { return false; }
+      && nativeSessionScopeKey(priorExecution) === nativeSessionScopeKey(input.execution) ? state : null;
+  } catch { return null; }
+}
+
+/**
+ * Fork: a run prepared again before its first turn (its first Runner never answered, and the run's own hard retry
+ * found the sandbox resumed from its archive) starts from its predecessor's save. Two proofs, both required: this
+ * run's own authority never met a Runner, so it holds no turn or event the save lacks; and no Runner of this session
+ * is left on the sandbox, under this run's identity or the saved one, so the resumed session has one writer.
+ */
+async function repreparedRunLeftNoWriter(input: {
+  execution: NativeExecutionInput;
+  root: string;
+  identity: RunnerdDurableIdentity;
+  saved: Record<string, unknown>;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+}): Promise<boolean> {
+  const { execution, identity, saved, runnerExecutionTarget } = input;
+  if (!runnerdStateProvesUnconnectedAuthority(input.root,
+    unconnectedAuthorityIdentity(identity, execution.binding.runId, nativeSessionKey(execution)))) return false;
+  // The sandbox's own Runner state names one of the two; the other reads as unproven and never signals a process.
+  for (const candidate of [identity, saved]) {
+    const outcome = await stopStaleRemoteRunnerBeforeBootstrap({ execution, runnerExecutionTarget, identity: candidate,
+      runId: String(candidate.runId), onLog: input.onLog });
+    if (outcome === "absent_confirmed" || outcome === "stopped" || outcome === "killed") return true;
+  }
+  return false;
 }
 
 async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
@@ -4428,8 +4454,8 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   identity: RunnerdDurableIdentity;
   execution: NativeExecutionInput;
   allowVerifiedBackup: boolean;
-  /** Fork: only the state migration's own quarantine check may accept a predecessor's suspended save. */
-  acceptSuspendedPredecessor?: boolean;
+  /** Fork: only the state migration's own quarantine check may accept a predecessor's suspended save, under this proof. */
+  acceptSuspendedPredecessor?: (saved: Record<string, unknown>) => Promise<boolean>;
 }): Promise<"suspended" | "not_suspended" | "indeterminate"> {
   const direct = runnerdAuthorityLifecycle(input.root, input.identity);
   if (direct !== "absent") return direct;
@@ -4446,8 +4472,11 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
     input.identity,
   );
   // Fork: accept the intact predecessor save as suspended authority for this new authority epoch.
-  if (backupLifecycle === "indeterminate" && input.acceptSuspendedPredecessor === true
-    && await verifiedBackupNamesSuspendedPriorRun({ db: input.db, backupRoot: backup.root, identity: input.identity, execution: input.execution })) return "suspended";
+  if (backupLifecycle === "indeterminate" && input.acceptSuspendedPredecessor) {
+    const saved = await verifiedBackupNamesSuspendedPriorRun({ db: input.db, backupRoot: backup.root, identity: input.identity,
+      execution: input.execution });
+    if (saved && await input.acceptSuspendedPredecessor(saved)) return "suspended";
+  }
   return backupLifecycle === "absent" ? "indeterminate" : backupLifecycle;
 }
 
@@ -8999,9 +9028,13 @@ async function migrateRunnerdStateRoot(input: {
           identity,
           execution: input.execution,
           allowVerifiedBackup: input.allowVerifiedBackup,
-          // Fork: a plain re-prepare of a kept session. A run with a restart or retired-Runner claim keeps
-          // that claim's own proof (inspectRemoteWarmSessionRecovery and the reattach checks).
-          acceptSuspendedPredecessor: input.restartRecovery === undefined && !input.convertedRetiredRunner,
+          // Fork: this run prepared again before its first turn, with no claim or with its own hard retry, which a
+          // sandbox resumed from its archive turned into resume_dead_runner. Every other claim keeps its own proof.
+          acceptSuspendedPredecessor: !input.convertedRetiredRunner && (input.restartRecovery === undefined
+            || (input.restartRecovery.kind === "resume_dead_runner" && input.restartRecovery.runId === input.execution.binding.runId))
+            ? saved => repreparedRunLeftNoWriter({ execution: input.execution, root: scoped, identity, saved,
+              runnerExecutionTarget: input.runnerExecutionTarget, onLog: input.onLog })
+            : undefined,
         }) === "indeterminate"
       ) {
         if (input.restartRecovery?.kind !== "reattach_existing_runner") {
