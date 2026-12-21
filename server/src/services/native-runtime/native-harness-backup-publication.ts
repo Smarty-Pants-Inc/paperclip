@@ -5,6 +5,7 @@ import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 
 export async function publishNativeHarnessBackup(input: {
   db: object; companyId: string; scopeDigest: string; backupRoot: string; pendingRoot: string;
+  verify?: (currentRoot: string) => Promise<void>;
   stamp?: (currentRoot: string) => Promise<void>;
 }) {
   const currentRoot = resolve(input.backupRoot, "current");
@@ -17,6 +18,7 @@ export async function publishNativeHarnessBackup(input: {
   }
   try {
     renameSync(input.pendingRoot, currentRoot);
+    await input.verify?.(currentRoot);
     await input.stamp?.(currentRoot);
   } catch (error) {
     if (existsSync(currentRoot)) await removeNativeHarnessBackup(currentRoot);
