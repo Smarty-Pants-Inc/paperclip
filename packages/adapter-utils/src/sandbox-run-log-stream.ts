@@ -16,6 +16,7 @@ const SANDBOX_EXEC_CHANNEL_ENV = "PAPERCLIP_SANDBOX_EXEC_CHANNEL";
 const SANDBOX_EXEC_CHANNEL_BRIDGE = "bridge";
 
 const DEFAULT_TAIL_POLL_INTERVAL_MS = 250;
+const DEFAULT_TAIL_MAX_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_TAIL_MAX_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_TAIL_TICK_TIMEOUT_MS = 15_000;
 const DEFAULT_TAIL_MAX_CONSECUTIVE_FAILURES = 3;
@@ -87,6 +88,7 @@ export function createSandboxRunLogTailFactory(
 ): SandboxRunLogTailFactory {
   const shellCommand = preferredShellForSandbox(options.shellCommand);
   const pollIntervalMs = normalizePositiveInt(options.pollIntervalMs, DEFAULT_TAIL_POLL_INTERVAL_MS);
+  const maxPollIntervalMs = Math.max(pollIntervalMs, DEFAULT_TAIL_MAX_POLL_INTERVAL_MS);
   const maxChunkBytes = normalizePositiveInt(options.maxChunkBytesPerTick, DEFAULT_TAIL_MAX_CHUNK_BYTES);
   const tickTimeoutMs = normalizePositiveInt(options.tickTimeoutMs, DEFAULT_TAIL_TICK_TIMEOUT_MS);
   const maxConsecutiveFailures = normalizePositiveInt(
@@ -165,7 +167,7 @@ export function createSandboxRunLogTailFactory(
       }
     }
 
-    async function tick(): Promise<void> {
+    async function tick(): Promise<boolean> {
       const result = await options.runner.execute({
         command: shellCommand,
         args: shellCommandArgs(buildTickScript()),
@@ -184,16 +186,21 @@ export function createSandboxRunLogTailFactory(
       }
       await emitBytes(streams[0], sections.stdout);
       await emitBytes(streams[1], sections.stderr);
+      return sections.stdout.length > 0 || sections.stderr.length > 0;
     }
 
     async function loop(): Promise<void> {
       let consecutiveFailures = 0;
+      let currentPollIntervalMs = pollIntervalMs;
       while (!stopped) {
-        await sleep(pollIntervalMs);
+        await sleep(currentPollIntervalMs);
         if (stopped) break;
         try {
-          await tick();
+          const receivedBytes = await tick();
           consecutiveFailures = 0;
+          currentPollIntervalMs = receivedBytes
+            ? pollIntervalMs
+            : Math.min(currentPollIntervalMs * 2, maxPollIntervalMs);
         } catch {
           consecutiveFailures += 1;
           if (consecutiveFailures >= maxConsecutiveFailures) {
