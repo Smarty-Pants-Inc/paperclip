@@ -1,4 +1,5 @@
 import { chatOpen, prepareOpen, type Outcome } from "./open-timing-store.fork";
+import { SAME_TASK_ROUTE, type SameTaskRoute } from "./open-route.fork";
 
 const QUIET_MS = 2_000;
 const DEADLINE_MS = 30_000;
@@ -40,8 +41,22 @@ function classicBody(viewport: Element) {
   return row?.querySelector(".paperclip-markdown") ?? null;
 }
 
+const taskKey = (path: string) => /^\/(?:[^/]+\/)?issues\/([^/]+)\/?$/.exec(path)?.[1];
+
 function observeOpen(chat: boolean, reload: boolean) {
-  const initialPath = location.pathname;
+  // Addresses of the one task being opened. The app can replace the address
+  // without leaving it: an unprefixed or wrong-prefix link gains the task's
+  // company (same key), and IssueDetail swaps a UUID or other alias for the
+  // identifier once that task has loaded (announced). Any other change leaves.
+  const paths = new Set([location.pathname]);
+  const elsewhere = () => {
+    const path = location.pathname;
+    if (paths.has(path)) return false;
+    const key = taskKey(path);
+    if (chat || !key || ![...paths].some(known => taskKey(known) === key)) return true;
+    paths.add(path);
+    return false;
+  };
   let save: ReturnType<typeof prepareOpen> | undefined;
   // A frame after the first measured milestone. No IndexedDB work in the head
   // or on the reveal frame. A page that gets no frame at all is best effort.
@@ -83,7 +98,7 @@ function observeOpen(chat: boolean, reload: boolean) {
   }
 
   function finish() {
-    if (location.pathname !== initialPath) return stop("navigated-away");
+    if (elsewhere()) return stop("navigated-away");
     if (observer) record(observer.takeRecords());
     const now = performance.now();
     if (settling && now >= lastWork + QUIET_MS) return stop("complete");
@@ -93,7 +108,7 @@ function observeOpen(chat: boolean, reload: boolean) {
   }
 
   function sample() {
-    if (location.pathname !== initialPath) return stop("navigated-away");
+    if (elsewhere()) return stop("navigated-away");
     const now = performance.now();
     if (!save && (newest !== MISSING || editable !== MISSING || settling)) prepare();
     // History and the dock are siblings. A loading shell is not an editable composer.
@@ -145,8 +160,12 @@ function observeOpen(chat: boolean, reload: boolean) {
     reloading = event.navigationType === "reload";
   }, { signal });
   window.navigation?.addEventListener("navigateerror", () => { reloading = false; }, { signal });
+  window.addEventListener(SAME_TASK_ROUTE, event => {
+    const { from, to } = (event as CustomEvent<Partial<SameTaskRoute>>).detail ?? {};
+    if (!chat && typeof from === "string" && typeof to === "string" && paths.has(from) && taskKey(to)) paths.add(to);
+  }, { signal });
   window.navigation?.addEventListener("currententrychange", () => {
-    if (location.pathname !== initialPath) stop("navigated-away");
+    if (elsewhere()) stop("navigated-away");
   }, { signal });
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stop("hidden");

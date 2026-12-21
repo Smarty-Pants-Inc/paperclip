@@ -10,7 +10,7 @@ To copy the numbers in Chromium DevTools, run `copy(JSON.stringify(await window.
 
 ## Reading the results
 
-Each row is one document open. In-app navigation and Back/Forward restores do not start another measurement. `direct` means a new navigation, not necessarily an empty browser cache. `reload` is a refresh. `page` is `chat` or `task`; `build` is the loaded page's source commit, or `null` if unknown.
+Each row is one document open. In-app navigation and Back/Forward restores do not start another measurement. A task link that the app rewrites to the task's own address (a missing or wrong company prefix, or a UUID replaced by the identifier) stays the same open; moving to another page or task is a departure. `direct` means a new navigation, not necessarily an empty browser cache. `reload` is a refresh. `page` is `chat` or `task`; `build` is the loaded page's source commit, or `null` if unknown.
 
 - `newestMs`: milliseconds from navigation start to the first frame with part of the latest saved message body in view. The check clips the body to the scroller, pinned header, dock and viewport, then verifies the body is under the point tested. A long reply need not fit in full. An older message is not a substitute. A jump to an old message, an empty task, or a Classic view that has not rendered its last virtual row can give `-1` (not seen).
 - `editableMs`: milliseconds to the first frame with a visible, enabled, writable text area or rich editor in the composer. An input inside a question card does not count. `-1` means no usable composer was seen.

@@ -147,3 +147,51 @@ for (const kind of ["task", "chat"] as const) {
     expect(sent.some((data) => forbidden.some((token) => data.includes(token) || data.includes(encodeURIComponent(token))))).toBe(false);
   });
 }
+
+// The app replaces a task link's address without leaving the task: an unprefixed
+// link gains its company and a UUID becomes the identifier. Both opens are the
+// same task's and must complete. A change to another task still leaves.
+test("task: a direct link the app rewrites keeps its open; another task does not", async ({ request, page }) => {
+  const marker = `AliasProbe${randomUUID()}`;
+  const company = await request.post("/api/companies", { data: { name: `Open aliases ${randomUUID()}` } });
+  expect(company.ok()).toBeTruthy();
+  const { id, issuePrefix } = await company.json();
+  const seed = async (title: string) => {
+    const issue = await request.post(`/api/companies/${id}/issues`, { data: { title, status: "backlog" } });
+    expect(issue.ok()).toBeTruthy();
+    const { id: issueId, identifier } = await issue.json();
+    const comment = await request.post(`/api/issues/${issueId}/comments`, {
+      data: { body: `${title} ${marker}`, clientRequestId: randomUUID() },
+    });
+    expect(comment.ok()).toBeTruthy();
+    return { issueId: issueId as string, identifier: identifier as string, commentId: (await comment.json()).id as string };
+  };
+  const task = await seed("Alias sample");
+  const other = await seed("Other task");
+  const canonical = `/${issuePrefix}/issues/${task.identifier}`;
+  const read = () => page.evaluate(() => (window as TimingWindow).chatOpen?.read());
+
+  await page.goto("/");
+  await page.evaluate(() => (window as TimingWindow).chatOpen?.clear());
+  const aliases = [`/issues/${task.identifier}`, `/${issuePrefix}/issues/${task.issueId}`];
+  for (const [index, alias] of aliases.entries()) {
+    await page.goto(alias);
+    await page.waitForURL((url) => url.pathname === canonical);
+    await expect(page.locator(`#comment-${task.commentId}`)).toContainText(marker);
+    await expect(page.getByTestId("task-chat-composer-input").locator('textarea, [contenteditable="true"]').first()).toBeEditable();
+    await expect.poll(async () => (await read())?.length, { message: `a sample for ${alias}`, timeout: 15_000 }).toBe(index + 1);
+    await expect.poll(async () => (await read())?.[index]?.outcome, { timeout: 15_000 }).toBe("complete");
+    const row = (await read())![index];
+    expect(row).toMatchObject({ page: "task", navigation: "direct" });
+    expect(row.newestMs).toBeGreaterThan(0);
+    expect(row.editableMs).toBeGreaterThan(0);
+  }
+
+  // Control: the same UUID open, then the address moves to a different task
+  // before the quiet window ends. That is a departure, not a complete open.
+  await page.goto(`/${issuePrefix}/issues/${task.issueId}`);
+  await page.waitForURL((url) => url.pathname === canonical);
+  await page.evaluate((path) => history.replaceState(history.state, "", path), `/${issuePrefix}/issues/${other.identifier}`);
+  await expect.poll(async () => (await read())?.[2]?.outcome, { timeout: 15_000 }).toBe("navigated-away");
+  expect((await read())!.filter((row) => row.outcome === "complete")).toHaveLength(2);
+});
