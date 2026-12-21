@@ -197,7 +197,8 @@ export function requiresCrashResume(evidence: Record<string, unknown>): boolean 
 
 // Fork: the sandbox provider's refusal of the Runner stage upload, recorded whole as the run's error under
 // 'native_session_interrupted'. It ends the run before the Runner starts, so before any turn of the task's session.
-const RUNNER_STAGE_UPLOAD_REFUSED = /^Boat (?:signed upload failed|private staging upload failed\.)$/;
+// The add-on's later wordings (a refused transfer, a deadline) name the same stage failure.
+const RUNNER_STAGE_UPLOAD_REFUSED = /^Boat (?:signed upload failed(?:: the transfer was refused|: deadline reached)?|private staging upload failed\.)$/;
 
 /** Fork: a native run that ended at the Runner stage upload, before the Runner started. */
 export function failedAtRunnerStageUpload(run: { errorCode: string | null; error?: string | null }): boolean {
