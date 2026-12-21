@@ -586,15 +586,23 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
               recoveryActionKind: readable ? stall.kind : null, recoveryActionStatus: stall.status, detailsWithheld: !readable },
           });
           result.woken += 1;
-        } catch {
+        } catch (error) {
           // A save of the skipped request is a known refusal, not a failed
-          // enqueue. Compare database timestamps, not the worker's clock.
+          // enqueue. Compare database timestamps, not the worker's clock. Use
+          // the receipt id admission carried out of its own save, so a newer
+          // refusal for the same waiter cannot set this attempt's backoff.
+          const details = error && typeof error === "object" && "details" in error ? error.details : null;
+          const refusalRequestId = details && typeof details === "object" && !Array.isArray(details)
+            && typeof (details as Record<string, unknown>).requestId === "string"
+            ? (details as Record<string, unknown>).requestId as string : null;
           const [savedSkip] = await db.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests)
             .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
               eq(agentWakeupRequests.agentId, waiter.assigneeAgentId!), eq(agentWakeupRequests.status, "skipped"),
               eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
-              isNull(agentWakeupRequests.runId), prior?.lastRequestedAt
+              isNull(agentWakeupRequests.runId),
+              refusalRequestId ? eq(agentWakeupRequests.id, refusalRequestId) : undefined,
+              prior?.lastRequestedAt
                 ? sql`${agentWakeupRequests.requestedAt} > ${prior.lastRequestedAt}::timestamptz` : undefined))
             .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
           if (savedSkip) {
