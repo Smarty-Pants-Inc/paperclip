@@ -444,6 +444,13 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
   });
 }
 
+/** A legacy mark or an unfinished attempt still owns the turn. A failed handback left the wakes untouched. */
+export function hasPendingStalledRunStop(value: unknown): boolean {
+  const stop = record(value);
+  const latest = Array.isArray(stop.attempts) ? stop.attempts.at(-1) : undefined;
+  return typeof stop.stoppedAt === "string" && record(latest).outcome !== "handback_failed";
+}
+
 /**
  * Give back the wakes of messages that were steered into a run which then ended before its model read them: the provider
  * acknowledged each one (the ACK cancelled the message's own wake), but no `userMessage` item shows the model took it up
@@ -461,7 +468,7 @@ export async function releaseUnreadSteeredWakes(db: Db, input: { companyId: stri
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
     const result = record(run?.resultJson);
     // An ended run, or a running one whose stalled-run stop is committed (its mark keeps automatic steering out).
-    if (!run || run.status === "queued" || (run.status === "running" && typeof record(result.stalledRunStop).stoppedAt !== "string")) return [];
+    if (!run || run.status === "queued" || (run.status === "running" && !hasPendingStalledRunStop(result.stalledRunStop))) return [];
     const acknowledgements = record(result.queuedSteeringAcknowledgements);
     const released = record(result.steeredWakeReleases);
     const done: string[] = [];
