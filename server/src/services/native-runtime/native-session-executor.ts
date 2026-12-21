@@ -4395,14 +4395,22 @@ async function verifiedBackupNamesSuspendedPriorRun(input: {
       || state.normalizedSessionId !== input.identity.normalizedSessionId
       || state.runnerInstanceId !== input.identity.runnerInstanceId
       || typeof state.runId !== "string" || !state.runId || state.runId === input.identity.runId) return false;
-    const [prior] = await input.db.select({ status: heartbeatRuns.status, runnerProfileJson: heartbeatRuns.runnerProfileJson })
-      .from(heartbeatRuns).where(and(
+    const [prior] = await input.db.select({ status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt,
+      runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, state.runId),
         eq(heartbeatRuns.companyId, input.execution.binding.companyId),
         eq(heartbeatRuns.agentId, input.execution.binding.agentId),
         eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)),
         eq(heartbeatRuns.runnerInstanceId, input.identity.runnerInstanceId))).limit(1);
     if (!prior || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status)) return false;
+    // Any other run of this session created after the predecessor may hold turns this save does not; keep the refusal.
+    const [newer] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+      eq(heartbeatRuns.agentId, input.execution.binding.agentId),
+      eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)),
+      gt(heartbeatRuns.createdAt, prior.createdAt),
+      notInArray(heartbeatRuns.id, [state.runId, input.execution.binding.runId]))).limit(1);
+    if (newer) return false;
     const persisted = record(prior.runnerProfileJson).nativeExecutionInput;
     if (persisted === undefined) return false;
     const priorExecution = parseNativeExecutionInput(persisted);

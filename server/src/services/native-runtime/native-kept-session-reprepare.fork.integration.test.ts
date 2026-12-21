@@ -44,7 +44,7 @@ describe.skipIf(!support.supported)("kept session re-prepared on a second contro
     await db?.$client.end(); await database?.cleanup();
   });
 
-  type Scenario = "intact" | "missing" | "unequal" | "foreign" | "current_run_lease" | "foreign_scope";
+  type Scenario = "intact" | "missing" | "unequal" | "foreign" | "current_run_lease" | "foreign_scope" | "live_predecessor" | "newer_run";
 
   async function runScenario(scenario: Scenario) {
     // Each scenario gets fresh controller state, as the second controller had.
@@ -93,6 +93,17 @@ describe.skipIf(!support.supported)("kept session re-prepared on a second contro
         providerLeaseId: box, remoteCwd, state: "saved", snapshotId: uuid() }, inheritedProcessIdentityRunId: a }) });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: at(-1100), nativePhase: "committed", driverKind,
       sessionIdAfter: providerSessionId, runnerProfileJson: profile(true) }).where(eq(heartbeatRuns.id, a));
+    // A predecessor still running, or a later run of the same session that ended after its save: the save is not the
+    // session's last word, so resuming from it could lose that later run's turns.
+    if (scenario === "live_predecessor") {
+      await db.update(heartbeatRuns).set({ status: "running", finishedAt: null, nativePhase: null }).where(eq(heartbeatRuns.id, a));
+    }
+    if (scenario === "newer_run") {
+      const c = uuid();
+      await db.insert(heartbeatRuns).values({ id: c, companyId, agentId, nativeIssueId: issueId, nativeSessionId: normalizedSessionId,
+        runnerInstanceId, runtimeMode: "native", status: "failed", issueId, contextSnapshot: { issueId }, invocationSource: "on_demand",
+        triggerDetail: "manual", createdAt: at(-600), startedAt: at(-590), finishedAt: at(-500), sessionIdBefore: providerSessionId });
+    }
     await db.update(heartbeatRuns).set({ driverKind, sessionIdBefore: providerSessionId, runnerProfileJson: profile(false) })
       .where(eq(heartbeatRuns.id, b));
     await db.update(issues).set({ executionRunId: b }).where(eq(issues.id, issueId));
@@ -199,7 +210,7 @@ describe.skipIf(!support.supported)("kept session re-prepared on a second contro
     expect(o.backupState).toMatchObject({ lifecycle: "suspended" });
   }, 120_000);
 
-  it.each(["missing", "unequal", "foreign", "current_run_lease", "foreign_scope"] as const)(
+  it.each(["missing", "unequal", "foreign", "current_run_lease", "foreign_scope", "live_predecessor", "newer_run"] as const)(
     "still fails closed when the backup is not an intact predecessor save (%s)", async scenario => {
       const o = await runScenario(scenario);
       expect(o.error).toBe("runner_state_identity_mismatch: authority_indeterminate");
