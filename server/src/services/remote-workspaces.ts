@@ -504,7 +504,8 @@ function recoveryPin(recipe: InitialRecipe, repository: NonNullable<RemoteWorksp
   return recipe.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath);
 }
 
-// Fork: a fresh workspace's independent repositories are prepared up to four at a time.
+// Fork: a fresh workspace's independent repositories are prepared up to four at a time;
+// recovery keeps one repository at a time, as before.
 const REMOTE_REPOSITORY_PREPARE_CONCURRENCY = 4;
 
 /**
@@ -512,7 +513,7 @@ const REMOTE_REPOSITORY_PREPARE_CONCURRENCY = 4;
  * start no new preparation, let every started one settle, then throw the earliest
  * failing entry in input order so the reported error does not depend on timing.
  */
-async function prepareRepositoriesBounded<T>(items: readonly T[], prepare: (item: T) => Promise<void>) {
+async function prepareRepositoriesBounded<T>(items: readonly T[], concurrency: number, prepare: (item: T) => Promise<void>) {
   if (items.length === 1) {
     await prepare(items[0]!);
     return;
@@ -527,7 +528,7 @@ async function prepareRepositoriesBounded<T>(items: readonly T[], prepare: (item
       catch (error) { failures[index] = { error }; failed = true; return; }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(REMOTE_REPOSITORY_PREPARE_CONCURRENCY, items.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
   const first = failures.find(failure => failure !== undefined);
   if (first) throw first.error;
 }
@@ -764,7 +765,8 @@ export async function prepareRemoteWorkspace(input: {
   if (sourceRepositories.length) {
     await measureRunPhase("workspace.remote.repositories", async () => {
       const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
-      await prepareRepositoriesBounded(sourceRepositories, async repository => {
+      // Fork: recovery prepares pinned repositories one at a time; a fresh workspace keeps the four-way ceiling.
+      await prepareRepositoriesBounded(sourceRepositories, recovering ? 1 : REMOTE_REPOSITORY_PREPARE_CONCURRENCY, async repository => {
         await input.assertOwned?.();
         // Only repositories already owned by the saved authority may rely on the
         // archive when their old local origin was intentionally omitted. New source
