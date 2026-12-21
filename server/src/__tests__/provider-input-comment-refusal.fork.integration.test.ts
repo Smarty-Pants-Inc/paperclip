@@ -113,15 +113,12 @@ describeEmbeddedPostgres("a comment wake with a secret value in a never-rewritte
       expect(authorNotice.body).not.toMatch(/\bretry\b/i);
       expect(JSON.stringify(authorNotice).includes(f.secretValue)).toBe(false);
     }
-    const holdNotice = comments.find(comment => comment.id !== commentId
-      && comment.clientRequestId !== `unmaskable-comment:${commentId}`
-      && (comment.presentation as { kind?: string } | null)?.kind === "system_notice");
-    expect.soft(holdNotice).toBeDefined();
-    if (holdNotice) {
-      expect.soft(holdNotice.body).toContain(FIELD_PATH);
-      expect.soft(holdNotice.body).toMatch(/\bchange\b/i);
-      expect.soft(holdNotice.body).not.toMatch(/\bretry\b/i);
-    }
+    const visibleRefusals = async () => (await ctx.db.select({ presentation: issueComments.presentation })
+      .from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system"))))
+      .filter(row => row.presentation?.title === "Message not sent");
+    expect.soft(await visibleRefusals()).toHaveLength(1);
+    expect.soft(authorNotice?.body).toMatch(/\bdiscard\b/i);
+    expect.soft(authorNotice?.body).toMatch(/\bchange\b/i);
 
     // The hold's step names changing the input, not Retry, and names the field path.
     const [issueAfter] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
@@ -154,6 +151,7 @@ describeEmbeddedPostgres("a comment wake with a secret value in a never-rewritte
     await hb.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId });
     await hb.drainActiveRunExecutions();
 
+    expect.soft(await visibleRefusals()).toHaveLength(1);
     // Nothing continued the same input automatically.
     expect((await f.runs()).map(entry => entry.status)).toEqual(["failed"]);
     const wakes = await ctx.db.select().from(agentWakeupRequests).where(
