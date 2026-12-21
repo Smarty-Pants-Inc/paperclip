@@ -3219,19 +3219,21 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = self.parse_inbound_provider_message(&line).map_err(|error| {
-                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                    trace.interpretation(
-                        frame_id,
-                        "rust_jsonrpc_parse",
-                        "codex.jsonrpc.invalid",
-                        "rejected",
-                        Vec::new(),
-                        "Provider frame was not valid JSON-RPC",
-                    );
-                }
-                error
-            })?;
+            let message = self
+                .parse_inbound_provider_message(&line)
+                .map_err(|error| {
+                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                        trace.interpretation(
+                            frame_id,
+                            "rust_jsonrpc_parse",
+                            "codex.jsonrpc.invalid",
+                            "rejected",
+                            Vec::new(),
+                            "Provider frame was not valid JSON-RPC",
+                        );
+                    }
+                    error
+                })?;
             (message, trace_frame_id)
         };
         if !allow_control && !self.disconnected_message_is_passive(&message) {
@@ -4235,10 +4237,7 @@ impl CodexProvider {
         }
     }
 
-    fn parse_inbound_provider_message(
-        &mut self,
-        line: &str,
-    ) -> Result<Value, LocalRunnerError> {
+    fn parse_inbound_provider_message(&mut self, line: &str) -> Result<Value, LocalRunnerError> {
         match parse_provider_message(line) {
             Ok(value) => {
                 self.record_rpc_frame("inbound", &value);
@@ -4279,6 +4278,7 @@ impl CodexProvider {
             "stdoutReaderFailed": self.process.stdout_failed(),
             "stdoutDrained": self.process.stdout_drained(),
             "outputChannelDisconnected": self.process.output_channel_disconnected(),
+            "closeOrder": self.process.close_order(),
         })
     }
 
@@ -4355,19 +4355,21 @@ impl CodexProvider {
             };
             self.last_stdout_at = Some(std::time::Instant::now());
             let trace_frame_id = self.trace_inbound(&line);
-            let message = self.parse_inbound_provider_message(&line).map_err(|error| {
-                if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
-                    trace.interpretation(
-                        frame_id,
-                        "rust_jsonrpc_parse",
-                        "codex.jsonrpc.invalid",
-                        "rejected",
-                        Vec::new(),
-                        "Provider frame was not valid JSON-RPC",
-                    );
-                }
-                ProviderRequestError::Ambiguous(error)
-            })?;
+            let message = self
+                .parse_inbound_provider_message(&line)
+                .map_err(|error| {
+                    if let (Some(trace), Some(frame_id)) = (self.trace.as_mut(), trace_frame_id) {
+                        trace.interpretation(
+                            frame_id,
+                            "rust_jsonrpc_parse",
+                            "codex.jsonrpc.invalid",
+                            "rejected",
+                            Vec::new(),
+                            "Provider frame was not valid JSON-RPC",
+                        );
+                    }
+                    ProviderRequestError::Ambiguous(error)
+                })?;
             if message.get("id").and_then(Value::as_u64) == Some(request_id)
                 && message.get("method").is_none()
             {
