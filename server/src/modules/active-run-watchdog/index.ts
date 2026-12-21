@@ -45,7 +45,8 @@ export function createActiveRunWatchdog(db: Db, config: ActiveRunWatchdogConfig)
   return {
     registerSilenceWork: (coordinator: Parameters<typeof registerActiveRunSilenceWork>[1], canRun: () => boolean,
       scan = scanSilentActiveRuns, enabled = async () => true) => registerActiveRunSilenceWork(db, coordinator, { reader: postgresAdapter,
-        scan, enabled, suspicionThresholdMs: config.suspicionThresholdMs }, canRun),
+        scan, enabled, suspicionThresholdMs: config.suspicionThresholdMs,
+        stalledRunStopThresholdMs: config.stalledRunStopThresholdMs ?? 0 }, canRun),
     buildRunOutputSilence: createBuildRunOutputSilence({
       reader: postgresAdapter,
       suspicionThresholdMs: config.suspicionThresholdMs,

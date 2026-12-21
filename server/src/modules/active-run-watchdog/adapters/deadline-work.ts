@@ -10,6 +10,7 @@ import { activeRunOwnerLiveUntil } from "../../../services/heartbeat/recovery-ru
 import { preparedStatements } from "../../../services/prepared-statements.js";
 import type { ScanSilentActiveRunsOptions } from "../application/use-cases.js";
 import type { WatchdogRunReader } from "../application/ports.js";
+import { nativeRunLastProgressAtSql } from "./postgres.js";
 
 type Entry = { id: string; companyId: string; issueId: string | null; dueAt: number; heldByPeer?: boolean };
 type ActiveRunSilenceShape = `${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}`;
@@ -35,6 +36,7 @@ const activeRunSilenceStatements = preparedStatements((db: Db, shape: ActiveRunS
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       lastActivity: activeRunSilenceLastActivitySql,
+      lastProgressAt: nativeRunLastProgressAtSql,
     })
     .from(heartbeatRuns)
     .where(
@@ -75,6 +77,7 @@ function readActiveRunSilenceCandidates(
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       lastActivity: activeRunSilenceLastActivitySql,
+      lastProgressAt: nativeRunLastProgressAtSql,
     })
     .from(heartbeatRuns)
     .where(
@@ -93,11 +96,14 @@ function readActiveRunSilenceCandidates(
 export function registerActiveRunSilenceWork(db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   owner: { reader: WatchdogRunReader; scan(input: ScanSilentActiveRunsOptions): Promise<unknown>;
-    suspicionThresholdMs: number; enabled(): Promise<boolean> },
+    suspicionThresholdMs: number; enabled(): Promise<boolean>; stalledRunStopThresholdMs?: number },
   canRun: () => boolean,
 ) {
   const cursors = new Map<string, string>();
   const controllerBootId = crossProcessWorkEnabled() ? currentControllerBootId() : undefined;
+  const stopThresholdMs = owner.stalledRunStopThresholdMs ?? 0;
+  const stallDueAt = (lastProgressAt: Date | null | undefined) =>
+    stopThresholdMs > 0 && lastProgressAt ? lastProgressAt.getTime() + stopThresholdMs : null;
   let enabled = false;
   async function load(scope?: LiveRunRecoveryScope) {
     const key = scope ? JSON.stringify({ companyId: scope.companyId, runId: scope.runId, issueId: scope.issueId }) : "*";
@@ -108,7 +114,10 @@ export function registerActiveRunSilenceWork(db: Db,
     const complete = rows.length < 100;
     if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
     return { complete, rows: rows.map(row => {
-      const dueAt = row.lastActivity.getTime() + owner.suspicionThresholdMs;
+      // A native run is also due when its provider progress reaches the stall bound. Output that is
+      // not progress (a steer's acknowledgement) moves only the silence deadline, never this one.
+      const dueAt = Math.min(row.lastActivity.getTime() + owner.suspicionThresholdMs,
+        stallDueAt(row.lastProgressAt) ?? Number.POSITIVE_INFINITY);
       return row.heldUntil ? { id: row.id, companyId: row.companyId, issueId: row.issueId,
         dueAt: Math.max(dueAt, row.heldUntil.getTime()), heldByPeer: true }
         : { id: row.id, companyId: row.companyId, issueId: row.issueId, dueAt };
@@ -135,14 +144,19 @@ export function registerActiveRunSilenceWork(db: Db,
       if (!run || run.status !== "running") return null;
       const started = run.lastOutputAt ?? run.processStartedAt ?? run.startedAt ?? run.createdAt;
       if (!started) return null;
-      const due = started.getTime() + owner.suspicionThresholdMs;
+      const silenceDue = started.getTime() + owner.suspicionThresholdMs;
+      const progress = stopThresholdMs > 0 && owner.reader.findRunProgress
+        ? await owner.reader.findRunProgress(entry.companyId, entry.id) : null;
+      const stallDue = stallDueAt(progress?.lastProgressAt);
+      const due = Math.min(silenceDue, stallDue ?? Number.POSITIVE_INFINITY);
       if (due > Date.now()) return { ...entry, dueAt: due };
       const decision = await owner.reader.findLatestDecision(entry.companyId, entry.id, new Date());
       if (decision.quietUntilDecision) return { ...entry, dueAt: decision.quietUntilDecision.snoozedUntil.getTime() };
       let next: number | null = null;
-      await owner.scan({ companyId: entry.companyId, runId: entry.id, ...(controllerBootId ? { controllerBootId } : {}), onDeferredDeadline: at => {
-        next = next === null ? at : Math.min(next, at);
-      } });
+      await owner.scan({ companyId: entry.companyId, runId: entry.id, ...(controllerBootId ? { controllerBootId } : {}),
+        // A stalled run may still have recent output (acknowledgements): look at it all the same.
+        ...(stallDue !== null && stallDue <= Date.now() ? { ignoreOutputSilence: true } : {}),
+        onDeferredDeadline: at => { next = next === null ? at : Math.min(next, at); } });
       return next === null ? null : { ...entry, dueAt: next };
     },
   }, canRun);

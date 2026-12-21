@@ -316,6 +316,8 @@ export type ScanSilentActiveRunsOptions = {
   controllerBootId?: string;
   /** The run's own Stop. Without it a stalled run is only reported, as before. */
   stopStalledRun?: StopStalledRun;
+  /** With `runId`: read the run even when it has recent output, because its stall bound is due. */
+  ignoreOutputSilence?: boolean;
 };
 
 type InspectOutcome =
@@ -339,10 +341,13 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
     run: RunSnapshot;
     sourceIssue: SourceIssueSnapshot | null;
     now: Date;
+    dismissedFalsePositive: boolean;
     stopStalledRun?: StopStalledRun;
   }): Promise<{ stopped: true } | { stopped: false; retryAt?: number }> {
     const stopThresholdMs = deps.stalledRunStopThresholdMs ?? 0;
     if (!input.stopStalledRun || stopThresholdMs <= 0 || !deps.reader.findRunProgress) return { stopped: false };
+    // A person or the recovery owner said this run's silence is not a fault: never stop it.
+    if (evaluateSuppression({ dismissedFalsePositive: input.dismissedFalsePositive }).suppressed) return { stopped: false };
     const progress = await deps.reader.findRunProgress(input.run.companyId, input.run.id);
     if (!progress) return { stopped: false };
     if (!isStalledRun(progress.lastProgressAt, input.now, stopThresholdMs)) {
@@ -405,7 +410,8 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
         if (foldOutcome.kind === "folded") return { kind: "folded", evaluationIssueId: foldOutcome.evaluationIssueId };
         // A fold that cannot settle the run (a native run always defers to its own finalization) leaves a
         // stalled turn running: it is stopped like any other.
-        const stall = await stopIfStalled({ run: input.run, sourceIssue, now: input.now, stopStalledRun: input.stopStalledRun });
+        const stall = await stopIfStalled({ run: input.run, sourceIssue, now: input.now,
+          dismissedFalsePositive: input.dismissedFalsePositive, stopStalledRun: input.stopStalledRun });
         if (stall.stopped) return { kind: "stopped" };
         const retryAt = earliest(foldOutcome.retryAt, stall.retryAt);
         return { kind: "skipped", ...(retryAt === undefined ? {} : { retryAt }) };
@@ -422,7 +428,8 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
       return { kind: "skipped" };
     }
 
-    const stall = await stopIfStalled({ run: input.run, sourceIssue, now: input.now, stopStalledRun: input.stopStalledRun });
+    const stall = await stopIfStalled({ run: input.run, sourceIssue, now: input.now,
+      dismissedFalsePositive: input.dismissedFalsePositive, stopStalledRun: input.stopStalledRun });
     if (stall.stopped) return { kind: "stopped" };
     const retryAt = stall.retryAt === undefined ? {} : { retryAt: stall.retryAt };
     return existing ? { kind: "existing", evaluationIssueId: existing.id, ...retryAt } : { kind: "skipped", ...retryAt };
@@ -430,7 +437,7 @@ export function createScanSilentActiveRuns(deps: ScanSilentActiveRunsDeps) {
 
   return async function scanSilentActiveRuns(opts?: ScanSilentActiveRunsOptions): Promise<ScanSilentActiveRunsResult> {
     const now = opts?.now ?? new Date();
-    const suspicionBefore = new Date(now.getTime() - deps.suspicionThresholdMs);
+    const suspicionBefore = opts?.ignoreOutputSilence && opts.runId ? now : new Date(now.getTime() - deps.suspicionThresholdMs);
     const candidates = await deps.reader.findCandidateSilentRuns({
       companyId: opts?.companyId,
       runId: opts?.runId,
