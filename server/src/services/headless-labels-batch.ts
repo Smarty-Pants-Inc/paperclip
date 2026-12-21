@@ -287,7 +287,13 @@ export async function createBatchIssuesPlan(
   actor: HeadlessActorContext,
   rawInput: unknown,
   /** Runs before any write with each agent a task would be assigned to; throws to refuse. */
-  options: { assertMayAssignAgent?: (agentId: string) => Promise<void> } = {},
+  options: {
+    assertMayAssignAgent?: (agentId: string) => Promise<void>;
+    assertTaskInAssigneeTrustBoundary?: (
+      agentId: string,
+      task: { projectId: string | null; parentId: string | null },
+    ) => Promise<void>;
+  } = {},
 ): Promise<BatchCreateIssuesResult> {
   const plan = validateAndSortBatchPlan(rawInput);
   if (!plan.ok) {
@@ -400,7 +406,13 @@ export async function createBatchIssuesPlan(
         assigneeAgentId: task.assigneeAgentId,
         for: task.for,
       });
-      if (assigneeAgentId) await options.assertMayAssignAgent?.(assigneeAgentId);
+      if (assigneeAgentId) {
+        await options.assertMayAssignAgent?.(assigneeAgentId);
+        await options.assertTaskInAssigneeTrustBoundary?.(assigneeAgentId, {
+          projectId: taskProjectId,
+          parentId: null,
+        });
+      }
 
       resolvedTaskConfigs.push({
         projectId: taskProjectId,

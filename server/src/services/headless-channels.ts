@@ -151,7 +151,13 @@ export async function createChannelPost(
   actor: HeadlessActorContext,
   rawBody: unknown,
   /** Runs before any write with the agent the post would be assigned to; throws to refuse. */
-  options: { assertMayAssignAgent?: (agentId: string) => Promise<void> } = {},
+  options: {
+    assertMayAssignAgent?: (agentId: string) => Promise<void>;
+    assertTaskInAssigneeTrustBoundary?: (
+      agentId: string,
+      task: { projectId: string | null; parentId: string | null },
+    ) => Promise<void>;
+  } = {},
 ): Promise<{ issue: HeadlessIssueView; created: boolean }> {
   const parsedBody = createChannelPostInputSchema.safeParse(rawBody);
   if (!parsedBody.success) {
@@ -320,6 +326,7 @@ export async function createChannelPost(
     originId,
     requestHash,
     assertMayAssignAgent: options.assertMayAssignAgent,
+    assertTaskInAssigneeTrustBoundary: options.assertTaskInAssigneeTrustBoundary,
   };
 
   if (!originId) {
