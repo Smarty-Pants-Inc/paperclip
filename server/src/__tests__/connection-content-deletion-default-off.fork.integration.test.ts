@@ -15,6 +15,7 @@ import {
   heartbeatRuns, issues, runnerApiResponseReservations, storedObjectDeletions, toolApplications, toolConnectionContentDeletions,
   toolConnections, toolInvocations,
 } from "@paperclipai/db";
+import { buildBuiltServerRuntime } from "./helpers/built-server-runtime.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // Deletion of what agents read through a connection is off unless it is switched on. These tests start the real
@@ -39,6 +40,7 @@ const OWED = "tool_connection.content_deletion_case_owed";
 const CONNECTION_NAME = "Board drive (draft)";
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
 const DEADLINE_MS = 60_000;
+let builtServerRuntime = "";
 
 type LogLine = { msg?: string; connectionId?: string; companyId?: string; caseKey?: string; issueId?: string; agentId?: string; start?: string };
 
@@ -58,7 +60,7 @@ async function startServerProcess(databaseUrl: string, home: string, env: Record
     secrets: { provider: "local_encrypted", strictMode: false, localEncrypted: { keyFilePath: join(home, "master.key") } },
     telemetry: { enabled: false }, updates: { checkEnabled: false },
   }), { mode: 0o600 });
-  const child: ChildProcess = spawn(process.execPath, ["--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"), join(serverRoot, "src/index.ts")], {
+  const child: ChildProcess = spawn(process.execPath, [builtServerRuntime], {
     cwd: serverRoot,
     stdio: ["ignore", "pipe", "pipe"],
     env: {
@@ -235,7 +237,11 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: sealing.privateKey.export({ format: "jwk" }).d!,
   });
 
+  let disposeBuiltServerRuntime: (() => Promise<void>) | undefined;
   beforeAll(async () => {
+    const built = await buildBuiltServerRuntime();
+    builtServerRuntime = built.entry;
+    disposeBuiltServerRuntime = built.dispose;
     home = await mkdtemp(join(tmpdir(), "connection-deletion-default-"));
     await writeFile(join(home, "master.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
     database = await startEmbeddedPostgresTestDatabase("paperclip-connection-deletion-default-");
@@ -252,6 +258,7 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     await new Promise<void>((resolve) => connector.close(() => resolve()));
     await database?.cleanup();
     if (home) await rm(home, { recursive: true, force: true });
+    await disposeBuiltServerRuntime?.();
   }, 60_000);
 
   async function company(caseAgentId: string = caseAgentIds[nextCaseAgent++]!) {
@@ -657,40 +664,6 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
     await expectNothingDeleted(f);
   }, 120_000);
 
-  it("ends Google access when Paperclip Cloud reports this instance removed, deletes nothing, and raises instance_removed", async () => {
-    const f = await fixture({ oauth: true });
-    // This instance is enrolled with Paperclip Cloud: the server runs with its connector settings.
-    await server.stop();
-    server = await startServerProcess(database.connectionString, home, connectorEnv());
-    try {
-      // Delete data was asked for this connection first, and its task is still open.
-      expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
-      await expectCases(f, "requested", 1);
-      instanceRemoved = true;
-      const enrollment = await server.api("GET", "/tools/oauth/cloud-connector/enrollment");
-      expect(enrollment.status, JSON.stringify(enrollment.body)).toBe(200);
-      expect(connectorOperations).toContain("status");
-      await expectNothingDeleted(f);
-      // The connections page reads the enrollment on each load. The instance was removed once: reading it again,
-      // also after the task is closed, raises no other task.
-      expect((await server.api("GET", "/tools/oauth/cloud-connector/enrollment")).status).toBe(200);
-      // The removal is its own case, once: the request's case does not absorb it.
-      expect(await recordedOn(f.connectionId, OWED)).toHaveLength(2);
-      const [task] = await expectCases(f, "instance_removed", 1);
-      await closeTask(task!.id);
-      expect((await server.api("GET", "/tools/oauth/cloud-connector/enrollment")).status).toBe(200);
-      expect(await recordedOn(f.connectionId, OWED)).toHaveLength(2);
-      expect(await recordedOn(f.connectionId, REPEATED)).toHaveLength(2);
-      // A task is only ever written for an owed case, and both owed cases are raised: no other task can follow.
-      expect(await tasksOf(f.companyId)).toHaveLength(2);
-      await expectNothingDeleted(f);
-    } finally {
-      instanceRemoved = false;
-      await server.stop();
-      server = await startServerProcess(database.connectionString, home, serverEnv());
-    }
-  }, 300_000);
-
   it("writes the access change and its owed case together: if the case cannot be recorded, the revocation fails too", async () => {
     const f = await fixture();
     await db.execute(sql.raw(`
@@ -836,4 +809,37 @@ describe.skipIf(!support.supported)("connection content deletion, left at its de
       .map((row) => row.objectKey)).toEqual([legacy]);
     expect(await exists(legacy)).toBe(true);
   }, 120_000);
+
+  it("ends Google access when Paperclip Cloud reports this instance removed, deletes nothing, and raises instance_removed", async () => {
+    const f = await fixture({ oauth: true });
+    // This instance is enrolled with Paperclip Cloud: the server runs with its connector settings.
+    await server.stop();
+    server = await startServerProcess(database.connectionString, home, connectorEnv());
+    try {
+      // Delete data was asked for this connection first, and its task is still open.
+      expect((await server.api("POST", `${f.url}/stored-content/deletion`)).status).toBe(403);
+      await expectCases(f, "requested", 1);
+      instanceRemoved = true;
+      const enrollment = await server.api("GET", "/tools/oauth/cloud-connector/enrollment");
+      expect(enrollment.status, JSON.stringify(enrollment.body)).toBe(200);
+      expect(connectorOperations).toContain("status");
+      await expectNothingDeleted(f);
+      // The connections page reads the enrollment on each load. The instance was removed once: reading it again,
+      // also after the task is closed, raises no other task.
+      expect((await server.api("GET", "/tools/oauth/cloud-connector/enrollment")).status).toBe(200);
+      // The removal is its own case, once: the request's case does not absorb it.
+      expect(await recordedOn(f.connectionId, OWED)).toHaveLength(2);
+      const [task] = await expectCases(f, "instance_removed", 1);
+      await closeTask(task!.id);
+      expect((await server.api("GET", "/tools/oauth/cloud-connector/enrollment")).status).toBe(200);
+      expect(await recordedOn(f.connectionId, OWED)).toHaveLength(2);
+      expect(await recordedOn(f.connectionId, REPEATED)).toHaveLength(2);
+      // A task is only ever written for an owed case, and both owed cases are raised: no other task can follow.
+      expect(await tasksOf(f.companyId)).toHaveLength(2);
+      await expectNothingDeleted(f);
+    } finally {
+      instanceRemoved = false;
+      await server.stop();
+    }
+  }, 300_000);
 });
