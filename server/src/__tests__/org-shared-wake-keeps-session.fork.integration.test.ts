@@ -111,9 +111,13 @@ async function publishFirstAutomationRun(fixture: Fixture, runtime: Runtime, bin
   await recordRunPromptSources(db, { companyId, runId, context: { paperclipWake: wake } });
   // A normal automation turn refreshes its own task context through the Runner's active-task tool.
   await db.update(issues).set({ executionRunId: runId }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-  const result = await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId })
-    .execute({ tool: "get_task_context", callId: randomUUID(), arguments: view ? { view } : {} });
-  if (!view) expect(result).toMatchObject({ activeTask: { id: issueId } });
+  const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+  const call = { tool: "get_task_context", callId: randomUUID(), arguments: view ? { view } : {} };
+  const result = await authority.execute(call);
+  if (!view) {
+    expect(result).toMatchObject({ activeTask: { id: issueId } });
+    expect(await authority.recover(call)).toMatchObject({ result: { activeTask: { id: issueId } } });
+  }
   const prepared = await prepareHeartbeatSession(db, await preparationFor(fixture, {
     runId, createdAt: new Date(now.getTime() - 60_000), responsibleUserId: alice, runtime, binding, taskSession: null, runState,
   }) as never);
@@ -201,7 +205,7 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
       if (scope === "dashboard") { settings.originKind = "responsibility_dashboard"; settings.originId = alice; }
       if (scope === "child") await db.insert(issues).values({ companyId, parentId: issueId, title: "Child" });
       if (scope === "question") await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions",
-        title: "Which color?", payload: { version: 1, questions: [{ id: "color", prompt: "Which color?",
+        title: "Which color?", payload: { version: 1, questions: [{ id: "color", prompt: "Which color?", selectionMode: "single",
           options: [{ id: "amber", label: "Amber" }, { id: "red", label: "Red" }] }] } });
       if (scope === "monitor") {
         const check = new Date(Date.now() + 3_600_000);
@@ -241,6 +245,8 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
     const second = await prepareSecondOnDemandRun(fixture, {
       responsibleUserId: fixture.bob, runtime: runtimeB, binding, taskSession: first.saved, runState: runState(),
     });
+    expect(first.record.personScopedReads).toBe(false);
+    expect(runtimeB.attribution.responsibleUserId).toBe(fixture.bob);
     expect(second.credentialIdentityResetRunId).toBeNull();
     expect(second.resetTaskSession).toBe(false);
     expect(second.taskResumeSessionId).toBe(first.sessionId);
