@@ -413,8 +413,10 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
 
   // Follow new content only when already pinned; otherwise hold position.
   // The observer above reports every size change before paint, so a commit that
-  // changes no size reads no layout here: only a position to open, a hash target
-  // to reach and the reader's own send do.
+  // changes no size reads no layout here for a reader who follows the bottom: only a
+  // position to open, a hash target to reach and the reader's own send do. A reader
+  // who holds a place reconciles on every content change, as before, because rows can
+  // move without the thread's size changing. So does any browser without an observer.
   useLayoutEffect(() => {
     if (!navigation.ready) return;
     const el = ref.current;
@@ -443,7 +445,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
       if (previousScrollHeight.current - readerBottom.current <= PIN_THRESHOLD_PX) setPinned(true);
       reconcile = true;
     }
-    if (reconcile) reconcileContent();
+    if (reconcile || !pinnedRef.current || typeof ResizeObserver === "undefined") reconcileContent();
   }, [contentKey, followKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
 
   // History status can insert or remove a row that the observer above does not watch.
