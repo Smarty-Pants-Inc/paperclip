@@ -117,7 +117,7 @@ import {
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
-import { savedRunCurrent } from "../saved-receipt-authority.js";
+import { savedDecision, savedRunCurrent } from "../saved-receipt-authority.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
@@ -15581,6 +15581,7 @@ async function executePaperclipNativeSessionAttempt(
   let scheduledResumeContinuation = false;
   let requireSameSession = false;
   let keptCrash: KeptPiCrash | null = null;
+  let automaticCodexResume = false;
   let crashResumeOpened = false;
   const startupContextBeforeClaim = nativeSessionStartups.get(input.execution.binding.runId)?.executionContext;
   try {
@@ -15631,6 +15632,7 @@ async function executePaperclipNativeSessionAttempt(
             .select({
               retryOfRunId: heartbeatRuns.retryOfRunId,
               requireSameSession: sql<boolean>`coalesce(${heartbeatRuns.contextSnapshot}->'requireSameSession' = 'true'::jsonb, false)`,
+              codexResume: sql<boolean>`${heartbeatRuns.contextSnapshot}#>>'{codexResumeDecision,wakeId}' = ${heartbeatRuns.wakeupRequestId}::text`,
               scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
               agentId: heartbeatRuns.agentId,
               companyId: heartbeatRuns.companyId,
@@ -15655,6 +15657,7 @@ async function executePaperclipNativeSessionAttempt(
             throw new Error("native_execution_binding_changed");
           }
           requireSameSession = boundRun.requireSameSession === true;
+          automaticCodexResume = boundRun.codexResume === true && !boundRun.resultJson?.firstTurnDispatchCommitted;
           // A cancellation can win after heartbeat dispatch admission but
           // before this claim. Never revive a terminal run or a settled startup.
           const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
@@ -17895,6 +17898,8 @@ async function executePaperclipNativeSessionAttempt(
                 if (run?.status === "running" && beforeCapTurn(run) &&
                     await capStart(tx as unknown as Db, run, "check", capPublications) !== "quiet") return null;
                 if (run && (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx as unknown as Db, run, "dispatch"))) {
+                  if (automaticCodexResume) throw new NativeCheckpointResumeRefusedError("codex_resume_refused",
+                    "The task or the saved Codex conversation changed before the resumed turn could start.");
                   if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
@@ -17934,6 +17939,17 @@ async function executePaperclipNativeSessionAttempt(
               issueId: input.execution.binding.issueId,
             }),
             onSessionAdmission: async () => {
+              if (automaticCodexResume) {
+                // Fork: backend setup can outlast Reset Sessions or a board edit.
+                // Recheck under the task lock, including a retained Runner. No I/O under it.
+                const binding = input.execution.binding;
+                const allowed = await input.db.transaction(async tx => {
+                  const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+                    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running")));
+                  return current && savedDecision(current)?.kind === "codex" && await savedRunCurrent(tx as unknown as Db, current, "dispatch");
+                });
+                if (!allowed) throw new NativeCheckpointResumeRefusedError("codex_resume_refused", "The saved Codex conversation changed before Runner launch.");
+              }
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // A new Runner receives the consumed environment now, not at the gate: re-admit it first.
               else await input.admitFreshRunnerLaunch?.();

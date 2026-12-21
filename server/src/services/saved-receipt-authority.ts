@@ -8,6 +8,7 @@ import { dependencyCheckoutVersion, settledDependencyDecision } from "./issue-de
 import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
+import { codexDecision, codexResumeRefusal, type CodexRelease } from "./native-runtime/codex-resume-decision.fork.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 
 type Wake = typeof agentWakeupRequests.$inferSelect;
@@ -15,7 +16,8 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "statusVersion" | "lastStatusDecisionId" |
   "assigneeAgentId" | "executionRunId" | "checkoutRunId">;
 export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusDecisionId"> & {
-  wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency";
+  wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency" | "codex";
+  codex?: CodexRelease;
   wait?: Record<string, unknown>;
   originalReason?: string | null;
   explicitRetryRunId?: string;
@@ -24,6 +26,9 @@ export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusD
 
 /** A copied context on a different request is not authority to release this one. */
 export function savedDecision(run: Pick<Run, "contextSnapshot" | "wakeupRequestId">): SavedDecision | null {
+  // Fork: a timeout continuation uses the same locked task and receipt gates.
+  const codex = codexDecision(run);
+  if (codex) return { ...codex, kind: "codex", codex };
   const person = run.contextSnapshot?.savedPersonDecision as SavedDecision | undefined;
   if (person && run.wakeupRequestId && person.wakeId === run.wakeupRequestId) return person;
   const dependency = settledDependencyDecision(run);
@@ -88,6 +93,8 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
       runId ? and(eq(agentWakeupRequests.runId, runId), inArray(agentWakeupRequests.status, ["queued", "claimed"]))
         : and(isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "deferred_issue_execution"))));
   if (!wake) return false;
+  if (decision.kind === "codex" && (!decision.codex || await codexResumeRefusal(tx,
+      { companyId: task.companyId, agentId, issueId: task.id }, decision.codex))) return false;
   const cutoff = decision.explicitRetryAt ? new Date(decision.explicitRetryAt) : wake.requestedAt;
   if (decision.kind === "dependency" || task.status === "blocked") {
     const [veto] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
@@ -155,7 +162,7 @@ export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checko
  * input from a previous provider attempt on a re-dispatched run. */
 export async function restoreSavedReceipt(tx: Db, run: typeof heartbeatRuns.$inferSelect, now: Date) {
   const decision = savedDecision(run);
-  if (!decision || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
+  if (!decision || decision.kind === "codex" || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
   // Retain only this run's own checkout transition. A later board edit must
   // not become a fresh grant just because we are returning the wake.
   const [owned] = decision.kind === "dependency" ? await tx.select({ version: issues.statusVersion }).from(issues).where(and(
