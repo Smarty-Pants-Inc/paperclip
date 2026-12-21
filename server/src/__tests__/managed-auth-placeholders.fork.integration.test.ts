@@ -186,6 +186,31 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
     expect(next.session.skillVersionsReplayed).toHaveLength(1);
   });
 
+  it("checks the selected skill source when a failed expanded writer published the newer version", async () => {
+    const f = await fixture();
+    const publish = await f.addSkill();
+    const completed = await f.turn("expanded");
+    await publish();
+    const failed = await f.turn("expanded");
+    await db.update(heartbeatRuns).set({ status: "failed", nativeSessionId: null, runnerProfileJson: null })
+      .where(eq(heartbeatRuns.id, failed.previousRun.id));
+    const next = await f.turn("current");
+    expect(next.session.taskResumeSessionId).toBe(f.sessionId);
+    expect(next.session.skillVersionsReplayed).toEqual([]);
+    const selected = await next.session.authorizeSavedContext({ savedRunId: completed.previousRun.id,
+      saved: completed.metadata.categoryFingerprints.runtimeSkills, current: next.metadata.categoryFingerprints.runtimeSkills });
+    expect(selected.skillVersionsReplayed).toHaveLength(1);
+    const again = await f.turn("current");
+    expect(again.session.taskResumeSessionId).toBe(f.sessionId);
+    expect(again.metadata.fingerprint).toBe(next.metadata.fingerprint);
+  });
+
+  it("does not waive a nonblank setting for the expanded list-free writer", async () => {
+    const f = await fixture();
+    await f.turn("expanded");
+    expect((await f.turn("current", { value: "1" })).session.resetTaskSession).toBe(true);
+  });
+
   it.each([{ value: "1" }, { omitLegacy: true }])("keeps nonblank and legacy entries binding: %j", async change => {
     const f = await fixture();
     const prior = await f.turn("current");
