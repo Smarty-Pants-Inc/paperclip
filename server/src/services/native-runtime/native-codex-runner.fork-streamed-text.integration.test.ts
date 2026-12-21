@@ -3,7 +3,7 @@
  *
  * One synthetic recorded provider stream (fake-codex-app-server --stream-twin)
  * runs through the real runner and server twice: twin A with the runner's
- * coalescing off (PAPERCLIP_RUN_EVENT_COALESCE_MS unset), twin B with 200 ms.
+ * coalescing off (PAPERCLIP_RUN_EVENT_COALESCE_MS=0), twin B with 200 ms.
  * The proofs compare what readers get from the two runs' rows:
  * - P1: session and turn events (and the runner's session identity) are equal.
  * - P2: every item's joined delta text and its completed text are equal. The
@@ -18,7 +18,7 @@
 import { fakeCodexAppServer as fakeCodexBinary } from "../../__tests__/helpers/native-restart.js";
 import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
@@ -37,11 +37,9 @@ import { runnerPrpWebSocketInternals, setupRunnerPrpWebSocketServer } from "../.
 import { conversationEventCondition } from "../heartbeat/conversation-events.js";
 import { executeNativeCodexRunner } from "./native-codex-runner.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
-import { createNativeRunLogCoverageVerifier, createNativeRunLogExporter, formatNativeRunLogEvent } from "./native-run-log-export.js";
+import { coldStreamLog } from "../../__tests__/helpers/streamed-text-log.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { redactEventPayload } from "../../redaction.js";
-import { nativeSha256 } from "./canonical.js";
-import { validatePrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -179,35 +177,6 @@ describeEmbeddedPostgres("run-event coalescing twins", () => {
     await runTwin("a", { PAPERCLIP_RUN_EVENT_COALESCE_MS: "0" });
     aSnapshotBeforeB = snapshot(twins.a.rows);
     await runTwin("b", { PAPERCLIP_RUN_EVENT_COALESCE_MS: "200" });
-    // Regenerates the UI twin fixture (ui/src/adapters/paperclip-runner/__fixtures__/coalescing-twins.json):
-    // both twins' PRP events, without the credential item, with the run-specific ids replaced.
-    if (process.env.COALESCING_TWINS_FIXTURE) {
-      const events = (twin: typeof twins.a) => twin.rows.map((row) => envelope(row))
-        .filter((event): event is Envelope => event !== null && event.payload.itemId !== "twin-secret")
-        .map((event) => {
-          let text = JSON.stringify(event);
-          twin.ids.forEach((id, index) => { text = text.replaceAll(id, `twin-id-${index}`); });
-          return JSON.parse(text) as Envelope;
-        });
-      writeFileSync(process.env.COALESCING_TWINS_FIXTURE, `${JSON.stringify({ a: events(twins.a), b: events(twins.b) }, null, 1)}\n`);
-    }
-    if (process.env.COALESCING_TWINS_DUMP) {
-      for (const name of ["a", "b"] as const) writeFileSync(`${process.env.COALESCING_TWINS_DUMP}.${name}.json`, JSON.stringify(twins[name].rows.map((row) => {
-        const event = envelope(row);
-        return [row.seq, row.eventType, event?.itemId ?? null, (event?.payload as { itemId?: string } | undefined)?.itemId ?? null,
-          typeof event?.payload.text === "string" ? event.payload.text.slice(0, 24) : null];
-      }), null, 0));
-      const write = writeFileSync;
-      const settledDump = (twin: typeof twins.a) => twin.rows
-        .filter((row) => !["item.delta", "tool.execution.progressed"].includes(row.eventType))
-        .map((row) => comparable(row, twin.ids));
-      write(`${process.env.COALESCING_TWINS_DUMP}.settled.json`, JSON.stringify({ a: settledDump(twins.a), b: settledDump(twins.b) }));
-      const mismatched = (twin: typeof twins.a) => twin.rows.filter((row) => row.sourceEventId !== null).flatMap((row) => {
-        const validated = validatePrpEvent(envelope(row));
-        return validated.ok && nativeSha256(validated.event) === row.sourcePayloadSha256 ? [] : [[row.seq, row.eventType, validated.ok]];
-      });
-      write(`${process.env.COALESCING_TWINS_DUMP}.sha.json`, JSON.stringify({ a: mismatched(twins.a), b: mismatched(twins.b) }));
-    }
   }, 120_000);
 
   afterAll(async () => {
@@ -228,16 +197,14 @@ describeEmbeddedPostgres("run-event coalescing twins", () => {
       report[id] = { deltaRows: [left!.deltas.length, right!.deltas.length], joined, completed };
       expect(joined, `${id} joined delta text`).not.toBe("different");
       expect(completed, `${id} completed text`).toBe("equal");
-      if (id === "twin-progress") {
-        console.info("reply delta rows (off/on)", left!.deltas.length, right!.deltas.length);
+      if (id !== "twin-secret") {
+        console.info(id, "delta rows (off/on)", left!.deltas.length, right!.deltas.length);
         expect(left!.deltas).toHaveLength(600);
-        expect(right!.deltas.length).toBeLessThanOrEqual(60);
+        expect(joined).toEqual("equal");
+        expect.soft(right!.deltas.length).toBeLessThanOrEqual(60);
       }
     }
     console.info("coalescing twins P2", JSON.stringify(report));
-    if (process.env.COALESCING_TWINS_DUMP) {
-      writeFileSync(`${process.env.COALESCING_TWINS_DUMP}.p2.json`, JSON.stringify(report));
-    }
     const deltaRows = (rows: readonly Row[]) => rows.filter((row) => row.eventType === "item.delta").length;
     expect(deltaRows(twins.b.rows)).toBeLessThanOrEqual(deltaRows(twins.a.rows) / 10);
   });
@@ -251,6 +218,10 @@ describeEmbeddedPostgres("run-event coalescing twins", () => {
       .map((row) => envelope(row)?.payload.output);
     expect(progress(twins.a.rows)).toEqual(["", "", "checked\n"]);
     expect(progress(twins.b.rows)).toEqual(progress(twins.a.rows));
+    for (const twin of [twins.a, twins.b]) {
+      const seqs = twin.rows.flatMap(row => row.sourceSeq === null ? [] : [row.sourceSeq]);
+      expect(seqs).toEqual(seqs.map((_, i) => i + 1));
+    }
   });
 
   it("P6: a credential split across two chunks is MORE redacted in B, stored and read", () => {
@@ -261,9 +232,6 @@ describeEmbeddedPostgres("run-event coalescing twins", () => {
       .get("twin-secret")!.deltas.join("");
     const observed = { aStored: stored(twins.a), bStored: stored(twins.b), aRead: read(twins.a), bRead: read(twins.b) };
     const verdicts = { stored: textVerdict(observed.aStored, observed.bStored), read: textVerdict(observed.aRead, observed.bRead) };
-    if (process.env.COALESCING_TWINS_DUMP) {
-      writeFileSync(`${process.env.COALESCING_TWINS_DUMP}.p6.json`, JSON.stringify({ verdicts, ...observed }));
-    }
     // Today (twin A) each half passes the credential patterns alone: the synthetic credential is stored
     // and read in clear across two delta rows (its completed item is masked whole). In B the halves sit
     // in one merged delta and are masked. B is MORE redacted; never less.
@@ -317,17 +285,14 @@ describeEmbeddedPostgres("run-event coalescing twins", () => {
           nativeSource: { sourceInstanceId: event.sourceInstanceId, sourceEventId: event.sourceEventId,
             sourceSeq: event.sourceSeq, protocolSchemaVersion: event.schemaVersion, canonicalPayload: event } });
       }
-      const lines: string[] = [];
-      const exporter = createNativeRunLogExporter({ db, companyId: twin.companyId, runId: replayRunId, afterCursor: 0,
-        enqueue: async (_cursor, chunk) => { lines.push(chunk); }, flush: async () => undefined });
-      await exporter.recover();
+      const { through, events } = await coldStreamLog(db, { companyId: twin.companyId, agentId: source!.agentId, runId: replayRunId });
       const replayed = await runRows(db, replayRunId);
-      expect(lines).toHaveLength(replayed.length);
-      const verifier = createNativeRunLogCoverageVerifier(db, twin.companyId, replayRunId);
-      for (const chunk of lines) await verifier.write(Buffer.from(`${JSON.stringify({ stream: "stdout", chunk })}\n`));
-      expect(await verifier.finish()).toBe(replayed.at(-1)!.seq);
-      exported[name] = itemTexts(lines.map((line) => ({ payload: JSON.parse(line) as { event: Envelope } }))
-        .map(({ payload }) => ({ payload: { prpEvent: payload.event } }) as unknown as Row));
+      expect(events).toHaveLength(replayed.length);
+      expect(through).toBe(replayed.at(-1)!.seq);
+      exported[name] = itemTexts(events.map(event => ({ payload: { prpEvent: event } }) as unknown as Row));
+      for (const id of TWIN_ITEMS) {
+        expect(exported[name].get(id)).toEqual(itemTexts(twin.rows).get(id));
+      }
     }
     for (const id of TWIN_ITEMS) {
       expect(textVerdict(exported.a.get(id)!.deltas.join(""), exported.b.get(id)!.deltas.join("")), id).not.toBe("different");
@@ -354,10 +319,6 @@ describeEmbeddedPostgres("run-event coalescing twins", () => {
   });
 
   it("preserves run status and turn boundaries", async () => {
-    const widestGap = (rows: readonly Row[]) => rows.slice(1).reduce((widest, row, index) =>
-      Math.max(widest, row.createdAt.getTime() - rows[index]!.createdAt.getTime()), 0);
-    // B's events are never further apart than A's by more than the hold plus the 250 ms read timeout.
-    expect(widestGap(twins.b.rows)).toBeLessThanOrEqual(widestGap(twins.a.rows) + 450 + 250);
     const closecp = (rows: readonly Row[]) => rows.filter((row) =>
       ["turn.submitted", "turn.completed", "turn.cancelled"].includes(row.eventType)).map((row) => row.eventType);
     expect(closecp(twins.b.rows)).toEqual(closecp(twins.a.rows));

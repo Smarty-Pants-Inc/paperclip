@@ -611,8 +611,8 @@ fn send_twin_stream(state: &FakeState, turn_id: &str) -> io::Result<()> {
         json!({"id": "twin-reasoning", "type": "reasoning", "summary": [], "content": []}),
     )?;
     let mut reasoning = String::new();
-    for index in 0..40 {
-        let text = format!("r{index} ");
+    for index in 0..600 {
+        let text = format!("reasoning part {index:04} / ");
         delta("item/reasoning/summaryTextDelta", "twin-reasoning", &text)?;
         reasoning.push_str(&text);
     }
