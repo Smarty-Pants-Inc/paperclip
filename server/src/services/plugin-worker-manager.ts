@@ -27,7 +27,7 @@ import { fork, type ChildProcess } from "node:child_process";
 import { beginIdleTrackedWork, readTaskDrain, trackIdleWork } from "./task-admission.js";
 import { EventEmitter } from "node:events";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
-import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { SETTINGS_OPERATOR_MANAGED_ERROR_CODE, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   JSONRPC_VERSION,
   JSONRPC_ERROR_CODES,
@@ -50,9 +50,12 @@ import {
   decodeChannelBytes,
   hostCallPolicyRefusalErrorData,
   hostCallRefusalErrorData,
+  readHostCallPolicyRefusal,
 } from "@paperclipai/plugin-sdk";
 import type {
+  JsonRpcError,
   JsonRpcId,
+  PluginHostCallPolicyRefusal,
   PluginInvocationContext,
   PluginInvocationScope,
   JsonRpcResponse,
@@ -82,6 +85,13 @@ import { traceparentFromContextToken } from "../instrumentation.js";
 
 /** Default timeout for RPC calls in milliseconds. */
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+
+/**
+ * Policy refusals the host itself carries to a failed action or data call, whatever the worker's SDK knows: a worker
+ * built before a reason joined the SDK's closed set fails the call without naming it. Only the operator's hidden
+ * setting, which a server without that key never returns; `primary_agent_owner` keeps its path through the worker.
+ */
+const HOST_CARRIED_POLICY_REFUSALS: ReadonlySet<PluginHostCallPolicyRefusal> = new Set([SETTINGS_OPERATOR_MANAGED_ERROR_CODE]);
 
 /**
  * Upper bound for the *default* RPC timeout path (15 minutes). Explicit
@@ -570,6 +580,8 @@ interface ActiveInvocation {
   scope: PluginInvocationScope;
   /** Host-only: the signed-in person a board user's performAction serves (never sent to the worker). */
   actingUserId?: string;
+  /** Host-only: a policy refusal from HOST_CARRIED_POLICY_REFUSALS that the host returned to a host call made in it. */
+  hostCallPolicyRefusal?: PluginHostCallPolicyRefusal;
   timer?: ReturnType<typeof setTimeout>;
   // The host-minted W3C `traceparent` for the active startup span, or undefined
   // when no startup span is active. The span host handler reads it to mint the
@@ -1350,6 +1362,18 @@ export function createPluginWorkerHandle(
     }
     activeInvocations.set(invocation.id, entry);
     return invocation;
+  }
+
+  /**
+   * A failed action or data call, with the policy refusal the host returned to one of its own host calls when the
+   * worker named none, so that the route answers the person with that refusal rather than a worker fault. A refusal
+   * the worker named stands as sent. Read before the call settles and its invocation is cleared.
+   */
+  function withHostPolicyRefusal(method: string, invocation: PluginInvocationContext | null, error: JsonRpcError): JsonRpcError {
+    if (method !== "performAction" && method !== "getData") return error;
+    const refusal = invocation ? activeInvocations.get(invocation.id)?.hostCallPolicyRefusal : undefined;
+    if (!refusal || readHostCallPolicyRefusal(error)) return error;
+    return { ...error, data: hostCallPolicyRefusalErrorData({ hostCallPolicyRefusal: refusal }) };
   }
 
   function clearInvocation(invocation: PluginInvocationContext | null): void {
@@ -2971,6 +2995,12 @@ export function createPluginWorkerHandle(
       // A policy refusal is not a host fault, and its wording names whose agent or conversation it concerned.
       if (refusal) log.warn({ method, refusal }, "host call refused");
       else log.error({ method, err: errorMessage }, "host handler error");
+      if (refusal && HOST_CARRIED_POLICY_REFUSALS.has(refusal)) {
+        // Kept on the invocation the call was made in, for the action or data call it may fail (withHostPolicyRefusal).
+        const invocationId = readNonEmptyString((request as { paperclipInvocationId?: unknown }).paperclipInvocationId);
+        const invocation = invocationId ? activeInvocations.get(invocationId) : undefined;
+        if (invocation) invocation.hostCallPolicyRefusal ??= refusal;
+      }
       try {
         sendMessage(
           createErrorResponse(
@@ -3751,7 +3781,7 @@ export function createPluginWorkerHandle(
           if (isJsonRpcSuccessResponse(response)) {
             settle(resolve, response.result as HostToWorkerMethods[M][1]);
           } else if ("error" in response && response.error) {
-            settle(reject, new JsonRpcCallError(response.error));
+            settle(reject, new JsonRpcCallError(withHostPolicyRefusal(method, invocation, response.error)));
           } else {
             settle(reject, new Error(`Unexpected response format for "${method}"`));
           }

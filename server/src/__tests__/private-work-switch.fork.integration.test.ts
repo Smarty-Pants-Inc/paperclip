@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, agentWakeupRequests, companyMemberships, createDb, instanceUserRoles, issues, projects } from "@paperclipai/db";
@@ -156,6 +156,39 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
     expect(result.status, JSON.stringify(result.body)).toBe(REFUSED.status);
     expect(result.body.code).toBe(REFUSED.code);
   };
+  /** Installs a local plugin whose worker, built with the SDK at `sdk`, makes a task private in its action. */
+  const installVisibilityPlugin = async (name: string, sdk: URL) => {
+    const root = join(home, name);
+    await mkdir(root);
+    await writeFile(join(root, "package.json"), JSON.stringify({
+      name, version: "1.0.0", type: "module", paperclipPlugin: { manifest: "./manifest.js", worker: "./worker.js" },
+    }));
+    const manifest = {
+      id: name, apiVersion: 1, version: "1.0.0", displayName: "Visibility", description: "Change task visibility",
+      author: "Example", categories: ["automation"], capabilities: ["issues.update"], entrypoints: { worker: "./worker.js" },
+    };
+    await writeFile(join(root, "manifest.js"), `export default ${JSON.stringify(manifest)};`);
+    await writeFile(join(root, "worker.js"), `
+      import { definePlugin, runWorker } from ${JSON.stringify(sdk.href)};
+      runWorker(definePlugin({ async setup(ctx) {
+        ctx.actions.register("mark-private", ({ issueId, companyId }) =>
+          ctx.issues.update(issueId, { visibility: "private" }, companyId));
+      } }), import.meta.url);
+    `);
+    const installed = await as("ada")("POST", "/plugins/install", { packageName: root, isLocalPath: true });
+    expect(installed.status, JSON.stringify(installed.body)).toBe(200);
+    expect(installed.body.status).toBe("ready");
+  };
+  /** Calls the plugin's action on a new open task; returns its answer and the task and its child as read after it. */
+  const markPrivateByPlugin = async (name: string) => {
+    const ada = as("ada");
+    const task = await ada("POST", `/companies/${companyId}/issues`, { title: `Plugin task (${name})` });
+    expect(task.status).toBe(201);
+    const child = await ada("POST", `/issues/${task.body.id}/children`, { title: `Plugin child (${name})` });
+    expect(child.status).toBe(201);
+    const action = await ada("POST", `/plugins/${name}/actions/mark-private`, { companyId, params: { issueId: task.body.id } });
+    return { action, task: (await ada("GET", `/issues/${task.body.id}`)).body, child: (await ada("GET", `/issues/${child.body.id}`)).body };
+  };
 
   beforeAll(async () => {
     home = await mkdtemp(join(tmpdir(), "private-work-switch-"));
@@ -223,7 +256,8 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
     expect(asked.status, JSON.stringify(asked.body)).toBe(201);
     expect(asked.body.visibility).toBe("private");
     expect(await personalProjects(people.ada.id)).toBe(1);
-    expect((await db.select().from(issues).where(eq(issues.title, "Create my dashboard")))[0]?.visibility).toBe("private");
+    expect((await db.select().from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.title, "Create my dashboard"))))[0]?.visibility).toBe("private");
 
     // The operator sets the key; the server restarts on the same database.
     await server.stop();
@@ -287,7 +321,8 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
   it("refuses a new private project and turning an open project private", async () => {
     const ada = as("ada");
     expectRefused(await ada("POST", `/companies/${companyId}/projects`, { name: "New private project", visibility: "private" }));
-    expect((await db.select().from(projects).where(eq(projects.name, "New private project")))).toHaveLength(0);
+    expect((await db.select().from(projects)
+      .where(and(eq(projects.companyId, companyId), eq(projects.name, "New private project"))))).toHaveLength(0);
     expectRefused(await ada("PATCH", `/projects/${standing.openProjectId}`, { visibility: "private" }));
     expect((await ada("GET", `/projects/${standing.openProjectId}`)).body.visibility).toBe("open");
     // A write of the value a standing private project already has is not a new private root.
@@ -461,37 +496,34 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
   });
 
   it("refuses a real plugin worker's issues.update without making the task or its child private", async () => {
-    const ada = as("ada");
-    const root = join(home, "visibility-plugin");
-    await mkdir(root);
-    const name = "example.visibility";
-    await writeFile(join(root, "package.json"), JSON.stringify({
-      name, version: "1.0.0", type: "module", paperclipPlugin: { manifest: "./manifest.js", worker: "./worker.js" },
-    }));
-    const manifest = {
-      id: name, apiVersion: 1, version: "1.0.0", displayName: "Visibility", description: "Change task visibility",
-      author: "Example", categories: ["automation"], capabilities: ["issues.update"], entrypoints: { worker: "./worker.js" },
-    };
-    await writeFile(join(root, "manifest.js"), `export default ${JSON.stringify(manifest)};`);
-    const sdk = new URL("../../node_modules/@paperclipai/plugin-sdk/dist/index.js", import.meta.url);
-    await writeFile(join(root, "worker.js"), `
-      import { definePlugin, runWorker } from ${JSON.stringify(sdk.href)};
-      runWorker(definePlugin({ async setup(ctx) {
-        ctx.actions.register("mark-private", ({ issueId, companyId }) =>
-          ctx.issues.update(issueId, { visibility: "private" }, companyId));
-      } }), import.meta.url);
-    `);
-    const installed = await ada("POST", "/plugins/install", { packageName: root, isLocalPath: true });
-    expect(installed.status, JSON.stringify(installed.body)).toBe(200);
-    expect(installed.body.status).toBe("ready");
-    const task = await ada("POST", `/companies/${companyId}/issues`, { title: "Plugin task" });
-    expect(task.status).toBe(201);
-    const child = await ada("POST", `/issues/${task.body.id}/children`, { title: "Plugin child" });
-    expect(child.status).toBe(201);
-    const action = await ada("POST", `/plugins/${name}/actions/mark-private`, { companyId, params: { issueId: task.body.id } });
-    expect.soft((await ada("GET", `/issues/${task.body.id}`)).body.visibility).toBe("open");
-    expect.soft((await ada("GET", `/issues/${child.body.id}`)).body.visibility).toBe("open");
+    await installVisibilityPlugin("example.visibility", new URL("../../node_modules/@paperclipai/plugin-sdk/dist/index.js", import.meta.url));
+    const { action, task, child } = await markPrivateByPlugin("example.visibility");
+    expect.soft(task.visibility).toBe("open");
+    expect.soft(child.visibility).toBe("open");
     expectRefused(action);
+  });
+
+  it("gives a plugin worker built with the SDK from before the key the same 403, and makes nothing private", async () => {
+    // A worker carries the SDK it was built with. Before this key, the SDK's closed set of policy refusals that a
+    // failed action hands back held only "primary_agent_owner", so such a worker fails the action without naming
+    // the operator's refusal. That entry is the SDK's whole change here: make that SDK from the built one without it.
+    const sdk = fileURLToPath(new URL("../../node_modules/@paperclipai/plugin-sdk/", import.meta.url));
+    const legacy = join(home, "legacy-plugin-sdk");
+    await cp(join(sdk, "dist"), join(legacy, "dist"), { recursive: true });
+    await cp(join(sdk, "package.json"), join(legacy, "package.json"));
+    await symlink(await realpath(join(sdk, "node_modules")), join(legacy, "node_modules"), "dir");
+    const refusals = join(legacy, "dist", "host-call-refusal.js");
+    await writeFile(refusals, (await readFile(refusals, "utf8"))
+      .replace(/\n *\/\*\* The hosting operator has disabled this write\. \*\/\n *"settings_operator_managed",/, ""));
+    const set = /HOST_CALL_POLICY_REFUSALS = \[([^\]]*)\]/.exec(await readFile(refusals, "utf8"))?.[1];
+    expect(set).toContain('"primary_agent_owner"');
+    expect(set).not.toContain("settings_operator_managed");
+    await installVisibilityPlugin("example.legacy-visibility", pathToFileURL(join(legacy, "dist", "index.js")));
+    const { action, task, child } = await markPrivateByPlugin("example.legacy-visibility");
+    expect.soft(task.visibility).toBe("open");
+    expect.soft(child.visibility).toBe("open");
+    expect(action.status, JSON.stringify(action.body)).toBe(REFUSED.status);
+    expect(action.body).toEqual({ code: REFUSED.code, message: "This action is disabled by the hosting operator." });
   });
 
   it("recovers the receipt of a private project committed before the key was set", async () => {
