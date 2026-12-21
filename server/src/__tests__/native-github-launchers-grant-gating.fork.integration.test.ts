@@ -12,6 +12,8 @@ import {
   authUsers,
   companyMemberships,
   companies,
+  companyObservability,
+  companySecrets,
   connectionGrants,
   createDb,
   heartbeatRuns,
@@ -21,15 +23,19 @@ import {
   toolConnectionInstalls,
   toolConnections,
 } from "@paperclipai/db";
-import type { NativeExecutionInput } from "../vendor/paperclip-runner/index.js";
-import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index.js";
+import { DEFAULT_AGENT_OBSERVABILITY_CAPTURE } from "@paperclipai/shared";
+import { createRunnerdCodexTransport } from "../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../realtime/runner-prp-ws.js";
 import { resolveManagedGitHubIdentitySelection } from "../services/git-credentials.js";
+import { resolveGitHubOperationCredentials, runHasLiveGitHubGrant } from "../services/github-operation-credentials.js";
+import { createAgentGrantStore } from "../services/tool-access/connections/agent-grant.js";
+import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { githubCredentialsFixture } from "./helpers/github-credentials-fixture.js";
-import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
+import { createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "./helpers/native-restart.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createNativeGitHubAccess } from "../services/native-runtime/native-github-access.js";
-import { reconcileSteeredIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
+import { initializeRunIdentity, reconcileSteeredIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
 
 const vault = vi.hoisted(() => ({
   installations: new Map<string, { account: { login: string }; repository_selection: "all" | "selected" }>(),
@@ -37,6 +43,10 @@ const vault = vi.hoisted(() => ({
     value: `personal-token-${input.responsibleUserId}`,
   })),
   resolveSecretValue: vi.fn(async () => "shared-token"),
+}));
+const runnerHooks = vi.hoisted(() => ({
+  execute: null as null | ((input: any, callActual: (input: any) => Promise<any>) => Promise<any>),
+  transport: null as null | ((options: any, actual: typeof createRunnerdCodexTransport) => any),
 }));
 vi.mock("../services/secrets.js", async (original) => {
   const actual = await original<typeof import("../services/secrets.js")>();
@@ -47,6 +57,22 @@ vi.mock("../services/secrets.js", async (original) => {
       resolveSecretValue: vault.resolveSecretValue,
       resolveUserSecretValue: vault.resolveUserSecretValue,
     }),
+  };
+});
+vi.mock("../vendor/paperclip-runner/index.js", async (original) => {
+  const actual = await original<typeof import("../vendor/paperclip-runner/index.js")>();
+  return {
+    ...actual,
+    createRunnerdCodexTransport: (options: Parameters<typeof actual.createRunnerdCodexTransport>[0]) =>
+      runnerHooks.transport ? runnerHooks.transport(options, actual.createRunnerdCodexTransport) : actual.createRunnerdCodexTransport(options),
+  };
+});
+vi.mock("../services/native-runtime/native-session-executor.js", async (original) => {
+  const actual = await original<typeof import("../services/native-runtime/native-session-executor.js")>();
+  return {
+    ...actual,
+    executePaperclipNativeSession: (input: Parameters<typeof actual.executePaperclipNativeSession>[0]) =>
+      runnerHooks.execute ? runnerHooks.execute(input, actual.executePaperclipNativeSession) : actual.executePaperclipNativeSession(input),
   };
 });
 vi.mock("../services/github-app-credentials.js", async (original) => ({
@@ -199,73 +225,24 @@ if (config.mode === 'steer') {
     return issueId;
   }
 
+  type RunHarness = {
+    scenario: Scenario;
+    root: string;
+    transports: ReturnType<typeof createRunnerdCodexTransport>[];
+    observedEnvironment?: Record<string, string>;
+    callerEnvironmentReference?: Record<string, string>;
+    callerEnvironmentSnapshot?: Record<string, string>;
+  };
+  let activeHarness: RunHarness | undefined;
+
   async function runHeartbeat(db: ReturnType<typeof createDb>, issueId: string, scenario: Scenario) {
-    const companyId = fixture.current.companyId;
     const agentId = fixture.current.agentId;
     const root = await mkdtemp(join(tmpdir(), "github-grant-run-"));
-    const report = join(root, "report.json");
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
-    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: (execution: NativeExecutionInput, context) => {
-      const backend = (async () => {
-        const runId = execution.binding.runId;
-        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-        const contract = execution.completionContract.contract;
-        await writeFile(report, JSON.stringify({
-          schema: `paperclip.run_result.v${SCHEMA_VERSION}`,
-          reportedWorkDisposition: "done",
-          summary: "GitHub probe checked.",
-          completionClaim: {
-            contractRevision: contract.revision,
-            objectiveSatisfied: true,
-            criteria: contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })),
-            remainingWork: [],
-          },
-          evidence: [], verification: [], artifacts: [], attentionRequests: [],
-        }));
-        const runRoot = join(fixture.current.runtimeRoot, `github-grant-${runId}`);
-        mkdirSync(runRoot, { recursive: true });
-        const configPath = join(runRoot, "probe-config.json");
-        writeFileSync(configPath, JSON.stringify({}));
-        const proxyPath = join(runRoot, "provider-proxy");
-        writeFileSync(proxyPath, proxySource(scenario, configPath, report), { mode: 0o700 });
-        return createNativeSessionBackend(execution, {
-          runnerInstanceId: run!.runnerInstanceId!,
-          environment: context?.runnerEnvironment?.() ?? {},
-          codexTransportFactory: recovery => {
-            const bundle = createRunnerdCodexTransport({
-              environment: context?.runnerEnvironment?.() ?? {},
-              codexCommand: proxyPath,
-              codexArgs: [
-                "--state-file", join(runRoot, "provider.json"),
-                "--terminal-result-file", report,
-                "--durable-turn-ids",
-              ],
-              runnerBinary: defaultCapabilityRunnerdBinary(),
-              stateDirectory: join(runRoot, "session"),
-              lifecyclePolicy: execution.session.lifecyclePolicy,
-              resumeProviderSession: recovery?.persistedSession,
-              providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
-              prpIdentity: {
-                runnerInstanceId: run!.runnerInstanceId!,
-                environmentLeaseId: execution.binding.executionWorkspaceId!,
-                runId,
-                normalizedSessionId: execution.session.normalizedSessionId!,
-                turnId: `turn-${runId}`,
-                itemId: `item-${runId}`,
-              },
-              controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
-            });
-            transports.push(bundle);
-            return bundle.transport;
-          },
-        });
-      })();
-      return {
-        descriptor: async () => (await backend).descriptor(),
-        openSession: async input => (await backend).openSession(input),
-        recoverSession: async (session, options) => (await backend).recoverSession!(session, options),
-      };
-    } });
+    const harness: RunHarness = { scenario, root, transports };
+    activeHarness = harness;
+    registerAssignedMcpGateway(db, createTestToolGatewayService(db));
+    const heartbeat = heartbeatService(db);
     try {
       await heartbeat.wakeup(agentId, {
         source: "on_demand", triggerDetail: "manual", reason: "manual",
@@ -275,15 +252,115 @@ if (config.mode === 'steer') {
       const [run] = await db.select().from(heartbeatRuns)
         .where(eq(heartbeatRuns.issueId, issueId))
         .limit(1);
-      return { run, root, transports, heartbeat };
+      return {
+        run, root, transports, heartbeat,
+        observedEnvironment: harness.observedEnvironment,
+        callerEnvironmentReference: harness.callerEnvironmentReference,
+        callerEnvironmentSnapshot: harness.callerEnvironmentSnapshot,
+      };
     } finally {
       for (const bundle of transports.splice(0)) await bundle.transport.close().catch(() => undefined);
+      if (activeHarness === harness) activeHarness = undefined;
       await rm(root, { recursive: true, force: true });
     }
   }
 
+  runnerHooks.execute = (input, callActual) => {
+    const harness = activeHarness;
+    if (harness && input?.runnerEnvironment && !harness.callerEnvironmentSnapshot) {
+      harness.callerEnvironmentReference = input.runnerEnvironment;
+      harness.callerEnvironmentSnapshot = { ...input.runnerEnvironment };
+    }
+    return callActual(input);
+  };
+  runnerHooks.transport = (options, actual) => {
+    const harness = activeHarness;
+    const runId = options?.prpIdentity?.runId;
+    if (!harness || !runId) return actual(options);
+    if (!harness.observedEnvironment) harness.observedEnvironment = { ...(options.environment ?? {}) };
+    const runRoot = join(fixture.current.runtimeRoot, `github-grant-${runId}`);
+    mkdirSync(runRoot, { recursive: true });
+    const report = join(runRoot, "report.json");
+    const configPath = join(runRoot, "probe-config.json");
+    writeFileSync(configPath, JSON.stringify({}));
+    const proxyPath = join(runRoot, "provider-proxy");
+    writeFileSync(proxyPath, proxySource(harness.scenario, configPath, report), { mode: 0o700 });
+    const criterionIds: string[] = options.resumeCompletionContract?.criterionIds ?? [];
+    writeFileSync(report, JSON.stringify({
+      schema: `paperclip.run_result.v${SCHEMA_VERSION}`,
+      reportedWorkDisposition: "done",
+      summary: "GitHub probe checked.",
+      completionClaim: {
+        contractRevision: options.resumeCompletionContract?.revision,
+        objectiveSatisfied: true,
+        criteria: criterionIds.map(criterionId => ({ criterionId, status: "satisfied", evidenceRefs: [] })),
+        remainingWork: [],
+      },
+      evidence: [], verification: [], artifacts: [], attentionRequests: [],
+    }));
+    const bundle = actual({
+      ...options,
+      codexCommand: proxyPath,
+      codexArgs: [
+        "--state-file", join(runRoot, "provider.json"),
+        "--terminal-result-file", report,
+        "--durable-turn-ids",
+      ],
+    });
+    harness.transports.push(bundle);
+    return bundle;
+  };
+
   function readProbe(path: string) {
     return JSON.parse(existsSync(path) ? readFileSync(path, "utf8") : "{}");
+  }
+
+  function remoteTarget(root: string, commands: string[] = []) {
+    const runner = {
+      execute: async (input: { command: string; args?: string[]; cwd?: string; env?: Record<string, string>; stdin?: string }) => {
+        commands.push([input.command, ...(input.args ?? [])].join(" "));
+        const startedAt = new Date().toISOString();
+        const child = promisify(execFile)(input.command, input.args ?? [], {
+          cwd: input.cwd ?? root, env: { ...process.env, ...input.env },
+          timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
+        });
+        child.child.stdin?.on("error", () => undefined);
+        child.child.stdin?.end(input.stdin ?? "");
+        try {
+          const result = await child;
+          return { ...result, exitCode: 0, signal: null, timedOut: false, pid: child.child.pid ?? null, startedAt };
+        } catch (error) {
+          const failure = error as { code?: number | string; signal?: string | null; stdout?: string; stderr?: string };
+          return { exitCode: typeof failure.code === "number" ? failure.code : 1, signal: failure.signal ?? null,
+            timedOut: false, stdout: failure.stdout ?? "", stderr: failure.stderr ?? String(error),
+            pid: child.child.pid ?? null, startedAt };
+        }
+      },
+    };
+    return {
+      kind: "remote" as const, transport: "sandbox" as const, environmentId: randomUUID(), leaseId: randomUUID(),
+      providerKey: "fixture", remoteCwd: root, streamRunLogs: false,
+      effectiveCapabilities: {
+        reusableLeases: true, nativeSyncIn: false, nativeSyncOut: false, persistentProcessSessions: false,
+        independentControlCommands: true, incrementalSessionOutput: false, concurrentSyncOperations: false,
+        duplexCommandStream: false, runnerWebSocketIngress: false,
+      },
+      sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: "fixture-sandbox" },
+      runner,
+    };
+  }
+
+  async function runLauncherGh(root: string, env: Record<string, string>, args: string[]) {
+    try {
+      const result = await promisify(execFile)(join(env.PAPERCLIP_GITHUB_LAUNCHER_DIR!, "gh"), args, {
+        cwd: root, env: { ...process.env, ...env }, timeout: 15_000, maxBuffer: 4 * 1024 * 1024,
+      });
+      return { stdout: result.stdout, stderr: result.stderr, exitCode: 0 };
+    } catch (error) {
+      const failure = error as { code?: number | string; stdout?: string; stderr?: string };
+      return { stdout: failure.stdout ?? "", stderr: failure.stderr ?? String(error),
+        exitCode: typeof failure.code === "number" ? failure.code : 1 };
+    }
   }
 
   beforeAll(() => {
@@ -469,5 +546,115 @@ if (config.mode === 'steer') {
       await Promise.allSettled([rm(granted.root, { recursive: true, force: true }), rm(ungranted.root, { recursive: true, force: true })]);
     }
   }, 120_000);
+
+  realProcessIt("setup keeps the caller runnerEnvironment unchanged and the Runner request carries observability and GitHub keys", async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    try {
+      const { companyId } = fixture.current;
+      await db.update(companies).set({ defaultResponsibleUserId: OWNER }).where(eq(companies.id, companyId));
+      await membership(db, OWNER); await membership(db, USER_A); await membership(db, USER_B);
+      await configuredConnection(db);
+      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.companyId, companyId));
+      const observation = {
+        companyId, revision: randomUUID(), enabled: true,
+        destination: { provider: "otlp" as const, endpointBaseUrl: "http://127.0.0.1:4318" },
+        capture: DEFAULT_AGENT_OBSERVABILITY_CAPTURE,
+      };
+      await db.insert(companyObservability).values(observation).onConflictDoUpdate({
+        target: companyObservability.companyId,
+        set: { ...observation, updatedAt: new Date() },
+      });
+      const issueId = await seedIssue(db, USER_A);
+      const root = await mkdtemp(join(tmpdir(), "github-grant-env-"));
+      const outFile = join(root, "probe.json");
+      const result = await runHeartbeat(db, issueId, { mode: "probe", outFile, ghArgs: ["api", "repos/example-org/app"] });
+      const caller = result.callerEnvironmentReference!;
+      const snapshot = result.callerEnvironmentSnapshot!;
+      const observed = result.observedEnvironment!;
+      expect(result.run, JSON.stringify(result.run)).toBeTruthy();
+      expect(caller).toBeTruthy();
+      expect(Object.keys(caller).sort()).toEqual(Object.keys(snapshot).sort());
+      expect({ ...caller }).toEqual(snapshot);
+      expect(snapshot.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT).toBeUndefined();
+      expect(snapshot.PAPERCLIP_GITHUB_LAUNCHER_DIR).toBeUndefined();
+      expect(observed.OTEL_EXPORTER_OTLP_LOGS_TIMEOUT).toBe("3000");
+      expect(observed.OTEL_EXPORTER_OTLP_TRACES_TIMEOUT).toBe("3000");
+      expect(observed.PAPERCLIP_GITHUB_LAUNCHER_DIR).toBeTruthy();
+      expect(observed.GH_CONFIG_DIR).toBeTruthy();
+      await rm(root, { recursive: true, force: true });
+    } finally { await db.$client.end({ timeout: 1 }); }
+  }, 150_000);
+
+  realProcessIt("a grant activated mid-run lets the active run get a token without a new run or Steer", async () => {
+    const db = createDb(fixture.current.temporary.connectionString);
+    try {
+      const { companyId, agentId } = fixture.current;
+      await db.update(companies).set({ defaultResponsibleUserId: OWNER }).where(eq(companies.id, companyId));
+      await membership(db, OWNER); await membership(db, USER_A); await membership(db, USER_B);
+      await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.companyId, companyId));
+      const { connectionId } = await configuredConnection(db);
+      const issueId = await seedIssue(db, USER_A);
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId, agentId, issueId, status: "running", contextSnapshot: { issueId },
+      });
+      await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId: USER_A, cause: "instruction" });
+      const root = await mkdtemp(join(tmpdir(), "github-grant-live-"));
+      const commands: string[] = [];
+      const target = remoteTarget(root, commands);
+      const access = await createNativeGitHubAccess({
+        scope: { companyId, agentId, issueId, runId },
+        target: target as never,
+        cwd: root,
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        resolveCredentials: binding => resolveGitHubOperationCredentials(db, binding),
+        hasLiveGitHubGrant: (binding, responsibleUserId) => runHasLiveGitHubGrant(db, { ...binding, responsibleUserId }),
+        launcherKey: randomUUID(),
+        onLog: async () => undefined,
+      });
+      const release = access.activate({ companyId, agentId, issueId, runId });
+      try {
+        const before = await runLauncherGh(root, access.env, ["api", "repos/example-org/app"]);
+        expect(before.stdout).toContain("token=[]");
+        expect(commands.some(command => command.includes("paperclip-bridge") && command.includes("ready.json"))).toBe(false);
+
+        const secretId = randomUUID();
+        await db.insert(companySecrets).values({
+          id: secretId, companyId, key: secretId, name: "Test GitHub token", scope: "company",
+        });
+        const actualSecrets = await vi.importActual<typeof import("../services/secrets.js")>("../services/secrets.js");
+        await actualSecrets.secretService(db).rotate(secretId, { value: "shared-token" });
+        const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+        const { current } = await createAgentGrantStore(db).upsertConnectAgentGrant({
+          companyId,
+          connection: connection!,
+          subjectAgentId: agentId,
+          credentialSecretRefs: [{ secretId, configPath: "oauth.access_token", versionSelector: "latest" }],
+        });
+        await db.update(connectionGrants).set({
+          providerTenant: { github: { userId: USER_A, login: USER_A, installationCount: 1, repositoryCount: 1,
+            repositorySelection: "selected", installationIds: ["1"], installationOwnerLogins: [USER_A] } },
+        }).where(eq(connectionGrants.id, current.id));
+
+        const launcherDirectory = access.env.PAPERCLIP_GITHUB_LAUNCHER_DIR!;
+        await waitForCondition("lazy GitHub transport to publish its broker", () => {
+          try {
+            const broker = JSON.parse(readFileSync(join(launcherDirectory, "broker.json"), "utf8"));
+            return Boolean(broker.url && broker.token);
+          } catch { return false; }
+        }, 20_000);
+        const after = await runLauncherGh(root, access.env, ["api", "repos/example-org/app"]);
+        expect(after.stdout).toContain("token=[shared-token]");
+        const [sameRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+        expect(sameRun?.id).toBe(runId);
+        const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+        expect(comments).toHaveLength(0);
+      } finally {
+        release();
+        await access.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    } finally { await db.$client.end({ timeout: 1 }); }
+  }, 150_000);
 
 });
