@@ -1,5 +1,6 @@
 import { refuseCapRetry } from "./cap-start.fork.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
+import { insertHeartbeatRun } from "../admitted-project.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -211,7 +212,7 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
     requestedByActorType: "system", requestedByActorId: "native_finalizer",
     payload: contextSnapshot,
   }).returning({ id: agentWakeupRequests.id });
-  await input.tx.insert(heartbeatRuns).values({
+  await insertHeartbeatRun(input.tx).values({
     id: retryId, companyId: run.companyId, agentId: run.agentId,
     invocationSource: "automation", triggerDetail: "system", status: "scheduled_retry",
     responsibleUserId: run.responsibleUserId, wakeupRequestId: wake.id,

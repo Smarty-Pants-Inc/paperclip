@@ -1,4 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
+import { ADMITTED_PROJECT_ID_KEY, admittedProjectOf } from "./admitted-project.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { harnessCheckoutStatuses } from "./native-runtime/native-tool-call-limit.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
@@ -2977,6 +2978,21 @@ export function heartbeatService(
         : false;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
+      // A run that starts fresh is admitted under its task's project as this preparation reads it, so its checkout,
+      // environment, connection guidance and tool decisions all come from one project. A task moved while the run was
+      // queued is a move before admission and applies in full. A run resuming its saved input, or in restart recovery,
+      // keeps the project it was admitted under. Saved before setup: the tool gateway reads the stored context.
+      if (issueContext && !routerHasPersistedInput && !runOptions.nativeRestartRecovery
+        && admittedProjectOf(context) !== (taskProjectId ?? null)) {
+        const admitted = taskProjectId ?? null;
+        context[ADMITTED_PROJECT_ID_KEY] = admitted;
+        if (admitted) context.projectId = admitted;
+        else delete context.projectId;
+        await db.update(heartbeatRuns).set({
+          contextSnapshot: sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'projectId') || ${JSON.stringify(
+            admitted ? { [ADMITTED_PROJECT_ID_KEY]: admitted, projectId: admitted } : { [ADMITTED_PROJECT_ID_KEY]: null })}::jsonb`,
+        }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)));
+      }
       const taskEnvironmentId = parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null;
       const applyPlanWakeDecisionToContext = (
         decision: Awaited<ReturnType<typeof resolveAcceptedPlanWakeRoutingDecision>>,
@@ -3118,6 +3134,14 @@ export function heartbeatService(
             : executionProjectId === taskProjectId
               ? taskProjectContext
               : await loadProjectContext(executionProjectId);
+          // Project environment, secrets and gateways follow the project the run was ADMITTED under (admitted-project.ts).
+          // A fresh start was just admitted under the task's project, so they match the workspace; only a resumed run can
+          // differ. A run admitted under NO project (an explicit null key) has no project environment, whatever project
+          // the task has now; only a run that predates the key falls back to the project its task has.
+          const admittedProject = admittedProjectOf(context);
+          const admittedProjectContext = admittedProject === undefined ? taskProjectContext
+            : admittedProject === null ? null
+              : admittedProject === taskProjectId ? taskProjectContext : await loadProjectContext(admittedProject);
           const workspacePolicyContext =
             workspaceProjectContext ??
             (!boundSourceWorkspace && !taskWorkspaceIntentRow?.intent && !issueContext?.projectWorkspaceId
@@ -3162,6 +3186,7 @@ export function heartbeatService(
             boundSourceWorkspace,
             selectedWorkspaceSource,
             taskProjectContext,
+            admittedProjectContext,
             executionProjectId,
             workspaceProjectContext,
             parsedProjectExecutionWorkspacePolicy,
@@ -3189,6 +3214,7 @@ export function heartbeatService(
         boundSourceWorkspace,
         selectedWorkspaceSource,
         taskProjectContext,
+        admittedProjectContext,
         executionProjectId,
         workspaceProjectContext,
         parsedProjectExecutionWorkspacePolicy,
@@ -3457,7 +3483,8 @@ export function heartbeatService(
             context,
             responsibleUserId,
             acceptedPlanContinuationWake,
-            taskProjectContext,
+            // Project environment and secrets follow the admitted project (admitted-project.ts).
+            taskProjectContext: admittedProjectContext,
             routineEnvContext,
             adoptingLiveRunner,
             sourceWorkspaceConfig: selection.sourceWorkspaceConfig,
@@ -3512,7 +3539,7 @@ export function heartbeatService(
         executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
           run, agent,
           task: { issueId, issueLaunchConfiguration: issueContext, context, responsibleUserId, acceptedPlanContinuationWake,
-            acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
+            acceptedPlanWakeRoutingDecision, taskProjectContext: admittedProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
             adoptingLiveRunner,
             liveRunnerAdoption: () => adoptsLiveRunner({ run, restartRecovery: runOptions.nativeRestartRecovery,
               leaseOwner: runOptions.nativeLeaseOwner, executionTarget: fenceExecutionTarget }),
@@ -3574,7 +3601,7 @@ export function heartbeatService(
       ];
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
         run, agent,
-        task: { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
+        task: { context, issueRef, issueContext, taskProjectContext: admittedProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
         session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec },
         config: {
           runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides,

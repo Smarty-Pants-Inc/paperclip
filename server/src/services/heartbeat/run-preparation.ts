@@ -1,4 +1,5 @@
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { ADMITTED_PROJECT_ID_KEY } from "../admitted-project.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -1997,6 +1998,10 @@ export function mergeCoalescedContextSnapshot(
   // admitted proof, but must never accept a new marker from an incoming wake.
   delete merged[PAPERCLIP_EXTERNAL_CHAT_EXECUTION_BOUND_KEY];
   delete merged[EXTERNAL_CHAT_QUESTION_RESPONSE_KEY];
+  // The run keeps the project it was admitted under (admitted-project.ts): an incoming wake never replaces it, and
+  // never adds one to a run that had none.
+  if (existing[ADMITTED_PROJECT_ID_KEY] === undefined) delete merged[ADMITTED_PROJECT_ID_KEY];
+  else merged[ADMITTED_PROJECT_ID_KEY] = existing[ADMITTED_PROJECT_ID_KEY];
   const mergedAttachmentOmissions = mergeExternalAttachmentOmissions(
     existing,
     incoming,
