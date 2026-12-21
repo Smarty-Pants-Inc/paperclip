@@ -20,6 +20,10 @@ import { attentionService } from "../services/attention.js";
 import { decisionService } from "../services/decisions.js";
 import { createDecisionWakeOriginAgent } from "../services/decision-wakeup.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
+import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
+import { wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
 import { confirmOnIssue } from "../services/headless-events-schedules-interactions.js";
 import { issueApprovalService } from "../services/issue-approvals.js";
 import { mutateTaskDependencies } from "../services/headless-task-dependencies.js";
@@ -129,6 +133,92 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     };
     return { companyId, agentId, reviewerId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker, childCompletion, patch, boardApp };
   }
+
+  it.each(["native", "no check marker", "no hold", "reblocked"] as const)("dispatches a last-blocker completion once (settled dependency wait: %s)", async scenario => {
+    const { companyId, agentId, reviewerId, issueId, blockerId, heartbeat, blockerCards, boardApp, patch } = await fixture("native");
+    const held = scenario !== "no hold";
+    // Leave the worker's slot occupied to see admission independently of provider turn follow-ups.
+    await h.db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: true } } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    const other = await h.insertIssue({ companyId, title: "Other work", identifier: "DEP-3", status: "in_progress", assigneeAgentId: agentId });
+    await h.db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other, status: "running", contextSnapshot: { issueId: other } });
+    let runId: string | undefined;
+    const readTask = async () => (await request(boardApp()).get(`/api/issues/${issueId}`).expect(200)).body;
+    const successors = () => h.db.select({ status: heartbeatRuns.status, id: heartbeatRuns.id, context: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.issueId, issueId), runId ? sql`${heartbeatRuns.id} <> ${runId}` : undefined,
+      eq(heartbeatRuns.invocationSource, "automation")));
+    const holds = () => h.db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+      eq(issueRecoveryActions.sourceIssueId, issueId)));
+    const receipts = () => h.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+    await h.db.update(issues).set({ status: "in_progress", assigneeAgentId: reviewerId })
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, blockerId)));
+    const completion = await nativeDecision(companyId, blockerId, reviewerId, "done");
+    await h.db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, completion.runId)));
+    await h.db.update(issues).set({ executionRunId: completion.runId }).where(and(
+      eq(issues.companyId, companyId), eq(issues.id, blockerId)));
+    if (held) {
+      const stall = await issueRecoveryActionService(h.db).upsertSourceScoped({ companyId, sourceIssueId: blockerId,
+        kind: "active_run_watchdog", ownerType: "board", cause: "adapter_failed", fingerprint: randomUUID(), nextAction: "Check the prerequisite" });
+      expect(await wakeWaitersOfStalledIssues(h.db, heartbeat.wakeup, { companyId, issueId })).toMatchObject({ woken: 1 });
+      const [wake] = await receipts();
+      expect(wake).toMatchObject({ reason: "issue_blocker_stalled", status: "queued" });
+      runId = wake!.runId!;
+      await h.db.update(heartbeatRuns).set({ status: "failed", nativeIssueId: issueId, runtimeMode: "native", nativePhase: "terminal_failure",
+        errorCode: "native_session_interrupted", error: "runner_remote_process_identity_unavailable", startedAt: new Date(), finishedAt: new Date() })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+      await h.db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, wake!.id)));
+      await issueRecoveryActionService(h.db).resolveActiveForIssue({ companyId, sourceIssueId: blockerId, actionId: stall.id,
+        status: "resolved", outcome: "restored" });
+      const cause = "native_continuation_requires_reconciliation";
+      await h.db.insert(nativeRunFinalizations).values({ companyId, runId, issueId, phase: "terminal_failure", failureCode: cause,
+        recoveryState: "blocked" });
+      await issueRecoveryActionService(h.db).upsertSourceScoped({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+        ownerType: "system", returnOwnerAgentId: agentId, cause, fingerprint: `native-continuation:${runId}`,
+        nextAction: "Recover the interrupted run", evidence: { runId, originalFailureCode: "native_session_interrupted" } });
+      resetBacklogContinuationPacingForTests(h.db);
+      await settleUnrecoverableExecutions(h.db);
+      expect(await holds()).toMatchObject([{ status: "resolved", outcome: "blocked", evidence: {
+        automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", runId } } }]);
+      // The completion can also arrive before a disposition pass stamps its first check.
+      if (scenario === "no check marker") await h.db.update(issueRecoveryActions).set({
+        evidence: sql`${issueRecoveryActions.evidence} - 'freshContinuationCheck'`,
+      }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+    }
+    expect(await readTask()).toMatchObject({ status: "blocked", blockerAttention: { state: "covered" } });
+    expect(await successors()).toHaveLength(0);
+    expect(await blockerCards()).toHaveLength(0);
+    const boardBlock = { owner: "board", action: "Wait for approval." };
+    if (scenario === "reblocked") await patch({ status: "blocked", unblockDescriptor: boardBlock });
+    await commitNativeStatusDecision(completion);
+    const dependencyReceipts = async () => (await receipts()).filter(r => r.reason === reason);
+    expect(await dependencyReceipts()).toMatchObject([{ reason, status: "queued", payload: { resolvedBlockerIssueId: blockerId } }]);
+    const dispatch = await heartbeat.dispatchPendingNativeStatusWakeups({ companyId, onError: e => { throw e; } });
+    await heartbeat.drainActiveRunExecutions();
+    if (scenario === "reblocked") {
+      expect(await readTask()).toMatchObject({ status: "blocked", unblockDescriptor: boardBlock });
+      expect(await successors()).toHaveLength(0);
+      return;
+    }
+    expect.soft((await readTask()).blockerAttention?.state).not.toBe("needs_attention");
+    expect.soft(await blockerCards()).toHaveLength(0);
+    expect.soft(dispatch).toMatchObject({ dispatched: 1, deferred: 0 });
+    const runs = await successors();
+    expect(runs).toMatchObject([{ status: "queued", context: held ? { previousRunId: runId } : { wakeReason: reason } }]);
+    expect(await dependencyReceipts()).toContainEqual(expect.objectContaining({ status: "coalesced", runId: runs[0]!.id }));
+    expect((await dependencyReceipts()).some(r => r.status === "deferred_issue_execution")).toBe(false);
+    if (held) expect(await holds()).toMatchObject([{ evidence: { continuationDelivery: "delivered", continuationRunId: runs[0]!.id } }]);
+    await settleUnrecoverableExecutions(h.db);
+    await deliverReconciledExecutions(h.db, heartbeat.wakeup);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    await heartbeat.drainActiveRunExecutions();
+    expect(await successors()).toHaveLength(1);
+  }, 60_000);
 
   it.each(["continue", "park", "comment first", "comment last"])("handles the deferred set_dependencies wake after the editing run ends: %s", async action => {
     const { companyId, agentId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker } = await fixture("native");
