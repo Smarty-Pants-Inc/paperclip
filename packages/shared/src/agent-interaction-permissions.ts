@@ -74,12 +74,13 @@ function allowlistIds(value: unknown): string[] | null {
 /**
  * Whether a stored interaction permission refuses an action from the given sender.
  * Absent/true allows all, false refuses all, and { only } refuses unless the sender is listed.
- * An unknown sender never matches an allowlist.
+ * An unknown sender never matches an allowlist. Any other stored value (a malformed allowlist, an empty one, a string)
+ * refuses: it is a receiver's restriction, so a value that cannot be read fails closed.
  */
 export function interactionPermissionRefuses(value: unknown, senderAgentId: string | null | undefined): boolean {
-  if (value === false) return true;
+  if (value === undefined || value === null || value === true) return false;
   const only = allowlistIds(value);
-  if (only === null) return false;
+  if (only === null || only.length === 0) return true;
   return !senderAgentId || !only.includes(senderAgentId);
 }
 
@@ -92,8 +93,9 @@ export type AgentInteractionEffectivePermissions = {
 export function resolveAgentInteractionPermissions(value: unknown): AgentInteractionEffectivePermissions {
   const record = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   return Object.fromEntries(AGENT_INTERACTION_PERMISSION_KEYS.map(key => {
-    const only = allowlistIds(record[key]);
-    return [key, only !== null ? { only } : record[key] !== false];
+    const value = record[key], only = allowlistIds(value);
+    // As interactionPermissionRefuses: an unreadable restriction reads as off, never as on.
+    return [key, only !== null && only.length > 0 ? { only } : value === undefined || value === null || value === true];
   })) as AgentInteractionEffectivePermissions;
 }
 
