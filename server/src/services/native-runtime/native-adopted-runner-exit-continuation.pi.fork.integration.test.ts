@@ -7,6 +7,7 @@ import { and, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { codexSemanticToolSpecs, type NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import {
+  agents,
   agentTaskSessions,
   authUsers,
   companies,
@@ -35,7 +36,8 @@ import {
   NativeProviderTerminalFailure,
 } from "../../vendor/paperclip-runner/index.js";
 import { readProcessStartedAt } from "../hot-restart.js";
-import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
+import { PROCESS_IDENTITY_RECORDED, recordNativeLocalProcessStopInTransaction } from "../native-local-process-stop.js";
+import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { heartbeatService } from "../heartbeat.js";
 import { persistHeartbeatRunProcessMetadata } from "../heartbeat/run-lifecycle.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
@@ -111,7 +113,7 @@ describeEmbeddedPostgres("native Pi run adopted after a server restart then lose
 
   /** A created Pi conversation that survives until its adopted Runner is stopped. */
   const refused = ["absent", "rejected", "missing_identity", "missing_group", "wrong_turn", "unrecoverable", "newer_rejection"] as const;
-  async function runPiAdoption(label: string, restoredTurn: "lost" | "live_provider" | typeof refused[number]) {
+  async function runPiAdoption(label: string, restoredTurn: "lost" | "live_provider" | typeof refused[number], order?: "timer" | "paused") {
     const { companyId, agentId: runAgentId, runtimeRoot } = environment.current;
     const fixture = await environment.seedRun(label, undefined);
     const { db, issueId, runId, native } = fixture;
@@ -362,6 +364,27 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(continuationTransports).toEqual([]);
       // Advance the durable deadline only; the reaper must verify the old writer, release quarantine and claim the run.
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+      if (order === "paused") {
+        await db.update(agents).set({ status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"] }).where(eq(agents.id, runAgentId));
+        await heartbeat.reapOrphanedRuns();
+        await heartbeat.drainActiveRunExecutions();
+        expect(continuationTransports).toEqual([]);
+        expect(await readFile(turnLog, "utf8")).toBe("turn\n");
+        const [waiting] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+        expect(waiting).toMatchObject({ phase: "retryable_failure", attempt: coordinator!.attempt, leaseOwner: null });
+        await db.update(agents).set({ status: "idle", lifecycleState: "ready", lifecycleHolds: [] }).where(eq(agents.id, runAgentId));
+        await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+      }
+      if (order === "timer") {
+        // The ordinary due timer can run after the reaper clears the dead Runner
+        // and records its stop, before restart recovery claims the surviving child.
+        await db.transaction(async tx => {
+          await tx.update(heartbeatRuns).set({ processPid: null, processGroupId: null, processStartedAt: null })
+            .where(eq(heartbeatRuns.id, runId));
+          await recordNativeLocalProcessStopInTransaction(tx as unknown as typeof db, failedRun!);
+        });
+        expect(await claimNativeSessionResumptions({ db, runIds: [runId], runnerInstanceId: native.runnerInstanceId })).toEqual([]);
+      }
       await heartbeat.reapOrphanedRuns();
       await heartbeat.drainActiveRunExecutions();
       const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -420,6 +443,14 @@ child.on('exit', code => process.exit(code ?? 0));
 
   realProcessIt("adoption: verified Pi runner exit with the provider process left running", async () => {
     await runPiAdoption(`ADOPTED-PI-LIVE-${randomUUID()}`, "live_provider");
+  }, 120_000);
+
+  realProcessIt("the ordinary timer cannot claim a surviving Pi provider after the Runner stop is recorded", async () => {
+    await runPiAdoption(`ADOPTED-PI-TIMER-${randomUUID()}`, "live_provider", "timer");
+  }, 120_000);
+
+  realProcessIt("a paused agent does not resume a dead provider on the adoption retry", async () => {
+    await runPiAdoption(`ADOPTED-PI-PAUSE-${randomUUID()}`, "lost", "paused");
   }, 120_000);
 
   realProcessIt("adoption: verified Pi runner exit resumes once", async () => {
