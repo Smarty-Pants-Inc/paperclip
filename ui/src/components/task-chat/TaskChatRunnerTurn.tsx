@@ -687,6 +687,11 @@ function RunnerTurnContent({
   const hasContent = taskChatRunHasContent(timelineRows) || Boolean(response?.text.trim()) || Boolean(savedResponses?.length) ||
     compactWorkDisclosure;
   // A response wake can complete the answer while leaving the conversation open.
+  // Fork: Copy carries only prose this turn shows: a final whose saved reply was deleted stays out (split reply).
+  const visibleForCopy = (items: readonly TaskChatItem[]): TaskChatItem[] => items.flatMap((item): TaskChatItem[] =>
+    item.kind === "message" && hiddenNativeFinals.has(item.id) ? [] :
+      item.kind === "activity_phase" && item.interstitial && hiddenNativeFinals.has(item.interstitial.id)
+        ? [{ ...item, interstitial: undefined }] : [item]);
   const answerRunClock = final && !failed && !personStopped && !savedMarkerResponse && !pendingWait &&
     !(waitingForContinuation && continuationLabel && !acceptedWake) ? finalRunClock : undefined;
   // A person's Stop has one run ending, even if the provider seals its answer
@@ -705,7 +710,7 @@ function RunnerTurnContent({
       ? "" : answerEndState({ duration, failed, cancelled, personStopped,
         waitingLabel: waitingForContinuation ? continuationLabel : null }))}
     at={finishedAtMs ?? final?.createdAtIso ?? final?.atMs}
-    timestamp={final?.timestamp} copyText={final?.text || answerCopyText(turnItems)}
+    timestamp={final?.timestamp} copyText={final?.text || answerCopyText(visibleForCopy(turnItems))}
     notice={pendingWait ? undefined : footerNotice} retry={pendingWait || waitingForContinuation ? undefined : footerRetry} /> : null;
   if (response) {
     // Saving changes the answer's identity, not where its prose was authored.

@@ -686,9 +686,15 @@ function withdrawnCarrierClosure(
   if (input.answerCarriersComplete === false) return { all: true, slots: new Set() };
   const withdrawn = (input.answerCarriers ?? []).filter(carrier => carrier.deleted || carrier.masked);
   if (withdrawn.length === 0) return { all: false, slots: new Set() };
-  if (withdrawn.some(carrier => carrier.recorded === false)) return { all: true, slots: new Set() };
   const slots = new Set<number>();
   for (const carrier of withdrawn) {
+    // Fork: a withdrawn carrier of unknown ownership closes only its own known steering slot; with no known slot it closes them all (split reply).
+    if (carrier.recorded === false) {
+      const slot = slotForCarrier(carrier.commentId);
+      if (slot === undefined) return { all: true, slots: new Set() };
+      slots.add(slot);
+      continue;
+    }
     if (!withdrawnCarrierWasReused(input.resultJson, carrier.commentId)) continue;
     const slot = slotForCarrier(carrier.commentId);
     if (slot === undefined) return { all: true, slots: new Set() };

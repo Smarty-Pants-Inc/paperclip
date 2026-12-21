@@ -956,10 +956,15 @@ function chooseHeartbeatRunResponse(input: {
     // an earlier answer that only repeats a line inside a later one is not held.
     const assigned = allocateWholeLineSpans([...bySourceEventId.values()]);
     if (!assigned.has(finalSourceEventId)) return {};
+    // Fork: a final that is the comment's whole body is held too, even where the chosen final's line
+    // sits inside it, so a reader draws the saved body once and a deletion closes both (split reply).
+    const bodyLineCount = text.split(/\r?\n/).filter(line => line.trim()).length;
+    const holdsWholeBody = (sourceEventId: string) => Boolean(bySourceEventId.get(sourceEventId)?.spans
+      .some(span => span.start === 0 && span.end === bodyLineCount));
     const sourceEventIds: string[] = [];
     for (const candidate of input.runFinalMessages ?? [input.finalAgentMessage]) {
       const sourceEventId = readCommentText(candidate?.sourceEventId);
-      if (sourceEventId && assigned.has(sourceEventId) && !sourceEventIds.includes(sourceEventId))
+      if (sourceEventId && (assigned.has(sourceEventId) || holdsWholeBody(sourceEventId)) && !sourceEventIds.includes(sourceEventId))
         sourceEventIds.push(sourceEventId);
     }
     if (!sourceEventIds.includes(finalSourceEventId)) sourceEventIds.push(finalSourceEventId);

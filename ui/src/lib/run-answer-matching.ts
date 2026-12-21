@@ -239,7 +239,12 @@ export function matchRunAnswers(
   const textOwned = new Set<string>();
   for (const [form, text] of [[exactText, (key: string) => exact.get(key)!], [looseText, (key: string) => looseText(exact.get(key)!)]] as const) {
     for (const comment of comments) {
-      if (ownedByComment.has(comment.id)) continue;
+      // Fork: a final that is the comment's whole body still owns it when the comment already carries
+      // recorded finals whose lines all sit inside that body, so the saved body is drawn once (split reply).
+      if (ownedByComment.has(comment.id) && !(ownedByComment.get(comment.id) ?? []).every(key => {
+        const owned = finals.find(final => final.key === key);
+        return owned !== undefined && holdsWholeLines(comment.body, savedFormText(owned.text, companyPrefix), companyPrefix, "span");
+      })) continue;
       // A comment is already in saved form.
       const body = form(comment.body);
       if (!body) continue;

@@ -50,7 +50,7 @@ async function setupDistinct(request: Parameters<typeof setup>[0]) {
   }));
   const chatPath = `/api/companies/${company.id}/chats/${agent.id}`;
   return {
-    company, agent, chatPath,
+    company, agents: [agent], agent, chatPath,
     route: `/${company.issuePrefix}/chats/${agent.id}`,
     restore: async () => {
       const runs = await json(await request.get(`/api/companies/${company.id}/live-runs`));
@@ -1613,6 +1613,111 @@ test("a masked combined reuse with both a decision source and held ids hides bot
     await expect(scroller.getByText(independent, { exact: true }),
       "the independent answer stays once on mobile").toHaveCount(1, { timeout: 10_000 });
     await screenshot(page, "masked-combined-reuse-reloaded-390x844");
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a saved reply that is exactly the earlier answer shows once when the later answer repeats one of its lines", async ({ page, request }) => {
+  const f = await setupDistinct(request);
+  const first = "Build\nPassed";
+  const second = "Passed";
+  try {
+    // One steering slot: the saved reply's whole body is the earlier answer, and the writer recorded
+    // only the later answer, a line inside it, as held.
+    const route = await seedSplitTurn(request, f, {
+      first, second, savedBody: first, heldReuse: true, reuseDecisionSource: true,
+    });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "one-slot-exact-earlier-answer");
+    const builds = async () => (await scroller.innerText()).split("Build").length - 1;
+    await expect.poll(builds, { message: "the earlier answer's first line is drawn once", timeout: 10_000 }).toBe(1);
+    expect(await builds(), "and stays drawn once").toBe(1);
+  } finally {
+    await f.restore();
+  }
+});
+
+test("deleting an unrelated note after a heard steer keeps the independent earlier answer", async ({ page, request }) => {
+  const f = await setupDistinct(request);
+  const first = "The garden beds need full sun in the morning.";
+  const second = "The seeds arrive on Monday morning.";
+  const steer = "Please answer the seed part too.";
+  const note = "Note: the greenhouse door was open.";
+  let runId = "";
+  try {
+    const route = await seedSplitTurn(request, f, {
+      first, second, savedBody: second, steer: { body: steer }, note, ordinaryTask: true,
+      onSeed: (ids) => { runId = ids.runId; },
+    });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false }), "the note is drawn").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }), "the earlier answer shows before the deletion")
+      .toHaveCount(1, { timeout: 10_000 });
+    const sql = database();
+    try {
+      await sql`update issue_comments set deleted_at = now(), deleted_by_type = 'user', deleted_by_user_id = 'local-board'
+        where created_by_run_id = ${runId} and body = ${note}`;
+    } finally {
+      await sql.end();
+    }
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "deleted-unrelated-note-after-heard-steer");
+    await expect(scroller.getByText(note, { exact: false }), "the deleted note is gone").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the independent earlier answer stays after the note is deleted").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }), "the saved later answer stays").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("Copy on a failed turn whose reused reply was deleted never copies the deleted answers", async ({ page, request }) => {
+  const f = await setupDistinct(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const savedBody = `${first}\n\n${second}`;
+  let runId = "";
+  try {
+    const route = await seedSplitTurn(request, f, {
+      first, second, savedBody, heldReuse: true, deletedSaved: true, heldSourceEventIds: [2, 4], reuseDecisionSource: true,
+      onSeed: (ids) => { runId = ids.runId; },
+    });
+    const sql = database();
+    try {
+      await sql`update heartbeat_runs set status = 'failed' where id = ${runId}`;
+    } finally {
+      await sql.end();
+    }
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }), "the deleted earlier answer is not drawn").toHaveCount(0);
+    await expect(scroller.getByText(second, { exact: false }), "the deleted later answer is not drawn").toHaveCount(0);
+    const copy = scroller.getByRole("button", { name: "Copy message" }).last();
+    await expect(copy, "the failed turn offers Copy").toBeVisible({ timeout: 10_000 });
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
+    await page.evaluate(() => navigator.clipboard.writeText(""));
+    await copy.click();
+    await screenshot(page, "failed-turn-copy-after-deleted-reuse");
+    const copied = await page.evaluate(() => navigator.clipboard.readText());
+    expect(copied, "Copy leaves out the deleted earlier answer").not.toContain(first);
+    expect(copied, "Copy leaves out the deleted later answer").not.toContain(second);
   } finally {
     await f.restore();
   }
