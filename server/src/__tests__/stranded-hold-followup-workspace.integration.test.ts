@@ -5,7 +5,7 @@ import path from "node:path";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, statusDecisions,
+  agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, statusDecisions,
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -15,6 +15,7 @@ import { recoveryService } from "../services/recovery/service.js";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { reserveRemoteWorkspace } from "../services/remote-workspaces.js";
 import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../services/remote-workspace-writer-hold.js";
+import { continueTasksAfterWorkspaceWriterReleased } from "../services/recovery/released-writer-escalation.js";
 import { strandedHoldContinuesAutomatically } from "../services/recovery/stranded-hold-continuation.js";
 import { RELEASED_WORKSPACE_WRITER_OUTCOME } from "../services/recovery/released-writer-escalation.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
@@ -243,6 +244,133 @@ describePostgres("stranded hold continuation of a follow-up that reuses a remote
     }
   }, 60_000);
 
+  it("races the sweep and recovery dispatchers plus a drain whose caller lost settlement for one pending wake, admitting one continuation run", async () => {
+    const f = await seedCompany();
+    const issueId = await seedIssue(f.companyId, f.agentId, f.userId);
+    const now = Date.now();
+    const location = { environmentId: randomUUID(), leaseId: randomUUID(), providerLeaseId: "lease-1", remoteCwd: "/workspaces/task" };
+    const snapshotId = randomUUID();
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: f.companyId, sourceIssueId: issueId,
+      name: "Task workspace", mode: "isolated_workspace", strategyType: "project_primary", status: "active",
+      providerType: "cloud_sandbox", metadata: { remoteWorkspace: {
+        schema: "paperclip.remote-workspace.v1", epoch: 2, snapshotId, source: { kind: "empty" },
+        location, writerRunId: "", dirty: true } } }).returning();
+    const succeededId = await succeededRun(f, issueId, { finishedAt: new Date(now - 120 * 60_000),
+      workspaceId: workspace.id, location, snapshotId });
+    await db.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: {
+      ...object(object(workspace.metadata).remoteWorkspace), writerRunId: succeededId } } })
+      .where(eq(executionWorkspaces.id, workspace.id));
+    await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, issueId));
+    await nativeFollowUpDecision(f, issueId, succeededId, new Date(now - 120 * 60_000));
+    const followUpId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: followUpId, companyId: f.companyId, agentId: f.agentId, issueId,
+      nativeIssueId: issueId, runtimeMode: "native", status: "failed", errorCode: "setup_failed",
+      error: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, retryOfRunId: succeededId,
+      createdAt: new Date(now - 5 * 60_000), startedAt: new Date(now - 5 * 60_000 + 500),
+      finishedAt: new Date(now - 4 * 60_000),
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_continuation_needed" },
+      runnerProfileJson: { remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1", workspaceId: workspace.id,
+        leaseId: location.leaseId, providerLeaseId: location.providerLeaseId, remoteCwd: location.remoteCwd,
+        epoch: 2, state: "prepared", snapshotId } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+
+    const home = await mkdtemp(path.join(tmpdir(), "paperclip-stranded-race-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("DATABASE_URL", temporary.connectionString);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
+    let gateEntered: string | null = null;
+    let resolveFirstRun!: () => void;
+    const firstRunRunning = new Promise<void>(resolve => { resolveFirstRun = resolve; });
+    let releaseFirstGate!: () => void;
+    const firstRunGate = new Promise<void>(resolve => { releaseFirstGate = resolve; });
+    const heartbeat = heartbeatService(db, {
+      beforeRunAttempt: async (runId) => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        const runIssueId = run?.issueId ?? run?.nativeIssueId ?? object(run?.contextSnapshot).issueId;
+        if (!run || runIssueId !== issueId || runId === succeededId || runId === followUpId) return;
+        if (gateEntered === null) {
+          gateEntered = runId;
+          resolveFirstRun();
+          await firstRunGate;
+          throw new Error("test_stop_after_reservation");
+        }
+        throw new Error("test_stop_after_race");
+      },
+    });
+    try {
+      const stranded = await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId, skipRelatedRecovery: true });
+      expect(stranded.escalated).toBe(1);
+      const [activeHold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(activeHold).toMatchObject({ kind: "stranded_assigned_issue", status: "active", ownerType: "board" });
+      const holdId = activeHold!.id;
+
+      let wakeCalls = 0;
+      let resolveSecondEntered!: () => void;
+      const secondEntered = new Promise<void>(resolve => { resolveSecondEntered = resolve; });
+      const wake = async (agentId: string, options: unknown) => {
+        const call = ++wakeCalls;
+        if (call === 1) {
+          const run = await heartbeat.wakeup(agentId, options as never);
+          await firstRunRunning;
+          await secondEntered;
+          return run;
+        }
+        resolveSecondEntered();
+        await firstRunRunning;
+        return heartbeat.wakeup(agentId, options as never);
+      };
+      const recovery = recoveryService(db, {
+        enqueueWakeup: wake as never,
+        scheduleRecoveryRetry: async (runId: string, outcome: { retryExhausted?: boolean; retryChainExhausted?: boolean } | null,
+          workspaceWait?: unknown) => {
+          const result = await heartbeat.scheduleBoundedRetry(runId, workspaceWait ? { retryReason: "workspace_wait" } : undefined);
+          if (outcome && result.outcome === "retry_exhausted") outcome.retryExhausted = true;
+          return result.outcome === "scheduled" ? result.run : null;
+        },
+      } as never);
+
+      // The sweep settles the hold and drains its wake while recovery's company
+      // pass and an escalation drain whose caller lost settlement race it.
+      await Promise.all([
+        recovery.assignedWork.checkIssue({ companyId: f.companyId, issueId }),
+        recovery.reconcileActiveRecoveryActions({ companyId: f.companyId }),
+        continueTasksAfterWorkspaceWriterReleased(db, wake as never, { companyId: f.companyId, issueId }),
+      ]);
+      expect(wakeCalls, "the racing dispatchers attempted the pending wake").toBeGreaterThanOrEqual(2);
+
+      const receiptsBefore = await db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.companyId), sql`${agentWakeupRequests.payload}->>'recoveryActionId' = ${holdId}`));
+      expect.soft(receiptsBefore, "one pending wake is admitted once").toHaveLength(1);
+
+      // Let the first continuation end so the queue's release drain promotes any
+      // follow-up that was queued behind its running run.
+      releaseFirstGate();
+      await heartbeat.cancelRun(gateEntered!, "test finish").catch(() => undefined);
+      await heartbeat.drainActiveRunExecutions();
+      await eventually("the first continuation run to end", async () => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, gateEntered!));
+        return run?.status === "failed" || run?.status === "succeeded" || run?.status === "cancelled";
+      });
+      await eventually("any deferred follow-up to be promoted", async () => {
+        const [stillDeferred] = await db.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+          sql`${agentWakeupRequests.payload}->>'recoveryActionId' = ${holdId}`));
+        return !stillDeferred;
+      }).catch(() => undefined);
+      const receiptsAfter = await db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.companyId), sql`${agentWakeupRequests.payload}->>'recoveryActionId' = ${holdId}`));
+      const runs = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, issueId),
+        ne(heartbeatRuns.id, succeededId), ne(heartbeatRuns.id, followUpId)));
+      expect.soft(receiptsAfter, "only one wake is queued for the continuation").toHaveLength(1);
+      expect.soft(runs, "a follow-up queued behind the running run is promoted once").toHaveLength(1);
+    } finally {
+      releaseFirstGate();
+      await heartbeat.drainActiveRunExecutions();
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it.each([
     ["another task's workspace", "foreign-workspace"],
     ["a writer that belongs to another task", "foreign-writer"],
@@ -324,33 +452,51 @@ describePostgres("stranded hold continuation of a follow-up that reuses a remote
     const now = Date.now();
     const succeededId = await succeededRun(f, issueId, { finishedAt: new Date(now - 120 * 60_000) });
     await nativeFollowUpDecision(f, issueId, succeededId, new Date(now - 120 * 60_000));
-    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId, nativeIssueId: issueId,
-      runtimeMode: "native", status: "failed", errorCode: "setup_failed", error: "sandbox failed to start",
+    const followUpId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: followUpId, companyId: f.companyId, agentId: f.agentId, issueId,
+      nativeIssueId: issueId, runtimeMode: "native", status: "failed", errorCode: "setup_failed", error: "sandbox failed to start",
       retryOfRunId: succeededId, createdAt: new Date(now - 5 * 60_000),
       startedAt: new Date(now - 5 * 60_000 + 500), finishedAt: new Date(now - 4 * 60_000),
       contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_continuation_needed" },
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
 
-    const sweepWakes: unknown[] = [];
-    const enqueueWakeup = vi.fn(async (agentId: string, options: unknown) => {
-      sweepWakes.push({ agentId, options });
-      return { id: randomUUID() } as never;
+    const home = await mkdtemp(path.join(tmpdir(), "paperclip-stranded-control-new-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("DATABASE_URL", temporary.connectionString);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
+    let releaseGate!: () => void;
+    const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+    const heartbeat = heartbeatService(db, {
+      beforeRunAttempt: async (runId) => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        const runIssueId = run?.issueId ?? run?.nativeIssueId ?? object(run?.contextSnapshot).issueId;
+        if (!run || runIssueId !== issueId || runId === succeededId || runId === followUpId) return;
+        await gate;
+        throw new Error("test_stop_after_reservation");
+      },
     });
-    const recovery = recoveryService(db, { enqueueWakeup, scheduleRecoveryRetry: async () => null } as never);
-    await recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId, skipRelatedRecovery: true });
-    await runAssignedWorkSweep(recovery, f, issueId);
-    const delivered: unknown[] = [];
-    await deliverReconciledExecutions(db, (async (agentId: string, options: unknown) => {
-      const opts = options as Record<string, unknown>;
-      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId, issueId,
-        nativeIssueId: issueId, runtimeMode: "native", status: "queued",
-        contextSnapshot: (opts.contextSnapshot as Record<string, unknown> | undefined) ?? { issueId }, createdAt: new Date() }).returning();
-      delivered.push(run.id);
-      return run;
-    }) as never);
-    const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(afterIssue?.status).not.toBe("blocked");
-    expect(sweepWakes.length + delivered.length, "continued exactly once").toBe(1);
+    try {
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId, skipRelatedRecovery: true });
+      await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId });
+      const second = await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId });
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const starts = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, issueId),
+        ne(heartbeatRuns.id, succeededId), ne(heartbeatRuns.id, followUpId)));
+      const receipts = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+      const bound = receipts.filter(row => row.runId && starts.some(run => run.id === row.runId)
+        && !["skipped", "failed"].includes(row.status));
+      expect(second?.outcome, "a later pass sees the durable start").not.toBe("repaired");
+      expect(afterIssue?.status).not.toBe("blocked");
+      expect(starts, "continued exactly once with a real run").toHaveLength(1);
+      expect(bound, "one real wake receipt carries the run id").toHaveLength(1);
+      expect(bound[0]?.runId).toBe(starts[0]?.id);
+    } finally {
+      releaseGate();
+      await heartbeat.drainActiveRunExecutions();
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
   }, 60_000);
 
   it("control: a first run with a reused workspace is continued once", async () => {
@@ -376,22 +522,45 @@ describePostgres("stranded hold continuation of a follow-up that reuses a remote
         epoch: 2, state: "prepared", snapshotId } },
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
 
-    const sweepWakes: unknown[] = [];
-    const enqueueWakeup = vi.fn(async (agentId: string, options: unknown) => {
-      sweepWakes.push({ agentId, options });
-      return { id: randomUUID() } as never;
+    const home = await mkdtemp(path.join(tmpdir(), "paperclip-stranded-control-first-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("DATABASE_URL", temporary.connectionString);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
+    let releaseGate!: () => void;
+    const gate = new Promise<void>(resolve => { releaseGate = resolve; });
+    const heartbeat = heartbeatService(db, {
+      beforeRunAttempt: async (attemptRunId) => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, attemptRunId));
+        const attemptIssueId = run?.issueId ?? run?.nativeIssueId ?? object(run?.contextSnapshot).issueId;
+        if (!run || attemptIssueId !== issueId || attemptRunId === runId) return;
+        await gate;
+        throw new Error("test_stop_after_reservation");
+      },
     });
-    const recovery = recoveryService(db, { enqueueWakeup, scheduleRecoveryRetry: async () => null } as never);
-    const stranded = await recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId, skipRelatedRecovery: true });
-    expect(stranded.escalated).toBe(1);
-    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
-    expect(hold).toMatchObject({ kind: "stranded_assigned_issue", status: "active", ownerType: "board" });
-    const { check } = await runAssignedWorkSweep(recovery, f, issueId);
-    const [afterHold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
-    const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(check?.outcome).toBe("repaired");
-    expect(afterHold).toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: "stranded_transient_continued" });
-    expect(afterIssue?.status).not.toBe("blocked");
-    expect(sweepWakes.length, "continued exactly once").toBe(1);
+    try {
+      const stranded = await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId, skipRelatedRecovery: true });
+      expect(stranded.escalated).toBe(1);
+      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(hold).toMatchObject({ kind: "stranded_assigned_issue", status: "active", ownerType: "board" });
+      const check = await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId });
+      const [afterHold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
+      const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const starts = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, issueId),
+        ne(heartbeatRuns.id, runId)));
+      const receipts = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+      const bound = receipts.filter(row => row.runId && starts.some(run => run.id === row.runId)
+        && !["skipped", "failed"].includes(row.status));
+      expect(check?.outcome).toBe("repaired");
+      expect(afterHold).toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: "stranded_transient_continued" });
+      expect(afterIssue?.status).not.toBe("blocked");
+      expect(starts, "continued exactly once with a real run").toHaveLength(1);
+      expect(bound, "one real wake receipt carries the run id").toHaveLength(1);
+      expect(bound[0]?.runId).toBe(starts[0]?.id);
+    } finally {
+      releaseGate();
+      await heartbeat.drainActiveRunExecutions();
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
   }, 60_000);
 });
