@@ -1,7 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, companyMemberships, principalPermissionGrants } from "@paperclipai/db";
-import type { PermissionKey } from "@paperclipai/shared";
+import { agents, companyMemberships, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
+import { isUuidLike, type PermissionKey } from "@paperclipai/shared";
 import { APPROVALS_DECIDE_PERMISSION, isPersonsCurrentMainAgent } from "./approvals-decide-grant.js";
 // Fork: an approvals:decide grant counts only while the agent is the grantor's current main agent.
 
@@ -24,7 +24,7 @@ export async function agentPermissionGrantActor(
   // A concurrent PATCH permission-grants write must wait on the grant row until the decision commits.
   if (options.lockGrant) {
     await db.select({ id: agents.id }).from(agents)
-      .where(eq(agents.id, agent.agentId)).for("key share");
+      .where(and(eq(agents.id, agent.agentId), eq(agents.companyId, agent.companyId))).for("key share");
   }
   const grantQuery = db.select({ userId: companyMemberships.principalId, membershipRole: companyMemberships.membershipRole })
     .from(principalPermissionGrants)
@@ -51,4 +51,24 @@ export async function agentPermissionGrantActor(
     memberships: [{ companyId: agent.companyId, membershipRole: grantor.membershipRole, status: "active" }],
     source: "board_key", runId: agent.runId,
   } satisfies Express.Request["actor"];
+}
+
+/**
+ * Fork: whether the agent is using a person's grant from one of its own runs, in its own company, that is
+ * under way for that person. A key on its own, a finished run, or work started for someone else is not enough.
+ */
+export async function isLiveAgentRunForPerson(
+  db: Db,
+  agent: { companyId: string; agentId: string; runId?: string },
+  personUserId: string,
+) {
+  if (!agent.runId || !isUuidLike(agent.runId)) return false;
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, agent.runId),
+    eq(heartbeatRuns.companyId, agent.companyId),
+    eq(heartbeatRuns.agentId, agent.agentId),
+    eq(heartbeatRuns.status, "running"),
+    eq(heartbeatRuns.responsibleUserId, personUserId),
+  )).limit(1);
+  return Boolean(run);
 }

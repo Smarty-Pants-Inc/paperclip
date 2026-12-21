@@ -1071,7 +1071,8 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
-    // Fork: approvals:decide is personal, so invitation, plugin and generic grant writers never carry it.
+    // Fork: approvals:decide is personal, so invitation, plugin and generic grant writers never carry it,
+    // and replacing an agent's ordinary grants never ends it: only that person's own revoke does.
     const keptGrants = grants.filter((grant) =>
       grant.permissionKey !== APPROVALS_DECIDE_PERMISSION);
     await assertInboxReadGrantScopes(db, companyId, keptGrants);
@@ -1084,6 +1085,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, principalType),
             eq(principalPermissionGrants.principalId, principalId),
+            principalType === "agent" ? ne(principalPermissionGrants.permissionKey, APPROVALS_DECIDE_PERMISSION) : undefined,
           ),
         );
       if (keptGrants.length === 0) return;
