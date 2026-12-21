@@ -216,13 +216,18 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  * dispatch is visible without an OTLP endpoint. Bounded: phases under 50 ms are
  * left out, at most 200 per run, and at most 256 runs are held until drained.
  */
-/** What a step may say about itself beyond its timing: sizes, and for a retirement the reason it was taken. */
-export type PhaseDetails = { fileCount?: number; bytes?: number; reason?: string };
+/** What a step may say about itself beyond its timing: sizes, the dispatched method, and for a retirement the reason it was taken. */
+export type PhaseDetails = { fileCount?: number; bytes?: number; reason?: string; method?: string };
 export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed";
-  attributes?: { reason: string } };
-function reasonAttributes(details: PhaseDetails | undefined): RecordedPreparationPhase["attributes"] {
-  const reason = details?.reason;
-  return typeof reason === "string" && /^[\x20-\x7e]{1,120}$/.test(reason) ? { reason } : undefined;
+  attributes?: { reason?: string; method?: string } };
+function detailAttributes(details: PhaseDetails | undefined): RecordedPreparationPhase["attributes"] {
+  if (!details) return undefined;
+  const attributes: NonNullable<RecordedPreparationPhase["attributes"]> = {};
+  for (const key of ["reason", "method"] as const) {
+    const value = details[key];
+    if (typeof value === "string" && /^[\x20-\x7e]{1,120}$/.test(value)) attributes[key] = value;
+  }
+  return Object.keys(attributes).length > 0 ? attributes : undefined;
 }
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
@@ -344,13 +349,16 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
   try {
     const parent = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
     const trigger = parent ? undefined : trace.getActiveSpan()?.spanContext();
-    const reason = reasonAttributes(counts)?.reason;
+    const details = detailAttributes(counts);
+    const reason = details?.reason;
+    const method = details?.method;
     const traced = trace.getTracer(name.startsWith("heartbeat.prepare.") ? "paperclip.heartbeat-preparation"
       : name.startsWith("native.controller.") ? "paperclip.native-controller" : "paperclip.execution").startActiveSpan(name, {
       attributes: { [EXECUTION_PREPARATION_SPAN_ATTRS.runId]: createHash("sha256").update(runId).digest("hex").slice(0, 12),
         ...Object.fromEntries((["fileCount", "bytes"] as const).flatMap(key =>
           typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && counts[key]! >= 0
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
+        ...(method ? { [EXECUTION_PREPARATION_SPAN_ATTRS.method]: method } : {}),
         ...(reason ? { "paperclip.execution.reason": reason } : {}),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
@@ -404,7 +412,7 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
       return value;
     } finally {
       if (recordedRunId) {
-        const attributes = reasonAttributes(counts);
+        const attributes = detailAttributes(counts);
         recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome, ...(attributes ? { attributes } : {}) });
       }
     }
