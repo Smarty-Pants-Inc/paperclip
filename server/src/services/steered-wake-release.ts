@@ -449,8 +449,8 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
  * acknowledged each one (the ACK cancelled the message's own wake), but no `userMessage` item shows the model took it up
  * (`commentIds`, from the run's own events: readUnreadSteeredMessages). Each such message's cancelled wake goes back to
  * `deferred_issue_execution` ONCE, as releaseUncoveredSteeredWakes does for a chat, so the drain gives it to a fresh run; the
- * run records the release in `steeredWakeReleases`, which both paths read, so nothing is released twice. Only an ended run
- * gives its messages back. Returns the comment ids released.
+ * run records the release in `steeredWakeReleases`, which both paths read, so nothing is released twice. Only an ended run,
+ * or a running one whose stalled-run stop is committed (`stalledRunStop`), gives its messages back. Returns the comment ids released.
  */
 export async function releaseUnreadSteeredWakes(db: Db, input: { companyId: string; runId: string; commentIds: readonly string[]; now?: Date }):
   Promise<string[]> {
@@ -459,8 +459,9 @@ export async function releaseUnreadSteeredWakes(db: Db, input: { companyId: stri
   return db.transaction(async tx => {
     const [run] = await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
-    if (!run || run.status === "running" || run.status === "queued") return [];
-    const result = record(run.resultJson);
+    const result = record(run?.resultJson);
+    // An ended run, or a running one whose stalled-run stop is committed (its mark keeps automatic steering out).
+    if (!run || run.status === "queued" || (run.status === "running" && typeof record(result.stalledRunStop).stoppedAt !== "string")) return [];
     const acknowledgements = record(result.queuedSteeringAcknowledgements);
     const released = record(result.steeredWakeReleases);
     const done: string[] = [];

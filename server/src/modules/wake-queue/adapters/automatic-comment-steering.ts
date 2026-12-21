@@ -107,7 +107,9 @@ export async function steerCommittedQueuedComment(
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId),
       eq(heartbeatRuns.agentId, issues.assigneeAgentId)))
     .where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId), eq(issues.assigneeAgentId, scope.agentId)));
-  if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop) return;
+  // A run being stopped (a person's Stop, or the watchdog's stop of a stalled turn) takes no more steered input.
+  if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop
+      || row.run.resultJson?.stalledRunStop) return;
   const split = crossProcessWorkEnabled();
   if (!split) {
     const manual = await resumePendingManualSteer(db, row.issue, row.run);

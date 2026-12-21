@@ -2,6 +2,7 @@ import { registerActiveRunSilenceWork } from "./adapters/deadline-work.js";
 import type { Db } from "@paperclipai/db";
 import {
   createPostgresWatchdogAdapter,
+  nativeRunLastProgressAtSql,
   parsePreloadedRunOutputSilenceState,
   singlePassRunOutputSilenceSql,
 } from "./adapters/postgres.js";
@@ -79,6 +80,7 @@ export type {
 export { WatchdogDecisionApplicationError } from "./application/types.js";
 export { STALLED_RUN_STOP_DEFAULT_MS, stalledRunStopThresholdMs } from "./domain/policy.js";
 export {
+  nativeRunLastProgressAtSql,
   parsePreloadedRunOutputSilenceState,
   singlePassRunOutputSilenceSql,
   type BuildRunOutputSilencesOptions,
