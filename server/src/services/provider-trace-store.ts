@@ -346,6 +346,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     return removed;
   }
 
+  // Fork: release the capture if the handoff after open fails, so a failed handoff never leaves the trace held.
   async function handOffCapture<T>(traceRef: string, handoff: () => Promise<T>): Promise<T> {
     try {
       return await handoff();
@@ -384,6 +385,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
         if (!input.assertWriterAuthority) throw new Error("External trace capture requires admitted writer authority");
         await fs.mkdir(traceRoot(), { recursive: true, mode: 0o700 });
         await objectStore().open(existing.traceRef, tracePath(existing.traceRef), input.assertWriterAuthority);
+        // Fork: the handoff releases the capture on any failure.
         return await handOffCapture(existing.traceRef, async () => {
           const current = await getByRun(input.runId, input.companyId);
           const now = new Date();
@@ -424,6 +426,7 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     if (objectProviderTraceRef(traceRef)) {
       if (!input.assertWriterAuthority) throw new Error("External trace capture requires admitted writer authority");
       await objectStore().open(traceRef, filePath, input.assertWriterAuthority);
+      // Fork: the handoff releases the capture on any failure.
       return await handOffCapture(traceRef, async () => {
         const current = await getByRun(input.runId, input.companyId);
         const now = new Date();
