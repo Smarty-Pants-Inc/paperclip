@@ -7,6 +7,13 @@ export function canonicalProviderPackJson(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+export type PiChatProvider = "openai" | "anthropic" | "paperclip-chat";
+export type PiChatModelLimits = {
+  contextWindow: number;
+  compactAbove: number;
+  input: readonly ("text" | "image")[];
+};
+
 export type ProviderPackIdentity = {
   schema: string;
   digest: string;
@@ -16,7 +23,8 @@ export type ProviderPackIdentity = {
       version: string;
       runtime: { path: string; sha256: string };
       resources: { path: string; sha256: string };
-      chatModels?: Partial<Record<"openai" | "anthropic", Record<string, readonly string[]>>>;
+      chatModels?: Partial<Record<PiChatProvider, Record<string, readonly string[]>>>;
+      chatModelLimits?: Partial<Record<PiChatProvider, Record<string, PiChatModelLimits>>>;
     };
     contractDigest?: string;
     acpxProfileDigests?: Record<string, string>;

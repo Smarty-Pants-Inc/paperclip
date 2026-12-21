@@ -912,6 +912,7 @@
     "server/src/__tests__/pi-local-execute.test.ts": 3079,
     "server/src/__tests__/pi-local-skill-sync.test.ts": 2794,
     "server/src/__tests__/pi-model-selection.test.ts": 8729,
+    "server/src/__tests__/pi-selection-eligibility.fork.integration.test.ts": 12000,
     "server/src/__tests__/plan-task-fixture.test.ts": 12904,
     "server/src/__tests__/plugin-access-authorization-host-services.test.ts": 11259,
     "server/src/__tests__/plugin-account-support-slots.test.ts": 1852,

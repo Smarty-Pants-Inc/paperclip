@@ -4,7 +4,8 @@ import { aiConnectionMetadataSchema, aiRoutingBaseUrl, aiRuntimeConnectionBindin
 import { HttpError, unprocessable } from "../errors.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { listGatewayModels, peekGatewayModels } from "../services/gateway-models.js";
-import { readPinnedPiChatModels } from "../services/native-runtime/remote-provider-pack.js";
+import type { PiChatModelLimits } from "../services/native-runtime/provider-pack-compatibility.js";
+import { readPinnedPiChatCatalog, readPinnedPiChatModels } from "../services/native-runtime/remote-provider-pack.js";
 import { parseObject } from "./utils.js";
 import { isUnchosenPiTaskLevel, PI_TASK_LEVEL_KEYS, PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { assertModelPolicy, loadModelPolicy, type ModelPolicyPoint } from "../services/model-policy.js";
@@ -195,7 +196,7 @@ export function validatePiReasoningSelection(
   }
 }
 
-type PiSelectionAgent = { id: string; companyId: string; adapterType: string; adapterConfig: unknown; runtimeConfig: unknown };
+export type PiSelectionAgent = { id: string; companyId: string; adapterType: string; adapterConfig: unknown; runtimeConfig: unknown };
 
 type PiChatScope = {
   id: string;
@@ -213,17 +214,35 @@ export function piChatCatalogEnvironmentId(
     && environment?.driver === "sandbox" && environment.status === "active" ? environment.id : undefined;
 }
 
-/** The pinned pack's chat models for both gateway protocols, as `paperclip/<id>` with their levels; null without a catalog. */
+export function piChatProvider(protocol: string) {
+  return protocol === "responses" ? "openai" : protocol === "messages" ? "anthropic"
+    : protocol === "chat" ? "paperclip-chat" : null;
+}
+
+export function piModelExcluded(id: string) {
+  return /^gpt-6\.2/i.test(id);
+}
+
+/** Only limits known to the pack are shown; the shared catalog must be safe on either route. */
 export async function piChatCatalogModels(environmentId: string) {
-  const models = new Map<string, readonly string[]>();
-  for (const provider of ["openai", "anthropic"] as const) {
-    for (const [id, levels] of (await readPinnedPiChatModels(provider, environmentId)) ?? []) {
+  const catalog = await readPinnedPiChatCatalog(environmentId);
+  if (!catalog) return null;
+  const models = new Map<string, { levels: readonly string[] } & Partial<PiChatModelLimits>>();
+  for (const { models: rows, limits } of catalog.values()) {
+    for (const [id, levels] of rows ?? []) {
+      if (piModelExcluded(id)) continue;
       const other = models.get(id);
-      // An ID sealed under both protocols offers only the levels both accept.
-      models.set(id, other ? other.filter(level => levels.includes(level)) : levels);
+      const limit = limits?.get(id);
+      const shared = limit && other?.contextWindow !== undefined && other.compactAbove !== undefined && other.input
+        ? {
+          contextWindow: Math.min(other.contextWindow, limit.contextWindow),
+          compactAbove: Math.min(other.compactAbove, limit.compactAbove),
+          input: other.input.filter(input => limit.input.includes(input)),
+        } : limit;
+      models.set(id, { ...other, levels: other ? other.levels.filter(level => levels.includes(level)) : levels, ...shared });
     }
   }
-  return models.size ? [...models].map(([id, levels]) => ({ id: `paperclip/${id}`, label: id, levels })) : null;
+  return models.size ? [...models].map(([id, row]) => ({ id: `paperclip/${id}`, label: id, ...row })) : null;
 }
 
 async function getPiGatewaySelection(
@@ -264,7 +283,7 @@ export async function warmPiGatewayModelCatalog(db: Db, agent: PiSelectionAgent,
   if (selection) await listGatewayModels(selection.url, selection.headers, selection.connectionId);
 }
 
-async function piChatHasRun(db: Db, companyId: string, chatId: string) {
+export async function piChatHasRun(db: Db, companyId: string, chatId: string) {
   const [earlier] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId),
     or(eq(heartbeatRuns.issueId, chatId), eq(heartbeatRuns.nativeIssueId, chatId),
@@ -295,7 +314,7 @@ export async function validatePiGatewayModelSelection(
   if (models && !models.has(id)) {
     throw unprocessable(`Pi cannot use model ${JSON.stringify(model)}: not offered by the gateway`);
   }
-  const provider = protocol === "responses" ? "openai" : protocol === "messages" ? "anthropic" : null;
+  const provider = piChatProvider(protocol);
   if (!provider || !managedChat || !model.startsWith("paperclip/")) return;
   const environmentId = await managedChat.environmentId();
   if (!environmentId) return;
