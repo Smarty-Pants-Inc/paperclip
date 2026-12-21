@@ -1970,6 +1970,12 @@ describe("pinned Discord Gateway lifecycle patch", () => {
       const replacement = shard.connection;
       await shard.destroy();
       await connecting;
+      // Run the detached 500 ms reconnect delay past retirement, so its epoch check decides.
+      if (mode === "retired recovery") {
+        mock.timers.tick(500);
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+      }
       assert.equal(connection.readyState, 3);
       if (replacement) assert.equal(replacement.readyState, 3);
       const expectedConnections = mode === "timeout recovery" || mode === "handshake timeout recovery" ? 2 : 1;
