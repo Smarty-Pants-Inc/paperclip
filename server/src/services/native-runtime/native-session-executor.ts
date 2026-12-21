@@ -21395,12 +21395,21 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         // Fork: later tries archive a stable copy instead of the live state file.
         const consistentState = attempt > 1;
         const stateExclude = consistentState ? "--exclude=./runner-state.json " : "";
-        // Fork: a copy taken while the file is rewritten in place is no consistent copy; it reads as source_changed.
+        // Fork: copy the state file first, archive the rest, then compare the copy with the file: a state file
+        // that changed at any point before the rest was archived (or appeared meanwhile) reads as source_changed,
+        // so a saved snapshot never pairs an older state file with newer files beside it. A source without a
+        // state file (provider homes) has nothing to copy.
+        const changed = `{ echo 'tar: ./runner-state.json: file changed as we read it' >&2; exit 1; }`;
         const copyState = consistentState
-          ? `cp -p '${escapedState}' '${escapedStateCopy}'; cmp -s '${escapedState}' '${escapedStateCopy}' || `
-            + `{ echo 'tar: ./runner-state.json: file changed as we read it' >&2; exit 1; }; `
+          ? `if [ -f '${escapedState}' ]; then cp -p '${escapedState}' '${escapedStateCopy}'; fi; `
           : "";
-        const restoreState = consistentState ? `cp -p '${escapedStateCopy}' '${escapedSnapshot}/runner-state.json'; ` : "";
+        const verifyState = consistentState
+          ? `if [ -f '${escapedStateCopy}' ]; then cmp -s '${escapedState}' '${escapedStateCopy}' || ${changed}; `
+            + `elif [ -e '${escapedState}' ]; then ${changed}; fi; `
+          : "";
+        const restoreState = consistentState
+          ? `if [ -f '${escapedStateCopy}' ]; then cp -p '${escapedStateCopy}' '${escapedSnapshot}/runner-state.json'; fi; `
+          : "";
         const cleanupState = consistentState ? ` '${escapedStateCopy}'` : "";
         const result = await input.runner.execute({
           command: "sh",
@@ -21410,6 +21419,7 @@ export async function syncRemoteRunnerDirectoryOut(input: {
               `trap "rm -f '${escapedArchive}'${cleanupState}" EXIT; ` +
               copyState +
               `tar ${excludeArgs} ${stateExclude}-cf '${escapedArchive}' -C '${escapedSource}' .; ` +
+              verifyState +
               `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
               // Preserve child modes for comparison, but never widen the 0700 staging root.
               `tar ${input.onDeferredMode ? "--no-overwrite-dir -xpf" : "-xf"} '${escapedArchive}' -C '${escapedSnapshot}'; ` +

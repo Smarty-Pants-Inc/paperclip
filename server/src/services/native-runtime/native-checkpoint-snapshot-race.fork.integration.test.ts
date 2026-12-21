@@ -183,6 +183,41 @@ describe("remote checkpoint snapshot race", () => {
     }
   }, 60_000);
 
+  it("never saves a state file that changed while the rest of the source was archived on a retry", async () => {
+    const root = await mkdtemp(join(tmpdir(), "checkpoint-snapshot-sibling-race-"));
+    temporaryRoots.push(root);
+    const before = runnerStateBytes("before");
+    const first = runnerStateBytes("after1");
+    const second = runnerStateBytes("after2");
+    const source = await writeSource(root, before, { "history.log": "h".repeat(96 * 1024) });
+    const target = join(root, "backup", "runner");
+    await writeFile(join(root, "first.json"), first);
+    await writeFile(join(root, "second.json"), second);
+    const state = join(source, "runner-state.json");
+    // tar runs this hook at its checkpoints and waits for it. The first rewrite lands while the first try reads the
+    // state file; the second lands only once a retry has taken its copy of the state file, i.e. while that retry
+    // archives the files beside it. Each rewrite happens once (mkdir is the one-shot latch).
+    const hook = join(root, "checkpoint-hook.sh");
+    await writeFile(hook,
+      "#!/bin/sh\nset -eu\n" +
+      `if mkdir ${shellQuote(join(root, "rewrite-1"))} 2>/dev/null; then cat ${shellQuote(join(root, "first.json"))} > ${shellQuote(state)}; exit 0; fi\n` +
+      `for copy in ${shellQuote(dirname(source))}/.paperclip-checkpoint-*.runner-state.json; do\n` +
+      `  [ -f "$copy" ] || continue\n` +
+      `  if mkdir ${shellQuote(join(root, "rewrite-2"))} 2>/dev/null; then cat ${shellQuote(join(root, "second.json"))} > ${shellQuote(state)}; fi\n` +
+      "done\n",
+      { mode: 0o700 });
+    const runner = localRunner({ env: { TAR_OPTIONS: `--checkpoint=1 --checkpoint-action=exec=${hook}` } });
+    await syncRemoteRunnerDirectoryOut({ runner, sourcePath: source, targetPath: target, mode: 0o700, excludeEntries: ["tmp"] });
+    // Both rewrites happened, and what was saved is the state file as it stands after them, with the files beside it.
+    expect((await readdir(root)).filter(name => name.startsWith("rewrite-")).sort()).toEqual(["rewrite-1", "rewrite-2"]);
+    expect(await readFile(state, "utf8")).toBe(second);
+    const saved = await treeContents(target);
+    expect(saved["runner-state.json"]).toBe(second);
+    expect(saved["history.log"]).toBe("h".repeat(96 * 1024));
+    expect(runner.commands.filter(command => command.includes(" -cf ")).length).toBe(3);
+    expect(await readdir(dirname(source))).toEqual(["runner"]);
+  }, 60_000);
+
   it("snapshots an untouched source on the first try with the same bytes", async () => {
     const root = await mkdtemp(join(tmpdir(), "checkpoint-snapshot-untouched-"));
     temporaryRoots.push(root);
