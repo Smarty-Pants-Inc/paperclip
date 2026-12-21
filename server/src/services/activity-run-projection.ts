@@ -147,8 +147,13 @@ function summarizedResultBundle(viewerUserId: string | null) {
               -- A reused reply records the decision's own final source and every
               -- final it holds. Project reuse and the full held list first, even
               -- when the decision already has a single source event of its own.
-              when r."presentationDecision" @> '{"schema":"paperclip.run_presentation_decision.v1","commentAction":"reuse"}'::jsonb
+              -- A record saved before held-final metadata still says reuse in its
+              -- decision: keep reused true so the client fails closed on that
+              -- carrier's slot rather than treating it as a create decision.
+              when r."presentationDecision" @> '{"schema":"paperclip.run_presentation_decision.v1"}'::jsonb
                 and jsonb_typeof(r."presentationDecision"->'commentId') = 'string'
+                and (r."presentationDecision"->>'commentAction' = 'reuse'
+                  or r."presentationDecision"->>'chosenSource' = 'existing_issue_comment')
                 and r."presentationHeldFinal"->'commentId' = r."presentationDecision"->'commentId'
                 and (jsonb_typeof(r."presentationHeldFinal"->'sourceEventId') = 'string'
                   or jsonb_typeof(r."presentationHeldFinal"->'sourceEventIds') = 'array')
@@ -157,6 +162,15 @@ function summarizedResultBundle(viewerUserId: string | null) {
                 'sourceEventId', r."presentationHeldFinal"->'sourceEventId',
                 'sourceEventIds', case when jsonb_typeof(r."presentationHeldFinal"->'sourceEventIds') = 'array'
                   then r."presentationHeldFinal"->'sourceEventIds' end,
+                'reused', true)
+              when r."presentationDecision" @> '{"schema":"paperclip.run_presentation_decision.v1"}'::jsonb
+                and jsonb_typeof(r."presentationDecision"->'commentId') = 'string'
+                and (r."presentationDecision"->>'commentAction' = 'reuse'
+                  or r."presentationDecision"->>'chosenSource' = 'existing_issue_comment')
+              then jsonb_build_object(
+                'commentId', r."presentationDecision"->'commentId',
+                'sourceEventId', case when jsonb_typeof(r."presentationDecision"->'sourceEventId') = 'string'
+                  then r."presentationDecision"->'sourceEventId' end,
                 'reused', true)
               when r."presentationDecision" @> '{"schema":"paperclip.run_presentation_decision.v1"}'::jsonb
                 and jsonb_typeof(r."presentationDecision"->'commentId') = 'string'

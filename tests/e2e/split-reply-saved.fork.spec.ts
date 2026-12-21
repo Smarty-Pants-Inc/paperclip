@@ -40,6 +40,41 @@ async function settleSeededRun(runId: string | undefined) {
   }
 }
 
+/**
+ * A real database failure of the carrier read only: issue_comments becomes a
+ * view over the renamed table, and its function raises when the carrier query
+ * runs (recognised by its btrim/derived_created_by_run_id/source_trust/like any
+ * text in current_query()). Comments, runs and activity reads still work.
+ * Returns the restore step; the caller must call it in finally.
+ */
+async function failCarrierRead(sql: ReturnType<typeof database>) {
+  await sql.unsafe(`
+    alter table issue_comments rename to issue_comments_carrier_fault_base;
+    create function issue_comments_carrier_fault_read() returns setof issue_comments_carrier_fault_base
+    language plpgsql as $$
+    begin
+      if position('btrim' in current_query()) > 0
+        and position('derived_created_by_run_id' in current_query()) > 0
+        and position('source_trust' in current_query()) > 0
+        and position('like any' in current_query()) > 0 then
+        raise exception 'simulated carrier read failure';
+      end if;
+      return query select * from issue_comments_carrier_fault_base;
+    end $$;
+    create view issue_comments as select * from issue_comments_carrier_fault_read();
+  `);
+  let restored = false;
+  return async () => {
+    if (restored) return;
+    restored = true;
+    await sql.unsafe(`
+      drop view if exists issue_comments;
+      drop function if exists issue_comments_carrier_fault_read();
+      alter table issue_comments_carrier_fault_base rename to issue_comments;
+    `);
+  };
+}
+
 async function seedSplitTurn(
   request: Parameters<typeof setup>[0],
   f: Awaited<ReturnType<typeof setup>>,
@@ -71,7 +106,7 @@ async function seedSplitTurn(
     secondBeforeSteerRead?: boolean;
     unrecordedSavedReply?: boolean;
     liveTail?: boolean;
-    onSeed?: (ids: { runId: string; savedCommentId: string; steerCommentId?: string; secondSteerCommentId?: string }) => void;
+    onSeed?: (ids: { runId: string; savedCommentId: string; issueId: string; steerCommentId?: string; secondSteerCommentId?: string }) => void;
   },
 ) {
   const chat = input.ordinaryTask
@@ -304,7 +339,7 @@ async function seedSplitTurn(
     } else {
       await sql`update issues set updated_at = ${finishedAt} where id = ${chat.id}`;
     }
-    input.onSeed?.({ runId, savedCommentId,
+    input.onSeed?.({ runId, savedCommentId, issueId: chat.id,
       ...(steerCommentId ? { steerCommentId } : {}),
       ...(secondSteerCommentId ? { secondSteerCommentId } : {}) });
   } finally {
@@ -690,9 +725,13 @@ test("a live row just before a deleted reply past the conversation window still 
     await expect(scroller.getByText(notes[20]!, { exact: false })).toBeVisible({ timeout: 30_000 });
     await scroller.hover();
     for (let step = 0; step < 30; step++) {
+      const before = await scroller.evaluate((el) => el.scrollTop);
+      if (before <= 192) break;
       await page.mouse.wheel(0, -1000);
-      if (await scroller.evaluate((el) => el.scrollTop <= 192)) break;
-      await page.waitForTimeout(50);
+      await expect.poll(
+        () => scroller.evaluate((el, previous) => el.scrollTop <= 192 || el.scrollTop < previous, before),
+        { message: "the scroller moves toward the earlier rows", timeout: 10_000 },
+      ).toBe(true);
     }
     await expect(scroller.getByText(notes[0]!, { exact: false }), "the live row just past the window loads").toBeVisible({ timeout: 15_000 });
   } finally {
@@ -743,6 +782,36 @@ test("a deleted combined reply holding both answers stays gone after reload and 
       "the deleted combined reply's earlier answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
     await expect(scroller.getByText(second, { exact: false }),
       "the deleted combined reply's later answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a deleted reused combined reply saved before held-final metadata keeps both answers gone after reload", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const savedBody = `${first}\n\n${second}`;
+  const note = "Note: I checked the greenhouse while answering.";
+  const reasoning = "Checking the two parts of the reply.";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody, heldReuse: true, heldFinalRecorded: false, reuseDecisionSource: true,
+      deletedSaved: true, note,
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }), "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }), "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the deleted reused reply's earlier answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted reused reply's later answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
   } finally {
     await f.restore();
   }
@@ -915,31 +984,21 @@ test("a failed carrier read keeps an unkeyed deleted reply hidden", async ({ pag
   const first = "First part: the beds are watered.";
   const second = "Second part: the seeds arrive on Monday.";
   const notes = Array.from({ length: 10 }, (_, index) => `Read note ${index + 1}: the tray is labelled.`);
+  const sql = database();
+  let restoreCarrierRead: (() => Promise<void>) | undefined;
+  let runId: string | undefined;
+  let issueId: string | undefined;
   try {
     const route = await seedSplitTurn(request, f, {
       first, second, savedBody: second, deletedUnkeyedReuse: true, notes, ordinaryTask: true,
+      onSeed: (ids) => { runId = ids.runId; issueId = ids.issueId; },
     });
-    const stripCarrierRead = async (r: Parameters<Parameters<typeof page.route>[1]>[0]) => {
-      const response = await r.fetch();
-      const body = await response.json();
-      const rows = Array.isArray(body) ? body : body.runs ?? [];
-      for (const run of rows) {
-        if (!run || typeof run !== "object") continue;
-        run.answerCarriersComplete = false;
-        delete run.answerCarriers;
-      }
-      await r.fulfill({ response, json: body });
-    };
-    await page.route(/\/api\/issues\/[^/]+\/runs(?:\?|$)/, stripCarrierRead);
-    await page.route(/\/api\/issues\/[^/]+\/chat-bootstrap(?:\?|$)/, async (r) => {
-      const response = await r.fetch();
-      const body = await response.json();
-      for (const run of body.recentRuns ?? []) {
-        run.answerCarriersComplete = false;
-        delete run.answerCarriers;
-      }
-      await r.fulfill({ response, json: body });
-    });
+    restoreCarrierRead = await failCarrierRead(sql);
+    const runs = await json(await request.get(`/api/issues/${issueId}/runs?view=recent`));
+    const failedRun = runs.find((run: { runId?: string }) => run.runId === runId);
+    expect(failedRun, "the server listed the seeded run").toBeTruthy();
+    expect(failedRun.answerCarriersComplete, "the carrier read failed on the server").toBe(false);
+    expect(failedRun.answerCarriers, "a failed carrier read returns no carriers").toBeUndefined();
     await page.goto(route);
     const scroller = page.locator(SCROLLER);
     await expect(scroller).toBeVisible({ timeout: 45_000 });
@@ -949,7 +1008,9 @@ test("a failed carrier read keeps an unkeyed deleted reply hidden", async ({ pag
     await expect(scroller.getByText(second, { exact: false }),
       "no unpaired transcript final is drawn when the carrier read fails").toHaveCount(0, { timeout: 10_000 });
   } finally {
-    await f.restore();
+    try { await restoreCarrierRead?.(); } finally {
+      try { await sql.end(); } finally { await f.restore(); }
+    }
   }
 });
 
@@ -1178,33 +1239,21 @@ test("a failed carrier read with no carriers closes an unkeyed deleted reply on 
   const f = await setup(request);
   const first = "The garden beds need full sun in the morning.";
   const second = "The seeds arrive on Monday morning.";
+  const sql = database();
+  let restoreCarrierRead: (() => Promise<void>) | undefined;
   let runId: string | undefined;
+  let issueId: string | undefined;
   try {
     await seedSplitTurn(request, f, {
       first, second, savedBody: second, deletedUnkeyedReuse: true, liveTail: true,
-      onSeed: (ids) => { runId = ids.runId; },
+      onSeed: (ids) => { runId = ids.runId; issueId = ids.issueId; },
     });
-    const stripCarrierRead = async (r: Parameters<Parameters<typeof page.route>[1]>[0]) => {
-      const response = await r.fetch();
-      const body = await response.json();
-      const rows = Array.isArray(body) ? body : body.runs ?? [];
-      for (const run of rows) {
-        if (!run || typeof run !== "object") continue;
-        run.answerCarriersComplete = false;
-        delete run.answerCarriers;
-      }
-      await r.fulfill({ response, json: body });
-    };
-    await page.route(/\/api\/issues\/[^/]+\/runs(?:\?|$)/, stripCarrierRead);
-    await page.route(/\/api\/issues\/[^/]+\/chat-bootstrap(?:\?|$)/, async (r) => {
-      const response = await r.fetch();
-      const body = await response.json();
-      for (const run of body.recentRuns ?? []) {
-        run.answerCarriersComplete = false;
-        delete run.answerCarriers;
-      }
-      await r.fulfill({ response, json: body });
-    });
+    restoreCarrierRead = await failCarrierRead(sql);
+    const runs = await json(await request.get(`/api/issues/${issueId}/runs?view=recent`));
+    const failedRun = runs.find((run: { runId?: string }) => run.runId === runId);
+    expect(failedRun, "the server listed the seeded run").toBeTruthy();
+    expect(failedRun.answerCarriersComplete, "the carrier read failed on the server").toBe(false);
+    expect(failedRun.answerCarriers, "a failed carrier read returns no carriers").toBeUndefined();
     await page.goto(f.route);
     const scroller = page.locator(SCROLLER);
     await expect(scroller).toBeVisible({ timeout: 45_000 });
@@ -1213,9 +1262,13 @@ test("a failed carrier read with no carriers closes an unkeyed deleted reply on 
     await expect(scroller.getByText(second, { exact: false }),
       "no unpaired transcript final is drawn when the carrier read fails on the live tail").toHaveCount(0, { timeout: 10_000 });
   } finally {
-    await page.unrouteAll({ behavior: "ignoreErrors" });
-    await settleSeededRun(runId);
-    await f.restore();
+    try { await restoreCarrierRead?.(); } finally {
+      try {
+        await sql.end();
+      } finally {
+        try { await settleSeededRun(runId); } finally { await f.restore(); }
+      }
+    }
   }
 });
 
