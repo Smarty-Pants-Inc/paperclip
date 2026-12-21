@@ -2047,6 +2047,11 @@ describePostgres("heartbeat recovery module ownership", () => {
       // case means: the fresh lease is retried once and no foreign lease is touched.
       expect(retriedIds.filter((id) => id === freshId)).toEqual([freshId]);
       expect(retriedIds.filter((id) => id !== freshId && !cappedIds.includes(id))).toEqual([]);
+      // PENDING_CLEANUP_SWEEP_PAGE_SIZE is 20 (recovery.ts). Pages settle one
+      // after another, so the fresh lease must be selected on page 1 ahead of
+      // older capped leases, even though teardowns within a page finish in
+      // nondeterministic order.
+      expect(retriedIds.slice(0, 20)).toContain(freshId);
       const [freshRow] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, freshId));
       expect(freshRow?.status).toBe("expired");
       expect(freshRow?.cleanupStatus).toBe("success");
