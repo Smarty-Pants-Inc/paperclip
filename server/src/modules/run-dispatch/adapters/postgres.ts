@@ -611,10 +611,9 @@ export function createPostgresRunDispatchAdapter(
             .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
               eq(agentWakeupRequests.id, input.wakeupRequestId))).then(rows => rows[0]?.actor ?? null) : null })
       : false;
-    // An AI wait replaces the comment's wake reason. Verify the original
-    // delivery at both scheduling and promotion before allowing a reply-only turn.
-    const stopAdmitted = readiness && !readiness.isDependencyReady && retryReasonKind === "ai_connection_wait"
-      && input.contextSnapshot.stopRelay === true && input.contextSnapshot.dependencyBlockedInteraction === true
+    // Setup retries replace the comment reason. The original dispatch,
+    // not the new reason, determines reply scope at scheduling and promotion.
+    const stopAdmitted = readiness && !readiness.isDependencyReady
       && await isStopRelayDelivery(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId });
     const responseAdmitted = readiness && !readiness.isDependencyReady
       && input.contextSnapshot.dependencyBlockedInteraction === true

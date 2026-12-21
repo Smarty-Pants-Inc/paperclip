@@ -2157,7 +2157,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ) &&
         // An AI wait changed the reason on this reply-only comment. The
         // dispatch receipt, not the copied marker, must still prove it.
-        !(context.stopRelay === true && context.dependencyBlockedInteraction === true && await isStopRelayDelivery(db, {
+        !((context.stopRelay === true || run.retryOfRunId) && await isStopRelayDelivery(db, {
           companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
         })) &&
         // A removal has to restore the new wait, not just drop the run.
@@ -4291,6 +4291,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.runDetailRetryOfRunId;
       delete payload[WAKE_DISPATCH_SLOT];
       delete payload.dependencyWait;
+      if (payload.deliveryMode === "notice_only" && (opts.requestedByActorType !== "system" ||
+          opts.requestedByActorId !== `native-status-wake-dispatch:${contextSnapshot.nativeStatusWakeIntentId}`)) delete payload.deliveryMode;
+      delete payload.noticeSourceRunId;
     }
     if (opts.manualUserWake) {
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
@@ -5301,6 +5304,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               nativeParent.kind === "parent"
                 ? nativeParent.runId
                 : genericParent;
+            // The assigned-work and immediate repair writers name their
+            // source in context, not in a scheduled retry. Persist a real link
+            // for a replacement, never for new work after a completed notice.
+            const repair = !opts.requestedByActorId && triggerDetail === "system" &&
+              enrichedContextSnapshot.source === "issue.deliberate_wait_disposition_repair" &&
+              payload?.retryOfRunId === enrichedContextSnapshot.retryOfRunId;
+            const sweep = !opts.requestedByActorId && triggerDetail === "system" &&
+              enrichedContextSnapshot.source === "issue.assigned_work_invariant" && payload?.mutation === "assigned_work_invariant";
+            const predecessor = readNonEmptyString(repair ? payload?.retryOfRunId : sweep ?
+              enrichedContextSnapshot.replacesStalledRunId ?? enrichedContextSnapshot.previousRunId : null);
+            if (!automaticParentRunId && predecessor && isUuidLike(predecessor) &&
+                await isStopRelayDelivery(tx as unknown as Db, { companyId: agent.companyId, issueId, agentId, runId: predecessor })) {
+              const [failed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.id, predecessor), eq(heartbeatRuns.companyId, agent.companyId),
+                inArray(heartbeatRuns.status, ["failed", "cancelled", "timed_out", "interrupted"])));
+              if (failed) {
+                automaticParentRunId = failed.id;
+                payload = { ...payload, deliveryMode: "notice_only", noticeSourceRunId: failed.id };
+              }
+            }
             if (automaticParentRunId) {
               const [parent] = await tx
                 .select({
@@ -7931,7 +7954,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           triggerDetail: (candidate.triggerDetail ??
             "system") as WakeupOptions["triggerDetail"],
           reason: candidate.reason,
-          payload,
+          // Only a claimed system outbox gets this scope. The reader also
+          // checks the actual dispatch, intent and recipient under the lock.
+          payload: wakeContext.stopRelay === true ? { ...payload, deliveryMode: "notice_only" } : payload,
           idempotencyKey: candidate.idempotencyKey,
           requestedByActorType: "system",
           requestedByActorId: dispatchActorId,
