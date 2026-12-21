@@ -444,7 +444,7 @@ export const issuesApi = {
       ? api.get<Issue>(`/issues/${id}`, options)
       : api.get<Issue>(`/issues/${id}`),
   piSelectionRows: (id: string, agentId: string) =>
-    api.get<IssuePiSelectionRow[]>(`/issues/${encodeURIComponent(id)}/pi-selection-rows?${new URLSearchParams({ agentId })}`),
+    api.get<Array<IssuePiSelectionRow & { connectionName: string | null }>>(`/issues/${encodeURIComponent(id)}/pi-selection-rows?${new URLSearchParams({ agentId })}`),
   getContextUsage: (id: string) => api.get<IssueContextUsage | null>(`/issues/${id}/context-usage`),
   compactContext: (id: string) =>
     api.post<{ requestId: string; runId: string }>(`/issues/${id}/context/compact`, {}),

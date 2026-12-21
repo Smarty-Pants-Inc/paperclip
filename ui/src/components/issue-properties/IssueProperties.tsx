@@ -817,7 +817,8 @@ export function IssueProperties({
       && (piAgent || ISSUE_OVERRIDE_ADAPTER_TYPES.has(assigneeAdapterType) || nativeCatalog),
   );
   const showAssigneeAdapterOptions = piAgent ? supportsAssigneeOverrides : assigneeAdapterOverrides !== null;
-  const piChoices = usePiModelChoices(piAgent ? issue.id : null, assignee?.id ?? "", assigneeOptionsOpen && supportsAssigneeOverrides);
+  const piChoices = usePiModelChoices(issue.companyId, piAgent ? issue.id : null, assignee?.id ?? "",
+    assigneeOptionsOpen && supportsAssigneeOverrides);
   const piSelection = readComposerRunSettings(assigneeAdapterOverrides, assignee?.adapterType, assignee?.adapterConfig);
   const piRow = selectedPiRow(piChoices.data, piSelection);
   const piLevel = piSelection.effort ?? piChoices.data?.find(row => row.isAgentDefault)?.level ?? "";

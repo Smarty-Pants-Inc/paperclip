@@ -147,7 +147,7 @@ export function ComposerRunSettingsPicker({
   const acpxAgent = agent?.adapterType === "paperclip_runner" && provider === "acpx" && typeof agent.adapterConfig.acpxAgent === "string" ? agent.adapterConfig.acpxAgent : undefined;
   // Only a saved task has a responsible person and an installed assignee to check.
   const piIssue = provider === "pi_rpc" && !modelOptionsOverride && assigneeValue === currentAssigneeValue ? issueId : null;
-  const piChoices = usePiModelChoices(piIssue, agentId, open && modelSupported && view !== "agents");
+  const piChoices = usePiModelChoices(companyId, piIssue, agentId, open && modelSupported && view !== "agents");
   const connectionModels = useConnectionModels(agent && modelSupported && !modelOptionsOverride && !piIssue ? companyId : null, aiConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data, aiRoutingHarness(agent?.adapterType ?? "", provider, acpxAgent));
   const preferenceScope = rememberTaskSettings && !piIssue && agent && modelSupported
     ? JSON.stringify([companyId, agentId, agent.adapterType, provider, acpxAgent, poolId])

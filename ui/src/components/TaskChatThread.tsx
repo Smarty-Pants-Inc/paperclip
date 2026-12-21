@@ -1172,6 +1172,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   [suppliedComments, joinedQuestionKey]);
   const [question, reply] = windowComments;
   const predecessor = useSwitchPredecessor(
+    companyId,
     props.compactHistory && !conversationMode && props.historyControl && linkedRuns?.length ? issueId : null,
     question?.authorType === "user" ? question.id : undefined,
     reply?.authorType === "agent" ? replyRunId(reply) : undefined,
@@ -5003,7 +5004,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return [body, tail];
   }, [items, coordinatorEnabled, tailRunId, runChainIdsById, liveRun, runnerSegmentsById]);
-  const modelRuns = useReplyModelRuns(props.compactHistory && !conversationMode ? issueId : null, threadBody, linkedRunMetaById);
+  const modelRuns = useReplyModelRuns(companyId, props.compactHistory && !conversationMode ? issueId : null,
+    threadBody, linkedRunMetaById);
   const footerModels = useSameEntries(useMemo(() => runModelFooters(modelRuns), [modelRuns]));
   const linkedRunIds = useSameEntries(useMemo(() => new Set(linkedRunMetaById.keys()), [linkedRunMetaById]));
   const threadItems = useMemo(() => withModelSwitches(threadBody, modelRuns), [threadBody, modelRuns]);

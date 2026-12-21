@@ -6,11 +6,11 @@ import { issuesApi } from "@/api/issues";
 import { queryKeys } from "@/lib/queryKeys";
 import { piModelName, DEFAULT_COMPOSER_RUN_SETTINGS, EFFORT_LABELS, type ComposerRunSettings } from "./composer-run-settings";
 
-export function usePiModelChoices(issueId: string | null | undefined, agentId: string, open: boolean) {
+export function usePiModelChoices(companyId: string, issueId: string | null | undefined, agentId: string, open: boolean) {
   return useQuery({
-    queryKey: queryKeys.issues.piSelectionRows(issueId ?? "", agentId),
+    queryKey: queryKeys.issues.piSelectionRows(companyId, issueId ?? "", agentId),
     queryFn: () => issuesApi.piSelectionRows(issueId!, agentId),
-    enabled: Boolean(issueId && agentId && open),
+    enabled: Boolean(companyId && issueId && agentId && open),
     staleTime: 0,
     retry: false,
   });
@@ -24,6 +24,10 @@ export function selectedPiRow(rows: IssuePiSelectionRow[] | undefined, selected:
 
 export function piPick(row: IssuePiSelectionRow, effort: string | null): ComposerRunSettings {
   return { model: row.model, effort, aiConnection: row.aiConnection, fast: false };
+}
+
+function choiceKey(row: IssuePiSelectionRow) {
+  return JSON.stringify([row.model, row.aiConnection?.connectionId, row.aiConnection?.grantId]);
 }
 
 const familyNames = { anthropic: "Claude", openai: "OpenAI", deepseek: "DeepSeek", gemini: "Gemini" };
@@ -51,7 +55,7 @@ export function PiModelChoices({ choices, selected, onChange }: {
     } else {
       const level = selected.effort ?? inherited;
       if (!level || !row.levels.includes(level)) {
-        setNeedsLevel(row.model);
+        setNeedsLevel(choiceKey(row));
         return;
       }
       onChange(piPick(row, level));
@@ -64,12 +68,13 @@ export function PiModelChoices({ choices, selected, onChange }: {
       onKeyDown={event => {
         if (event.key !== "Enter") return;
         event.preventDefault();
-        const exact = rows.find(row => piModelName(row.model).toLowerCase() === piModelName(query));
-        if (exact) choose(exact);
+        const exact = rows.filter(row => row.available && piModelName(row.model).toLowerCase() === piModelName(query));
+        // A pasted model ID alone cannot choose between connections.
+        if (exact.length === 1) choose(exact[0]!);
       }}
       className="my-2 h-9 w-full rounded-md border border-border bg-background px-2 text-sm focus-visible:ring-2 focus-visible:ring-ring" />
     <div className="min-h-0 max-h-60 overflow-y-auto overscroll-contain touch-pan-y" role="listbox" aria-label="Models">
-      {rows.map((row, index) => <div key={row.model} role="presentation">
+      {rows.map((row, index) => <div key={choiceKey(row)} role="presentation">
         {row.family && row.family !== rows[index - 1]?.family
           ? <div className="px-2 pt-2 text-xs text-muted-foreground">{familyNames[row.family]}</div> : null}
         <button type="button" role="option" aria-selected={active === row} disabled={!row.available}
@@ -77,6 +82,7 @@ export function PiModelChoices({ choices, selected, onChange }: {
           className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-sm hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60">
           <span className="min-w-0 flex-1 break-words">
             <span className="block font-medium">{piModelName(row.model)}</span>
+            {row.connectionName ? <span className="block text-xs text-muted-foreground">{row.connectionName}</span> : null}
             {row.isAgentDefault ? <span className="block text-xs text-muted-foreground">Use agent default</span> : null}
             {!row.available ? <span className="block text-xs text-destructive">Unavailable: {row.unavailableReason}</span> : null}
             {row.notice ? <span className="block text-xs text-muted-foreground">{row.notice}</span> : null}
@@ -86,9 +92,9 @@ export function PiModelChoices({ choices, selected, onChange }: {
       </div>)}
       {!rows.length ? <p className="p-2 text-sm text-muted-foreground">No matching model.</p> : null}
     </div>
-    {rows.filter(row => row.available && row.model === needsLevel).map(row =>
-      <div key={row.model} className="p-2 text-xs">
-        <p role="status">Choose a level for {piModelName(row.model)}.</p>
+    {rows.filter(row => row.available && choiceKey(row) === needsLevel).map(row =>
+      <div key={choiceKey(row)} className="p-2 text-xs">
+        <p role="status">Choose a level for {piModelName(row.model)}{row.connectionName && ` on ${row.connectionName}`}.</p>
         <div className="flex flex-wrap gap-1">{row.levels.map(level =>
           <button key={level} type="button" className="rounded-md p-2 hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => { setNeedsLevel(undefined); onChange(piPick(row, level)); }}>{EFFORT_LABELS[level] ?? level}</button>)}</div>
