@@ -48,6 +48,7 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     managedAiRuntime?: Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
     aiBinding?: Record<string, unknown>;
     issueOverrides?: Record<string, unknown>;
+    beforeCompletion?: () => Promise<void>;
     save?: boolean;
     sessionId?: string;
   };
@@ -103,7 +104,7 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     const { taskSession = null, runtimeConfig, managedAiRuntime, aiBinding, save = false, sessionId = randomUUID() } = options;
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId,
-      scopeKind: "issue", status: save ? "succeeded" : "running", contextSnapshot: { issueId, taskKey: issueId } }).returning();
+      scopeKind: "issue", status: "running", contextSnapshot: { issueId, taskKey: issueId } }).returning();
     const effectiveRuntimeConfig = runtimeConfig ?? (agent!.adapterConfig as Record<string, unknown>);
     const prepared = await prepareHeartbeatSession(db, {
       run: run!, agent: agent!,
@@ -133,6 +134,8 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
       });
     }
     if (save) {
+      await options.beforeCompletion?.();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run!.id));
       const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId }, prepared.configuredModel, prepared.sessionConfigMetadata)!;
       await createHeartbeatRunState(db).upsertTaskSession({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner",
         taskKey: issueId, sessionParamsJson, sessionDisplayId: sessionId, lastRunId: run!.id, lastError: null });
@@ -233,6 +236,52 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
       expect(next.prepared.configuredModel).toBe(selected);
       expect(next.prepared.resetTaskSession, String(next.prepared.sessionResetReason)).toBe(false);
       expect(next.prepared.taskResumeSessionId).toBe(saved.sessionId);
+    } finally { server.close(); }
+  });
+
+  it("a live default change outside the shared gateway hints is not a catalog removal for a pinned task", async () => {
+    const model = "paperclip/model-a", nextDefault = "paperclip/model-b";
+    const f = await seedAgentFixture({ provider: "pi_rpc", model });
+    const issueId = f.issueIds[0]!;
+    const issueOverrides = { adapterConfig: { model } };
+    await db.update(issues).set({ assigneeAdapterOverrides: issueOverrides }).where(eq(issues.id, issueId));
+    let served = false;
+    const server = createServer((req, res) => {
+      served = req.url === "/v1/models";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "model-a" }, { id: "model-b" }] }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("No test gateway");
+      const { connectionId, grantId } = await aiConnectionService(db).save(f.companyId, f.userId, {
+        provider: "openai", method: "api_key", ownership: "shared", name: "Gateway", apiKey: "test-only", agentIds: [], allAgents: true,
+        routing: { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: `http://127.0.0.1:${address.port}/v1`, models: [{ id: "model-a" }] },
+      }, "test-only");
+      const binding = { provider: "openai" as const, method: "api_key" as const, mode: "shared" as const, connectionId, grantId };
+      await db.update(agents).set({ runtimeConfig: { aiConnection: binding } }).where(eq(agents.id, f.agentId));
+      const turn = async (beforeCompletion?: () => Promise<void>) => {
+        const runtime = await prepareManagedAiRuntime(db, { companyId: f.companyId, agentId: f.agentId, responsibleUserId: f.userId,
+          adapterType: "paperclip_runner", binding, config: { provider: "pi_rpc", model } });
+        try {
+          return await prepareSession(f, issueId, { taskSession: await readTaskSession(f, issueId), runtimeConfig: runtime.config,
+            managedAiRuntime: runtime, aiBinding: binding, issueOverrides, beforeCompletion, save: !!beforeCompletion });
+        } finally { await runtime.cleanup(); }
+      };
+      const initial = await turn(async () => {
+        await runAsActorLikePatch(f);
+        const response = await request(app).patch(`/api/agents/${f.agentId}`).send({ adapterConfig: { model: nextDefault } });
+        expect(response.status, response.body.error).toBe(200);
+        expect(served).toBe(true);
+        const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+        expect(agent!.adapterConfig.model).toBe(nextDefault);
+      });
+      expect((await readTaskSession(f, issueId))?.sessionDisplayId).toBe(initial.sessionId);
+      const next = await turn();
+      expect(next.prepared.configuredModel).toBe(model);
+      expect(next.prepared.resetTaskSession, String(next.prepared.sessionResetReason)).toBe(false);
+      expect(next.prepared.taskResumeSessionId).toBe(initial.sessionId);
     } finally { server.close(); }
   });
 
