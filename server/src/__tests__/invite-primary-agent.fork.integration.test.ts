@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, createDb, instanceUserRoles, invites, joinRequests, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agentMemberships, agents, authUsers, companies, companyMemberships, createDb, instanceUserRoles, invites, joinRequests, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { primaryAgentRoutes } from "../routes/primary-agent.js";
 import { primaryAgentPolicy } from "../routes/primary-agent-gates.js";
@@ -81,6 +81,13 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, action)));
   const member = async (companyId: string, userId: string) => (await db.select().from(companyMemberships)
     .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, userId))))[0]?.status ?? null;
+  /** The company's admin archives a member, through the members page's own route. */
+  const archive = async (companyId: string, userId: string) => {
+    const [row] = await db.select().from(companyMemberships)
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, userId)));
+    const res = await request(app(admin(companyId))).post(`/api/companies/${companyId}/members/${row!.id}/archive`).send({});
+    expect(res.status, shown(res)).toBe(200);
+  };
   const newPerson = async (label: string) => { const id = `${label}-${randomUUID().slice(0, 8)}`; await person(id, `Person ${label}`); return id; };
   /** A failure names the status and the error only: an invite's answer carries its token, which no output may show. */
   const shown = (res: { status: number; body?: { error?: unknown; details?: unknown } }) =>
@@ -355,6 +362,68 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect((await summary(ray, made.body.token)).body.primaryAgent ?? null).toBeNull();
     expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(1);
     expect(await me(sue, c)).toMatchObject({ primaryAgentId: null });
+  });
+
+  it("keeps a returning person's own agent when their new invite names it: followed again, and recorded once for that invite", async () => {
+    const c = await company(["owner-o"]);
+    const uma = await newPerson("uma");
+    const hers = await hire(c, "Uma's assistant");
+    const first = await invite(admin(c), c, { primaryAgentId: hers.id });
+    const joined = await accept(uma, first.body.token, hers.id);
+    expect(joined.status, shown(joined)).toBe(202);
+    // Uma stops following her agent and leaves. Her preference stays, so she comes back to the same agent.
+    await db.update(agentMemberships).set({ state: "left" }).where(and(eq(agentMemberships.companyId, c), eq(agentMemberships.userId, uma)));
+    await archive(c, uma);
+    const again = await invite(admin(c), c, { primaryAgentId: hers.id });
+    expect(again.status, shown(again)).toBe(201);
+    const back = await accept(uma, again.body.token, hers.id);
+    expect(back.status, shown(back)).toBe(202);
+    expect(back.body.primaryAgent).toEqual({ bound: true, agentId: hers.id, code: null, message: null });
+    expect(await me(uma, c)).toMatchObject({ primaryAgentId: hers.id, initialized: true });
+    const invitesOnRecord = async () => (await activity(c, "primary_agent.bound_from_invite"))
+      .map(entry => (entry.details as { inviteId: string }).inviteId).sort();
+    expect(await invitesOnRecord()).toEqual([first.body.id, again.body.id].sort());
+    const [followed] = await db.select().from(agentMemberships).where(and(eq(agentMemberships.companyId, c), eq(agentMemberships.userId, uma)));
+    expect(followed).toMatchObject({ agentId: hers.id, state: "joined" });
+  });
+
+  it("binds nothing for a person archived while their acceptance waits to bind", async () => {
+    const c = await company(["owner-o"]);
+    const vic = await newPerson("vic");
+    const named = await hire(c, "Vic's assistant");
+    const made = await invite(admin(c), c, { primaryAgentId: named.id });
+    expect(made.status, shown(made)).toBe(201);
+    // An ordinary update of the agent is open (any run's status write). It lets membership changes through, but the
+    // binding waits for it: Vic is a member already, and an admin archives him in that moment.
+    const other = createDb(temp.connectionString);
+    let release!: () => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    let held!: () => void;
+    const holding = new Promise<void>(resolve => { held = resolve; });
+    const holder = other.transaction(async tx => {
+      await tx.update(agents).set({ updatedAt: new Date() }).where(eq(agents.id, named.id));
+      held();
+      await released;
+    });
+    await holding;
+    const accepting = accept(vic, made.body.token, named.id).then(res => res);
+    try {
+      await expect.poll(async () => {
+        const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_locks where not granted`);
+        return (await member(c, vic)) === "active" && Number(row?.waiting) > 0;
+      }, { timeout: 15_000 }).toBe(true);
+      await archive(c, vic);
+    } finally { release(); await holder; }
+    const accepted = await accepting;
+    expect(accepted.status, shown(accepted)).toBe(202);
+    expect(await member(c, vic)).toBe("archived");
+    expect(accepted.body.primaryAgent).toMatchObject({ bound: false, agentId: null, code: "person_not_active_member" });
+    const [preference] = await db.select().from(userCompanyPreferences)
+      .where(and(eq(userCompanyPreferences.companyId, c), eq(userCompanyPreferences.userId, vic)));
+    expect(preference?.primaryAgentId ?? null).toBeNull();
+    expect(await db.select().from(agentMemberships).where(and(eq(agentMemberships.companyId, c), eq(agentMemberships.userId, vic)))).toHaveLength(0);
+    expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(0);
+    expect((await activity(c, "primary_agent.invite_binding_refused"))[0]!.details).toEqual({ inviteId: made.body.id, code: "person_not_active_member" });
   });
 
   it("names its agent through no invite list, revoke answer, join request or other invite route, and a revoked or expired invite to no one", async () => {

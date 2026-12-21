@@ -1,5 +1,5 @@
-import { and, eq, gt, isNull } from "drizzle-orm";
-import { agentMemberships, agents, invites, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { and, eq, gt, isNull, or, sql } from "drizzle-orm";
+import { activityLog, agentMemberships, agents, companyMemberships, invites, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { conflict, unprocessable } from "../errors.js";
 import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -30,6 +30,8 @@ export type InvitePrimaryAgentCode =
   | "primary_agent_taken"
   /** At acceptance: the person who named the agent is no longer an instance admin. */
   | "primary_agent_namer_not_admin"
+  /** At acceptance: the person's membership was archived or suspended before the binding took its locks. */
+  | "person_not_active_member"
   /** The person accepting already has a primary agent in the company: it is never replaced. */
   | "person_has_primary_agent";
 
@@ -44,6 +46,7 @@ const MESSAGES: Record<InvitePrimaryAgentCode, string> = {
   primary_agent_not_an_admin_hire: "Only an agent that an instance admin hired can be named in an invite.",
   primary_agent_taken: "That agent is already another person's primary agent.",
   primary_agent_namer_not_admin: "The person who named this agent is no longer an instance admin, so it was not set.",
+  person_not_active_member: "You are no longer an active member of this company, so the agent was not set.",
   person_has_primary_agent: "You already have a primary agent in this company. It was not changed.",
 };
 
@@ -124,11 +127,21 @@ export async function assertInviteMayNamePrimaryAgent(tx: Db, companyId: string,
   if (named) return refuse("primary_agent_for_another_person", 409);
 }
 
+/** This invite's binding of the person is already on record: a replayed accept has nothing left to do. */
+async function boundByInvite(db: Db, companyId: string, userId: string, inviteId: string): Promise<boolean> {
+  const [entry] = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+    eq(activityLog.companyId, companyId), eq(activityLog.entityType, "user_preference"), eq(activityLog.entityId, userId),
+    eq(activityLog.action, "primary_agent.bound_from_invite"), sql`${activityLog.details} ->> 'inviteId' = ${inviteId}`)).limit(1);
+  return Boolean(entry);
+}
+
 /**
  * The invited person accepted: make the named agent their primary agent, in the same step, when they have none.
  * Never replaces a primary agent the person already has. The person's own acceptance is the consent, so the record
  * names them as the actor, with the invite and who named the agent. Like every primary agent record, it names no agent.
  * A refusal changes nothing but its own record: the person's membership stands either way.
+ * A returning person may already have the named agent as their primary: it stays theirs, they follow it again, and this
+ * invite is recorded like any other. Accepting the same used invite again changes and records nothing more.
  */
 export async function bindInvitedPrimaryAgent(db: Db, input: {
   companyId: string; userId: string; inviteId: string; agentId: string; namedByUserId: string | null;
@@ -142,7 +155,12 @@ export async function bindInvitedPrimaryAgent(db: Db, input: {
     const [preference] = await tx.select().from(userCompanyPreferences).where(and(
       eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId))).for("update");
     const current = preference?.primaryAgentId ?? null;
-    const code: InvitePrimaryAgentCode | null = current && current !== agentId ? "person_has_primary_agent"
+    // Read under the locks, as when an instance admin sets it: a membership archived while this waited is seen.
+    const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
+    const code: InvitePrimaryAgentCode | null = !member ? "person_not_active_member"
+      : current && current !== agentId ? "person_has_primary_agent"
       // Decided again now: the naming counts only while its namer is still an instance admin.
       : !(await isInstanceAdminNow(txDb, input.namedByUserId)) ? "primary_agent_namer_not_admin"
       : !agent ? "primary_agent_not_in_company"
@@ -157,7 +175,7 @@ export async function bindInvitedPrimaryAgent(db: Db, input: {
       publications.push(publication);
       return { outcome: { bound: false, agentId: null, code } as InvitePrimaryAgentOutcome, publications };
     }
-    if (current === agentId) return { outcome: { bound: true, agentId, code: null } as InvitePrimaryAgentOutcome, publications };
+    if (current === agentId && await boundByInvite(txDb, companyId, userId, inviteId)) return { outcome: { bound: true, agentId, code: null } as InvitePrimaryAgentOutcome, publications };
     // Only archived members' bindings can be left here (the owner check refused the rest): they end with this one.
     publications.push(...await retireOtherBindings(txDb, companyId, agentId, userId, "user", userId));
     // The person follows their primary agent, as when they choose it themselves.
@@ -169,8 +187,8 @@ export async function bindInvitedPrimaryAgent(db: Db, input: {
     await tx.update(userCompanyPreferences)
       .set({ primaryAgentId: agentId, primaryAgentInitialized: true, updatedAt: new Date() })
       .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
-        // Written only while the person still has none (the lock above holds it).
-        isNull(userCompanyPreferences.primaryAgentId)));
+        // Written only while the person has none, or this one already (the lock above holds it).
+        or(isNull(userCompanyPreferences.primaryAgentId), eq(userCompanyPreferences.primaryAgentId, agentId))));
     const { publication } = await persistActivity(txDb, {
       companyId, actorType: "user", actorId: userId, action: "primary_agent.bound_from_invite",
       entityType: "user_preference", entityId: userId, details: { inviteId, namedByUserId: input.namedByUserId },
