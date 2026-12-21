@@ -7,6 +7,7 @@ import { processRunDispatch } from "../../services/heartbeat/process-run-dispatc
 import { claimNativeSessionResumptions } from "../../services/native-runtime/native-finalization-reconciler.js";
 import { deferNativeControllerRecovery, NativeControllerRecoveryWaitingError } from "../../services/native-runtime/native-controller-recovery.js";
 import { predecessorWarmOwner, recordWarmSessionOwnerClosed } from "../../services/native-runtime/native-restart-recovery.js";
+import { setOwnerProcessRssReaderForTests } from "../../services/native-runtime/native-resume-owner-cap.js";
 import { findNativeSessionResumeRun } from "../../services/native-runtime/native-session-resume.js";
 import { waitForLiveWarmSessionOwner } from "../../services/native-runtime/remote-warm-session-recovery.js";
 import { createRunStartHandover, registerRunStartHandover } from "../../services/run-start-handover.js";
@@ -38,6 +39,8 @@ async function start(databaseUrl: string) {
     | { meetWarmOwner: { companyId: string; agentId: string; issueId: string; runId: string; priorRunId: string } }
     | { closeWarmSession: { companyId: string; runId: string } }
     | { claimResumption: { companyId: string; runId: string; now?: string } }
+    | { claimResumptions: { companyId: string; runIds: string[]; now?: string } }
+    | { rssBytes: number | null }
     | { companyId: string; agentId: string; runId: string };
   process.on("message", async (command: Command) => {
     try {
@@ -98,6 +101,12 @@ async function start(databaseUrl: string) {
         process.send!({ bootId, closedBy: bootId });
         return;
       }
+      if ("rssBytes" in command) {
+        const bytes = command.rssBytes;
+        setOwnerProcessRssReaderForTests(bytes === null ? null : () => bytes);
+        process.send!({ bootId, rssBytes: bytes });
+        return;
+      }
       if ("claimResumption" in command) {
         const { companyId, runId, now } = command.claimResumption;
         const claims = await claimNativeSessionResumptions({
@@ -110,11 +119,35 @@ async function start(databaseUrl: string) {
           controllerBootId: nativeRunFinalizations.controllerBootId,
           leaseOwner: nativeRunFinalizations.leaseOwner,
           phase: nativeRunFinalizations.phase,
+          nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
         }).from(nativeRunFinalizations).where(and(
           eq(nativeRunFinalizations.companyId, companyId),
           eq(nativeRunFinalizations.runId, runId),
         ));
         process.send!({ bootId, claims, finalization: finalization ?? null });
+        return;
+      }
+      if ("claimResumptions" in command) {
+        const { companyId, runIds, now } = command.claimResumptions;
+        const results = await Promise.all(runIds.map(async runId => {
+          const claims = await claimNativeSessionResumptions({
+            db,
+            runnerInstanceId: "default",
+            runIds: [runId],
+            now: now ? new Date(now) : undefined,
+          });
+          const [finalization] = await db.select({
+            controllerBootId: nativeRunFinalizations.controllerBootId,
+            leaseOwner: nativeRunFinalizations.leaseOwner,
+            phase: nativeRunFinalizations.phase,
+            nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+          }).from(nativeRunFinalizations).where(and(
+            eq(nativeRunFinalizations.companyId, companyId),
+            eq(nativeRunFinalizations.runId, runId),
+          ));
+          return { runId, claims, finalization: finalization ?? null };
+        }));
+        process.send!({ bootId, results });
         return;
       }
       const { companyId, agentId, runId } = command;

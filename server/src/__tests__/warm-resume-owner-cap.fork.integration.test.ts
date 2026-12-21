@@ -142,7 +142,62 @@ describe("warm resume on a full owner", () => {
     }
   }
 
-  it("keeps the full owner at or below its cap when a peer-claimed follow-up is resumed on the warm owner", async () => {
+  async function setupTwoWarmConversations() {
+    const companyId = randomUUID(), agentId = randomUUID(), user = randomUUID(), now = Date.now();
+    const busy = [randomUUID(), randomUUID()];
+    const other = randomUUID();
+    await db.insert(authUsers).values({ id: user, name: "Member", email: `${user}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Team", issuePrefix: companyId.slice(0, 8), defaultResponsibleUserId: user });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: user, status: "active", membershipRole: "operator" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Agent", status: "idle", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" } });
+    await db.insert(agents).values({ id: other, companyId, name: "Busy", status: "idle", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" } });
+    const runnerProfile = { session: { lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 900_000 } } };
+    for (const id of busy) {
+      await db.insert(heartbeatRuns).values({ companyId, agentId: other, id, status: "running", runtimeMode: "legacy",
+        invocationSource: "automation", controllerBootId: owner.bootId });
+    }
+    const conversations: Awaited<ReturnType<typeof setup>>[] = [];
+    for (let i = 0; i < 2; i++) {
+      const issueId = randomUUID(), sessionId = randomUUID(), prior = randomUUID(), runId = randomUUID();
+      await db.insert(issues).values({ companyId, id: issueId, title: `Continue ${i}`, status: "in_progress",
+        assigneeAgentId: agentId, responsibleUserId: user });
+      const run = { companyId, agentId, issueId, responsibleUserId: user, invocationSource: "on_demand", triggerDetail: "manual" };
+      await db.insert(heartbeatRuns).values({ ...run, id: prior, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId,
+        nativeSessionId: sessionId, createdAt: new Date(now - 60_000), finishedAt: new Date(now - 30_000),
+        runnerProfileJson: { nativeExecutionInput: runnerProfile, sessionCheckpoint: { providerSessionId: sessionId } } });
+      await db.insert(nativeRunFinalizations).values({ runId: prior, companyId, issueId, phase: "committed",
+        controllerBootId: owner.bootId, controllerPid: owner.pid, controllerHostHash: owner.hostHash,
+        controllerProcessStartedAt: new Date(owner.processStartedAt) });
+      await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
+        sessionParamsJson: { sessionId }, lastRunId: prior });
+      await db.insert(heartbeatRuns).values({ ...run, id: runId, status: "queued", createdAt: new Date(now - 6_000),
+        runnerProfileJson: { nativeExecutionInput: runnerProfile },
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_commented" } });
+      conversations.push({ companyId, agentId, issueId, sessionId, prior, runId, busy, runnerProfile });
+    }
+    return { companyId, agentId, busy, conversations };
+  }
+
+  async function expectTaskSessionKept(f: Awaited<ReturnType<typeof setup>>, runId: string) {
+    const [pointer] = await db.select({ sessionParamsJson: agentTaskSessions.sessionParamsJson,
+      lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+      eq(agentTaskSessions.companyId, f.companyId), eq(agentTaskSessions.agentId, f.agentId),
+      eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, f.issueId)));
+    expect(pointer).toMatchObject({ sessionParamsJson: { sessionId: f.sessionId }, lastRunId: f.prior });
+    const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId, runtimeMode: heartbeatRuns.runtimeMode,
+      runnerProfileJson: heartbeatRuns.runnerProfileJson, nativeIssueId: heartbeatRuns.nativeIssueId,
+      status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run).toMatchObject({ nativeSessionId: f.sessionId, runtimeMode: "native", nativeIssueId: f.issueId, status: "running" });
+    expect((run?.runnerProfileJson as { sessionCheckpoint?: { providerSessionId?: string } } | null)
+      ?.sessionCheckpoint?.providerSessionId).toBe(f.sessionId);
+  }
+
+  type ClaimResult = { runId: string; claims: unknown[]; finalization:
+    { controllerBootId: string | null; leaseOwner: string | null; phase: string; nextAttemptAt: string | null } | null };
+
+  it("allows a warm resume of the owner's own conversation one over its cap while its RSS is under the limit", async () => {
     const f = await setup("warm");
     try {
       const met = await peerClaimsAndMeetsOwner(f);
@@ -158,12 +213,90 @@ describe("warm resume on a full owner", () => {
       expect(claimed.finalization!.leaseOwner).toContain(":resume:");
       const [ownerCount, peerCount] = await Promise.all([ownedRunningCount(owner.bootId), ownedRunningCount(peer.bootId)]);
       console.info(`[warm-resume-owner-cap] warm case: owner=${ownerCount} peer=${peerCount} cap=${MAX_OWNED}`);
-      expect(ownerCount, `owner owns ${ownerCount} running runs (cap ${MAX_OWNED}); peer owns ${peerCount}`)
-        .toBeLessThanOrEqual(MAX_OWNED);
+      expect({ owner: ownerCount, peer: peerCount }, `owner owns ${ownerCount} running runs (cap ${MAX_OWNED}); peer owns ${peerCount}`)
+        .toEqual({ owner: MAX_OWNED + 1, peer: 0 });
     } finally {
       await cleanup(f);
     }
   }, 60_000);
+
+  it("refuses the second of two concurrent warm resumes at the cap and leaves it to resume cold on the peer with its task session kept", async () => {
+    const shared = await setupTwoWarmConversations();
+    const fs = shared.conversations;
+    try {
+      const mets: Array<Awaited<ReturnType<typeof peerClaimsAndMeetsOwner>>> = [];
+      for (const f of fs) mets.push(await peerClaimsAndMeetsOwner(f));
+      for (const [i, f] of fs.entries()) {
+        expect(mets[i]).toMatchObject({ metWarmOwner: true,
+          waitingForOwner: { runId: f.prior, controllerBootId: owner.bootId } });
+      }
+      for (const f of fs) await owner.request({ closeWarmSession: { companyId: f.companyId, runId: f.prior } });
+      const now = new Date(Math.max(...mets.map(m => Date.parse(m.retryAt!))) + 1).toISOString();
+      const concurrent = await owner.request<{ bootId: string; results: ClaimResult[] }>({
+        claimResumptions: { companyId: shared.companyId, runIds: fs.map(f => f.runId), now },
+      });
+      const winners = concurrent.results.filter(result => result.claims.length === 1);
+      const refusals = concurrent.results.filter(result => result.claims.length === 0);
+      expect(winners).toHaveLength(1);
+      expect(refusals).toHaveLength(1);
+      const winnerF = fs.find(f => f.runId === winners[0].runId)!;
+      const refusedF = fs.find(f => f.runId === refusals[0].runId)!;
+      expect(winners[0].finalization).toMatchObject({ controllerBootId: owner.bootId, phase: "observed" });
+      expect(refusals[0].finalization).toMatchObject({ phase: "retryable_failure" });
+      expect(refusals[0].finalization?.controllerBootId).not.toBe(owner.bootId);
+      expect(refusals[0].finalization?.nextAttemptAt).toBeTruthy();
+      const [ownerCount, peerCount] = await Promise.all([ownedRunningCount(owner.bootId), ownedRunningCount(peer.bootId)]);
+      console.info(`[warm-resume-owner-cap] concurrent case: owner=${ownerCount} peer=${peerCount} cap=${MAX_OWNED}`);
+      expect({ owner: ownerCount, peer: peerCount }).toEqual({ owner: MAX_OWNED + 1, peer: 1 });
+      // The refused resume stays for the peer, which resumes it cold from the saved task session.
+      const coldNow = new Date(Date.parse(refusals[0].finalization!.nextAttemptAt!) + 1).toISOString();
+      const cold = await peer.request<{ bootId: string; claims: unknown[]; finalization: ClaimResult["finalization"] }>({
+        claimResumption: { companyId: refusedF.companyId, runId: refusedF.runId, now: coldNow },
+      });
+      expect(cold.claims).toHaveLength(1);
+      expect(cold.finalization).toMatchObject({ controllerBootId: peer.bootId, phase: "observed" });
+      await expectTaskSessionKept(refusedF, refusedF.runId);
+      await expectTaskSessionKept(winnerF, winnerF.runId);
+      const [afterOwner, afterPeer] = await Promise.all([ownedRunningCount(owner.bootId), ownedRunningCount(peer.bootId)]);
+      console.info(`[warm-resume-owner-cap] concurrent cold case: owner=${afterOwner} peer=${afterPeer} cap=${MAX_OWNED}`);
+      expect({ owner: afterOwner, peer: afterPeer }).toEqual({ owner: MAX_OWNED + 1, peer: 1 });
+    } finally {
+      for (const f of fs) await cleanup(f);
+    }
+  }, 90_000);
+
+  it("refuses a warm resume when the owner's RSS is over the limit and leaves it to resume cold on the peer with its task session kept", async () => {
+    const f = await setup("warm");
+    try {
+      const met = await peerClaimsAndMeetsOwner(f);
+      expect(met).toMatchObject({ metWarmOwner: true, waitingForOwner: { runId: f.prior, controllerBootId: owner.bootId } });
+      await owner.request({ closeWarmSession: { companyId: f.companyId, runId: f.prior } });
+      await owner.request({ rssBytes: 9 * 1024 * 1024 * 1024 });
+      const refused = await owner.request<{ bootId: string; claims: unknown[]; finalization: ClaimResult["finalization"] }>({
+        claimResumption: { companyId: f.companyId, runId: f.runId, now: new Date(Date.parse(met.retryAt!) + 1).toISOString() },
+      });
+      expect(refused.claims).toHaveLength(0);
+      expect(refused.finalization).toMatchObject({ phase: "retryable_failure" });
+      expect(refused.finalization?.controllerBootId).not.toBe(owner.bootId);
+      expect(refused.finalization?.nextAttemptAt).toBeTruthy();
+      const [ownerCount, peerCount] = await Promise.all([ownedRunningCount(owner.bootId), ownedRunningCount(peer.bootId)]);
+      console.info(`[warm-resume-owner-cap] over-RSS refusal: owner=${ownerCount} peer=${peerCount} cap=${MAX_OWNED}`);
+      expect({ owner: ownerCount, peer: peerCount }).toEqual({ owner: MAX_OWNED, peer: 1 });
+      const coldNow = new Date(Date.parse(refused.finalization!.nextAttemptAt!) + 1).toISOString();
+      const cold = await peer.request<{ bootId: string; claims: unknown[]; finalization: ClaimResult["finalization"] }>({
+        claimResumption: { companyId: f.companyId, runId: f.runId, now: coldNow },
+      });
+      expect(cold.claims).toHaveLength(1);
+      expect(cold.finalization).toMatchObject({ controllerBootId: peer.bootId, phase: "observed" });
+      await expectTaskSessionKept(f, f.runId);
+      const [afterOwner, afterPeer] = await Promise.all([ownedRunningCount(owner.bootId), ownedRunningCount(peer.bootId)]);
+      console.info(`[warm-resume-owner-cap] over-RSS cold case: owner=${afterOwner} peer=${afterPeer} cap=${MAX_OWNED}`);
+      expect({ owner: afterOwner, peer: afterPeer }).toEqual({ owner: MAX_OWNED, peer: 1 });
+    } finally {
+      await owner.request({ rssBytes: null }).catch(() => undefined);
+      await cleanup(f);
+    }
+  }, 90_000);
 
   it("leaves the peer's run on the peer and the owner at its cap when the task session is not warm", async () => {
     const f = await setup("per_turn");

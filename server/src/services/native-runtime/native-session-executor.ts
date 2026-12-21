@@ -377,9 +377,11 @@ import {
   nativeHarnessBackups,
   nativeRunFinalizations,
   nativeRunResults,
+  type Db,
 } from "@paperclipai/db";
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { assertNativeRetainedSandboxBinding, deferNativeControllerRecovery, NATIVE_RETAINED_OWNER_WAIT, NativeControllerRecoveryWaitingError, readNativeControllerRecovery, readWarmOwnerHandoverHint, resolveNativeControllerRecovery } from "./native-controller-recovery.js";
+import { resumeClaimAllowedUnderOwnerCap } from "./native-resume-owner-cap.js";
 import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
@@ -619,6 +621,15 @@ export class NativeControllerDetachedForRestartError extends Error {
     super("native_controller_detached_for_restart");
     this.name = "NativeControllerDetachedForRestartError";
     if (diagnostic) this.diagnostic = Object.freeze(diagnostic);
+  }
+}
+
+/** This controller's owned-run cap refused the attempt claim; leave the run for another controller to resume cold. */
+export class NativeResumeOwnerCapRefusedError extends NativeControllerDetachedForRestartError {
+  constructor() {
+    super();
+    this.message = "native_resume_owner_cap_refused";
+    this.name = "NativeResumeOwnerCapRefusedError";
   }
 }
 
@@ -15509,6 +15520,7 @@ async function executePaperclipNativeSessionAttempt(
               agentId: heartbeatRuns.agentId,
               companyId: heartbeatRuns.companyId,
               nativeIssueId: heartbeatRuns.nativeIssueId,
+              nativeSessionId: heartbeatRuns.nativeSessionId,
               resultJson: heartbeatRuns.resultJson,
               runtimeMode: heartbeatRuns.runtimeMode,
               status: heartbeatRuns.status,
@@ -15655,6 +15667,19 @@ async function executePaperclipNativeSessionAttempt(
             claimedStartupContext = new NativeExecutionContext(input.execution, Math.min(executionLeaseTtlMs,
               coldAdmissionTimeoutMs(input.execution.provider.kind, input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined, false)));
             nativeSessionStartups.get(input.execution.binding.runId)!.executionContext = claimedStartupContext;
+          }
+          // The attempt claim grants execution ownership to this controller boot. It must obey the same owned-run
+          // cap as dispatch: at the cap, only a warm resume of a conversation already on this boot below the RSS
+          // limit may take one more; otherwise leave the run for another controller to resume cold from its save.
+          if (!await resumeClaimAllowedUnderOwnerCap(tx as unknown as Db, {
+            companyId: input.execution.binding.companyId,
+            agentId: input.execution.binding.agentId,
+            runId: input.execution.binding.runId,
+            normalizedSessionId: boundRun.nativeSessionId ?? nativeSessionKey(input.execution),
+            warmLifecycle: input.execution.session?.lifecyclePolicy?.mode === "warm",
+            ownerBootId: controller.bootId,
+          })) {
+            throw new NativeResumeOwnerCapRefusedError();
           }
           const leaseNow = new Date();
           confirmedLeaseDeadline = performance.now() + executionLeaseTtlMs;
