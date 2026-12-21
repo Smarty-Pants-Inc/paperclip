@@ -14,6 +14,7 @@ import {
   createDb,
   heartbeatRuns,
   issueComments,
+  issueRelations,
   issues,
   nativeRunFinalizations,
   nativeRunResults,
@@ -373,6 +374,39 @@ describePostgres("low-trust child stop relay on every path", () => {
 
     await heartbeatService(db).drainActiveRunExecutions();
     await expectOneRelay(fixture, "blocked");
+  }, 60_000);
+
+  it.each(["route", "native", "recovery", "parent and dependent"])("delivers the %s stop once, even across two drains", async path => {
+    const f = await seedRelayFixture({ nativeRun: path === "native" });
+    if (path === "parent and dependent") await db.insert(issueRelations).values({
+      companyId: f.companyId, issueId: f.childId, relatedIssueId: f.parentId, type: "blocks",
+    });
+    const heartbeat = heartbeatService(db);
+    if (path === "native") {
+      await commitNativeStatus(f as NativeRelayFixture, "blocked");
+    } else if (path === "recovery") {
+      const [child] = await db.select().from(issues).where(eq(issues.id, f.childId));
+      await recoveryService(db, { enqueueWakeup: heartbeat.wakeup }).escalateStrandedRecoveryIssueInPlace({
+        issue: child!, previousStatus: "in_progress", latestRun: null,
+      });
+    } else {
+      await request(routeApp(f.boardActor)).patch(`/api/issues/${f.childId}`).send({
+        status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect the contained child" },
+      }).expect(200);
+    }
+    const { comments } = await expectOneRelay(f, "blocked");
+    for (let i = 0; i < 2; i++) {
+      const worker = heartbeatService(db);
+      await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+      await worker.resumeQueuedRunsForAgent(f.companyId, f.parentAgentId);
+      await worker.drainActiveRunExecutions();
+    }
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId));
+    const deliveries = runs.filter(r => r.contextSnapshot?.wakeCommentId === comments[0]!.id);
+    expect(deliveries.map(r => r.status)).toEqual(["succeeded"]);
+    const state = await parentRelayState(f.parentId, f.parentAgentId, f.childId);
+    expect(state.comments).toHaveLength(1);
+    expect(new Set(state.commentWakes.map(w => w.runId))).toEqual(new Set([deliveries[0]!.id]));
   }, 60_000);
 
   it("RED: a low-trust child's own native status decision to blocked relays to its parent and wakes the parent's assignee", async () => {
