@@ -186,6 +186,7 @@ import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY,
   queuedCommentIdsFromWakePayload,
   returnedWakeCardClose,
   queuedCommentIdsFromRunContext,
@@ -553,6 +554,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
         assignmentWakePayloadSql,
       ),
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
+      sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'parkedChatPeerComment', '') <> 'true'`,
       shape[1] === "r" ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
       sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs live_issue_run
         WHERE live_issue_run.company_id = ${issues.companyId}
@@ -3359,6 +3361,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
               dependencyResolvedWakePayloadSql, assignmentWakePayloadSql),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
+              sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'parkedChatPeerComment', '') <> 'true'`,
               scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
               sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs live_issue_run
                 WHERE live_issue_run.company_id = ${issues.companyId}
@@ -6339,6 +6342,33 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // A new edge can commit after the outbox read. This is the last
             // task lock before both receipts are skipped and no run is queued.
             if (admission?.removal) await settleRemovalReadiness(tx as unknown as Db, admission.removal, issue.id, "pending");
+            if (blockedAgentComment && !blockedByDependencies && isConversation(issue) && !receiptRequest && !executionWaitRequestId) {
+              // Keep the Block, but park the peer's exact comment and actor
+              // for the first chat turn after Unblock. It stays off the release
+              // drain and is adopted atomically by that authorized turn.
+              await tx.insert(agentWakeupRequests).values({
+                companyId: agent.companyId,
+                agentId,
+                source,
+                triggerDetail,
+                reason,
+                payload: withQueuedCommentIdsInWakePayload({
+                  ...(payload ?? {}),
+                  issueId,
+                  [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot },
+                  executionWait: {
+                    reason: "issue_blocked",
+                    [PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY]: true,
+                    requestedIdempotencyKey: opts.idempotencyKey ?? null,
+                  },
+                }, [wakeCommentId]),
+                status: "deferred_issue_execution",
+                requestedByActorType: opts.requestedByActorType ?? null,
+                requestedByActorId: opts.requestedByActorId ?? null,
+                idempotencyKey: opts.idempotencyKey ?? null,
+              });
+              return { kind: "skipped" as const };
+            }
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,
@@ -7192,7 +7222,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,
             },
-            issue: { id: issue.id, assigneeAgentId: issue.assigneeAgentId, isConversation: isConversation(issue) },
+            issue: { id: issue.id, assigneeAgentId: issue.assigneeAgentId, isConversation: isConversation(issue),
+              allowParkedBlockedChatPeerComments: isConversation(issue) && issue.status !== "blocked" },
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,

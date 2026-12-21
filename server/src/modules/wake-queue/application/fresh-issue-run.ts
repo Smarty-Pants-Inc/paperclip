@@ -1,6 +1,7 @@
 import { isUuidLike } from "@paperclipai/shared";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  isParkedBlockedChatPeerCommentPayload,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInRunContext,
@@ -48,6 +49,7 @@ export type FreshIssueRunStore<Run> = {
     handoffRunId: string | null;
     receiptScope: { kind: "all" } | { kind: "exact"; wakeId: string } | null;
     checkExecutionBlocker: boolean;
+    includeParkedBlockedChatPeerComments?: boolean;
     conversationResetCommentId?: string | null;
   }): Promise<{ handoffAgentId: string | null; candidates: DeferredCommentCandidate[] }>;
   readUndeliveredLegacyCommentIds(issueId: string, agentId: string, commentIds: string[]): Promise<string[]>;
@@ -65,7 +67,7 @@ export type FreshIssueRunStore<Run> = {
 
 type FreshIssueRunInput = {
   receipt: WakeReceiptSeed;
-  issue: { id: string; assigneeAgentId: string | null; isConversation: boolean };
+  issue: { id: string; assigneeAgentId: string | null; isConversation: boolean; allowParkedBlockedChatPeerComments?: boolean };
   durableReceipt?: DurableWakeAdmissionReceipt;
   durableChatReceiptId?: string;
   /** Keep the person's original request as the run's only primary receipt. */
@@ -150,6 +152,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         ? { kind: "all" }
         : exactWakeId ? { kind: "exact", wakeId: exactWakeId } : null,
       checkExecutionBlocker: !input.ownsReconstructionContinuation,
+      includeParkedBlockedChatPeerComments: issue.allowParkedBlockedChatPeerComments === true,
       ...(input.conversationResetCommentId ? { conversationResetCommentId: input.conversationResetCommentId } : {}),
     });
 
@@ -166,9 +169,14 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
-    const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
-      wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake))));
+    const adopted = candidates.filter((wake) => {
+      const parkedChatPeer = issue.isConversation && issue.allowParkedBlockedChatPeerComments === true &&
+        isParkedBlockedChatPeerCommentPayload(wake.payload);
+      return wake.id !== savedId && (wake.id === executionWaitRequestId ||
+        wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
+        wake.id === input.boardRetryReceiptId || parkedChatPeer ||
+        (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
+    });
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId
