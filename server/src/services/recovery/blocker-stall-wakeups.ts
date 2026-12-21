@@ -31,8 +31,8 @@
  * its run could only fail the same way. It is woken once the hold settles.
  */
 import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql, type Placeholder } from "drizzle-orm";
-import { agents, agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
-import type { BlockerStallGate } from "../issue-recovery-notifications.js";
+import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import type { BlockerStallGate, StallTarget } from "../issue-recovery-notifications.js";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
   type IssueBlockerStallRelation } from "@paperclipai/shared";
 import { logActivity } from "../activity-log.js";
@@ -377,36 +377,43 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
   return currentMakerStall(db, current, issueId, agentId, runId);
 }
 
-// Resolve all releases in one pass, after the writers committed. A run can
-// release a workspace shared by waiters other than its own task.
-async function changedWaiterGates(db: Db, companyId: string, gates: BlockerStallGate[]) {
-  const agentIds = new Set(gates.flatMap(gate => gate.agentId ? [gate.agentId] : []));
-  const issueIds = new Set(gates.flatMap(gate => gate.issueId ? [gate.issueId] : []));
-  const runs = gates.flatMap(gate => gate.runId ? [gate.runId] : []);
-  const leases = gates.flatMap(gate => gate.leaseId ? [gate.leaseId] : []);
-  const workspaceIds = new Set<string>();
-  if (runs.length || leases.length) {
-    const rows = await db.select({ id: environmentLeases.executionWorkspaceId }).from(environmentLeases).where(and(
-      eq(environmentLeases.companyId, companyId), or(inArray(environmentLeases.heartbeatRunId, runs), inArray(environmentLeases.id, leases))));
-    for (const row of rows) if (row.id) workspaceIds.add(row.id);
-  }
-  if (issueIds.size) {
-    const rows = await db.select({ id: issues.executionWorkspaceId }).from(issues)
-      .where(and(eq(issues.companyId, companyId), inArray(issues.id, [...issueIds])));
-    for (const row of rows) if (row.id) workspaceIds.add(row.id);
-  }
-  return (waiter: { id: string; assigneeAgentId: string | null; executionWorkspaceId: string | null }) =>
-    issueIds.has(waiter.id) || Boolean(waiter.assigneeAgentId && agentIds.has(waiter.assigneeAgentId)) ||
-    Boolean(waiter.executionWorkspaceId && workspaceIds.has(waiter.executionWorkspaceId));
+// Start from the released agent or workspace, not every recovery action in
+// the company. The worker rechecks both ends before delivering each pair.
+export async function loadStallWaiterPage(db: Db, companyId: string, gate: BlockerStallGate, cursor?: string) {
+  const limit = 25;
+  const [waiter, blocker] = cursor?.split(":") ?? [];
+  const rows = await db.execute<{ waiterId: string; blockerId: string }>(sql`
+    select w.id as "waiterId", b.id as "blockerId" from issues w
+    cross join lateral (
+      select child.id from issues child where child.company_id = w.company_id and child.parent_id = w.id
+      union
+      select r.issue_id from issue_relations r where r.company_id = w.company_id
+        and r.type = 'blocks' and r.related_issue_id = w.id
+    ) b
+    where w.company_id = ${companyId}::uuid and w.hidden_at is null and w.assignee_agent_id is not null
+      and w.status in ('todo', 'in_progress', 'in_review', 'blocked')
+      and ${"agentId" in gate ? sql`w.assignee_agent_id = ${gate.agentId}::uuid`
+        : sql`w.execution_workspace_id = ${gate.workspaceId}::uuid`}
+      and ${waiter && blocker ? sql`(w.id, b.id) > (${waiter}::uuid, ${blocker}::uuid)` : sql`true`}
+      and exists (select 1 from issue_recovery_actions a where a.company_id = w.company_id
+        and a.source_issue_id = b.id and (a.status = 'escalated' or (a.owner_type = 'board'
+          and (a.status = 'active' or (a.status = 'resolved' and a.outcome = 'blocked')))))
+    order by w.id, b.id limit ${limit}`);
+  const last = rows.at(-1);
+  return { rows, next: last && rows.length === limit ? `${last.waiterId}:${last.blockerId}` : undefined };
 }
 
 export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup,
-  opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number; stallGates?: BlockerStallGate[] } = {}) {
+  opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number; stallTarget?: StallTarget } = {}) {
   const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, retryAt: null as number | null };
   const retryAt = (at: number) => { result.retryAt = result.retryAt === null ? at : Math.min(result.retryAt, at); };
   const maxStalls = opts.maxStalls ?? MAX_STALLS_PER_PASS;
   let stalled: StallRow[];
-  if (opts.issueId) {
+  const target = opts.stallTarget;
+  if (target) {
+    if (!opts.companyId) return result;
+    stalled = await readStalls(db, { companyId: opts.companyId, issueId: target.blockerId }, 1, false);
+  } else if (opts.issueId) {
     // The per-issue sweep checks the issue itself and its own children and
     // blockers, so a stalled dependency that this sweep never visits (for
     // example an unassigned blocker) still reaches the waiting issue.
@@ -425,7 +432,6 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
       retryAt(Date.now());
     } else companyCursors.delete(cursorKey);
   }
-  let gateChanged: Awaited<ReturnType<typeof changedWaiterGates>> | undefined;
   const access = authorizationService(db);
   const agentCanRead = async (agentId: string, onBehalfOfUserId: string | null, stall: StallRow) => (await access.decide({
     actor: { type: "agent", agentId, companyId: stall.companyId, onBehalfOfUserId },
@@ -446,7 +452,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
 
   for (const stall of stalled) {
     result.stalls += 1;
-    const cursorKey = `${stall.actionId}:${opts.issueId ?? "*"}`;
+    const cursorKey = `${stall.actionId}:${target ? `gate:${target.waiterId}` : opts.issueId ?? "*"}`;
     let after = waiterCursors.get(cursorKey) ?? null;
     let scanned = 0;
     for (;;) {
@@ -454,11 +460,13 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         stall, after, onlyIssueId:
           // A waiter's own sweep wakes only that waiter for its children and
           // blockers; the stalled issue's own pass covers all of its waiters.
-          opts.issueId && stall.issueId !== opts.issueId ? opts.issueId : null,
+          target ? target.waiterId : opts.issueId && stall.issueId !== opts.issueId ? opts.issueId : null,
       });
       const maker = stall.ownerType === "agent" && stall.status === "active";
       const waiters = maker ? await makerWaiter(db, stall) : await page.statement.execute(page.values);
       for (const waiter of waiters) {
+        if (target && ("agentId" in target.gate ? target.gate.agentId !== waiter.assigneeAgentId
+          : target.gate.workspaceId !== waiter.executionWorkspaceId)) continue;
         const idempotencyKey = issueBlockerStalledWakeKey({ waiterIssueId: waiter.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId });
         // (company_id, payload->>'issueId') is indexed; the key narrows to this stall.
         // A delivered or pending wake ends it. A refused one (wake-on-demand off,
@@ -493,12 +501,20 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           failed?.lastAt ? new Date(failed.lastAt).getTime() : 0);
         if (lastAttemptAt > 0) {
           const dueAt = lastAttemptAt + REFUSED_WAKE_RETRY_MS * 2 ** Math.max(0, failedRuns - 1);
-          // Only a refusal before a failed attempt may be retried early.
-          // The workspace, pause and authorization checks below still apply.
-          if (dueAt > Date.now() && !failedRuns && opts.companyId && opts.stallGates?.length) {
-            gateChanged ??= await changedWaiterGates(db, opts.companyId, opts.stallGates);
+          // Absence of a failed run does not prove refusal: a timeout or a
+          // person's Stop also leaves no failed run. Only a matching skipped
+          // agent request that never started can use an early agent release.
+          let refused = false;
+          if (dueAt > Date.now() && !failedRuns && target && "agentId" in target.gate) {
+            const [last] = await db.select({ status: agentWakeupRequests.status, reason: agentWakeupRequests.reason,
+              runId: agentWakeupRequests.runId, agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, stall.companyId), eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
+            )).orderBy(desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)).limit(1);
+            refused = last?.agentId === target.gate.agentId && last.status === "skipped" && last.runId === null &&
+              (last.reason === "agent.not_invokable" || last.reason === "heartbeat.wakeOnDemand.disabled");
           }
-          if (dueAt > Date.now() && (failedRuns > 0 || !gateChanged?.(waiter))) {
+          if (dueAt > Date.now() && !refused) {
             result.alreadyWoken += 1;
             retryAt(dueAt);
             continue;

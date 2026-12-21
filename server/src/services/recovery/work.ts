@@ -12,6 +12,7 @@ import { hasRecentEmptyPendingRecoveryWakes, recordEmptyPendingRecoveryWakes } f
 import type { PrefetchedAssignedWork } from "./assigned-work-sweep.js";
 import { changedTaskCondition } from "./changed-tasks.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
+import { loadStallWaiterPage } from "./blocker-stall-wakeups.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; updatedAt?: number; fromDeadline?: true;
   origin?: "reload" | "reconnect" | "backstop" | "company" | "every_task" | "agent" | "hint" };
@@ -407,7 +408,8 @@ export function registerIssueRecoveryWork(
     return worker;
   }
   function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions", check: (scope: RecoveryActionScope) => Promise<number | null | void>) {
-    type CompanyEntry = Entry & RecoveryActionScope & { priorDeadline?: number };
+    type CompanyEntry = Entry & RecoveryActionScope;
+    const releaseKey = (scope: IssueRecoveryScope) => `${scope.companyId}:${JSON.stringify(scope.stallGate)}`;
     const cursors = new Map<string, string>();
     let enabled = false;
     return registerScopedDeadlineWork<CompanyEntry, IssueRecoveryScope>(coordinator, {
@@ -415,18 +417,24 @@ export function registerIssueRecoveryWork(
       // The same gate may reopen just after it closed. Keep the normal
       // company scan limit, but act on that change in the next pass.
       reconstructionIntervalMs: scope => scope?.stallGate ? 0 : 30_000,
-      mergeEntry: (pending, loaded) => {
-        if (!pending.stallGates && !loaded.stallGates) return loaded;
-        return { ...loaded, priorDeadline: pending.priorDeadline ?? pending.dueAt,
-          stallGates: [...(pending.stallGates ?? []), ...(loaded.stallGates ?? [])] };
-      },
       beforePass: async () => { enabled = !(await owner.schedulingSuppressed()); },
       decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as IssueRecoveryScope,
-      matches: (entry, scope) => !scope || entry.companyId === scope.companyId,
+      matches: (entry, scope) => scope?.stallGate ? entry.id.startsWith(`${releaseKey(scope)}:`)
+        : !entry.stallTarget && (!scope || entry.companyId === scope.companyId),
       load: async scope => {
-        const key = scope?.companyId ?? "*";
+        const key = scope?.stallGate ? releaseKey(scope) : scope?.companyId ?? "*";
         if (!enabled) { cursors.delete(key); return []; }
         const cursor = cursors.get(key);
+        // Gate changes don't invalidate the company's normal recovery scan
+        // or its deadlines. Each pair is a separate, bounded delivery check.
+        if (kind === "actions" && scope?.stallGate) {
+          const { companyId, stallGate: gate } = scope;
+          const page = await loadStallWaiterPage(db, companyId, gate, cursor);
+          if (page.next) cursors.set(key, page.next); else cursors.delete(key);
+          return { rows: page.rows.map(({ waiterId, blockerId }) => ({
+            id: `${key}:${waiterId}:${blockerId}`, companyId, dueAt: Date.now(), stallTarget: { gate, waiterId, blockerId },
+          })), complete: !page.next };
+        }
         const rows = kind === "actions"
           ? scope?.companyId
             ? await (async () => {
@@ -522,19 +530,12 @@ export function registerIssueRecoveryWork(
             )).orderBy(asc(issues.companyId)).limit(PAGE_SIZE);
         const complete = rows.length < PAGE_SIZE;
         if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
-        return { rows: rows.map(row => ({ ...row, dueAt: Date.now(),
-          ...(scope?.stallGate ? { stallGates: [scope.stallGate] } : {}) })), complete };
+        return { rows: rows.map(row => ({ ...row, dueAt: Date.now() })), complete };
       },
       check: async entry => {
         if (!enabled) return null;
-        const next = await check({ companyId: entry.companyId, ...(entry.stallGates ? { stallGates: entry.stallGates } : {}) });
-        if (typeof next !== "number") return null;
-        // Keep hints across immediate continuation pages only. A later timer
-        // must not bypass backoff or postpone an earlier outstanding check.
-        const now = Date.now();
-        if (next <= now) return { ...entry, dueAt: next };
-        return { id: entry.id, companyId: entry.companyId, dueAt: entry.priorDeadline && entry.priorDeadline > now
-          ? Math.min(entry.priorDeadline, next) : next };
+        const next = await check({ companyId: entry.companyId, ...(entry.stallTarget ? { stallTarget: entry.stallTarget } : {}) });
+        return typeof next === "number" ? { ...entry, dueAt: next } : null;
       },
     }, canRun);
   }

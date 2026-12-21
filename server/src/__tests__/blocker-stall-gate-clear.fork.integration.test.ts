@@ -296,6 +296,33 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(errors).toEqual([]);
   }, 60_000);
 
+  it("reaches a waiting parent after a full page of already delivered stalls", async () => {
+    const { coordinator: work } = await startWorker();
+    const { companyId, agentId, waiterId, userId } = await baseFixture();
+    const ids = Array.from({ length: 26 }, () => randomUUID()).sort();
+    const stalled = ids.map(id => ({ id, actionId: randomUUID() }));
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    await db.insert(issues).values(stalled.map(({ id }) => ({ id, companyId, status: "blocked", parentId: waiterId,
+      title: "Stalled child", responsibleUserId: userId })));
+    await db.insert(issueRecoveryActions).values(stalled.map(({ id, actionId }) => ({ id: actionId, companyId,
+      sourceIssueId: id, kind: "run_recovery", status: "resolved", outcome: "blocked", ownerType: "board",
+      cause: "native_session_retry_exhausted", fingerprint: `stall-${id}`, nextAction: "Retry", resolvedAt: new Date() })));
+    await db.insert(agentWakeupRequests).values(stalled.slice(0, -1).map(({ id, actionId }) => ({ companyId, agentId,
+      reason: "issue_blocker_stalled", status: "completed", source: "automation", payload: { issueId: waiterId },
+      idempotencyKey: issueBlockerStalledWakeKey({ waiterIssueId: waiterId, stalledIssueId: id, recoveryActionId: actionId }) })));
+    await db.transaction(tx => notifyCompanyRecovery(tx, companyId));
+    await expectDeadline(work, 10);
+    await db.transaction(async tx => {
+      await notifyAgentRecovery(tx, { companyId, agentId });
+      await tx.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+    });
+    const last = stalled.at(-1)!;
+    const key = issueBlockerStalledWakeKey({ waiterIssueId: waiterId, stalledIssueId: last.id, recoveryActionId: last.actionId });
+    await vi.waitFor(async () => expect((await stalledWakes(companyId, waiterId)).filter(row => row.idempotencyKey === key))
+      .toHaveLength(1), { timeout: 10_000 });
+    expect(errors).toEqual([]);
+  }, 60_000);
+
   it("does not wake a paused waiter when a clearing notification arrives, and keeps its timer", async () => {
     const { coordinator: work } = await startWorker();
     const f = await baseFixture("todo");

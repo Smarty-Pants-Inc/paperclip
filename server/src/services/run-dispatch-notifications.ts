@@ -5,20 +5,9 @@ import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
 export type QueuedRunAgentScope = { companyId: string; agentId?: string };
 /** `everyTask` re-checks every task of the company; see IssueRecoveryScope. */
-export type RunDispatchScope = QueuedRunAgentScope & { issueId?: string | null; runId?: string | null; leaseId?: string; everyTask?: boolean };
+export type RunDispatchScope = QueuedRunAgentScope & { issueId?: string | null; runId?: string | null; everyTask?: boolean };
 
 export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDispatchScope) {
-  // Release and cleanup can unblock another agent on the same workspace.
-  // Merely saving a queued run (agent only) does not open a gate.
-  if (scope?.runId || scope?.issueId || scope?.leaseId) {
-    const stallGate = { runId: scope.runId ?? undefined, issueId: scope.issueId ?? undefined, leaseId: scope.leaseId };
-    await notifyDeliveryWork(transaction, DELIVERY_QUEUES.activeRecoveryActions,
-      JSON.stringify({ companyId: scope.companyId, stallGate }));
-  }
-  await signalQueuedDispatch(transaction, scope);
-}
-
-async function signalQueuedDispatch(transaction: object, scope?: RunDispatchScope) {
   const unlimited = serverRunLimit() === null;
   if (crossProcessWorkEnabled() && unlimited && scope && !scope.everyTask && (scope.agentId || scope.runId)) {
     const hint = scope.agentId ? { companyId: scope.companyId, agentId: scope.agentId } : { companyId: scope.companyId, runId: scope.runId };
@@ -63,7 +52,7 @@ async function notifyDispatchQueues(transaction: object, scope?: RunDispatchScop
   const hint = scope ? JSON.stringify({ companyId: scope.companyId }) : "*";
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.nativeProcessSessions, hint);
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.executionReplacement, hint);
-  await signalQueuedDispatch(transaction, scope);
+  await notifyQueuedRunDispatch(transaction, scope);
 }
 
 /** Only a retry row or deadline change needs to re-read the saved retry schedule. */

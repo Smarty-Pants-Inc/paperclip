@@ -4115,6 +4115,14 @@ export function recoveryService(
   }
 
   async function reconcileActiveRecoveryActions(opts?: Partial<RecoveryActionScope>) {
+    if (opts?.companyId && opts.stallTarget) {
+      // Only inspect this pair. The ordinary pass owns all other actions
+      // and keeps its original deadline if the gate is still closed.
+      const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup,
+        { companyId: opts.companyId, stallTarget: opts.stallTarget });
+      return { requeued: 0, escalated: 0, resolved: 0, skipped: 0, issueIds: [] as string[],
+        blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed, blockerStallRetryAt: null };
+    }
     // A blocked subtask that an older release bound to a relative's held
     // workspace moves to its own workspace and continues (its board escalation
     // is an active recovery action, so this company-scoped sweep reaches it).
@@ -4340,8 +4348,7 @@ export function recoveryService(
       result.skipped += 1;
     }
     // A child or blocker stalled on a board-owned action: tell whoever waits on it, once per stall.
-    const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup,
-      { companyId: opts?.companyId, stallGates: opts?.stallGates });
+    const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup, { companyId: opts?.companyId });
     // A failed delivery is reported so the recovery worker retries this pass.
     // The earliest owed wake of a moved legacy subtask is a deadline of this pass too.
     const retryAts = [stalls.retryAt, pendingWakeRetryAt, rehome?.nextWakeRetryAt, releasedWriter?.nextWakeRetryAt, sourceBlockRetryAt].filter((at): at is number => typeof at === "number");

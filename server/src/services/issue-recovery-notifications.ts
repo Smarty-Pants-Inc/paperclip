@@ -3,8 +3,13 @@ import type { Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork, type DeliveryQueue } from "./delivery-work-notifications.js";
 
 // Scope of the eligibility change, not proof that the waiter may run.
-export type BlockerStallGate = { agentId?: string; runId?: string; issueId?: string; leaseId?: string };
-export type RecoveryActionScope = { companyId: string; stallGates?: BlockerStallGate[] };
+export type BlockerStallGate = { agentId: string } | { workspaceId: string };
+export type StallTarget = { gate: BlockerStallGate; waiterId: string; blockerId: string };
+export type RecoveryActionScope = { companyId: string; stallTarget?: StallTarget };
+
+export function notifyStallGateRelease(transaction: object, companyId: string, stallGate: BlockerStallGate) {
+  return notifyDeliveryWork(transaction, DELIVERY_QUEUES.activeRecoveryActions, JSON.stringify({ companyId, stallGate }));
+}
 
 /** What a task recovery queue re-checks for one hint.
  * - `{ companyId }`: tasks whose own rows changed since the queue last looked
@@ -56,8 +61,8 @@ export async function notifyAgentRecovery(transaction: object, scope: { companyI
 
 export async function notifyCompanyRecovery(transaction: object, companyId: string, stallGate?: BlockerStallGate) {
   const companyHint = JSON.stringify({ companyId });
-  for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue,
-    stallGate && queue === DELIVERY_QUEUES.activeRecoveryActions ? JSON.stringify({ companyId, stallGate }) : companyHint);
+  for (const queue of COMPANY_QUEUES) await notifyDeliveryWork(transaction, queue, companyHint);
+  if (stallGate) await notifyStallGateRelease(transaction, companyId, stallGate);
 }
 
 export function issueRecoveryBackstopHint(companyId: string) {
