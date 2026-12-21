@@ -1,7 +1,8 @@
 import type { heartbeatRuns } from "@paperclipai/db";
 import { sql, type SQLWrapper } from "drizzle-orm";
 
-type Run = Pick<typeof heartbeatRuns.$inferSelect, "status" | "startedAt" | "finishedAt" | "runtimeMode" | "errorCode" | "error" | "resultJson">;
+type Run = Pick<typeof heartbeatRuns.$inferSelect, "status" | "startedAt" | "finishedAt" | "runtimeMode" | "errorCode" | "error" | "resultJson">
+  & Partial<Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "nativeIssueId">>;
 const SOURCES = ["operator", "queued_message", "shutdown", "provider", "transport", "control_plane", "controller_lease", "unknown"] as const;
 export type CancellationSource = typeof SOURCES[number];
 export interface RunCancellation {
@@ -101,10 +102,51 @@ export function isQueuedDependencyWait(run: Pick<Run, "status" | "errorCode" | "
     run.resultJson?.timeoutFired !== true;
 }
 
+function objectValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+/** A demonstrated end to the run's provider work: a legacy execution receipt
+ * or an audited native Stop acknowledgement that dispatched or fenced before a
+ * provider turn. A bare no-op ack does not prove the work stopped. */
+function hasConfirmedStopAcknowledgement(run: Run, result: Record<string, unknown>): boolean {
+  if (objectValue(result.executionCancellation).state === "acknowledged") return true;
+  const intent = objectValue(result.nativeCancellation);
+  return intent.schema === "paperclip.native-cancellation.v1" && intent.scope === "run"
+    && intent.reasonCode === "cancellation_run_only" && intent.dispatchState === "acknowledged"
+    && (intent.dispatched === true || intent.beforeProviderTurn === true)
+    && (run.id === undefined || intent.runId === run.id)
+    && (run.companyId === undefined || intent.companyId === run.companyId)
+    && (run.nativeIssueId === undefined || intent.issueId === run.nativeIssueId)
+    && typeof intent.intentAuditId === "string" && intent.intentAuditId.length > 0
+    && typeof intent.acknowledgementAuditId === "string" && intent.acknowledgementAuditId.length > 0;
+}
+
 /** Preserve recorded stop intent when adapter completion replaces resultJson. */
 export function cancellationResultJson(run: Run, status: string, patch?: Run["resultJson"], errorCode?: string | null, error?: string | null): Run["resultJson"] {
   if (status !== "cancelled" && status !== "interrupted") return patch ?? run.resultJson;
-  const result = { ...run.resultJson, ...patch };
+  const result: Record<string, unknown> = { ...run.resultJson, ...patch };
+  // A budget Stop committed while this Stop was in flight is authoritative on the
+  // stored row, even when this writer read the run before the budget fence. Keep its
+  // intent, and stamp its delivery receipt only with a confirmed Stop acknowledgement.
+  if (status === "cancelled") {
+    const intent = objectValue(objectValue(run.resultJson?.startupCancellation).budgetEnforcement);
+    if (typeof intent.scopeType === "string" && intent.scopeType.length > 0) {
+      const startup = objectValue(result.startupCancellation);
+      // A queued or scheduled run that never started, with no native Stop intent,
+      // has no provider work to stop: its terminal cancellation is the proof.
+      const neverStarted = run.startedAt == null && (run.status === "queued" || run.status === "scheduled_retry")
+        && !Object.hasOwn(result, "nativeCancellation");
+      const confirmed = neverStarted || hasConfirmedStopAcknowledgement(run, result);
+      const existingDeliveredAt = typeof intent.deliveredAt === "string" ? intent.deliveredAt
+        : confirmed ? objectValue(startup.budgetEnforcement).deliveredAt : undefined;
+      const deliveredAt = typeof existingDeliveredAt === "string" ? existingDeliveredAt
+        : confirmed ? new Date().toISOString() : undefined;
+      result.startupCancellation = { ...startup, budgetEnforcement: {
+        ...intent, ...(deliveredAt ? { deliveredAt } : {}),
+      } };
+    }
+  }
   const previous = readRunCancellation(run.resultJson);
   let cancellation = previous?.expected ? previous : readRunCancellation(patch) ?? previous;
   const code = errorCode ?? run.errorCode;
