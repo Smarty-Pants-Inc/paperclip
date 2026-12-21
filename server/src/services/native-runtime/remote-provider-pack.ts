@@ -289,7 +289,7 @@ export async function prepareVerifiedRemoteProviderPack(input: {
   usePreinstalled: (onRejected: (check: string) => void) => Promise<boolean>;
   stageAndVerify: () => Promise<void>;
 }): Promise<"staged" | "preinstalled" | "uploaded"> {
-  const scope = input.trace?.start("provider_pack.select");
+  const scope = input.trace?.start("provider_pack.select", { parentName: "heartbeat.prepare_after_environment" });
   let failed = false;
   let preinstalledCheck = "no_preinstalled_pack";
   const select = async () => {
