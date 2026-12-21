@@ -445,6 +445,84 @@ describePostgres("low-trust child stop relay on every path", () => {
     expect(await read()).toEqual({ kind: "unresolved" });
   });
 
+  async function dispatch(f: RelayFixture) {
+    for (let i = 0; i < 2; i++) {
+      const worker = heartbeatService(db);
+      await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+      await worker.resumeQueuedRunsForAgent(f.companyId, f.parentAgentId);
+      await worker.drainActiveRunExecutions();
+    }
+  }
+
+  it.each(["agent", "task"])("does not mistake a dispatch on a different %s for this relay", async mismatch => {
+    const f = await seedRelayFixture();
+    await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 3_600_000) }).where(eq(issues.id, f.parentId));
+    await request(routeApp(f.boardActor)).patch(`/api/issues/${f.childId}`).send({
+      status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect" },
+    }).expect(200);
+    const { comments, commentWakes } = await expectOneRelay(f, "blocked");
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, source: "automation", status: "completed",
+      agentId: mismatch === "agent" ? f.childAgentId : f.parentAgentId, reason: "issue_commented",
+      requestedByActorType: "system", requestedByActorId: `native-status-wake-dispatch:${commentWakes[0]!.id}`,
+      payload: { issueId: mismatch === "task" ? f.childId : f.parentId },
+    });
+    await dispatch(f);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId)))
+      .toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comments[0]!.id } }]);
+  });
+
+  it("delivers to a new parent even after the previous parent received the same stop", async () => {
+    const f = await seedRelayFixture();
+    const app = routeApp(f.boardActor);
+    const child = `/api/issues/${f.childId}`;
+    const next = randomUUID();
+    const monitorNextCheckAt = new Date(Date.now() + 3_600_000);
+    await db.update(issues).set({ monitorNextCheckAt }).where(eq(issues.id, f.parentId));
+    await db.insert(issues).values({ id: next, companyId: f.companyId, assigneeAgentId: f.parentAgentId,
+      title: "Next parent", status: "in_progress", monitorNextCheckAt });
+    const stop = { status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect" } };
+    for (const parentId of [f.parentId, next]) {
+      if (parentId === next) {
+        await request(app).patch(child).send({ status: "in_progress" }).expect(200);
+        await request(app).patch(child).send({ parentId: next }).expect(200);
+      }
+      await request(app).patch(child).send(stop).expect(200);
+      await dispatch(f);
+      const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, parentId));
+      expect(comments).toHaveLength(1);
+      const turns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, parentId));
+      expect(turns).toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comments[0]!.id } }]);
+    }
+  });
+
+  it.each(["route", "native", "recovery"])("keeps a person's unrelated parent block during a %s stop notice", async path => {
+    const f = await seedRelayFixture({ nativeRun: path === "native" });
+    const app = routeApp(f.boardActor);
+    await request(app).patch(`/api/issues/${f.parentId}`).send({
+      status: "blocked", unblockDescriptor: { owner: "board", action: "Wait until the signed form arrives" },
+    }).expect(200);
+    const read = async () => (await db.select().from(issues).where(eq(issues.id, f.parentId)))[0]!;
+    const before = await read();
+    expect(before.status).toBe("blocked");
+    if (path === "native") await commitNativeStatus(f as NativeRelayFixture, "blocked");
+    else if (path === "route") await request(app).patch(`/api/issues/${f.childId}`).send({
+      status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect" },
+    }).expect(200);
+    else {
+      const [child] = await db.select().from(issues).where(eq(issues.id, f.childId));
+      await recoveryService(db, { enqueueWakeup: heartbeatService(db).wakeup }).escalateStrandedRecoveryIssueInPlace({
+        issue: child!, previousStatus: "in_progress", latestRun: null,
+      });
+    }
+    const { comments } = await expectOneRelay(f, "blocked");
+    await dispatch(f);
+    const after = await read();
+    expect(after).toMatchObject({ status: "blocked", statusVersion: before.statusVersion,
+      unblockDescriptor: before.unblockDescriptor, blockedTransitionAt: before.blockedTransitionAt });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId)))
+      .toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comments[0]!.id } }]);
+  });
+
   it.each(["route", "native", "recovery", "parent and dependent", "last child cancelled", "last child cancelled without edge",
     "native dual", "recovery dual"])("delivers the %s stop once, even across two drains", async path => {
     const f = await seedRelayFixture({ nativeRun: path.startsWith("native") });
@@ -472,12 +550,7 @@ describePostgres("low-trust child stop relay on every path", () => {
       }).expect(200);
     }
     const { comments } = await expectOneRelay(f, cancelled ? "cancelled" : "blocked", dependent);
-    for (let i = 0; i < 2; i++) {
-      const worker = heartbeatService(db);
-      await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
-      await worker.resumeQueuedRunsForAgent(f.companyId, f.parentAgentId);
-      await worker.drainActiveRunExecutions();
-    }
+    await dispatch(f);
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId));
     const deliveries = runs.filter(r => r.contextSnapshot?.wakeCommentId === comments[0]!.id);
     const state = await parentRelayState(f.parentId, f.parentAgentId, f.childId);
@@ -518,7 +591,7 @@ describePostgres("low-trust child stop relay on every path", () => {
       .from(issues)
       .where(eq(issues.id, fixture.childId));
     const recovery = recoveryService(db, {
-      enqueueWakeup: async () => undefined as never,
+      enqueueWakeup: heartbeatService(db).wakeup,
     });
 
     await recovery.escalateStrandedRecoveryIssueInPlace({
