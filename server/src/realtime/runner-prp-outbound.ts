@@ -491,6 +491,10 @@ export function connectRunnerPrpIngress(input: {
         input.onStateChange?.(attempt === 0 ? "connecting" : "reconnecting");
         if (abort.signal.aborted) return;
         signInAttempts += 1;
+        // A frame dispatched after the readiness wait (for example the welcome
+        // leaving its checkpoint queue just before the peer drops) must enter
+        // the high-water mark before the attachment reference is cleared.
+        recordAttachmentStage();
         currentAttachment = null;
         const opened = await openEndpoint({
           endpoint,
