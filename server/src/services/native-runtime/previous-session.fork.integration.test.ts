@@ -19,7 +19,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 describeEmbeddedPostgres("fresh native conversation: previous session", () => {
   const environment = nativeRestartFixture();
 
-  async function task(options: { backup?: boolean; other?: "task" | "agent" | "generation" | "person" } = {}) {
+  async function task(options: { backup?: boolean; unavailable?: boolean; malformed?: boolean; other?: "task" | "agent" | "generation" | "person" } = {}) {
     const { companyId, agentId, runtimeRoot, successor } = environment.current;
     const { db, issueId, runId, native } = await environment.seedRun(randomUUID());
     const storage = createStorageService(createLocalDiskStorageProvider(join(runtimeRoot, "objects")));
@@ -48,7 +48,7 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
         { type: "session", id: providerSessionId }, message("user", "Check the bridge."),
         message("assistant", "Do not repeat the synthetic canary orchard-harbor-map."),
         message("assistant", "The east pier is complete."),
-      ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+      ].map(entry => JSON.stringify(entry)).join("\n") + (options.malformed ? "\n{incomplete\n" : "\n"));
       await persistNativeHarnessBackup({ db, storage, root, owner, scopeDigest: sha(randomUUID()) });
       // The local working directory is not the sealed copy.
       await writeFile(join(dir, "unsealed-note"), "unsealed");
@@ -65,7 +65,8 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
       contextSnapshot: { issueId: target, conversationSessionGeneration: generation } }).returning();
     await db.update(issues).set({ executionRunId: run!.id, assigneeAgentId: caller, conversationSessionGeneration: generation })
       .where(eq(issues.id, target));
-    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId: caller, issueId: target, runId: run!.id, storage });
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId: caller, issueId: target, runId: run!.id,
+      storage: options.unavailable ? createStorageService(createLocalDiskStorageProvider(join(runtimeRoot, "offline"))) : storage });
     const read = (args = {}) => authority.execute({ tool, callId: randomUUID(), arguments: args });
     // The packet Runner prepends to the first provider input, before any detached continuity write.
     async function firstInput() {
@@ -91,12 +92,47 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
   }
 
   it("names the previous conversation and directs the first turn to read it", async () => {
-    const t = await task();
+    const t = await task({ backup: true });
     const input = await t.firstInput();
     expect(input).toContain(t.runId);
     expect(input).toMatch(/read .*previous session.*read_previous_session.*pick up where you left off/i);
     expect(t.authority.definitions()).toContainEqual(expect.objectContaining({ name: tool }));
-    expect(await t.read()).toMatchObject({ code: "no_backup" });
+  });
+
+  it.each(["missing native session", "missing backup", "unknown provider", "oversize"] as const)(
+    "explains the known barrier in the handoff and the tool: %s", async reason => {
+      const t = await task({ backup: reason === "unknown provider" || reason === "oversize" });
+      if (reason === "missing native session") {
+        await t.db.update(heartbeatRuns).set({ nativeSessionId: null }).where(eq(heartbeatRuns.id, t.runId));
+      } else if (reason === "unknown provider") {
+        await t.db.update(heartbeatRuns).set({ runnerProfileJson: {}, sessionIdAfter: t.normalizedSessionId })
+          .where(eq(heartbeatRuns.id, t.runId));
+      } else if (reason === "oversize") {
+        await t.db.update(nativeHarnessBackups).set({ reference: sql`jsonb_set(reference, '{byteSize}', '268435457'::jsonb)` })
+          .where(eq(nativeHarnessBackups.runId, t.runId));
+      }
+      const [code, why] = {
+        "missing native session": ["no_backup", /no native session/i],
+        "missing backup": ["no_backup", /no sealed backup/i],
+        "unknown provider": ["provider_unknown", /provider session.*unknown/i],
+        "oversize": ["backup_too_large", /256 MiB/i],
+      }[reason] as [string, RegExp];
+      const handoff = await t.firstInput();
+      expect(handoff).toContain(t.runId);
+      expect(handoff).toMatch(/previous session exists but cannot be opened/i);
+      expect(handoff).toMatch(why);
+      expect(handoff).not.toContain(tool);
+      expect(await t.read()).toMatchObject({ outcome: "failed", code, message: expect.stringMatching(why) });
+    });
+
+  it("distinguishes unavailable storage from an integrity failure", async () => {
+    const t = await task({ backup: true, unavailable: true });
+    expect(await t.read()).toEqual({ outcome: "failed", code: "storage_unavailable", message: expect.stringMatching(/storage.*unavailable/i) });
+  });
+
+  it("reports unreadable messages separately from failed verification", async () => {
+    const t = await task({ backup: true, malformed: true });
+    expect(await t.read()).toEqual({ outcome: "failed", code: "invalid_history", message: expect.stringMatching(/format/i) });
   });
 
   it("follows a receipt-only turn, but not an unwitnessed selection or a different conversation", async () => {
@@ -148,20 +184,23 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
 
   it("does not expose the personal history behind a responsible person change", async () => {
     const t = await task({ backup: true, other: "person" });
-    expect(await t.read()).toMatchObject({ code: "not_yours" });
+    const handoff = await t.firstInput();
+    expect(handoff).not.toContain(tool);
+    expect(handoff).toMatch(/different person/i);
+    expect(await t.read()).toMatchObject({ code: "not_yours", message: expect.stringMatching(/different person/i) });
   });
 
   it("refuses a valid backup from a different provider conversation", async () => {
     const t = await task({ backup: true });
     await t.db.update(heartbeatRuns).set({ runnerProfileJson: { sessionCheckpoint: { providerSessionId: randomUUID() } } })
       .where(eq(heartbeatRuns.id, t.runId));
-    expect(await t.read()).toEqual({ outcome: "failed", code: "verify_failed" });
+    expect(await t.read()).toEqual({ outcome: "failed", code: "verify_failed", message: expect.stringMatching(/failed verification/i) });
   });
 
   it("refuses a mismatched stored digest without reading the local file", async () => {
     const t = await task({ backup: true });
     await t.db.update(nativeHarnessBackups).set({ reference: sql`jsonb_set(reference, '{sha256}', to_jsonb(${"0".repeat(64)}::text))` })
       .where(eq(nativeHarnessBackups.runId, t.runId));
-    expect(await t.read()).toEqual({ outcome: "failed", code: "verify_failed" });
+    expect(await t.read()).toEqual({ outcome: "failed", code: "verify_failed", message: expect.stringMatching(/failed verification/i) });
   });
 });
