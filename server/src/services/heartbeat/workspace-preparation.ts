@@ -2156,6 +2156,7 @@ async function prepareHeartbeatWorkspaceLocked(
         environment: selectedEnvironment,
         lease: activeEnvironmentLease.lease,
         sandboxLeaseAcquisition: acquiredEnvironment.sandboxLeaseAcquisition,
+        ...(acquiredEnvironment.preResolvedSandboxConfig ? { preResolvedSandboxConfig: acquiredEnvironment.preResolvedSandboxConfig } : {}),
         adapterType: agent.adapterType,
         companyId: agent.companyId,
         issueId: issueId ?? null,
