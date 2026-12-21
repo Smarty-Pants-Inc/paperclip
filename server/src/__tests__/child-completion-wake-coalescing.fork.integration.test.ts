@@ -643,6 +643,112 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
     expect(childSnapshot(run).childIssueIds).toEqual([first, second]);
     expect(childSnapshot(run).summaries).toEqual([]);
     expect(JSON.stringify(run.contextSnapshot)).not.toContain("sibling report");
+    // An ID-only wake carries no child free text: preparation must not read a
+    // child's secret registry and must still build both prompt forms.
+    for (const prompt of await prompts(f, run)) {
+      expect.soft(prompt).toContain(second);
+      expect.soft(prompt).not.toContain("sibling report");
+    }
+  }, 60_000);
+
+  it("persists the obligation through the real transition service and a lost post-commit wake is recovered once", async () => {
+    const f = await seedCompany("Obligation service recovery");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "OBL-1", issueNumber: 1, title: "Parent" });
+    const child = await createChild(f, parent.parentId, {
+      identifier: "OBL-2", issueNumber: 2, title: "Recovered child", report: "Recovered child report.",
+    });
+    // A direct service transition commits the issue change and the obligation
+    // without the route's post-commit wake (the crash/skip case).
+    const updated = await issueService(ctx.db).update(
+      child, { status: "done" }, ctx.db, undefined, undefined,
+      { recordChildCompletionWakeObligation: true },
+    );
+    expect(updated?.status).toBe("done");
+    const obligations = await ctx.db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.requestedByActorId, "issue-children-completed-committer"),
+    ));
+    expect(obligations).toHaveLength(1);
+    const obligation = obligations[0]!;
+    expect(obligation.status).toBe("claimed");
+    expect(obligation.requestedByActorType).toBe("system");
+    await ctx.db.update(agentWakeupRequests).set({ claimedAt: new Date(Date.now() - 120_000) })
+      .where(eq(agentWakeupRequests.id, obligation.id));
+
+    const { createDeliveryWorkCoordinator } = await import("../services/delivery-work-coordinator.js");
+    const { heartbeatService } = await import("../services/heartbeat.js");
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: ctx.db, canRun: () => true, canReconcile: () => true,
+      onError: (error) => { errors.push(error); },
+    });
+    const heartbeat = heartbeatService(ctx.db);
+    try {
+      await heartbeat.registerDeferredReceiptWork(coordinator, () => true).ready;
+      await waitFor(async () => {
+        const dispatched = await ctx.db.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, f.companyId),
+          eq(agentWakeupRequests.requestedByActorId, `native-status-wake-dispatch:${obligation.id}`),
+        ));
+        expect(dispatched).toHaveLength(1);
+        const [settled] = await ctx.db.select().from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.id, obligation.id));
+        expect(settled?.status).toBe("coalesced");
+        expect(settled?.runId).toBeTruthy();
+      }, { timeout: 15_000 });
+    } finally {
+      await coordinator.stop();
+      await heartbeat.drainActiveRunExecutions();
+    }
+    expect(errors).toEqual([]);
+  }, 60_000);
+
+  it("keeps the obligation linked to the committed route wake so recovery does not wake the parent twice", async () => {
+    const f = await seedCompany("Obligation linked receipt");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "LNK-1", issueNumber: 1, title: "Parent" });
+    const child = await createChild(f, parent.parentId, {
+      identifier: "LNK-2", issueNumber: 2, title: "Linked child", report: "Linked child report.",
+    });
+    await patchIssue(f, child, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, child);
+    await waitFor(async () => {
+      const [obligation] = await ctx.db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.companyId),
+        eq(agentWakeupRequests.requestedByActorId, "issue-children-completed-committer"),
+      ));
+      expect(obligation?.status).toBe("coalesced");
+      expect(obligation?.runId).toBe(parent.runId);
+    });
+    const obligations = await ctx.db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.requestedByActorId, "issue-children-completed-committer"),
+    ));
+    expect(obligations).toHaveLength(1);
+
+    const { createDeliveryWorkCoordinator } = await import("../services/delivery-work-coordinator.js");
+    const { heartbeatService } = await import("../services/heartbeat.js");
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: ctx.db, canRun: () => true, canReconcile: () => true, onError: () => {},
+    });
+    const heartbeat = heartbeatService(ctx.db);
+    try {
+      await heartbeat.registerDeferredReceiptWork(coordinator, () => true).ready;
+      await new Promise(resolve => realTimeout(resolve, 300));
+    } finally {
+      await coordinator.stop();
+      await heartbeat.drainActiveRunExecutions();
+    }
+    const wakeRows = (await ctx.db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.agentId, f.agentId),
+    ))).filter(row => row.runId === parent.runId && row.status === "coalesced"
+      && row.payload?.completedChildIssueId === child);
+    expect(wakeRows).toHaveLength(1);
+    const runs = await ctx.db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, f.companyId),
+      eq(heartbeatRuns.issueId, parent.parentId),
+    ));
+    expect(runs).toHaveLength(1);
   }, 60_000);
 
   it("withholds the text of an old unversioned saved child report that crosses the upgrade while keeping child IDs", async () => {

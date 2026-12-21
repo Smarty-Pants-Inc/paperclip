@@ -7,6 +7,7 @@ import { assignmentWakePayloadSql, nativeStatusWakeNotHeldByCompanyPauseSql, typ
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
+import { nativeStatusWakeCommitterSql } from "../child-completion-wake-obligation.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; immediate: boolean; operatorRetry?: boolean; forced?: boolean; gateCleared?: boolean };
 type NativeIntentOptions = DeferredExecutionScope & {
@@ -86,8 +87,7 @@ export function registerDeferredReceiptWork(
           scope?.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
           sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
           kind === "native" ? and(
-            eq(agentWakeupRequests.requestedByActorType, "system"),
-            eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+            nativeStatusWakeCommitterSql,
             sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
             isNull(agentWakeupRequests.runId),
             nativeStatusWakeNotHeldByCompanyPauseSql,

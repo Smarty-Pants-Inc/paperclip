@@ -23,6 +23,8 @@ export async function providerInputRedactor(db: Db, input: {
   relatedRunIds?: readonly string[];
   /** Values a caller already read for the same scope (the task context's issue prefetch): masked in the same one pass. */
   extraValues?: readonly string[];
+  /** Include runs of attached child issues. A wake that carries IDs only has no child free text to mask. */
+  includeChildIssueRuns?: boolean;
   providerExcerpts?: ProviderExcerpts;
 }): Promise<(<T>(value: T) => T) & { values: string[] }> {
   // Every read uses this one connection: a caller inside a transaction passes it, so no second pool connection waits
@@ -44,7 +46,7 @@ export async function providerInputRedactor(db: Db, input: {
   // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
   // issue only as their native issue or task), direct child-issue runs (whose reports the parent may quote), the live
   // run, and any related runs supplied by the caller.
-  const childIssueIds = issueId
+  const childIssueIds = issueId && input.includeChildIssueRuns !== false
     ? sql`select ${issues.id}::text from ${issues} where ${issues.companyId} = ${input.companyId} and ${issues.parentId} = ${issueId}`
     : null;
   const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(

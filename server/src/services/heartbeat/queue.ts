@@ -69,7 +69,11 @@ import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCur
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
-import { ISSUE_CHILDREN_COMPLETED_COMMITTER } from "../child-completion-wake-obligation.js";
+import {
+  ISSUE_CHILDREN_COMPLETED_COMMITTER,
+  nativeStatusWakeCommitterSql,
+  nativeStatusWakeDispatchActorId,
+} from "../child-completion-wake-obligation.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import { publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
@@ -620,8 +624,7 @@ const nativeStatusWakeCandidatesStatements = preparedStatements<DeferredScopeNoC
     .where(and(
       shape[0] === "c" ? eq(agentWakeupRequests.companyId, sql.placeholder("companyId")) : undefined,
       shape[1] === "r" ? eq(agentWakeupRequests.id, sql.placeholder("requestId")) : undefined,
-      sql`${agentWakeupRequests.requestedByActorType} = 'system'`,
-      sql`${agentWakeupRequests.requestedByActorId} IN ('native-status-committer', ${ISSUE_CHILDREN_COMPLETED_COMMITTER})`,
+      nativeStatusWakeCommitterSql,
       sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
       isNull(agentWakeupRequests.runId),
       nativeStatusWakeNotHeldByCompanyPauseSql,
@@ -7655,8 +7658,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 ? eq(agentWakeupRequests.companyId, input.companyId)
                 : undefined,
               input.requestId ? eq(agentWakeupRequests.id, input.requestId) : undefined,
-              eq(agentWakeupRequests.requestedByActorType, "system"),
-              inArray(agentWakeupRequests.requestedByActorId, ["native-status-committer", ISSUE_CHILDREN_COMPLETED_COMMITTER]),
+              nativeStatusWakeCommitterSql,
               sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
               isNull(agentWakeupRequests.runId),
               nativeStatusWakeNotHeldByCompanyPauseSql,
@@ -7682,7 +7684,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         readNonEmptyString(payload.taskId) ??
         readNonEmptyString(wakeContext.issueId) ??
         null;
-      const dispatchActorId = `native-status-wake-dispatch:${candidate.id}`;
+      const dispatchActorId = nativeStatusWakeDispatchActorId(candidate.id);
       const existingDispatch: NativeDispatchRow | null = usePrepared
         ? await nativeStatusWakeDispatchLookupStatement(db)
             .execute({ companyId: candidate.companyId, dispatchActorId })
@@ -7910,7 +7912,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let heldForCompanyPause = false;
       try {
         const wakeRun = await enqueueWakeup(candidate.agentId, {
-          allowRunCoalescing: false,
+          // A recovered child-completion obligation is the same parent wake the
+          // direct post-commit path sends, so it coalesces like that wake does.
+          allowRunCoalescing: childCompletionObligation ? true : false,
           source: candidate.source as WakeupOptions["source"],
           triggerDetail: (candidate.triggerDetail ??
             "system") as WakeupOptions["triggerDetail"],

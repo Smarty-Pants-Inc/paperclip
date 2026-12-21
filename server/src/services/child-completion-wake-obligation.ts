@@ -1,9 +1,25 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
+import { notifyNativeStatusWakeWork } from "./deferred-execution-notifications.js";
 
 /** Dedicated durable-intent actor. The native wake dispatcher also drains these rows if the
  * request process dies between the issue transaction and the post-commit wake. */
 export const ISSUE_CHILDREN_COMPLETED_COMMITTER = "issue-children-completed-committer";
+
+/** Committers whose rows are durable parent-wake intents drained by the native-status
+ * dispatcher and the deferred-receipt recovery worker. */
+export const NATIVE_STATUS_WAKE_COMMITTER_ACTORS = ["native-status-committer", ISSUE_CHILDREN_COMPLETED_COMMITTER] as const;
+
+/** Shared discovery predicate: keep the queue, deferred worker and recovery in one place. */
+export const nativeStatusWakeCommitterSql = sql`${agentWakeupRequests.requestedByActorType} = 'system' and ${agentWakeupRequests.requestedByActorId} IN ('native-status-committer', ${ISSUE_CHILDREN_COMPLETED_COMMITTER})`;
+
+export function isNativeStatusWakeCommitterActor(actorId: string | null | undefined): boolean {
+  return actorId !== null && actorId !== undefined
+    && (NATIVE_STATUS_WAKE_COMMITTER_ACTORS as readonly string[]).includes(actorId);
+}
+
+/** One dispatch identity for both the direct post-commit wake and the recovery dispatcher. */
+export const nativeStatusWakeDispatchActorId = (intentId: string) => `native-status-wake-dispatch:${intentId}`;
 
 export type ChildCompletionWakeObligation = {
   id: string;
@@ -22,10 +38,6 @@ export async function recordChildCompletionWakeObligation(
   tx: Db,
   input: { companyId: string; parentIssueId: string; completedChildIssueId: string },
 ): Promise<ChildCompletionWakeObligation | null> {
-  // Route tests can supply a transaction double without query builders; production
-  // transactions always expose select/insert and must persist the obligation.
-  const executor = tx as unknown as { select?: unknown; insert?: unknown };
-  if (typeof executor.select !== "function" || typeof executor.insert !== "function") return null;
   const [parent] = await tx
     .select({
       id: issues.id,
@@ -92,6 +104,7 @@ export async function recordChildCompletionWakeObligation(
     })
     .returning({ id: agentWakeupRequests.id });
   if (!row) throw new Error("child_completion_wake_obligation_not_persisted");
+  await notifyNativeStatusWakeWork(tx, { companyId: input.companyId, requestId: row.id });
   return {
     id: row.id,
     parentId: parent.id,

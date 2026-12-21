@@ -1,5 +1,9 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { CHILD_COMPLETION_REPORT_PROJECTION_VERSION, cappedChildReports } from "./child-completion-summary-limits.js";
+import {
+  recordChildCompletionWakeObligation,
+  type ChildCompletionWakeObligation,
+} from "./child-completion-wake-obligation.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -11377,6 +11381,41 @@ export function issueService(db: Db) {
         }));
     },
 
+    getWakeableParentForChildCompletion: async (parentIssueId: string) => {
+      const parent = await db
+        .select({
+          id: issues.id,
+          conversationAgentId: issues.conversationAgentId,
+          originKind: issues.originKind,
+          assigneeAgentId: issues.assigneeAgentId,
+          status: issues.status,
+          companyId: issues.companyId,
+        })
+        .from(issues)
+        .where(eq(issues.id, parentIssueId))
+        .then((rows) => rows[0] ?? null);
+      if (!parent || parent.conversationAgentId || !parent.assigneeAgentId || ["backlog", "cancelled"].includes(parent.status) ||
+          (parent.status === "done" && parent.originKind !== "onboarding_first_task")) {
+        return null;
+      }
+      const children = await db
+        .select({ id: issues.id, status: issues.status })
+        .from(issues)
+        .where(and(eq(issues.companyId, parent.companyId), eq(issues.parentId, parentIssueId)))
+        .orderBy(asc(issues.issueNumber), asc(issues.createdAt));
+      if (children.length === 0 || !children.every((child) => child.status === "done" || child.status === "cancelled")) {
+        return null;
+      }
+      return {
+        id: parent.id,
+        assigneeAgentId: parent.assigneeAgentId,
+        onboardingCompletion: parent.originKind === "onboarding_first_task",
+        childIssueIds: children.map((child) => child.id),
+        childIssueSummaries: [] as ChildIssueCompletionSummary[],
+        childIssueSummaryTruncated: true,
+      };
+    },
+
     getWakeableParentAfterChildCompletion: async (
       parentIssueId: string,
       completedChildResult?: { issueId: string; summary: string | null } | null,
@@ -13342,7 +13381,7 @@ export function issueService(db: Db) {
       dbOrTx: any = db,
       postCommitActivityPublications?: ActivityPublication[],
       postCommitActions?: IssuePostCommitAction[],
-      options: { bindRuntimeSharedWorkspace?: boolean } = {},
+      options: { bindRuntimeSharedWorkspace?: boolean; recordChildCompletionWakeObligation?: boolean } = {},
     ) => {
       const ownedActivityPublications: ActivityPublication[] = [];
       const activityPublications =
@@ -13672,6 +13711,7 @@ export function issueService(db: Db) {
       }
 
       const runUpdate = async (tx: any) => {
+        let childCompletionWakeObligation: ChildCompletionWakeObligation | null = null;
         const changesPrivacy = issueData.visibility !== undefined || issueData.parentId !== undefined || issueData.projectId !== undefined || issueData.channelId !== undefined;
         if (changesPrivacy) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existing.companyId}`}, 0))`);
         if (issueData.parentId) await assertParentInCompany(tx, existing.companyId, issueData.parentId);
@@ -14155,6 +14195,18 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        if (
+          options.recordChildCompletionWakeObligation &&
+          !["done", "cancelled"].includes(receiptExisting.status) &&
+          ["done", "cancelled"].includes(updated.status) &&
+          updated.parentId
+        ) {
+          childCompletionWakeObligation = await recordChildCompletionWakeObligation(tx as unknown as Db, {
+            companyId: updated.companyId,
+            parentIssueId: updated.parentId,
+            completedChildIssueId: updated.id,
+          });
+        }
         // A hiring manager's retirement of the new assignee cannot interleave (see the helper). It runs after
         // the write, so a caller that locked the task row first (an agent's PATCH with a comment) keeps one order.
         if (updated.assigneeAgentId && updated.assigneeAgentId !== receiptExisting.assigneeAgentId) {
@@ -14554,6 +14606,7 @@ export function issueService(db: Db) {
           ...(nextBlockedByIssueIds !== undefined
             ? { blockedByIssueIds: nextBlockedByIssueIds }
             : {}),
+          ...(childCompletionWakeObligation ? { childCompletionWakeObligation } : {}),
           changes,
         };
       };

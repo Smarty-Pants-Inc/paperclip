@@ -2671,9 +2671,10 @@ export async function buildPaperclipWakePayload(input: {
   // texts are masked BEFORE they are clipped, so a value cut by a preview's edge leaves none of its characters, and a
   // clipped preview stays a prefix of the masked full copy (runtime-execution.ts readClippedChatWakeComment).
   const providerExcerpts = input.providerExcerpts ?? new WeakMap();
-  const savedChildSourceRunIds = (Array.isArray(input.contextSnapshot.childIssueSummaries)
+  const savedChildReports = Array.isArray(input.contextSnapshot.childIssueSummaries)
     ? input.contextSnapshot.childIssueSummaries
-    : []).flatMap((report) => {
+    : [];
+  const savedChildSourceRunIds = savedChildReports.flatMap((report) => {
       const saved = parseObject(report);
       const runs = Array.isArray(saved.sourceRunIds)
         ? saved.sourceRunIds.filter((id): id is string => typeof id === "string" && id.length > 0)
@@ -2688,6 +2689,9 @@ export async function buildPaperclipWakePayload(input: {
         issueId,
         runId: input.runId ?? null,
         relatedRunIds: savedChildSourceRunIds,
+        // ID-only wakes have no child free text, so they must not read any
+        // attached child's secret registry. Reports keep the read fail-closed.
+        includeChildIssueRuns: savedChildReports.length > 0,
         providerExcerpts,
       })
     : <T>(value: T): T => value;

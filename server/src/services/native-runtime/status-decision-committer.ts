@@ -1,6 +1,7 @@
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "../agent-invented-host-links.js";
 import { redactCurrentUserText } from "../../log-redaction.js";
 import { instanceSettingsService } from "../instance-settings.js";
+import { logger } from "../../middleware/logger.js";
 import { boundMaskedText, redactNativeReplyText, redactNativeResultText } from "../../redaction.js";
 import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } from "./native-pull-request-completion.js";
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
@@ -2902,12 +2903,27 @@ export async function commitNativeStatusDecision(input: {
           });
           return trust?.kind === "standard" ? redactNativeResultText(summary.trim()) : LOW_TRUST_QUARANTINED_BODY;
         });
-      const parent = issue.parentId
-        ? await issueSvc.getWakeableParentAfterChildCompletion(issue.parentId, {
+      // ID-only eligibility first: an unreadable child secret registry must not
+      // abort the status transaction or block the parent's turn. Free-text
+      // reports are optional and fail closed to the ID-only wake.
+      const parentIssueId = issue.parentId ?? null;
+      let parent = parentIssueId
+        ? await issueSvc.getWakeableParentForChildCompletion(parentIssueId)
+        : null;
+      if (parent && parentIssueId) {
+        try {
+          const withReports = await issueSvc.getWakeableParentAfterChildCompletion(parentIssueId, {
             issueId: input.issueId,
             summary: completedResultSummary,
-          })
-        : null;
+          });
+          if (withReports) parent = withReports;
+        } catch (err) {
+          logger.warn(
+            { err, issueId: input.issueId, parentIssueId: issue.parentId },
+            "failed to read child completion reports; sending an ID-only parent wake",
+          );
+        }
+      }
       const parentIsDependent = parent
         ? dependents.some((dependent) => dependent.id === parent.id)
         : false;
