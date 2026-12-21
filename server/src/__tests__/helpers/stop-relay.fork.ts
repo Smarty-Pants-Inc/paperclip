@@ -14,7 +14,7 @@ import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTR
 
 /** Supply only the pre-provider gate result; let the retry writer create
  * the linked system receipt and the real dispatch adapter promote it. */
-export async function scheduleNoticeRetry(db: Db, companyId: string, issueId: string, reason: string) {
+export async function scheduleNoticeRetry(db: Db, companyId: string, issueId: string, reason: string, promote = true) {
   const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
     eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "queued")));
   const now = new Date();
@@ -23,17 +23,19 @@ export async function scheduleNoticeRetry(db: Db, companyId: string, issueId: st
   const marker = directory ? "preparationWaitDeferredWhileAssignee" : reason === "workspace_busy"
     ? "workspaceBusyDeferredWhileAssignee" : "aiConnectionBusyDeferredWhileAssignee";
   await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, issueId));
-  await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: now, finishedAt: now, errorCode: reason,
+  const errorCode = reason === "ai_connection_pool_wait" ? "ai_connection_pool_exhausted" : reason;
+  await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: now, finishedAt: now, errorCode,
     contextSnapshot: { ...run!.contextSnapshot, [marker]: true },
     resultJson: { executionRecovery: { kind, providerWorkStarted: false }, cancellation: { source: "control_plane", expected: true,
       initiator: { type: "system" }, reason: "Waiting for a resource", recordedAt: now.toISOString() } },
   }).where(eq(heartbeatRuns.id, run!.id));
   await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now }).where(eq(agentWakeupRequests.id, run!.wakeupRequestId!));
   const retry = await heartbeatService(db).scheduleBoundedRetry(run!.id, { now, retryReason: reason,
-    wakeReason: `${reason}_retry`, delayMs: 60_000, maxAttempts: 4, preserveWakeContext: directory });
+    wakeReason: reason === "ai_connection_pool_wait" ? "ai_connection_pool_retry" : `${reason}_retry`,
+    delayMs: 60_000, maxAttempts: 4, preserveWakeContext: directory });
   expect(retry.outcome).toBe("scheduled");
   if (retry.outcome !== "scheduled") throw new Error("Expected scheduled resource retry");
-  expect(await createRunDispatch(db).promoteScheduledRetry({ companyId, runId: retry.run.id,
+  if (promote) expect(await createRunDispatch(db).promoteScheduledRetry({ companyId, runId: retry.run.id,
     now: retry.run.scheduledRetryAt! })).toMatchObject({ outcome: "promoted" });
   return retry.run;
 }
