@@ -16,8 +16,10 @@ import { readBuildCommit } from "./build-commit.js";
 //   <id>-<pid>.cpuprofile  the profile, which Chrome DevTools and speedscope open;
 //   <id>-<pid>.json        heap and heap-space statistics, memory and processor
 //                          use, and the garbage collections in the same window;
-// The .json is written under a .partial name and then linked to its own name,
-// so a reader never sees half a file and no file is ever replaced. Each process
+// Each file is written under a .partial name and then linked to its own name,
+// the profile first and the .json last, so a final name only ever holds a
+// whole file, and no file is ever replaced. An interrupted capture can leave
+// only a .partial file. Each process
 // answers each id at most once, whether the capture worked or failed: it keeps
 // the ids it answered in memory, not in the output files. A process that
 // starts again has a new pid and may answer an id again. A profile holds
@@ -43,9 +45,10 @@ export function parseProfileRequest(text: string): ProfileRequest | null {
   return { id, seconds };
 }
 
-async function writeNew(path: string, text: string) {
-  const handle = await open(path, "wx", 0o600);
-  try { await handle.writeFile(text); } finally { await handle.close(); }
+/** Gives `<path>.partial` its final name. link, not rename: it refuses to
+ * replace a file that is already there. The .partial name goes either way. */
+async function publish(path: string) {
+  try { await link(`${path}.partial`, path); } finally { await unlink(`${path}.partial`).catch(() => undefined); }
 }
 
 type GcTotals = Record<"major" | "minor" | "incremental" | "weakcb" | "other", { count: number; ms: number }>;
@@ -68,10 +71,11 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
       totals.count++; totals.ms += entry.duration;
     }
   });
-  // Claim the profile's name first: an unwritable directory or a name already
-  // taken fails here, before any sampling.
-  const profileFile = await open(`${base}.cpuprofile`, "wx", 0o600);
-  let profileWritten = false;
+  // Claim the profile's .partial name first: an unwritable directory or a name
+  // already taken fails here, before any sampling.
+  const profileFile = await open(`${base}.cpuprofile.partial`, "wx", 0o600);
+  // Only the .partial files this capture made are removed if it stops early.
+  let profilePartial = true, jsonPartial = false;
   const session = new Session();
   session.connect();
   const startedAt = new Date().toISOString();
@@ -89,7 +93,9 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
     const windowMs = performance.now() - t0;
     const used = process.cpuUsage(cpu);
     await profileFile.writeFile(JSON.stringify(profile));
-    profileWritten = true;
+    await profileFile.close();
+    profilePartial = false;
+    await publish(`${base}.cpuprofile`);
     const summary = {
       schema: "paperclip.process-profile.v1",
       id: request.id, pid: process.pid, title: process.title, buildRevision: readBuildCommit(),
@@ -103,16 +109,19 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
       resourceUsage: process.resourceUsage(),
       uptimeSeconds: Math.round(process.uptime()),
     };
-    await writeNew(`${base}.json.partial`, JSON.stringify(summary, null, 2));
-    // link, not rename: it refuses to replace a file that is already there.
-    try { await link(`${base}.json.partial`, `${base}.json`); } finally { await unlink(`${base}.json.partial`).catch(() => undefined); }
+    const jsonFile = await open(`${base}.json.partial`, "wx", 0o600);
+    jsonPartial = true;
+    try { await jsonFile.writeFile(JSON.stringify(summary, null, 2)); } finally { await jsonFile.close(); }
+    jsonPartial = false;
+    await publish(`${base}.json`);
     log("process profile written", { id: request.id, seconds: request.seconds, file: `${base}.cpuprofile` });
   } finally {
     observer.disconnect();
     await session.post("Profiler.disable").catch(() => undefined);
     session.disconnect();
     await profileFile.close().catch(() => undefined);
-    if (!profileWritten) await unlink(`${base}.cpuprofile`).catch(() => undefined);
+    if (profilePartial) await unlink(`${base}.cpuprofile.partial`).catch(() => undefined);
+    if (jsonPartial) await unlink(`${base}.json.partial`).catch(() => undefined);
   }
 }
 
