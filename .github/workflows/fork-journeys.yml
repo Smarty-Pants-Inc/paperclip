@@ -6,8 +6,9 @@ name: Fork journeys
 # same pull-request events as pr.yml's CI job and on every merge group. Fix-line CI runs them on push.
 on:
   pull_request:
-    # No label events: a label change must not start a run that cancels the journeys in flight.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # 'labeled' only for the CI labels (full-ci, profile-ci, upstream-merge; see the plan job). Any other label gets a
+    # concurrency group of its own, so it cancels nothing, and its plan says not due, so it runs no journeys.
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   merge_group: null
   workflow_dispatch:
 
@@ -15,7 +16,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: fork-journeys-${{ github.event.pull_request.number || github.ref }}
+  # A label other than full-ci, profile-ci or upstream-merge gets a group of its own (run id), so it cancels nothing.
+  group: "fork-journeys-${{ github.event.pull_request.number || github.ref }}${{ (github.event.action == 'labeled' && github.event.label.name != 'full-ci' && github.event.label.name != 'profile-ci' && github.event.label.name != 'upstream-merge') && format('-label-{0}', github.run_id) || '' }}"
   cancel-in-progress: true
 
 jobs:
@@ -29,7 +31,7 @@ jobs:
       - name: Decide whether the journeys are due
         id: due
         # Due on every merge group and dispatch; on a pull request, under pr.yml's CI-job condition (kept verbatim):
-        # marked ready for review, or a ci-base/ci-tip baseline draft. Label events do not start this workflow.
+        # marked ready for review, a full-ci or profile-ci label, or a ci-base/ci-tip baseline draft.
         env:
           DUE: >-
             ${{ github.event_name != 'pull_request' || (
