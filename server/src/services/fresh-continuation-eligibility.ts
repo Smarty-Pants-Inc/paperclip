@@ -155,7 +155,7 @@ export function gitStateRetryHoldSql() {
   return and(eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted"),
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' = 'exhausted'`,
     sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,retryClass}' = 'user_action_required'`,
-    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,cause,label}' in ('git_operation_in_progress', 'unsupported_git_setting')`,
+    sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,failure,cause,label}' in ('git_operation_in_progress', 'git_object_missing', 'unsupported_git_setting')`,
     sql`exists (select 1 from ${agentWakeupRequests} retry where retry.company_id = ${issueRecoveryActions.companyId}
       and retry.reason = 'task_retry' and retry.status = 'deferred_issue_execution' and retry.requested_by_actor_type = 'user'
       and retry.run_id is null and retry.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text
