@@ -2,6 +2,7 @@ import { CHAT_PROVIDERS } from "../types/chat-channels.js";
 import { taskWorkspaceSelectionSchema } from "./task-workspace.js";
 import { z } from "zod";
 import { maxStringLength } from "./text.js";
+import { aiConnectionBindingSchema } from "../ai-connections.js";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_DOCUMENT_BATCH_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS } from "../constants.js";
 import { normalizeIssueIdentifier } from "../issue-references.js";
 import { UNRECOVERED_FILES_NOTICE_KIND } from "../unrecovered-files-notice.js";
@@ -408,8 +409,28 @@ export const issueExecutionWorkspaceSettingsSchema = z
     }
   });
 
+/** A person's choice of a company-shared AI connection for one task or chat. */
+export const issueAssigneeAiConnectionSchema = aiConnectionBindingSchema.refine(
+  (binding) => binding.mode === "shared",
+  "A task's AI connection choice must name a company-shared connection",
+);
+
+/**
+ * The record of the last person who set or cleared a task's model choice. The
+ * server writes it; a request cannot supply it.
+ */
+export const issueAssigneePersonPickSchema = z
+  .object({
+    act: z.enum(["pick", "reset"]),
+    userId: z.string().min(1),
+    at: z.string().datetime(),
+  })
+  .strict();
+
 export const issueAssigneeAdapterOverridesSchema = z
   .object({
+    aiConnection: issueAssigneeAiConnectionSchema.optional(),
+    personPick: issueAssigneePersonPickSchema.optional(),
     adapterConfig: z.record(z.string(), z.unknown())
       .refine(config => !Object.prototype.hasOwnProperty.call(config, "homeMode"), "homeMode must be set by an operator on the agent, not on a task")
       .refine(config => !config.env || typeof config.env !== "object" || !Object.keys(config.env).some(key => key.toUpperCase() === "PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME"), "Prepared harness homes must be provisioned by the execution environment, not on a task")

@@ -1,3 +1,9 @@
+import {
+  issueAssigneeAiConnectionSchema,
+  issueAssigneePersonPickSchema,
+  type AiConnectionBinding,
+  type IssueAssigneePersonPick,
+} from "@paperclipai/shared";
 import type {
   ExecutionWorkspaceMode,
   ExecutionWorkspaceStrategy,
@@ -413,6 +419,11 @@ export function resolveExecutionWorkspaceMode(input: {
 interface ParsedIssueAssigneeAdapterOverrides {
   adapterConfig: Record<string, unknown> | null;
   useProjectWorkspace: boolean | null;
+  /** A person's connection choice; null when the task has none. */
+  aiConnection: Extract<AiConnectionBinding, { mode: "shared" }> | null;
+  /** True when a stored connection choice does not parse: the run must refuse, never fall back. */
+  aiConnectionInvalid: boolean;
+  personPick: IssueAssigneePersonPick | null;
 }
 
 export function parseIssueAssigneeAdapterOverrides(
@@ -428,10 +439,22 @@ export function parseIssueAssigneeAdapterOverrides(
     typeof parsed.useProjectWorkspace === "boolean"
       ? parsed.useProjectWorkspace
       : null;
-  if (!adapterConfig && useProjectWorkspace === null) return null;
+  const hasAiConnection = parsed.aiConnection !== undefined && parsed.aiConnection !== null;
+  const aiConnectionResult = hasAiConnection ? issueAssigneeAiConnectionSchema.safeParse(parsed.aiConnection) : null;
+  const aiConnection = aiConnectionResult?.success
+    ? aiConnectionResult.data as Extract<AiConnectionBinding, { mode: "shared" }>
+    : null;
+  const aiConnectionInvalid = hasAiConnection && !aiConnectionResult?.success;
+  const personPickResult = parsed.personPick === undefined || parsed.personPick === null
+    ? null : issueAssigneePersonPickSchema.safeParse(parsed.personPick);
+  const personPick = personPickResult?.success ? personPickResult.data : null;
+  if (!adapterConfig && useProjectWorkspace === null && !hasAiConnection && !personPick) return null;
   return {
     adapterConfig,
     useProjectWorkspace,
+    aiConnection,
+    aiConnectionInvalid,
+    personPick,
   };
 }
 

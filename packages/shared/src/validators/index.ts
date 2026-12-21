@@ -465,6 +465,8 @@ export {
   issueBlockedInboxSeveritySchema,
   issueBlockedInboxStateSchema,
   updateIssueSchema,
+  issueAssigneeAiConnectionSchema,
+  issueAssigneePersonPickSchema,
   updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   issueExecutionPolicySchema,

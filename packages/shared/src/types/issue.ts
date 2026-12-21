@@ -174,7 +174,18 @@ export interface IssueParentAdjustment {
   effectiveParent: { id: string; identifier: string | null } | null;
 }
 
+/** The record of the last person who set or cleared a task's model choice. */
+export interface IssueAssigneePersonPick {
+  act: "pick" | "reset";
+  userId: string;
+  at: string;
+}
+
 export interface IssueAssigneeAdapterOverrides {
+  /** A person's choice of a company-shared AI connection for this task or chat. */
+  aiConnection?: Extract<import("../ai-connections.js").AiConnectionBinding, { mode: "shared" }>;
+  /** Written by the server when a person sets or clears the choice. */
+  personPick?: IssueAssigneePersonPick;
   adapterConfig?: Record<string, unknown>;
   useProjectWorkspace?: boolean;
 }
