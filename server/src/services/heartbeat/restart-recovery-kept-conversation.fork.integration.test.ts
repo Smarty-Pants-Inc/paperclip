@@ -48,6 +48,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
   let companyId: string, agentId: string, owner: string, commenter: string, grantId: string, calls: string;
   let heartbeat: ReturnType<typeof heartbeatService>;
   let api: Awaited<ReturnType<typeof createApp>> | undefined;
+  let afterClaim: ((id: string) => Promise<void>) | undefined;
   let inspectSteeringFor: string | undefined;
   let steerable: { automatic?: string; manual?: string } | undefined;
   let missingState: boolean;
@@ -64,6 +65,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     companyId = randomUUID(); agentId = randomUUID(); owner = randomUUID(); commenter = randomUUID();
     const root = join(runtimeRoot, agentId), proxy = join(root, "local-provider"), reply = join(root, "result.json");
     calls = join(root, "opens");
+    afterClaim = undefined;
     inspectSteeringFor = undefined;
     steerable = undefined;
     missingState = false;
@@ -123,7 +125,7 @@ createInterface({input:process.stdin}).on('line', line => {
 });
 process.stdin.on('end', () => child.stdin.end());
 child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
-    heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
+    heartbeat = heartbeatService(db, { beforeRunAttempt: async id => afterClaim?.(id), nativeSessionBackendFactory: execution => {
       const { runId } = execution.binding;
       const opened = (async () => {
         const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
@@ -747,6 +749,13 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const browser = await board.signIn(owner);
     const pause = await browser.post(`/api/agents/${agentId}/pause`).send({});
     expect([200, 202], pause.body.error).toContain(pause.status);
+    // The HTTP response confirms admission. Let the committed Pause finish
+    // settling its cancellations before reading the queue or closing the app.
+    await waitForCondition("manual Pause settled", async () => {
+      const [agent] = await db.select({ state: agents.lifecycleState }).from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+      return agent?.state === "paused";
+    });
     const cancelled = (await runs(f.issueId)).find(r => r.id === carrier.id)!;
     expect(cancelled.status).toBe("cancelled");
     expect.soft(cancelled.responsibleUserId).toBe(commenter);
@@ -864,7 +873,45 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     }
   }, 60_000);
 
-  realProcessIt.each(["owner", "commenter"])("keeps a later HTTP instruction separate from a no-input restart: %s", async author => {
+  realProcessIt("seals a same-author Send once when a claimed restart owes its original comment", async () => {
+    const board = await openBoard();
+    const browser = await board.boardKey(commenter);
+    const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true,
+      wake: { actorType: "user", actorId: commenter, reason: "issue_commented" } });
+    expect((await taskWakes(f.issueId)).filter(w => w.status === "deferred_issue_execution")).toEqual([]);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const release = await occupySlot();
+    await deliver();
+    await drain();
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier).toMatchObject({ status: "queued", contextSnapshot: { wakeCommentIds: [f.commentId] } });
+    const text = "Also calculate the revised subtotal.";
+    let later: string | undefined;
+    afterClaim = async id => {
+      if (id !== carrier.id) return;
+      const [running] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)));
+      expect(running?.status).toBe("running");
+      const sent = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: text }).expect(201);
+      later = sent.body.id;
+      await waitForCondition("Send behind claimed restart", async () => (await taskWakes(f.issueId))
+        .some(w => w.status === "deferred_issue_execution" && w.payload?.commentId === later));
+    };
+    await release();
+    await drain();
+    await drain();
+    expect(later).toBeTruthy();
+    const submissions = await db.select({ id: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+      sql`position(${text} in ${heartbeatRunEvents.payload}::text) > 0`));
+    expect.soft(submissions).toEqual([{ id: carrier.id }]);
+    const completed = (await runs(f.issueId)).filter(r => r.id !== f.runId && r.id !== f.priorRunId);
+    expect(completed.map(r => [r.id, r.status, r.responsibleUserId, r.contextSnapshot?.firstTurnQueuedInput])).toMatchObject([
+      [carrier.id, "succeeded", commenter, { commentIds: [later] }],
+    ]);
+  }, 60_000);
+
+  realProcessIt.each(["owner", "commenter"])("delivers a later HTTP instruction once after a no-input restart: %s", async author => {
     const sender = author === "owner" ? owner : commenter;
     const postAs = await openBoard();
     const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
@@ -890,6 +937,17 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const recovered = completed.find(r => r.id === carrier.id)!;
     expect.soft(recovered, recovered.error ?? "recovered input").toMatchObject({ status: "succeeded", responsibleUserId: owner });
     expect.soft(recovered.contextSnapshot?.wakeCommentIds ?? []).toEqual([]);
+    if (sender === owner) {
+      // The same person's Send joins the first turn. The seal credits the
+      // message so the pending receipt cannot cause a second submission.
+      expect(recovered.contextSnapshot?.firstTurnQueuedInput).toMatchObject({ commentIds: [later] });
+      expect(completed.filter(r => r.id !== f.priorRunId && r.id !== f.runId).map(r => r.id)).toEqual([carrier.id]);
+      const turns = await db.select({ id: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+        sql`position('A separate instruction' in ${heartbeatRunEvents.payload}::text) > 0`));
+      expect(turns).toEqual([{ id: carrier.id }]);
+      return;
+    }
     const followupId = (await receipt())?.runId;
     expect.soft(followupId).not.toBe(carrier.id);
     const followup = completed.find(r => r.id === followupId);

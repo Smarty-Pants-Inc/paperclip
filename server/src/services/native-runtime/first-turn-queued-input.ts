@@ -167,9 +167,9 @@ export function deferredWakeJoinsFirstTurn(
   const requester = wake.requestedByActorType === "user"
     ? wake.requestedByActorId === run.responsibleUserId
     : wake.requestedByActorType === "system" || wake.requestedByActorType === null;
-  // Fork: don't append a later instruction to an owner-only restart or a selected Resume.
-  const active = record(run.contextSnapshot);
-  if (active.restartWithoutSavedInput === true || active.wakeReason === "resume_process_lost_run") return false;
+  // Fork: a selected Resume must not take an independent Send. A restart
+  // still seals same-author messages, including ones its history already saw.
+  if (record(run.contextSnapshot).wakeReason === "resume_process_lost_run") return false;
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
     Boolean(run.responsibleUserId) && requester && !run.otherQuotaAuthor &&
@@ -508,7 +508,6 @@ export async function firstTurnQueuedCommentIds(
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
     conversationGeneration: sql<number | null>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
     wakeReason: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeReason'`,
-    restartWithoutSavedInput: sql<unknown>`${heartbeatRuns.contextSnapshot}->'restartWithoutSavedInput'`,
     chatCompletionDeliveryIds: sql<unknown>`${heartbeatRuns.contextSnapshot}->'chatCompletionDeliveryIds'`,
     executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
     assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
@@ -519,7 +518,7 @@ export async function firstTurnQueuedCommentIds(
   if (!row || row.status !== "running" || row.agentId !== wake.agentId) return [];
   const run = { ...row, runnerProfileJson: { adapterDispatch: { adapterType: row.dispatchAdapterType } },
     contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt, conversationSessionGeneration: row.conversationGeneration,
-      wakeReason: row.wakeReason, restartWithoutSavedInput: row.restartWithoutSavedInput, chatCompletionDeliveryIds: row.chatCompletionDeliveryIds,
+      wakeReason: row.wakeReason, chatCompletionDeliveryIds: row.chatCompletionDeliveryIds,
       ...(row.swarmCommentId == null ? {} : { antigravitySwarmCommentId: row.swarmCommentId }) } };
   const receipt = readFirstTurnQueuedInputReceipt(run);
   if (receipt) {
