@@ -18165,10 +18165,12 @@ export function issueRoutes(
             if (updated.changes?.status && (updated.status === "blocked" || updated.status === "cancelled")) {
               const { lockStopDependents, relayDependentStops } = await import("../services/recovery/continuation-refusal-relay.js");
               const recipients = await lockStopDependents(tx as unknown as Db, updated);
-              const dual = recipients.some(row => row.issueId === updated.parentId);
-              const relay = await relayChildStop(tx as unknown as Db, updated, dual ? updated.statusVersion : undefined);
-              if (relay?.parent.assigneeAgentId && !isClosedIssueStatus(relay.parent.status)) stopRelayParentId = relay.parent.id;
-              await relayDependentStops(tx as unknown as Db, updated, undefined, recipients);
+              if (recipients.some(row => row.id === updated.parentId)) stopRelayParentId = updated.parentId;
+              else {
+                const relay = await relayChildStop(tx as unknown as Db, updated);
+                if (relay?.parent.assigneeAgentId && !isClosedIssueStatus(relay.parent.status)) stopRelayParentId = relay.parent.id;
+              }
+              await relayDependentStops(tx as unknown as Db, updated, recipients);
             }
 
             await persistTransitionActivity(tx, updated);

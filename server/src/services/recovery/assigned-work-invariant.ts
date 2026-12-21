@@ -1,3 +1,4 @@
+import { CONTINUATION_REFUSAL_EXHAUSTED_CAUSE } from "./dependency-stop.fork.js";
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_WINDOW_MS } from "../execution-recovery-attempt.js";
 
 /**
@@ -94,7 +95,7 @@ const PERSON_ACTIONS: Readonly<Record<string, WaitingReason>> = {
   unblock: "assignee_declared_block",
 };
 
-export const CONTINUATION_REFUSAL_EXHAUSTED_CAUSE = "automatic_continuation_refused";
+export { CONTINUATION_REFUSAL_EXHAUSTED_CAUSE };
 
 /** Active recovery-action causes that name a person's move. Every other cause
  * (stranded work, interrupted sessions, unknown codes) is a recovery outcome. */

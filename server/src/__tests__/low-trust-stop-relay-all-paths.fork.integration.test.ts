@@ -300,6 +300,7 @@ describePostgres("low-trust child stop relay on every path", () => {
   async function expectOneRelay(
     fixture: RelayFixture,
     status: "blocked" | "cancelled",
+    dependent = false,
   ) {
     const state = await parentRelayState(
       fixture.parentId,
@@ -311,11 +312,16 @@ describePostgres("low-trust child stop relay on every path", () => {
       `parent comments: ${state.comments.map((comment) => `${comment.authorType}:${comment.body}`).join(" || ")}`,
     ).toHaveLength(1);
     const relay = state.comments[0]!;
-    expect(relay).toMatchObject({
-      authorType: "system",
-      body: expect.stringContaining(`transitioned to \`${status}\``),
-    });
-    expect(relay.body).toContain(fixture.childIdentifier);
+    expect(relay.authorType).toBe("system");
+    if (dependent) {
+      expect(relay.body).toBe("A prerequisite needs attention. Check this task's dependencies.");
+      expect(relay.clientRequestId).toMatch(/^dependency-stop:[0-9a-f]{64}$/);
+      const visible = JSON.stringify([relay, state.activities, state.wakes]);
+      for (const field of [fixture.childId, fixture.childIdentifier, fixture.childAgentId, "childStatus"]) expect(visible).not.toContain(field);
+    } else {
+      expect(relay.body).toContain(`transitioned to \`${status}\``);
+      expect(relay.body).toContain(fixture.childIdentifier);
+    }
     expect(
       state.commentWakes,
       "parent issue_commented wakes",
@@ -328,7 +334,9 @@ describePostgres("low-trust child stop relay on every path", () => {
       }),
     });
     expect(state.activities, "parent child_stop_relay activities").toHaveLength(1);
-    expect(state.activities[0]!.details).toMatchObject({
+    expect(state.activities[0]!.details).toMatchObject(dependent ? {
+      source: "dependency_stop_relay", commentId: relay.id,
+    } : {
       source: "child_stop_relay",
       commentId: relay.id,
       childIssueId: fixture.childId,
@@ -443,7 +451,8 @@ describePostgres("low-trust child stop relay on every path", () => {
     // real waiting path so unrelated disposition recovery doesn't start it.
     await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 3_600_000) }).where(eq(issues.id, f.parentId));
     const cancelled = path.startsWith("last child cancelled");
-    if (path === "parent and dependent" || path === "last child cancelled") await db.insert(issueRelations).values({
+    const dependent = path === "parent and dependent" || path === "last child cancelled";
+    if (dependent) await db.insert(issueRelations).values({
       companyId: f.companyId, issueId: f.childId, relatedIssueId: f.parentId, type: "blocks",
     });
     const heartbeat = heartbeatService(db);
@@ -461,7 +470,7 @@ describePostgres("low-trust child stop relay on every path", () => {
         }),
       }).expect(200);
     }
-    const { comments } = await expectOneRelay(f, cancelled ? "cancelled" : "blocked");
+    const { comments } = await expectOneRelay(f, cancelled ? "cancelled" : "blocked", dependent);
     for (let i = 0; i < 2; i++) {
       const worker = heartbeatService(db);
       await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });

@@ -37,7 +37,7 @@ export const nativeStatusWakeSourceSql = sql`(${agentWakeupRequests.requestedByA
   and ${relayContext}->>'issueId' = ${agentWakeupRequests.payload}->>'issueId'
   and ${relayContext}->>'wakeCommentId' = ${agentWakeupRequests.payload}->>'commentId'
   and ${agentWakeupRequests.idempotencyKey} = 'issue-stop-relay:' || (${relayContext}->>'childIssueId') || ':'
-    || (${relayContext}->>'childStatus') || coalesce(':' || (${relayContext}->>'stopVersion'), '')
+    || (${relayContext}->>'childStatus')
 ))`;
 
 const nativeReviewInteractionIdSql = sql`${agentWakeupRequests.payload}->>'nativeReviewInteractionId'`;

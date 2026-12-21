@@ -118,7 +118,7 @@ async function directParentReportDisabledForIssue(db: Db, issue: ChildStopIssue)
  * repeated stop writes nothing. No child text is copied into the parent comment
  * or wake: the child may be a low-trust worker.
  */
-export async function relayChildStop(tx: Db, child: ChildStopIssue, stopVersion?: number) {
+export async function relayChildStop(tx: Db, child: ChildStopIssue) {
   if (
     !child.parentId ||
     (child.status !== "blocked" && child.status !== "cancelled")
@@ -127,7 +127,7 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue, stopVersion?
   }
   if (!(await directParentReportDisabledForIssue(tx, child))) return null;
 
-  const relay = await issueService(tx).addStopRelayCommentIfNeeded(child, tx, undefined, child.parentId, stopVersion);
+  const relay = await issueService(tx).addStopRelayCommentIfNeeded(child, tx);
   if (!relay) return null;
   const { parent, comment, relayKey } = relay;
   await logActivityAfterCommit(tx, {
@@ -169,7 +169,6 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue, stopVersion?
         wakeCommentId: comment.id,
         source: "issue.stop_relay",
         stopRelay: true,
-        ...(stopVersion === undefined ? {} : { stopVersion }),
         childIssueId: child.id,
         childStatus: child.status,
       },

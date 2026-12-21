@@ -9533,13 +9533,12 @@ export function issueService(db: Db) {
     dbOrTx: any = db,
     refusal?: { episode: string; band: number; attempt: number },
     recipientId = child.parentId,
-    stopVersion?: number,
+    dependencyKey?: string,
   ) {
     if (!recipientId || (!refusal && child.status !== "blocked" && child.status !== "cancelled")) return null;
 
-    const episode = refusal ? `refusal:${refusal.episode}:${refusal.band}:${refusal.attempt}`
-      : stopVersion === undefined ? child.status : `${child.status}:${stopVersion}`;
-    const relayKey = `issue-stop-relay:${child.id}:${episode}`;
+    const episode = refusal ? `refusal:${refusal.episode}:${refusal.band}:${refusal.attempt}` : child.status;
+    const relayKey = dependencyKey ?? `issue-stop-relay:${child.id}:${episode}`;
     await dbOrTx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${relayKey}, 0))`,
     );
@@ -9549,7 +9548,8 @@ export function issueService(db: Db) {
     // The child may be a low-trust worker. Neither a report nor an error is safe to quote here.
     const event = refusal ? `could not continue automatically (attempt ${refusal.attempt}, band ${refusal.band})`
       : `transitioned to \`${child.status}\``;
-    const body = `System relay: [${childIdentifier}](/${childPrefix}/issues/${childIdentifier}) ${event}.`;
+    const body = dependencyKey ? "A prerequisite needs attention. Check this task's dependencies."
+      : `System relay: [${childIdentifier}](/${childPrefix}/issues/${childIdentifier}) ${event}.`;
     const existingRelay = await dbOrTx
       .select({ id: issueComments.id })
       .from(issueComments)
@@ -9560,7 +9560,7 @@ export function issueService(db: Db) {
           eq(issueComments.authorType, "system"),
           // Only unversioned parent reports predate the stored key. The
           // same text on a prior dependency stop cannot settle this one.
-          or(eq(issueComments.clientRequestId, relayKey), refusal || stopVersion !== undefined ? undefined : eq(issueComments.body, body)),
+          or(eq(issueComments.clientRequestId, relayKey), refusal || dependencyKey ? undefined : eq(issueComments.body, body)),
         ),
       )
       .limit(1)

@@ -33,6 +33,7 @@ import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql, type Place
 import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
   type IssueBlockerStallRelation } from "@paperclipai/shared";
+import { CONTINUATION_REFUSAL_EXHAUSTED_CAUSE, dependencyStopKey } from "./dependency-stop.fork.js";
 import { logActivity } from "../activity-log.js";
 import { REFUSED_ASSIGNMENT_POLICY, isAssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
@@ -440,13 +441,17 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         // still delivers the stall. Failed runs carrying this stall (the keyed
         // wake's run, or a resource-wait retry that keeps its context) are
         // retried after a doubling wait, and not after MAX_FAILED_STALL_DELIVERIES.
+        // A refusal cap and its dependent notice commit together. Count
+        // that outbox (or its dispatch) as delivery of this exact stall.
+        const keys = stall.cause === CONTINUATION_REFUSAL_EXHAUSTED_CAUSE
+          ? [idempotencyKey, dependencyStopKey(waiter.id, stall.issueId, stall.actionId)] : [idempotencyKey];
         const [prior] = await db.select({
           delivered: sql<boolean>`coalesce(bool_or(${inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES)}), false)`,
           lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})`,
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
-            eq(agentWakeupRequests.idempotencyKey, idempotencyKey)));
+            inArray(agentWakeupRequests.idempotencyKey, keys)));
         if (prior?.delivered) { result.alreadyWoken += 1; continue; }
         const [failed] = await db.select({
           runs: sql<number>`count(*)::int`,
