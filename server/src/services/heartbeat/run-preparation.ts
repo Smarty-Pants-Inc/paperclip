@@ -2570,7 +2570,8 @@ export async function buildPaperclipWakePayload(input: {
   const providerExcerpts = input.providerExcerpts ?? new WeakMap();
   const maskForProvider = issueId || input.runId
     ? await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null, providerExcerpts })
-    : <T>(value: T): T => value;
+    : Object.assign(<T>(value: T): T => value, { values: [] as string[],
+      at: (_root: string) => <T>(value: T): T => value });
   const excerpts = { maskForProvider, providerExcerpts };
   const conversationMode = input.contextSnapshot.conversationMode === true;
   const boardChat = conversationMode && input.contextSnapshot.source === "issue.comment";
@@ -3255,7 +3256,7 @@ export async function buildPaperclipWakePayload(input: {
   };
   if (payload.issue) description?.bind(payload.issue, "description");
   if (payload.continuationSummary) summary?.bind(payload.continuationSummary, "body");
-  return maskForProvider(payload);
+  return maskForProvider.at("paperclipWake")(payload);
 }
 
 function readNonEmptyString(value: unknown): string | null {

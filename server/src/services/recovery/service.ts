@@ -225,6 +225,8 @@ import {
   buildStrandedRecoveryEscalationNotice,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
+  providerInputRefusalNextAction,
+  readProviderInputRefusal,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
   type StrandedRecoveryNoticeSeed,
 } from "./stranded-notice.js";
@@ -927,6 +929,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "budget_exhausted",
   "issue_paused",
   "issue_dependencies_blocked",
+  "provider_input_id_holds_registered_value",
   // This is the fail-closed fallback for exceptions raised before an adapter
   // process starts. Known transient preflight failures use dedicated bounded
   // retry paths instead of generic issue continuation recovery.
@@ -1118,6 +1121,7 @@ export function classifyContinuationFailure(
   }
   // A process that exited with an error code by itself would fail the same way again.
   if (isProviderAccessActionRequired(latestRun) || isProviderQuotaActionRequired(latestRun)
+      || readProviderInputRefusal(latestRun?.resultJson)
       || (errorCode && NON_RETRYABLE_CONTINUATION_ERROR_CODES.has(errorCode)) || (latestRun && isUnclassifiedExitFailure(latestRun))) {
     return {
       kind: "non_retryable",
@@ -3199,6 +3203,7 @@ export function recoveryService(
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
     const now = new Date();
+    const providerInputRefusal = readProviderInputRefusal(input.latestRun?.resultJson);
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const action = await actions.upsertSourceScoped({
       companyId: input.issue.companyId,
@@ -3235,7 +3240,8 @@ export function recoveryService(
       evidenceOnCreate: refusal
         ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
-      nextAction: refusal ? refusal.nextAction
+      nextAction: providerInputRefusal ? providerInputRefusalNextAction(providerInputRefusal.fieldPath)
+        : refusal ? refusal.nextAction
         : isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON

@@ -21,6 +21,10 @@ import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from 
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 
+/** The masker's refusal code (provider-input-redaction.ts). Kept as a local constant: importing that module here
+ * would create a load-order cycle through the chat route graph. */
+export const PROVIDER_INPUT_REFUSAL_CODE = "provider_input_id_holds_registered_value";
+
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
  * person fail to do something, or did the system fail to carry it forward? Only
@@ -39,6 +43,8 @@ export const PERSON_OWNED_FAILURE_CODES = [
   "github_access_denied", "github_app_installation_suspended", "github_repo_outside_app_installations", "github_repo_not_accessible", "github_auth_required", "project_access_denied",
   "permission_denied", "responsible_user_unauthorized", "oauth_access_projection_disabled",
   "acpx_auth_required", "codex_auth_required", "claude_auth_required", "provider_auth_failed", "hermes_gateway_auth_failed",
+  // A person's input holds a registered secret in a field that is never rewritten: the same input is refused again.
+  PROVIDER_INPUT_REFUSAL_CODE,
   // A configuration choice the person must change.
   "native_provider_model_rejected", "provider_tool_definition_invalid", "turn_limit_exhausted", CLAUDE_CODE_VERSION_FAILURE,
   // An input only the person can shorten.
@@ -161,6 +167,12 @@ export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_C
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+function hasProviderInputRefusal(resultJson: unknown): boolean {
+  const refusal = object(object(resultJson).providerInputRefusal);
+  return refusal.code === PROVIDER_INPUT_REFUSAL_CODE
+    || (typeof refusal.fieldPath === "string" && refusal.fieldPath.length > 0);
+}
+
 export function isSystemOwnedFailureCode(code: string | null | undefined): boolean {
   return typeof code === "string" && code.length > 0 && !isPersonOwnedFailureCode(code)
     && !(PERMANENT_FAILURE_CODES as readonly string[]).includes(code)
@@ -189,6 +201,7 @@ export function continuationCauseIsSystemOwned(
   if (nativeCheckpointRefusalInText(run.error)) return false;
   if (isProviderAccessActionRequired(run)) return false;
   if (isGitAuthenticationFailure(run.resultJson)) return false;
+  if (hasProviderInputRefusal(run.resultJson)) return false;
   if (isNonRetryableWorkspaceProviderFailure(run.resultJson, { allowBindingMismatch: true })) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
@@ -221,6 +234,7 @@ export function canContinueRecoveryRunAutomatically(run: ClassifiedRun): boolean
 export function isSetupFailureBeforeProviderWork(run: Pick<ClassifiedRun, "errorCode" | "resultJson">): boolean {
   if (isProviderAccessActionRequired(run)) return false;
   if (isGitAuthenticationFailure(run.resultJson)) return false;
+  if (hasProviderInputRefusal(run.resultJson)) return false;
   if (isNonRetryableWorkspaceProviderFailure(run.resultJson)) return false;
   const recovery = object(object(run.resultJson).executionRecovery);
   return (SETUP_FAILURE_CODES as readonly unknown[]).includes(run.errorCode)
@@ -288,6 +302,12 @@ function nonRetryableWorkspaceProviderFailureSql(
     : sql`coalesce(${resultJson}#>>'{workspaceProviderFailure,retryable}', '') = 'false'`;
 }
 
+function providerInputRefusalSql(alias: string): SQL {
+  const resultJson = sql.raw(`${alias}.result_json`);
+  return sql`(coalesce(${resultJson}#>>'{providerInputRefusal,code}', '') = ${PROVIDER_INPUT_REFUSAL_CODE}
+    or coalesce(${resultJson}#>>'{providerInputRefusal,fieldPath}', '') <> '')`;
+}
+
 export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const code = column("error_code");
@@ -296,6 +316,7 @@ export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
     and coalesce(${column("error")}, '') !~ ${CHECKPOINT_REFUSAL_TEXT_SQL.join("|")}
     and not (${providerAccessFailureSql(alias)})
     and not (${gitAuthenticationFailureSql(alias)})
+    and not (${providerInputRefusalSql(alias)})
     and not (${nonRetryableWorkspaceProviderFailureSql(alias, { allowBindingMismatch: true })})
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
@@ -318,6 +339,7 @@ export function setupFailureBeforeProviderWorkSql(alias: string): SQL {
   return sql`(${column("error_code")} in (${list(SETUP_FAILURE_CODES)})
     and not (${providerAccessFailureSql(alias)})
     and not (${gitAuthenticationFailureSql(alias)})
+    and not (${providerInputRefusalSql(alias)})
     and not (${nonRetryableWorkspaceProviderFailureSql(alias)})
     and ${column("result_json")}#>>'{executionRecovery,kind}' = 'bootstrap'
     and ${column("result_json")}#>>'{executionRecovery,providerWorkStarted}' = 'false')`;

@@ -21,7 +21,7 @@ import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { conversationOwedInputs } from "./conversation-owed-input.js";
-import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
+import { classifiedRunFailure, describeUnavailableCompanySecret, readProviderInputRefusal } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
@@ -380,6 +380,8 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
       canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait && !input.paused,
       nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null };
+  if (presentation?.canRetry && input.run && readProviderInputRefusal(input.run.resultJson))
+    presentation = { ...presentation, canRetry: false, failure: classifiedRunFailure(input.run) };
   if (presentation?.canRetry && input.run?.errorCode === "low_trust_boundary_mismatch" && input.run.agentId === issue.assigneeAgentId &&
       (!input.projectAccessAllowed || !input.workspaceSelectionAvailable))
     presentation = { ...presentation, canRetry: false };
@@ -715,6 +717,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       || (issue.status === "blocked" && Boolean(issue.unblockDescriptor)),
     actionEvidence: action?.evidence,
   })) return base;
+  if (run.status === "failed" && run.agentId === issue.assigneeAgentId && readProviderInputRefusal(run.resultJson))
+    return { ...base, state: "failed", canRetry: false, failure: classifiedRunFailure(run) };
   return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };
 }
 

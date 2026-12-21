@@ -488,11 +488,22 @@ async function listExecutionOwnershipBlockers(
   return result;
 }
 
+function hasProviderInputRefusal(resultJson: unknown): boolean {
+  const result = resultJson && typeof resultJson === "object" && !Array.isArray(resultJson)
+    ? resultJson as Record<string, unknown> : null;
+  const refusal = result?.providerInputRefusal;
+  if (!refusal || typeof refusal !== "object" || Array.isArray(refusal)) return false;
+  return typeof (refusal as Record<string, unknown>).fieldPath === "string"
+    && ((refusal as Record<string, unknown>).fieldPath as string).length > 0;
+}
+
 async function canRetryStoppedRunIds(db: Db, companyId: string, runs: readonly BlockerRun[]): Promise<Set<string>> {
   const retryable = new Set<string>();
   const cancelledCandidates: BlockerRun[] = [];
   for (const run of runs) {
     if (run.errorCode === "native_session_cleanup_quarantined") continue;
+    // The same input carries the same secret value again: Retry cannot pass until a person changes it.
+    if (hasProviderInputRefusal(run.resultJson)) continue;
     if (["failed", "timed_out"].includes(run.status) || canContinueCancelledRun(run)) { retryable.add(run.id); continue; }
     if (run.status === "cancelled" && run.finishedAt && !run.processPid && !run.processGroupId && !run.processStartedAt && !run.sessionIdAfter) {
       cancelledCandidates.push(run);

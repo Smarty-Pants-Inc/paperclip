@@ -37,6 +37,40 @@ export type StrandedRecoveryNoticeSeed = {
   nextAction?: string;
 };
 
+export type ProviderInputRefusal = { code: string; fieldPath: string };
+
+/** The safe refusal detail persisted on a run whose provider input held a registered value in a fixed field. */
+export function readProviderInputRefusal(resultJson: unknown): ProviderInputRefusal | null {
+  const result = resultJson && typeof resultJson === "object" && !Array.isArray(resultJson)
+    ? resultJson as Record<string, unknown> : null;
+  const refusal = result?.providerInputRefusal;
+  if (!refusal || typeof refusal !== "object" || Array.isArray(refusal)) return null;
+  const record = refusal as Record<string, unknown>;
+  const fieldPath = typeof record.fieldPath === "string" ? record.fieldPath.trim() : "";
+  if (!fieldPath) return null;
+  return {
+    code: typeof record.code === "string" && record.code.trim()
+      ? record.code.trim() : "provider_input_id_holds_registered_value",
+    fieldPath,
+  };
+}
+
+/** The person must change the field that holds a secret; the same input sent again is refused again, never Retry. */
+export function providerInputRefusalNextAction(fieldPath: string) {
+  return `The message includes the field ${fieldPath}, which holds one of this task's secret values, so nothing was sent. `
+    + "Change that field so it no longer holds the secret, then send the message again.";
+}
+
+export function buildProviderInputRefusalNoticeSeed(fieldPath: string): StrandedRecoveryNoticeSeed {
+  return {
+    title: "Message not sent",
+    tone: "warning",
+    body: `Your message was not sent to the agent because the field ${fieldPath} holds one of this task's secret values, `
+      + "which would reach the agent with it. Change that field so it no longer holds the secret, then send the message again.",
+    nextAction: providerInputRefusalNextAction(fieldPath),
+  };
+}
+
 export const SAVED_WORK_HELD_SENTENCE = "Paperclip is holding this task until its saved work is settled.";
 
 export function withoutRetryInstruction(text: string): string {
@@ -81,6 +115,15 @@ export function classifiedRunFailure(run: {
   previousSessionUnconfirmed?: boolean;
   resultJson?: Record<string, unknown> | null;
 }): NonNullable<TaskInterruptionPresentation["failure"]> & { cause?: NativePromptRefusalCause } {
+  const refusal = readProviderInputRefusal(run.resultJson);
+  if (refusal) {
+    return {
+      code: refusal.code,
+      title: "Message not sent",
+      detail: `The field ${refusal.fieldPath} holds one of this task's secret values, so the agent did not start. `
+        + "Change that field so it no longer holds the secret, then send the message again.",
+    };
+  }
   let code = run.errorCode ?? "run_failed";
   if (code === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND) {
     const cause = nativePromptRefusalCause(run.resultJson?.nativeTurnPromptRefusalCause);
@@ -606,7 +649,10 @@ export function buildStrandedRecoveryEscalationNotice(input: {
       body: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
       nextAction: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)), tone: "danger" as const }
     : null;
-  const seed = inputFailure ?? connectionFailure ?? (workspaceScan ? {
+  const providerInputRefusal = readProviderInputRefusal(input.sourceRun?.resultJson);
+  const providerInputRefusalSeed = providerInputRefusal
+    ? buildProviderInputRefusalNoticeSeed(providerInputRefusal.fieldPath) : null;
+  const seed = inputFailure ?? connectionFailure ?? providerInputRefusalSeed ?? (workspaceScan ? {
     ...workspaceScan,
     body: retriesItself
       ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`
