@@ -48,6 +48,7 @@ import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
+import { randomUUID } from "node:crypto";
 import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
@@ -847,8 +848,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async finalizePromotedWake(input) {
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
+      const receivingRunId = randomUUID();
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
-        wakeId: input.wakeId, context: input.contextSnapshot });
+        wakeId: input.wakeId, receivingRunId, context: input.contextSnapshot });
       await notifyQueuedRunDispatch(tx, {
         companyId: input.deferredAgent.companyId,
         agentId: input.deferredAgent.id,
@@ -867,6 +869,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
+          id: receivingRunId,
           companyId: input.deferredAgent.companyId,
           agentId: input.deferredAgent.id,
           invocationSource: input.source,

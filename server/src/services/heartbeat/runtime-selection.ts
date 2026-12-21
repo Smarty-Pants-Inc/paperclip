@@ -763,7 +763,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         }) : Promise.resolve(null),
         // An exact crash resume requires the task's current pointer. Reset Sessions
         // removes that authority even though retryOfRunId still names a checkpoint.
-        run.retryOfRunId && !isFailedChatRunRetry && context.requireSameSession !== true
+        run.retryOfRunId && !isFailedChatRunRetry && context.requireSameSession !== true && context.preTurnRetrySession == null
           ? measureRunPhase("runtime_selection.resume", () => db
               .select({
                 id: heartbeatRuns.id,
@@ -1002,6 +1002,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const requestedNativeSessionId =
       run.nativeSessionId ?? resumableTaskSessionId;
     // The wake requests an exact resume; the committed watchdog delivery authorizes it.
+    const keepPreTurnSession = context.preTurnRetrySession != null;
     const crash = context.requireSameSession === true
       ? await readKeptPiCrash(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id }) : undefined;
     if (portable) pluginTaskDescription = portable.description;
@@ -1072,7 +1073,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           executionTargetKind: executionTarget?.kind ?? "local",
           codeModeEnabled: input.config.codeModeEnabled === true,
           lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
-          requireSameSession: crash !== undefined, keptPiCrash: crash,
+          requireSameSession: keepPreTurnSession || crash !== undefined, keptPiCrash: crash,
         });
       }
       if (nativeExecution.provider.kind === "claude_managed") {
@@ -1356,7 +1357,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // A Pi blocker continuation keeps its task session (native-provider-capacity-retry.ts keepTaskSession): it may
       // resume only that exact session. A refused resume is reported and continued fresh by the resume-refused lane,
       // never answered by archiving the session and opening a replacement.
-      const keptSessionBlockerContinuation = context.forceFreshSession !== true
+      const keptSessionBlockerContinuation = keepPreTurnSession || context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
           || context.livenessContinuationReason === "native_agent_blocker_continuation"
           // Fork: the Pi driver's tool-call cap continuation keeps its task session too (native-tool-call-limit.ts).

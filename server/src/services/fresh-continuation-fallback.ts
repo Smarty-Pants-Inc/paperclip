@@ -37,13 +37,13 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
+import { preTurnFailure, preTurnRetrySession } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { retrySessionDecision } from "./native-runtime/retry-keeps-session.js";
-import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
+import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import {
@@ -193,23 +193,14 @@ export function requiresCrashResume(evidence: Record<string, unknown>): boolean 
   return evidence.crashSession !== undefined || object(evidence.freshContinuation).failureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
 }
 
-/**
- * A native run that failed only because a controller's lease or hand-over did not complete (`failedOnlyOnControllerLease`),
- * before any provider turn: no turn of the task's session ran in it, so nothing in that session can be replayed.
- */
+/** A new execution environment need not replace a conversation the failed run never used. */
 export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot" | "resultJson">): Promise<boolean> {
-  if (run.runtimeMode !== "native" || !failedOnlyOnControllerLease(run)) return false;
-  return await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) === "provider_not_started";
+  run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id">): Promise<boolean> {
+  return nativeSessionUntouchedBySourceRun(tx, { companyId: run.companyId, runId: run.id });
 }
 
-/** `nativeSessionUntouchedByRun` for a run named by id: its automatic continuation resumes the task's session. */
 export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }) {
-  const [run] = await db.select({ id: heartbeatRuns.id, runtimeMode: heartbeatRuns.runtimeMode, errorCode: heartbeatRuns.errorCode,
-    error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson,
-    status: heartbeatRuns.status }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
-  return Boolean(run && UNFINISHED_STATUSES.includes(run.status) && await nativeSessionUntouchedByRun(db, run));
+  return Boolean(await preTurnFailure(db, input));
 }
 
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
@@ -236,13 +227,20 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
 }
 
 export async function bindSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; wakeId: string;
-  context: Record<string, unknown> }) {
-  const sourceRunId = await savedInputContinuationSource(tx, input);
-  if (!sourceRunId) return;
+  receivingRunId: string; context: Record<string, unknown> }) {
+  delete input.context.preTurnRetrySession;
+  const decision = await savedInputContinuationDecision(tx, input);
+  if (!decision) return;
+  const { sourceRunId, evidence } = decision;
   const [wake] = await tx.select({ payload: agentWakeupRequests.payload, actorType: agentWakeupRequests.requestedByActorType,
     actorId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.wakeId)));
   if (!wake || wake.actorType !== "user" || !wake.actorId) return;
+  // Release promotes a new comment, not a Retry. Pin it to the decision's
+  // writer, never to the current pointer or a field copied from the wake.
+  if (freshContinuationKeepsSession(evidence) && input.context.forceFreshSession !== true) {
+    input.context.preTurnRetrySession = { ...object(object(evidence.freshContinuation).preTurnWriter), receivingRunId: input.receivingRunId };
+  }
   const { personRetryOwedQuestionIds } = await import("./fresh-continuation-retry-fold.js");
   const owed = await personRetryOwedQuestionIds(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
     sourceRunId, userId: wake.actorId, unstopped: true }) ?? [];
@@ -257,14 +255,18 @@ export async function bindSavedInputContinuation(tx: Db, input: { companyId: str
 
 export async function savedInputContinuationSource(db: Db, input: { companyId: string; issueId: string; context: Record<string, unknown> })
   : Promise<string | null> {
+  return (await savedInputContinuationDecision(db, input))?.sourceRunId ?? null;
+}
+
+async function savedInputContinuationDecision(db: Db, input: { companyId: string; issueId: string; context: Record<string, unknown> }) {
   const sourceRunId = object(input.context[SAVED_INPUT_CONTINUATION_KEY]).sourceRunId;
   if (typeof sourceRunId !== "string" || input.context.previousRunId !== sourceRunId) return null;
-  const [record] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+  const [record] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${sourceRunId}`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'saved_input'`)).limit(1);
-  return record ? sourceRunId : null;
+  return record ? { sourceRunId, evidence: record.evidence } : null;
 }
 
 function holdRunId(evidence: Record<string, unknown>): string | null {
@@ -908,11 +910,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (hourlyBackoff) return hourlyBackoff;
     if (delivery === "saved_input") delivery = "recorded";
   }
-  // A run that ended only because a controller's lease or hand-over did not complete, before any provider turn,
-  // ran nothing in the task's session: there is no interrupted turn to replay, so the continuation resumes that
-  // same session instead of starting a fresh one.
+  // No turn to replay: even a continuation on a different machine can keep the task's session.
   // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
-  const sessionKept = providerCrash || await nativeSessionUntouchedByRun(tx, run);
+  // Bind the decision now, not to whichever writer is current at delivery.
+  const preTurnWriter = providerCrash ? null : await preTurnRetrySession(tx, { companyId, issueId: issue.id,
+    agentId: run.agentId, runId: run.id }, true);
+  const sessionKept = providerCrash || preTurnWriter !== null;
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -933,6 +936,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
+    ...(preTurnWriter ? { preTurnWriter } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
