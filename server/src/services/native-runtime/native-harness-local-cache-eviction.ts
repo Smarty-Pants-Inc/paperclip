@@ -652,9 +652,10 @@ export async function evictNativeHarnessLocalCache(
       } catch {
         sealed = false;
       }
-      if (localPiSlot.historySeal === null || !sealed) {
+      if (localPiSlot.historySeal === null) {
         return result(scopeDigest, root, "pi_history_seal_required");
       }
+      if (!sealed) return result(scopeDigest, root, "custody_not_sealed");
     } else {
       try {
         sealed = await proof({
