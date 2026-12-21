@@ -24,6 +24,24 @@ export function readWarmCloseOwed(lease: { id: string; metadata: Record<string, 
     failedCloses: typeof record.failedCloses === "number" ? record.failedCloses : 0 };
 }
 
+/** How long after the hold's end its stopping retry runs, so that retry reads the hold as over. */
+const WARM_CLOSE_HOLD_END_MARGIN_MS = 1_000;
+
+/**
+ * The retry time for a deferred release of this lease: the backoff's own time, or the end of
+ * the warm close hold the lease owes when that comes first. The release that finds the hold
+ * over stops and keeps the sandbox, so the task's next run waits the hold and no longer.
+ */
+export function warmCloseHoldRetryAt(lease: { id: string; metadata: Record<string, unknown> | null }, retryAt: string,
+  now = Date.now()): string {
+  const owed = readWarmCloseOwed(lease);
+  if (!owed) return retryAt;
+  const holdEndsAt = Date.parse(owed.since) + WARM_CLOSE_HOLD_MS + WARM_CLOSE_HOLD_END_MARGIN_MS;
+  const scheduled = Date.parse(retryAt);
+  if (!Number.isFinite(scheduled) || scheduled <= holdEndsAt) return retryAt;
+  return new Date(Math.max(now, holdEndsAt)).toISOString();
+}
+
 /**
  * A finished run of this agent on this task whose sandbox is still held for a warm
  * close it owes (running, busy or retried). The task's next run stays queued until that

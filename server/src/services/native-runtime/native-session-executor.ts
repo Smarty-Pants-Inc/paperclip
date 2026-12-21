@@ -1375,6 +1375,10 @@ type WarmNativeSession = {
   closeFailureEvidenceLogged?: boolean;
   /** Closes of this owner that failed (each one recorded on the owner run). */
   failedCloses?: number;
+  /** The rejection of this owner's last failed close, by any caller. */
+  lastCloseRejection?: unknown;
+  /** The last failed close returned that same rejection: its transport keeps its first failure, so no later close can save. */
+  closeFailureFinal?: boolean;
   /** A successor's retirement of this owner failed; it stays registered for its own sandbox. */
   retirementUnproven?: boolean;
   observabilityCompatibilityKey?: string;
@@ -1478,6 +1482,8 @@ export type WarmNativeSessionCloseResult = {
   closed: number;
   busy: number;
   failed: number;
+  /** Of `failed`: closes that returned the owner's earlier rejection again. Waiting cannot make them save. */
+  failedFinally?: number;
   failures: WarmNativeSessionCloseFailure[];
 };
 
@@ -1560,6 +1566,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
       }
       if (!retiredWithoutCheckpoint) {
         entry.failedCloses = (entry.failedCloses ?? 0) + 1;
+        entry.closeFailureFinal = entry.lastCloseRejection !== undefined && entry.lastCloseRejection === error;
+        entry.lastCloseRejection = error;
         void recordWarmCloseFailure(entry, error, reason, entry.failedCloses, origin === "idle_timer");
         try { await entry.instructionWorkingCopy?.retirementFailed?.(); }
         catch (receiptError) { throw new AggregateError([error, receiptError], "Warm instruction retirement and receipt both failed"); }
@@ -1743,6 +1751,14 @@ async function retireWarmPredecessorSteps(
           { err: error, runId: entry.runId, providerLeaseId: entry.providerLeaseId, nextProviderLeaseId: sandboxProviderLeaseId(otherSandboxTarget) },
           "forgetting warm predecessor on a different sandbox after close failed",
         );
+        return "forgotten";
+      }
+      // The same proofs that release a failed idle owner: its Runner is gone, or its sandbox was
+      // stopped or destroyed after its last turn. A successor never stops an unsettled Runner here.
+      if (await warmCloseFailureProvesOwnerGone(entry, error, entry.sandboxLeaseDb, false).catch(() => false)) {
+        logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
+          providerLeaseId: entry.providerLeaseId ?? null, reason, ...warmCloseFailureFields(error) },
+        "warm predecessor's Runner or sandbox is gone; released its owner");
         return "forgotten";
       }
       throw new NativePredecessorRetirementUnprovenError(entry.runId, entry.providerLeaseId ?? null, error);
@@ -2242,10 +2258,20 @@ async function warmSandboxTerminated(db: Db, entry: WarmNativeSession): Promise<
     eq(environmentLeases.providerLeaseId, entry.providerLeaseId),
   ));
   const resolved = await Promise.all(leases.map(lease => resolveRemoteTerminationLease(db, lease)));
+  const ownerIdleSince = Date.parse(entry.lastActivityAt);
   return resolved.some(lease => {
     if (!hasRemoteTerminationReceipt(lease)) return false;
-    const state = (lease.metadata?.remoteExecutionTermination as { state?: unknown } | undefined)?.state;
-    return state === "destroyed" || (state === "stopped" && lease.heartbeatRunId === entry.runId);
+    const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
+    if (termination?.state === "destroyed") return true;
+    if (termination?.state !== "stopped") return false;
+    if (lease.heartbeatRunId === entry.runId) return true;
+    // A later run's lease of this sandbox, taken after this owner's last turn (a borrower that was
+    // stopped, whose release stopped and kept the sandbox): its stop, confirmed after that turn,
+    // stopped this owner's idle Runner too. An earlier run's lease or stop proves nothing.
+    const acquiredAt = lease.acquiredAt instanceof Date ? lease.acquiredAt.getTime() : Number.NaN;
+    const confirmedAt = typeof termination.confirmedAt === "string" ? Date.parse(termination.confirmedAt) : Number.NaN;
+    return Number.isFinite(ownerIdleSince) && Number.isFinite(acquiredAt) && Number.isFinite(confirmedAt)
+      && acquiredAt > ownerIdleSince && confirmedAt > ownerIdleSince;
   });
 }
 
@@ -2315,8 +2341,12 @@ function warmCloseFailureEvidence(entry: WarmNativeSession, error: unknown, insp
     closeRunnerLifecycle: diagnostic?.runnerLifecycle ?? suspension?.runnerLifecycle ?? null,
     runnerSuspended: settlement?.runnerSuspended ?? null,
     runnerRetained: settlement?.runnerRetained ?? null,
+    providerDrained: settlement?.providerDrained ?? null,
     suspendCommandStatus: suspension?.commandStatus ?? null,
     proofWindowEnd: settlement?.proofWindowEnd ?? null,
+    // Durations only (suspendQueuedAfterMs, suspendMs, drainMs, totalMs...): where the close spent its window.
+    closeTimings: settlement?.timings && typeof settlement.timings === "object" ? settlement.timings : null,
+    finalFailure: entry.closeFailureFinal === true,
     sandboxRunner: inspection ? {
       lifecycle: inspection.state?.lifecycle ?? null,
       settled: inspection.state?.settled ?? null,
@@ -2440,6 +2470,7 @@ async function closeIdleWarmNativeSessions(input: {
   let closed = 0;
   let busy = 0;
   let failed = 0;
+  let failedFinally = 0;
   const failures: WarmNativeSessionCloseFailure[] = [];
   // What the warning logs: no failure text (the returned `failures` keep it for callers).
   const failureLogs: Array<Record<string, unknown>> = [];
@@ -2488,6 +2519,7 @@ async function closeIdleWarmNativeSessions(input: {
           return;
         }
         failed += 1;
+        if (!detach && entry.closeFailureFinal === true) failedFinally += 1;
         if (!detach && input.retryIdleCloseOnFailure) {
           if (input.forceStopUnsettled === false) entry.forbidUnsettledStop = true;
           if (input.onLaterClose) entry.afterIdleClose = input.onLaterClose;
@@ -2579,7 +2611,7 @@ async function closeIdleWarmNativeSessions(input: {
   }
   if (failures.length > 0) logger.warn({ reason: input.reason, failures: failureLogs }, "idle warm native sessions did not close");
   for (const [sessionId, entry] of retryIdleCloseAfterSweep) armWarmIdleCloseRetry(sessionId, entry);
-  return { closed, busy, failed, failures };
+  return { closed, busy, failed, ...(failedFinally > 0 ? { failedFinally } : {}), failures };
 }
 
 function readBoundedNativeFile(

@@ -5262,7 +5262,7 @@ export function environmentRuntimeService(
                   forceStopUnsettled: false,
                   retryIdleCloseOnFailure: true,
                 })
-                .catch(() => ({ closed: 0, busy: 0, failed: 1, failures: [] }));
+                .catch(() => ({ closed: 0, busy: 0, failed: 1, failedFinally: 0, failures: [] }));
               // A busy or failed close keeps the lease for the deferred release retry, for at
               // most WARM_CLOSE_HOLD_MS from the mark (never renewed); then the sandbox is
               // stopped and kept, never destroyed: the session stays on its disk and its close
@@ -5273,10 +5273,16 @@ export function environmentRuntimeService(
               const failedCloses = (owed?.failedCloses ?? 0) + (closeFailed ? 1 : 0);
               const holdLeft = owed ? Date.parse(owed.since) + WARM_CLOSE_HOLD_MS - Date.now() : 0;
               const stopRequested = (warmSessions.busy > 0 || closeFailed) && !borrowedClose && await runStopRequested(db, heartbeatRunId);
+              // A close that returned its owner's earlier failure again cannot save on a later try (its
+              // transport keeps that first failure): holding the sandbox for it only delays the stop that
+              // the task's next run waits for. Stop and keep it now; the session stays on its disk.
+              const failedFinally = warmSessions.failedFinally ?? 0;
+              const closeCannotSave = closeFailed && warmSessions.busy === 0 && failedFinally > 0
+                && failedFinally === warmSessions.failed && !runnerCleanupPending();
               // Counts only: a close failure's text can carry paths or provider output.
               const counts = { closed: warmSessions.closed, busy: warmSessions.busy, failed: warmSessions.failed,
-                runnerCleanupPending: runnerCleanupPending(), failedCloses, holdLeftMs: Math.max(0, holdLeft), stopRequested };
-              if ((warmSessions.busy > 0 || closeFailed) && holdLeft > 0 && !stopRequested) {
+                failedFinally, runnerCleanupPending: runnerCleanupPending(), failedCloses, holdLeftMs: Math.max(0, holdLeft), stopRequested };
+              if ((warmSessions.busy > 0 || closeFailed) && holdLeft > 0 && !stopRequested && !closeCannotSave) {
                 if (closeFailed && owed) {
                   await db.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb)
                     || ${JSON.stringify({ [WARM_CLOSE_OWED_KEY]: { ...owed, failedCloses } })}::jsonb` })
