@@ -4899,6 +4899,9 @@ export function heartbeatService(
           readFailureReportSecrets,
           runId, err, identityRedactor, requiredWorkspaceRestoreEvidence, legacyAdapterEntered, configFreshnessResultMetadata,
           nativeDispatchMayHaveStarted: nativeDispatchMayHaveStarted(),
+          nativeRestartRecovery: runOptions.nativeRestartRecovery,
+          nativeLeaseOwner: runOptions.nativeLeaseOwner,
+          nativeResumeClaim: runOptions.nativeResumeClaim,
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
           deferRetirementRetry: finish => { retirementRetry.finish = finish; },
         });

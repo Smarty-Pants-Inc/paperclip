@@ -14,6 +14,16 @@ const record = (value: unknown): Record<string, unknown> =>
 type Reader = Pick<Db, "select">;
 type Source = { companyId: string; runId: string; issueId?: string; agentId?: string };
 
+// Fork: the sandbox provider's refusal of the Runner stage upload, recorded whole as the run's error under
+// 'native_session_interrupted'. It ends the run before the Runner starts, so before any turn of the task's session.
+// The add-on's later wordings (a refused transfer, a deadline) name the same stage failure.
+const RUNNER_STAGE_UPLOAD_REFUSED = /^Boat (?:signed upload failed(?:: the transfer was refused|: deadline reached)?|private staging upload failed\.)$/;
+
+/** Fork: a native run that ended at the Runner stage upload, before the Runner started. */
+export function failedAtRunnerStageUpload(run: { errorCode: string | null; error?: string | null }): boolean {
+  return run.errorCode === "native_session_interrupted" && RUNNER_STAGE_UPLOAD_REFUSED.test(run.error ?? "");
+}
+
 /** A failure of this run, not just its last attempt. Missing usage/acceptance is not a proof:
  * require a before-turn receipt or a controller that never acquired this run's authority. */
 export async function preTurnFailure(db: Reader, input: Source) {
@@ -69,7 +79,7 @@ export async function preTurnFailure(db: Reader, input: Source) {
     return { ...row, sessionId: saved.sessionId };
   }
   if (row.mode !== "native") return null;
-  if (failedOnlyOnControllerLease(row)) return row;
+  if (failedOnlyOnControllerLease(row) || failedAtRunnerStageUpload(row)) return row;
   if (!row.issueId || !row.sessionId || !row.runnerInstanceId || row.lease || row.adopted
     || (row.phase !== "terminal_failure" && row.phase !== "retryable_failure")) return null;
   // This module is also loaded from the queue's startup graph.
@@ -140,12 +150,13 @@ export async function preTurnRetrySession(db: Reader, input: Required<Source>, l
   return { id: saved.id, lastRunId: saved.lastRunId, sessionId: saved.sessionId, driverKind: saved.driverKind };
 }
 
-/** Before writer pins, only a controller interruption could record this keep.
+/** Before writer pins, a controller interruption or a refused stage upload could record this keep.
  * Under the task lock, recover the ID only from an unchanged pointer that
  * predates that attempt and agrees with its recorded conversation. */
 export async function legacyPreTurnWriter(db: Reader, input: Required<Source>) {
   const source = await preTurnFailure(db, input);
-  if (!source || source.mode !== "native" || !source.sessionId || !failedOnlyOnControllerLease(source)) return null;
+  if (!source || source.mode !== "native" || !source.sessionId ||
+      !(failedOnlyOnControllerLease(source) || failedAtRunnerStageUpload(source))) return null;
   const saved = await savedTaskSession(db, input, true);
   const checkpoint = record(source.checkpoint);
   if (!saved?.nativeSessionId || saved.nativeSessionId !== source.sessionId || saved.createdAt >= source.createdAt
