@@ -2323,6 +2323,31 @@ export function recoveryService(
     return repaired;
   }
 
+  async function wasTodoReopenedForResumeAfterLatestRun(
+    issue: RecoveryIssue,
+    latestRun: LatestIssueRun,
+  ) {
+    if (issue.status !== "todo" || latestRun?.status !== "succeeded")
+      return false;
+    const runBeganAt = latestRun.startedAt ?? latestRun.createdAt;
+    return db
+      .select({ id: activityLog.id })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, issue.companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, issue.id),
+          eq(activityLog.action, "issue.updated"),
+          gte(activityLog.createdAt, runBeganAt),
+          sql`${activityLog.details}->>'reopened' = 'true'`,
+          sql`${activityLog.details}->>'resumeIntent' = 'true'`,
+        ),
+      )
+      .limit(1)
+      .then((rows) => Boolean(rows[0]));
+  }
+
   async function wasTodoHandedBackDuringOrAfterLatestRun(
     issue: RecoveryIssue,
     latestRun: LatestIssueRun,
@@ -5698,7 +5723,10 @@ export function recoveryService(
           // a committed wait) is not stranded by a person's pause either: it
           // keeps waiting, and the resumed agent's pass handles it as before.
           (latestRun.agentId === agentId && latestRun.status === "succeeded" &&
-            await hasPersistedDurableWaitPath(issue, latestRun, pass)))
+            (await hasPersistedDurableWaitPath(issue, latestRun, pass) ||
+              // A done task reopened by an explicit resume starts a new work
+              // cycle for the paused assignee, just like a brand-new task.
+              await wasTodoReopenedForResumeAfterLatestRun(issue, latestRun))))
       ) {
         result.skipped += 1;
         continue;
