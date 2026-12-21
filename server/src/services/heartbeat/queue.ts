@@ -174,6 +174,7 @@ import {
   issueRelations,
   issues,
   nativeRunFinalizations,
+  statusDecisions,
 } from "@paperclipai/db";
 import {
   conflict,
@@ -185,7 +186,10 @@ import { isUniqueViolation } from "../../db-errors.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
+  CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY,
   DEFERRED_WAKE_CONTEXT_KEY,
+  PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY,
+  carriedBlockedPeerCommentIdsFromContext,
   queuedCommentIdsFromWakePayload,
   returnedWakeCardClose,
   queuedCommentIdsFromRunContext,
@@ -553,6 +557,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
         assignmentWakePayloadSql,
       ),
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
+      sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
       shape[1] === "r" ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
       sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs live_issue_run
         WHERE live_issue_run.company_id = ${issues.companyId}
@@ -2650,7 +2655,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 const comment = commentRows.find((row) => row.id === commentId);
                 return Boolean(comment && !comment.deletedAt && (!closed || (closed.at && comment.createdAt > closed.at)));
               });
-              if (liveIds.length === 0) {
+              // An Unblock status change still starts when its only carried peer
+              // note was deleted; the status change, not the note, owns the wake.
+              const statusOnlyWake = wake.reason === "issue_status_changed" &&
+                parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).source === "issue.status_change";
+              if (liveIds.length === 0 && !statusOnlyWake) {
                 const reason = closed ? `The task was ${closed.status} after the agent was paused` : "Queued messages were discarded before dispatch";
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
@@ -3449,6 +3458,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
               dependencyResolvedWakePayloadSql, assignmentWakePayloadSql),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
+              sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
               scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
               sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs live_issue_run
                 WHERE live_issue_run.company_id = ${issues.companyId}
@@ -5577,6 +5587,86 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          // Skipped peer comments carried by an Unblock are validated and
+          // consumed only here, under the issue lock, once a run is durably
+          // admitted. A daily-cap refusal or any other skipped outcome leaves
+          // their receipts unconsumed for the next Unblock. Revalidate receipt
+          // ownership, live comments and stale pre-lock ids under the lock so a
+          // concurrent Unblock cannot replay an already consumed receipt; a
+          // comment already delivered for the current revision is dropped.
+          const incomingWakeCommentIds = queuedCommentIdsFromRunContext(enrichedContextSnapshot);
+          const carriedCandidateIds = carriedBlockedPeerCommentIdsFromContext(enrichedContextSnapshot);
+          const carriedPeerReceiptIds: string[] = [];
+          const carriedCommentIds: string[] = [];
+          const applyWakeCommentIds = (ids: string[]) => {
+            const updatedContext = withQueuedCommentIdsInRunContext(enrichedContextSnapshot, ids);
+            delete updatedContext[CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY];
+            for (const key of Object.keys(enrichedContextSnapshot)) {
+              if (!(key in updatedContext)) delete enrichedContextSnapshot[key];
+            }
+            Object.assign(enrichedContextSnapshot, updatedContext);
+            payload = withQueuedCommentIdsInWakePayload(
+              { ...(payload ?? {}), [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot } },
+              ids,
+              { preserveSource: true },
+            );
+          };
+          let effectiveWakeCommentIds = incomingWakeCommentIds;
+          if (carriedCandidateIds.length > 0) {
+            const candidateSet = new Set(carriedCandidateIds);
+            const liveComments = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+              eq(issueComments.companyId, agent.companyId),
+              eq(issueComments.issueId, issue.id),
+              isNull(issueComments.deletedAt),
+              inArray(issueComments.id, carriedCandidateIds),
+            ));
+            const liveCommentIds = new Set(liveComments.map(row => row.id));
+            const rows = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+              .from(agentWakeupRequests)
+              .where(and(
+                eq(agentWakeupRequests.companyId, agent.companyId),
+                eq(agentWakeupRequests.agentId, agentId),
+                eq(agentWakeupRequests.status, "skipped"),
+                inArray(agentWakeupRequests.reason, ["issue_blocked", "issue_dependencies_blocked"]),
+                sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                sql`${agentWakeupRequests.requestedByActorType} = 'agent'`,
+                sql`coalesce(${agentWakeupRequests.payload}->>'carriedOnUnblock', 'false') <> 'true'`,
+              ))
+              .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id))
+              .for("update");
+            const ownedCommentIds = new Set<string>();
+            for (const row of rows) {
+              const commentId = parseObject(row.payload).commentId;
+              if (typeof commentId !== "string" || !candidateSet.has(commentId)) continue;
+              carriedPeerReceiptIds.push(row.id);
+              ownedCommentIds.add(commentId);
+              if (liveCommentIds.has(commentId) && !carriedCommentIds.includes(commentId)) carriedCommentIds.push(commentId);
+            }
+            effectiveWakeCommentIds = incomingWakeCommentIds.filter(id =>
+              !candidateSet.has(id) || (ownedCommentIds.has(id) && liveCommentIds.has(id)));
+            applyWakeCommentIds(effectiveWakeCommentIds);
+          }
+          if (carriedCommentIds.length > 0) {
+            const delivered = await deliveredQueuedCommentIds(tx as unknown as Db, {
+              companyId: agent.companyId, issueId: issue.id, agentId, commentIds: carriedCommentIds,
+            });
+            if (delivered.size > 0) {
+              effectiveWakeCommentIds = effectiveWakeCommentIds.filter(id => !delivered.has(id));
+              applyWakeCommentIds(effectiveWakeCommentIds);
+            }
+          }
+          const consumeCarriedPeerReceipts = async () => {
+            if (carriedPeerReceiptIds.length === 0) return;
+            await tx.update(agentWakeupRequests).set({
+              payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || '{"carriedOnUnblock": true}'::jsonb`,
+            }).where(and(
+              eq(agentWakeupRequests.companyId, agent.companyId),
+              inArray(agentWakeupRequests.id, carriedPeerReceiptIds),
+              eq(agentWakeupRequests.status, "skipped"),
+              sql`coalesce(${agentWakeupRequests.payload}->>'carriedOnUnblock', 'false') <> 'true'`,
+            ));
+          };
+
           // Completion can settle the conversation while admission is outside
           // the issue lock. Recheck the current state before persisting a wake.
           if (
@@ -6421,32 +6511,77 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               );
           }
 
-          if (
-            !activeExecutionRun &&
-            dependencyReadiness &&
-            !dependencyReadiness.isDependencyReady &&
-            !blockedInteractionWake &&
-            !monitorWakeVerified
-          ) {
+          const blockedByDependencies = !activeExecutionRun && dependencyReadiness &&
+            !dependencyReadiness.isDependencyReady && !blockedInteractionWake && !monitorWakeVerified;
+          // A cap continuation that new input withdrew restores the reporting
+          // run's block to hold the task until that input runs. That block is
+          // the cap's own saved decision, not a person's Block: the input that
+          // withdrew the cap owns the continuation and must be admitted.
+          const capRestoredBlock = issue.status === "blocked" && issue.lastStatusDecisionId && issue.blockedTransitionAt
+            ? (await tx.select({ id: statusDecisions.id }).from(statusDecisions).where(and(
+                eq(statusDecisions.companyId, issue.companyId),
+                eq(statusDecisions.id, issue.lastStatusDecisionId),
+                eq(statusDecisions.applicationState, "applied"),
+                eq(statusDecisions.reasonCode, NATIVE_TOOL_CALL_LIMIT_CODE),
+                eq(statusDecisions.appliedAt, issue.blockedTransitionAt),
+              )).limit(1)).length > 0
+            : false;
+          // Under the task lock, an agent's ordinary comment cannot undo a
+          // Block, take a saved opening or join work queued before the Block.
+          // The route authorizes explicit resume separately.
+          const blockedAgentComment = issue.status === "blocked" && !capRestoredBlock &&
+            opts.requestedByActorType === "agent" &&
+            wakeCommentId && (reason === "issue_commented" || reason === "issue_reopened_via_comment") &&
+            payload?.resumeIntent !== true && enrichedContextSnapshot.resumeIntent !== true;
+          if (blockedByDependencies || blockedAgentComment) {
             // A new edge can commit after the outbox read. This is the last
             // task lock before both receipts are skipped and no run is queued.
             if (admission?.removal) await settleRemovalReadiness(tx as unknown as Db, admission.removal, issue.id, "pending");
+            if (blockedAgentComment && !blockedByDependencies && isConversation(issue) && !receiptRequest && !executionWaitRequestId) {
+              // Keep the Block, but park the peer's exact comment and actor
+              // for the first chat turn after Unblock. It stays off the release
+              // drain and is adopted atomically by that authorized turn.
+              await tx.insert(agentWakeupRequests).values({
+                companyId: agent.companyId,
+                agentId,
+                source,
+                triggerDetail,
+                reason,
+                payload: withQueuedCommentIdsInWakePayload({
+                  ...(payload ?? {}),
+                  issueId,
+                  [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot,
+                    conversationSessionGeneration: issue.conversationSessionGeneration },
+                  executionWait: {
+                    reason: "issue_blocked",
+                    [PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY]: true,
+                    requestedIdempotencyKey: opts.idempotencyKey ?? null,
+                  },
+                }, [wakeCommentId]),
+                status: "deferred_issue_execution",
+                requestedByActorType: opts.requestedByActorType ?? null,
+                requestedByActorId: opts.requestedByActorId ?? null,
+                idempotencyKey: opts.idempotencyKey ?? null,
+              });
+              return { kind: "skipped" as const };
+            }
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,
-              condition: { unresolvedBlockerIssueIds: [...dependencyReadiness.unresolvedBlockerIssueIds].sort() },
+              condition: blockedByDependencies
+                ? { unresolvedBlockerIssueIds: [...dependencyReadiness.unresolvedBlockerIssueIds].sort() }
+                : { reason: "issue_blocked" },
               request: {
                 ...durableReceiptFields,
                 companyId: agent.companyId,
                 agentId,
                 source,
                 triggerDetail,
-                reason: "issue_dependencies_blocked",
+                reason: blockedByDependencies ? "issue_dependencies_blocked" : "issue_blocked",
                 payload: {
                   ...(payload ?? {}),
                   issueId,
-                  unresolvedBlockerIssueIds:
-                    dependencyReadiness.unresolvedBlockerIssueIds,
+                  ...(blockedByDependencies ? { unresolvedBlockerIssueIds: dependencyReadiness.unresolvedBlockerIssueIds } : {}),
                 },
                 status: "skipped",
                 requestedByActorType: opts.requestedByActorType ?? null,
@@ -6949,6 +7084,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
 
             if (admission.kind === "coalesced") {
+              await consumeCarriedPeerReceipts();
               return {
                 kind: "coalesced" as const,
                 run: admission.run as typeof heartbeatRuns.$inferSelect,
@@ -7283,7 +7419,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,
             },
-            issue: { id: issue.id, assigneeAgentId: issue.assigneeAgentId, isConversation: isConversation(issue) },
+            issue: { id: issue.id, assigneeAgentId: issue.assigneeAgentId, isConversation: isConversation(issue),
+              conversationSessionGeneration: issue.conversationSessionGeneration,
+              allowParkedBlockedChatPeerComments: isConversation(issue) && issue.status !== "blocked" &&
+                !submitsNoTaskOpening(enrichedContextSnapshot) },
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,
@@ -7333,6 +7472,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          await consumeCarriedPeerReceipts();
           // The new run is now the latest attempt under this issue lock. Leave
           // one visible record for the person, not a wake or a task-wide hold.
           if (heldRunId && liveRestartIds.length) {

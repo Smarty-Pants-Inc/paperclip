@@ -10,7 +10,7 @@ import { currentConversationCommentCondition } from "../agent-conversations.js";
 import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql, steeredInputDeliveryRecords } from "../queued-comment-delivery.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
+import { lockQueuedStopWakes, restoreAdoptedParkedPeerReceipts } from "../person-stop-before-turn.js";
 import { preparedStatement, supportsPreparedStatements } from "../prepared-statements.js";
 import { effectivePersonStopPresses } from "./native-person-stop-delivery.js";
 import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
@@ -337,6 +337,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     if (!preDispatch || issue.assigneeAgentId !== row.run.agentId || ["done", "cancelled"].includes(issue.status) ||
         issue.conversationAgentId && (issue.conversationAgentId !== row.run.agentId ||
         generation !== issue.conversationSessionGeneration)) return;
+    await restoreAdoptedParkedPeerReceipts(tx as unknown as Db, row.run, issue.id);
     // A person's own stopped input never restarts. Only the manual Pause collision can owe other authors.
     if (stop.requestedAt !== undefined && !stopper) return;
     // One handback per stopped run: its receipt's key is the record (this run's row lock serializes the check).
