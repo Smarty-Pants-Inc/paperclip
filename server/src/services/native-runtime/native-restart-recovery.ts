@@ -68,6 +68,7 @@ import { NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS } from "../fresh-continuati
 import { requestNativeStartupCleanup, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-startup-cleanup.js";
 import { readNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
 import { createSystemRecovery, failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt,
+import { NATIVE_PROVIDER_PROCESS_EVENT_TYPES } from "./native-provider-process-event-types.js";
   SystemRecoveryFailure, type SystemRecoveryState } from "../system-recovery-state.js";
 
 export type NativeControllerIdentity = {
@@ -829,15 +830,7 @@ const SESSION_OPEN_PROVIDER_EVENT_TYPES: ReadonlySet<string> = new Set([
   "harness.ready", "session.started", "session.resumed", "session.updated",
 ]);
 
-export const NATIVE_PROVIDER_PROCESS_EVENT_TYPES = [
-  "harness.ready",
-  "session.started",
-  "session.resumed",
-  "session.updated",
-  "turn.started",
-  "provider.event",
-  "provider.rpc_result",
-] as const;
+export { NATIVE_PROVIDER_PROCESS_EVENT_TYPES };
 
 function parsedProcessStart(value: unknown): Date | null {
   const parsed = typeof value === "string" ? new Date(value) : null;

@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNotNull, or } from "drizzle-orm";
 import { heartbeatRunEvents, type Db, type heartbeatRuns } from "@paperclipai/db";
-import { NATIVE_PROVIDER_PROCESS_EVENT_TYPES } from "./native-restart-recovery.js";
+import { NATIVE_PROVIDER_PROCESS_EVENT_TYPES } from "./native-provider-process-event-types.js";
 
 /** Ours (fork). Every durable event that can show provider work: the same set
  * restart recovery reads before treating a run as empty of provider turns. */
