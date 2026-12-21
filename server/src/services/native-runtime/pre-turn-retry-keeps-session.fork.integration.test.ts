@@ -1,10 +1,17 @@
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "vitest";
-import { issueComments } from "@paperclipai/db";
+import { WebSocketServer } from "ws";
+import { environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
+import { DurablePrpControlPlane, type DurablePrpCheckpoint, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { nativeSessionFailureSourceCode } from "./native-session-executor.js";
+import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
@@ -40,6 +47,64 @@ async function refuseRetirement(t: Task, runId: string) {
   }
 }
 
+// The earlier controller still owns the journal when ingress to the follow-up fails.
+// Use the real checkpoint codec, authentication deadline and the previous turn's actual Pi snapshot.
+async function neverAttached(t: Task) {
+  const { first, companyId, agentId, issueId, db } = t;
+  const id = randomUUID();
+  const previous = parseNativeExecutionInput(first.runnerProfileJson!.nativeExecutionInput);
+  const execution = { ...previous, binding: { ...previous.binding, runId: id,
+    executionWorkspaceId: previous.binding.executionWorkspaceId === first.id ? id : previous.binding.executionWorkspaceId } };
+  const sessionCheckpoint = rebindNativeSessionCheckpoint({ previousRun: first, currentExecution: execution, toolRefreshOnResume: true });
+  expect(sessionCheckpoint?.providerSessionId).toBe(t.checkpoint.providerSessionId);
+  const identity = { runId: first.id, runnerInstanceId: first.runnerInstanceId!, normalizedSessionId: first.nativeSessionId!,
+    environmentLeaseId: previous.binding.executionWorkspaceId!, turnId: `turn-${first.id}`, itemId: `item-${first.id}` };
+  const core = new DurablePrpControlPlane({ stateDirectory: join(t.root, "handover"), expectedRunnerVersion: "0.3.0",
+    expectedRunnerDigest: `sha256:${createHash("sha256").update("test").digest("hex")}`, identity });
+  const socket = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(socket, "listening");
+  const address = socket.address();
+  if (typeof address !== "object" || !address) throw new Error("missing ingress address");
+  const endpoint = { kind: "ssh_loopback_websocket" as const, websocketUrl: `ws://127.0.0.1:${address.port}/`,
+    secretHeaders: [] as [], generation: "test", refresh: async () => endpoint, close: async () => {} };
+  let saved: DurablePrpCheckpoint | undefined;
+  try {
+    core.setCheckpointPersistence(async value => { saved = value; });
+    core.stageRunAttachment({ ...identity, runId: id, turnId: `turn-${id}`, itemId: `item-${id}` }, { provider: execution.provider });
+    await core.flushCheckpoint();
+    const handle = connectRunnerPrpIngress({ authority: core, endpoint, startupDeadlineMs: 100 });
+    const failure = await handle.ready.then(() => null, (error: Error) => error).finally(() => handle.close());
+    expect(failure?.message).toContain("runner_ingress_auth_failed");
+    const code = nativeSessionFailureSourceCode(failure);
+    expect(code).toBe("runner_ingress_startup_failed");
+    expect(saved?.predecessor?.runId).toBe(first.id);
+    // Restore a terminal failed run at the recovery boundary, not a second provider turn.
+    await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "failed", driverKind: first.driverKind, runnerInstanceId: first.runnerInstanceId, nativeSessionId: first.nativeSessionId,
+      sessionIdBefore: first.sessionIdAfter, contextSnapshot: { issueId, taskId: issueId }, responsibleUserId: t.owner,
+      errorCode: code, error: failure!.message, invocationSource: "assignment", nativePhase: "terminal_failure", finishedAt: new Date(),
+      runnerProfileJson: { nativeToolContractFingerprint: first.runnerProfileJson!.nativeToolContractFingerprint,
+        nativeExecutionInput: execution, sessionCheckpoint } });
+    await db.insert(nativeRunFinalizations).values({ runId: id, companyId, issueId, phase: "terminal_failure", failureCode: code,
+      recoveryState: "blocked", failureDetail: { recoveryMode: "ambiguous_state", providerEventsExist: false,
+        providerSessionEstablished: true, checkpointExists: true } });
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: id }, saved!));
+    const [environment] = await db.insert(environments).values({ name: `sandbox-${id}`, driver: "sandbox" }).returning();
+    const lease = { id: randomUUID(), companyId, heartbeatRunId: id, provider: "sandbox", providerLeaseId: randomUUID() };
+    await db.insert(environmentLeases).values({ ...lease, issueId, environmentId: environment!.id, status: "released",
+      releasedAt: new Date(), cleanupStatus: "success", metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
+        { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      status: "active", cause: "native_continuation_requires_reconciliation", ownerType: "system", returnOwnerAgentId: agentId,
+      fingerprint: id, nextAction: "Waiting for recovery", evidence: { runId: id, originalFailureCode: code } });
+    return id;
+  } finally {
+    for (const client of socket.clients) client.terminate();
+    socket.close();
+    await core.stop();
+  }
+}
+
 async function next(t: Task, failedId: string, carrier: string) {
   const { db, heartbeat, companyId, agentId, owner, issueId } = t;
   if (carrier === "system") {
@@ -69,6 +134,17 @@ async function next(t: Task, failedId: string, carrier: string) {
 
 describeEmbeddedPostgres("a failed start never spent a turn of the saved conversation", () => {
   const open = piConversationFixture();
+  realProcessIt("the next chat message resumes the saved conversation after an ingress timeout", async () => {
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("hex");
+    const t = await open("chat");
+    const id = await neverAttached(t);
+    const runs = await next(t, id, "comment");
+    const continued = runs[2];
+    expect(continued?.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: id });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(continued!.status, continued!.error ?? "continued").toBe("succeeded");
+    expect(continued!.nativeSessionId).toBe(t.first.nativeSessionId);
+  }, 60_000);
   realProcessIt.each(["system", "task Retry", "run Retry", "comment", "/new"])("unsettled predecessor, then %s", async carrier => {
     const t = await open("chat");
     t.edits.beforeResume = async execution => {
