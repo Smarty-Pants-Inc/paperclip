@@ -83,7 +83,7 @@ import { applyConcurrentWorkspaceNoteToContext, executeParallelTaskAndEnvironmen
 import { reconcileMuseNativeTerminalRun } from "./native-runtime/muse-terminal-reconciliation.js";
 import { prepareHeartbeatWorkspace, RetryWorkspaceRefused } from "./heartbeat/workspace-preparation.js";
 import { handBackFailedReattachPreparation, handBackFailedResumePreparation, nativeRecoveryClaimRelinquished, ownNativeExecutionLeaseLapsed, releaseLapsedNativeRestartClaim, REATTACH_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_MAX_HAND_BACKS, RESUME_PREPARATION_RETIREMENT_BOUND_MS, RESUME_PREPARATION_RETRY_MS, dueHandedBackResumeAfterRetirement } from "./native-runtime/native-execution-lease.js";
-import { executeHeartbeatRuntime, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
+import { executeHeartbeatRuntime, type NativeSessionBackendFactory, NativeSessionResumeScheduledError, NativeWorkspaceFinalizeScheduledError } from "./heartbeat/runtime-execution.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
 import { startOverdueWorkspaceRecovery } from "./workspace-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "./workspace-restore-recovery-state.js";
@@ -459,8 +459,6 @@ import { nativeChatWorkspaceCwd } from "./native-runtime/native-chat-workspace.j
 import {
   configuredEnvironmentProjection,
   configuredSecretEnvironment,
-  type NativeExecutionInput,
-  type NativeSessionBackend,
 } from "../vendor/paperclip-runner/index.js";
 
 import { getRunLogStore, isRunLogStoreType } from "./run-log-store.js";
@@ -903,11 +901,7 @@ export interface HeartbeatServiceOptions {
    * the seam here exercises the production reaper, claim, execution, package
    * session loop, persistence port, and finalizer without spawning a provider.
    */
-  nativeSessionBackendFactory?: (
-    execution: NativeExecutionInput,
-    /** runnerEnvironment: the environment the Runner of this execution is launched with (read at launch). */
-    context?: { recoveryPurpose: "execution" | "stop_cleanup"; runnerEnvironment?: () => Readonly<Record<string, string>> },
-  ) => NativeSessionBackend;
+  nativeSessionBackendFactory?: NativeSessionBackendFactory;
   /** Test seam for observing the native-session shutdown boundary before lease destruction. */
   closeWarmNativeSessionsForRun?: (input: {
     runId: string;

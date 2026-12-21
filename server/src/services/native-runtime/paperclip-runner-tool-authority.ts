@@ -13,6 +13,8 @@ import {
   assertTaskReassignmentStorageCompatible,
 } from "../task-assignee-storage-compatibility.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
+import type { NativeSessionHandoffLoader } from "./native-session-handoff.js";
+import { PREVIOUS_SESSION_DEFINITION, READ_PREVIOUS_SESSION, readPreviousSession } from "./previous-session-tool.js";
 import { SEARCH_TRACES, callSearchTraces, traceSearchDefinition } from "./trace-search-tool.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
@@ -264,7 +266,7 @@ const RECOVERABLE_READ_OPERATIONS = new Set([
   ...SKILL_LIBRARY_SCHEMAS.keys(),
   ...Object.keys(TASK_ATTACHMENT_SCHEMAS),
   READ_CURRENT_WAKE_COMMENTS_TOOL_NAME, LIST_CHAT_ATTACHMENTS_TOOL_NAME, READ_CHAT_ATTACHMENT_TOOL_NAME,
-  READ_TOOL_RESULT, "connections_search", SEARCH_TRACES,
+  READ_TOOL_RESULT, "connections_search", SEARCH_TRACES, READ_PREVIOUS_SESSION,
 ]);
 // Writes whose effect and idempotency receipt commit in one transaction, with
 // no outside effect before commit, and whose effect is compare-and-swap on the
@@ -579,6 +581,16 @@ export class PaperclipRunnerToolAuthority {
     }); } catch (error) { if (!(await delivered()).length) throw error; }
   }
 
+  #hasPreviousSession = false;
+
+  /** Only a fresh open takes a handoff. A named but unreadable session still has a scoped refusal. */
+  async prepareFreshSessionTools(handoff: NativeSessionHandoffLoader) {
+    if (!await handoff.hasPreviousSession?.()) return false;
+    this.#hasPreviousSession = true;
+    if (this.binding.assignedMcpTools?.prepareDirectTools) await this.prepareDirectTools();
+    return true;
+  }
+
   /** Reserve the exact first-party and discovery definitions before any catalog reads. */
   async prepareDirectTools() {
     if (this.binding.firstPartyOnly || this.binding.museRuntime || this.binding.nativeReview || this.binding.workMode === "skill_test") return;
@@ -678,6 +690,7 @@ export class PaperclipRunnerToolAuthority {
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
     const traceSearchTool = traceSearchDefinition(this.binding.companyId);
     if (traceSearchTool) definitions.push(traceSearchTool);
+    if (this.#hasPreviousSession) definitions.push(PREVIOUS_SESSION_DEFINITION);
     if (this.#proposePullRequestAdvertised(workMode)) definitions.push(PROPOSE_PULL_REQUEST_DEFINITION);
     definitions.push(READ_CURRENT_WAKE_COMMENTS_TOOL_DEFINITION);
     definitions.push(LIST_CHAT_ATTACHMENTS_TOOL_DEFINITION);
@@ -1095,6 +1108,11 @@ export class PaperclipRunnerToolAuthority {
     if (call.tool === DOWNLOAD_ARTIFACT) return this.#downloadArtifact(call.arguments);
     if (call.tool === GENERATE_IMAGE) return this.#generateImage(call.callId, call.arguments);
     if (call.tool === SEARCH_TRACES) return this.#searchTraces(call.arguments);
+    if (call.tool === READ_PREVIOUS_SESSION) {
+      if (!this.definitions().some(tool => tool.name === call.tool)) throw forbidden("Tool is not available to this run");
+      return readPreviousSession(this.db, this.binding, call.arguments, async () =>
+        this.#privacyActor((await this.#boundContext({ tool: READ_PREVIOUS_SESSION })).run));
+    }
     if (call.tool === PROPOSE_PULL_REQUEST) return this.#proposePullRequest(call.callId, call.arguments);
     if (call.tool === READ_TOOL_RESULT) {
       await this.#boundContext({ tool: call.tool });

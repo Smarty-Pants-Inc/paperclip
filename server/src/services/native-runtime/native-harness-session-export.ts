@@ -210,7 +210,7 @@ const readOnly = <T>(db: Db, action: (tx: Db) => Promise<T>) => db.transaction(a
   return action(tx as unknown as Db);
 }, { accessMode: "read only" });
 
-async function selectBinding(db: Db, company: string, row: NativeHarnessSessionExportRequestRow) {
+async function selectBinding(db: Db, company: string, row: Pick<NativeHarnessSessionExportRequestRow, "backupId" | "scopeDigest" | "manifestSha256">) {
   return readOnly(db, async tx => {
     // The exact tuple first, then the status, so "not found" and "wrong status" stay distinct.
     const [backup] = await tx.select().from(nativeHarnessBackups).where(and(
@@ -311,12 +311,12 @@ function writeTo(handle: FileHandle) {
   return new Writable({ write(chunk: Buffer, _encoding, callback) { handle.write(chunk).then(() => callback(), callback); } });
 }
 
-async function readHeld(handle: FileHandle, ref: NativeHarnessObjectReference, sink: Writable, decipher: Transform, signal: AbortSignal) {
+async function readCiphertext(source: Readable, ref: NativeHarnessObjectReference, sink: Writable, decipher: Transform, signal: AbortSignal) {
   const ciphertext = createHash("sha256"); let ciphertextBytes = 0;
   const observed = new Transform({ transform(chunk: Buffer, _encoding, callback) {
     ciphertext.update(chunk); ciphertextBytes += chunk.length; callback(null, chunk);
   } });
-  await pipeline(readFrom(handle), observed, decipher, sink, { signal });
+  await pipeline(source, observed, decipher, sink, { signal });
   if (ciphertextBytes !== ref.byteSize || ciphertext.digest("hex") !== ref.sha256) refuse("export_scratch_changed");
 }
 
@@ -444,41 +444,26 @@ async function unlinkOwn(path: string) {
  * Verify and stage one row. On success the staged plaintext session file is
  * in `staging`; on any failure nothing of this row remains there.
  */
-async function stageRow(input: {
-  db: Db; read: (pin: { companyId: string; objectKey: string; versionId: string }) => PinnedRead;
-  cipher: { decrypt(material: never): string }; company: string; row: NativeHarnessSessionExportRequestRow;
-  rowStatuses: readonly RowStatus[]; staging: string; signal: AbortSignal; idleMs: number; maxMs: number;
-}): Promise<Staged> {
-  const { row, staging, signal } = input;
-  const selected = await selectBinding(input.db, input.company, row);
-  if (!selected) return refuse("export_row_not_found");
-  if (!(input.rowStatuses as readonly string[]).includes(selected.backup.status)) return refuse("export_row_status_invalid");
-  const binding = bindingOf(selected);
-  if (!binding) return refuse("export_run_missing");
-  if (binding.agentId !== row.agent) return refuse("export_session_mapping_conflict");
-  const ref = reference(selected.backup);
-  if (ref.byteSize !== row.objectBytes) return refuse("export_object_pin_mismatch");
+async function verifiedMember(input: {
+  ref: NativeHarnessObjectReference; cipher: { decrypt(material: never): string }; binding: Binding; signal: AbortSignal;
+  expectedProvider: string; source: () => Promise<Readable>; checkHeld?: () => Promise<void>;
+  project: (body: Readable, observer: Transform) => Promise<void>;
+}) {
+  const { ref, binding, signal } = input;
   let wrapped: NativeHarnessObjectKeyRecord;
   try { wrapped = unwrapNativeHarnessObjectKey(ref, input.cipher); }
   catch (error) {
     return refuse(error instanceof Error && error.message === "native_harness_storage_binding_mismatch"
       ? "export_binding_mismatch" : "export_key_unwrap_failed");
   }
-  const encrypted = join(staging, `${row.backupId}.pchn`), staged = join(staging, `${row.backupId}.jsonl`);
   let key: Buffer | undefined;
-  let handle: FileHandle | undefined;
-  let keep = false;
   try {
     key = typeof wrapped.key === "string" ? Buffer.from(wrapped.key, "base64") : Buffer.alloc(0);
     wrapped.key = "";
     if (key.length !== 32) return refuse("export_key_invalid");
-    await receivePinned(input.read({ companyId: ref.companyId, objectKey: ref.objectKey, versionId: row.objectVersionId }),
-      ref, row.objectVersionId, encrypted, { signal, idleMs: input.idleMs, maxMs: input.maxMs });
-    handle = await open(encrypted, constants.O_RDONLY | constants.O_NOFOLLOW);
-    const held = await handle.stat();
     // Pass 1: authenticate every byte and the recorded plaintext size and digest; keep nothing.
     const plain = createHash("sha256"); let plainBytes = 0;
-    await readHeld(handle, ref, new Writable({ write(_chunk, _encoding, callback) { callback(); } }),
+    await readCiphertext(await input.source(), ref, new Writable({ write(_chunk, _encoding, callback) { callback(); } }),
       decipherStage(createNativeHarnessObjectDecipher(ref, wrapped, key), bytes => { plain.update(bytes); plainBytes += bytes.length; }), signal);
     assertNativeHarnessPlaintext({ sha256: plain.digest("hex"), byteSize: plainBytes }, wrapped);
     // Pass 2: the same, unchanged ciphertext again; project only the manifest (in memory) and the parent session.
@@ -504,11 +489,7 @@ async function stageRow(input: {
         } else if (member && name === member) {
           if (session) refuse("export_archive_invalid");
           const observer = sessionObserver();
-          const file = await open(staged, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-          try {
-            await pipeline(body, observer.transform, writeTo(file), { signal });
-            await file.sync();
-          } finally { await file.close(); }
+          await input.project(body, observer.transform);
           session = observer.result();
         } else {
           if (!member && PI_SESSION_MEMBER.test(name)) refuse("export_archive_order_unexpected");
@@ -516,10 +497,9 @@ async function stageRow(input: {
         }
       })().then(() => next(), error => extract.destroy(error as Error));
     });
-    await readHeld(handle, ref, extract as unknown as Writable, decipherStage(createNativeHarnessObjectDecipher(ref, wrapped, key),
+    await readCiphertext(await input.source(), ref, extract as unknown as Writable, decipherStage(createNativeHarnessObjectDecipher(ref, wrapped, key),
       bytes => { again.update(bytes); againBytes += bytes.length; }), signal);
-    const after = await handle.stat();
-    if (after.ino !== held.ino || after.size !== held.size || after.mtimeMs !== held.mtimeMs) refuse("export_scratch_changed");
+    await input.checkHeld?.();
     assertNativeHarnessPlaintext({ sha256: again.digest("hex"), byteSize: againBytes }, wrapped);
     guard.finish();
     const found = manifest as Manifest | null, projected = session as ReturnType<ReturnType<typeof sessionObserver>["result"]> | null;
@@ -534,7 +514,130 @@ async function stageRow(input: {
     }
     if (binding.nativeIssueId !== binding.issueId || binding.nativeSessionId !== found.normalizedSessionId
       || binding.runnerInstanceId !== found.runnerInstanceId) return refuse("export_run_binding_mismatch");
-    if (sessionId !== row.sessionId) return refuse("export_session_mapping_conflict");
+    if (sessionId !== input.expectedProvider) return refuse("export_session_mapping_conflict");
+    return { projected, sessionId };
+  } finally { key?.fill(0); }
+}
+
+/** Replay a storage object without staging anything on disk. The first pass authenticates
+ * the entire archive. Check each fixed-size ciphertext block against that pass BEFORE
+ * releasing it to the second decipher, even if storage changes between GETs. */
+function storageReplay(storage: StorageService, ref: NativeHarnessObjectReference, signal: AbortSignal) {
+  const hashes: string[] = [];
+  let verified = false;
+  async function* blocks() {
+    const object = await storage.getObject(ref.companyId, ref.objectKey, { signal })
+      .catch(() => refuse("export_storage_unavailable"));
+    const size = 256 * 1024;
+    let block = Buffer.allocUnsafe(size), used = 0, total = 0, index = 0;
+    const checked = (bytes: Buffer) => {
+      const digest = createHash("sha256").update(bytes).digest("hex");
+      if (!verified) hashes.push(digest);
+      else if (hashes[index++] !== digest) refuse("export_scratch_changed");
+      return bytes;
+    };
+    try {
+      for await (const chunk of object.stream) {
+        signal.throwIfAborted();
+        total += chunk.length;
+        if (total > ref.byteSize) refuse("export_scratch_changed");
+        for (let start = 0; start < chunk.length;) {
+          const count = Math.min(size - used, chunk.length - start);
+          block.set(chunk.subarray(start, start + count), used);
+          start += count;
+          used += count;
+          if (used === size) {
+            yield checked(block);
+            block = Buffer.allocUnsafe(size);
+            used = 0;
+          }
+        }
+      }
+      if (used) yield checked(block.subarray(0, used));
+      verified = true;
+    } catch (error) {
+      if (error instanceof NativeHarnessSessionExportError) throw error;
+      return refuse("export_storage_unavailable");
+    } finally { object.stream.destroy(); }
+  }
+  return async () => Readable.from(blocks(), { objectMode: false });
+}
+
+/** Read just the authenticated parent Pi history. No export, restore or scratch files. */
+export async function verifiedPiSession(input: {
+  db: Db; storage: StorageService; cipher: { decrypt(material: never): string }; signal: AbortSignal;
+  backup: typeof nativeHarnessBackups.$inferSelect; agentId: string; expectedProvider: string;
+}) {
+  const { backup } = input;
+  const pin = { backupId: backup.id, scopeDigest: backup.scopeDigest, manifestSha256: backup.manifestSha256 };
+  const load = async () => {
+    const selected = await selectBinding(input.db, backup.companyId, pin);
+    const binding = selected && bindingOf(selected);
+    if (!binding || binding.runId !== backup.runId || binding.issueId !== backup.issueId || binding.agentId !== input.agentId
+      || !binding.runnerInstanceId || (binding.status !== "current" && binding.status !== "superseded")) {
+      return refuse("export_run_binding_mismatch");
+    }
+    return binding;
+  };
+  const binding = await load();
+  const ref = (() => {
+    try { return reference(backup); }
+    catch { return refuse("export_reference_invalid"); }
+  })();
+  if (binding.reference !== JSON.stringify(backup.reference)) return refuse("export_binding_mismatch");
+  const parts: Buffer[] = [];
+  await verifiedMember({ ...input, binding, ref, source: storageReplay(input.storage, ref, input.signal),
+    project: (body, observer) => pipeline(body, observer, new Writable({
+      write(bytes, _encoding, done) { parts.push(Buffer.from(bytes)); done(); },
+    }), { signal: input.signal }) }).catch(error => {
+      if (input.signal.aborted) return refuse("export_deadline");
+      return refuse(rowCode(error));
+    });
+  if (JSON.stringify(binding) !== JSON.stringify(await load())) return refuse("export_binding_mismatch");
+  return Buffer.concat(parts);
+}
+
+async function stageRow(input: {
+  db: Db; read: (pin: { companyId: string; objectKey: string; versionId: string }) => PinnedRead;
+  cipher: { decrypt(material: never): string }; company: string; row: NativeHarnessSessionExportRequestRow;
+  rowStatuses: readonly RowStatus[]; staging: string; signal: AbortSignal; idleMs: number; maxMs: number;
+}): Promise<Staged> {
+  const { row, staging, signal } = input;
+  const selected = await selectBinding(input.db, input.company, row);
+  if (!selected) return refuse("export_row_not_found");
+  if (!(input.rowStatuses as readonly string[]).includes(selected.backup.status)) return refuse("export_row_status_invalid");
+  const binding = bindingOf(selected);
+  if (!binding) return refuse("export_run_missing");
+  if (binding.agentId !== row.agent) return refuse("export_session_mapping_conflict");
+  const ref = reference(selected.backup);
+  if (ref.byteSize !== row.objectBytes) return refuse("export_object_pin_mismatch");
+  const encrypted = join(staging, `${row.backupId}.pchn`), staged = join(staging, `${row.backupId}.jsonl`);
+  let handle: FileHandle | undefined;
+  let keep = false;
+  try {
+    let held: Awaited<ReturnType<FileHandle["stat"]>>;
+    const { projected, sessionId } = await verifiedMember({ ...input, ref, binding, expectedProvider: row.sessionId,
+      async source() {
+        if (!handle) {
+          await receivePinned(input.read({ companyId: ref.companyId, objectKey: ref.objectKey, versionId: row.objectVersionId }),
+            ref, row.objectVersionId, encrypted, { signal, idleMs: input.idleMs, maxMs: input.maxMs });
+          handle = await open(encrypted, constants.O_RDONLY | constants.O_NOFOLLOW);
+          held = await handle.stat();
+        }
+        return readFrom(handle);
+      },
+      async checkHeld() {
+        const after = await handle!.stat();
+        if (after.ino !== held.ino || after.size !== held.size || after.mtimeMs !== held.mtimeMs) refuse("export_scratch_changed");
+      },
+      async project(body, observer) {
+        const file = await open(staged, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        try {
+          await pipeline(body, observer, writeTo(file), { signal });
+          await file.sync();
+        } finally { await file.close(); }
+      },
+    });
     keep = true;
     return { row, rowStatus: selected.backup.status as RowStatus, binding, staged, agent: binding.agentId, sessionId,
       bytes: projected.bytes, sha256: projected.sha256, lastEntryAt: await lastEntryAt(staged, projected.last), entries: projected.entries };
@@ -542,7 +645,6 @@ async function stageRow(input: {
     if (signal.aborted && !(error instanceof NativeHarnessSessionExportError && error.code !== "export_failed")) return refuse("export_stopped");
     throw error;
   } finally {
-    key?.fill(0);
     await handle?.close();
     await unlinkOwn(encrypted);
     if (!keep) await unlinkOwn(staged);
