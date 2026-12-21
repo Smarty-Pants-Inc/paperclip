@@ -36,6 +36,7 @@ import { loadConfig } from "../../config.js";
 import { HttpError } from "../../errors.js";
 import { voiceSessionStore, type VoiceTransaction } from "../voice/voice-session-store.js";
 import { issueService } from "../issues.js";
+import { logger } from "../../middleware/logger.js";
 import { readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
 import { boundExternalChatProvider } from "./external-chat-provider.js";
 import { resolveExternalChatQuestionResponse } from "./external-chat-question-response.js";
@@ -2223,6 +2224,32 @@ async function deleteStorageObjectWithin(
   }
 }
 
+async function storageObjectReferenceExists(
+  db: Db,
+  companyId: string,
+  objectKey: string,
+): Promise<boolean> {
+  const [attachment] = await db
+    .select({ id: issueAttachments.id })
+    .from(issueAttachments)
+    .innerJoin(assets, eq(assets.id, issueAttachments.assetId))
+    .where(
+      and(
+        eq(issueAttachments.companyId, companyId),
+        eq(assets.companyId, companyId),
+        eq(assets.objectKey, objectKey),
+      ),
+    )
+    .limit(1);
+  if (attachment) return true;
+  const [asset] = await db
+    .select({ id: assets.id })
+    .from(assets)
+    .where(and(eq(assets.companyId, companyId), eq(assets.objectKey, objectKey)))
+    .limit(1);
+  return Boolean(asset);
+}
+
 async function putStorageObjectWithin(
   storage: StorageService,
   input: Parameters<StorageService["putFile"]>[0],
@@ -2315,6 +2342,7 @@ export async function prepareReusedChatAttachment(input: {
     },
     storageTimeoutMs,
   );
+  let attachmentCommitted = false;
   try {
     if (
       stored.byteSize !== body.length ||
@@ -2334,6 +2362,7 @@ export async function prepareReusedChatAttachment(input: {
       createdByAgentId: input.binding.agentId,
       createdByRunId: input.binding.runId,
     });
+    attachmentCommitted = true;
     if (
       !attachment.artifactWorkProductId ||
       attachment.originatingRunId !== input.binding.runId
@@ -2425,12 +2454,51 @@ export async function prepareReusedChatAttachment(input: {
       },
     };
   } catch (error) {
-    await deleteStorageObjectWithin(
-      storage,
-      input.binding.companyId,
-      stored.objectKey,
-      storageTimeoutMs,
-    );
+    let keepReason:
+      | "attachment_committed"
+      | "object_referenced"
+      | "reference_check_failed"
+      | null = null;
+    let referenceCheckError: unknown = null;
+    if (attachmentCommitted) {
+      keepReason = "attachment_committed";
+    } else {
+      try {
+        if (
+          await storageObjectReferenceExists(
+            input.db,
+            input.binding.companyId,
+            stored.objectKey,
+          )
+        ) {
+          keepReason = "object_referenced";
+        }
+      } catch (lookupError) {
+        referenceCheckError = lookupError;
+        keepReason = "reference_check_failed";
+      }
+    }
+    if (keepReason) {
+      logger.warn(
+        {
+          companyId: input.binding.companyId,
+          issueId: input.binding.issueId,
+          runId: input.binding.runId,
+          objectKey: stored.objectKey,
+          reason: keepReason,
+          err: error,
+          ...(referenceCheckError ? { referenceCheckError } : {}),
+        },
+        "Kept stored chat attachment object after failure because it may be referenced",
+      );
+    } else {
+      await deleteStorageObjectWithin(
+        storage,
+        input.binding.companyId,
+        stored.objectKey,
+        storageTimeoutMs,
+      );
+    }
     throw error;
   }
 }
