@@ -463,6 +463,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       // Global row-lock order: issues -> native_run_finalizations -> heartbeat_runs.
       // Take the source issue row before any run lock so a concurrent writer that
       // already holds the issue and wants the run cannot form a lock cycle.
+      // Fork: take the issue row lock before run rows (order issues -> native_run_finalizations -> heartbeat_runs).
       await tx.select({ id: issues.id }).from(issues)
         .where(and(eq(issues.id, input.sourceIssue.id), eq(issues.companyId, companyId)))
         .for("update");

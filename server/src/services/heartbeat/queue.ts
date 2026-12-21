@@ -2364,6 +2364,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ? await db
             .transaction(async (tx) => {
               // Global row-lock order: take the issue row before the run lock.
+              // Fork: take the issue row lock before run rows (order issues -> native_run_finalizations -> heartbeat_runs).
               if (issueId) await tx.select({ id: issues.id }).from(issues)
                 .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
                 .for("update");
@@ -2912,6 +2913,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Global row-lock order: take the bound issue row first, then the coordinator
       // and the run. The binding read below is lock-free; the issue lock is the
       // first row lock in this transaction.
+      // Fork: take the issue row lock before run rows (order issues -> native_run_finalizations -> heartbeat_runs).
       const issueBinding = owned
         ? {
             companyId: owned.companyId,

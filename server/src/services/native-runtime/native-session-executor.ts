@@ -7197,6 +7197,7 @@ async function verifyWarmTransitionRestart(input: {
   let finalAuthorityCheck: (() => boolean) | undefined;
   const verified = await input.db.transaction(async (tx) => {
     // Global row-lock order: issues -> native_run_finalizations -> heartbeat_runs.
+    // Fork: take the issue row lock before run rows (order issues -> native_run_finalizations -> heartbeat_runs).
     const issue = await tx
       .select()
       .from(issues)

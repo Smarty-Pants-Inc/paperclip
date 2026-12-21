@@ -1889,6 +1889,7 @@ export async function listAuthorizedChatAttachments(input: {
 }): Promise<ListedChatAttachmentPage> {
   return input.db.transaction(async (tx) => {
     // Global row-lock order: take the issue row before the run row.
+    // Fork: take the issue row lock before run rows (order issues -> native_run_finalizations -> heartbeat_runs).
     await tx.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.id, input.binding.issueId), eq(issues.companyId, input.binding.companyId)))
       .for("update");
