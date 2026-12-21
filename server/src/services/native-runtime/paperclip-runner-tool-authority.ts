@@ -127,7 +127,7 @@ import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../..
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
-import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { acquireRunnerApiResponseOptionalSlot, acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
@@ -2412,7 +2412,7 @@ export class PaperclipRunnerToolAuthority {
     let storageAttempted = false;
     return {
       reserveResponseCapture: async (wait) => {
-        const reservation = await this.#reserveApiResponseCapture(wait);
+        const reservation = await this.#reserveApiResponseCapture(wait, source === "runner.tool_result");
         reservationId = reservation.id;
         return (completedBytes, cleaned) => reservation.settle(completedBytes, cleaned, storageAttempted);
       },
@@ -2464,11 +2464,13 @@ export class PaperclipRunnerToolAuthority {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${this.binding.companyId}`}, 0))`);
   }
 
-  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait) {
+  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, optional = false) {
     let waited = false;
     const release = wait
       ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal, () => { waited = true; })
-      : acquireRunnerApiResponseSlot(this.binding.companyId);
+      : optional
+        ? acquireRunnerApiResponseOptionalSlot(this.binding.companyId)
+        : acquireRunnerApiResponseSlot(this.binding.companyId);
     let id: string | undefined;
     let cleanupFailing = false;
     try {

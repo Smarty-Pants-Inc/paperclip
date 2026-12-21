@@ -5693,36 +5693,6 @@ describe("DurablePrpControlPlane", () => {
     } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("carries the server's result body acknowledgement on semantic_tool.result", async () => {
-    const root = mkdtempSync(resolve(tmpdir(), "paperclip-result-store-ack-"));
-    const acknowledgement = { sha256: "a".repeat(64), bytes: 20_000, artifactId: "asset-1" };
-    const handler = vi.fn(async () => ({
-      result: { content: "x".repeat(20_000) },
-      resultStoreAcknowledgement: acknowledgement,
-    }));
-    const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
-      expectedRunnerVersion, expectedRunnerDigest, onSemanticToolInput: handler });
-    try {
-      await core.start();
-      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
-      sendSecure(client, semanticInputEvent());
-      let command: Record<string, unknown> | undefined;
-      for (let attempt = 0; attempt < 4 && !command; attempt++) {
-        const frame = await receiveSecure(client);
-        const payload = frame?.payload as Record<string, unknown> | undefined;
-        if (payload?.type === "semantic_tool.result") command = payload;
-      }
-      expect(command).toMatchObject({ payload: { resultStoreAcknowledgement: acknowledgement } });
-      sendSecure(client, { protocol: "paperclip.runner", version: 1, kind: "command_result", payload: {
-        commandId: command!.commandId, controllerSeq: command!.controllerSeq,
-        commandType: "semantic_tool.result", status: "completed",
-        result: { status: "delivered", callId: "call-1" },
-      } });
-      await vi.waitFor(() => expect(core.semanticToolResultsSettled()).toBe(true));
-      client.socket.destroy();
-    } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
-  });
-
   it("reports an oversized semantic result without exposing its content or redispatching", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-result-limit-"));
     const handler = vi.fn(async () => ({ result: { privateContent: "x".repeat(600_000) } }));

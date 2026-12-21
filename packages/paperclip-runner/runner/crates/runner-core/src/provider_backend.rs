@@ -2800,7 +2800,7 @@ impl CodexCommandExecutor {
             .clone()
             .ok_or_else(|| DurableRunnerError::invalid("provider startup state missing"))?;
         next.startup_attempt = None;
-        self.persist_state(&next)?;
+        self.persist_state(&mut next)?;
         self.state = Some(next);
         Ok(())
     }
@@ -2929,7 +2929,7 @@ impl CodexCommandExecutor {
             priority: EventPriority::P0,
             payload: json!({"code":"provider_startup_retired", "startup": attempt}),
         })?;
-        self.persist_state(&next)?;
+        self.persist_state(&mut next)?;
         self.state = Some(next);
         Ok(())
     }
@@ -3007,7 +3007,7 @@ impl CodexCommandExecutor {
             priority: EventPriority::P0,
             payload: json!({"code":"provider_startup_retired", "startup": attempt}),
         })?;
-        self.persist_state(&next)?;
+        self.persist_state(&mut next)?;
         self.state = Some(next);
         self.failed_startup_retired = true;
         Ok(true)
@@ -3640,33 +3640,42 @@ impl CodexCommandExecutor {
         admission
     }
 
-    fn save_state(&self) -> Result<(), DurableRunnerError> {
-        let state = self
+    fn save_state(&mut self) -> Result<(), DurableRunnerError> {
+        let mut state = self
             .state
-            .as_ref()
+            .take()
             .ok_or_else(|| DurableRunnerError::invalid("Codex provider state is unavailable"))?;
-        self.persist_state(state)?;
+        let result = self.persist_state(&mut state);
+        self.state = Some(state);
+        result?;
         self.unsaved_frame_state.set(false);
         Ok(())
     }
 
-    fn save_unsaved_frame_state(&self) -> Result<(), DurableRunnerError> {
+    fn save_unsaved_frame_state(&mut self) -> Result<(), DurableRunnerError> {
         if !self.unsaved_frame_state.get() {
             return Ok(());
         }
-        let state = self
+        let mut state = self
             .state
-            .as_ref()
+            .take()
             .ok_or_else(|| DurableRunnerError::invalid("Codex provider state is unavailable"))?;
-        let bytes = serialize_provider_state(state)?;
-        if fs::read(self.state_path()).is_ok_and(|saved| saved == bytes) {
-            self.unsaved_frame_state.set(false);
-            self.unsaved_acknowledgement.set(false);
-            return Ok(());
-        }
-        state.validate()?;
-        self.write_state_bytes(&bytes)?;
-        state.tool_bridge.prune_result_store();
+        let outcome = (|| {
+            let bytes = serialize_provider_state(&state)?;
+            if fs::read(self.state_path()).is_ok_and(|saved| saved == bytes) {
+                return Ok(());
+            }
+            state.validate()?;
+            self.write_state_bytes(&bytes)?;
+            if state.tool_bridge.prune_result_store() {
+                state.validate()?;
+                let compacted = serialize_provider_state(&state)?;
+                self.write_state_bytes(&compacted)?;
+            }
+            Ok(())
+        })();
+        self.state = Some(state);
+        outcome?;
         self.unsaved_frame_state.set(false);
         self.unsaved_acknowledgement.set(false);
         Ok(())
@@ -3678,15 +3687,17 @@ impl CodexCommandExecutor {
     /// which is what the runner's receipt journal can recognize after a crash.
     /// It also runs before every command except a tool result (whose own save
     /// precedes its reply) and when the executor stops.
-    fn save_acknowledged_events(&self) -> Result<(), DurableRunnerError> {
+    fn save_acknowledged_events(&mut self) -> Result<(), DurableRunnerError> {
         if !self.unsaved_acknowledgement.get() {
             return Ok(());
         }
-        let state = self
+        let mut state = self
             .state
-            .as_ref()
+            .take()
             .ok_or_else(|| DurableRunnerError::invalid("Codex provider state is unavailable"))?;
-        self.persist_state(state)
+        let result = self.persist_state(&mut state);
+        self.state = Some(state);
+        result
     }
 
     fn record_saved_trace_interpretations(&mut self) {
@@ -3721,13 +3732,22 @@ impl CodexCommandExecutor {
         Ok(())
     }
 
-    fn persist_state(&self, state: &CodexProviderState) -> Result<(), DurableRunnerError> {
+    fn persist_state(&self, state: &mut CodexProviderState) -> Result<(), DurableRunnerError> {
         state.validate()?;
         let bytes = serialize_provider_state(state)?;
         self.write_state_bytes(&bytes)?;
         // The saved state is now the only authority for which result bodies
         // are still needed; files it does not reference are released.
-        state.tool_bridge.prune_result_store();
+        if state.tool_bridge.prune_result_store() {
+            // Retiring a stale acknowledgement changes the durable state. Write
+            // that compacted state immediately after the files disappear so
+            // acknowledged entries cannot accumulate toward the state ceiling;
+            // a crash before this second write leaves only a stale entry whose
+            // file is gone, which the next prune retires again.
+            state.validate()?;
+            let compacted = serialize_provider_state(state)?;
+            self.write_state_bytes(&compacted)?;
+        }
         // Every saved state is the current one or its successor, so it
         // carries any queue an acknowledgement trimmed.
         self.unsaved_acknowledgement.set(false);
@@ -4358,7 +4378,7 @@ impl CodexCommandExecutor {
             || retained_provider
             || !expired_tool_calls.is_empty()
         {
-            self.persist_state(&next_state)?;
+            self.persist_state(&mut next_state)?;
         }
         self.state = Some(next_state);
         self.awaiting_new_run_attach = false;
@@ -4985,7 +5005,7 @@ impl CodexCommandExecutor {
             }),
         })?;
         // Record cause and pending identities before touching the provider.
-        self.persist_state(&next_state)?;
+        self.persist_state(&mut next_state)?;
         self.state = Some(next_state);
         self.ensure_provider()?
             .interrupt_turn(Some(reason))
@@ -5811,7 +5831,7 @@ impl CodexCommandExecutor {
         if was_completed {
             if result_store_acknowledged {
                 next_state.warn_if_unacknowledged_result_store_is_large()?;
-                self.persist_state(&next_state)?;
+                self.persist_state(&mut next_state)?;
                 self.state = Some(next_state);
             }
             return Ok(CommandExecution {
@@ -5842,7 +5862,7 @@ impl CodexCommandExecutor {
         }
         next_state.push_event(semantic_result_event(&identity, &result))?;
         next_state.warn_if_unacknowledged_result_store_is_large()?;
-        self.persist_state(&next_state)?;
+        self.persist_state(&mut next_state)?;
         self.state = Some(next_state);
         let diagnostics = undeliverable
             .map(|diagnostic| {
@@ -5919,7 +5939,7 @@ impl CodexCommandExecutor {
                 .map_err(|error| {
                     crate::local_runner::LocalRunnerError::invalid(error.to_string())
                 })?;
-                self.persist_state(&next).map_err(|error| {
+                self.persist_state(&mut next).map_err(|error| {
                     crate::local_runner::LocalRunnerError::invalid(error.to_string())
                 })?;
                 self.state = Some(next);
@@ -5947,7 +5967,7 @@ impl CodexCommandExecutor {
             {
                 next.lifecycle = "prepared".to_owned();
             }
-            self.persist_state(&next)?;
+            self.persist_state(&mut next)?;
             self.state = Some(next);
         }
         Ok(())
@@ -7134,7 +7154,7 @@ impl CommandExecutor for CodexCommandExecutor {
             let mut next_state = state.clone();
             next_state.pending_events.drain(..count);
             next_state.refill_pending_events();
-            self.persist_state(&next_state)?;
+            self.persist_state(&mut next_state)?;
             self.state = Some(next_state);
             return Ok(());
         }
@@ -8592,7 +8612,7 @@ done
         state.lifecycle = "prepared".to_owned();
         state.active_terminal_tool_rejected = true;
         let writer = CodexCommandExecutor::new(&directory);
-        writer.persist_state(&state).unwrap();
+        writer.persist_state(&mut state).unwrap();
         let mut executor = CodexCommandExecutor::new(&directory);
         executor.restore().unwrap();
         assert!(executor.provider.is_none());
@@ -8781,7 +8801,7 @@ done
                 working_now,
             });
             let writer = CodexCommandExecutor::new(&directory);
-            writer.persist_state(&stopped).unwrap();
+            writer.persist_state(&mut stopped).unwrap();
             let mut executor = CodexCommandExecutor::new(&directory);
             executor.restore().unwrap();
             executor
@@ -8789,7 +8809,7 @@ done
                 .expect("a stopped provider has nothing live");
         }
         let writer = CodexCommandExecutor::new(&directory);
-        writer.persist_state(&state).unwrap();
+        writer.persist_state(&mut state).unwrap();
         let mut executor = CodexCommandExecutor::new(&directory);
         executor.restore().unwrap();
         executor.attach_run(&json!({})).unwrap();
@@ -9565,7 +9585,7 @@ done
             uuid::Uuid::new_v4()
         ));
         let executor = CodexCommandExecutor::new(&directory);
-        executor.persist_state(&state).unwrap();
+        executor.persist_state(&mut state).unwrap();
         let bytes = fs::read(executor.state_path()).unwrap();
         let mut restored = CodexCommandExecutor::new(&directory);
         restored.load_state_without_provider().unwrap();
@@ -10390,7 +10410,7 @@ done
         bridge.settle_turn("provider_turn_terminated").unwrap();
         assert!(bridge.retained_result_bytes_for_test() > 0);
 
-        let state = CodexProviderState::new(
+        let mut state = CodexProviderState::new(
             CodexProviderConfig {
                 provider: "codex".to_owned(),
                 driver: "codex_app_server".to_owned(),
@@ -10414,7 +10434,7 @@ done
             bridge,
         );
         let writer = CodexCommandExecutor::new(&directory);
-        writer.persist_state(&state).unwrap();
+        writer.persist_state(&mut state).unwrap();
 
         let mut recovered = CodexCommandExecutor::new(&directory);
         recovered.restore().unwrap();

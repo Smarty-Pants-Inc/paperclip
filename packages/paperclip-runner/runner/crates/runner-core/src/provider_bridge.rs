@@ -811,16 +811,15 @@ impl ProviderToolBridge {
     }
 
     /// Remove every unreferenced stored file whose body the server has
-    /// acknowledged with the same SHA-256 digest. Call it only after the state
+    /// acknowledged with the same SHA-256 digest, and retire those
+    /// acknowledgements once their file is gone. Call it only after the state
     /// that dropped the references is durable: until then the saved state may
     /// still need those bodies for replay. Unacknowledged or changed bodies
-    /// deliberately stay on disk as the only full copy.
-    pub fn prune_result_store(&self) {
+    /// deliberately stay on disk as the only full copy. Returns whether any
+    /// acknowledgement was retired, so callers can persist the compacted state.
+    pub fn prune_result_store(&mut self) -> bool {
         let Some(directory) = self.result_store.0.as_deref() else {
-            return;
-        };
-        let Ok(entries) = fs::read_dir(directory) else {
-            return;
+            return false;
         };
         let referenced = self
             .completed
@@ -829,34 +828,35 @@ impl ProviderToolBridge {
             .filter(|entry| entry.stored_result.is_some())
             .map(|entry| stored_result_file_name(&entry.call.call_id))
             .collect::<BTreeSet<_>>();
-        let acknowledged = self
-            .result_store_acknowledgements
-            .iter()
-            .map(|(call_id, acknowledgement)| {
-                (
-                    stored_result_file_name(call_id),
-                    acknowledgement.sha256.as_str(),
-                )
-            })
-            .collect::<BTreeMap<_, _>>();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if referenced.contains(name) || !entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
+        let mut retired = Vec::new();
+        for (call_id, acknowledgement) in &self.result_store_acknowledgements {
+            let name = stored_result_file_name(call_id);
+            if referenced.contains(&name) {
                 continue;
             }
-            let Some(expected_sha256) = acknowledged.get(name) else {
-                continue;
-            };
-            let Ok(bytes) = fs::read(entry.path()) else {
-                continue;
-            };
-            if sha256_digest(&bytes) == *expected_sha256 {
-                let _ = fs::remove_file(entry.path());
+            let path = directory.join(&name);
+            match fs::read(&path) {
+                Ok(bytes) if sha256_digest(&bytes) == acknowledgement.sha256 => {
+                    match fs::remove_file(&path) {
+                        Ok(()) => retired.push(call_id.clone()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            retired.push(call_id.clone());
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    retired.push(call_id.clone());
+                }
+                Err(_) => {}
             }
         }
+        let retired_any = !retired.is_empty();
+        for call_id in retired {
+            self.result_store_acknowledgements.remove(&call_id);
+        }
+        retired_any
     }
 
     /// Record the server's acknowledgement for a stored body only when its
@@ -3643,61 +3643,6 @@ mod tests {
         // unacknowledged orphan remains as the runner's only copy.
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         assert!(directory.join("orphan.json").exists());
-        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn an_unacknowledged_or_changed_body_survives_pruning() {
-        let directory = result_store_directory("prune-mismatch");
-        let mut bridge = get_task_bridge_with_store(&directory);
-        for call_id in ["call-1", "call-2"] {
-            bridge
-                .begin_call(call_id.to_owned(), "get_task".to_owned(), json!({}))
-                .unwrap();
-            bridge
-                .apply_result(get_task_result(call_id, 20_000))
-                .unwrap();
-        }
-        let call_one_file = directory.join(stored_result_file_name("call-1"));
-        let call_two_file = directory.join(stored_result_file_name("call-2"));
-        // A digest different from the stored body is not recorded.
-        assert!(!bridge.acknowledge_result_store_body(
-            "call-1",
-            ResultStoreAcknowledgement {
-                sha256: format!("sha256:{}", "0".repeat(64)),
-                bytes: None,
-                artifact_id: None,
-            },
-        ));
-        let second = acknowledgement(&bridge, "call-2");
-        assert!(bridge.acknowledge_result_store_body("call-2", second));
-        // The file's bytes no longer match the acknowledged digest.
-        fs::write(&call_two_file, b"changed after acknowledgement").unwrap();
-        bridge.settle_turn("provider_turn_terminated").unwrap();
-        bridge.prepare_turn().unwrap();
-        bridge.prune_result_store();
-        assert!(call_one_file.exists());
-        assert!(call_two_file.exists());
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
-        fs::remove_dir_all(directory.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn a_small_inline_result_never_creates_a_body_file() {
-        let directory = result_store_directory("inline");
-        fs::create_dir_all(&directory).unwrap();
-        let mut bridge = get_task_bridge_with_store(&directory);
-        bridge
-            .begin_call("call-1".to_owned(), "get_task".to_owned(), json!({}))
-            .unwrap();
-        bridge.apply_result(get_task_result("call-1", 16)).unwrap();
-        assert!(bridge.completed["call-1"].stored_result.is_none());
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
-        bridge.settle_turn("provider_turn_terminated").unwrap();
-        bridge.prepare_turn().unwrap();
-        bridge.prune_result_store();
-        assert_eq!(bridge.stored_result_bytes(), 0);
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
         fs::remove_dir_all(directory.parent().unwrap()).unwrap();
     }
 

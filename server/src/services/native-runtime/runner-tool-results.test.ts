@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
-import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, persistRunnerResultBody, RUNNER_STORED_RESULT_MIN_BYTES, RUNNER_TOOL_RESULT_MAX_BYTES, runnerStoredResultBodyBytes } from "./runner-tool-results.js";
+import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 
 describe("assigned tool result capture", () => {
   it("leaves small governed results inline without storage admission", async () => {
@@ -93,43 +93,5 @@ describe("assigned tool result capture", () => {
     expect(error).toMatchObject({ message: "The completed app-tool result could not be saved." });
     expect(io.reserveResponseCapture).toHaveBeenCalledOnce();
     expect(io.saveResponse).toHaveBeenCalledTimes(stage === "reserve" ? 0 : 1);
-  });
-});
-
-describe("stored result body acknowledgement", () => {
-  it("keeps small inline results out of the result store", async () => {
-    const io = { reserveResponseCapture: vi.fn(), saveResponse: vi.fn() };
-    expect(await persistRunnerResultBody({ content: "x".repeat(16) }, io)).toBeUndefined();
-    expect(io.reserveResponseCapture).not.toHaveBeenCalled();
-    expect(io.saveResponse).not.toHaveBeenCalled();
-  });
-
-  it("saves the exact canonical body the runner stores and acknowledges its sha256", async () => {
-    const result = { z: 1, content: "x".repeat(RUNNER_STORED_RESULT_MIN_BYTES), a: { y: true, x: null } };
-    const settle = vi.fn(async () => undefined);
-    const saveResponse = vi.fn(async (bytes: Buffer) => ({ artifactId: "asset-1", byteSize: bytes.length }));
-    const acknowledgement = await persistRunnerResultBody(result, {
-      reserveResponseCapture: async () => settle,
-      saveResponse,
-    });
-    const expected = runnerStoredResultBodyBytes(result)!;
-    expect(expected.toString("utf8")).toBe('{"a":{"x":null,"y":true},"content":"' + "x".repeat(RUNNER_STORED_RESULT_MIN_BYTES) + '","z":1}');
-    expect(saveResponse).toHaveBeenCalledExactlyOnceWith(expected, "application/json", { retain: true });
-    expect(acknowledgement).toEqual({
-      artifactId: "asset-1",
-      bytes: expected.length,
-      sha256: (await import("node:crypto")).createHash("sha256").update(expected).digest("hex"),
-    });
-    expect(settle).toHaveBeenCalledExactlyOnceWith(expected.length, true);
-  });
-
-  it("returns no acknowledgement when storage fails so the runner keeps its copy", async () => {
-    const settle = vi.fn(async () => undefined);
-    const acknowledgement = await persistRunnerResultBody({ content: "x".repeat(2_000) }, {
-      reserveResponseCapture: async () => settle,
-      saveResponse: async () => { throw new Error("storage unavailable"); },
-    });
-    expect(acknowledgement).toBeUndefined();
-    expect(settle).toHaveBeenCalledExactlyOnceWith(undefined, true);
   });
 });
