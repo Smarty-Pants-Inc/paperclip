@@ -463,13 +463,29 @@ describe("company portability routes", () => {
       1,
       companyId,
       exportRequest,
-      { allowExternalInstructions: false },
+      {
+        allowExternalInstructions: false,
+        requester: {
+          actorType: "agent",
+          actorId: ceoAgentId,
+          agentId: ceoAgentId,
+          runId: "run-1",
+        },
+      },
     );
     expect(mockCompanyPortabilityService.exportBundle).toHaveBeenNthCalledWith(
       2,
       companyId,
       exportRequest,
-      { allowExternalInstructions: false },
+      {
+        allowExternalInstructions: false,
+        requester: {
+          actorType: "agent",
+          actorId: ceoAgentId,
+          agentId: ceoAgentId,
+          runId: "run-1",
+        },
+      },
     );
   });
 
@@ -560,7 +576,15 @@ describe("company portability routes", () => {
     expect(mockCompanyPortabilityService.exportBundle).toHaveBeenCalledWith(
       companyId,
       exportRequest,
-      { allowExternalInstructions: true },
+      {
+        allowExternalInstructions: true,
+        requester: {
+          actorType: "user",
+          actorId: "instance-admin",
+          agentId: null,
+          runId: null,
+        },
+      },
     );
   });
 
@@ -609,7 +633,15 @@ describe("company portability routes", () => {
     expect(mockCompanyPortabilityService.exportBundle).toHaveBeenCalledWith(
       companyId,
       selectedAgentRequest,
-      { allowExternalInstructions: false },
+      {
+        allowExternalInstructions: false,
+        requester: {
+          actorType: "user",
+          actorId: "company-admin",
+          agentId: null,
+          runId: null,
+        },
+      },
     );
   });
 
@@ -648,7 +680,15 @@ describe("company portability routes", () => {
     expect(mockCompanyPortabilityService.exportBundle).toHaveBeenCalledWith(
       companyId,
       companyOnlyRequest,
-      { allowExternalInstructions: false },
+      {
+        allowExternalInstructions: false,
+        requester: {
+          actorType: "user",
+          actorId: "company-admin",
+          agentId: null,
+          runId: null,
+        },
+      },
     );
   });
 

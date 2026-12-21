@@ -1,5 +1,5 @@
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
-import { SYSTEM_READER } from "./source-trust.js";
+import { buildSourceTrustReader, REDACT_READER, type SourceTrustActor } from "./source-trust.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -3929,7 +3929,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
   async function exportBundle(
     companyId: string,
     input: CompanyPortabilityExport,
-    options: { preview?: boolean; allowExternalInstructions?: boolean } = {},
+    options: { preview?: boolean; allowExternalInstructions?: boolean; requester?: SourceTrustActor } = {},
   ): Promise<CompanyPortabilityExportResult> {
     const include = normalizeInclude({
       ...input.include,
@@ -4457,8 +4457,20 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         selectedIssueRows,
         EXPORT_ISSUE_READ_CONCURRENCY,
         async (issue) => {
+          const trustReader = options.requester
+            ? await buildSourceTrustReader({
+                db,
+                issue: {
+                  id: issue.id,
+                  companyId: issue.companyId,
+                  projectId: issue.projectId ?? null,
+                  executionPolicy: (issue as { executionPolicy?: unknown }).executionPolicy,
+                },
+                actor: options.requester,
+              })
+            : REDACT_READER;
           const [comments, relationSummaries, issueDocumentRows, workProductRows, attachmentRows] = await Promise.all([
-            issuesSvc.listComments(issue.id, { order: "asc" }, SYSTEM_READER),
+            issuesSvc.listComments(issue.id, { order: "asc" }, trustReader),
             issuesSvc.getRelationSummaries(issue.id),
             documentsSvc.listIssueDocuments(issue.id, { includeSystem: true }),
             workProductsSvc.listForIssue(issue.id),
@@ -4883,7 +4895,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
   async function previewExport(
     companyId: string,
     input: CompanyPortabilityExport,
-    options: { allowExternalInstructions?: boolean } = {},
+    options: { allowExternalInstructions?: boolean; requester?: SourceTrustActor } = {},
   ): Promise<CompanyPortabilityExportPreviewResult> {
     const previewInput: CompanyPortabilityExport = {
       ...input,
@@ -4901,6 +4913,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const exported = await exportBundle(companyId, previewInput, {
       preview: true,
       allowExternalInstructions: options.allowExternalInstructions,
+      requester: options.requester,
     });
     return {
       ...exported,
