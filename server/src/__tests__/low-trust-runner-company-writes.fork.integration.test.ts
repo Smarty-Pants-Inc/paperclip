@@ -238,15 +238,6 @@ const LOW_TRUST_DENIAL_CODE = /paperclip_runner_low_trust_boundary_denied/;
     else process.env.PAPERCLIP_AGENT_JWT_SECRET = originalSecret;
   });
 
-  it("advertises the company-write tools to the low-trust run without changing the tool list", () => {
-    const names = lowTrustAuthority.definitions().map(tool => tool.name);
-    expect(names).toEqual(expect.arrayContaining([
-      "create_skill",
-      "update_skill",
-      "update_skill_details",
-    ]));
-  });
-
   it("refuses a low-trust create_workflow with the boundary error and writes no workflow", async () => {
     const before = await workflowRows();
     const name = `Low-trust created workflow ${COMPANY_WRITE_MARKER}`;
@@ -276,6 +267,12 @@ const LOW_TRUST_DENIAL_CODE = /paperclip_runner_low_trust_boundary_denied/;
   });
 
   it("refuses a low-trust create_skill with the boundary error and writes no company skill", async () => {
+    // The tools stay advertised to the low-trust run (no tool removed or hidden); the call is what is refused.
+    expect(lowTrustAuthority.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining([
+      "create_skill",
+      "update_skill",
+      "update_skill_details",
+    ]));
     const before = await skillRows();
     const name = `low-trust-created-skill-${COMPANY_WRITE_MARKER}`;
     const description = `Low-trust created skill description ${COMPANY_WRITE_MARKER}.`;
