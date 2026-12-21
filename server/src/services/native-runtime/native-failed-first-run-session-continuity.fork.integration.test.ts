@@ -11,18 +11,28 @@ import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabil
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../heartbeat.js";
+import { aiConnectionService } from "../ai-connections.js";
+import { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
+import { managedAiTaskSessionCompatible } from "../managed-ai-session-personal-use.js";
 
 const SCHEMA_VERSION = 1;
 
-// Real heartbeat, runnerd, PRP, native finalization, status decision and run completion. The Pi command is the process
-// boundary: a proxy around the fake app server that can fail the first turn (`fail`: the turn ends failed after its
-// result was accepted) or kill the provider before the turn ends (`crash`), and that answers every later resume with
-// `resumeFault`. Triggers record the task session at the moments the product reads it, and stand in for a person's
-// Reset Sessions or a newer run's row, committed with the executor's release of the task.
+// Real heartbeat, runnerd, PRP, native finalization, status decision and run completion. The provider command is the
+// process boundary: a proxy around the fake app server (in Pi's protocol, or Codex's for an organization AI key) that can
+// fail the first turn (`fail`: the turn ends failed after its result was accepted) or kill the provider before the turn
+// ends (`crash`), and that answers every later resume with `resumeFault`. Triggers record the task session at the moments
+// the product reads it, and stand in for a person's Reset Sessions or a newer run's row, committed with the executor's
+// release of the task.
 describeEmbeddedPostgres("failed first native run session continuity", () => {
   const fixture = nativeRestartFixture();
 
-  async function firstRun(firstTurn: "fail" | "crash" | "stale", resumeFault: "ok" | "exit" = "ok") {
+  /**
+   * `organizationGrant`: a Codex agent runs on an organization OpenAI key (a Pi agent cannot use one). `readAsPerson`: the first run reads
+   * as its person when its turn starts. The fake app server makes no Paperclip MCP call, so a trigger writes the row the native read path
+   * writes before such a read (recordPersonScopedRead: person_scoped_reads, first source `get_task_context`).
+   */
+  async function firstRun(firstTurn: "fail" | "crash" | "stale", resumeFault: "ok" | "exit" = "ok",
+    organizationGrant?: { readAsPerson: boolean }) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -40,8 +50,11 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JS
   '--terminal-result-file', ${JSON.stringify(report)}, '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const requests = new Map();
 const firstTurn = () => readFileSync(${JSON.stringify(mode)}, 'utf8');
+// The fake app server's ids start "provider-". A managed AI home registers that word for masking, and provider input
+// refuses an id holding a registered value: rename it on the way out and back.
+const rename = ${JSON.stringify(Boolean(organizationGrant))};
 createInterface({input:child.stdout}).on('line', line => {
-  const frame = JSON.parse(line);
+  const frame = JSON.parse(rename ? line.split('provider-').join('prv1-') : line);
   if (frame.method === 'turn/completed' && firstTurn() === 'crash') {
     appendFileSync(${JSON.stringify(calls)}, 'crash\\n');
     child.stdin.end(); process.exit(1);
@@ -53,7 +66,7 @@ createInterface({input:child.stdout}).on('line', line => {
   }
   const request = requests.get(frame.id);
   requests.delete(frame.id);
-  if (frame.result && request) {
+  if (frame.result && request && ${JSON.stringify(!organizationGrant)}) {
     const {method, params} = request;
     if (method === 'initialize') frame.result = { user: { sessionId: 'pi' }, serverInfo: { name: 'pi', version: 'fixture' } };
     if (method === 'thread/start' || method === 'thread/resume') {
@@ -80,27 +93,42 @@ createInterface({input:process.stdin}).on('line', line => {
     appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
     if (method === 'thread/resume' && readFileSync(${JSON.stringify(resumeMode)}, 'utf8') === 'exit') { child.stdin.end(); process.exit(1); }
   }
-  child.stdin.write(line+'\\n');
+  child.stdin.write((rename ? line.split('prv1-').join('provider-') : line)+'\\n');
 });
 process.stdin.on('end', () => child.stdin.end());
 child.on('exit', code => process.exit(code ?? 0));
 `, { mode: 0o700 });
-    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, emailVerified: true,
+    // A person's email is masked in provider input: it must not hold the person's id, which provider input carries.
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `owner-${randomUUID().slice(0, 8)}@example.test`, emailVerified: true,
       createdAt: new Date(), updatedAt: new Date() });
     await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
-    const model = "example/model";
+    const model = organizationGrant ? "test-model" : "example/model";
+    const nextPerson = randomUUID();
+    let aiConnection: Record<string, unknown> | undefined;
+    if (organizationGrant) {
+      await db.insert(authUsers).values({ id: nextPerson, name: "Next", email: `next-${randomUUID().slice(0, 8)}@example.test`, emailVerified: true,
+        createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalId: nextPerson, principalType: "user", status: "active", membershipRole: "member" });
+      const shared = await aiConnectionService(db).save(companyId, owner, { provider: "openai", method: "api_key", ownership: "shared",
+        name: "Company key", apiKey: "fixture-shared", agentIds: [], allAgents: true }, "fixture-shared");
+      aiConnection = { provider: "openai", method: "api_key", mode: "shared", ...shared };
+    }
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-      adapterConfig: { provider: "pi_rpc", model, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
+      adapterConfig: { provider: organizationGrant ? "codex" : "pi_rpc", model, lifecycleMode: "per_turn" },
+      runtimeConfig: aiConnection ? { aiConnection } : {}, permissions: {} });
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
       assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
     // The task session as the status decision and the task's release found it.
     await db.execute(sql.raw(`
-      create table if not exists first_run_pointer_probe (seq bigserial primary key, issue_id uuid, moment text, session_id text, fingerprint boolean);
+      create table if not exists first_run_pointer_probe (seq bigserial primary key, issue_id uuid, moment text, session_id text, fingerprint boolean,
+        audience jsonb, params jsonb);
       create or replace function first_run_pointer_probe_record(issue uuid, moment text) returns void language sql as $$
-        insert into first_run_pointer_probe(issue_id, moment, session_id, fingerprint)
+        insert into first_run_pointer_probe(issue_id, moment, session_id, fingerprint, audience, params)
         select issue, moment, (select session_params_json->>'sessionId' from agent_task_sessions where task_key = issue::text),
-          coalesce((select session_params_json ? '__paperclipConfigFingerprint' from agent_task_sessions where task_key = issue::text), false) $$;
+          coalesce((select session_params_json ? '__paperclipConfigFingerprint' from agent_task_sessions where task_key = issue::text), false),
+          (select session_params_json->'paperclipSharedAudience' from agent_task_sessions where task_key = issue::text),
+          (select session_params_json from agent_task_sessions where task_key = issue::text) $$;
       create or replace function first_run_pointer_probe_decision() returns trigger language plpgsql as $$ begin
         perform first_run_pointer_probe_record(new.issue_id, 'decision:' || new.reason_code); return new; end $$;
       drop trigger if exists first_run_pointer_probe_decision on status_decisions;
@@ -110,6 +138,16 @@ child.on('exit', code => process.exit(code ?? 0));
       drop trigger if exists first_run_pointer_probe_release on issues;
       create trigger first_run_pointer_probe_release after update of execution_run_id on issues for each row
         when (old.execution_run_id is not null and new.execution_run_id is null) execute function first_run_pointer_probe_release();`));
+    if (organizationGrant?.readAsPerson) {
+      const name = `first_run_person_read_${issueId.replaceAll("-", "")}`;
+      await db.execute(sql.raw(`
+        create or replace function ${name}() returns trigger language plpgsql as $$ begin
+          insert into person_scoped_reads (company_id, run_id, first_source) values (new.company_id, new.run_id, 'get_task_context')
+            on conflict do nothing;
+          return new; end $$;
+        create trigger ${name} after insert on heartbeat_run_events for each row
+          when (new.event_type = 'turn.started' and new.company_id = '${companyId}' and new.agent_id = '${agentId}') execute function ${name}();`));
+    }
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding;
@@ -120,8 +158,9 @@ child.on('exit', code => process.exit(code ?? 0));
           criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
         evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
       return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
-        const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: model,
-          runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [],
+        const bundle = createRunnerdCodexTransport({ ...(organizationGrant ? { codexCommand: proxy } : { provider: "pi_rpc" as const,
+          piProxyPath: proxy, piRpcModel: model, codexCommand: fakeCodexAppServer }),
+          runnerBinary: defaultCapabilityRunnerdBinary(), codexArgs: [],
           stateDirectory: join(root, execution.session.normalizedSessionId!),
           lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
           providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
@@ -152,13 +191,14 @@ child.on('exit', code => process.exit(code ?? 0));
     }
     const pointer = async () => (await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.agentId, agentId),
       eq(agentTaskSessions.taskKey, issueId))))[0] ?? null;
-    const probes = async () => [...await db.execute<{ moment: string; session_id: string | null; fingerprint: boolean }>(
-      sql`select moment, session_id, fingerprint from first_run_pointer_probe where issue_id = ${issueId} order by seq`)];
+    const probes = async () => [...await db.execute<{ moment: string; session_id: string | null; fingerprint: boolean;
+      audience: Record<string, unknown> | null; params: Record<string, unknown> | null }>(
+      sql`select moment, session_id, fingerprint, audience, params from first_run_pointer_probe where issue_id = ${issueId} order by seq`)];
     const coordinator = async (runId: string) => (await db.select().from(nativeRunFinalizations)
       .where(eq(nativeRunFinalizations.runId, runId)))[0] ?? null;
     await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
       contextSnapshot: { issueId, taskId: issueId } });
-    return { db, heartbeat, agentId, issueId, drain, runs, pointer, probes, coordinator,
+    return { db, heartbeat, companyId, agentId, issueId, owner, nextPerson, aiConnection, model, drain, runs, pointer, probes, coordinator,
 
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
@@ -194,7 +234,7 @@ child.on('exit', code => process.exit(code ?? 0));
     // The status decision keeps the work and schedules the task's retry from the failed run's own commit. A retry
     // may be admitted from that moment, long before the failed run's completion saves anything.
     const decided = (await t.probes()).find(probe => probe.moment === "decision:run_failed_partial_evidence_preserved");
-    expect(decided).toEqual({ moment: "decision:run_failed_partial_evidence_preserved", session_id: first!.nativeSessionId,
+    expect(decided).toMatchObject({ moment: "decision:run_failed_partial_evidence_preserved", session_id: first!.nativeSessionId,
       fingerprint: true });
     expect((await t.probes()).find(probe => probe.moment === "release")).toMatchObject({ session_id: first!.nativeSessionId });
     expect(first!.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published", runId: first!.id });
@@ -242,4 +282,33 @@ child.on('exit', code => process.exit(code ?? 0));
     expect((await t.runs())[0]!.contextSnapshot?.requireSameSession).toBeUndefined();
     expect((await t.pointer())?.sessionParamsJson?.sessionId ?? null).toBeNull();
   }, 120_000);
+
+  realProcessIt.each([
+    ["continues", false],
+    ["does not continue", true],
+  ] as const)("on an organization AI grant, another person %s a failed first run's conversation (read as its person: %s)",
+    async (_outcome, readAsPerson) => {
+      const t = await firstRun("fail", "ok", { readAsPerson });
+      const [first, retry] = await t.drain();
+      expect(first).toMatchObject({ status: "failed", errorCode: "adapter_failed", responsibleUserId: t.owner });
+      // The accepted failed result's publication carries the conversation's audience record: who it was for, and whether it read as them.
+      const decided = (await t.probes()).find(probe => probe.moment === "decision:run_failed_partial_evidence_preserved");
+      expect(decided).toMatchObject({ session_id: first!.nativeSessionId, fingerprint: true,
+        audience: { runId: first!.id, persons: [t.owner], historyKnown: true, personScopedReads: readAsPerson } });
+      // Another person's run on the same organization key decides on that row (session-preparation.ts).
+      const next = await prepareManagedAiRuntime(t.db, { companyId: t.companyId, agentId: t.agentId, responsibleUserId: t.nextPerson,
+        adapterType: "paperclip_runner", binding: t.aiConnection as never, config: { provider: "codex", model: t.model } });
+      try {
+        const decision = await managedAiTaskSessionCompatible(t.db, { companyId: t.companyId, responsibleUserId: t.nextPerson,
+          sessionParams: decided!.params, lastRunId: first!.id, managedAiRuntime: next, portableTask: false, readsCounted: true,
+          agentId: t.agentId, nativeSessionId: first!.nativeSessionId });
+        expect(decision.compatible).toBe(!readAsPerson);
+      } finally {
+        await next.cleanup();
+      }
+      // The task's own status retry, for the same person, continues the conversation.
+      expect(retry).toMatchObject({ status: "succeeded", responsibleUserId: t.owner, nativeSessionId: first!.nativeSessionId });
+      expect(retry!.contextSnapshot).toHaveProperty("nativeStatusRetry");
+      expect(await t.opens()).toEqual(["thread/start:-", "fail", "thread/resume:codex-thread-1"]);
+    }, 120_000);
 });
