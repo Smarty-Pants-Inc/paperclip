@@ -1193,7 +1193,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     !latest || toMs(run.createdAt) > toMs(latest.createdAt) ? run : latest, undefined);
   const retryAllowed = !isExecutionRetryRefused(props.interruption) &&
     !retryRefusedRunIds.has(props.interruption?.observedRunId ?? newestLinkedRun?.runId ?? "");
-  const retryFailedRunHandler =
+  const builtRetryFailedRunHandler =
     isTerminalIssueStatus(issueStatus) ||
     (interactions?.some((interaction) => interaction.status === "pending") &&
       !(newestLinkedRun?.runtimeMode === "native" && ["failed", "timed_out"].includes(newestLinkedRun.status))) ||
@@ -1233,6 +1233,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     })
       ? undefined
       : onRetryFailedRun && ((runId: string) => retryRefusedRunIds.has(runId) ? Promise.resolve() : onRetryFailedRun(runId));
+  const retryFailedRunHandler = useLatestHandler(builtRetryFailedRunHandler);
   const canRetryFailedRun = Boolean(retryFailedRunHandler);
   const ownerOnlyReadsEnabled = conversationMode === true && canReadConversationDetails;
   const decisionReceipts = useCoordinatorChatDecisionReceipts(issueId, ownerOnlyReadsEnabled);
@@ -2080,7 +2081,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Returned messages this screen saw in its thread: if one leaves without this screen putting it in
   // its box (another screen took it), this screen's box does not have it, so no line here.
   const seenLiveReturns = useRef(new Set<string>());
-  const stopReturnNoticeByRun = useMemo(() => {
+  const stopReturnNoticeByRun = useSameEntries(useMemo(() => {
     const notices = new Map<string, string>();
     const live = new Set(comments.filter(comment => !comment.deletedAt).map(comment => comment.id));
     for (const ids of stopReturnedByRun.values()) for (const id of ids) if (live.has(id)) seenLiveReturns.current.add(id);
@@ -2092,7 +2093,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       notices.set(runId, ids.length === 1 ? "Your message went back to the input box" : `Your ${ids.length} messages went back to the input box`);
     }
     return notices;
-  }, [stopReturnedByRun, comments, restoredHere, hiddenThreadCommentIds, linkedRunMetaById, currentUserId, draftKey]);
+  }, [stopReturnedByRun, comments, restoredHere, hiddenThreadCommentIds, linkedRunMetaById, currentUserId, draftKey]));
   const providerRefusalByRun = useMemo(() => {
     const refusals = new Map<string, TranscriptEntry>();
     for (const transcripts of [predecessorTranscriptByRun, nativeTranscriptByRun]) {
@@ -5590,44 +5591,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </Button>;
   }, [newestLinkedRunId, conversationMode, hasLiveRun, composerPause, issueStatus, props.stopRunVariant, onStopRun, props.stopRunLabel, stopPending,
     props.stoppingRunId, props.stoppingRunLabel]);
-  const renderRunnerSegment = (item: TaskChatTurnItem, opening?: string) => {
-    const segment = runnerSegmentsById.get(item.id);
-    if (!segment) return undefined;
-    const current = segment.runId === tailRunId && item.id === tailPartId(tailSegmentIndex);
-    const presentation = current ? {
-      ...segment,
-      items: item.finalResponse && !tailFinalResponse ? segment.items : tailItems,
-      status: isTerminalRunStatus(segment.status) ? segment.status : tailStatus,
-      startedAtMs: tailStartedAtMs,
-      finishedAtMs: isTerminalRunStatus(segment.status) ? segment.finishedAtMs : tailFinishedAtMs,
-      execution: pendingRunWaitLabel(segment.status, segment.execution) ? segment.execution
-        : !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal ? tailExecution : null,
-      preparationLabel: tailProgressLabel ?? tailPreparationLabel,
-      activityUnavailable: tailActivityUnavailable,
-      awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
-      continuationLabel: tailContinuationLabel,
-      pendingWaitLabel: tailPendingWait ?? segment.pendingWaitLabel,
-      finalRunClock: useTailRunClock ? segment.finalRunClock : undefined,
-    } : segment;
-    const fastReplyText = item.finalResponse?.fastReplyText ?? opening;
-    const retryMarker = item.footerRetryMarker;
-    const receiptRetry = item.footerNotice?.kind === "message" ? renderMessageActions(item.footerNotice) : null;
-    const retryFooterNotice = retryMarker && retryMarker.retryable !== false ? onTryAgainNoLiveExecutionPath ??
-      (retryMarker?.runId && retryFailedRunHandler ? () => retryFailedRunHandler(retryMarker.runId!) : undefined) : undefined;
-    const footerRetry = receiptRetry ?? (retryFooterNotice ? <Button type="button" variant="outline" size="xs"
-      data-testid="task-chat-run-failed-try-again" disabled={!canRetryFailedRun || !!liveRun || !!retryFailedRunId || props.retryPreparing || tryAgainNoLiveExecutionPathPending}
-      onClick={() => { void Promise.resolve().then(retryFooterNotice).catch(() => undefined); }}>
-      {(retryMarker?.runId ? retryFailedRunId === retryMarker.runId : tryAgainNoLiveExecutionPathPending) ? "Trying again..." : "Try again"}</Button> : undefined);
-    return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
-      <TaskChatRunnerSegment presentation={fastReplyText ? {
-        ...presentation, fastReplyText, hasContinuation: item.finalResponse?.hasContinuation,
-        renderFastReplyActions: renderMessageActions,
-      } : presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
-        personStopped={item.summary.personStopped === true} footerNotice={item.footerNotice} footerRetry={footerRetry ?? renderStoppedRunPause(item)}
-        stopReturnNotice={item.summary.personStopped === true ? stopReturnNoticeByRun.get(segment.runId ?? "") : undefined}
-        onRuntimeRequestDecision={handleRuntimeRequestDecision} />
-    </div>;
-  };
   const pendingComposerInputs = useMemo<PendingComposerInput[]>(() => {
     const result: PendingComposerInput[] = [];
     const runtimeKey = pendingRuntimeRequest
@@ -6109,6 +6072,58 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     ],
   );
 
+  // A settled turn's row reads only its own segment, which keeps its object while its data is the same;
+  // the current turn also reads the live run's state, made again on each render.
+  const runnerSegmentEntries = useSharedRows(useMemo(() => [...runnerSegmentsById], [runnerSegmentsById]), ([id]) => id);
+  const sharedRunnerSegments = useMemo(() => new Map(runnerSegmentEntries), [runnerSegmentEntries]);
+  type RunnerSegment = NonNullable<ReturnType<typeof sharedRunnerSegments.get>>;
+  const liveRunnerTurnId = tailRunId ? tailPartId(tailSegmentIndex) : null;
+  const presentLiveRunnerTurn = (item: TaskChatTurnItem, segment: RunnerSegment): RunnerSegment => ({
+    ...segment,
+    items: item.finalResponse && !tailFinalResponse ? segment.items : tailItems,
+    status: isTerminalRunStatus(segment.status) ? segment.status : tailStatus,
+    startedAtMs: tailStartedAtMs,
+    finishedAtMs: isTerminalRunStatus(segment.status) ? segment.finishedAtMs : tailFinishedAtMs,
+    execution: pendingRunWaitLabel(segment.status, segment.execution) ? segment.execution
+      : !tailHasFinalResponse && !tailFinalStreaming && !tailTerminal ? tailExecution : null,
+    preparationLabel: tailProgressLabel ?? tailPreparationLabel,
+    activityUnavailable: tailActivityUnavailable,
+    awaitingContinuation: paperclipRunnerTailAwaitingContinuation,
+    continuationLabel: tailContinuationLabel,
+    pendingWaitLabel: tailPendingWait ?? segment.pendingWaitLabel,
+    finalRunClock: useTailRunClock ? segment.finalRunClock : undefined,
+  });
+  type RunnerTurnInput = RunnerSegment | { segment: RunnerSegment; present: typeof presentLiveRunnerTurn };
+  const runnerTurnInput = (item: TaskChatTurnItem): RunnerTurnInput | undefined => {
+    const segment = sharedRunnerSegments.get(item.id);
+    return segment && segment.runId === tailRunId && item.id === liveRunnerTurnId ? { segment, present: presentLiveRunnerTurn } : segment;
+  };
+  const renderRunnerSegment = useCallback((item: TaskChatTurnItem, opening?: string, input?: unknown) => {
+    const turn = input as RunnerTurnInput | undefined;
+    if (!turn) return undefined;
+    const current = "present" in turn;
+    const segment = current ? turn.segment : turn;
+    const presentation = current ? turn.present(item, segment) : segment;
+    const fastReplyText = item.finalResponse?.fastReplyText ?? opening;
+    const retryMarker = item.footerRetryMarker;
+    const receiptRetry = item.footerNotice?.kind === "message" ? renderMessageActions(item.footerNotice) : null;
+    const retryFooterNotice = retryMarker && retryMarker.retryable !== false ? onTryAgainNoLiveExecutionPath ??
+      (retryMarker?.runId && retryFailedRunHandler ? () => retryFailedRunHandler(retryMarker.runId!) : undefined) : undefined;
+    const footerRetry = receiptRetry ?? (retryFooterNotice ? <Button type="button" variant="outline" size="xs"
+      data-testid="task-chat-run-failed-try-again" disabled={!canRetryFailedRun || hasLiveRun || !!retryFailedRunId || props.retryPreparing || tryAgainNoLiveExecutionPathPending}
+      onClick={() => { void Promise.resolve().then(retryFooterNotice).catch(() => undefined); }}>
+      {(retryMarker?.runId ? retryFailedRunId === retryMarker.runId : tryAgainNoLiveExecutionPathPending) ? "Trying again..." : "Try again"}</Button> : undefined);
+    return <div data-testid={current ? "task-chat-live-transcript" : undefined}>
+      <TaskChatRunnerSegment presentation={fastReplyText ? {
+        ...presentation, fastReplyText, hasContinuation: item.finalResponse?.hasContinuation,
+        renderFastReplyActions: renderMessageActions,
+      } : presentation} agentName={item.agentName} agentIcon={item.agentIcon} agent={item.agent}
+        personStopped={item.summary.personStopped === true} footerNotice={item.footerNotice} footerRetry={footerRetry ?? renderStoppedRunPause(item)}
+        stopReturnNotice={item.summary.personStopped === true ? stopReturnNoticeByRun.get(segment.runId ?? "") : undefined}
+        onRuntimeRequestDecision={handleRuntimeRequestDecision} />
+    </div>;
+  }, [renderMessageActions, onTryAgainNoLiveExecutionPath, retryFailedRunHandler, canRetryFailedRun, hasLiveRun, retryFailedRunId, props.retryPreparing,
+    tryAgainNoLiveExecutionPathPending, renderStoppedRunPause, stopReturnNoticeByRun, handleRuntimeRequestDecision]);
   const queuedInterruptReasons = useSameEntries(useMemo(() => new Map(comments.flatMap(comment => {
     const reason = queuedInterruptUnavailableReason(comment.chatDeliveryIntent);
     return reason ? [[comment.id, reason] as const] : [];
@@ -6852,6 +6867,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         renderMessageActions={renderMessageActions}
                         renderQueuedAction={renderQueuedAction}
                         renderTurn={renderRunnerSegment}
+                        turnInput={runnerTurnInput}
                         runnerSegmentRunIdByItemId={runnerSegmentRunIdByItemId}
                         renderStoppedRunPause={renderStoppedRunPause}
                         executionNotice={answerNotice && failureNotice ? { ...failureNotice, content: null } : failureNotice}

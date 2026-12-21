@@ -150,8 +150,13 @@ interface TaskChatThreadViewProps {
   renderMessageActions?: (item: TaskChatMessageItem) => ReactNode;
   /** Renders an interrupt action beside a queued human message. */
   renderQueuedAction?: (item: TaskChatMessageItem) => ReactNode;
-  /** A streaming turn keeps its chronological keyed slot when it settles. */
-  renderTurn?: (item: TaskChatTurnItem, opening?: string) => ReactNode;
+  /** A streaming turn keeps its chronological keyed slot when it settles. `input` is `turnInput`'s value for the item. */
+  renderTurn?: (item: TaskChatTurnItem, opening?: string, input?: unknown) => ReactNode;
+  /**
+   * What `renderTurn` reads for one turn besides the item and the props a turn row compares. A turn row draws again only
+   * when this value (`Object.is`) or one of those props changes, so a host keeps `renderTurn` stable and gives each turn its own input.
+   */
+  turnInput?: (item: TaskChatTurnItem) => unknown;
   fastReplies?: {
     comments: ReadonlyMap<string, IssueChatComment>;
     initialRunId?: string;
@@ -545,6 +550,9 @@ type ThreadRowProps = {
   welcome?: WelcomeAnimation;
   historyVisible?: boolean;
   pluginEmbedRunId?: string;
+  turnInput?: unknown;
+  /** The row's content when the parent had to build it to know whether the row draws (streamlined layout). */
+  content?: { node: ReactNode };
   className?: string;
   kindAttr?: string;
 };
@@ -581,9 +589,9 @@ function sameThreadRow(previous: ThreadRowProps, next: ThreadRowProps) {
     rowRenderFields(next.item).every(field => Object.is(previous.render[field], next.render[field]));
 }
 
-function threadRowContent({ item, render: r, notice, opening, retry, retryable, welcome, historyVisible = true, pluginEmbedRunId }: ThreadRowProps): ReactNode {
+function threadRowContent({ item, render: r, notice, opening, retry, retryable, welcome, historyVisible = true, pluginEmbedRunId, turnInput }: ThreadRowProps): ReactNode {
   if (notice) return notice.content;
-  const renderedTurn = item.kind === "turn" ? r.renderTurn?.(item, opening) : undefined;
+  const renderedTurn = item.kind === "turn" ? r.renderTurn?.(item, opening, turnInput) : undefined;
   if (renderedTurn !== undefined) return renderedTurn;
   const runId = retry?.retryable !== false ? retry?.runId : undefined;
   const runRetry = !r.onTryAgainNoLiveExecutionPath && r.onRetryFailedRun && runId ? () => r.onRetryFailedRun!(runId) : undefined;
@@ -596,15 +604,17 @@ function threadRowContent({ item, render: r, notice, opening, retry, retryable, 
   );
 }
 
+const threadRowKey = (item: TaskChatItem) => item.kind === "message" ? (item.renderKey ?? item.id) : item.id;
+
 /** One history row and its answer-placement wrappers; it draws again only when `sameThreadRow` says its inputs changed. */
 const TaskChatThreadRow = memo(function TaskChatThreadRow(row: ThreadRowProps) {
   const { item, questionId, endsQuestion } = row;
   return (
-    <div data-conversation-typography="" data-thread-anchor={item.kind === "message" ? (item.renderKey ?? item.id) : item.id}
+    <div data-conversation-typography="" data-thread-anchor={threadRowKey(item)}
       id={item.kind === "message" ? `comment-${item.id}` : undefined} className={row.className} data-thread-item-kind={row.kindAttr}>
       <TaskChatAnswerFooterScope questionId={questionId}><TaskChatQuestionGroup questionId={questionId}>
         {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
-        <TaskChatChronologicalItem item={item}>{threadRowContent(row)}</TaskChatChronologicalItem>
+        <TaskChatChronologicalItem item={item}>{row.content ? row.content.node : threadRowContent(row)}</TaskChatChronologicalItem>
         {endsQuestion ? <TaskChatAnswerSlot questionId={endsQuestion} /> : null}
       </TaskChatQuestionGroup></TaskChatAnswerFooterScope>
     </div>
@@ -664,6 +674,7 @@ export function TaskChatThreadView({
   renderMessageActions,
   renderQueuedAction,
   renderTurn,
+  turnInput,
   renderStoppedRunPause,
   executionNotice,
   onTryAgainNoLiveExecutionPath,
@@ -760,6 +771,7 @@ export function TaskChatThreadView({
     tryAgainNoLiveExecutionPathPending, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, renderStoppedRunPause, companyId, renderTurn,
   }), [onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, onTryAgainNoLiveExecutionPath,
     tryAgainNoLiveExecutionPathPending, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, renderStoppedRunPause, companyId, renderTurn]);
+  const builtContents = useRef(new Map<string, { row: ThreadRowProps; content: { node: ReactNode } }>());
   const rows = useMemo(() => {
     const replayClass = (item: TaskChatItem) => replayMask
       ? (item.kind === "brief" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS)
@@ -781,6 +793,9 @@ export function TaskChatThreadView({
       }
     });
     const rows: ThreadRowProps[] = [];
+    // The streamlined layout leaves out a row that draws nothing, so the parent builds a row's content, but only when
+    // the row's inputs changed (`sameThreadRow`); an unchanged row keeps the content it had.
+    const contents = new Map<string, { row: ThreadRowProps; content: { node: ReactNode } }>();
     visibleItems.forEach((item, index) => {
       const welcome = item.kind === "message" && onboardingWelcomeAnimation?.phase === "welcome"
         && item.id === onboardingWelcomeAnimation.commentId ? onboardingWelcomeAnimation : undefined;
@@ -790,15 +805,23 @@ export function TaskChatThreadView({
         opening: index === visibleItems.length - 1 ? segmentOpening : undefined,
         retry: item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined, retryable: item.id === retryableMarkerId,
         welcome, historyVisible: welcome ? historyVisible : undefined, pluginEmbedRunId: pluginEmbedRunByItemId.get(item.id),
-        className: streamlined ? undefined : cn(
+        turnInput: item.kind === "turn" ? turnInput?.(item) : undefined,
+      };
+      if (!streamlined) {
+        rows.push({ ...row, className: cn(
           followsFastReply(visibleItems[index - 1]) && "-mt-5",
           index > 0 && item.kind === "interaction" && item.interaction.status !== "pending" && "-mt-3",
           replayClass(item),
-        ),
-        kindAttr: undefined,
-      };
-      if (!streamlined || threadRowContent(row) !== null) rows.push(row);
+        ), kindAttr: undefined });
+        return;
+      }
+      const key = threadRowKey(item);
+      const kept = builtContents.current.get(key);
+      const content = kept && sameThreadRow(kept.row, row) ? kept.content : { node: threadRowContent(row) };
+      contents.set(key, { row, content });
+      if (content.node !== null) rows.push({ ...row, content });
     });
+    builtContents.current = contents;
     if (streamlined) rows.forEach((row, index) => {
       row.className = cn(
         taskChatItemSpacingClass(row.item, rows[index - 1]?.item ?? null),
@@ -810,7 +833,7 @@ export function TaskChatThreadView({
     return rows;
   }, [
     visibleItems, segmentOpening, retryMarkers, streamlined, answerQuestions, rowRender, executionNotice, onboardingWelcomeAnimation, historyVisible,
-    retryableMarkerId, replayMask, pluginEmbedRunByItemId,
+    retryableMarkerId, replayMask, pluginEmbedRunByItemId, turnInput,
   ]);
   const headerRef = useRef<HTMLDivElement>(null);
   const hasHeader = Boolean(header);
@@ -859,7 +882,7 @@ export function TaskChatThreadView({
         </div>
       ) : null}
       <TaskChatQuestionOrder items={visibleItems}>
-      {rows.map(row => <TaskChatThreadRow key={row.item.kind === "message" ? (row.item.renderKey ?? row.item.id) : row.item.id} {...row} />)}
+      {rows.map(row => <TaskChatThreadRow key={threadRowKey(row.item)} {...row} />)}
       {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && !followsFastReply(visibleItems.at(-1)) && "mt-4", !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div></TaskChatQuestionGroup> : null}
       {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{executionNotice.content}</div> : null}
       {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-pinned-input="" data-thread-item-kind="human" className={cn(streamlined && taskChatItemSpacingClass(item, pinnedItems[index - 1] ?? visibleItems.at(-1) ?? null), replayMask && ANALYTICS_MASK_CLASS)}>
