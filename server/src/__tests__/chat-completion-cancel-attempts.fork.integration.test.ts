@@ -312,8 +312,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const f = await fixture();
     await parkByGuard(f);
     const lifecycle = createLifecycleDriver(db, {} as never);
-    await lifecycle.onReady({ id: f.agentId, companyId: f.companyId } as never);
-    await lifecycle.onReady({ id: f.agentId, companyId: f.companyId } as never);
+    await lifecycle.onReady?.({ id: f.agentId, companyId: f.companyId } as never);
+    await lifecycle.onReady?.({ id: f.agentId, companyId: f.companyId } as never);
     const released = await f.delivery();
     expect(released).toMatchObject({ status: "pending", attempts: 0, targetRunId: null, error: null });
     await f.outbox.sweepPending();
@@ -322,7 +322,7 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(queued.targetRunId).toBeTruthy();
     // The release happens once: a second clearance leaves the same single completion run.
     const runId = queued.targetRunId!;
-    await lifecycle.onReady({ id: f.agentId, companyId: f.companyId } as never);
+    await lifecycle.onReady?.({ id: f.agentId, companyId: f.companyId } as never);
     expect((await f.delivery()).targetRunId).toBe(runId);
     const completionRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId),
