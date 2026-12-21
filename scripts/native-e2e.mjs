@@ -7,15 +7,16 @@
 // visible without blocking until it is fixed and made strict.
 //
 //   node scripts/native-e2e.mjs --check   only the guard: every listed config
-//                                         exists, and every *.fork.spec.ts
-//                                         has a config that runs it
+//                                         exists, and Playwright finds every
+//                                         *.fork.spec.ts from a config this
+//                                         job runs (needs the dependencies)
 //   node scripts/native-e2e.mjs           the guard, then every config
 //
 // The job prebuilds server/ui-dist (PAPERCLIP_E2E_SKIP_UI_BUILD=1): the
 // native configs add a NODE_OPTIONS loader that the server's own UI build
 // child inherits and cannot run under. Native configs need
 // PAPERCLIP_STOP_FAKE_CODEX and PAPERCLIP_RUNNER_BINARY (doc/composer-stop.md).
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,13 +40,32 @@ function readList() {
   return [...list.configs, ...unlisted.map((config) => ({ config, mode: "strict" }))];
 }
 
-function check(configs) {
+// The spec files in which Playwright finds a test when it runs this config.
+// Its JSON also holds the web server's environment, so only its error messages are ever printed.
+async function specsOf({ config }) {
+  const args = ["playwright", "test", "--config", path.join("tests/e2e", config), "--list", "--reporter=json"];
+  // Listing starts no server, so it must not ask for the prebuilt UI.
+  const options = { cwd: ROOT, env: { ...process.env, PAPERCLIP_E2E_SKIP_LLM: "true", PAPERCLIP_E2E_SKIP_UI_BUILD: "" }, maxBuffer: 64 * 1024 * 1024 };
+  const [stdout, stderr] = await new Promise((resolve) => execFile("npx", args, options, (_error, ...output) => resolve(output)));
+  let list;
+  try { list = JSON.parse(stdout); } catch { return { files: [], errors: [/^\w*Error: .*/m.exec(stderr)?.[0] ?? "no JSON list"] }; }
+  return {
+    files: list.suites.map((suite) => path.resolve(list.config.rootDir, suite.file)),
+    errors: list.errors.map((error) => (error.message ?? "unknown error").split("\n")[0]),
+  };
+}
+
+async function check(configs) {
   const listed = configs.map((entry) => entry.config);
-  const sources = present.map((name) => readFileSync(path.join(E2E, name), "utf8"));
+  // runConfig never starts an authenticated-server config, so it covers no spec.
+  const lists = await Promise.all(configs.filter((entry) => present.includes(entry.config) && entry.server !== "authenticated")
+    .map(async (entry) => ({ config: entry.config, ...(await specsOf(entry)) })));
+  const found = new Set(lists.flatMap((list) => list.files));
   const problems = [
-    // The default config ignores *.fork.spec.ts, so one that no config names would never run.
-    ...readdirSync(E2E).filter((name) => name.endsWith(".fork.spec.ts") && !sources.some((source) => source.includes(`"${name}"`)))
-      .map((name) => `${name} is in no tests/e2e/playwright-*.config.ts, so no CI job runs it; name it *.fork.journey.ts to run it on the shared server, or give it a config`),
+    ...lists.flatMap((list) => list.errors.map((error) => `${list.config}: Playwright cannot list its tests: ${error}`)),
+    // The default config ignores *.fork.spec.ts, so one that no other config finds would never run.
+    ...readdirSync(E2E, { recursive: true }).filter((name) => name.endsWith(".fork.spec.ts") && !found.has(path.join(E2E, name)))
+      .map((name) => `${name}: no tests/e2e/playwright-*.config.ts that this job runs finds a test in it; name it *.fork.journey.ts to run it on the shared server, or give it a config`),
     ...listed.filter((name) => !present.includes(name)).map((name) => `${name} is listed but missing`),
     ...listed.filter((name, i) => listed.indexOf(name) !== i).map((name) => `${name} is listed twice`),
     ...listed.filter((name) => name === SHARD_CONFIG).map((name) => `${name} belongs to the e2e shards`),
@@ -110,9 +130,9 @@ async function runConfig(entry) {
 }
 
 const configs = readList();
-if (!check(configs)) process.exit(1);
+if (!(await check(configs))) process.exit(1);
 if (process.argv.includes("--check")) {
-  console.log(`native e2e listing: ${configs.length} configs, every fork spec has one`);
+  console.log(`native e2e listing: ${configs.length} configs, every fork spec is found by one`);
   process.exit(0);
 }
 

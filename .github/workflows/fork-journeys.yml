@@ -75,9 +75,6 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
 
-      - name: Every fork spec has a Playwright config
-        run: node scripts/native-e2e.mjs --check
-
       - name: Check preinstalled pnpm
         id: pnpm_preinstalled
         run: |
@@ -134,6 +131,9 @@ jobs:
             pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
             pnpm install --frozen-lockfile
           fi
+
+      - name: Every fork spec has a Playwright config
+        run: node scripts/native-e2e.mjs --check
 
       - name: Verify runner Chrome
         # GitHub's Ubuntu runner image already ships Google Chrome, so use that

@@ -5,8 +5,8 @@ name: e2e native
 # Stop and transcript journeys, company context and the multi-user suites.
 # Strict configs fail this job; report configs warn with their recorded reason
 # until they pass and are made strict; a config in no list runs strict. The
-# guard fails on a *.fork.spec.ts that no config runs. Fork-only: Fix-line CI
-# stays a copy of upstream's pull-request suite. A push to a ci/native-e2e/*
+# guard fails on a *.fork.spec.ts in which no config finds a test. Fork-only:
+# Fix-line CI stays a copy of upstream's pull-request suite. A push to a ci/native-e2e/*
 # branch runs it too, to prove a change to this job or its list before it
 # lands (dispatch needs the file on the default branch).
 on:
@@ -37,9 +37,6 @@ jobs:
         with:
           node-version-file: .nvmrc
           package-manager-cache: false
-
-      - name: Every fork spec has a Playwright config
-        run: node scripts/native-e2e.mjs --check
 
       - name: Check preinstalled pnpm
         id: pnpm_preinstalled
@@ -97,6 +94,9 @@ jobs:
             pnpm install --resolution-only --ignore-scripts --no-frozen-lockfile
             pnpm install --frozen-lockfile
           fi
+
+      - name: Every fork spec has a Playwright config
+        run: node scripts/native-e2e.mjs --check
 
       - name: Verify runner Chrome
         # GitHub's Ubuntu runner image already ships Google Chrome, so use that
