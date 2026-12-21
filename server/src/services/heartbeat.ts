@@ -411,6 +411,7 @@ import {
   exists,
   inArray,
   isNull,
+  notExists,
   notInArray,
   or,
   sql,
@@ -425,6 +426,7 @@ import {
 import {
   agents,
   agentWakeupRequests,
+  budgetReservations,
   chatActions,
   heartbeatRuns,
   environmentLeases,
@@ -957,6 +959,81 @@ export function resolveHeartbeatSchedulingSuppression(
     return { suppressed: true, reason: "task_drain" };
   }
   return { suppressed: false, reason: null };
+}
+
+/**
+ * What a preparation puts in a run's context from its task's project: the workspace, environment, secrets, skills,
+ * services and guidance. A run that was never prepared holds these only as copies from the run before it, and its own
+ * preparation makes them again. The trust policy is not here: a stored one may be tightened, never erased.
+ */
+const PROJECT_PREPARED_CONTEXT_PATHS = [
+  ["projectWorkspaceId"], ["executionWorkspaceId"], ["paperclipWorkspace"], ["paperclipWorkspaces"], ["priorWorkspace"],
+  ["executionContinuation", "priorWorkspace"], ["paperclipWake", "executionContinuation", "priorWorkspace"], ["paperclipWake", "executionWorkspace"],
+  ["paperclipEnvironment"], ["paperclipSecrets"], ["paperclipSecretIdentity"],
+  ["paperclipRuntimeServiceIntents"], ["paperclipRuntimeServices"], ["paperclipRuntimePrimaryUrl"],
+  ["skillVersions"], ["skillSelectionSnapshot"], ["shadowedSkills"],
+  ["connectionInstructions"], ["paperclipWake", "connectionInstructions"],
+  ["paperclipWake", "connectorSkillInstructions"], ["paperclipWake", "mcpAppContext"],
+];
+
+/**
+ * A run queued before its task moved still names the old project, and its setup is refused. When its first
+ * preparation starts, give it the project its task is in, as a run woken after the move has.
+ *
+ * One statement decides and writes. It matches only the start that claimed the run and still holds its lease, on a
+ * run that was never prepared, handed off or stopped and that holds no budget. Any other start is left as it is.
+ */
+async function takeTaskProjectBeforeFirstPreparation(db: Db, input: {
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "startedAt" | "contextSnapshot">;
+  context: Record<string, unknown>;
+  issueId: string;
+  projectId: string | null;
+}): Promise<boolean> {
+  const { run, context, issueId, projectId } = input;
+  if (readNonEmptyString(context.projectId) === projectId || !run.startedAt) return false;
+  const droppedPaths = [["projectId"], ...PROJECT_PREPARED_CONTEXT_PATHS];
+  const noStop = (key: string) =>
+    sql`coalesce(${heartbeatRuns.resultJson} -> ${key}::text, '{}'::jsonb) in ('{}'::jsonb, 'null'::jsonb)`;
+  const [written] = await db.update(heartbeatRuns).set({
+    contextSnapshot: sql`${droppedPaths.reduce((kept, path) => sql`${kept} #- ${`{${path.join(",")}}`}::text[]`,
+      sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)`)} || ${JSON.stringify(projectId ? { projectId } : {})}::jsonb`,
+    updatedAt: new Date(),
+  }).where(and(
+    eq(heartbeatRuns.companyId, run.companyId),
+    eq(heartbeatRuns.id, run.id),
+    // The start that claimed the run, while its lease is live: a shutdown handoff changes only the expiry.
+    eq(heartbeatRuns.status, "running"),
+    eq(heartbeatRuns.controllerBootId, legacyControllerBootId),
+    eq(heartbeatRuns.startedAt, run.startedAt),
+    or(eq(heartbeatRuns.executionStage, "preparing"), isNull(heartbeatRuns.executionStage)),
+    sql`${heartbeatRuns.controllerLeaseExpiresAt} > clock_timestamp()`,
+    // Never prepared.
+    eq(heartbeatRuns.processLossRetryCount, 0),
+    sql`${heartbeatRuns.usageJson} -> 'ledgerScope' is null`,
+    sql`${heartbeatRuns.usageJson} -> 'budgetDispatch' is null`,
+    sql`${heartbeatRuns.resultJson} -> 'configurationSupersession' is null`,
+    notExists(db.select({ id: budgetReservations.id }).from(budgetReservations)
+      .where(and(eq(budgetReservations.companyId, run.companyId), eq(budgetReservations.runId, run.id)))),
+    // Never handed off. A retry copies the first-turn receipt of the run before it, which names that run.
+    sql`${heartbeatRuns.runnerProfileJson} -> 'nativeExecutionInput' is null`,
+    sql`${heartbeatRuns.resultJson} -> 'firstTurnDispatchCommitted' is null`,
+    sql`${heartbeatRuns.contextSnapshot} #>> '{firstTurnQueuedInput,runId}' is distinct from ${run.id}::text`,
+    notExists(db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+      .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)))),
+    // No Stop, as run control reads one.
+    noStop("cancellation"), noStop("startupCancellation"), noStop("nativeCancellation"),
+    sql`coalesce(${heartbeatRuns.resultJson} #>> '{executionCancellation,state}', '') not in ('requested', 'acknowledged')`,
+    // The task is still in this project.
+    exists(db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId),
+      projectId ? eq(issues.projectId, projectId) : isNull(issues.projectId)))),
+  )).returning({ id: heartbeatRuns.id });
+  if (!written) return false;
+  // Change the context this start holds; it already carries changes that the stored row does not have.
+  for (const held of new Set([context, parseObject(run.contextSnapshot)])) {
+    for (const path of droppedPaths) delete path.slice(0, -1).reduce((at, key) => parseObject(at[key]), held)[path.at(-1)!];
+    if (projectId) held.projectId = projectId;
+  }
+  return true;
 }
 
 export function heartbeatService(
@@ -2967,6 +3044,11 @@ export function heartbeatService(
             .then((rows) => rows[0] ?? null))
         : null;
       const taskProjectId = issueContext ? issueContext.projectId : contextProjectId;
+      if (issueId && issueContext && !runOptions.nativeLeaseOwner && !runOptions.nativeResumeClaim &&
+          !runOptions.nativeRestartRecovery && !runOptions.portablePreparationLeaseId) {
+        await timePreparation("project_context", () => takeTaskProjectBeforeFirstPreparation(db, {
+          run, context, issueId, projectId: issueContext!.projectId }));
+      }
       const acceptedPlanContinuationWake = issueContext && !isConversation(issueContext)
         ? readNonEmptyString(context.workspaceRefreshReason) ===
             "accepted_plan_confirmation" ||
