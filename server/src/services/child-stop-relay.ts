@@ -11,6 +11,7 @@ type ChildStopIssue = Pick<
   | "companyId"
   | "parentId"
   | "status"
+  | "statusVersion"
   | "identifier"
   | "projectId"
   | "executionPolicy"
@@ -127,6 +128,14 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue) {
   }
   if (!(await directParentReportDisabledForIssue(tx, child))) return null;
 
+  // Native and recovery writers do not run PATCH's dependency loop. If this
+  // parent is also waiting on the edge, only send the existence-only notice.
+  const { lockStopDependents, relayDependentStops } = await import("./recovery/continuation-refusal-relay.js");
+  const dependent = await lockStopDependents(tx, child, child.parentId);
+  if (dependent.length) {
+    if (child.changes?.status) await relayDependentStops(tx, child, dependent);
+    return null;
+  }
   const relay = await issueService(tx).addStopRelayCommentIfNeeded(child, tx);
   if (!relay) return null;
   const { parent, comment, relayKey } = relay;

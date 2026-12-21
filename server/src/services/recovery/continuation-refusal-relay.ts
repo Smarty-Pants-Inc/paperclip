@@ -23,12 +23,13 @@ export function refusalEpisode(issue: Task, source: AssignedWorkFacts["latestRun
 
 /** A dependency edit locks the recipient before its prerequisites. Never wait
  * in the reverse order: roll back the whole stop and re-read the edges. */
-export function lockStopDependents(tx: Db, { companyId, id }: Pick<Task, "companyId" | "id">) {
+export function lockStopDependents(tx: Db, { companyId, id }: Pick<Task, "companyId" | "id">, onlyRecipient?: string) {
   return tx.select({ id: issues.id, companyId: issues.companyId, assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId, responsibleUserId: issues.responsibleUserId, status: issues.status,
     projectId: issues.projectId, parentId: issues.parentId })
     .from(issueRelations).innerJoin(issues, eq(issues.id, issueRelations.relatedIssueId))
     .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.issueId, id), eq(issueRelations.type, "blocks"),
+      onlyRecipient ? eq(issueRelations.relatedIssueId, onlyRecipient) : undefined,
       eq(issues.companyId, companyId), ne(issues.id, id), isNotNull(issues.assigneeAgentId),
       notInArray(issues.status, ["done", "cancelled"])))
     .orderBy(asc(issues.id)).for("update", { of: issues, noWait: true });
