@@ -48,8 +48,8 @@ passes only public facts: an address, a company id and a user id.
   as text. For an act, it runs the listed operations as that person's primary
   agent here, with that agent's own rights and within that person's own
   authority here (see [Acts](#acts)). It never reaches people who are not
-  mapped, never answers a card or an approval, and the receiving server applies
-  its own checks to every call.
+  mapped, it cannot answer a card or an approval (those are not on the act list
+  in this cut), and the receiving server applies its own checks to every call.
 - For `hello`, `stop` and messages, the https origin is the root of trust.
   **An act verifies only with a key the half trusts:** each half records the
   other company's link keys (each key id with its public key's thumbprint) read
@@ -271,11 +271,16 @@ A model change sends the model alone, on the same harness, provider and AI
 connection, with the configuration revision the caller read; the route's own
 revision check refuses a competing edit. Any other argument is refused
 (`422 act_arguments_invalid`), and so is any other operation
-(`422 operation_not_allowed`), before anything runs. An act never answers a
-card or an approval, never calls a link route or a control that stops a
-person's primary agents, never makes, shows or revokes a credential or a
-consent, never deletes a task, a project, a company or an agent (deleting an
-agent deletes its run records), and never uploads or streams.
+(`422 operation_not_allowed`), before anything runs.
+
+Not on the act list in this cut, and refused the same way: answering a card or
+an approval, and the controls that stop a person's primary agents (their Stop
+and Restart, a company's cross-company setting, the kill switch and the guard).
+Later work may add them, each with its own rules. What an act never does,
+whatever the list becomes: make a standing credential directly (an agent key, a
+board key, a sign-in flow) or give consent, return an answer marked sensitive,
+delete a task, a project, a company or an agent (deleting an agent deletes its
+run records), call a link route, or upload or stream.
 
 **A model change resets that agent's sessions.** As when a person changes the
 model by hand, it clears the agent's task sessions and runtime session state,

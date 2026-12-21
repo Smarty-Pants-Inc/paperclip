@@ -896,7 +896,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   }, 180_000);
 
-  it("never answers a card or an approval on B: such an act is refused by the act's own rule, and B's state is unchanged", async () => {
+  it("does not answer a card or an approval on B in this cut: such an act is refused by the act list, and B's state is unchanged", async () => {
     await quietLink(2);
     const [approval] = await b.db.insert(approvals).values({ companyId: w.ob, type: "hire_agent", requestedByAgentId: w.sbP, status: "pending",
       payload: { name: "Made-up hire" } }).returning();
@@ -904,7 +904,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const countBefore = (await inboundActs(w.pLinkB)).length;
     const outcomes = [];
     for (const operation of ["approval.approve", "interaction.respond", "agent.key.create", "primary_agent_link.stop"]) {
-      const res = await act(a, pat, w.pLinkA, { operation, arguments: { approvalId: approval!.id }, idempotencyKey: `never-${operation}` });
+      const res = await act(a, pat, w.pLinkA, { operation, arguments: { approvalId: approval!.id }, idempotencyKey: `not-listed-${operation}` });
       outcomes.push([operation, res.status, res.body.code]);
     }
     expect(outcomes).toEqual([
@@ -1017,9 +1017,9 @@ const support = await getEmbeddedPostgresTestSupport();
       const named = await sendAct(k1, await envelope("agent.model.read", { senderName: "Someone else's Smarty" }));
       const tooLongName = await sendAct(k1, await envelope("agent.model.read", { senderName: "x".repeat(81) }));
       results.named = [named.status, named.body?.result, tooLongName.status, tooLongName.body?.code];
-      // An operation that is never allowed: refused by the act's own rule, and recorded.
-      const never = await sendAct(k1, await envelope("approval.approve"));
-      results.never = [never.status, never.body?.status, never.body?.refusal?.code];
+      // An operation that is not on the act list (answering an approval, in this cut): refused by the list, and recorded.
+      const notListed = await sendAct(k1, await envelope("approval.approve"));
+      results.notListed = [notListed.status, notListed.body?.status, notListed.body?.refusal?.code];
 
       // A planned rotation, on a quiet link: the next key is published, the active key vouches for it by signature in a
       // hello, and acts continue on it after the switch with no admin.
@@ -1061,7 +1061,7 @@ const support = await getEmbeddedPostgresTestSupport();
         usedTwice: [409, "statement_replayed"],
         bodyChanged: [401, "assertion_invalid"],
         named: [200, "settled", 422, "envelope_invalid"],
-        never: [200, 422, "operation_not_allowed"],
+        notListed: [200, 422, "operation_not_allowed"],
         plannedRotation: [200, "settled"],
         vouched: true,
         helloNewKey: 200,

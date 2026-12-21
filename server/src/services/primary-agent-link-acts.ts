@@ -196,7 +196,7 @@ type OperationInput = {
 };
 
 type OperationEntry = {
-  /** The route the operation runs through: checked against the "never" list below when this module loads. */
+  /** The route the operation runs through: checked against the lists below when this module loads. */
   method: "GET" | "PATCH";
   route: string;
   /** Runs while the receiving primary agent is paused, and then only on that agent itself. */
@@ -264,19 +264,28 @@ const OPERATIONS: Record<PrimaryAgentLinkActOperation, OperationEntry> = {
 };
 
 /**
- * What an act can never be, whatever the list becomes: an answer to a card or an approval; a control that stops a
- * person's primary agents (their Stop and Restart, a company's cross-company setting, the kill switch, the guard, the
- * link routes); the making of a credential or the giving of consent; a call whose answer is sensitive; a delete of a
- * task, a project, a company or an agent (deleting an agent deletes its run records); an upload or a stream.
+ * Not on the act list in this cut (later work may add them, each with its own rules): an answer to a card or an
+ * approval, and the controls that stop a person's primary agents (their Stop and Restart, a company's cross-company
+ * setting, the kill switch and the guard).
+ */
+const NOT_IN_THIS_CUT: RegExp[] = [
+  /approval/, /interaction/, /primary-agents-cross-company/, /primary-agent-links\/me\//, /\/instance\//, /\/(stop|restart)\b/,
+];
+/**
+ * What an act can never be, whatever the list becomes: the direct making of a standing credential (an agent key, a
+ * board key, a sign-in flow) or the giving of consent; a call whose answer is sensitive; a delete of a task, a project,
+ * a company or an agent (deleting an agent deletes its run records); a link route; an upload or a stream.
  */
 const NEVER: RegExp[] = [
-  /approval/, /interaction/, /primary-agent-link/, /primary-agents-cross-company/, /primary-agent\/me/, /\/instance\//,
-  /key/, /token/, /secret/, /consent/, /assistant-connection/, /sign-?in/, /oauth/, /export/, /upload/, /stream/, /attachment/,
-  /\/(stop|restart|terminate)\b/,
+  /primary-agent-link/, /key/, /token/, /secret/, /consent/, /assistant-connection/, /sign-?in/, /oauth/, /export/,
+  /upload/, /stream/, /attachment/, /\/terminate\b/,
 ];
 for (const [name, entry] of Object.entries(OPERATIONS)) {
   if ((entry.method as string) === "DELETE" || NEVER.some((pattern) => pattern.test(entry.route))) {
     throw new Error(`Primary agent link act "${name}" names a route an act may never run`);
+  }
+  if (NOT_IN_THIS_CUT.some((pattern) => pattern.test(entry.route))) {
+    throw new Error(`Primary agent link act "${name}" names a route that is not on the act list in this cut`);
   }
 }
 

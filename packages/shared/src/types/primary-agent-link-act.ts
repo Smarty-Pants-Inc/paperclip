@@ -71,7 +71,7 @@ export const PRIMARY_AGENT_LINK_ACT_CLAIMED_NAME_MAX_CHARS = 80;
 
 /** The machine codes of acts: the sending agent's routes and the exchange between servers. */
 export const PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES = {
-  /** The operation is not on the list: it may never run as an act. */
+  /** The operation is not on the act list (some are later work, such as answering a card; some never will be). */
   operationNotAllowed: "operation_not_allowed",
   /** The arguments do not fit the operation (a model change takes the model and the revision only). */
   argumentsInvalid: "act_arguments_invalid",
