@@ -10,6 +10,7 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { heartbeatService } from "../heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import express from "express";
 import request from "supertest";
 import { errorHandler } from "../../middleware/index.js";
@@ -29,7 +30,7 @@ describeEmbeddedPostgres("Codex conversation recovery", () => {
   const fixture = nativeRestartFixture();
   realProcessIt.each(["answered", "state unavailable", "no answer", "repeat", "backlog", "blocked", "reset", "provider",
     "direct adapter", "reset during setup", "blocked after resume", "blocked before checkout",
-    "reset at selection", "provider after queue", "reset after queue", "blocked after queue"] as const)("thread/resume: %s", async fault => {
+    "reset at selection", "provider after queue", "reset after queue", "blocked after queue", "person comments first"] as const)("thread/resume: %s", async fault => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -202,6 +203,34 @@ child.on('exit', code => process.exit(code ?? 0));
         app.use("/api", agentRoutes(db));
         app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
         app.use(errorHandler);
+        if (fault === "person comments first") {
+          let commentId: string;
+          const replies = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+            eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.issueId, issueId),
+            sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${commentId}`));
+          // POST owns enqueue. The fixture's Runner worker, not the route's
+          // default worker, claims the committed message for the local provider.
+          closeProcessRunAdmission();
+          try {
+            const response = await request(app).post(`/api/issues/${issueId}/comments`).send({ body: "Please check that ledger again." });
+            expect(response.status, response.body.error).toBe(201);
+            commentId = response.body.id;
+            await expect.poll(async () => (await replies()).map(r => r.status), { timeout: 10_000 }).toEqual(["queued"]);
+          } finally { resetProcessRunAdmissionForTests(); }
+          await heartbeat.resumeQueuedRuns();
+          await drain();
+          for (let pass = 0; pass < 2; pass++) {
+            await settleUnrecoverableExecutions(db);
+            await deliverReconciledExecutions(db, heartbeat.wakeup);
+            await drain();
+          }
+          expect(await replies()).toMatchObject([{ status: "succeeded", nativeSessionId: first.nativeSessionId }]);
+          expect((await readFile(calls, "utf8")).trim().split("\n")).toEqual([...methods, resume, `turn/start:${checkpoint.sessionId}`]);
+          expect(await successorsOfTimeout()).toHaveLength(0);
+          // The person completed the task. The unused automatic authority is retired.
+          expect(await holds()).toMatchObject([{ status: "resolved", evidence: { continuationDelivery: "invalidated" } }]);
+          return;
+        }
         let edited = false;
         const change = async () => {
           if (edited) return;
