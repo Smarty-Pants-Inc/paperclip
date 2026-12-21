@@ -17,13 +17,23 @@ it("shares a plan across singleton deliveries and direct assigned-work checks", 
     const [open, done] = await db.insert(issues).values(["todo", "done"].map(status => ({
       companyId, title: status, status, assigneeAgentId: agent!.id,
     }))).returning();
+    const [other] = await db.insert(companies).values({ name: "Design", issuePrefix: "DSN" }).returning();
+    const [designer] = await db.insert(agents).values({ companyId: other!.id, name: "Designer" }).returning();
+    const [design] = await db.insert(issues).values({
+      companyId: other!.id, title: "Design", status: "todo", assigneeAgentId: designer!.id,
+    }).returning();
     const fixture = fileURLToPath(new URL("./fixtures/assigned-work-point-plans.fork.ts", import.meta.url));
     const { stdout } = await promisify(execFile)(process.execPath, [
-      "--import", "tsx", fixture, companyId, open!.id, done!.id,
+      "--import", "tsx", fixture, companyId, open!.id, done!.id, other!.id, design!.id,
     ], { cwd: import.meta.dirname, env: { ...process.env, POINT_TEST_DATABASE: pg.connectionString } });
     const rows = JSON.parse(stdout.trim().split("\n").at(-1)!);
-    expect(rows).toEqual(Array.from({ length: 32 }, (_, i) => i % 2 === 0
-      ? [{ id: open!.id, companyId, updatedAt: open!.updatedAt.toISOString() }] : []));
+    const cycle = [
+      [{ id: open!.id, companyId, updatedAt: open!.updatedAt.toISOString() }],
+      [], // Same open issue, wrong company on the same connection.
+      [{ id: design!.id, companyId: other!.id, updatedAt: design!.updatedAt.toISOString() }],
+      [], // Completed issue in the original company.
+    ];
+    expect(rows).toEqual(Array.from({ length: 32 }, (_, i) => cycle[i % cycle.length]));
 
     // A named statement alone does not guarantee plan reuse. Count both shapes
     // together even when PostgreSQL normalizes IN (one item) to equality.

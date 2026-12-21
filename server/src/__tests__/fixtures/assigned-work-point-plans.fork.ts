@@ -6,13 +6,14 @@ const db = createDb(process.env.POINT_TEST_DATABASE!, {
   maxConnections: 1, prepare: true, idleTimeoutSeconds: 0, maxLifetimeSeconds: 0,
 });
 const sweep = assignedWorkSweep(db, { enqueueWakeup: heartbeatService(db).wakeup });
-const [companyId, open, done] = process.argv.slice(2) as [string, string, string];
+const [company, open, done, other, design] = process.argv.slice(2) as [string, string, string, string, string];
+const targets = [[company, open], [other, open], [other, design], [company, done]] as const;
 
 try {
   const results = [];
   // Let a one-item delivery arrive before any direct check warms the connection.
   for (let i = 0; i < 32; i++) {
-    const id = i % 2 === 0 ? open : done;
+    const [companyId, id] = targets[i % targets.length]!;
     const scope = i % 5 === 4 ? { issueId: id } : { issueIds: [id] };
     results.push(await sweep.listSuspects({ companyId, ...scope }, null, 100));
   }
