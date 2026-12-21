@@ -12,6 +12,8 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { isRunnerApiResponseAsset } from "./asset-content-access.js";
 import { deleteCompany } from "./company-deletion.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
+import { COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
+import { carriesPersonMessageSql, notifyCancelledPersonMessageWakes } from "./person-wake-notices.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
 import { and, count, eq, gte, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
@@ -75,11 +77,20 @@ async function applyArchiveCascadeInTx(tx: CompanyTx, id: string) {
     ));
 
   await notifyChatInboundWakeNotices(tx, { companyId: id });
+  const personWakes = await tx
+    .select({ companyId: agentWakeupRequests.companyId, payload: agentWakeupRequests.payload })
+    .from(agentWakeupRequests)
+    .where(and(
+      eq(agentWakeupRequests.companyId, id),
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
+      isNull(agentWakeupRequests.runId),
+      carriesPersonMessageSql,
+    ));
   await tx
     .update(agentWakeupRequests)
     .set({
       status: "cancelled",
-      error: "Cancelled because the company was archived",
+      error: COMPANY_ARCHIVED_STOP_REASON,
       finishedAt: new Date(),
       updatedAt: new Date(),
     })
@@ -88,6 +99,9 @@ async function applyArchiveCascadeInTx(tx: CompanyTx, id: string) {
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
       isNull(agentWakeupRequests.runId),
     ));
+  if (personWakes.length > 0) {
+    await notifyCancelledPersonMessageWakes(tx, personWakes, COMPANY_ARCHIVED_STOP_REASON);
+  }
 
   return { agentsPauseRequested: agentCount.value, runsCancellationRequested: runCount.value };
 }
