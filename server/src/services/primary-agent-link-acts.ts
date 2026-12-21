@@ -264,21 +264,29 @@ const OPERATIONS: Record<PrimaryAgentLinkActOperation, OperationEntry> = {
 };
 
 /**
- * Not on the act list in this cut (later work may add them, each with its own rules): an answer to a card or an
- * approval, and the controls that stop a person's primary agents (their Stop and Restart, a company's cross-company
- * setting, the kill switch and the guard).
+ * Not on the act list in this cut; later rows add them, each with its projection and settlement:
+ * - a call that answers a card or gives an approval;
+ * - a call that lists the person's pending cards and approvals;
+ * - a lift of one of the four stops: Restart on his half, the company's cross-company setting, the kill switch, the
+ *   guard.
  */
 const NOT_IN_THIS_CUT: RegExp[] = [
-  /approval/, /interaction/, /primary-agents-cross-company/, /primary-agent-links\/me\//, /\/instance\//, /\/(stop|restart)\b/,
+  /approval/, /interaction/, /\/inbox(?:-lite\b|\/|es\/)/, /primary-agents-cross-company/,
+  /primary-agent-links\/me\/[^/]+\/restart$/, /\/instance\//, /\/restart\b/,
 ];
 /**
- * What an act can never be, whatever the list becomes: the direct making of a standing credential (an agent key, a
- * board key, a sign-in flow) or the giving of consent; a call whose answer is sensitive; a delete of a task, a project,
- * a company or an agent (deleting an agent deletes its run records); a link route; an upload or a stream.
+ * Never, whatever the list becomes:
+ * - setting any stop, and the link's admin routes: make, list, audit, admin-stop, admin-restart, re-issue, and the
+ *   managed mark;
+ * - the direct making of a standing credential or the direct giving of consent: an agent key, a board key, an
+ *   assistant connection, a sign-in flow;
+ * - a call whose answer the runner's list marks sensitive;
+ * - deleting a task, a project, a company or an agent (deleting an agent deletes its run records);
+ * - a link route, an upload or a stream.
  */
 const NEVER: RegExp[] = [
-  /primary-agent-link/, /key/, /token/, /secret/, /consent/, /assistant-connection/, /sign-?in/, /oauth/, /export/,
-  /upload/, /stream/, /attachment/, /\/terminate\b/,
+  /primary-agent-link(?!s\/me\/[^/]+\/restart$)/, /\/stop\b/, /key/, /token/, /secret/, /consent/,
+  /assistant-connection/, /sign-?in/, /oauth/, /export/, /upload/, /stream/, /attachment/, /\/terminate\b/,
 ];
 for (const [name, entry] of Object.entries(OPERATIONS)) {
   if ((entry.method as string) === "DELETE" || NEVER.some((pattern) => pattern.test(entry.route))) {

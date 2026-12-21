@@ -273,14 +273,26 @@ revision check refuses a competing edit. Any other argument is refused
 (`422 act_arguments_invalid`), and so is any other operation
 (`422 operation_not_allowed`), before anything runs.
 
-Not on the act list in this cut, and refused the same way: answering a card or
-an approval, and the controls that stop a person's primary agents (their Stop
-and Restart, a company's cross-company setting, the kill switch and the guard).
-Later work may add them, each with its own rules. What an act never does,
-whatever the list becomes: make a standing credential directly (an agent key, a
-board key, a sign-in flow) or give consent, return an answer marked sensitive,
-delete a task, a project, a company or an agent (deleting an agent deletes its
-run records), call a link route, or upload or stream.
+Not on the act list in this cut, and refused the same way (later rows add them,
+each with its projection and settlement):
+
+- a call that answers a card or gives an approval;
+- a call that lists the person's pending cards and approvals;
+- a lift of one of the four stops: Restart on his half, the company's
+  cross-company setting, the kill switch, the guard.
+
+Never, whatever the list becomes:
+
+- setting any stop, and the link's admin routes: make, list, audit, admin-stop,
+  admin-restart, re-issue, and the managed mark;
+- the direct making of a standing credential or the direct giving of consent:
+  an agent key, a board key, an assistant connection, a sign-in flow;
+- a call whose answer the runner's list marks sensitive;
+- deleting a task, a project, a company or an agent (deleting an agent deletes
+  its run records);
+- a link route, an upload or a stream.
+
+Both are refused with `422 operation_not_allowed` before anything runs.
 
 **A model change resets that agent's sessions.** As when a person changes the
 model by hand, it clears the agent's task sessions and runtime session state,
