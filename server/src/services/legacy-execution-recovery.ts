@@ -303,6 +303,11 @@ export async function terminalizeLegacyExecution(input: {
       )
       .returning();
     if (!updated) return null;
+    if (task && !task.conversationAgentId && updated.status === "cancelled" && updated.errorCode === "cancelled"
+      && (current.status === "queued" || current.status === "scheduled_retry") && readRunCancellation(updated.resultJson)?.source === "operator") {
+      const { parkStoppedCommentReceipts } = await import("./person-stop-before-turn.js");
+      await parkStoppedCommentReceipts(tx, updated, task.id);
+    }
     // A graceful shutdown that stopped setup before adapter admission did no
     // provider work: certify it here, under the run lock, so the process-loss
     // retry resumes it instead of parking it for reconciliation.

@@ -1,3 +1,4 @@
+import { canReturnVeto, decisionOrContinuationSql, decisionReceipts, returnVetoToBoard, terminalVetoSql } from "./resolved-veto-decision.js";
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
@@ -158,6 +159,8 @@ type Input = {
   companyId: string;
   runId: string;
   trigger: FreshContinuationTrigger;
+  /** An extra backlog candidate can only raise a decision, even if the receipt changed. */
+  decisionOnly?: string;
   now?: Date;
   /**
    * `record`: record one durable continuation that the execution-continuation
@@ -613,6 +616,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(issueRecoveryActions.sourceIssueId, issue.id),
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${run.id}`)))
     .orderBy(asc(issueRecoveryActions.createdAt), asc(issueRecoveryActions.id)).for("update");
+  if (holds.some(hold => hold.evidence.priorDisposition && blocksExecution(hold)
+    && object(hold.evidence.freshContinuationCheck).reason === "board_decision_pending"))
+    return { kind: "not_applicable", reason: "board_decision_pending" };
   // Both the interruption worker and the held-work sweep authorize their
   // next turn here. Retire only this attempt's automatic replay permission;
   // a save still in progress or an independent human gate keeps its owner.
@@ -631,9 +637,30 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (crash && !isSystemHeldProviderCrash(crash)) return { kind: "person_owned", reason: crash.cause };
   const prior = holds.find(hold => object(hold.evidence.freshContinuation).sourceRunId === run.id);
   if (prior) {
+    if (input.decisionOnly) return { kind: "already_continued", recoveryActionId: prior.id };
     await settleLateHolds(tx, { companyId, issue, run, prior, holds: holds.filter(hold => isOwnedReconciliationHold(hold, run)), now });
     return { kind: "already_continued", recoveryActionId: prior.id };
   }
+  // Resolving the file save did not authorize another turn. A late refusal
+  // can return this decision, not the saved inputs, to the board.
+  const vetoes = holds.filter(h => h.status === "resolved" && h.outcome === "blocked" && h.evidence.runId === run.id && blocksExecution(h));
+  const receipts = vetoes.length ? await decisionReceipts(tx, companyId, issue.id, vetoes.map(h => h.id)) : [];
+  const veto = vetoes.find(h => h.id === (input.decisionOnly ?? receipts.find(r => r.reason)?.id));
+  const reasons = receipts.flatMap(r => r.id === veto?.id && r.reason ? [r.reason] : []);
+  if (veto && reasons.length) {
+    if (coordinator?.phase !== "terminal_failure" || coordinator.leaseOwner || coordinator.nextAttemptAt
+      || coordinator.failureDetail?.successorRunId || issue.hiddenAt || issue.conversationAgentId || issue.unblockDescriptor
+      || issue.checkoutRunId || issue.executionRunId || (issue.status === "blocked" && !failureOwnsBlock([veto], issue, run))
+      || await personOwnedTaskWait(tx, { companyId, issue, run })
+      || !(await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx)).get(issue.id)?.isDependencyReady
+      || !await canReturnVeto(tx, issue, run, veto, now))
+      return { kind: "person_owned", reason: "execution_reconciliation_required" };
+    await returnVetoToBoard(tx, veto, run.agentId, reasons, now);
+    return { kind: "not_applicable", reason: "board_decision_pending" };
+  }
+  if (input.decisionOnly) return { kind: "not_applicable", reason: "request_changed" };
+  if (!input.savedInputOnly && vetoes.some(h => receipts.some(r => r.id === h.id) && readSystemRecovery(h.evidence)?.state === "exhausted"))
+    return { kind: "not_applicable", reason: "wait_for_receipt" };
   // The holds this decision owns: reconciliation holds that still block the
   // task. Workspace restore/repair holds stay with workspace recovery, and
   // resolved history is never rewritten.
@@ -1133,7 +1160,8 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
 /** Records why a hold was not continued yet, and when to look again. */
 export async function recordFreshContinuationCheck(db: Db, input: { companyId: string; actionId: string },
   result: FreshContinuationResult, now = new Date()) {
-  if (result.kind === "continued" || result.kind === "already_continued") return;
+  if (result.kind === "continued" || result.kind === "already_continued" || (result.kind === "not_applicable"
+    && ["board_decision_pending", "request_changed", "wait_for_receipt"].includes(result.reason))) return;
   const nextCheckAt = result.kind === "backoff" || result.kind === "exact_recovery_pending" ? result.retryAt.getTime()
     : result.kind === "person_owned" && result.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON ? null
     : result.kind === "person_owned" || result.kind === "dependency_wait" ? now.getTime() + PERSON_RECHECK_MS : null;
@@ -1203,11 +1231,11 @@ export async function continueBackedOffTaskForPersonInput(tx: Db, input: { compa
  * way is excluded (it is checked again by its owner and here afterwards).
  */
 export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit: number) {
-  return db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
+  return db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId, decisionOnly: terminalVetoSql(),
     runId: sql<string>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
     .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere(), freshContinuationCheckDue(now), recentInterruptionSourceSql(now)))
+    .where(and(freshContinuationCheckDue(now), decisionOrContinuationSql(and(heldExecutionWhere(), recentInterruptionSourceSql(now))!)))
     // Newest interruption first: the most recent work is the work someone is waiting for.
     .orderBy(desc(sql`(select source.finished_at from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
       and source.id = ${sourceRunKey(heldRunIdSql())})`),
@@ -1245,11 +1273,11 @@ export async function nextFreshContinuationCheckAt(db: Db, now = new Date()): Pr
   const [held] = await db.select({ at: sql<string | null>`min((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint)` })
     .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere({ includeActive: true }),
-      sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is not null`,
+    .where(and(sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is not null`,
       // A record the backlog pass leaves alone schedules nothing; active holds
       // stay with the disposition pass, which rechecks them when due.
-      or(liveDispositionHoldSql(), recentInterruptionSourceSql(now))));
+      decisionOrContinuationSql(and(heldExecutionWhere({ includeActive: true }),
+        or(liveDispositionHoldSql(), recentInterruptionSourceSql(now)))!)));
   return held?.at ? Number(held.at) : null;
 }
 
@@ -1281,7 +1309,7 @@ export async function continueHeldExecutions(db: Db, now = new Date(), limit = B
     try {
       const result = await db.transaction(async tx => {
         const decided = await continueFreshInTransaction(tx as unknown as Db, { companyId: candidate.companyId, runId: candidate.runId,
-          trigger: "held_recovery", now });
+          trigger: "held_recovery", decisionOnly: candidate.decisionOnly ? candidate.id : undefined, now });
         await recordFreshContinuationCheck(tx as unknown as Db, { companyId: candidate.companyId, actionId: candidate.id }, decided, now);
         return decided;
       });
