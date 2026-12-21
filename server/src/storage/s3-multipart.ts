@@ -3,7 +3,7 @@ import { sendThroughStorageOutage } from "./storage-unavailable.js";
 import { recordStorageBackoff, recordStoragePart, recordStorageThrottle, withStorageRequestStats } from "./request-stats.js";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { stat } from "node:fs/promises";
+import { open, stat, type FileHandle } from "node:fs/promises";
 import { addAbortSignal, PassThrough, Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PutObjectInput, PutObjectReceipt } from "./types.js";
@@ -156,6 +156,72 @@ export async function putS3Multipart(client: S3Client, bucket: string, key: stri
 
 export const FILE_PART_CONCURRENCY = 8;
 const FILE_PART_ATTEMPTS = 3;
+
+/**
+ * Reused part buffers for file uploads. Every fresh Buffer adds to the heap's
+ * external memory, which only a whole-heap collection gives back, so reading
+ * each part through a new stream of 64 KiB buffers made a save start a full
+ * mark of the server's heap every few dozen megabytes. A part is read from disk
+ * into one of these instead and sent as one chunk. At most
+ * `FILE_PART_BUFFER_BUDGET` are out at once in a process; past that a part is
+ * streamed as before. A buffer goes back only after its part was accepted on
+ * the first attempt, so no request that failed can still be reading it. Idle
+ * buffers are dropped 60 seconds after they were last returned.
+ */
+export const FILE_PART_BUFFER_BUDGET = 16;
+const FILE_PART_BUFFER_IDLE_MS = 60_000;
+const freeFilePartBuffers: Buffer[] = [];
+let filePartBuffersOut = 0;
+let filePartBufferRelease: ReturnType<typeof setTimeout> | undefined;
+
+function takeFilePartBuffer(): Buffer | null {
+  const free = freeFilePartBuffers.pop();
+  if (free) { filePartBuffersOut++; return free; }
+  if (filePartBuffersOut >= FILE_PART_BUFFER_BUDGET) return null;
+  filePartBuffersOut++;
+  return Buffer.allocUnsafeSlow(bufferedPartSize);
+}
+
+function settleFilePartBuffer(buffer: Buffer, reuse: boolean) {
+  filePartBuffersOut--;
+  if (!reuse || freeFilePartBuffers.length >= FILE_PART_BUFFER_BUDGET) return;
+  freeFilePartBuffers.push(buffer);
+  filePartBufferRelease ??= setTimeout(() => {
+    filePartBufferRelease = undefined;
+    freeFilePartBuffers.length = 0;
+  }, FILE_PART_BUFFER_IDLE_MS);
+  filePartBufferRelease.unref?.();
+}
+
+/** For tests: how many reused part buffers are out and how many wait. */
+export function filePartBufferCounts() {
+  return { out: filePartBuffersOut, free: freeFilePartBuffers.length };
+}
+
+async function readFilePart(handle: FileHandle, target: Buffer, start: number, length: number) {
+  for (let filled = 0; filled < length;) {
+    const { bytesRead } = await handle.read(target, filled, length - filled, start + filled);
+    if (!bytesRead) throw new Error("S3 upload source file was truncated");
+    filled += bytesRead;
+  }
+  return target.subarray(0, length);
+}
+
+/** A part's body. Its bytes are read from disk into `target` only when the
+ * request first asks for them, as a file stream would, then go as one chunk.
+ * Every read is kept in `reads`, so the buffer is not reused while one runs. */
+function filePartBody(handle: FileHandle, target: Buffer, start: number, length: number, reads: Promise<unknown>[]) {
+  let started = false;
+  return new Readable({
+    read() {
+      if (started) return;
+      started = true;
+      const reading = readFilePart(handle, target, start, length);
+      reads.push(reading.catch(() => undefined));
+      reading.then(chunk => { this.push(chunk); this.push(null); }, error => this.destroy(error));
+    },
+  });
+}
 /** A provider that asks for a lower request rate gets more, longer-spaced attempts. */
 export const THROTTLED_PART_ATTEMPTS = 8;
 const THROTTLE_BACKOFF_BASE_MS = 1_000;
@@ -265,11 +331,14 @@ export async function putS3MultipartFile(
   // This path never reads the stream body; release its file descriptor now.
   if (input.body instanceof Readable) input.body.destroy();
   let uploadId: string | undefined;
+  let handle: FileHandle | undefined;
   try {
     await assertSourceFileSize(file, input.contentLength);
     controller.signal.throwIfAborted();
     const partSize = Math.max(bufferedPartSize, Math.ceil(input.contentLength / 10_000));
     const count = Math.ceil(input.contentLength / partSize);
+    // Parts of the usual size are read into reused buffers through one handle.
+    if (partSize === bufferedPartSize) handle = await open(file, "r");
     uploadId = (await sendThroughStorageOutage(() => withS3FailureDiagnostics("create_multipart_upload", () => client.send(new CreateMultipartUploadCommand({ Bucket: bucket, Key: key, ContentType: input.contentType }), { abortSignal: controller.signal }), controller.signal), controller.signal)).UploadId;
     if (!uploadId) throw new Error("S3 did not return a multipart upload id");
     const id = uploadId;
@@ -290,9 +359,17 @@ export async function putS3MultipartFile(
       const start = index * partSize, length = Math.min(partSize, input.contentLength - start), end = start + length - 1;
       if (index < firstRound.length) await firstRoundEnded;
       const contentMd5 = await (firstRound[index] ?? partMd5(index));
+      const pooled = handle ? takeFilePartBuffer() : null;
+      const reads: Promise<unknown>[] = [];
+      let accepted = false, attempts = 0;
+      try {
       for (let failures = 0, throttles = 0; ;) {
         controller.signal.throwIfAborted();
-        const body = createReadStream(file, { start, end, highWaterMark: 64 * 1024 });
+        attempts++;
+        // Each attempt reads the part from disk again, as the stream did.
+        const body = pooled
+          ? filePartBody(handle!, pooled, start, length, reads)
+          : createReadStream(file, { start, end, highWaterMark: 64 * 1024 });
         const sentAfter = reductions;
         try {
           const result = await withS3FailureDiagnostics("upload_part", () => client.send(new UploadPartCommand({
@@ -301,6 +378,7 @@ export async function putS3MultipartFile(
           if (!result.ETag) throw new Error("S3 upload part is incomplete");
           parts[index] = { ETag: result.ETag, PartNumber: index + 1 };
           recordStoragePart();
+          accepted = true;
           return;
         } catch (error) {
           // A part read from disk can be resent; the stream path cannot.
@@ -319,6 +397,9 @@ export async function putS3MultipartFile(
           recordStorageBackoff(failures * 500);
           await delay(failures * 500, undefined, { signal: controller.signal });
         } finally { body.destroy(); }
+      }
+      } finally {
+        if (pooled) { await Promise.all(reads); settleFilePartBuffer(pooled, accepted && attempts === 1); }
       }
     };
     let next = 0;
@@ -343,6 +424,7 @@ export async function putS3MultipartFile(
     throw error;
   } finally {
     input.signal?.removeEventListener("abort", onAbort);
+    await handle?.close().catch(() => undefined);
     untrack();
   }
 }
