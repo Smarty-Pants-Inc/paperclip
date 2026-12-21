@@ -11,7 +11,8 @@ import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
-import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
+// Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+import { isSystemFollowUpWake, PASSED_BY_PERSON_WAKE_KEY, preserveWakeDispatchSlot, systemFollowUpWakeSql, wakeDispatchOrder, wakeReleaseDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
@@ -166,6 +167,9 @@ function toRunSnapshot(row: ReleaseRun): RunSnapshot {
     errorCode: row.errorCode,
     responsibleUserId: row.responsibleUserId,
     contextSnapshot: parseObject(row.contextSnapshot),
+    // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+    startedAt: row.startedAt,
+    createdAt: row.createdAt,
     configurationIncompletePayload: Object.keys(configurationIncompletePayload).length > 0 ? configurationIncompletePayload : null,
     operatorStopped: isOperatorStoppedRunRow(row),
     retryableBeforeProviderWork: isRetryableBeforeProviderWorkRunRow(row),
@@ -365,7 +369,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         paused: !invokability.invokable && invokability.reason === "paused" };
     },
 
-    async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+    // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+    async findNextDeferredWake({ companyId, issueId, excludedWakeIds, finishingPersonRunStartedAt }) {
       while (true) {
         const row = await tx
           .select()
@@ -385,7 +390,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
             ),
           )
-          .orderBy(...wakeDispatchOrder)
+          // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+          .orderBy(...wakeReleaseDispatchOrder(finishingPersonRunStartedAt))
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
@@ -824,11 +830,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .set({
           status: "queued",
           reason: "issue_execution_promoted",
-          payload: sql`case when ${afterStop} and ${agentWakeupRequests.requestedByActorType} = 'user'
+          // Fork: drop the starvation marker from the claimed receipt; other
+          // deferred system follow-ups on this issue remember its pass below.
+          payload: sql`(case when ${afterStop} and ${agentWakeupRequests.requestedByActorType} = 'user'
             and ${agentWakeupRequests.requestedByActorId} <> ${afterStop ? stop.userId : null}::text
             then ${agentWakeupRequests.payload} || jsonb_build_object('promotedAfterPersonStopRunId', ${run.id}::text)
             when ${agentWakeupRequests.payload} ? 'promotedAfterPersonStopRunId'
-            then ${agentWakeupRequests.payload} - 'promotedAfterPersonStopRunId' else ${agentWakeupRequests.payload} end`,
+            then ${agentWakeupRequests.payload} - 'promotedAfterPersonStopRunId' else ${agentWakeupRequests.payload} end)
+            - ${PASSED_BY_PERSON_WAKE_KEY}::text`,
           claimedAt: null,
           finishedAt: null,
           error: null,
@@ -841,8 +850,37 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
           ),
         )
-        .returning({ id: agentWakeupRequests.id });
-      return claimed.length > 0;
+        .returning({
+          id: agentWakeupRequests.id,
+          requestedByActorType: agentWakeupRequests.requestedByActorType,
+          reason: agentWakeupRequests.reason,
+          payload: agentWakeupRequests.payload,
+        });
+      if (claimed.length === 0) return false;
+      // Fork: person-comment wakes dispatch ahead of deferred system
+      // follow-ups. Bound starvation per RECEIPT: once a non-follow-up wake is
+      // promoted ahead of a deferred system follow-up receipt on this task,
+      // mark that receipt passed so it dispatches ahead of later comments.
+      const claimedWake = claimed[0]!;
+      const claimedIssueId = readNonEmptyString(parseObject(claimedWake.payload).issueId);
+      if (claimedIssueId && !isSystemFollowUpWake(claimedWake)) {
+        await tx
+          .update(agentWakeupRequests)
+          .set({
+            payload: sql`${agentWakeupRequests.payload} || jsonb_build_object(${PASSED_BY_PERSON_WAKE_KEY}::text, true)`,
+          })
+          .where(
+            and(
+              eq(agentWakeupRequests.companyId, companyId),
+              eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+              sql`${agentWakeupRequests.payload} ->> 'issueId' = ${claimedIssueId}`,
+              ne(agentWakeupRequests.id, wakeId),
+              systemFollowUpWakeSql,
+              sql`coalesce(${agentWakeupRequests.payload} ->> ${PASSED_BY_PERSON_WAKE_KEY}::text, 'false') <> 'true'`,
+            ),
+          );
+      }
+      return true;
     },
 
     async finalizePromotedWake(input) {
@@ -1495,7 +1533,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
     },
 
     async findExistingDeferredWake(
-      { companyId, agentId, issueId, chatConversationId, durableActor },
+      // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+      { companyId, agentId, issueId, chatConversationId, durableActor, personComment },
     ) {
       assertAdmissionCompany(admittedCompanyId, companyId);
       const row = await tx
@@ -1546,6 +1585,9 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
                       ),
                 ]
               : []),
+            // Fork: a person comment keeps its own wake from an unstarted system
+            // follow-up; it still joins a child report or other saved wake.
+            ...(personComment === true ? [sql`not (${systemFollowUpWakeSql})`] : []),
           ),
         )
         .orderBy(...wakeDispatchOrder)
