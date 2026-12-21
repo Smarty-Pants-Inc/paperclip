@@ -591,6 +591,22 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     expect(handoffs).toHaveLength(1);
   });
 
+  it("does not replace a board instruction when a dependency finishes after the handoff", async () => {
+    const f = await fixture("no later attempt");
+    await h.db.update(heartbeatRuns).set({ errorCode: "native_provider_process_crashed" })
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+    await f.approve();
+    await f.peer();
+    await f.sweep();
+    expect((await f.readAction()).nextAction).toContain("An agent message is waiting.");
+    await h.db.update(issueRecoveryActions).set({ nextAction: "Check with the owner first." })
+      .where(and(eq(issueRecoveryActions.companyId, f.companyId), eq(issueRecoveryActions.id, f.actionId)));
+    await f.intent();
+    await f.sweep();
+    expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, title: "Check with the owner first." } }]);
+    expect(await f.runs()).toHaveLength(0);
+  });
+
   it.each(["provider crash", "no crash", "no receipt", "Stop"])("completed save without a later attempt: %s", async scenario => {
     const f = await fixture("no later attempt");
     const crash = "native_provider_process_crashed";

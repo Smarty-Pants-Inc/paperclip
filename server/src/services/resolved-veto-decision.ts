@@ -27,10 +27,10 @@ function ambiguousCancellation(alias: "held" | "heartbeat_runs") {
 
 // Only a late receipt naming this exact veto is evidence of stranded work.
 // A skipped sweep is a diagnostic, never a request to deliver.
-function lateReceipt() {
+function lateReceipt(since: SQL = sql`${actions.resolvedAt}`) {
   return and(eq(wakes.companyId, actions.companyId), eq(wakes.agentId, issues.assigneeAgentId),
     sql`${wakes.payload}->>'issueId' = ${actions.sourceIssueId}::text and ${wakes.runId} is null
-      and ${wakes.requestedAt} >= ${actions.resolvedAt}
+      and ${wakes.requestedAt} >= ${since}
       and ${wakes.payload}#>>'{executionWait,reason}' = 'execution_recovery'
       and ${wakes.payload}#>>'{executionWait,recoveryActionId}' = ${actions.id}::text
       and ((${wakes.status} = 'skipped' and ${wakes.reason} = 'execution_reconciliation_required' and ${wakes.requestedByActorType} = 'system')
@@ -133,17 +133,42 @@ export async function canReturnVeto(tx: Db, issue: Task, run: Run, hold: Hold, n
   return !stop && !(await pendingRunCleanupRunIds(tx, companyId, ids)).size;
 }
 
+const crashCause = "The provider process crashed before the task finished.";
+
+function decisionText(cause: string, reasons: string[]) {
+  const attention = (reasons.includes("issue_commented") ? " An agent message is waiting." : "")
+    + (reasons.includes("issue_blockers_resolved") ? " A dependency was resolved." : "");
+  return `${cause}${attention} Check the run, agent messages and completed child reports. Decide whether to continue the task or keep it on hold.`;
+}
+
+// Admission can hand off on the first receipt before saving the second one.
+// Under the same task lock, update only our still-pending text, never the decision.
+export async function refreshCrashDecision(tx: Db, companyId: string, issueId: string, actionId: string) {
+  const pending = and(eq(actions.companyId, companyId), eq(actions.sourceIssueId, issueId), eq(actions.id, actionId),
+    eq(actions.status, "active"), eq(actions.ownerType, "board"), eq(actions.cause, "native_continuation_requires_reconciliation"),
+    sql`${actions.evidence}#>>'{freshContinuationCheck,reason}' = 'board_decision_pending'`);
+  const rows = await tx.selectDistinct({ reason: wakes.reason }).from(actions).innerJoin(issues,
+    and(eq(issues.companyId, actions.companyId), eq(issues.id, actions.sourceIssueId), eq(issues.assigneeAgentId, actions.returnOwnerAgentId)))
+    .innerJoin(wakes, lateReceipt(sql`(${actions.evidence}#>>'{priorDisposition,resolvedAt}')::timestamptz`))
+    .where(and(pending, inArray(wakes.reason, ["issue_commented", "issue_blockers_resolved"])));
+  if (!rows.length) return;
+  const reasons = rows.map(row => row.reason!);
+  const previous = [decisionText(crashCause, [])];
+  if (reasons.length === 2) previous.push(...reasons.map(reason => decisionText(crashCause, [reason])));
+  const [changed] = await tx.update(actions).set({ nextAction: decisionText(crashCause, reasons), updatedAt: new Date() })
+    .where(and(pending, inArray(actions.nextAction, previous))).returning({ id: actions.id });
+  if (changed) await notifyStatusCardIssueChange(tx, companyId);
+}
+
 export async function returnVetoToBoard(tx: Db, hold: Hold, run: Pick<Run, "agentId" | "errorCode">, reasons: string[], now: Date) {
   const [reason, cause] = readSystemRecovery(hold.evidence)?.state === "exhausted"
     ? ["workspace_authority_changed", "The workspace changed before the files could be saved."]
     : run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE
-      ? [NATIVE_PROVIDER_CRASH_HOLD_CAUSE, "The provider process crashed before the task finished."]
+      ? [NATIVE_PROVIDER_CRASH_HOLD_CAUSE, crashCause]
       : ["later_run_cancelled", "A later attempt stopped without a confirmed result."];
-  const attention = (reasons.includes("issue_commented") ? " An agent message is waiting." : "")
-    + (reasons.includes("issue_blockers_resolved") ? " A dependency was resolved." : "");
   await tx.update(actions).set({ status: "active", ownerType: "board", ownerAgentId: null, ownerUserId: null,
     returnOwnerAgentId: run.agentId, resolvedAt: null, outcome: null, resolutionNote: null, updatedAt: now,
-    nextAction: `${cause}${attention} Check the run, agent messages and completed child reports. Decide whether to continue the task or keep it on hold.`,
+    nextAction: decisionText(cause, reasons),
     evidence: { ...hold.evidence, priorDisposition: { status: hold.status, outcome: hold.outcome, ownerType: hold.ownerType,
       resolvedAt: hold.resolvedAt, resolutionNote: hold.resolutionNote, nextAction: hold.nextAction,
       automaticRecovery: hold.evidence.automaticRecovery, freshContinuationCheck: hold.evidence.freshContinuationCheck },

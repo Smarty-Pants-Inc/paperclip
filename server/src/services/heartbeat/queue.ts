@@ -49,7 +49,7 @@ import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-noti
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
-import { decisionReceipts } from "../resolved-veto-decision.js";
+import { decisionReceipts, refreshCrashDecision } from "../resolved-veto-decision.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery, notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
@@ -5797,6 +5797,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 idempotencyKey: opts.idempotencyKey ?? null,
               },
             });
+            if (deferred.admitted && executionBlocker.recoveryActionId && executionBlocker.cause === "native_continuation_requires_reconciliation"
+              && ((reason === "issue_blockers_resolved" && opts.requestedByActorType === "system")
+                || (reason === "issue_commented" && opts.requestedByActorType === "agent"))) {
+              await refreshCrashDecision(tx as unknown as Db, issue.companyId, issue.id, executionBlocker.recoveryActionId);
+            }
             // Comments already notify the disposition worker on admission.
             if (opts.requestedByActorType === "system" && executionBlocker.recoveryActionId
               && (await decisionReceipts(tx as unknown as Db, issue.companyId, issue.id, [executionBlocker.recoveryActionId])).some(r => r.reason))
