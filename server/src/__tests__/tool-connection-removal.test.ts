@@ -349,22 +349,20 @@ describeEmbeddedPostgres("tool connection removal", () => {
     });
     const [existing] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
     const headerSecretIds = existing!.credentialSecretRefs.map((ref) => ref.secretId);
-    // A sign-in marks the refs of the secrets it makes; an edit cannot, so the
-    // stand-in writes the refs as the sign-in would.
-    await db.update(toolConnections).set({
+    await service.updateConnection(connectionId, {
       credentialSecretRefs: [
         ...existing!.credentialSecretRefs,
-        { secretId: accessSecret.id, versionSelector: "latest", configPath: "oauth.access_token", required: true, label: "OAuth access token", madeByConnection: true },
-        { secretId: refreshSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "OAuth refresh token", madeByConnection: true },
+        { secretId: accessSecret.id, versionSelector: "latest", configPath: "oauth.access_token", required: true, label: "OAuth access token" },
+        { secretId: refreshSecret.id, versionSelector: "latest", configPath: "oauth.refresh_token", required: false, label: "OAuth refresh token" },
       ],
-    }).where(eq(toolConnections.id, connectionId));
+    });
     const [grant] = await db.insert(connectionGrants).values({
       companyId: company.id,
       connectionId,
       kind: "user",
       subjectUserId: "user-1",
       credentialSecretRefs: [
-        { secretId: grantSecret.id, versionSelector: "latest", configPath: "oauth.access_token", required: true, label: "OAuth access token", madeByConnection: true },
+        { secretId: grantSecret.id, versionSelector: "latest", configPath: "oauth.access_token", required: true, label: "OAuth access token" },
       ],
       status: "active",
     }).returning();
