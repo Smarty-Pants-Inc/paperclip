@@ -1,12 +1,30 @@
-import { and, count, eq } from "drizzle-orm";
+import { and, count, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, heartbeatRuns } from "@paperclipai/db";
-import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
+import { activityLog, agents, heartbeatRuns, issues } from "@paperclipai/db";
+import { CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT, isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
 
-export const CROSS_ISSUE_INFLUENCE_LIMIT = 20;
+/**
+ * How many counted writes to other agents' tasks one run of an ordinary agent
+ * may make. The cap is a brake on a run gone wrong (a loop, a spray, or
+ * injected instructions touching many other agents' tasks), so it counts only
+ * acts on others' work, once per act. This is the one place the number lives.
+ */
+export const CROSS_ISSUE_INFLUENCE_ORDINARY_AGENT_LIMIT = 60;
+/** The cap for a low-trust (`low_trust_review`) agent; the env setting can only lower it. */
+export const CROSS_ISSUE_INFLUENCE_LOW_TRUST_AGENT_LIMIT = 20;
+/** The built-in default cap: the ordinary agent's number. */
+export const CROSS_ISSUE_INFLUENCE_LIMIT = CROSS_ISSUE_INFLUENCE_ORDINARY_AGENT_LIMIT;
 export const CROSS_ISSUE_INFLUENCE_LIMIT_ENV = "PAPERCLIP_CROSS_ISSUE_INFLUENCE_LIMIT";
+
+function configuredCrossIssueInfluenceLimit(env: NodeJS.ProcessEnv): number | null {
+  const raw = env[CROSS_ISSUE_INFLUENCE_LIMIT_ENV]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
 
 /**
  * Operators can raise or lower the per-run cap with a positive integer in
@@ -14,10 +32,23 @@ export const CROSS_ISSUE_INFLUENCE_LIMIT_ENV = "PAPERCLIP_CROSS_ISSUE_INFLUENCE_
  * keeps the default, so the backstop cannot be disabled by a bad setting.
  */
 export function resolveCrossIssueInfluenceLimit(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env[CROSS_ISSUE_INFLUENCE_LIMIT_ENV]?.trim();
-  if (!raw || !/^\d+$/.test(raw)) return CROSS_ISSUE_INFLUENCE_LIMIT;
-  const value = Number(raw);
-  return Number.isSafeInteger(value) && value > 0 ? value : CROSS_ISSUE_INFLUENCE_LIMIT;
+  return configuredCrossIssueInfluenceLimit(env) ?? CROSS_ISSUE_INFLUENCE_LIMIT;
+}
+
+/**
+ * The cap for one agent, by trust. An ordinary agent gets the configured number
+ * or the ordinary default. A low-trust agent gets the low-trust number, or the
+ * configured number when that is lower: the setting never raises it.
+ */
+export function resolveCrossIssueInfluenceLimitForAgent(
+  agent: { lowTrust: boolean },
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  if (!agent.lowTrust) return resolveCrossIssueInfluenceLimit(env);
+  return Math.min(
+    configuredCrossIssueInfluenceLimit(env) ?? CROSS_ISSUE_INFLUENCE_LOW_TRUST_AGENT_LIMIT,
+    CROSS_ISSUE_INFLUENCE_LOW_TRUST_AGENT_LIMIT,
+  );
 }
 export const CROSS_ISSUE_INFLUENCE_ENFORCE_AT = new Date("2026-08-11T00:00:00.000Z");
 
@@ -31,6 +62,59 @@ const CROSS_ISSUE_INFLUENCE_REJECTED_ACTIVITY = "issue.cross_issue_influence_cap
  * the whole company from one run.
  */
 export type CrossIssueInfluenceKind = "comment" | "update" | "interaction_resolution";
+
+type CrossIssueInfluenceTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+function matchesSourceIssue(sourceIssueId: string, issue: { id: string; identifier?: string | null }) {
+  return (
+    issue.id === sourceIssueId ||
+    Boolean(issue.identifier && issue.identifier.toUpperCase() === sourceIssueId.toUpperCase())
+  );
+}
+
+/**
+ * Whether the target is the acting agent's own work: a task assigned to the
+ * agent itself, or a task that nobody holds under the run's source task. Read
+ * inside the counter transaction, before the write. A task held by another
+ * agent or a person is their work and still counts, wherever it sits: a write
+ * there may wake them. So does a write that can move the agent's own task to
+ * someone else (the callers decide that and do not ask for the exemption), and
+ * a chat: a message there reaches a person, like a chat delivery.
+ */
+async function isActingAgentsOwnWork(
+  tx: CrossIssueInfluenceTx,
+  input: { companyId: string; agentId: string; targetIssueId: string; sourceIssueId: string | null },
+) {
+  const target = await tx
+    .select({
+      assigneeAgentId: issues.assigneeAgentId,
+      assigneeUserId: issues.assigneeUserId,
+      parentId: issues.parentId,
+      conversationAgentId: issues.conversationAgentId,
+    })
+    .from(issues)
+    .where(and(eq(issues.id, input.targetIssueId), eq(issues.companyId, input.companyId)))
+    .then((rows) => rows[0] ?? null);
+  if (!target || target.conversationAgentId) return false;
+  if (target.assigneeAgentId === input.agentId) return true;
+  // Under the source task only work that nobody holds is free: a peer's or a
+  // person's task there is theirs, and a write to it may wake them.
+  if (target.assigneeAgentId || target.assigneeUserId) return false;
+  // A run with no source task (a timer run) has no subtree of its own.
+  if (input.sourceIssueId === null) return false;
+  let ancestorId = target.parentId;
+  for (let link = 1; ancestorId && link <= CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT; link += 1) {
+    const ancestor = await tx
+      .select({ id: issues.id, identifier: issues.identifier, parentId: issues.parentId })
+      .from(issues)
+      .where(and(eq(issues.id, ancestorId), eq(issues.companyId, input.companyId)))
+      .then((rows) => rows[0] ?? null);
+    if (!ancestor) return false;
+    if (matchesSourceIssue(input.sourceIssueId, ancestor)) return true;
+    ancestorId = ancestor.parentId;
+  }
+  return false;
+}
 
 export type CrossIssueInfluenceDecision = {
   allowed: boolean;
@@ -100,6 +184,17 @@ export async function observeCrossIssueInfluence(
     targetIssueId: string;
     targetIssueIdentifier?: string | null;
     kind: CrossIssueInfluenceKind;
+    /** An update that also carries a comment: one act, one slot, recorded on the update. */
+    withComment?: boolean;
+    /**
+     * Leave writes to the agent's own work uncounted: a task assigned to the
+     * agent, or a task that nobody holds under the run's source task. Issue
+     * comments and updates pass it; card answers and chat deliveries count
+     * wherever they land. An update that can move the task to someone else
+     * (a new assignee, a status, an execution policy or a review request) does
+     * not pass it: that write may reach them, so it counts.
+     */
+    exemptOwnWork?: boolean;
     now?: Date;
   },
 ): Promise<CrossIssueInfluenceDecision | null> {
@@ -115,6 +210,8 @@ export async function observeCrossIssueInfluence(
         agentId: heartbeatRuns.agentId,
         responsibleUserId: heartbeatRuns.responsibleUserId,
         contextSnapshot: heartbeatRuns.contextSnapshot,
+        // The run's own agent, read under the same lock: its trust sizes the cap.
+        agentPermissions: sql<unknown>`(select ${agents.permissions} from ${agents} where ${agents.id} = ${heartbeatRuns.agentId} and ${agents.companyId} = ${heartbeatRuns.companyId})`.mapWith(agents.permissions),
       })
       .from(heartbeatRuns)
       .where(and(
@@ -145,6 +242,17 @@ export async function observeCrossIssueInfluence(
     ) {
       return null;
     }
+    if (
+      input.exemptOwnWork &&
+      (await isActingAgentsOwnWork(tx, {
+        companyId: input.companyId,
+        agentId: input.agentId,
+        targetIssueId: input.targetIssueId,
+        sourceIssueId,
+      }))
+    ) {
+      return null;
+    }
 
     const priorCount = await tx
       .select({ count: count() })
@@ -155,7 +263,13 @@ export async function observeCrossIssueInfluence(
         eq(activityLog.action, CROSS_ISSUE_INFLUENCE_ACTIVITY),
       ))
       .then((rows) => Number(rows[0]?.count ?? 0));
-    const decision = evaluateCrossIssueInfluenceLimit({ priorCount, now: input.now });
+    const decision = evaluateCrossIssueInfluenceLimit({
+      priorCount,
+      now: input.now,
+      limit: resolveCrossIssueInfluenceLimitForAgent({
+        lowTrust: agentPermissionsAreLowTrust(input.companyId, run.agentPermissions),
+      }),
+    });
 
     await tx.insert(activityLog).values({
       companyId: input.companyId,
@@ -171,6 +285,7 @@ export async function observeCrossIssueInfluence(
       entityId: input.targetIssueId,
       details: {
         kind: input.kind,
+        ...(input.withComment ? { withComment: true } : {}),
         sourceIssueId,
         targetIssueId: input.targetIssueId,
         targetIssueIdentifier: input.targetIssueIdentifier ?? null,
@@ -190,6 +305,7 @@ export async function observeCrossIssueInfluence(
       sourceIssueId,
       targetIssueId: input.targetIssueId,
       kind: input.kind,
+      withComment: input.withComment === true,
       count: decision.count,
       cap: decision.cap,
       mode: decision.mode,

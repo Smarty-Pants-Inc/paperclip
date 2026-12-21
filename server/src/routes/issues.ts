@@ -4350,6 +4350,7 @@ export function issueRoutes(
     res: Response,
     issue: { id: string; identifier?: string | null; companyId: string },
     kind: CrossIssueInfluenceKind,
+    options: { withComment?: boolean; exemptOwnWork?: boolean } = {},
   ) {
     if (req.actor.type !== "agent") return true;
     if (!req.actor.agentId || !req.actor.runId)
@@ -4365,6 +4366,7 @@ export function issueRoutes(
       targetIssueId: issue.id,
       targetIssueIdentifier: issue.identifier ?? null,
       kind,
+      ...options,
     });
     if (!decision || decision.allowed) return true;
 
@@ -11993,6 +11995,9 @@ export function issueRoutes(
             res,
             existing,
             "update",
+            // Free on the agent's own work only while the task keeps its
+            // status: a status change can hand it to someone else.
+            { exemptOwnWork: req.body.sourceIssueStatus === existing.status },
           ))
         )
           return;
@@ -17177,23 +17182,35 @@ export function issueRoutes(
           reviewRequest !== undefined ||
           hiddenAtRaw !== undefined);
 
+      // One PATCH is one act: an update that also carries a comment spends one
+      // slot, recorded on the update. Comments and field edits on the agent's
+      // own work are free. A PATCH that can move the work to someone else counts:
+      // handing it to another agent or a person, or changing its status, its
+      // execution policy or its review request (a status change can hand the
+      // task to a reviewer and wake them, after this check).
+      const crossIssueKind = isAgentWorkUpdate ? "update" : commentBody ? "comment" : null;
+      const handsTaskToSomeoneElse =
+        (normalizedAssigneeAgentId != null &&
+          normalizedAssigneeAgentId !== existing.assigneeAgentId &&
+          normalizedAssigneeAgentId !== req.actor.agentId) ||
+        (typeof req.body.assigneeUserId === "string" &&
+          req.body.assigneeUserId !== existing.assigneeUserId);
+      const mayMoveTaskToSomeoneElse =
+        handsTaskToSomeoneElse ||
+        (updateFields.status !== undefined && updateFields.status !== existing.status) ||
+        req.body.executionPolicy !== undefined ||
+        reviewRequest !== undefined;
       if (
-        isAgentWorkUpdate &&
+        crossIssueKind &&
         !(await assertCrossIssueInfluenceWithinRunCap(
           req,
           res,
           existing,
-          "update",
-        ))
-      )
-        return;
-      if (
-        commentBody &&
-        !(await assertCrossIssueInfluenceWithinRunCap(
-          req,
-          res,
-          existing,
-          "comment",
+          crossIssueKind,
+          {
+            withComment: crossIssueKind === "update" && Boolean(commentBody),
+            exemptOwnWork: !mayMoveTaskToSomeoneElse,
+          },
         ))
       )
         return;
@@ -22959,6 +22976,7 @@ export function issueRoutes(
           res,
           issue,
           "comment",
+          { exemptOwnWork: true },
         ))
       )
         return;

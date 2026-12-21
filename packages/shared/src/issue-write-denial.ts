@@ -18,6 +18,7 @@
  * ("on behalf of {user}", never "impersonate") stays consistent.
  */
 
+import { CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT } from "./constants.js";
 import {
   describeResponsibleUserDenial,
   responsibleUserLabel,
@@ -254,15 +255,22 @@ export function describeIssueWriteDenial(
         boundary: `Per-run cross-issue cap of ${cap} writes`,
         title: "This run has spent its cross-issue write budget",
         description:
-          `A single heartbeat run may make at most ${cap} cross-issue comments or task ` +
-          `updates combined${attempt !== null ? `; this was attempt ${attempt}` : ""}. The cap ` +
-          `bounds runaway comment sprays and loops — it is a rate backstop, not a ` +
+          `A single heartbeat run may make at most ${cap} writes to other agents' tasks: ` +
+          `comments, task updates, card answers and chat messages, one count per act` +
+          `${attempt !== null ? `; this was attempt ${attempt}` : ""}. Comments and updates on ` +
+          `tasks assigned to ${actor}, and on tasks nobody holds up to ` +
+          `${CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT} levels under the task the run is working on, ` +
+          `are free; handing such a task to someone else or changing its status counts. Every ` +
+          `write to the task the run is working on is free. The ` +
+          `cap bounds runaway comment sprays and loops — it is a rate backstop, not a ` +
           `permission decision, so ${actor} is still allowed to write to ${issue}.`,
         whoCanAct:
           `${actor} on its next heartbeat run, or ${assignee} on ${issue} directly.`,
         sanctionedPath:
-          `Consolidate what is left into one comment on your own task, or end the run and ` +
-          `continue on the next heartbeat — the budget resets per run.`,
+          `Stop writing to other tasks in this run: every route shares this budget, so each ` +
+          `further try is refused. Write what is left, each target and the change it needs, ` +
+          `on your own task, where writes are free. Then end the turn: the next heartbeat ` +
+          `run starts with a new budget.`,
       };
     }
 
