@@ -66,12 +66,14 @@ passes only public facts: an address, a company id and a user id.
 | `body_sha256` | SHA-256 of the exact request body |
 | `iat`, `nbf`, `exp`, `jti` | `nbf` = `iat`, `exp` at most `iat` + 60 s, a fresh `jti` on every attempt |
 
-The receiver accepts a statement from `iat` − 30 s to `exp` + 30 s, a window of
-at most 120 seconds. It refuses a `hello` or `stop` whose `jti` it has already
-seen. That store survives restarts and is shared by every server process. A half
-holds at most 20 current statement ids (about 91 seconds each); real ones come
-only on a transition, so a statement beyond that is refused with
-`429 statement_limit` before anything is written. Two statements of this server
+The receiver accepts a statement from `iat` − 30 s to `exp` + 30 s, a window of at
+most 120 seconds. It refuses a `hello` or `stop` whose `jti` it has already seen.
+That store survives restarts and is shared by every server process: one row per
+fresh statement id that verified, kept about 91 seconds. A half holds at most 20
+current ones, and a statement beyond that is refused with `429 statement_limit`
+before anything is written. Hellos and stops come on transitions, so real ones
+stay well below that; a switch turned on again while a pass is still running can
+send a second `hello` at the same generation. Two statements of this server
 refused in a row by the other server mark the half "needs re-issue"; that run is
 counted on the half itself, so a restart or a second process does not lose it. The
 body is at most 128 KiB, checked before anything parses it, on HTTP and on the
@@ -84,12 +86,14 @@ off, it answers `409 paused` and fetches nothing.
 ### Keys and rotation
 
 A link key set is cached for five minutes, as its `Cache-Control` says. On an
-unknown key id it is read again, at most once every 60 seconds per company. A planned
-rotation publishes the next key 24 hours before it signs, so receivers see no
-gap. After an **emergency rotation**, a receiver can keep trusting the retired key
-from its cache for up to five minutes. An admin's stop of a half, or turning the
-kill switch on, drops the cached key sets at once. A key set that cannot be read
-refuses that call, but never marks a half "needs re-issue".
+unknown key id it is read again, at most once every 60 seconds per issuer (the
+other company's key-set address). That is a best-effort cooldown: two first reads
+at the same moment can both fetch, and dropping the cached sets resets it. A
+planned rotation publishes the next key 24 hours before it signs, so receivers see
+no gap. After an **emergency rotation**, a receiver can keep trusting the retired
+key from its cache for up to five minutes. An admin's stop of a half, or turning
+the kill switch on, drops the cached key sets at once. A key set that cannot be
+read refuses that call, but never marks a half "needs re-issue".
 
 ## Stop history
 
@@ -187,12 +191,23 @@ hidden from company feeds, and the company event bus carries only an
 invalidation.
 
 The audit holds acts by people and admins on a half (made, remade, stopped,
-restarted, re-issued), switch changes and the recorded ends. The exchange's own
-events are kept on each half as counts, with their last time and generations:
-confirmations, refusals by the other half, refusals here, and re-issues needed.
-They are in the `exchange` field of the admin's list, and the person sees when
-their link was last confirmed. So the other server cannot grow the audit, and
-neither can switch cycles. A `hello` that confirms generations already confirmed,
-a `stop` already recorded, and a refusal with the same reason and generations as
-the last one change nothing at all. Every write to a half, its audit and its seen
-statements also matches its company.
+restarted, re-issued), the recorded ends, and switch changes. A switch change is
+one company-level row (no half named) for each real change, an owner's or an
+admin's act, never one row per link. A recorded end (`membership_ended`,
+`primary_agent_replaced`) is written when this server first notices it, which can
+be during an incoming `hello` or a switch pass: one `link_stopped` audit row and
+one activity row per newly recorded end, never per repeat.
+
+The exchange's own events are kept on each half as counts: confirmations (with the
+last time), refusals by the other half (with the time and generation of the last
+one; a later confirmation, remake or re-issue clears that time), refusals here
+(with the last time, reason and generations), and re-issues needed (a count only;
+the half's own "needs re-issue" mark carries the current reason and time). They
+are in the `exchange` field of the admin's list, and the person sees when their
+link was last confirmed. So nothing the other server sends writes an audit row of
+its own, and switch cycles add only the company-level row for each real change. A
+`hello` that confirms generations already confirmed, a `stop` already recorded,
+and a refusal with the same reason and generations as the last one change nothing
+on the half and write no audit row; only their statement ids are kept, within the
+cap above. Every write to a half, its audit and its seen statements also matches
+its company.
