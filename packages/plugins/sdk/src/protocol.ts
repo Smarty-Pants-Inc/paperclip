@@ -679,6 +679,8 @@ export interface PluginEnvironmentRunnerIngressEndpointParams
   lease: PluginEnvironmentLease;
   port: number;
   path: string;
+  /** The run that will dial this ingress endpoint. Omitted only by older hosts. */
+  runId?: string | null;
 }
 
 export interface PluginEnvironmentAcquireLeaseParams extends PluginEnvironmentDriverBaseParams {
