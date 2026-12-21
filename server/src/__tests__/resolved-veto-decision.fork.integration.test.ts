@@ -60,7 +60,7 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
   }
 
   type Shape = "dependency and peer" | "retained files" | "child diagnostic" | "bare cancellation";
-  async function fixture(shape: Shape) {
+  async function fixture(shape: Shape | "no later attempt") {
     const files = shape === "retained files";
     const ageHours = shape === "dependency and peer" ? 25 : 0;
     resetBacklogContinuationPacingForTests(h.db);
@@ -139,11 +139,11 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     // no-work receipt the stopped attempt needs a decision, not a replay.
     const bare = shape === "bare cancellation";
     const attemptId = randomUUID();
-    if (!files) await db.insert(heartbeatRuns).values({ id: attemptId, companyId, agentId, issueId, runtimeMode: "legacy",
+    if (!files && shape !== "no later attempt") await db.insert(heartbeatRuns).values({ id: attemptId, companyId, agentId, issueId, runtimeMode: "legacy",
       invocationSource: "automation", status: "cancelled", errorCode: bare ? "cancelled" : "workspace_busy",
       createdAt: ago(2.6), startedAt: ago(2.55), finishedAt: ago(2.5), usageJson: { ledgerScope: { issueId } },
       contextSnapshot: { issueId, wakeReason: shape === "child diagnostic" ? "issue_children_completed" : "issue_blockers_resolved" } });
-    if (!bare) for (const [i, wakeReason] of [files ? "issue_assigned" : "workspace_busy_retry", "transient_failure_retry", "transient_failure_retry"].entries()) {
+    if (!bare && shape !== "no later attempt") for (const [i, wakeReason] of [files ? "issue_assigned" : "workspace_busy_retry", "transient_failure_retry", "transient_failure_retry"].entries()) {
       await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, invocationSource: "automation", status: "cancelled",
         errorCode: "execution_reconciliation_required", createdAt: ago(1.5 - i / 10), finishedAt: ago(1.5 - i / 10), contextSnapshot: { issueId, wakeReason } });
     }
@@ -560,6 +560,49 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
       const comments = (await api.get(`/api/issues/${id}/comments`).expect(200)).body as { body: string }[];
       expect(comments.filter(c => c.body === summary)).toHaveLength(1);
     }
+  });
+
+  it.each(["provider crash", "no crash", "no receipt", "Stop"])("completed save without a later attempt: %s", async scenario => {
+    const f = await fixture("no later attempt");
+    const crash = "native_provider_process_crashed";
+    // The hold still names reconciliation, not the separate system-owned crash resume.
+    // Only the source run's typed error distinguishes the no-crash control.
+    const { evidence } = await f.readAction();
+    await h.db.update(issueRecoveryActions).set({ evidence: { ...evidence, originalFailureCode: crash,
+      continuationDelivery: "invalidated" } }).where(and(eq(issueRecoveryActions.companyId, f.companyId), eq(issueRecoveryActions.id, f.actionId)));
+    if (scenario !== "no crash") await h.db.update(heartbeatRuns).set({ errorCode: crash })
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+    await f.approve();
+    if (scenario !== "no receipt") await f.intent();
+    if (scenario === "Stop") await h.db.insert(personStopReceipts).values({ runId: f.runId });
+    await f.sweep();
+    resetBacklogContinuationPacingForTests(h.db);
+    await f.sweep(true);
+    const action = await f.readAction();
+    if (scenario === "no crash") {
+      expect(action.outcome).toBe("restored");
+      expect(await f.runs()).toMatchObject([{ status: "succeeded", contextSnapshot: { wakeReason: "issue_recovery_action_restored" } }]);
+      expect(await f.cards()).toHaveLength(0);
+      return;
+    }
+    expect(await f.runs()).toHaveLength(0);
+    if (scenario !== "provider crash") {
+      expect(action.status).toBe("resolved");
+      expect(await f.cards()).toHaveLength(0);
+      return;
+    }
+    expect((await f.wakes()).filter(w => w.status === "deferred_issue_execution")).toMatchObject([{
+      runId: null, reason: "issue_blockers_resolved", payload: { executionWait: { recoveryActionId: f.actionId } },
+    }]);
+    expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, status: "active", metadata: { ownerType: "board" } },
+      decisionVerbs: [{ id: "open_recovery" }] }]);
+    expect(action.nextAction).toMatch(/provider.*crash.*dependency was resolved/i);
+    expect(action.nextAction).not.toMatch(/later attempt/i);
+    expect(action.evidence).toMatchObject({ continuationDelivery: "invalidated", priorDisposition: { outcome: "blocked",
+      automaticRecovery: evidence.automaticRecovery } });
+    expect(await h.db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.execution_recovery_handed_off"))))
+      .toMatchObject([{ details: { recoveryActionId: f.actionId, reason: crash } }]);
   });
 
   it("the backlog cannot preempt the final refusal or poll it while there is no new receipt", async () => {
