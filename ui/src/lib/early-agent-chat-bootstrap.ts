@@ -4,6 +4,7 @@ import { classifyError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { hasUnverifiedSession } from "@/lib/cached-session";
 import { refKey } from "@/lib/issue-alias-cache";
+import { mergeWindowComments } from "@/lib/issue-comment-window-query";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS, type IssueChatBootstrapEntry } from "@/lib/issueChatBootstrapCache";
 import { failClosedPersistedSession, isRestoredSavedRead } from "@/lib/persisted-query-cache";
@@ -309,8 +310,7 @@ export async function reconcileEarlyAgentChat(
         after: recent.latestCommentId ?? undefined, order: "asc",
       }, { fresh: true, cache: "no-store" });
       if (!added.length) return;
-      const comments = [...recent.comments, ...added].sort((a, b) =>
-        new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() || a.id.localeCompare(b.id));
+      const comments = mergeWindowComments(recent.comments, added);
       return {
         ...recent,
         oldestCommentId: recent.oldestCommentId ?? comments[0]?.id ?? null,
