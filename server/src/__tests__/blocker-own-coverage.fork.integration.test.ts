@@ -13,6 +13,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { createStorageService } from "../storage/service.js";
 import { attentionService } from "../services/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { continueHeldExecutions } from "../services/fresh-continuation-fallback.js";
 import { issueService } from "../services/issues.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../services/legacy-execution-recovery.js";
@@ -316,6 +317,73 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     const spent = failSystemRecovery(state, new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"));
     expect(await updateSystemRecovery(h.db, { companyId, issueId, runId, actionId: hold!.id }, state, spent)).toBe(true);
     await checkDependency();
+  });
+
+  async function scheduleFreshCheck(issueId: string, marker: Record<string, unknown>) {
+    const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(hold).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "system",
+      evidence: { systemRecovery: { state: "complete" } } });
+    await h.db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence, freshContinuationCheck: marker } })
+      .where(eq(issueRecoveryActions.id, hold!.id));
+    return hold!;
+  }
+
+  async function expectNoBlockerCard(issueId: string, app: express.Express, api: string) {
+    const detail = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
+    expect.soft(detail.blockerAttention).toMatchObject({ state: "covered", blockingTreeLive: true, terminalBlockerIssueId: null });
+    const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: issueId }).expect(200)).body;
+    expect.soft(summary.blockerAttention.state).toBe("covered");
+    expect.soft((await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body.items).toEqual([]);
+    expect.soft((await request(app).get(`${api}/attention?view=company&all=true`).expect(200)).body.items).toEqual([]);
+    expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(0);
+  }
+
+  async function expectOneBlockerCard(issueId: string, app: express.Express, api: string) {
+    const detail = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
+    expect.soft(detail.blockerAttention).toMatchObject({ state: "needs_attention", blockingTreeLive: false, terminalBlockerIssueId: issueId });
+    const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: issueId }).expect(200)).body;
+    expect.soft(summary.blockerAttention.state).toBe("needs_attention");
+    const mine = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body;
+    expect.soft(mine.items).toMatchObject([{ sourceKind: "blocker_attention", subject: { id: issueId },
+      audience: { reason: "escalation_owner" } }]);
+    expect.soft((await request(app).get(`${api}/attention?view=company&all=true`).expect(200)).body.items).toEqual([]);
+    expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(1);
+    const again = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body;
+    expect.soft(again.items.filter((item: { sourceKind?: string }) => item.sourceKind === "blocker_attention")).toHaveLength(1);
+  }
+
+  it("keeps a blocked task covered while its fresh continuation is scheduled in hourly back-off", async () => {
+    const { issueId, app, api } = await fileRecovery("complete");
+    const now = Date.now();
+    await scheduleFreshCheck(issueId, { kind: "backoff", checks: 1, checkedAt: now, nextCheckAt: now + 3_000_000 });
+    await expectNoBlockerCard(issueId, app, api);
+  });
+
+  it("shows the blocker card once when the scheduled fresh-continuation check runs and cannot continue", async () => {
+    const { issueId, app, api, companyId } = await fileRecovery("complete");
+    const now = Date.now();
+    const nextCheckAt = now + 3_000_000;
+    await scheduleFreshCheck(issueId, { kind: "backoff", checks: 1, checkedAt: now, nextCheckAt });
+    await expectNoBlockerCard(issueId, app, api);
+
+    const result = await continueHeldExecutions(h.db, new Date(nextCheckAt));
+    expect(result).toMatchObject({ checked: 1, continued: 0 });
+    const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(hold!.evidence.freshContinuationCheck).toMatchObject({ kind: "person_owned",
+      reason: "blocked_by_another_decision", nextCheckAt: nextCheckAt + 60 * 60_000 });
+    await expectOneBlockerCard(issueId, app, api);
+    expect((await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))))
+      .toHaveLength(1);
+    expect(companyId).toBeTruthy();
+  });
+
+  it.each(["no check", "past check"] as const)("still shows the blocker card when the hold has %s", async (control) => {
+    const { issueId, app, api } = await fileRecovery("complete");
+    if (control === "past check") {
+      const now = Date.now();
+      await scheduleFreshCheck(issueId, { kind: "backoff", checks: 1, checkedAt: now - 60_000, nextCheckAt: now - 1_000 });
+    }
+    await expectOneBlockerCard(issueId, app, api);
   });
 
   it.each(["active", "escalated", "none"])("routes an assigned channel task with a stranded hold: %s", async (status) => {
