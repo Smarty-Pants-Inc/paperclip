@@ -96,6 +96,12 @@ export type ToolAccessContext = {
    * context and grants, but a block in the moved-to project refuses as well: a move can tighten, never loosen.
    */
   movedToProjectId?: string | null;
+  /**
+   * The run's own task moved after admission: to `movedToProjectId`, or to no project when that is null, or into a
+   * project from an admission under no project. Every matching block then refuses before any grant, with or without a
+   * moved-to project.
+   */
+  movedAfterAdmission?: boolean;
   routineId: string | null;
   gatewayId: string | null;
   applicationId: string | null;
@@ -2327,6 +2333,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         issueId,
         projectId,
         ...(movedToProjectId ? { movedToProjectId } : {}),
+        ...(movedAfterAdmission !== null || movedToProjectId ? { movedAfterAdmission: true } : {}),
         routineId,
         gatewayId,
         applicationId,
@@ -2952,7 +2959,10 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       captureContext?: (context: DecidedToolAccessContext) => void } = {},
   ): Promise<ToolAccessDecision> {
     const consumedRateAdmissions: ConsumedRateAdmission[] = [];
-    const result = await decideInternal(input, options, consumedRateAdmissions);
+    const movedApprovalRestrictions: Array<() => ToolAccessDecision> = [];
+    const decided = await decideInternal(input, options, consumedRateAdmissions, movedApprovalRestrictions);
+    // A required approval of the project a moved task is in now applies only to a call that is otherwise allowed.
+    const result = decided.allowed && movedApprovalRestrictions.length ? movedApprovalRestrictions[0]!() : decided;
     return consumedRateAdmissions.length ? { ...result,
       policyExplanation: { ...result.policyExplanation, consumedRateAdmissions },
     } : result;
@@ -2963,6 +2973,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     options: { cache?: ToolAccessDecisionCache; admittedInvocationId?: string; admittedPreviewHash?: string; sharedRateDecision?: Pick<ToolAccessDecision, "policyExplanation">;
       captureContext?: (context: DecidedToolAccessContext) => void },
     consumedRateAdmissions: ConsumedRateAdmission[],
+    movedApprovalRestrictions: Array<() => ToolAccessDecision> = [],
   ): Promise<ToolAccessDecision> {
     const cache = input.consumeRateLimit === true || options.admittedInvocationId ? undefined : options.cache;
     const cacheState = getDecisionCacheState(cache);
@@ -3088,23 +3099,24 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         },
       );
     }
-    let matchingPolicies = policyMatch.matching;
-    if (ctx.movedToProjectId) {
-      // A block of the project the task moved to refuses as well: the blocks of either project apply.
-      const movedCtx = { ...ctx, projectId: ctx.movedToProjectId };
-      const movedMatch = matchEnabledToolPolicies(enabledPolicies, movedCtx);
+    const matchingPolicies = policyMatch.matching;
+    if (ctx.movedAfterAdmission) {
+      // The task moved after its run was admitted. The blocks of the project the task is in now apply as well as those
+      // of the admitted project: a move can tighten, never loosen.
+      const movedCtx = ctx.movedToProjectId ? { ...ctx, projectId: ctx.movedToProjectId } : null;
+      const movedMatch = movedCtx ? matchEnabledToolPolicies(enabledPolicies, movedCtx) : { matching: [] as typeof matchingPolicies };
       if ("unsupportedConditions" in movedMatch) {
         return decision("deny", "deny_policy_block",
           "Tool access denied because a matching policy uses unsupported runtime conditions.", effectiveProfileIds,
           [movedMatch.unsupportedConditions.policy.id], { redactionPlan: redaction.redactionPlan });
       }
       // The union of both projects' blocks counts: those the moved-to project selects, those the admitted project selects
-      // and those that select both. The task is in the moved-to project now and was admitted under the other, and the
-      // blocks of either would refuse the call on their own. Only the audit ids are deduplicated.
+      // and those that select both. The blocks of either would refuse the call on their own. Only the audit ids are
+      // deduplicated. A move to no project keeps this rule for the admitted project's blocks.
       const movedBlocks = [...matchingPolicies, ...movedMatch.matching].filter(({ policy }) => policy.policyType === "block");
-      // A move can only tighten. A matching block of either project refuses before ANY grant is read: priority orders
-      // the rules of one project among themselves, so an allow of an older age or a lower priority number must not be
-      // read first and win over it (the loop below returns the first match).
+      // A matching block refuses before ANY grant is read: priority orders the rules of one project among themselves, so
+      // an allow of an older age or a lower priority number must not be read first and win over it (the loop below
+      // returns the first match).
       if (movedBlocks.length > 0) {
         const [first] = movedBlocks;
         // A fixed text: a policy's own description is a hidden note that must not reach the model.
@@ -3112,18 +3124,23 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           effectiveProfileIds, [...new Set(movedBlocks.map(({ policy }) => policy.id))], { redactionPlan: redaction.redactionPlan,
             policyExplanation: { policyId: first!.policy.id, policyType: "block", selectorMatched: true, conditionsMatched: first!.conditionEvaluation.matchedGroups } });
       }
-      // A required approval of the project the task moved to is asked before any grant (an allow of the admitted project, or a
-      // global one, must not turn it off): its policies go first, in the moved-to project's own order.
-      const movedApprovals = movedMatch.matching.filter(({ policy }) => policy.policyType === "require_approval");
-      if (movedApprovals.length > 0) {
-        matchingPolicies = [...movedApprovals, ...matchingPolicies.filter(({ policy }) => !movedApprovals.some(entry => entry.policy.id === policy.id))];
-      }
-      // An explicit exclusion in a profile bound to the moved-to project refuses too.
-      const movedProfiles = await effectiveProfiles(movedCtx, cache, cacheState);
-      const excluded = movedProfiles.entries.find((entry) => entry.effect === "exclude" && profileEntryMatches(entry, movedCtx));
-      if (excluded) {
-        return decision("deny", "deny_policy_block", "Tool access is excluded by a profile of the project the task moved to.",
-          effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+      if (movedCtx) {
+        // An explicit exclusion in a profile bound to the moved-to project refuses too.
+        const movedProfiles = await effectiveProfiles(movedCtx, cache, cacheState);
+        const excluded = movedProfiles.entries.find((entry) => entry.effect === "exclude" && profileEntryMatches(entry, movedCtx));
+        if (excluded) {
+          return decision("deny", "deny_policy_block", "Tool access is excluded by a profile of the project the task moved to.",
+            effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
+        }
+        // A required approval of the moved-to project restricts a call that is otherwise permitted: it never grants one, and
+        // an allow of the admitted project, or a global one, must not turn it off (applied to the decision in decide()).
+        const movedApproval = movedMatch.matching.find(({ policy }) => policy.policyType === "require_approval");
+        if (movedApproval) {
+          const { policy, conditionEvaluation } = movedApproval;
+          movedApprovalRestrictions.push(() => requireApproval(ctx, "requires_approval_policy",
+            policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan,
+              policyExplanation: { policyId: policy.id, policyType: policy.policyType, selectorMatched: true, conditionsMatched: conditionEvaluation.matchedGroups } }));
+        }
       }
     }
     const lowTrustCompanyWide = lowTrustBlocksCompanyWideTool(ctx, connectionBoundary);

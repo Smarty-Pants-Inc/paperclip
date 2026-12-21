@@ -7,14 +7,16 @@
  */
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { heartbeatRuns, issues, projects, toolInvocations, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { heartbeatRuns, issues, projects, toolActionRequests, toolInvocations, toolPolicies, toolProfileBindings, toolProfileEntries,
+  toolProfiles } from "@paperclipai/db";
 import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
+import { initializeRunIdentity } from "../services/run-identity.js";
 import { grantLegacyPluginTools } from "./helpers/legacy-plugin-tools.js";
 import {
   createRemoteMcpToolFixture, createRunFixture, createTestToolGatewayService, createToolGatewayDbHarness,
-  describeToolGatewayEmbeddedPostgres, runSessionInput,
+  describeToolGatewayEmbeddedPostgres, reviewNotePolicyRow, runSessionInput,
 } from "./helpers/tool-gateway-service-harness.js";
 
 const paragraph = "Use the release handbook before changing a deployment. Cite the relevant release checklist.";
@@ -162,6 +164,48 @@ describeToolGatewayEmbeddedPostgres("tool gateway: a task moved to another proje
     const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
     await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
     expect(await succeeded()).toHaveLength(0);
+  });
+
+  it("(2h) after a move to NO project, a block that selects only the admitted project still refuses before a global allow", async () => {
+    const f = await movedTask();
+    await h.db.update(issues).set({ projectId: null }).where(eq(issues.id, f.issue.id));
+    await grantLegacyPluginTools(h.db, f.company.id, "fixture");
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Allow everywhere", policyType: "allow", priority: 10,
+      selectors: { toolName: "fixture:read_status" } });
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Block in the admitted project", policyType: "block", priority: 100,
+      selectors: { toolName: "fixture:read_status", projectIds: [f.admitted.id] } });
+    const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    expect(await succeeded()).toHaveLength(0);
+  });
+
+  it("(2i) a required approval of the project the task moved INTO never grants a call: with no grant, the call is refused, not asked", async () => {
+    const f = await movedTask();
+    await grantLegacyPluginTools(h.db, f.company.id, "fixture");
+    await h.db.insert(toolPolicies).values({ companyId: f.company.id, name: "Approval in the moved-to project", policyType: "require_approval",
+      selectors: { toolName: "fixture:read_status", projectIds: [f.moved.id] } });
+    const gateway = createTestToolGatewayService(h.db, { pluginToolDispatcher: allowFixtureDispatcher() });
+    await expect(callTool(gateway, f)).rejects.toMatchObject({ status: 403, reasonCode: "deny_default" });
+    expect(await h.db.select().from(toolActionRequests)).toHaveLength(0);
+  });
+
+  it("(2j) approving the required approval of the project the task moved INTO runs the call on the admitted project", async () => {
+    const f = await movedTask();
+    // Real runner calls carry immutable identity in their signed approval.
+    await initializeRunIdentity(h.db, { companyId: f.company.id, runId: f.run.id, issueId: f.issue.id, responsibleUserId: null, cause: "company_default" });
+    await h.db.insert(toolPolicies).values([
+      { companyId: f.company.id, name: "Allow note writes", policyType: "allow", priority: 10, selectors: { toolName: "mcp-remote-fixture:update_note" } },
+      { ...reviewNotePolicyRow(f.company), priority: 100, selectors: { toolName: "mcp-remote-fixture:update_note", projectIds: [f.moved.id] } },
+    ]);
+    const gateway = createTestToolGatewayService(h.db);
+    const session = await gateway.createSession(runSessionInput(f.company, f.agent, f.run));
+    expect(session.projectId).toBe(f.admitted.id);
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: "mcp-remote-fixture:update_note",
+      parameters: { noteId: "n1", body: "reviewed body" } })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [actionRequest] = await h.db.select().from(toolActionRequests).where(eq(toolActionRequests.companyId, f.company.id));
+    // The approved call is rebuilt on the run's admitted project, which the run's saved context names.
+    await expect(gateway.approveActionRequest({ companyId: f.company.id, actionRequestId: actionRequest!.id, actor: { userId: "board-user" } }))
+      .resolves.toMatchObject({ status: "executed", resultSummary: expect.stringContaining("bodyLength") });
   });
 
   /** A run admitted under NO project (saved as an explicit null), whose task is now in a project. */

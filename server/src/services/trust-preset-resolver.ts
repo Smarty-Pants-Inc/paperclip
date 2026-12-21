@@ -405,6 +405,18 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
   if (admittedSide) {
     const admitted = mergeSide(admittedSide);
     if (admitted && isTrustPresetResolution(admitted)) return admitted;
+    // A low-trust side with no boundary scope is an empty scope, as a single low-trust boundary without one is: the AND of
+    // the two sides then allows nothing, and the other side's scope must not stand in for it.
+    for (const [side, merged] of [[sources, live], [admittedSide, admitted]] as const) {
+      if (side.some((source) => source.impliesLowTrust) && (!merged || !hasBoundaryScope(merged as LowTrustBoundary))) {
+        return deny(
+          "missing_low_trust_boundary_scope",
+          null,
+          MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL,
+          sourcePresets,
+        );
+      }
+    }
     const both = combineBoundariesStrictly(live as (LowTrustBoundary & { companyId: string }) | null,
       admitted as (LowTrustBoundary & { companyId: string }) | null, sourcePresets);
     if (both && isTrustPresetResolution(both)) return both;

@@ -289,6 +289,20 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(await snapshotOf(run.id)).toMatchObject({ executionPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } });
   }, 60_000);
 
+  it("refuses the run when the project the task moved INTO is low-trust with no boundary scope, though the admitted project names one", async () => {
+    const f = await seed();
+    const boundary = { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, allowedAgentIds: [f.agentId], allowedToolClasses: ["read"] };
+    await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET, trustBoundary: boundary } } })
+      .where(eq(projects.id, f.p1));
+    // Low trust with no boundary is an empty scope on its own side: the admitted project's scope must not stand in for it.
+    await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } } })
+      .where(eq(projects.id, f.p2));
+    const run = await runMovedAtPreparation(f);
+    const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(row).toMatchObject({ status: "failed", errorCode: "missing_low_trust_boundary_scope" });
+    expect(seen.has(run.id)).toBe(false);
+  }, 60_000);
+
   it("admits a run under NO project when its task has none, whatever stale project the wake's caller sent: no project environment", async () => {
     const f = await seed();
     await db.update(issues).set({ projectId: null }).where(eq(issues.id, f.issueId));

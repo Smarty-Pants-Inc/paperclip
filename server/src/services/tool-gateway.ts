@@ -3038,6 +3038,22 @@ export function createToolGatewayService(
     });
   }
 
+  /**
+   * The project a run-bound invocation decides under when it is rebuilt (an approved action, a review): the project its
+   * run was admitted under, which a later move of the task does not change (resolveRunContext), else the task's project.
+   */
+  async function invocationRunProjectId(runId: string | null, taskProjectId: string | null): Promise<string | null> {
+    if (!runId) return taskProjectId;
+    const [run] = await db
+      .select({ projectId: runAdmittedProjectIdSql(), admittedNoProject: runAdmittedNoProjectSql() })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId))
+      .limit(1);
+    if (!run) return taskProjectId;
+    if (run.admittedNoProject) return null;
+    return stringValue(run.projectId) ?? taskProjectId;
+  }
+
   // What each authenticated session already read: listing seeds and the
   // responsible person for its activity rows.
   const sessionAttribution = createGatewaySessionAttribution<ToolGatewaySession>(db);
@@ -12784,7 +12800,7 @@ export function createToolGatewayService(
         agentId,
         runId: invocation.runId,
         issueId: invocation.issueId,
-        projectId: issue?.projectId ?? null,
+        projectId: await invocationRunProjectId(invocation.runId, issue?.projectId ?? null),
         gatewayId: invocation.gatewayId,
         gatewayPublicId: invocation.gatewayPublicId,
         gatewayTokenId: invocation.gatewayTokenId,
@@ -15196,7 +15212,7 @@ export function createToolGatewayService(
             gatewayTokenId: invocation.gatewayTokenId,
             runId: invocation.runId,
             issueId: issue.id,
-            projectId: issue.projectId,
+            projectId: await invocationRunProjectId(invocation.runId, issue.projectId),
             createdAt: new Date(),
             expiresAt: new Date(Date.now() + DEFAULT_SESSION_TTL_MS),
           };
