@@ -1,3 +1,4 @@
+import type { RecoverableScanLease } from "./instance-scan-lease.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
@@ -30,6 +31,8 @@ export function terminalWorkspaceTargetsFromHints(hints?: ReadonlySet<string>): 
 export function registerTerminalWorkspaceWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
   service: {
+    scanLease?: RecoverableScanLease;
+    localFolderWork?: boolean;
     sweepTerminalWorkspaces(
       limit?: number,
       signal?: AbortSignal,
@@ -55,6 +58,8 @@ export function registerTerminalWorkspaceWork(
   let backstopArmed = false;
   let lastFullRotationAt = Date.now();
   let continuing = false;
+  let rotationOwed = false;
+  let unsubscribe: (() => void) | undefined;
   let pluginRefresh = false;
   const pendingWorkspaceIds = new Set<string>(), pendingIssueIds = new Set<string>();
   const pendingCount = () => pendingWorkspaceIds.size + pendingIssueIds.size;
@@ -67,6 +72,7 @@ export function registerTerminalWorkspaceWork(
   };
   const worker = coordinator.register(DELIVERY_QUEUES.terminalWorkspaces, {
     retryMs: TERMINAL_WORKSPACE_RETRY_MS,
+    onStop: () => unsubscribe?.(),
     onSettled: hints => {
       backstopArmed = true;
       if (hints?.has(TERMINAL_WORKSPACE_PLUGIN_HINT)) pluginRefresh = true;
@@ -101,10 +107,24 @@ export function registerTerminalWorkspaceWork(
         }
       }
       const backstopDue = backstopArmed && Date.now() >= lastFullRotationAt + TERMINAL_WORKSPACE_BACKSTOP_MS;
-      if (startup || backstopDue || legacyDue || (continuing && Date.now() >= lastRotationPageAt + 1000)) {
-        lastRotationPageAt = Date.now();
-        if (!continuing) { lastFullRotationAt = Date.now(); backstopArmed = false; pluginRefresh = false; }
-        return service.sweepTerminalWorkspaces(50, signal, options);
+      if (startup || rotationOwed || backstopDue || legacyDue || (continuing && Date.now() >= lastRotationPageAt + 1000)) {
+        rotationOwed = Boolean(service.scanLease);
+        const admitted = !service.scanLease || await service.scanLease.admit(continuing);
+        if (service.scanLease && (signal.aborted || !canRun())) return { checked: 0 };
+        if (admitted) {
+          lastRotationPageAt = Date.now();
+          if (!continuing) {
+            lastFullRotationAt = Date.now();
+            backstopArmed = false;
+            if (!service.scanLease) pluginRefresh = false;
+          }
+          const result = await service.sweepTerminalWorkspaces(50, signal, options);
+          rotationOwed = false;
+          return result;
+        }
+        // An empty target set runs the local folder prelude without
+        // selecting the fleet. Never discard a hint on a denied rotation.
+        if (startup && service.localFolderWork) prelude = true;
       }
       if (pendingCount() === 0 && !prelude) return { checked: 0 };
       const targets = takeTargets();
@@ -119,7 +139,7 @@ export function registerTerminalWorkspaceWork(
     hasPending: async () => {
       if (canRun()) continuing = service.hasTerminalWorkspaceSweepContinuation();
       if (!canRun()) next = Date.now() + TERMINAL_WORKSPACE_RETRY_MS;
-      else if (continuing) next = Math.max(Date.now(), lastRotationPageAt + 1000);
+      else if (continuing && !rotationOwed) next = Math.max(Date.now(), lastRotationPageAt + 1000);
       else if (pendingCount() > 0 || pluginRefresh) next = Date.now();
       else {
         const deadline = await service.nextTerminalWorkspaceSweepAt();
@@ -128,7 +148,10 @@ export function registerTerminalWorkspaceWork(
         dueAt = next;
         recovered = true;
       }
-      if (backstopArmed && canRun()) {
+      if (rotationOwed && canRun()) {
+        const retry = service.scanLease?.retryAt();
+        if (retry != null) next = next === null ? retry : Math.min(next, retry);
+      } else if (backstopArmed && canRun()) {
         const backstopAt = lastFullRotationAt + TERMINAL_WORKSPACE_BACKSTOP_MS;
         next = next === null ? backstopAt : Math.min(next, backstopAt);
       }
@@ -136,5 +159,6 @@ export function registerTerminalWorkspaceWork(
     },
     nextRunAt: () => next,
   });
+  unsubscribe = service.scanLease?.subscribe(worker.wake);
   return { ...worker, hasUnrecoveredWork: () => !recovered };
 }
