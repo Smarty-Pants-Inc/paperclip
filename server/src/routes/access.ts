@@ -110,8 +110,6 @@ import {
 } from "../services/company-member-roles.js";
 import { agentJoinGrantsFromDefaults as standardAgentJoinGrantsFromDefaults, assertNoDuplicateInviteGrantKeys, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
 import { INBOX_READ_DROPPED_WARNING, stripInboxReadFromDefaults } from "../services/inbox-read-grant-scope.js";
-import { APPROVALS_DECIDE_DROPPED_WARNING, stripApprovalsDecideFromDefaults } from "../services/approvals-decide-grant.js";
-// Fork: invitation defaults never carry the personal approvals:decide grant either.
 import {
   collapseDuplicatePendingHumanJoinRequests,
   findReusableHumanJoinRequest,
@@ -3250,25 +3248,12 @@ export function accessRoutes(
         details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "create" },
       });
     }
-    // Fork: a personal approvals:decide grant never rides in invitation defaults.
-    const personalStripped = stripApprovalsDecideFromDefaults(stripped.defaults);
-    if (personalStripped.dropped) {
-      await logActivity(db, {
-        companyId: input.companyId,
-        actorType: input.req.actor.type === "agent" ? "agent" : "user",
-        actorId: input.req.actor.type === "agent" ? input.req.actor.agentId ?? "unknown-agent" : input.req.actor.userId ?? "board",
-        action: "invite.approvals_decide_grant_dropped",
-        entityType: "company",
-        entityId: input.companyId,
-        details: { reason: "invitation_defaults_never_carry_approvals_decide", stage: "create" },
-      });
-    }
     const insertValues = {
       companyId: input.companyId,
       inviteType: "company_join" as const,
       allowedJoinTypes: input.allowedJoinTypes,
       defaultsPayload: mergeInviteDefaults(
-        personalStripped.defaults,
+        stripped.defaults,
         normalizedAgentMessage,
         effectiveHumanRole,
       ),
@@ -3306,10 +3291,7 @@ export function accessRoutes(
       token,
       created,
       normalizedAgentMessage,
-      warnings: [
-        ...(stripped.dropped ? [INBOX_READ_DROPPED_WARNING] : []),
-        ...(personalStripped.dropped ? [APPROVALS_DECIDE_DROPPED_WARNING] : []),
-      ],
+      warnings: stripped.dropped ? [INBOX_READ_DROPPED_WARNING] : [],
     };
   }
 
@@ -4423,8 +4405,6 @@ export function accessRoutes(
       // invite never confers inbox:read: dropped, logged, and said in the answer.
       assertNoDuplicateInviteGrantKeys(invite.defaultsPayload as Record<string, unknown> | null);
       const inviteStripped = stripInboxReadFromDefaults(invite.defaultsPayload as Record<string, unknown> | null);
-      // Fork: a stored invite defaults payload never confers the personal approvals:decide grant.
-      const invitePersonalStripped = stripApprovalsDecideFromDefaults(inviteStripped.defaults);
       if (existing.requestType === "human") {
         if (!existing.requestingUserId)
           throw conflict("Join request missing user identity");
@@ -4439,7 +4419,7 @@ export function accessRoutes(
           "active"
         );
         const grants = humanJoinGrantsFromDefaults(
-          invitePersonalStripped.defaults,
+          invite.defaultsPayload as Record<string, unknown> | null,
           membershipRole
         );
         await access.setPrincipalGrants(
@@ -4513,7 +4493,7 @@ export function accessRoutes(
           "member",
           "active"
         );
-        const grants = agentJoinGrantsFromDefaults(invitePersonalStripped.defaults, hiredAgentId);
+        const grants = agentJoinGrantsFromDefaults(inviteStripped.defaults, hiredAgentId);
         await access.setPrincipalGrants(
           companyId,
           "agent",
@@ -4530,17 +4510,6 @@ export function accessRoutes(
             entityType: "agent",
             entityId: hiredAgentId,
             details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "approve", inviteId: invite.id, joinRequestId: requestId },
-          });
-        }
-        if (invitePersonalStripped.dropped) {
-          await logActivity(db, {
-            companyId,
-            actorType: req.actor.type === "agent" ? "agent" : "user",
-            actorId: req.actor.type === "agent" ? req.actor.agentId ?? "unknown-agent" : req.actor.userId ?? "board",
-            action: "invite.approvals_decide_grant_dropped",
-            entityType: "agent",
-            entityId: hiredAgentId,
-            details: { reason: "invitation_defaults_never_carry_approvals_decide", stage: "approve", inviteId: invite.id, joinRequestId: requestId },
           });
         }
       }
@@ -4579,13 +4548,9 @@ export function accessRoutes(
         }).catch(() => {});
       }
 
-      const joinWarnings = [
-        ...(inviteStripped.dropped ? [INBOX_READ_DROPPED_WARNING] : []),
-        ...(invitePersonalStripped.dropped ? [APPROVALS_DECIDE_DROPPED_WARNING] : []),
-      ];
       res.json({
         ...toJoinRequestResponse(approved),
-        ...(joinWarnings.length > 0 ? { warnings: joinWarnings } : {})
+        ...(inviteStripped.dropped ? { warnings: [INBOX_READ_DROPPED_WARNING] } : {})
       });
     }
   );
