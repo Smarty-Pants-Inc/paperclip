@@ -3,7 +3,7 @@ import { and, asc, eq, gt, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
-import { assignmentWakePayloadSql, nativeStatusWakeNotHeldByCompanyPauseSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
+import { assignmentWakePayloadSql, nativeStatusWakeNotHeldByCompanyPauseSql, nativeStatusWakeSourceSql, type DeferredExecutionScope, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { dependencyResolvedWakePayloadSql } from "../issue-dependency-wakeups.js";
 import { DEFERRED_CHAT_WAKE_RETRY_KEY, deferredChatWakeNextAttemptAt } from "../durable-chat-wakeup.js";
@@ -87,7 +87,7 @@ export function registerDeferredReceiptWork(
           sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
           kind === "native" ? and(
             eq(agentWakeupRequests.requestedByActorType, "system"),
-            eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+            nativeStatusWakeSourceSql,
             sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
             isNull(agentWakeupRequests.runId),
             nativeStatusWakeNotHeldByCompanyPauseSql,
