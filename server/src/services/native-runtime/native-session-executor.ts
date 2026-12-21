@@ -183,7 +183,7 @@ import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
-import { createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { antigravityAccountRefusalCode, createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, withAntigravityAccountRefusal, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { nativeToolCatalogFallbackMode, openWithNativeToolCatalog, type NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
@@ -427,7 +427,7 @@ import {
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
 } from "./native-session-resume.js";
-import type { ConnectionInstructionOmission } from "../connection-instructions.js";
+import type { ConnectionReplay } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launch.js";
@@ -10106,8 +10106,8 @@ type NativeSessionContinuationMatchOptions = {
   codeModeEnabled: boolean;
   recordedPreviousToolContractFingerprint?: string;
   recordedCurrentToolContractFingerprint?: string;
-  /** The checkpoint selection's own authorization (runtime-selection allowPiConnectionNotice): this run's verified omissions. */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  /** The checkpoint selection's verified notice or change in available connections. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** The checkpoint selection's own authorizations for replay at the next launch. */
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
@@ -10164,9 +10164,7 @@ function matchesNativeSessionContinuation(
   if (previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
     piRuntimePromptRefreshMatches(previous, current, originalContext ? options : undefined) && "runtimeContext" in current &&
     nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
-  // Fork (pi_rpc): the checkpoint selection's connection-notice rule, under the selection's own authorization only (this run's
-  // verified omissions, carried here): the saved block is exactly this run's standing block plus this run's notice. Every other
-  // rule above then applies to the rest. Without the authorization nothing is accepted. The process is still not reused.
+  // Use the same verified connection change as the checkpoint selector. Recheck everything else; this does not allow process reuse.
   if (allowPiConnectionNotice?.length && "runtimeContext" in saved && "runtimeContext" in current && saved.provider.kind === "pi_rpc" &&
     current.provider.kind === "pi_rpc" && previous.binding.runId !== current.binding.runId &&
     previous.binding.issueId === current.binding.issueId) {
@@ -10191,13 +10189,13 @@ export function matchesRemoteWarmExecution(
   previous: NativeExecutionInput,
   current: NativeExecutionInput,
   toolRefreshOnResume?: boolean,
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>,
 ): boolean;
 export function matchesRemoteWarmExecution(
   previous: NativeExecutionInput,
   current: NativeExecutionInput,
   optionsOrToolRefresh?: RemoteWarmExecutionMatchOptions | boolean,
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>,
 ): boolean {
   const options: NativeSessionContinuationMatchOptions = typeof optionsOrToolRefresh === "object"
     ? { ...optionsOrToolRefresh, executionTargetKind: "remote" }
@@ -10222,7 +10220,7 @@ export function piPackPredecessorMatches(
   execution: NativeExecutionInput,
   predecessorRunId: string,
   toolRefreshOnResume?: boolean,
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>,
   codeModeEnabled = false,
   allowPiInstructionChange?: boolean,
 ): boolean {
@@ -10240,8 +10238,7 @@ async function recordedPiPredecessorProviderDigest(input: {
   /** Already authenticated by inspectRemoteWarmSessionRecovery, for this identity only. */
   warmPreviousExecution?: NativeExecutionInput;
   toolRefreshOnResume?: boolean;
-  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   /** Upstream's Code Mode for this run (instance enableCodeMode under the fork's switch). */
   codeModeEnabled?: boolean;
@@ -12151,9 +12148,12 @@ export { nativeProviderUsageLimitFromEvent };
 export function nativeStartupFailureMessage(
   sourceFailureCode: string,
   originalMessage: string,
-  providerFailure: { message: string } | null,
+  providerFailure: { message: string; providerCode?: string } | null,
 ): string {
-  if (sourceFailureCode === ANTIGRAVITY_SWARM_UNAVAILABLE && providerFailure?.message.trim()) return providerFailure.message.trim();
+  const accountRefusal = sourceFailureCode === NATIVE_PROVIDER_STARTUP_REJECTED
+    && (providerFailure?.providerCode === "AGY_CREDITS_NOT_OFF" || providerFailure?.providerCode === "AGY_SIGN_IN_REQUIRED");
+  if ((sourceFailureCode === ANTIGRAVITY_SWARM_UNAVAILABLE || accountRefusal) && providerFailure?.message.trim())
+    return providerFailure.message.trim();
   return runFailureMessage({ errorCode: sourceFailureCode, error: originalMessage })!;
 }
 
@@ -12741,6 +12741,10 @@ function classifyNativeSessionFailure(
   // before any prompt, so provider work cannot have started. An indeterminate
   // outcome stays generic.
   if (/\bPRP command session\.open (?:failed|rejected): /.test(message)) {
+    // A deterministic account refusal (Antigravity's credits-off or sign-in
+    // checks) names its closed code in the Runner's structured result; the
+    // same run cannot open a provider session until the person repairs it.
+    if (antigravityAccountRefusalCode(error)) return NATIVE_PROVIDER_STARTUP_REJECTED;
     // The sidecar's closed classification says the provider cannot run the
     // selected model. A same-run bootstrap retry would open the same session
     // and fail the same way, so this needs a model choice, not a retry.
@@ -14147,8 +14151,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   /** Retire a retained transport so recovery can replace provider tool declarations. */
   refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
-  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
   db: Db;
@@ -18802,9 +18805,18 @@ async function executePaperclipNativeSessionAttempt(
       // A later error (a busy agent-directory checkpoint, say) can end an
       // attempt whose turn already failed with a typed usage limit. Keep that
       // limit as the run's failure so its hold, report filter and message hold.
+      // The failure the Runner sent is kept as received. When the server types an
+      // Antigravity account refusal from its closed code, the typed failure is the
+      // run's providerFailure and the received one is stored beside it, never lost.
+      const receivedFailure = providerFailureFromError(error);
+      const typedErrorFailure = withAntigravityAccountRefusal(error, receivedFailure);
+      // Kept for operators as the Runner sent it, with any credential-shaped text in it masked, as the run's other
+      // provider text is; both records then also mask the run's registered secrets.
+      const receivedProviderFailure = receivedFailure && typedErrorFailure !== receivedFailure
+        ? redactNativeResultText(receivedFailure) : null;
       const attemptFailure = nativeAttemptProviderFailure({
         sourceFailureCode,
-        errorFailure: providerFailureFromError(error),
+        errorFailure: typedErrorFailure,
         observedUsageLimit: providerFailureObservation.usageLimitFailure(),
         errorMessage: error instanceof Error ? error.message : String(error),
       });
@@ -18819,8 +18831,12 @@ async function executePaperclipNativeSessionAttempt(
       const providerRefusal = nativeProviderRefusalEvidence({ providerFailure: providerFailure ?? recoveryProviderFailure, providerFailedStage });
       const startupFailureSignature = recoveryEvidence.recoveryMode === "bootstrap_retry" || remoteStartupRejection
         ? nativeStartupFailureSignature(providerFailure) : null;
+      const accountRefusalCode = antigravityAccountRefusalCode(error);
       const startupRejectedAction = repeatedRemoteStartupFailure && providerFailure
-        ? nativeRepeatedStartupFailureAction(providerFailure.message) : NATIVE_PROVIDER_STARTUP_REJECTED_ACTION;
+        ? nativeRepeatedStartupFailureAction(providerFailure.message)
+        : accountRefusalCode && providerFailure
+          ? `${providerFailure.message.trim()} Automatic retries are stopped; Retry after fixing the account setting.`
+          : NATIVE_PROVIDER_STARTUP_REJECTED_ACTION;
       // Pre-provider startup retries back off and wait out a known provider
       // limit; their exhaustion explains the startup failure.
       const startupRetryExhausted =
@@ -19011,6 +19027,7 @@ async function executePaperclipNativeSessionAttempt(
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
+              || ${receivedProviderFailure ? sql`jsonb_build_object('receivedProviderFailure', coalesce(${heartbeatRuns.resultJson}->'receivedProviderFailure', ${JSON.stringify(outputRedactor.redact(receivedProviderFailure))}::jsonb))` : sql`'{}'::jsonb`}
               || ${startupProviderLimit && phase === "terminal_failure"
                 // providerFailure keeps an earlier attempt's failure; this names the limit that ended the run.
                 ? sql`jsonb_build_object('providerLimitStartup', ${JSON.stringify({
@@ -19078,6 +19095,7 @@ async function executePaperclipNativeSessionAttempt(
             failureDetail: outputRedactor.redact({
               message,
               ...(providerFailure ? { providerFailure } : {}),
+              ...(receivedProviderFailure ? { receivedProviderFailure } : {}),
               ...(recoveryProviderFailure ? { recoveryProviderFailure } : {}),
               ...(providerFailedStage ? { providerFailedStage } : {}),
               ...(providerCrash ? { providerCrash } : {}),
@@ -23050,8 +23068,7 @@ export async function createRunnerdBackend(input: {
   codeModeEnabled?: boolean;
   refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
-  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
   db: Db;
