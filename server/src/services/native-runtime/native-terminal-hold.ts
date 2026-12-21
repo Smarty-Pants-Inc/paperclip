@@ -19,6 +19,8 @@ export const UNVERIFIED_PROVIDER_FAILURE = "provider_failure_meaning_unverified"
  * any other driver's crash is the board's (native-session-executor.ts).
  */
 export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed";
+/** An ingress startup failure before provider work on a warm run that carries only its predecessor's checkpoint. */
+export const RUNNER_INGRESS_STARTUP_FAILED_HOLD_CAUSE = "runner_ingress_startup_failed";
 export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE];
 
 /** Only the system wake needs the old task decision. A person's own message or Retry
@@ -139,8 +141,27 @@ export function systemHeldProviderCrashCondition() {
 // Neither the failure code nor the recovery mode alone implies a system wait.
 const INTERRUPTION = "native_session_interrupted";
 const AMBIGUOUS = "ambiguous_state";
-export function isAmbiguousNativeInterruption(cause: string, recoveryMode: unknown) {
-  return cause === INTERRUPTION && recoveryMode === AMBIGUOUS;
+export function isAmbiguousNativeInterruption(cause: string, recoveryMode: unknown, inheritedCheckpointOnly?: unknown) {
+  return cause === INTERRUPTION && recoveryMode === AMBIGUOUS
+    || cause === RUNNER_INGRESS_STARTUP_FAILED_HOLD_CAUSE && recoveryMode === AMBIGUOUS && inheritedCheckpointOnly === true;
+}
+
+/** A warm ingress startup failure with only the predecessor's checkpoint is the system's to continue, like an
+ * ambiguous interruption. The same failure after recorded provider work stays the board's. */
+export function isSystemHeldInheritedIngress(hold: { cause: string; ownerType: string; status: string; kind: string;
+  evidence: Record<string, unknown> }): boolean {
+  return hold.cause === RUNNER_INGRESS_STARTUP_FAILED_HOLD_CAUSE && hold.ownerType === "system"
+    && ["active", "escalated"].includes(hold.status) && hold.kind === "active_run_watchdog"
+    && isAmbiguousNativeInterruption(hold.cause, hold.evidence.recoveryMode, hold.evidence.inheritedCheckpointOnly);
+}
+
+/** SQL twin of `isSystemHeldInheritedIngress`. */
+export function systemHeldInheritedIngressCondition() {
+  return and(eq(issueRecoveryActions.cause, RUNNER_INGRESS_STARTUP_FAILED_HOLD_CAUSE),
+    eq(issueRecoveryActions.ownerType, "system"), inArray(issueRecoveryActions.status, ["active", "escalated"]),
+    eq(issueRecoveryActions.kind, "active_run_watchdog"),
+    sql`${issueRecoveryActions.evidence}->>'recoveryMode' = ${AMBIGUOUS}`,
+    sql`${issueRecoveryActions.evidence}->>'inheritedCheckpointOnly' = 'true'`)!;
 }
 
 /**
@@ -165,6 +186,7 @@ export function systemHeldNativeTerminalHoldCondition() {
         eq(issueRecoveryActions.cause, INTERRUPTION),
         sql`${issueRecoveryActions.evidence}->>'recoveryMode' = ${AMBIGUOUS}`,
       ),
+      systemHeldInheritedIngressCondition(),
     ),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
   )!;

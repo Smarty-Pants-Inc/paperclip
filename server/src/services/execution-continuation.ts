@@ -153,12 +153,19 @@ const object = (v: unknown): Record<string, unknown> =>
     : {};
 const string = (v: unknown) =>
   typeof v === "string" && v.length > 0 ? v : null;
-/** A session control run (Compact now, a goal control or a goal heartbeat) submits that control, never the task's opening. */
-export const submitsNoTaskOpening = (context: unknown) => {
-  const snapshot = object(context);
-  return isContextCompactionRun(snapshot) || !!string(snapshot.goalControlRequestId)?.trim()
-    || snapshot.resumeSessionGoalHeartbeat === true;
+/** The three persisted context-snapshot fields that decide whether a run submits the task's opening. */
+export type TaskOpeningMaintenanceFields = {
+  contextCompactionRequestId?: unknown;
+  goalControlRequestId?: unknown;
+  resumeSessionGoalHeartbeat?: unknown;
 };
+
+/** A session control run (Compact now, a goal control or a goal heartbeat) submits that control, never the task's opening. */
+export const submitsNoTaskOpeningFields = (fields: TaskOpeningMaintenanceFields) =>
+  (typeof fields.contextCompactionRequestId === "string" && fields.contextCompactionRequestId.trim().length > 0)
+  || !!string(fields.goalControlRequestId)?.trim()
+  || fields.resumeSessionGoalHeartbeat === true;
+export const submitsNoTaskOpening = (context: unknown) => submitsNoTaskOpeningFields(object(context));
 const historyResult = sql<Record<string, unknown> | null>`case
   when jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then (
     select coalesce(jsonb_object_agg(field.key, case
