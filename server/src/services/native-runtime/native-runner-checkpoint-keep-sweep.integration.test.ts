@@ -1,0 +1,450 @@
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import {
+  agentTaskSessions, agents, closeCheckpointDb, companies, createDb, environmentLeases, environments, heartbeatRuns, issues,
+  nativeRunFinalizations, nativeRunnerCheckpoints,
+} from "@paperclipai/db";
+import {
+  decryptNativeRunnerCheckpointParts,
+  insertMigratedNativeRunnerCheckpoint,
+  loadNativeRunnerCheckpoint,
+  nativeRunnerCheckpointWriter,
+  restoreNativeRunnerCheckpoint,
+} from "./native-runner-checkpoint.js";
+import { nativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
+import { findNativeSessionResumeRun } from "./native-session-resume.js";
+import {
+  NATIVE_CHECKPOINT_ARCHIVE_PREFIX,
+  NATIVE_CHECKPOINT_ARCHIVE_SCHEMA,
+  readNativeCheckpointKeepSweepMode,
+  registerNativeCheckpointKeepSweepWork,
+  sweepNativeRunnerCheckpointsKeepNewest,
+  type NativeCheckpointArchive,
+  type NativeCheckpointKeepSweepMode,
+  type NativeCheckpointKeepSweepWalkTotals,
+} from "./native-runner-checkpoint-keep-sweep.js";
+import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { logger } from "../../middleware/logger.js";
+import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
+import type { StorageService } from "../../storage/types.js";
+import { DurablePrpControlPlane, decodeDurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const RUNNER_VERSION = "0.3.0";
+const RUNNER_DIGEST = `sha256:${"a".repeat(64)}`;
+const HOUR = 3_600_000;
+
+type Task = { companyId: string; agentId: string; issueId: string };
+type Run = Task & { runId: string; sessionId: string; runnerInstanceId: string };
+type StoredRow = { part: string; material: string };
+
+(support.supported ? describe : describe.skip)("native runner checkpoint keep sweep", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let otherDb: ReturnType<typeof createDb>;
+  const roots: string[] = [];
+  const tempDir = (prefix = "checkpoint-keep-sweep-") => {
+    const dir = mkdtempSync(resolve(tmpdir(), prefix));
+    roots.push(dir);
+    return dir;
+  };
+
+  beforeAll(async () => {
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("base64");
+    temporary = await startEmbeddedPostgresTestDatabase("paperclip-checkpoint-keep-sweep-");
+    db = createDb(temporary.connectionString);
+    otherDb = createDb(temporary.connectionString);
+  }, 60_000);
+  afterAll(async () => {
+    if (db) await closeCheckpointDb(db, 1);
+    await otherDb?.$client.end({ timeout: 1 });
+    await db?.$client.end({ timeout: 1 });
+    await temporary?.cleanup();
+    for (const dir of roots) rmSync(dir, { recursive: true, force: true });
+  });
+  // Each sweep reads the whole database; no case may leave candidates for the next.
+  afterEach(async () => {
+    await db.execute(sql`delete from native_runner_checkpoints`);
+  });
+
+  const newTask = async (): Promise<Task> => {
+    const [company] = await db.insert(companies).values({ name: "Keep sweep", issuePrefix: uniqueIssuePrefix("KS") }).returning();
+    const [agent] = await db.insert(agents).values({ companyId: company!.id, name: "Keep sweep agent", adapterType: "process" }).returning();
+    const [issue] = await db.insert(issues).values({ companyId: company!.id, title: "Made-up task" }).returning();
+    return { companyId: company!.id, agentId: agent!.id, issueId: issue!.id };
+  };
+
+  /** A run of the session with a real Runner checkpoint (made-up content), stored by the migration writer. */
+  const addRun = async (task: Task, sessionId: string, createdAt: Date, options: {
+    status?: string; phase?: string; neverOpened?: boolean; storeCheckpoint?: boolean;
+  } = {}): Promise<Run> => {
+    const runId = randomUUID(), runnerInstanceId = randomUUID();
+    const status = options.status ?? (options.neverOpened ? "failed" : "succeeded");
+    const live = ["queued", "running"].includes(status);
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId: task.companyId, agentId: task.agentId, status, runtimeMode: "native",
+      nativeIssueId: task.issueId, issueId: task.issueId, nativeSessionId: sessionId, runnerInstanceId, createdAt,
+      finishedAt: live ? null : new Date(createdAt.getTime() + 1_000),
+      runnerProfileJson: { sessionCheckpoint: {
+        identity: { companyId: task.companyId, agentId: task.agentId, issueId: task.issueId, runId, sessionId },
+        backendKind: "native", driverKind: "made-up", sessionId: "made-up-provider-session",
+        providerSessionId: "made-up-provider-session", cursor: null,
+      } },
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId, companyId: task.companyId, issueId: task.issueId, attempt: 0, controllerGeneration: 1,
+      phase: options.phase ?? (live ? "observed" : options.neverOpened ? "terminal_failure" : "committed"),
+    });
+    if (options.neverOpened) {
+      const [environment] = await db.insert(environments).values({ name: `env-${randomUUID()}`, driver: "sandbox" }).returning();
+      await db.insert(environmentLeases).values({
+        companyId: task.companyId, environmentId: environment!.id, heartbeatRunId: runId, provider: "test",
+        providerLeaseId: `lease-${randomUUID()}`, status: "released", releasedAt: new Date(createdAt.getTime() + 1_000),
+      });
+    }
+    const run = { ...task, runId, sessionId, runnerInstanceId };
+    if (options.storeCheckpoint !== false) await storeCheckpoint(run, options.neverOpened ? "bootstrap" : "turns");
+    return run;
+  };
+
+  const storeCheckpoint = async (run: Run, kind: "bootstrap" | "turns") => {
+    const core = new DurablePrpControlPlane({
+      stateDirectory: resolve(tempDir(), "control-plane"),
+      identity: { runnerInstanceId: run.runnerInstanceId, environmentLeaseId: `lease-${run.runId}`, runId: run.runId,
+        normalizedSessionId: run.sessionId, turnId: `turn-${run.runId}`, itemId: `item-${run.runId}` },
+      expectedRunnerVersion: RUNNER_VERSION,
+      expectedRunnerDigest: RUNNER_DIGEST,
+    });
+    let captured: Parameters<Parameters<typeof core.setCheckpointPersistence>[0]>[0] | undefined;
+    core.setCheckpointPersistence(async checkpoint => { captured = checkpoint; });
+    core.queueCommand("run.prepare", { prompt: `made-up prompt for ${run.runId}` });
+    core.queueCommand("session.open", { reuse: "same_session" });
+    if (kind === "turns") core.queueCommand("turn.start", { prompt: `made-up turn ${"x".repeat(4_000)}` });
+    await core.flushCheckpoint();
+    await core.stop();
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, run, captured!));
+  };
+
+  const rows = async (runId: string): Promise<StoredRow[]> => [...await db.execute<StoredRow>(sql`
+    select part, material::text as material from native_runner_checkpoints where run_id = ${runId}::uuid order by part`)];
+  const storedBytes = async (runIds: string[]) => (await db.execute<{ total: number }>(sql`
+    select coalesce(sum(pg_column_size(material)), 0)::int as total from native_runner_checkpoints
+    where run_id in (${sql.join(runIds.map(id => sql`${id}::uuid`), sql`, `)})`))[0]!.total;
+  const snapshot = async (runs: Run[]): Promise<Record<string, StoredRow[]>> =>
+    Object.fromEntries(await Promise.all(runs.map(async (run): Promise<[string, StoredRow[]]> => [run.runId, await rows(run.runId)])));
+  const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+
+  const localStore = () => {
+    const root = tempDir("checkpoint-keep-store-");
+    return { root, storage: createStorageService(createLocalDiskStorageProvider(root)) };
+  };
+  /** Every object the sweep wrote for a session, by run id. */
+  const archives = (root: string, run: Pick<Run, "companyId" | "sessionId">): Record<string, NativeCheckpointArchive> => {
+    const dir = join(root, run.companyId, ...NATIVE_CHECKPOINT_ARCHIVE_PREFIX.split("/"), run.sessionId);
+    if (!existsSync(dir)) return {};
+    return Object.fromEntries(readdirSync(dir).map(name => [name.replace(/\.json$/, ""),
+      JSON.parse(readFileSync(join(dir, name), "utf8")) as NativeCheckpointArchive]));
+  };
+  const sweep = (mode: NativeCheckpointKeepSweepMode, storage: StorageService | null) =>
+    sweepNativeRunnerCheckpointsKeepNewest(db, { mode, storage, maxRuns: 200 });
+
+  /** A session of four settled runs, oldest first, an hour apart. */
+  const fourSettledRuns = async (task?: Task) => {
+    const owner = task ?? await newTask();
+    const sessionId = randomUUID();
+    const start = Date.now() - 10 * HOUR;
+    const runs: Run[] = [];
+    for (let index = 0; index < 4; index += 1) runs.push(await addRun(owner, sessionId, new Date(start + index * HOUR)));
+    return runs;
+  };
+
+  it("keeps the newest two runs of a session and exports, verifies and deletes the two oldest", async () => {
+    const runs = await fourSettledRuns();
+    const before = await snapshot(runs);
+    const oldestBytes = await storedBytes([runs[0]!.runId, runs[1]!.runId]);
+    const { root, storage } = localStore();
+
+    const result = await sweep("on", storage);
+
+    expect(await rows(runs[2]!.runId)).toEqual(before[runs[2]!.runId]);
+    expect(await rows(runs[3]!.runId)).toEqual(before[runs[3]!.runId]);
+    expect(await rows(runs[0]!.runId)).toEqual([]);
+    expect(await rows(runs[1]!.runId)).toEqual([]);
+    expect(result).toMatchObject({ exportedRuns: 2, deletedRuns: 2, deletedBytes: oldestBytes });
+    expect(result.notDeleted).toEqual({});
+
+    const exported = archives(root, runs[0]!);
+    expect(Object.keys(exported).sort()).toEqual([runs[0]!.runId, runs[1]!.runId].sort());
+    const cipher = createLocalEncryptedCipher("read");
+    for (const run of runs.slice(0, 2)) {
+      const archive = exported[run.runId]!;
+      const deleted = before[run.runId]!;
+      expect(archive).toMatchObject({ schema: NATIVE_CHECKPOINT_ARCHIVE_SCHEMA, companyId: run.companyId, agentId: run.agentId,
+        issueId: run.issueId, runId: run.runId, nativeSessionId: run.sessionId });
+      expect(archive.manifest).toEqual({
+        partCount: deleted.length,
+        totalBytes: deleted.reduce((sum, row) => sum + Buffer.byteLength(row.material), 0),
+        parts: deleted.map(row => ({ part: row.part, bytes: Buffer.byteLength(row.material), sha256: sha256(row.material) })),
+      });
+      expect(archive.parts.map(part => ({ part: part.part, material: part.material }))).toEqual(deleted);
+      // The copy is the encrypted material as stored; the real decrypt and decode read it back.
+      const records = await decryptNativeRunnerCheckpointParts(cipher, run,
+        archive.parts.map(part => ({ part: part.part, material: JSON.parse(part.material) as Record<string, unknown> })));
+      expect(decodeDurablePrpCheckpoint(records).runId).toBe(run.runId);
+    }
+
+    const again = await sweep("on", storage);
+    expect(again).toMatchObject({ exportedRuns: 0, deletedRuns: 0 });
+  });
+
+  it("resumes a new run from the newest kept run after the sweep, and nothing reads the third-newest", async () => {
+    const task = await newTask();
+    const sessionId = randomUUID();
+    const start = Date.now() - 10 * HOUR;
+    const runs: Run[] = [];
+    for (let index = 0; index < 5; index += 1) runs.push(await addRun(task, sessionId, new Date(start + index * HOUR)));
+    const newest = runs[4]!;
+    const kept = await loadNativeRunnerCheckpoint(db, newest);
+    const { storage } = localStore();
+
+    expect(await sweep("on", storage)).toMatchObject({ deletedRuns: 3 });
+
+    const next = await addRun(task, sessionId, new Date(), { status: "running", storeCheckpoint: false });
+    const source = await findNativeSessionResumeRun(db, { ...task, normalizedSessionId: sessionId,
+      currentRunId: next.runId, beforeCreatedAt: new Date(), includeProgressBarrier: true });
+    expect(source?.id).toBe(newest.runId);
+    const root = tempDir();
+    const restored = await restoreNativeRunnerCheckpoint(db, { ...task, runId: source!.id }, root, sessionId);
+    expect(restored?.runId).toBe(newest.runId);
+    expect([...restored!.records].sort()).toEqual([...kept!.records].sort());
+    expect(existsSync(resolve(root, "control-plane", "control-plane-state.json"))).toBe(true);
+
+    // The new run's first checkpoint names that predecessor, and the writer accepts it.
+    const leaseOwner = randomUUID(), bootId = randomUUID();
+    await db.update(nativeRunFinalizations).set({ controllerBootId: bootId, controllerPid: process.pid,
+      controllerProcessStartedAt: new Date(), leaseOwner, leaseExpiresAt: new Date(Date.now() + HOUR) })
+      .where(eq(nativeRunFinalizations.runId, next.runId));
+    const write = nativeRunnerCheckpointWriter(db, { ...task, runId: next.runId, authorityRunId: next.runId, bootId, generation: 1, leaseOwner });
+    await write({ runId: next.runId, records: new Map([["header", "{}"]]), changedRecords: new Map([["header", "{}"]]),
+      removedRecords: [], reset: true, workCommandIds: [], predecessor: { runId: newest.runId, normalizedSessionId: sessionId },
+    } as unknown as Parameters<typeof write>[0]);
+    expect((await rows(next.runId)).map(row => row.part)).toEqual(["header"]);
+
+    expect(await rows(runs[2]!.runId)).toEqual([]);
+    expect(await loadNativeRunnerCheckpoint(db, runs[2]!)).toBeNull();
+    expect(await loadNativeRunnerCheckpoint(db, runs[3]!)).not.toBeNull();
+  });
+
+  it("changes nothing when off, and in a dry run reports the runs, rows and bytes it would export and delete", async () => {
+    const runs = await fourSettledRuns();
+    const before = await snapshot(runs);
+    const { root, storage } = localStore();
+
+    expect(readNativeCheckpointKeepSweepMode(undefined)).toBe("off");
+    expect(readNativeCheckpointKeepSweepMode(" ON ")).toBe("on");
+    expect(readNativeCheckpointKeepSweepMode("true")).toBe("off");
+    const off = await sweep("off", storage);
+    expect(off).toMatchObject({ inspectedRuns: 0, deletedRuns: 0, compaction: null });
+    expect(await snapshot(runs)).toEqual(before);
+
+    const dry = await sweep("dry", storage);
+    expect(dry).toMatchObject({
+      eligibleRuns: 2,
+      eligibleRows: before[runs[0]!.runId]!.length + before[runs[1]!.runId]!.length,
+      eligibleBytes: await storedBytes([runs[0]!.runId, runs[1]!.runId]),
+      exportedRuns: 0, deletedRuns: 0, compaction: null,
+    });
+    expect(await snapshot(runs)).toEqual(before);
+    expect(readdirSync(root)).toEqual([]);
+  });
+
+  it("keeps old runs whose finalization is not settled, or whose issue has a live run", async () => {
+    const unsettled = await fourSettledRuns();
+    await db.update(nativeRunFinalizations).set({ recoveryState: "awaiting_evidence" })
+      .where(eq(nativeRunFinalizations.runId, unsettled[0]!.runId));
+    const liveIssue = await fourSettledRuns();
+    const elsewhere = await addRun(liveIssue[0]!, randomUUID(), new Date(), { status: "running", storeCheckpoint: false });
+    await db.update(issues).set({ executionRunId: elsewhere.runId }).where(eq(issues.id, liveIssue[0]!.issueId));
+    const before = await snapshot([...unsettled, ...liveIssue]);
+    const { storage } = localStore();
+
+    const result = await sweep("on", storage);
+
+    expect(await rows(unsettled[0]!.runId)).toEqual(before[unsettled[0]!.runId]);
+    expect(await rows(unsettled[1]!.runId)).toEqual([]);
+    for (const run of liveIssue) expect(await rows(run.runId)).toEqual(before[run.runId]);
+    expect(result.kept.issue_has_live_run).toBe(2);
+  });
+
+  it("deletes nothing whose export was not written or does not read back exactly, and counts each", async () => {
+    const unwritable = await fourSettledRuns();
+    const before = await snapshot(unwritable);
+    const notADirectory = join(tempDir(), "store-is-a-file");
+    writeFileSync(notADirectory, "not a directory");
+    const failed = await sweep("on", createStorageService(createLocalDiskStorageProvider(notADirectory)));
+    expect(failed.notDeleted).toEqual({ export_put_failed: 2 });
+    expect(failed.deletedRuns).toBe(0);
+    expect(await snapshot(unwritable)).toEqual(before);
+
+    // The store keeps a copy that differs from what it acknowledged (same length, one byte changed).
+    const { root, storage } = localStore();
+    const changed: StorageService = {
+      ...storage,
+      async putFile(input) {
+        const written = await storage.putFile(input);
+        const path = join(root, written.objectKey);
+        const bytes = readFileSync(path);
+        bytes[bytes.length - 2] = bytes[bytes.length - 2] === 0x7d ? 0x5d : 0x7d;
+        writeFileSync(path, bytes);
+        return written;
+      },
+    };
+    const mismatched = await sweep("on", changed);
+    expect(mismatched.notDeleted).toEqual({ export_verification_mismatch: 2 });
+    expect(mismatched.deletedRuns).toBe(0);
+    expect(await snapshot(unwritable)).toEqual(before);
+  });
+
+  it("skips a run whose finalization row another transaction holds, as the compaction does", async () => {
+    const runs = await fourSettledRuns();
+    const before = await snapshot(runs);
+    const { storage } = localStore();
+    let release!: () => void, locked!: () => void;
+    const released = new Promise<void>(done => { release = done; });
+    const holding = new Promise<void>(done => { locked = done; });
+    const holder = otherDb.transaction(async tx => {
+      await tx.execute(sql`select run_id from native_run_finalizations where run_id = ${runs[0]!.runId}::uuid for update`);
+      locked();
+      await released;
+    });
+    await holding;
+    let result: Awaited<ReturnType<typeof sweep>>;
+    try { result = await sweep("on", storage); } finally { release(); await holder; }
+    expect(result.kept.finalization_locked).toBe(1);
+    expect(await rows(runs[0]!.runId)).toEqual(before[runs[0]!.runId]);
+    expect(await rows(runs[1]!.runId)).toEqual([]);
+  });
+
+  it("ranks each session alone: an older session with two runs keeps both", async () => {
+    const task = await newTask();
+    const older = randomUUID();
+    const olderRuns = [await addRun(task, older, new Date(Date.now() - 30 * HOUR)), await addRun(task, older, new Date(Date.now() - 29 * HOUR))];
+    const newer = await fourSettledRuns(task);
+    const before = await snapshot(olderRuns);
+    const { storage } = localStore();
+
+    await sweep("on", storage);
+
+    expect(await snapshot(olderRuns)).toEqual(before);
+    expect(await rows(newer[0]!.runId)).toEqual([]);
+    expect(await rows(newer[1]!.runId)).toEqual([]);
+    expect((await rows(newer[2]!.runId)).length).toBeGreaterThan(0);
+  });
+
+  it("never counts a retirement header as a complete checkpoint, and leaves the retired run alone", async () => {
+    const runs = await fourSettledRuns();
+    const retired = runs[3]!;
+    await db.update(nativeRunnerCheckpoints).set({ material: nativeCheckpointRetirement({ companyId: retired.companyId,
+      agentId: retired.agentId, sessionId: retired.sessionId, runIds: [retired.runId] }) })
+      .where(sql`${nativeRunnerCheckpoints.runId} = ${retired.runId}::uuid and ${nativeRunnerCheckpoints.part} = 'header'`);
+    const before = await snapshot(runs);
+    const { storage } = localStore();
+
+    const result = await sweep("on", storage);
+
+    expect(await rows(runs[0]!.runId)).toEqual([]);
+    for (const run of runs.slice(1)) expect(await rows(run.runId)).toEqual(before[run.runId]);
+    expect(result.deletedRuns).toBe(1);
+  });
+
+  it("keeps the run a resume falls back to past newer runs that never opened their session", async () => {
+    const task = await newTask();
+    const sessionId = randomUUID();
+    const start = Date.now() - 10 * HOUR;
+    const oldest = await addRun(task, sessionId, new Date(start));
+    const beforeSource = await addRun(task, sessionId, new Date(start + HOUR));
+    // A failed run that did work: the newest committed run is older, so only the resume selector protects it.
+    const source = await addRun(task, sessionId, new Date(start + 2 * HOUR), { status: "failed", phase: "terminal_failure" });
+    const neverOpened = [await addRun(task, sessionId, new Date(start + 3 * HOUR), { neverOpened: true }),
+      await addRun(task, sessionId, new Date(start + 4 * HOUR), { neverOpened: true })];
+    const picked = await findNativeSessionResumeRun(db, { ...task, normalizedSessionId: sessionId, beforeCreatedAt: new Date(),
+      includeProgressBarrier: true });
+    expect(picked?.id).toBe(source.runId);
+    const before = await snapshot([beforeSource, source, ...neverOpened]);
+    const { storage } = localStore();
+
+    const result = await sweep("on", storage);
+
+    expect(result.kept).toEqual({ resume_source: 1, resume_source_predecessor: 1 });
+    expect(result.deletedRuns).toBe(1);
+    expect(await snapshot([beforeSource, source, ...neverOpened])).toEqual(before);
+    expect(await rows(oldest.runId)).toEqual([]);
+    expect(await loadNativeRunnerCheckpoint(db, source)).not.toBeNull();
+  });
+
+  it("keeps every run of a session with a live run, and a task session's last run", async () => {
+    const live = await fourSettledRuns();
+    await addRun(live[0]!, live[0]!.sessionId, new Date(), { status: "running", storeCheckpoint: false });
+    const pointed = await fourSettledRuns();
+    await db.insert(agentTaskSessions).values({ companyId: pointed[0]!.companyId, agentId: pointed[0]!.agentId,
+      adapterType: "process", taskKey: `task-${randomUUID()}`, lastRunId: pointed[0]!.runId });
+    const before = await snapshot([...live, ...pointed]);
+    const { storage } = localStore();
+
+    const result = await sweep("on", storage);
+
+    for (const run of live) expect(await rows(run.runId)).toEqual(before[run.runId]);
+    expect(await rows(pointed[0]!.runId)).toEqual(before[pointed[0]!.runId]);
+    expect(await rows(pointed[1]!.runId)).toEqual([]);
+    expect(result.kept).toMatchObject({ session_has_live_run: 2, task_session_last_run: 1 });
+  });
+
+  it("walks the backlog after start in pages of the given size, logs one line of totals, then schedules nothing", async () => {
+    const task = await newTask();
+    const sessionId = randomUUID();
+    const start = Date.now() - 10 * HOUR;
+    const runs: Run[] = [];
+    for (let index = 0; index < 6; index += 1) runs.push(await addRun(task, sessionId, new Date(start + index * HOUR)));
+    const before = await snapshot(runs);
+    const oldest = runs.slice(0, 4);
+    const oldestRows = oldest.reduce((sum, run) => sum + before[run.runId]!.length, 0);
+    const oldestBytes = await storedBytes(oldest.map(run => run.runId));
+    const { root, storage } = localStore();
+    const info = vi.spyOn(logger, "info");
+    const walk = async (mode: NativeCheckpointKeepSweepMode) => {
+      info.mockClear();
+      const finished = () => info.mock.calls.filter(([, message]) => String(message).startsWith("native checkpoint keep sweep finished"));
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+      try {
+        registerNativeCheckpointKeepSweepWork(coordinator, db, { mode, storage: () => storage, maxRuns: 1, pageDelayMs: 10 });
+        await vi.waitFor(() => expect(finished()).toHaveLength(1), { timeout: 15_000, interval: 25 });
+        await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBeNull(), { timeout: 5_000, interval: 25 });
+      } finally { await coordinator.stop(); }
+      expect(finished()).toHaveLength(1);
+      return finished()[0]![0] as unknown as NativeCheckpointKeepSweepWalkTotals;
+    };
+
+    try {
+      const dry = await walk("dry");
+      expect(dry).toMatchObject({ mode: "dry", complete: true, failedPages: 0, eligibleRuns: 4, eligibleRows: oldestRows,
+        eligibleBytes: oldestBytes, exportedRuns: 0, deletedRuns: 0, notDeleted: {} });
+      expect(dry.pages).toBeGreaterThanOrEqual(4);
+      expect(await snapshot(runs)).toEqual(before);
+
+      const on = await walk("on");
+      expect(on).toMatchObject({ mode: "on", complete: true, exportedRuns: 4, deletedRuns: 4, deletedRows: oldestRows,
+        deletedBytes: oldestBytes, notDeleted: {} });
+    } finally { info.mockRestore(); }
+    for (const run of oldest) expect(await rows(run.runId)).toEqual([]);
+    expect(await snapshot(runs.slice(4))).toEqual(Object.fromEntries(runs.slice(4).map(run => [run.runId, before[run.runId]!])));
+    expect(Object.keys(archives(root, runs[0]!)).sort()).toEqual(oldest.map(run => run.runId).sort());
+  });
+});
