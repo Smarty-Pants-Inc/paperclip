@@ -1258,6 +1258,7 @@ async function retireRetryableNativeRun(
     restartKind: NativeRestartKind;
     recoveryRequestId: string | null;
     now: Date;
+    checkpointIdentityMatches?: boolean;
     outcome:
       | { kind: "cancelled" }
       | { kind: "superseded"; successorRunId: string };
@@ -1287,6 +1288,7 @@ async function retireRetryableNativeRun(
     processPid: run.processPid,
     processStartedAt: run.processStartedAt,
     hasCheckpoint: coordinator.failureDetail?.checkpointExists === true,
+    checkpointIdentityMatches: input.checkpointIdentityMatches,
     hasProviderEvidence:
       coordinator.failureDetail?.providerSessionEstablished === true ||
       coordinator.failureDetail?.providerEventsExist === true,
@@ -2479,6 +2481,7 @@ export async function claimNativeRestartRecoveries(input: {
           restartKind: input.restartKind,
           recoveryRequestId: input.recoveryRequestId ?? null,
           now,
+          checkpointIdentityMatches,
           outcome: { kind: "superseded", successorRunId: supersededByRunId },
           fenceRunProjection: true,
           // The run leaves its pending retry here: report the terminal failure after commit.
