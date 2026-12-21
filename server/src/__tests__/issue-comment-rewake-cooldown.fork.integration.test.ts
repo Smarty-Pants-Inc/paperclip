@@ -1,0 +1,375 @@
+// Fork-only: a comment skipped by the rewake cooldown must be delivered once the cooldown ends.
+// test-budget:allow-standalone-db: exercises the real comment route and maintenance wake path with an isolated embedded Postgres.
+import { createHash, randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  agentApiKeys,
+  agentWakeupRequests,
+  agents,
+  authUsers,
+  companyMemberships,
+  createDb,
+  heartbeatRuns,
+  issues,
+} from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
+import { maintenanceDatabaseSupport } from "./helpers/maintenance/environment.js";
+import { prepareMaintenanceRuntime } from "./helpers/maintenance/runtime-build.js";
+import { startMaintenanceServer } from "./helpers/maintenance/server-harness.js";
+
+const databaseSupport = await maintenanceDatabaseSupport(undefined);
+const describeDatabase = databaseSupport.supported ? describe : describe.skip;
+if (!databaseSupport.supported) console.warn(`Skipping rewake cooldown tests: ${databaseSupport.reason ?? "unsupported environment"}`);
+const rewakeTest = it.extend<{ databaseUrl: string }>({
+  databaseUrl: async ({}, use) => {
+    const temporary = await startEmbeddedPostgresTestDatabase("rewake-cooldown-");
+    try { await use(temporary.connectionString); } finally { await temporary.cleanup(); }
+  },
+});
+
+const ASSIGNEE_NAME = "Rewake Assignee";
+const COMMENT_BODY = "Please check the latest reproduction output.";
+
+async function settleClock(server: Awaited<ReturnType<typeof startMaintenanceServer>>) {
+  await server.realtime();
+  await server.settled();
+  await server.freeze();
+}
+
+async function seedCompany(server: Awaited<ReturnType<typeof startMaintenanceServer>>, fixture: ReturnType<typeof createDb>) {
+  const company = await server.api<{ id: string }>("POST", "/companies", { name: `Rewake cooldown ${randomUUID().slice(0, 8)}` });
+  await fixture.insert(authUsers).values({
+    id: "local-board",
+    name: "Local Board",
+    email: "local-board@paperclip.test",
+    emailVerified: true,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  }).onConflictDoNothing();
+  await fixture.insert(companyMemberships).values({
+    companyId: company.id,
+    principalType: "user",
+    principalId: "local-board",
+    membershipRole: "owner",
+    status: "active",
+  }).onConflictDoNothing();
+  return company;
+}
+
+async function seedAgentsAndTask(
+  server: Awaited<ReturnType<typeof startMaintenanceServer>>,
+  fixture: ReturnType<typeof createDb>,
+  companyId: string,
+) {
+  const [assignee] = await fixture.insert(agents).values({
+    companyId,
+    name: ASSIGNEE_NAME,
+    adapterType: "process",
+    status: "idle",
+    lifecycleState: "ready",
+    adapterConfig: {
+      command: process.execPath,
+      args: ["-e", "console.log('rewake-assignee-ran')"],
+      cwd: process.cwd(),
+    },
+    runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } },
+  }).returning();
+  const [commenter] = await fixture.insert(agents).values({
+    companyId,
+    name: "Rewake Commenter",
+    adapterType: "process",
+    status: "idle",
+    lifecycleState: "ready",
+    adapterConfig: {},
+    runtimeConfig: { heartbeat: { enabled: false } },
+  }).returning();
+  const [task] = await fixture.insert(issues).values({
+    companyId,
+    title: "Comment during cooldown",
+    status: "in_progress",
+    assigneeAgentId: assignee!.id,
+    responsibleUserId: "local-board",
+    monitorNextCheckAt: new Date(Date.now() + 86_400_000),
+  }).returning();
+  const [commenterRun] = await fixture.insert(heartbeatRuns).values({
+    companyId,
+    agentId: commenter!.id,
+    issueId: task!.id,
+    status: "succeeded",
+    runtimeMode: "legacy",
+    invocationSource: "assignment",
+    triggerDetail: "system",
+    contextSnapshot: { issueId: task!.id },
+    startedAt: new Date(Date.now() - 5_000),
+    finishedAt: new Date(Date.now() - 4_000),
+    responsibleUserId: "local-board",
+  }).returning();
+  const token = `pcp_${randomUUID()}`;
+  await fixture.insert(agentApiKeys).values({
+    companyId,
+    agentId: commenter!.id,
+    name: "Commenter key",
+    responsibleUserId: "local-board",
+    keyHash: createHash("sha256").update(token).digest("hex"),
+    scopeConfig: { kind: "standard" },
+  });
+  return { assignee: assignee!, commenter: commenter!, task: task!, token, commenterRunId: commenterRun!.id };
+}
+
+async function seedNoProgressRuns(
+  server: Awaited<ReturnType<typeof startMaintenanceServer>>,
+  fixture: ReturnType<typeof createDb>,
+  companyId: string,
+  agentId: string,
+  issueId: string,
+) {
+  const snapshot = await server.snapshot();
+  const base = new Date(snapshot.now);
+  const rows = [30_000, 40_000].map((offset, index) => ({
+    companyId,
+    agentId,
+    issueId,
+    status: "succeeded",
+    runtimeMode: "legacy",
+    invocationSource: "assignment",
+    triggerDetail: "system",
+    contextSnapshot: { issueId },
+    startedAt: new Date(base.getTime() - offset - 1_000),
+    finishedAt: new Date(base.getTime() - offset),
+    responsibleUserId: "local-board",
+    resultJson: { outcome: "completed", noProgress: index === 0 },
+  }));
+  await fixture.insert(heartbeatRuns).values(rows);
+}
+
+async function postAgentComment(
+  server: Awaited<ReturnType<typeof startMaintenanceServer>>,
+  token: string,
+  runId: string,
+  issueId: string,
+  body = COMMENT_BODY,
+) {
+  return server.api<{ id: string }>("POST", `/issues/${issueId}/comments`, { body }, {
+    Authorization: `Bearer ${token}`,
+    "X-Paperclip-Run-Id": runId,
+  });
+}
+
+async function waitForWake(
+  fixture: ReturnType<typeof createDb>,
+  agentId: string,
+  commentId: string,
+) {
+  return vi.waitFor(async () => {
+    const rows = await fixture.select({
+      id: agentWakeupRequests.id,
+      status: agentWakeupRequests.status,
+      reason: agentWakeupRequests.reason,
+      payload: agentWakeupRequests.payload,
+    }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload}::text like ${`%${commentId}%`}`));
+    expect(rows.length).toBeGreaterThan(0);
+    return rows[0]!;
+  }, { timeout: 5_000 });
+}
+
+function wakeCommentIdsOf(contextSnapshot: unknown): string[] {
+  if (!contextSnapshot || typeof contextSnapshot !== "object" || Array.isArray(contextSnapshot)) return [];
+  const context = contextSnapshot as Record<string, unknown>;
+  const nested = context._paperclipWakeContext;
+  if (Array.isArray(context.wakeCommentIds)) return context.wakeCommentIds.filter((id): id is string => typeof id === "string");
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const nestedIds = (nested as Record<string, unknown>).wakeCommentIds;
+    if (Array.isArray(nestedIds)) return nestedIds.filter((id): id is string => typeof id === "string");
+  }
+  return [];
+}
+
+async function runsCarryingComment(
+  fixture: ReturnType<typeof createDb>,
+  companyId: string,
+  agentId: string,
+  commentIds: string[],
+) {
+  const rows = await fixture.select({
+    id: heartbeatRuns.id,
+    status: heartbeatRuns.status,
+    contextSnapshot: heartbeatRuns.contextSnapshot,
+  }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+  return rows.filter((row) => {
+    const wakeIds = wakeCommentIdsOf(row.contextSnapshot);
+    return commentIds.some((id) => wakeIds.includes(id));
+  });
+}
+
+async function advanceUntil(
+  server: Awaited<ReturnType<typeof startMaintenanceServer>>,
+  seconds: number,
+  done: () => Promise<boolean>,
+) {
+  for (let elapsed = 0; elapsed < seconds; elapsed += 1) {
+    await server.advance(1_000);
+    if (await done()) return true;
+  }
+  return done();
+}
+
+describeDatabase("issue comment rewake cooldown delivery", () => {
+  let home: ReturnType<typeof createIsolatedTestHome>;
+  beforeAll(async () => {
+    home = createIsolatedTestHome();
+    vi.stubEnv("PAPERCLIP_HOME", home.home);
+    await prepareMaintenanceRuntime();
+  }, 180_000);
+  afterAll(() => { home?.cleanup(); vi.unstubAllEnvs(); });
+
+  rewakeTest("delivers an agent comment skipped by the rewake cooldown exactly once after the cooldown ends", async ({ databaseUrl }) => {
+    const server = await startMaintenanceServer(databaseUrl, { clock: true });
+    const fixture = createDb(databaseUrl, { maxConnections: 2 });
+    try {
+      await settleClock(server);
+      const company = await seedCompany(server, fixture);
+      const { assignee, task, token, commenterRunId } = await seedAgentsAndTask(server, fixture, company.id);
+      await seedNoProgressRuns(server, fixture, company.id, assignee.id, task.id);
+
+      const comment = await postAgentComment(server, token, commenterRunId, task.id);
+      expect(comment.id).toBeTruthy();
+      const wake = await waitForWake(fixture, assignee.id, comment.id);
+      expect(wake).not.toBeNull();
+      const nextAllowedAt = Date.parse(String((wake!.payload as Record<string, unknown> | null)?.heartbeatSkip
+        ? ((wake!.payload as Record<string, unknown>).heartbeatSkip as Record<string, unknown>).nextAllowedAt
+        : ""));
+      expect(Number.isFinite(nextAllowedAt)).toBe(true);
+
+      // Nothing before the cooldown ends; the cooldown itself is unchanged.
+      const snapshot = await server.snapshot();
+      const beforeDueSeconds = Math.max(0, Math.floor((nextAllowedAt - snapshot.now - 2_000) / 1_000));
+      if (beforeDueSeconds > 0) {
+        await advanceUntil(server, beforeDueSeconds, async () =>
+          (await runsCarryingComment(fixture, company.id, assignee.id, [comment.id])).length > 0);
+      }
+      expect(await runsCarryingComment(fixture, company.id, assignee.id, [comment.id])).toHaveLength(0);
+
+      const delivered = await advanceUntil(server, 120, async () =>
+        (await runsCarryingComment(fixture, company.id, assignee.id, [comment.id])).length > 0);
+      expect(delivered).toBe(true);
+      await server.realtime();
+      await vi.waitFor(async () => {
+        const runs = await runsCarryingComment(fixture, company.id, assignee.id, [comment.id]);
+        expect(runs[0]?.status).toBe("succeeded");
+      }, { timeout: 15_000 });
+      await server.freeze();
+      for (let step = 0; step < 60; step += 1) await server.advance(1_000);
+      const runs = await runsCarryingComment(fixture, company.id, assignee.id, [comment.id]);
+      expect(runs).toHaveLength(1);
+      expect(wakeCommentIdsOf(runs[0]!.contextSnapshot)).toContain(comment.id);
+    } finally {
+      await fixture.$client.end({ timeout: 5 }).catch(() => undefined);
+      await server.stop();
+    }
+  }, 240_000);
+
+  rewakeTest("delivers two throttled agent comments together in one run once the cooldown ends", async ({ databaseUrl }) => {
+    const server = await startMaintenanceServer(databaseUrl, { clock: true });
+    const fixture = createDb(databaseUrl, { maxConnections: 2 });
+    try {
+      await settleClock(server);
+      const company = await seedCompany(server, fixture);
+      const { assignee, task, token, commenterRunId } = await seedAgentsAndTask(server, fixture, company.id);
+      await seedNoProgressRuns(server, fixture, company.id, assignee.id, task.id);
+
+      const first = await postAgentComment(server, token, commenterRunId, task.id, "First comment while cooled.");
+      const second = await postAgentComment(server, token, commenterRunId, task.id, "Second comment while cooled.");
+      const firstWake = await waitForWake(fixture, assignee.id, first.id);
+      const secondWake = await waitForWake(fixture, assignee.id, second.id);
+      expect(firstWake).not.toBeNull();
+      expect(secondWake).not.toBeNull();
+
+      await server.freeze();
+      const delivered = await advanceUntil(server, 180, async () =>
+        (await runsCarryingComment(fixture, company.id, assignee.id, [first.id, second.id])).length > 0);
+      expect(delivered).toBe(true);
+      await server.realtime();
+      await vi.waitFor(async () => {
+        const runs = await runsCarryingComment(fixture, company.id, assignee.id, [first.id, second.id]);
+        expect(runs[0]?.status).toBe("succeeded");
+      }, { timeout: 15_000 });
+      await server.freeze();
+      for (let step = 0; step < 60; step += 1) await server.advance(1_000);
+      const runs = await runsCarryingComment(fixture, company.id, assignee.id, [first.id, second.id]);
+      expect(runs).toHaveLength(1);
+      const wakeIds = wakeCommentIdsOf(runs[0]!.contextSnapshot);
+      expect(wakeIds).toEqual([first.id, second.id]);
+    } finally {
+      await fixture.$client.end({ timeout: 5 }).catch(() => undefined);
+      await server.stop();
+    }
+  }, 240_000);
+
+  rewakeTest("does not throttle an agent comment while the assignee has an active run", async ({ databaseUrl }) => {
+    const server = await startMaintenanceServer(databaseUrl, { clock: true });
+    const fixture = createDb(databaseUrl, { maxConnections: 2 });
+    try {
+      await settleClock(server);
+      const company = await seedCompany(server, fixture);
+      const { assignee, task, token, commenterRunId } = await seedAgentsAndTask(server, fixture, company.id);
+      await seedNoProgressRuns(server, fixture, company.id, assignee.id, task.id);
+      const [activeRun] = await fixture.insert(heartbeatRuns).values({
+        companyId: company.id,
+        agentId: assignee.id,
+        issueId: task.id,
+        status: "running",
+        runtimeMode: "legacy",
+        invocationSource: "assignment",
+        triggerDetail: "system",
+        contextSnapshot: { issueId: task.id },
+        startedAt: new Date(),
+        responsibleUserId: "local-board",
+      }).returning();
+      await fixture.update(issues).set({
+        executionRunId: activeRun!.id,
+        executionAgentNameKey: ASSIGNEE_NAME.toLowerCase(),
+        executionLockedAt: new Date(),
+      }).where(eq(issues.id, task.id));
+
+      const comment = await postAgentComment(server, token, commenterRunId, task.id);
+      const wake = await waitForWake(fixture, assignee.id, comment.id);
+      expect(wake).not.toBeNull();
+      expect(wake!.reason).not.toBe("issue_rewake_throttled");
+      expect(wake!.status).not.toBe("skipped");
+      expect(await runsCarryingComment(fixture, company.id, assignee.id, [comment.id])).toHaveLength(0);
+    } finally {
+      await fixture.$client.end({ timeout: 5 }).catch(() => undefined);
+      await server.stop();
+    }
+  }, 240_000);
+
+  rewakeTest("never throttles a person's comment", async ({ databaseUrl }) => {
+    const server = await startMaintenanceServer(databaseUrl, { clock: true });
+    const fixture = createDb(databaseUrl, { maxConnections: 2 });
+    try {
+      await settleClock(server);
+      const company = await seedCompany(server, fixture);
+      const { assignee, task } = await seedAgentsAndTask(server, fixture, company.id);
+      await seedNoProgressRuns(server, fixture, company.id, assignee.id, task.id);
+
+      const comment = await server.api<{ id: string }>("POST", `/issues/${task.id}/comments`, {
+        body: "A person asked for this.",
+      });
+      expect(comment.id).toBeTruthy();
+      await server.realtime();
+      await vi.waitFor(async () => expect(await runsCarryingComment(fixture, company.id, assignee.id, [comment.id]))
+        .toHaveLength(1), { timeout: 5_000 });
+      await server.freeze();
+      const wake = await waitForWake(fixture, assignee.id, comment.id);
+      expect(wake?.reason).not.toBe("issue_rewake_throttled");
+      expect(wake?.status).not.toBe("skipped");
+    } finally {
+      await fixture.$client.end({ timeout: 5 }).catch(() => undefined);
+      await server.stop();
+    }
+  }, 240_000);
+});
