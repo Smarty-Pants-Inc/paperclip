@@ -30,7 +30,7 @@ import { notFound } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
 import { forgetMcpHttpSessions } from "../../mcp-http.js";
-import { secretService } from "../../secrets.js";
+import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "../../secrets.js";
 import { findSecretConsumers } from "../../connection-secret-consumers.js";
 import { createToolRuntimeSupervisor } from "../../tool-runtime-supervisor.js";
 import { vercelConnectIntegrationStatus, vercelTokenRequest, type VercelConnectClient } from "../../vercel-connect.js";
@@ -200,13 +200,13 @@ async function classifyConnectionSecrets(
     connection: typeof toolConnections.$inferSelect,
     secretIds: string[],
     grants: Array<{ credentialSecretRefs: ToolCredentialSecretRef[] | null }>,
-  ): Promise<{ owned: string[]; retained: string[] }> {
+  ): Promise<{ owned: string[]; retained: string[]; heldElsewhere: Set<string> }> {
     const unique = [
       ...new Set(
         secretIds.filter((id) => typeof id === "string" && id.length > 0),
       ),
     ];
-    if (unique.length === 0) return { owned: [], retained: [] };
+    if (unique.length === 0) return { owned: [], retained: [], heldElsewhere: new Set() };
 
     const secretRows = await db
       .select({
@@ -255,7 +255,40 @@ async function classifyConnectionSecrets(
       if (dedicated && !referencedElsewhere.has(secretId)) owned.push(secretId);
       else retained.push(secretId);
     }
-    return { owned, retained };
+    return { owned, retained, heldElsewhere: referencedElsewhere };
+  }
+
+  /**
+   * A company secret this connection or its grants hold at a sign-in token
+   * path can be neither bound nor read without a binding, but only while that
+   * ref exists: the checks look for it (`findConnectionOAuthTokenSecretIds` in
+   * secrets.ts). Removal keeps a token it cannot prove it made, such as one an
+   * older sign-in stored without the mark, and then clears the refs. So, before
+   * they go, give each such kept token the `connection_oauth` system purpose,
+   * which the bind and read checks refuse on its own. A secret something
+   * outside this connection holds is left as it is, so its holder can still
+   * read it. This limits use only: whether removal may delete a secret is still
+   * decided by `classifyConnectionSecrets` alone.
+   */
+  async function keepRetainedSignInTokensRestricted(
+    connection: typeof toolConnections.$inferSelect,
+    grants: Array<{ credentialSecretRefs: ToolCredentialSecretRef[] | null }>,
+    retained: string[],
+    heldElsewhere: Set<string>,
+  ) {
+    const tokenPaths: readonly string[] = CONNECTION_OAUTH_TOKEN_CONFIG_PATHS;
+    const atTokenPath = new Set([...connection.credentialSecretRefs, ...grants.flatMap((grant) => grant.credentialSecretRefs ?? [])]
+      .filter((ref) => tokenPaths.includes(ref.configPath)).map((ref) => ref.secretId));
+    const secretIds = retained.filter((secretId) => atTokenPath.has(secretId) && !heldElsewhere.has(secretId));
+    if (secretIds.length === 0) return;
+    await db.update(companySecrets)
+      .set({ systemPurpose: "connection_oauth", updatedAt: new Date() })
+      .where(and(
+        eq(companySecrets.companyId, connection.companyId),
+        eq(companySecrets.scope, "company"),
+        isNull(companySecrets.systemPurpose),
+        inArray(companySecrets.id, secretIds),
+      ));
   }
 
   /**
@@ -759,7 +792,7 @@ async function removeConnection(
         (grant.credentialSecretRefs ?? []).map((ref) => ref.secretId),
       ),
     ];
-    const { owned, retained } = await classifyConnectionSecrets(
+    const { owned, retained, heldElsewhere } = await classifyConnectionSecrets(
       connection,
       candidateSecretIds,
       grantRows,
@@ -768,6 +801,7 @@ async function removeConnection(
       const removed = await secrets.remove(secretId);
       if (removed) secretsRevoked += 1;
     }
+    await keepRetainedSignInTokensRestricted(connection, grantRows, retained, heldElsewhere);
 
     const credentialRefsCleared =
       connection.credentialRefs.length + connection.credentialSecretRefs.length;
