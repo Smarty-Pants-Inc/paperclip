@@ -42,6 +42,9 @@ export interface AppendHeartbeatRunEventInput {
     sourceSeq: number;
     protocolSchemaVersion: number;
     canonicalPayload: Record<string, unknown>;
+    /** Hash of the full pre-compaction event, so a replay of an older stored row still deduplicates. */
+    // Fork: the pre-compaction hash, for replays of older full rows.
+    originalSourcePayloadSha256?: string;
   };
   /**
    * Run columns to change in the same UPDATE that reserves the sequence. A
@@ -165,11 +168,49 @@ function withAttemptOwner(input: AppendHeartbeatRunEventInput): AppendHeartbeatR
   return owner ? { ...input, owner } : input;
 }
 
+/**
+ * A native tool progress event's row is only a pointer: the full event,
+ * including its bounded output and progress text, is already written to the
+ * run's canonical object log. Keep the validated envelope, identity, digest,
+ * byte count and sequence for ordering and readers; drop the duplicated text.
+ */
+// Fork: tool progress rows are stored as pointers; the run's object log keeps the full event.
+export function compactRunEventPayloadForStorage(
+  input: AppendHeartbeatRunEventInput,
+): AppendHeartbeatRunEventInput {
+  if (!input.nativeSource) return input;
+  const prpEvent = input.payload?.prpEvent;
+  if (!prpEvent || typeof prpEvent !== "object" || Array.isArray(prpEvent)) return input;
+  const event = prpEvent as Record<string, unknown>;
+  if (event.eventType !== "tool.execution.progressed" ||
+    (event.schema !== "paperclip.prp.event.v1" && event.schema !== "paperclip.prp.event.v2" && event.schema !== "paperclip.prp.event.v3")) return input;
+  const payload = event.payload;
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return input;
+  const toolPayload = payload as Record<string, unknown>;
+  if (toolPayload.schema !== "paperclip.tool.execution.v1") return input;
+  const compactEvent = {
+    ...event,
+    payload: { ...toolPayload, output: "", progress: null, outputDigest: null },
+  };
+  // The object log carries the full event. Keep the full canonical hash so an
+  // older stored full row still deduplicates a replay; new rows hash what they
+  // store so source integrity stays checkable from the row itself.
+  return {
+    ...input,
+    payload: { ...(input.payload ?? {}), prpEvent: compactEvent },
+    nativeSource: {
+      ...input.nativeSource,
+      canonicalPayload: compactEvent,
+      originalSourcePayloadSha256: nativeSha256(input.nativeSource.canonicalPayload),
+    },
+  };
+}
+
 export async function appendHeartbeatRunEvent(
   db: Db,
   input: AppendHeartbeatRunEventInput,
 ): Promise<AppendHeartbeatRunEventResult> {
-  input = withAttemptOwner(input);
+  input = compactRunEventPayloadForStorage(withAttemptOwner(input));
   return trackRunIntake(input.runId, "write", input.eventType,
     () => retryRunEventAppend(db, () => appendRunEvent(db, input)));
 }
@@ -260,7 +301,7 @@ export async function appendHeartbeatRunEventBatch(
   inputs: readonly AppendHeartbeatRunEventInput[],
   assertWritable?: () => void,
 ): Promise<AppendHeartbeatRunEventResult[]> {
-  inputs = inputs.map(withAttemptOwner);
+  inputs = inputs.map(input => compactRunEventPayloadForStorage(withAttemptOwner(input)));
   const first = inputs[0];
   if (!first) return [];
   return trackRunIntake(first.runId, "write", `${first.eventType} x${inputs.length}`,
@@ -591,6 +632,9 @@ async function appendNativeSourceEvent(
   if (wakes.recovery) await notifyLiveRunRecovery(tx, input);
 
   const sourceHash = nativeSha256(source.canonicalPayload);
+  const originalSourceHash = source.originalSourcePayloadSha256;
+  const matchesSourceHash = (stored: string | null) =>
+    stored === sourceHash || (originalSourceHash !== undefined && stored === originalSourceHash);
   const native = run.runtime_mode === "native";
   const reassessment = wakes.reassessment && native, progress = wakes.progress && native && run.issue_id;
   const response = wakes.response && native;
@@ -604,7 +648,7 @@ async function appendNativeSourceEvent(
         from (select * from heartbeat_run_events where ${replayed} limit 1) existing`);
     if (existing) {
       const row = decodeRunEventRow(existing);
-      if (row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
+      if (!matchesSourceHash(row.sourcePayloadSha256)) throw new HeartbeatRunEventConflictError();
       return { row, disposition: "duplicate", highestContiguousSourceSeq: Number(existing.contiguous_end) };
     }
     if (reassessment) await notifyNativeStatusReassessment(tx, { companyId: run.company_id, runId: input.runId });
@@ -666,7 +710,7 @@ async function appendNativeSourceEvent(
   if (!result) throw new Error("heartbeat_run_event_not_persisted");
   const row = decodeRunEventRow(result);
   const appended = result.appended === true;
-  if (!appended && row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
+  if (!appended && !matchesSourceHash(row.sourcePayloadSha256)) throw new HeartbeatRunEventConflictError();
   return { row, disposition: appended ? "committed" : "duplicate", highestContiguousSourceSeq: Number(result.contiguous_end) };
 }
 
