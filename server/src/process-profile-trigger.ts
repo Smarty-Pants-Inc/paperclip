@@ -1,15 +1,27 @@
 import { Session } from "node:inspector/promises";
-import { link, open, readFile, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { link, lstat, open, readdir, readFile, realpath, statfs, unlink } from "node:fs/promises";
+import { isAbsolute, join, relative } from "node:path";
 import { PerformanceObserver, constants, performance } from "node:perf_hooks";
 import { getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import { readBuildCommit } from "./build-commit.js";
+import { resolvePaperclipHomeDir } from "./home-paths.js";
 
 // A processor profile and heap statistics of this process, taken when the
 // operator asks for them, with no signal and no port. The V8 Profiler runs
 // through an in-process inspector session, which opens no listener.
 //
-// It is off unless PAPERCLIP_PROCESS_PROFILE_DIR names a directory. Every ten
+// It is off unless PAPERCLIP_PROCESS_PROFILE_DIR names the operator's own
+// private directory: an absolute path, not a link, owned by this process's user,
+// with no group or other access, and outside the Paperclip home (which holds
+// every instance's data and agent workspaces). Any other directory is refused
+// once, in the log, and nothing runs. The request file must be a regular file of
+// this user with no group or other write access, at most 1 KiB; the same file is
+// read again only after it changes. Before a capture, the directory's files of
+// this trigger must hold under PROCESS_PROFILE_DIR_MAX_BYTES and the disk must
+// keep PROCESS_PROFILE_MIN_FREE_BYTES free; a profile that would pass the budget
+// is not written.
+//
+// Every ten
 // seconds each server process checks for `<dir>/request`, a JSON file such as
 // {"id": "busy-hour-1", "seconds": 60}. A process that has not answered that id
 // profiles itself for that many seconds and writes, in the same directory:
@@ -31,6 +43,45 @@ export const PROCESS_PROFILE_MAX_SECONDS = 300;
 const DEFAULT_SECONDS = 60;
 const SAMPLING_INTERVAL_US = 1_000;
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
+export const PROCESS_PROFILE_DIR_MAX_BYTES = 512 * 1024 * 1024;
+export const PROCESS_PROFILE_MIN_FREE_BYTES = 1024 * 1024 * 1024;
+const REQUEST_MAX_BYTES = 1024;
+const OUTPUT_RE = /^[a-z0-9][a-z0-9-]{0,47}-\d+\.(?:cpuprofile|json)(?:\.partial)?$/;
+
+/** Why the directory may not be used, or null when it is the operator's own private directory. */
+export async function refuseProfileDir(dir: string, home = resolvePaperclipHomeDir()): Promise<string | null> {
+  if (!isAbsolute(dir)) return "not_absolute";
+  const st = await lstat(dir).catch(() => null);
+  if (!st) return "missing";
+  if (st.isSymbolicLink() || !st.isDirectory()) return "not_a_directory";
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) return "not_owned";
+  if ((st.mode & 0o077) !== 0) return "not_private";
+  const real = await realpath(dir).catch(() => null);
+  const realHome = await realpath(home).catch(() => home);
+  if (!real) return "missing";
+  const inside = relative(realHome, real);
+  if (inside === "" || (!inside.startsWith("..") && !isAbsolute(inside))) return "inside_paperclip_home";
+  return null;
+}
+
+/** Bytes left under PROCESS_PROFILE_DIR_MAX_BYTES, counting only this trigger's files in the directory. */
+async function remainingBudget(dir: string): Promise<number> {
+  let used = 0;
+  for (const name of await readdir(dir)) {
+    if (!OUTPUT_RE.test(name)) continue;
+    const st = await lstat(join(dir, name)).catch(() => null);
+    if (st?.isFile()) used += st.size;
+  }
+  return PROCESS_PROFILE_DIR_MAX_BYTES - used;
+}
+
+/** Why a capture may not start for lack of room, or null. */
+async function refuseForDisk(dir: string): Promise<string | null> {
+  if (await remainingBudget(dir) <= 0) return "directory_budget_full";
+  const fsStat = await statfs(dir);
+  if (Number(fsStat.bavail) * Number(fsStat.bsize) < PROCESS_PROFILE_MIN_FREE_BYTES) return "disk_nearly_full";
+  return null;
+}
 
 type ProfileRequest = { id: string; seconds: number };
 
@@ -92,7 +143,10 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
     observer.disconnect();
     const windowMs = performance.now() - t0;
     const used = process.cpuUsage(cpu);
-    await profileFile.writeFile(JSON.stringify(profile));
+    const profileText = JSON.stringify(profile);
+    // The claimed .partial is still empty, so the budget counts only finished files.
+    if (Buffer.byteLength(profileText) > await remainingBudget(dir)) throw new Error("process_profile_directory_budget_full");
+    await profileFile.writeFile(profileText);
     await profileFile.close();
     profilePartial = false;
     await publish(`${base}.cpuprofile`);
@@ -132,25 +186,41 @@ export function startProcessProfileTrigger(options: {
 }): { stop: () => void } {
   const dir = options.dir?.trim();
   if (!dir) return { stop: () => undefined };
-  let stopped = false, running = false, refused: string | null = null;
+  let stopped = false, running = false, said: string | null = null, seen: string | null = null, dirChecked = false;
   const answered = new Set<string>();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Each refusal is logged once, for the same reason and the same file, not every poll.
+  const sayOnce = (message: string, reason: string, key = reason) => {
+    if (said === key) return;
+    said = key;
+    options.log(message, { reason });
+  };
   const tick = async () => {
     if (stopped || running) return;
     running = true;
     try {
-      const text = await readFile(join(dir, "request"), "utf8").catch(() => null);
-      if (text === null) return;
-      const request = parseProfileRequest(text);
-      if (!request) {
-        // Say it once for each text, not every poll.
-        if (refused !== text) options.log("process profile request refused", { reason: "invalid_request" });
-        refused = text;
+      const dirRefusal = await refuseProfileDir(dir);
+      if (dirRefusal) { sayOnce("process profile directory refused", dirRefusal); return; }
+      if (!dirChecked) { dirChecked = true; said = null; }
+      const requestPath = join(dir, "request");
+      const st = await lstat(requestPath).catch(() => null);
+      if (!st) return;
+      if (st.isSymbolicLink() || !st.isFile() || st.size > REQUEST_MAX_BYTES || (st.mode & 0o022) !== 0
+        || (typeof process.getuid === "function" && st.uid !== process.getuid())) {
+        sayOnce("process profile request refused", "request_file_not_trusted", `untrusted:${[st.dev, st.ino, st.mtimeMs, st.ctimeMs].join(":")}`);
         return;
       }
+      // The same request file is read once; it is read again only after it changes.
+      const identity = [st.dev, st.ino, st.size, st.mtimeMs, st.ctimeMs].join(":");
+      if (identity === seen) return;
+      seen = identity;
+      const request = parseProfileRequest(await readFile(requestPath, "utf8"));
+      if (!request) { options.log("process profile request refused", { reason: "invalid_request" }); return; }
       // At most one attempt for each id in this process, whether it works or not.
       if (answered.has(request.id)) return;
       answered.add(request.id);
+      const diskRefusal = await refuseForDisk(dir);
+      if (diskRefusal) { options.log("process profile request refused", { reason: diskRefusal, id: request.id }); return; }
       await profileOnce(dir, request, options.log);
     } catch (error) {
       options.log("process profile failed", { error: error instanceof Error ? error.message : String(error) });
