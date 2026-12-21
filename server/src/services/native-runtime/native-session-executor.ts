@@ -21640,7 +21640,9 @@ const REMOTE_RUNNER_PROCESS_STDERR_KEEP_BYTES = 1_048_576;
  * writes that to `runnerd.stderr.log` itself, which no trimmer touches.
  */
 const REMOTE_RUNNER_PROCESS_STDERR_TRIM_SCRIPT =
-  `pid=$1; log=$2; while kill -0 "$pid" 2>/dev/null; do sleep 15; size=$(wc -c 2>/dev/null < "$log" | tr -d " "); ` +
+  // The detached trimmer must not hold the task directory after Runner exits.
+  `pid=$1; log=$2; case "$log" in /*) cd / || exit 1;; esac; ` +
+  `while kill -0 "$pid" 2>/dev/null; do sleep 15; kill -0 "$pid" 2>/dev/null || break; size=$(wc -c 2>/dev/null < "$log" | tr -d " "); ` +
   `if test "\${size:-0}" -gt ${REMOTE_RUNNER_PROCESS_STDERR_TRIM_BYTES} && test -f "$log" && test ! -L "$log"; then ` +
   `tail -c ${REMOTE_RUNNER_PROCESS_STDERR_KEEP_BYTES} -- "$log" > "$log.trim" && cat -- "$log.trim" > "$log"; rm -f -- "$log.trim"; fi; done`;
 
