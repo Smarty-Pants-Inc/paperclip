@@ -202,10 +202,16 @@ test("a second change of the mark while the first read is in flight is not lost"
   const [, marked, unmarked] = f.agents;
   try {
     for (const agent of [marked, unmarked]) await chatWith(request, f, agent.id);
-    // Every flush of the page's live refresh also reads the list of other people's main agents (same key prefix):
-    // a new read of it shows that the flush for a change has run.
+    // The live refresh also reads the list of other people's main agents. An unrelated agent change can
+    // trigger that read too, so take the baseline when the settings event reaches the page.
     const listReads = { count: 0 };
     page.on("request", r => { if (new URL(r.url()).pathname.endsWith("/primary-agents")) listReads.count += 1; });
+    const settings = { frames: 0, readsAtFrame: 0 };
+    page.on("websocket", socket => socket.on("framereceived", frame => {
+      if (!String(frame.payload).includes("instance.settings.experimental_updated")) return;
+      settings.frames += 1;
+      settings.readsAtFrame = listReads.count;
+    }));
     const live = liveSubscribed(page);
     await page.goto(`/${f.company.issuePrefix}/issues`);
     await expect(rowFor(recents(page), marked.name)).toBeVisible({ timeout: 45_000 });
@@ -224,10 +230,11 @@ test("a second change of the mark while the first read is in flight is not lost"
     const answer = await route.fetch();
     expect(await json(answer)).toEqual({ agentIds: [marked.id] });
 
-    // The second change lands while that read is still in flight, and the page's refresh for it has run.
-    const readsBefore = listReads.count;
+    // Hold the stale answer through the second settings event and the list read that follows it.
+    const framesBefore = settings.frames;
     await setMark(request, []);
-    await expect.poll(() => listReads.count, { timeout: 30_000 }).toBeGreaterThan(readsBefore);
+    await expect.poll(() => settings.frames, { timeout: 30_000 }).toBeGreaterThan(framesBefore);
+    await expect.poll(() => listReads.count, { timeout: 30_000 }).toBeGreaterThan(settings.readsAtFrame);
     // Listen for the next GET as soon as the stale response reaches the page, before reading its body.
     const stale = page.waitForResponse(r => r.request() === route.request());
     const reread = stale.then(response => page.waitForRequest(
