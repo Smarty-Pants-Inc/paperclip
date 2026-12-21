@@ -1635,6 +1635,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/workspace-preferences/me",
   "PUT /api/companies/{companyId}/workspace-preferences/me",
   "GET /api/companies/{companyId}/primary-agent/me",
+  "GET /api/companies/{companyId}/principal-agents",
   "PUT /api/companies/{companyId}/primary-agent/me",
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
@@ -7917,6 +7918,20 @@ registry.registerPath({
       agentId: z.string().uuid(),
       conversationIssueId: z.string().uuid().nullable(),
     }))),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/principal-agents",
+  tags: ["agents"],
+  summary: "List the agents marked as principals' agents",
+  description: "For the sidebar. agentIds lists the agents of this company that the instance operator marks in experimental.principalAgentIds and that the caller can read. It is null when the setting is unset. While the initial request is pending, the sidebar waits to show chat pins and recent chats. If the request succeeds with a list, it excludes chats with unlisted agents from pins and Recents. If the initial read ultimately fails, the sidebar restores the usual rows as if the setting were unset and offers Retry. If a later refresh fails, it keeps the last successful filter. Chats remain accessible on the chats page. Same audience as GET /api/companies/{companyId}/primary-agents for a person: a signed-in company member; a scoped or restricted key and agent credentials are refused.",
+  request: { params: z.object({ companyId: z.string().uuid() }) },
+  responses: {
+    200: r.ok(z.object({ agentIds: z.array(z.string().uuid()).nullable() })),
     401: r.unauthorized,
     403: r.forbidden,
   },

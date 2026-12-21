@@ -32,6 +32,10 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-sidebar-chat-filter.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,

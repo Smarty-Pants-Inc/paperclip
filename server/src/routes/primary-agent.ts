@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { agents, companies, issues, type Db } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { primaryAgentMessageSchema, updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -110,6 +110,28 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
         conversationIssueId: callerAgentId ? null : await readableConversationId(req, companyId, row.agentId, row.userId) });
     }
     res.json(visible);
+  });
+  // The agents the operator marks as principals' agents (experimental.principalAgentIds), limited to this company's
+  // agents the actor may read, or null while the mark is unset. Same audience as the people's list above, so a member
+  // who is not an instance admin gets it: the sidebar leaves chats with every other agent out of its pins and Recents.
+  router.get("/companies/:companyId/principal-agents", async (req, res) => {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const listed = (await instanceSettingsService(db).getExperimental()).principalAgentIds;
+    if (!listed) {
+      res.json({ agentIds: null });
+      return;
+    }
+    const rows = await db.select({ id: agents.id }).from(agents)
+      .where(and(eq(agents.companyId, companyId), inArray(agents.id, listed)));
+    const agentIds: string[] = [];
+    for (const row of rows) {
+      const decision = await access.decide({ actor: req.actor, action: "agent:read",
+        resource: { type: "agent", companyId, agentId: row.id } });
+      if (decision.allowed) agentIds.push(row.id);
+    }
+    res.json({ agentIds });
   });
   // A primary agent writes to another person's primary agent, named by the person (POST .../primary-agents/:userId/messages).
   // The server finds that agent and its chat with its person; the answer names neither, so a person's choice to leave
