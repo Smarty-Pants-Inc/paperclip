@@ -1,10 +1,11 @@
-import { and, desc, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
   companies,
   issueThreadInteractions,
   issues,
+  projects,
   responsibilities,
   responsibilityAreas,
 } from "@paperclipai/db";
@@ -504,10 +505,20 @@ export function responsibilityDashboardService(db: Db) {
           code: "responsibility_dashboard_no_agent",
         });
       }
-      const [[agent], [company]] = await Promise.all([
+      // Dashboard-created tasks are company-open unless the person explicitly
+      // asks for privacy. The schema has no company-level default project, so
+      // file the task in the oldest unarchived ordinary (open, non-personal)
+      // project, or leave it unfiled when the company has none.
+      const [[agent], [company], [defaultProject]] = await Promise.all([
         db.select({ id: agents.id, status: agents.status }).from(agents)
           .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))),
         db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId)),
+        db.select({ id: projects.id }).from(projects).where(and(
+          eq(projects.companyId, companyId),
+          isNull(projects.personalOwnerUserId),
+          isNull(projects.archivedAt),
+          eq(projects.visibility, "open"),
+        )).orderBy(asc(projects.createdAt), asc(projects.id)).limit(1),
       ]);
       if (!agent) throw notFound("Agent not found");
       if (agentCannotTalk(agent.status)) {
@@ -528,7 +539,7 @@ export function responsibilityDashboardService(db: Db) {
         status: "todo",
         priority: "medium",
         assigneeAgentId: agentId,
-        visibility: "private",
+        projectId: defaultProject?.id ?? null,
         responsibleUserId: ownerUserId,
         originKind: RESPONSIBILITY_DASHBOARD_ORIGIN_KIND,
         originId: ownerUserId,
