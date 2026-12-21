@@ -9,20 +9,22 @@ import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
 import { boardAuthService } from "../services/board-auth.js";
+import { issueService } from "../services/issues.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "./helpers/native-restart.js";
 import { piCrashFixture } from "./helpers/pi-crash-continuation.fork.js";
 
 describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", () => {
   const task = piCrashFixture();
-  realProcessIt.each(["assignee", "peer", "assignee resume", "peer resume", "PATCH resume", "PATCH peer", "person"])(
+  realProcessIt.each(["assignee", "peer", "assignee resume", "peer resume", "PATCH resume", "PATCH peer", "PATCH peer resume", "person", "person resume"])(
     "keeps the note and lets only the person resume: %s", async who => {
       const t = await task("policy");
       const { db, issueId, agentId, companyId, owner, heartbeat } = t;
       const issue = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
       const held = await issue();
       expect(held).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
-      const person = who === "person", patch = who.startsWith("PATCH"), sender = who.includes("peer") ? randomUUID() : agentId;
+      const person = who.startsWith("person"), patch = who.startsWith("PATCH");
+      const sender = who.includes("peer") ? randomUUID() : agentId;
       const actorRun = randomUUID(), otherIssue = randomUUID();
       const key = person ? (await boardAuthService(db).createNamedBoardApiKey({ companyId, userId: owner, name: "Person" })).token : randomUUID();
       if (!person) {
@@ -66,21 +68,29 @@ describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", ()
       } else expect(await wakes()).toEqual([]);
     }, 60_000);
 
-  realProcessIt.each(["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned"])(
-    "rechecks a late %s under the task lock, but not after the board releases the task", async reason => {
+  realProcessIt.each(["issue_commented", "issue_reopened_via_comment", "issue_comment_mentioned", "deferred context"])(
+    "rechecks a late %s and preserves ordinary admission after the board releases the task", async reason => {
       const t = await task("policy");
       const { db, issueId, agentId, companyId, heartbeat } = t;
       const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId, body: "A saved note." }).returning();
-      const wake = () => heartbeat.wakeup(agentId, { reason, source: "automation", triggerDetail: "system",
+      const deferred = reason === "deferred context";
+      const wake = () => heartbeat.wakeup(agentId, { reason: deferred ? "issue_execution_deferred" : reason, source: "automation", triggerDetail: "system",
         requestedByActorType: "agent", requestedByActorId: agentId, payload: { issueId, commentId: comment!.id, mutation: "comment" },
-        contextSnapshot: { issueId, taskId: issueId, wakeReason: reason, wakeCommentId: comment!.id } });
+        contextSnapshot: { issueId, taskId: issueId, wakeReason: deferred ? "issue_commented" : reason, wakeCommentId: comment!.id } });
       await wake();
       expect(await t.drain()).toHaveLength(2);
       expect(await t.status()).toBe("blocked");
       expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
-      await db.update(issues).set({ status: "todo", unblockDescriptor: null }).where(eq(issues.id, issueId));
+      await issueService(db).update(issueId, { status: "todo", actorUserId: t.owner });
       await wake();
-      expect((await t.drain())[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.crashed.nativeSessionId });
-      expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+      const runs = await t.drain();
+      // Mentions annotate only, even on a runnable task.
+      if (reason === "issue_comment_mentioned") {
+        expect(runs).toHaveLength(2);
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      } else {
+        expect(runs[2]).toMatchObject({ status: "succeeded", nativeSessionId: t.crashed.nativeSessionId });
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+      }
     }, 60_000);
 });
