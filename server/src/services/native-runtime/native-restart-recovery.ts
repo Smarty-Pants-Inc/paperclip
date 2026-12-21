@@ -1073,13 +1073,25 @@ export function classifyNativeRunnerRecoveryEvidence(input: {
  * hasNativeExecutionStartEvidence, the controller's own process-start and
  * identity records do not count: a relaunched runner that exited before run.prepare
  * has those, but nothing the runner itself sent. */
-async function hasNativeRunnerOriginatedEvidence(
+export async function hasNativeRunnerOriginatedEvidence(
   tx: Pick<Db, "select">, run: { companyId: string; id: string },
 ): Promise<boolean> {
   const [event] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
     .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
       or(isNotNull(heartbeatRunEvents.sourceEventId),
         inArray(heartbeatRunEvents.eventType, ["adapter.invoke", "tool.execution.started"]))))
+    .limit(1);
+  return event !== undefined;
+}
+
+/** Whether the run's own events show provider work, using the same evidence
+ * set as restart recovery's provider-process read. */
+export async function hasNativeProviderWorkEvidence(
+  tx: Pick<Db, "select">, run: { companyId: string; id: string },
+): Promise<boolean> {
+  const [event] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+    .where(and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+      inArray(heartbeatRunEvents.eventType, [...PROVIDER_WORK_EVIDENCE_EVENT_TYPES])))
     .limit(1);
   return event !== undefined;
 }
