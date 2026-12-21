@@ -3,6 +3,8 @@ import { and, eq, sql } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { agents, agentWakeupRequests, companies, environmentLeases, environments, executionWorkspaces,
   heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
+import { continueSweepTaskFromSavedWork } from "../../services/recovery/sweep-saved-work-continuation.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { environmentRuntimeService } from "../../services/environment-runtime.js";
@@ -21,7 +23,7 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
   const github = createGitHubHarness(h);
   const reviews = createGitHubReviewHarness(h, github);
 
-  it.each(["superseded", "person stopped", "replacement withdrawn"])(
+  it.each(["superseded", "person stopped", "replacement withdrawn", "two pushes", "last push withdrawn", "assigned sweep"])(
     "starts only the independently queued head after six unconfirmed stop checks: %s", async scenario => {
     const db = h.db;
     const f = await reviews.reviewBotFixture();
@@ -73,10 +75,17 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     await db.update(heartbeatRuns).set({ runnerProfileJson: { ...source.runnerProfileJson, remoteWorkspace: {
       schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId, providerLeaseId: location.providerLeaseId,
       remoteCwd: location.remoteCwd, epoch: 1, state: "prepared", snapshotId: null } } }).where(eq(heartbeatRuns.id, runId));
+    const twoPushes = scenario === "two pushes" || scenario === "last push withdrawn";
+    const pending = async () => (await wakes()).filter(w => w.status === "deferred_issue_execution");
+    if (twoPushes) {
+      head = "d".repeat(40);
+      await deliver("synchronize");
+      await expect.poll(pending, { timeout: 10_000 }).toHaveLength(1);
+    }
     head = newHead;
     await deliver("synchronize");
-    await expect.poll(async () => (await wakes()).find(w => w.status === "deferred_issue_execution")?.id, { timeout: 10_000 }).toBeTruthy();
-    const [, replacement] = await wakes();
+    await expect.poll(pending, { timeout: 10_000 }).toHaveLength(twoPushes ? 2 : 1);
+    const replacement = (await pending()).at(-1)!;
     expect(replacement).toMatchObject({ source: "assignment", requestedByActorType: "user", runId: null });
     expect(replacement.payload).not.toHaveProperty("chatConversationId");
     const review = githubChatReviewService(db, f.providerFetch, id => heartbeat.cancelRun(id,
@@ -109,8 +118,18 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     }
     await settleUnrecoverableExecutions(db);
     const now = new Date(Date.now() + 21 * 60_000);
+    if (scenario === "assigned sweep") {
+      const [queued] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, invocationSource: "automation",
+        runtimeMode: "legacy", status: "queued", contextSnapshot: { issueId, wakeReason: "issue_assigned" } }).returning();
+      expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: queued.id,
+        expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
+      const [refused] = await h.readHeartbeatRunsById(queued.id);
+      const assigned = await continueSweepTaskFromSavedWork(db, { companyId, issueId,
+        latestRun: { ...refused, settlingUntil: null, operatorStopped: false } }, now);
+      expect(assigned?.kind).not.toBe("continued");
+    }
     const candidates = await heldExecutionsAwaitingFreshContinuation(db, now, 10);
-    if (scenario === "replacement withdrawn") {
+    if (scenario === "replacement withdrawn" || scenario === "last push withdrawn" || scenario === "assigned sweep") {
       // A worker can already have the run id when a receipt is withdrawn.
       await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
         .where(eq(agentWakeupRequests.id, replacement.id));
@@ -118,11 +137,13 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     }
     const outcome = await continueHeldExecutions(db, now);
     const workspace = async () => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId)))[0];
-    for (let i = 0; i < 2; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: replacement.id });
-    const [, promoted] = await wakes();
-    if (scenario !== "superseded") {
+    // Drain the whole task, not just the receipt selected by the test.
+    for (let i = 0; i < 2; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    const receipts = (await wakes()).filter(w => w.id !== first.id);
+    const promoted = receipts.find(w => w.id === replacement.id)!;
+    if (scenario !== "superseded" && scenario !== "two pushes") {
       expect(outcome.continued).toBe(0);
-      expect(promoted.runId).toBeNull();
+      expect(receipts.every(w => !w.runId)).toBe(true);
       expect((await workspace()).metadata?.remoteWorkspace).toMatchObject({ epoch: 1, writerRunId: runId, dirty: true });
       return;
     }
@@ -135,6 +156,7 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
       freshContinuation: { delivery: "saved_input", isolation: "remote_epoch", stopProof: "unproven_epoch_abandoned" } });
     expect.soft((await workspace()).metadata).toMatchObject({ remoteWorkspace: { epoch: 2, writerRunId: null, dirty: false, location: null },
       remoteWorkspaceAbandonedEpochs: [{ runId, epoch: 1, location }] });
+    expect.soft(receipts.filter(w => w.runId).map(w => w.id)).toEqual([replacement.id]);
     expect(promoted.runId).toBeTruthy();
     const [next] = await h.readHeartbeatRunsById(promoted.runId!);
     expect(next).toMatchObject({ status: "queued", retryOfRunId: null, wakeupRequestId: replacement.id,
