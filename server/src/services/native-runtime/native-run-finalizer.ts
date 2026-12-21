@@ -127,6 +127,7 @@ import {
   selectHeartbeatRunFinalAgentMessage,
 } from "../heartbeat-run-summary.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
+// Fork: the run's heard steering slots; the recovery finalizer uses the same resolver as the completion writer (split reply).
 import { readRunSteeringSlots } from "../heartbeat-run-steering.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
@@ -1481,6 +1482,7 @@ async function recoverCommittedNativeChatResponseInScope(
           });
         }
         if (!finalAgentMessage && !blockedTaskReply && !boardResponseTaskReply) return false;
+        // Fork: the run's comments carry createdAt for their steering slot (split reply).
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
           clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId, createdAt: issueComments.createdAt })
           .from(issueComments).where(and(
@@ -1489,6 +1491,7 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(issueComments.createdByRunId, run.id),
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
         const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
+        // Fork: read the run's heard steering slots, as the completion writer does (split reply).
         const steeringSlots = await readRunSteeringSlots(tx, {
           companyId: input.companyId, runId: run.id, resultJson: run.resultJson,
         });
@@ -1509,6 +1512,7 @@ async function recoverCommittedNativeChatResponseInScope(
           existingComment,
           finalAgentMessage,
           runFinalMessages: completedFinalMessages,
+          // Fork: a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
           steeringSlots,
           inventedHostLinkContext: {
             companyPrefix: issue?.identifier?.replace(/-[^-]+$/, "") ?? null,

@@ -103,6 +103,7 @@ import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
+// Fork: the run's heard steering slots; a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
 import { readRunSteeringSlots } from "../heartbeat-run-steering.js";
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
@@ -1188,6 +1189,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
             ))
           : null;
+        // Fork: read the run's heard steering slots; a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
         const steeringSlots = issueId && livenessRun.runtimeMode === "native"
           ? await measureRunPhase("response.resolve", () => readRunSteeringSlots(db, {
               companyId: livenessRun.companyId, runId: livenessRun.id, resultJson: responseResultJson,
@@ -1214,6 +1216,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
             && chatProseBesideCardEnabled(),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
+          // Fork: the run's comments carry createdAt for their steering slot (split reply).
           runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
               clientRequestId: issueComments.clientRequestId, createdAt: issueComments.createdAt }).from(issueComments).where(and(
@@ -1223,6 +1226,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           existingComment: existingRunComment,
           finalAgentMessage,
           runFinalMessages: finalAgentMessage?.completedFinalCandidates,
+          // Fork: a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
           steeringSlots,
           inventedHostLinkContext: {
             companyPrefix: issueRef?.identifier?.replace(/-[^-]+$/, "") ?? null,

@@ -77,6 +77,7 @@ const summarizedUsageJson = sql<Record<string, unknown> | null>`
 // Single-pass `jsonb_to_record` detoasts `result_json` once per row instead
 // of 30+ times across separate JSONB operators and execution-projection reads.
 function summarizedResultBundle(viewerUserId: string | null) {
+  // Fork: presentationSource keeps reused: true for a reuse decision saved before held-final metadata (commentAction reuse or chosenSource existing_issue_comment), so a deleted reused reply stays closed after a reload.
   return sql<ActivityRunResultBundle | null>`
     case
       when ${heartbeatRuns.resultJson} is null then null

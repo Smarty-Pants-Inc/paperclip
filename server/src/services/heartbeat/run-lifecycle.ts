@@ -2632,6 +2632,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         body: issueComments.body,
         presentation: issueComments.presentation,
         clientRequestId: issueComments.clientRequestId,
+        // Fork: the comment's time gives its steering slot (split reply).
         createdAt: issueComments.createdAt,
       })
       .from(issueComments)
