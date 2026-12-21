@@ -184,6 +184,27 @@ test("a card in the legacy format is drawn as plain Paperclip draws it, in the c
   } finally { await f.restore(); }
 });
 
+test("a saved answer draft of a Seen card is gone once the card is answered from the thin line", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await say(page, "How did the week go?");
+    const line = page.getByRole("group", { name: "Seen card: Weekly report" });
+    await expect(line).toBeVisible({ timeout: 60_000 });
+    const [card] = await f.pending();
+    // On this build no action saves a draft for a one-button card. The build before this change saved one when a person selected the
+    // option in the form and did not send it; a person who did that and later answers from the thin line is the case. This writes the
+    // key and value that build wrote in a real run (local_trusted gives the person the id "local-board"). It is not an action of this build.
+    const key = `paperclip:question:${JSON.stringify([f.company.id, "local-board", card.id])}`;
+    await page.evaluate(([k, v]) => localStorage.setItem(k, v), [key, JSON.stringify({ page: 0, answers: { seen: { selectedOptionIds: ["seen"] } }, customActive: { seen: false } })]);
+    await line.getByRole("button", { name: "Seen: Weekly report" }).click();
+    await expect.poll(async () => (await json(await request.get(`/api/issues/${f.chat.id}/interactions`))).find((c: any) => c.id === card.id).status).toBe("answered");
+    await expect(line).toHaveCount(0);
+    // The browser keeps no saved answer for the settled card (waits on the record, not on a timer).
+    await expect.poll(() => page.evaluate(k => localStorage.getItem(k), key)).toBeNull();
+  } finally { await f.restore(); }
+});
+
 test.describe("on a phone, 390 by 844 with touch", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 

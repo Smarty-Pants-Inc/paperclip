@@ -152,7 +152,7 @@ import {
   runtimeRequestReplacesComposerSkip,
 } from "@/components/task-chat/task-chat-model";
 import { TaskChatQuestionInteractionsContext } from "@/components/task-chat/TaskChatQuestionInteractionsContext";
-import { TaskChatSeenCardsContext, taskChatSeenCards } from "@/components/task-chat/TaskChatSeenCard";
+import { TaskChatSeenCardsContext, taskChatSeenCards, useSeenCardDraftCleanup } from "@/components/task-chat/TaskChatSeenCard";
 type TaskChatInteractionCardComponent =
   typeof import("@/components/task-chat/TaskChatInteractionCard")["TaskChatInteractionCard"];
 let resolvedTaskChatInteractionCard: TaskChatInteractionCardComponent | null = null;
@@ -1585,6 +1585,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     () => conversationMode ? taskChatSeenCards(interactions, comments) : { byMessageId: new Map(), hiddenIds: new Set<string>() },
     [conversationMode, interactions, comments],
   );
+  useSeenCardDraftCleanup(interactions, seenHiddenIds, currentUserId);
   const seenCards = useMemo(
     () => ({ byMessageId: seenByMessageId, hiddenIds: seenHiddenIds, submit: onSubmitInteractionAnswers }),
     [seenByMessageId, seenHiddenIds, onSubmitInteractionAnswers],

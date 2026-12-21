@@ -1,10 +1,11 @@
-import { createContext, useContext, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import type { AskUserQuestionsAnswer, AskUserQuestionsInteraction } from "@paperclipai/shared";
 import { Inbox } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { acknowledgementOfCard, questionSetForInteraction } from "@/lib/question-card";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import { Link } from "@/lib/router";
+import { interactionQuestionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
 import { describeInteractionResolutionFailure } from "@/lib/interaction-resolution-error";
 
 // Ours: a "Seen" card is an acknowledgement question the agent raised in the same run as a chat message.
@@ -59,6 +60,22 @@ export function taskChatSeenCards(interactions: readonly { kind: string }[] | un
     if (card.status === "pending") byMessageId.set(message.id, [...(byMessageId.get(message.id) ?? []), card]);
   }
   return { byMessageId, hiddenIds };
+}
+
+/**
+ * Plain Paperclip retires a card's saved answer draft once the card is no longer pending, in the card it draws. A Seen card is
+ * never drawn as a card, so this does it here, once for each card that has settled, however it settled (answered here or in the
+ * Inbox, cancelled or expired). One effect for the thread, no fetch.
+ */
+export function useSeenCardDraftCleanup(interactions: readonly { kind: string }[] | undefined, hiddenIds: ReadonlySet<string>, userId?: string | null) {
+  const retired = useRef(new Set<string>());
+  useEffect(() => {
+    for (const card of (interactions ?? []) as AskUserQuestionsInteraction[]) {
+      if (card.kind !== "ask_user_questions" || card.status === "pending" || !hiddenIds.has(card.id) || retired.current.has(card.id)) continue;
+      retired.current.add(card.id);
+      retireQuestionDraft(interactionQuestionDraftKey(card, userId));
+    }
+  }, [interactions, hiddenIds, userId]);
 }
 
 /** The thin lines under a message, one for each pending card its run raised after it. */
