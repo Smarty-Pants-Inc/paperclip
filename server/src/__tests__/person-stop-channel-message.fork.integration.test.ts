@@ -42,7 +42,8 @@ describe.skipIf(!support.supported)("a person's Stop on a chat-channel task with
     const comment = async (body: string, at: Date, channel: boolean) => (await db.insert(issueComments).values({ companyId,
       issueId: task!.id, authorType: "user", authorUserId: channelUser, body, createdAt: at, updatedAt: at,
       // chat-channels.ts writes this on every inbound channel message (here, the GitHub review request).
-      ...(channel ? { metadata: { version: 1, sourceChannel: "github" } } : {}) }).returning())[0]!;
+      metadata: channel ? { version: 1, sourceChannel: "github", sections: [{ title: "GitHub sender", rows: [
+        { type: "key_value", label: "Authority", value: "Linked Paperclip user" }] }] } : null }).returning())[0]!;
     const opening = await comment("GitHub review request (configuration revision 45). Review this new pull request.",
       new Date(startedAt.getTime() - 1_000), true);
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: task!.id, nativeIssueId: task!.id,
