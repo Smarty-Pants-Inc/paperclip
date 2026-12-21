@@ -15,7 +15,7 @@ export type ActiveInterruptionContextAndGates = {
   anyActivePauseHold: boolean;
   approvalIssueIds: string[];
   questionIssueIds: string[];
-  /** Runs that raised a still-pending question on one of these tasks (issue_thread_interactions.source_run_id). */
+  /** Cut-off runs whose holds were settled into their own still-pending question (settledIntoOwnCard). */
   questionSourceRunIds: string[];
   company: { status: string; pauseReason: string | null } | null;
 };
@@ -113,14 +113,16 @@ export async function loadActiveInterruptionContextAndGates(
           and ${activeIssueInteractionCondition()}
       ), '[]'::jsonb)`,
       questionSourceRunIds: sql<string[]>`coalesce((
-        select jsonb_agg(distinct "issue_thread_interactions"."source_run_id")
-        from "issue_thread_interactions"
-        where "issue_thread_interactions"."company_id" = "companies"."id"
-          and "issue_thread_interactions"."issue_id" = any(${activeIdsParam}::uuid[])
-          and "issue_thread_interactions"."kind" = 'ask_user_questions'
+        select jsonb_agg(distinct "issue_recovery_actions"."evidence"->'settledIntoOwnCard'->>'sourceRunId')
+        from "issue_recovery_actions"
+        inner join "issue_thread_interactions"
+          on "issue_thread_interactions"."company_id" = "issue_recovery_actions"."company_id"
+          and "issue_thread_interactions"."issue_id" = "issue_recovery_actions"."source_issue_id"
+          and "issue_thread_interactions"."id"::text = "issue_recovery_actions"."evidence"->'settledIntoOwnCard'->>'interactionId'
+        where "issue_recovery_actions"."company_id" = "companies"."id"
+          and "issue_recovery_actions"."source_issue_id" = any(${activeIdsParam}::uuid[])
+          and "issue_recovery_actions"."resolution_note" = 'settled_into_own_card'
           and "issue_thread_interactions"."status" = 'pending'
-          and "issue_thread_interactions"."source_run_id" is not null
-          and ${activeIssueInteractionCondition()}
       ), '[]'::jsonb)`,
     })
     .from(companies)

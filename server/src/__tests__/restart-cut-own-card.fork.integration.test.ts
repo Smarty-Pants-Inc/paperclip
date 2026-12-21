@@ -19,7 +19,15 @@ import { issueRoutes } from "../routes/issues.js";
 import { ensureFreshContinuation, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
 
-type Card = "own_question" | "own_confirmation" | "earlier_question" | "none";
+type Card = "own_question" | "own_confirmation" | "own_question_on_accept" | "earlier_question" | "none";
+
+/** A company prefix of letters that no other case in this file uses. */
+let prefixCounter = 0;
+function uniquePrefix() {
+  let n = prefixCounter++, letters = "";
+  do { letters = String.fromCharCode(65 + (n % 26)) + letters; n = Math.floor(n / 26); } while (n > 0);
+  return `RCC${letters}`;
+}
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a run cut off by a restart after it raised its own card", () => {
@@ -55,14 +63,15 @@ const support = await getEmbeddedPostgresTestSupport();
   /**
    * What restart recovery leaves when it cannot prove how a native session ended (as a real server leaves it after a
    * hard restart): the run failed native_session_interrupted with its coordinator terminal, the task blocked, and a
-   * board-owned ambiguous-state hold. `card` says which pending card the task has; `agentBlocked` says the agent set
-   * the task Blocked itself before the run ended (otherwise the failure blocked it).
+   * board-owned ambiguous-state hold. `card` says which pending card the task has; `blockedFrom` is the status the
+   * failure's own activity record names as the task's status before it blocked the task (the executor blocks a task
+   * only from In progress or In review).
    */
-  async function cutRun(card: Card, options: { agentBlocked?: boolean } = {}) {
+  async function cutRun(card: Card, options: { blockedFrom?: "in_progress" | "in_review" } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Principal", email: `${userId}@example.test`,
       emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
-    await db.insert(companies).values({ id: companyId, name: "Restart card", issuePrefix: `R${companyId.slice(0, 5).toUpperCase().replace(/[^A-Z]/g, "X")}`,
+    await db.insert(companies).values({ id: companyId, name: "Restart card", issuePrefix: uniquePrefix(),
       requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: userId });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
       status: "active", membershipRole: "owner" });
@@ -90,7 +99,7 @@ const support = await getEmbeddedPostgresTestSupport();
     // The failure's own record of the block, as the native executor writes it: the status the task had before it.
     await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "execution-recovery", action: "issue.updated",
       entityType: "issue", entityId: issueId, runId, createdAt: finishedAt,
-      details: { status: "blocked", previousStatus: options.agentBlocked ? "blocked" : "in_progress",
+      details: { status: "blocked", previousStatus: options.blockedFrom ?? "in_progress",
         reason: "native_session_interrupted", unblockOwner: "board" } });
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure", recoveryState: "blocked",
       failureCode: "native_session_interrupted", leaseOwner: null });
@@ -106,8 +115,9 @@ const support = await getEmbeddedPostgresTestSupport();
       : card === "own_confirmation" ? await db.insert(issueThreadInteractions).values({ ...common, kind: "request_confirmation",
         continuationPolicy: "none", sourceRunId: runId, title: "Confirm the finish line",
         payload: { version: 1, prompt: "Is the finish line a second song?" } as any }).returning()
-      : await db.insert(issueThreadInteractions).values({ ...common, kind: "ask_user_questions", continuationPolicy: "wake_assignee",
-        sourceRunId: card === "own_question" ? runId : earlier!.id, title: "The finish line", summary: "Which finish line?",
+      : await db.insert(issueThreadInteractions).values({ ...common, kind: "ask_user_questions",
+        continuationPolicy: card === "own_question_on_accept" ? "wake_assignee_on_accept" : "wake_assignee",
+        sourceRunId: card === "earlier_question" ? earlier!.id : runId, title: "The finish line", summary: "Which finish line?",
         payload: { version: 1, title: "The finish line", questions: [{ id: "finish", prompt: "Which finish line?", selectionMode: "single",
           required: true, options: [{ id: "a", label: "A second song" }, { id: "b", label: "The lesson layout" }] }] } as any }).returning();
     return { companyId, userId, issueId, runId, holdId: hold!.id, cardId: interaction?.id ?? null };
@@ -158,17 +168,22 @@ const support = await getEmbeddedPostgresTestSupport();
       sql`${agentWakeupRequests.payload}->>'issueId' = ${cut.issueId}`));
     expect(wakes.length).toBeGreaterThan(0);
     expect(wakes.map(wake => wake.status)).not.toContain("deferred_issue_execution");
+    // The wake was admitted with a run of its own for this task.
+    const admitted = wakes.filter(wake => wake.runId !== null);
+    expect(admitted.length).toBeGreaterThan(0);
+    const [answerRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, admitted[0]!.runId!));
+    expect(answerRun?.contextSnapshot?.issueId).toBe(cut.issueId);
   }, 90_000);
 
-  it("keeps a Blocked status the agent set before the run ended, and still settles the hold into its question", async () => {
-    const cut = await cutRun("own_question", { agentBlocked: true });
+  it("keeps today's hold, and its Retry, when the failure blocked the task from In review", async () => {
+    const cut = await cutRun("own_question", { blockedFrom: "in_review" });
     expect(await ensureFreshContinuation(db, { companyId: cut.companyId, runId: cut.runId, trigger: "held_recovery" }))
-      .toEqual({ kind: "settled_into_own_card", interactionId: cut.cardId });
+      .toEqual({ kind: "person_owned", reason: "question_pending" });
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, cut.holdId));
+    expect(hold).toMatchObject({ status: "active", ownerType: "board" });
     const [task] = await db.select().from(issues).where(eq(issues.id, cut.issueId));
     expect(task!.status).toBe("blocked");
-    const view = await personView(cut);
-    expect(view.kinds).not.toContain("recovery_action");
-    expect(view.interruption?.canRetry ?? false).toBe(false);
+    expect((await personView(cut)).interruption?.canRetry).toBe(true);
   }, 90_000);
 
   it("keeps today's hold when the run's own card is a confirmation whose answer wakes nobody", async () => {
@@ -178,6 +193,16 @@ const support = await getEmbeddedPostgresTestSupport();
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, cut.holdId));
     expect(hold).toMatchObject({ status: "active", ownerType: "board" });
     expect(hold!.evidence.settledIntoOwnCard).toBeUndefined();
+  }, 90_000);
+
+  it("keeps today's hold, and its Retry, when the run's own question wakes the agent only on acceptance", async () => {
+    const cut = await cutRun("own_question_on_accept");
+    expect(await ensureFreshContinuation(db, { companyId: cut.companyId, runId: cut.runId, trigger: "held_recovery" }))
+      .toEqual({ kind: "person_owned", reason: "question_pending" });
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, cut.holdId));
+    expect(hold).toMatchObject({ status: "active", ownerType: "board" });
+    // While the hold stands, the task keeps offering its Retry: no Retry is hidden behind a question that wakes nobody now.
+    expect((await personView(cut)).interruption?.canRetry).toBe(true);
   }, 90_000);
 
   it("keeps today's hold when the pending question came from an earlier run", async () => {

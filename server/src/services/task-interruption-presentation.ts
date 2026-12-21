@@ -185,7 +185,7 @@ type ProjectionState = {
   treeHold?: TaskRetryHold;
   approval: boolean;
   question?: boolean;
-  /** The pending question was raised by the observed run itself: that run's turn reached its wait before it ended. */
+  /** The observed run was cut off after it raised this pending question, and its holds were settled into it. */
   questionFromRun?: boolean;
   /** A board-owned workspace-owner fence on this run that no automatic proof has released. */
   ownerStopRequired?: boolean;

@@ -320,6 +320,19 @@ async function settleIntoOwnCard(tx: Db, input: { companyId: string; issue: type
       eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.continuationPolicy, "wake_assignee"),
       activeIssueInteractionCondition())).orderBy(desc(issueThreadInteractions.createdAt)).limit(1);
   if (!card) return null;
+  // Settle only where the answer can start the agent's run: a task In progress, a task someone else blocked (the answer
+  // releases that block), or a task this failure blocked from In progress, which goes back to In progress. A failure
+  // block from any other status (In review), or one with no record of its prior status, keeps today's hold.
+  let restoredStatus: "in_progress" | null = null;
+  if (issue.status === "blocked" && failureOwnsBlock(input.allHolds, issue, run)) {
+    const [failureBlock] = await tx.select({ details: activityLog.details }).from(activityLog).where(and(
+      eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
+      eq(activityLog.runId, run.id), eq(activityLog.action, "issue.updated"), eq(activityLog.actorId, "execution-recovery"),
+      sql`${activityLog.details}->>'status' = 'blocked'`)).orderBy(desc(activityLog.createdAt)).limit(1);
+    if (object(failureBlock?.details).previousStatus !== "in_progress") return null;
+    restoredStatus = "in_progress";
+  } else if (issue.status !== "in_progress" && issue.status !== "blocked") return null;
+  const releaseBlock = restoredStatus !== null;
   const unverified = await unverifiedActions(tx, run);
   const record = { sourceRunId: run.id, interactionId: card.id, interactionKind: card.kind, failureCode: run.errorCode ?? null,
     unverifiedActions: unverified, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, recordedAt: now.toISOString() };
@@ -332,18 +345,6 @@ async function settleIntoOwnCard(tx: Db, input: { companyId: string; issue: type
         [SETTLED_INTO_OWN_CARD_KEY]: record },
     }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
   }
-  // A Blocked status that only this failure set goes back to the status the failure recorded before it: the task
-  // waits on its question as it did before the cut, and the answer wakes the agent. A block that the agent or a person
-  // set before the failure (the failure's own record says the task was already Blocked), or one with no such record, stays.
-  const [failureBlock] = issue.status === "blocked" && failureOwnsBlock(input.allHolds, issue, run)
-    ? await tx.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
-      eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id), eq(activityLog.runId, run.id),
-      eq(activityLog.action, "issue.updated"), eq(activityLog.actorId, "execution-recovery"),
-      sql`${activityLog.details}->>'status' = 'blocked'`)).orderBy(desc(activityLog.createdAt)).limit(1)
-    : [];
-  const previousStatus = failureBlock ? object(failureBlock.details).previousStatus : null;
-  const restoredStatus = previousStatus === "todo" || previousStatus === "in_progress" ? previousStatus : null;
-  const releaseBlock = restoredStatus !== null;
   if (restoredStatus) await tx.update(issues).set({ status: restoredStatus, unblockDescriptor: null, blockedTransitionAt: null,
     blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
   await notifyStatusCardIssueChange(tx, companyId);
