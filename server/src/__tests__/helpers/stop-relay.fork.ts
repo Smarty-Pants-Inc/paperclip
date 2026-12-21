@@ -23,15 +23,19 @@ export async function scheduleNoticeRetry(db: Db, companyId: string, issueId: st
   const marker = directory ? "preparationWaitDeferredWhileAssignee" : reason === "workspace_busy"
     ? "workspaceBusyDeferredWhileAssignee" : "aiConnectionBusyDeferredWhileAssignee";
   await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, issueId));
-  const errorCode = reason === "ai_connection_pool_wait" ? "ai_connection_pool_exhausted" : reason;
-  await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: now, finishedAt: now, errorCode,
-    contextSnapshot: { ...run!.contextSnapshot, [marker]: true },
-    resultJson: { executionRecovery: { kind, providerWorkStarted: false }, cancellation: { source: "control_plane", expected: true,
+  const setup = reason === "runner_revision_wait" || reason === "storage_unavailable_wait";
+  const errorCode = reason === "ai_connection_pool_wait" ? "ai_connection_pool_exhausted"
+    : reason === "runner_revision_wait" ? "runner_revision_mismatch" : reason === "storage_unavailable_wait" ? "storage_unavailable" : reason;
+  const status = setup ? "failed" : "cancelled";
+  await db.update(heartbeatRuns).set({ status, startedAt: now, finishedAt: now, errorCode,
+    contextSnapshot: setup ? run!.contextSnapshot : { ...run!.contextSnapshot, [marker]: true },
+    resultJson: setup ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
+      : { executionRecovery: { kind, providerWorkStarted: false }, cancellation: { source: "control_plane", expected: true,
       initiator: { type: "system" }, reason: "Waiting for a resource", recordedAt: now.toISOString() } },
   }).where(eq(heartbeatRuns.id, run!.id));
-  await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now }).where(eq(agentWakeupRequests.id, run!.wakeupRequestId!));
+  await db.update(agentWakeupRequests).set({ status, finishedAt: now }).where(eq(agentWakeupRequests.id, run!.wakeupRequestId!));
   const retry = await heartbeatService(db).scheduleBoundedRetry(run!.id, { now, retryReason: reason,
-    wakeReason: reason === "ai_connection_pool_wait" ? "ai_connection_pool_retry" : `${reason}_retry`,
+    wakeReason: `${reason.replace(/_wait$/, "")}_retry`,
     delayMs: 60_000, maxAttempts: 4, preserveWakeContext: directory });
   expect(retry.outcome).toBe("scheduled");
   if (retry.outcome !== "scheduled") throw new Error("Expected scheduled resource retry");
