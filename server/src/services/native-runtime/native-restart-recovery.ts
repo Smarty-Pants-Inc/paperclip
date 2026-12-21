@@ -1728,6 +1728,14 @@ export async function claimNativeRestartRecoveries(input: {
         { run: row.run, issueId: issue.id });
       const failedRemoteRetry = row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
         && row.coordinator.failureDetail?.recoveryMode === "exact_checkpoint_resume" && (remoteWorkspace !== null || pluginTask !== undefined);
+      // A same-run restart whose Runner could not bind the ingress port is a
+      // failed provider attempt: the port conflict is infrastructure the run
+      // must not retry forever. Charge each retry and end at the attempt bound.
+      const ingressBindConflictBootstrapRetry = row.run.status === "failed"
+        && row.coordinator.phase === "retryable_failure"
+        && row.coordinator.failureDetail?.recoveryMode === "bootstrap_retry"
+        && (row.coordinator.failureDetail?.originalFailureCode === "runner_ingress_bind_conflict"
+          || row.coordinator.failureCode === "runner_ingress_bind_conflict");
       // A same-run bootstrap retry cannot take back an issue lock that moved
       // off it. Without a bounded admission it would re-check forever, never
       // settle, and keep its sandbox lease from the orphan-lease sweep.
@@ -2370,7 +2378,7 @@ export async function claimNativeRestartRecoveries(input: {
           nativeRestartInterruptedTurnId(checkpointRecord as unknown as PersistedNativeSession) === null &&
           !nativeRestartContinuationInFlight(checkpointRecord as unknown as PersistedNativeSession),
         providerAttempt: row.coordinator.attempt,
-        resumeChargesAttempt: !progressRestartCredit.keepsAttempt,
+        resumeChargesAttempt: ingressBindConflictBootstrapRetry ? true : !progressRestartCredit.keepsAttempt,
       });
       // A reattachment to a Runner its previous owner retired, whose exit no successor has
       // proven, waits until a controller stops that Runner. Such a claim is not a restart without
@@ -2390,7 +2398,7 @@ export async function claimNativeRestartRecoveries(input: {
       const restartCredit = retiredRunnerWait
         ? { keepsAttempt: true, noProgressRestarts: previousNoProgressRestarts(row.coordinator.recoveryHistory) }
         : progressRestartCredit;
-      const resumeKeepsAttempt = restartCredit.keepsAttempt;
+      const resumeKeepsAttempt = ingressBindConflictBootstrapRetry ? false : restartCredit.keepsAttempt;
       const interruptionStartedAt = retiredRunnerWait ? now.getTime()
         : retiredRunnerWaitExpired ? Math.min(retiredRunnerWaitStartedAt!, progressInterruptionStartedAt)
           : progressInterruptionStartedAt;
