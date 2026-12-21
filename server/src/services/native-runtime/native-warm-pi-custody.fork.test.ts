@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -272,6 +272,12 @@ function makeIdlePiSandbox(identity: { runnerInstanceId: string; normalizedSessi
   });
   const idleReads: string[] = [];
   const b64 = (value: string) => Buffer.from(value, "utf8").toString("base64");
+  const transcriptRelative = join("pi-sessions",
+    createHash("sha256").update(identity.normalizedSessionId).digest("hex"), "session.jsonl");
+  const transcript = () => [
+    JSON.stringify({ type: "session", version: 3, id: "pi-thread-1" }),
+    JSON.stringify({ type: "message", message: { role: "assistant", content: `turn ${currentRunId()}` } }),
+  ].join("\n") + "\n";
   return {
     idleReads,
     execute: vi.fn(async (input: { args?: string[] }) => {
@@ -292,6 +298,10 @@ function makeIdlePiSandbox(identity: { runnerInstanceId: string; normalizedSessi
           if (file.targetPath.endsWith("/runner")) {
             await writeFile(join(file.targetPath, "runner-state.json"), runnerState(), "utf8");
             await writeFile(join(file.targetPath, "codex-provider-state.json"), providerState, "utf8");
+            const transcriptPath = join(file.targetPath, transcriptRelative);
+            await mkdir(join(file.targetPath, "pi-sessions",
+              createHash("sha256").update(identity.normalizedSessionId).digest("hex")), { recursive: true });
+            await writeFile(transcriptPath, transcript(), "utf8");
           } else {
             await writeFile(join(file.targetPath, "state.json"), JSON.stringify({ ok: true }), "utf8");
           }
@@ -404,6 +414,35 @@ describe("warm Pi custody on a retained sandbox", () => {
     expect(sharedDb.updatedLeaseIds).toContain("lease-1");
     expect(box.idleReads).toContain(turn1.binding.runId);
 
+    // A completed warm turn publishes the ready warm/current tree and then the suspended custody current tree.
+    // The unchanged session transcript must be one inode (nlink >= 2) in both, not a second full write.
+    const stateRoot1 = scopedRunnerdStateRoot(turn1);
+    const warmCurrent1 = join(stateRoot1, "failover-backups", "warm", "current");
+    const custodyCurrent1 = join(stateRoot1, "failover-backups", "current");
+    const transcriptRelative = join("runner", "pi-sessions",
+      createHash("sha256").update(turn1.session.normalizedSessionId ?? "").digest("hex"), "session.jsonl");
+    const warmTranscript1 = await stat(join(warmCurrent1, transcriptRelative));
+    const custodyTranscript1 = await stat(join(custodyCurrent1, transcriptRelative));
+    expect(warmTranscript1.ino).toBe(custodyTranscript1.ino);
+    expect(warmTranscript1.nlink).toBeGreaterThanOrEqual(2);
+    // Only runner-state.json (ready vs suspended) and manifest.json differ between the two trees.
+    const warmRunner1 = JSON.parse(await readFile(join(warmCurrent1, "runner", "runner-state.json"), "utf8")) as { lifecycle?: string };
+    const custodyRunner1 = JSON.parse(await readFile(join(custodyCurrent1, "runner", "runner-state.json"), "utf8")) as { lifecycle?: string };
+    expect(warmRunner1.lifecycle).toBe("ready");
+    expect(custodyRunner1.lifecycle).toBe("suspended");
+    expect((await stat(join(warmCurrent1, "runner", "runner-state.json"))).ino)
+      .not.toBe((await stat(join(custodyCurrent1, "runner", "runner-state.json"))).ino);
+    expect(await verifyNativeHarnessBackupStreamed({ root: stateRoot1, execution: turn1,
+      runnerInstanceId: `runner-${suffix}` }, [warmCurrent1])).not.toBeNull();
+    expect(await verifyNativeHarnessBackupStreamed({ root: stateRoot1, execution: turn1,
+      runnerInstanceId: `runner-${suffix}` }, [custodyCurrent1])).not.toBeNull();
+    // Removing the custody tree leaves the warm tree whole and its transcript readable.
+    const transcriptBytes1 = await readFile(join(warmCurrent1, transcriptRelative), "utf8");
+    await rm(custodyCurrent1, { recursive: true, force: true });
+    expect(await verifyNativeHarnessBackupStreamed({ root: stateRoot1, execution: turn1,
+      runnerInstanceId: `runner-${suffix}` }, [warmCurrent1])).not.toBeNull();
+    expect(await readFile(join(warmCurrent1, transcriptRelative), "utf8")).toBe(transcriptBytes1);
+
     activeRunId = turn2.binding.runId;
     sharedDb.setActiveTurn(turn2, "lease-2", turn1);
     await executePaperclipNativeSession({ ...shared, runnerExecutionTarget: target("lease-2", "resumed") as never,
@@ -416,6 +455,21 @@ describe("warm Pi custody on a retained sandbox", () => {
     expect(sharedDb.updatedLeaseIds).toContain("lease-2");
     expect(box.idleReads).toContain(turn2.binding.runId);
     expect(warmSession.close).not.toHaveBeenCalled();
+
+    // Turn 2 rotated both trees; both the new warm copy and custody copy still verify whole.
+    const stateRoot2 = scopedRunnerdStateRoot(turn2);
+    const warmCurrent2 = join(stateRoot2, "failover-backups", "warm", "current");
+    const custodyCurrent2 = join(stateRoot2, "failover-backups", "current");
+    expect(await verifyNativeHarnessBackupStreamed({ root: stateRoot2, execution: turn2,
+      runnerInstanceId: `runner-${suffix}` }, [warmCurrent2])).not.toBeNull();
+    expect(await verifyNativeHarnessBackupStreamed({ root: stateRoot2, execution: turn2,
+      runnerInstanceId: `runner-${suffix}` }, [custodyCurrent2])).not.toBeNull();
+    // Removing the warm tree leaves the custody copy whole and selectable.
+    const transcriptBytes2 = await readFile(join(custodyCurrent2, transcriptRelative), "utf8");
+    await rm(warmCurrent2, { recursive: true, force: true });
+    expect(await verifyNativeHarnessBackupStreamed({ root: stateRoot2, execution: turn2,
+      runnerInstanceId: `runner-${suffix}` }, [custodyCurrent2])).not.toBeNull();
+    expect(await readFile(join(custodyCurrent2, transcriptRelative), "utf8")).toBe(transcriptBytes2);
 
     // The box is then lost. A replacement box restores the verified backup selected for the session's next
     // turn (restoreVerifiedHarnessBackup). That selection must be turn 2's settled custody copy, hash-intact.
