@@ -1,0 +1,853 @@
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { test, expect } from "@playwright/test";
+import { json, setup } from "./agent-chat.shared";
+
+// Fork spec. A saved chat turn whose reply is split into two final answers by a
+// reasoning row must keep both answers readable after save and on a cold open.
+// Real server, real browser and the real thread; the saved transcript is seeded
+// into the throwaway database as the runner would have stored it.
+test.setTimeout(120_000);
+
+const SCROLLER = '[data-testid="task-chat-scroller"]';
+const MASKED_COMMENT_BODY = "[Quarantined low-trust output omitted from higher-trust agent context. A trusted reviewer can inspect and promote a sanitized artifact.]";
+
+async function screenshot(page: { screenshot: (options: { path: string; fullPage: boolean }) => Promise<unknown> }, name: string) {
+  const dir = process.env.PAPERCLIP_E2E_EVIDENCE_DIR;
+  if (!dir) return;
+  fs.mkdirSync(dir, { recursive: true });
+  const prefix = process.env.PAPERCLIP_E2E_EVIDENCE_PREFIX ?? "run";
+  await page.screenshot({ path: path.join(dir, `${prefix}-${name}.png`), fullPage: true });
+}
+
+function database() {
+  const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
+  const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
+  return postgres(config.database.connectionString, { max: 1 });
+}
+
+async function seedSplitTurn(
+  request: Parameters<typeof setup>[0],
+  f: Awaited<ReturnType<typeof setup>>,
+  input: {
+    first: string;
+    second: string;
+    savedBody: string;
+    secondSavedBody?: string;
+    reusedBoth?: boolean;
+    heldReuse?: boolean;
+    heldFinalRecorded?: boolean;
+    heldSourceEventIds?: readonly number[];
+    deletedSaved?: boolean;
+    deletedUnkeyedReuse?: boolean;
+    maskedUnkeyedReuse?: boolean;
+    separateUnkeyedPair?: boolean;
+    deletedByNonAuthor?: boolean;
+    deletedLegacySteered?: boolean;
+    savedReceipt?: boolean;
+    savedClientRequestId?: boolean;
+    note?: string;
+    notes?: readonly string[];
+    ordinaryTask?: boolean;
+    steer?: { body: string };
+    secondSteer?: { body: string };
+    third?: string;
+    recordedDeletedSaved?: boolean;
+    onSeed?: (ids: { savedCommentId: string; steerCommentId?: string; secondSteerCommentId?: string }) => void;
+  },
+) {
+  const chat = input.ordinaryTask
+    ? await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+        title: `Split reply task ${Date.now()}`,
+      } }))
+    : await json(await request.post(f.chatPath));
+  const route = input.ordinaryTask ? `/${f.company.issuePrefix}/issues/${chat.identifier}` : f.route;
+  const sql = database();
+  try {
+    const userId = "local-board";
+    const runId = randomUUID();
+    const sessionId = randomUUID();
+    const turnId = randomUUID();
+    const openingId = randomUUID();
+    const savedCommentId = randomUUID();
+    const savedCommentKey = input.savedClientRequestId ? `native-final:${runId}:${turnId}:answer-2` : null;
+    const secondSavedCommentId = randomUUID();
+    const steerCommentId = input.steer ? randomUUID() : undefined;
+    const secondSteerCommentId = input.secondSteer ? randomUUID() : undefined;
+    const now = Date.now();
+    const steerAt = new Date(now - 35_000);
+    const secondSteerAt = new Date(now - 32_500);
+    const startedAt = new Date(now - 50_000);
+    const finishedAt = new Date(now - 10_000);
+    const savedAt = input.separateUnkeyedPair ? new Date(now - 25_000) : new Date(now - 12_000);
+    const generation = chat.conversationSessionGeneration ?? 1;
+
+    await sql`update agents set adapter_type = 'paperclip_runner' where id = ${f.agent.id}`;
+    await sql`insert into issue_comments
+      (id, company_id, issue_id, author_user_id, author_type, body, conversation_session_generation, created_at, updated_at)
+      values (${openingId}, ${f.company.id}, ${chat.id}, ${userId}, 'user',
+        ${"Please answer in two parts."}, ${generation}, ${new Date(now - 60_000)}, ${new Date(now - 60_000)})`;
+    for (const [commentId, body, at] of [
+      ...(steerCommentId && input.steer ? [[steerCommentId, input.steer.body, steerAt] as const] : []),
+      ...(secondSteerCommentId && input.secondSteer ? [[secondSteerCommentId, input.secondSteer.body, secondSteerAt] as const] : []),
+    ]) {
+      await sql`insert into issue_comments
+        (id, company_id, issue_id, author_user_id, author_type, body, conversation_session_generation, created_at, updated_at)
+        values (${commentId}, ${f.company.id}, ${chat.id}, ${userId}, 'user',
+          ${body}, ${generation}, ${at}, ${at})`;
+    }
+
+    const events: Array<{ seq: number; type: string; itemId: string | null; payload: Record<string, unknown> }> = [
+      { seq: 1, type: "turn.started", itemId: null, payload: {} },
+      { seq: 2, type: "item.completed", itemId: `${turnId}:answer-1`, payload: { kind: "agentMessage", channel: "final", text: input.first } },
+      { seq: 3, type: "item.completed", itemId: `${turnId}:reasoning-1`, payload: { kind: "reasoning", channel: "summary", text: "Checking the two parts of the reply." } },
+    ];
+    let nextSeq = 4;
+    if (input.steer && steerCommentId) {
+      events.push(
+        { seq: nextSeq++, type: "item.completed", itemId: `${turnId}:steer:${steerCommentId}`, payload: { kind: "steeringacknowledgement" } },
+        { seq: nextSeq++, type: "item.completed", itemId: `${turnId}:input:${steerCommentId}`, payload: { kind: "userMessage", text: input.steer.body } },
+      );
+    }
+    const secondSeq = nextSeq++;
+    events.push({ seq: secondSeq, type: "item.completed", itemId: `${turnId}:answer-2`, payload: { kind: "agentMessage", channel: "final", text: input.second } });
+    if (input.secondSteer && secondSteerCommentId) {
+      events.push(
+        { seq: nextSeq++, type: "item.completed", itemId: `${turnId}:steer:${secondSteerCommentId}`, payload: { kind: "steeringacknowledgement" } },
+        { seq: nextSeq++, type: "item.completed", itemId: `${turnId}:input:${secondSteerCommentId}`, payload: { kind: "userMessage", text: input.secondSteer.body } },
+      );
+    }
+    if (input.third) {
+      events.push({ seq: nextSeq++, type: "item.completed", itemId: `${turnId}:answer-3`, payload: { kind: "agentMessage", channel: "final", text: input.third } });
+    }
+    const resultJson = (input.deletedUnkeyedReuse || input.maskedUnkeyedReuse) ? {
+      // An older unkeyed reused answer whose comment the person deleted, with no
+      // recorded source event for it; another note of the same run stays.
+      presentationDecision: {
+        schema: "paperclip.run_presentation_decision.v1",
+        chosenSource: "existing_issue_comment",
+        commentAction: "reuse",
+        reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
+        commentId: savedCommentId,
+      },
+    } : input.separateUnkeyedPair ? {
+      presentationDecision: {
+        schema: "paperclip.run_presentation_decision.v1",
+        chosenSource: "final_agent_message",
+        commentAction: "create",
+        reasonCodes: ["final_agent_message", "resolved_response_materialized"],
+        commentId: secondSavedCommentId,
+        sourceEventId: `${runId}:${secondSeq}`,
+      },
+    } : input.reusedBoth ? {
+      // Both answers were reused into longer saved comments, with no source recorded for either.
+      presentationDecision: {
+        schema: "paperclip.run_presentation_decision.v1",
+        chosenSource: "existing_issue_comment",
+        commentAction: "reuse",
+        reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
+        commentId: secondSavedCommentId,
+      },
+    } : input.heldReuse ? {
+      presentationDecision: {
+        schema: "paperclip.run_presentation_decision.v1",
+        chosenSource: "existing_issue_comment",
+        commentAction: "reuse",
+        reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
+        commentId: savedCommentId,
+      },
+      ...(input.heldFinalRecorded === false
+        ? {} : (() => {
+            const heldSeqs = input.heldSourceEventIds ?? [secondSeq];
+            return { presentationHeldFinal: {
+              commentId: savedCommentId,
+              sourceEventId: `${runId}:${heldSeqs[heldSeqs.length - 1]}`,
+              ...(heldSeqs.length > 1 ? { sourceEventIds: heldSeqs.map(seq => `${runId}:${seq}`) } : {}),
+            } };
+          })()),
+    } : input.deletedSaved && !input.recordedDeletedSaved ? {
+      // An older stored split-reply run whose answer receipt survives in the
+      // reply map, with no presentation decision recorded for the deleted reply.
+      ...(input.savedReceipt === false
+        ? {} : { continuousReplies: {
+            [`${input.deletedLegacySteered ? `native-final:${runId}:` : ""}${turnId}:answer-2`]: { commentId: savedCommentId },
+          } }),
+    } : {
+      presentationDecision: {
+        schema: "paperclip.run_presentation_decision.v1",
+        chosenSource: "final_agent_message",
+        commentAction: "create",
+        reasonCodes: ["final_agent_message", "resolved_response_materialized"],
+        commentId: savedCommentId,
+        sourceEventId: `${runId}:${secondSeq}`,
+      },
+    };
+    await sql`insert into heartbeat_runs
+      (id, company_id, agent_id, scope_kind, issue_id, native_issue_id, invocation_source, status,
+       responsible_user_id, started_at, finished_at, runtime_mode, native_session_id,
+       context_snapshot, result_json, created_at, updated_at)
+      values (${runId}, ${f.company.id}, ${f.agent.id}, 'issue', ${chat.id}, ${chat.id}, 'on_demand', 'succeeded',
+        ${userId}, ${startedAt}, ${finishedAt}, 'native', ${sessionId},
+        ${sql.json({ issueId: chat.id, conversationSessionGeneration: generation, wakeCommentId: openingId, wakeReason: "issue_commented" })},
+        ${sql.json(resultJson)}, ${startedAt}, ${finishedAt})`;
+
+    for (const event of events) {
+      const item = event.itemId ? {
+        id: event.itemId,
+        type: event.payload.kind,
+        status: "completed",
+        ...(event.payload.channel ? { channel: event.payload.channel } : {}),
+      } : undefined;
+      const prpEvent = {
+        schema: "paperclip.prp.event.v1",
+        schemaVersion: 1,
+        eventType: event.type,
+        sourceKind: "runner",
+        sourceEventId: `${runId}:${event.seq}`,
+        runId,
+        normalizedSessionId: sessionId,
+        turnId,
+        ...(event.itemId ? { itemId: event.itemId } : {}),
+        emittedAt: new Date(now - 40_000 + event.seq * 1000).toISOString(),
+        payload: { ...event.payload, ...(item ? { item } : {}) },
+      };
+      await sql`insert into heartbeat_run_events
+        (company_id, run_id, agent_id, seq, event_type, stream, level, source_event_id,
+         protocol_schema_version, payload, created_at)
+        values (${f.company.id}, ${runId}, ${f.agent.id}, ${event.seq}, ${event.type}, 'system', 'info',
+          ${`${runId}:${event.seq}`}, 1, ${sql.json({ prpEvent })}, ${new Date(now - 40_000 + event.seq * 1000)})`;
+    }
+
+    await sql`insert into issue_comments
+      (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body, client_request_id,
+       conversation_session_generation, created_at, updated_at, deleted_at)
+      values (${savedCommentId}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId},
+        ${input.deletedSaved || input.deletedUnkeyedReuse || input.separateUnkeyedPair ? ""
+          : input.maskedUnkeyedReuse ? MASKED_COMMENT_BODY : input.savedBody}, ${savedCommentKey},
+        ${generation}, ${savedAt}, ${savedAt}, ${input.deletedSaved || input.deletedUnkeyedReuse || input.separateUnkeyedPair
+          ? new Date(now - (input.separateUnkeyedPair ? 22_000 : 9_000)) : null})`;
+    if (input.deletedByNonAuthor) {
+      await sql`update issue_comments set deleted_by_type = 'user', deleted_by_user_id = 'another-board-member'
+        where id = ${savedCommentId}`;
+    }
+    if (input.deletedSaved && input.recordedDeletedSaved) {
+      await sql`update issue_comments set deleted_by_type = 'agent', deleted_by_agent_id = ${f.agent.id}
+        where id = ${savedCommentId}`;
+    }
+    if (input.maskedUnkeyedReuse) {
+      await sql`update issue_comments set source_trust = ${sql.json({
+        preset: "low_trust_review",
+        disposition: "quarantined",
+        sourceIssueId: chat.id,
+        sourceRunId: runId,
+        sourceAgentId: f.agent.id,
+      })} where id = ${savedCommentId}`;
+    }
+    if (input.secondSavedBody) {
+      const secondSavedAt = new Date(now - (input.separateUnkeyedPair ? 8_000 : 11_000));
+      await sql`insert into issue_comments
+        (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body,
+         conversation_session_generation, created_at, updated_at)
+        values (${secondSavedCommentId}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId},
+          ${input.secondSavedBody}, ${generation}, ${secondSavedAt}, ${secondSavedAt})`;
+    }
+    const notes = input.note ? [input.note] : [];
+    for (const [index, note] of [...notes, ...(input.notes ?? [])].entries()) {
+      const at = new Date(now - (input.separateUnkeyedPair ? 21_000 : 11_000) + index * 500);
+      await sql`insert into issue_comments
+        (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body,
+         conversation_session_generation, created_at, updated_at)
+        values (${randomUUID()}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId}, ${note},
+          ${generation}, ${at}, ${at})`;
+    }
+    for (const [commentId, at] of [
+      ...(steerCommentId ? [[steerCommentId, steerAt] as const] : []),
+      ...(secondSteerCommentId ? [[secondSteerCommentId, secondSteerAt] as const] : []),
+    ]) {
+      await sql`insert into activity_log
+        (id, company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+        values (${randomUUID()}, ${f.company.id}, 'user', ${userId}, 'issue.queued_comment_steered', 'issue',
+          ${chat.id}, ${runId}, ${sql.json({ commentId, targetRunId: runId })}, ${at})`;
+    }
+    if (input.ordinaryTask) {
+      await sql`update issues set status = 'in_review', assignee_agent_id = ${f.agent.id}, updated_at = ${finishedAt} where id = ${chat.id}`;
+    } else {
+      await sql`update issues set updated_at = ${finishedAt} where id = ${chat.id}`;
+    }
+    input.onSeed?.({ savedCommentId,
+      ...(steerCommentId ? { steerCommentId } : {}),
+      ...(secondSteerCommentId ? { secondSteerCommentId } : {}) });
+  } finally {
+    await sql.end();
+  }
+  return route;
+}
+
+test("a saved reply split by a reasoning row keeps both answer parts visible on a cold open", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "The garden beds need full sun in the morning.";
+  const second = "I would start the tomatoes indoors in mid-March.";
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody: second });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(second, { exact: false })).toBeVisible({ timeout: 30_000 });
+    const firstPart = scroller.getByText(first, { exact: false });
+    await expect(firstPart, "the earlier answer part stays visible after the turn is saved").toBeVisible({ timeout: 10_000 });
+    await expect(firstPart.locator('xpath=ancestor::*[@data-work-disclosure]')).toHaveCount(0);
+    await expect(scroller.getByText(second, { exact: false })).toHaveCount(1);
+    const text = await scroller.innerText();
+    expect(text.indexOf(first), "the earlier answer is drawn before the saved answer").toBeLessThan(text.indexOf(second));
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a saved answer whose comment wording changed is paired with its final by recorded source", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the soil is ready.";
+  const finalText = "Second part: the billing contact is Dana at dana@example.test.";
+  const savedBody = "Second part: the billing contact is masked for this reader.";
+  try {
+    await seedSplitTurn(request, f, { first, second: finalText, savedBody });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    const savedReply = scroller.getByText(savedBody, { exact: false });
+    await expect(savedReply).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }), "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(finalText, { exact: false })).toHaveCount(0);
+    const firstPart = scroller.getByText(first, { exact: false });
+    await expect(firstPart).toBeVisible({ timeout: 10_000 });
+    await expect(firstPart.locator('xpath=ancestor::*[@data-work-disclosure]')).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a reused saved comment is paired with the final it holds by its recorded held final", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const savedBody = `Here is the answer:\n\n${second}`;
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody, heldReuse: true });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(savedBody, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(second, { exact: true })).toHaveCount(1);
+    const firstPart = scroller.getByText(first, { exact: false });
+    await expect(firstPart).toBeVisible({ timeout: 10_000 });
+    await expect(firstPart.locator('xpath=ancestor::*[@data-work-disclosure]')).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a deleted saved answer stays hidden when an earlier answer loads the run", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const note = "Note: I checked the greenhouse while answering.";
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody: second, deletedSaved: true, note });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    const firstPart = scroller.getByText(first, { exact: false });
+    await expect(firstPart, "the earlier answer stays visible").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted saved answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a reused longer saved comment with no recorded source still carries its final once", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const savedBody = `Here is the answer:\n\n${second}`;
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody, heldReuse: true, heldFinalRecorded: false });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(savedBody, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }), "the earlier answer stays visible").toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the reused answer is drawn once, not also as a separate native final").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("two answers each reused into longer saved comments with no recorded source show once each", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const firstSavedBody = `Here is the first answer:\n\n${first}\n\nLet me know if you need more.`;
+  const secondSavedBody = `Here is the second answer:\n\n${second}\n\nThat should cover it.`;
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody: firstSavedBody, secondSavedBody, reusedBoth: true });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(firstSavedBody, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(secondSavedBody, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the first reused answer is drawn once").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the second reused answer is drawn once").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a deleted unkeyed reused answer stays hidden while another note of its run stays", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const note = "Note: I checked the greenhouse while answering.";
+  const reasoning = "Checking the two parts of the reply.";
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody: second, deletedUnkeyedReuse: true, note });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(reasoning, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted unkeyed reused answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a recorded deleted answer stays hidden when later notes push it out of the task comment window", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const notes = [
+    "Note one: the greenhouse door was open.",
+    "Note two: the watering timer ran twice.",
+    "Note three: the seed tray is labelled.",
+    "Note four: the potting bench is clear.",
+  ];
+  try {
+    const route = await seedSplitTurn(request, f, { first, second, savedBody: second, deletedSaved: true, notes, ordinaryTask: true });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(notes[3]!, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }))
+      .toBeVisible({ timeout: 30_000 });
+    const firstPart = scroller.getByText(first, { exact: false });
+    await expect(firstPart, "the earlier answer stays visible").toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted recorded answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("one reused comment holding both split answers keeps each answer once", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const savedBody = `${first}\n\n${second}`;
+  const reasoning = "Checking the two parts of the reply.";
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody, heldReuse: true });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller.getByText(savedBody, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(reasoning, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the first answer in the reused comment is drawn once").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the second answer in the reused comment is drawn once").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a live row just before a deleted reply past the conversation window still loads", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const notes = Array.from({ length: 21 }, (_, index) => `Live row ${index + 1}: the greenhouse tray is labelled.`);
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody: second, deletedSaved: true, notes });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(notes[20]!, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await scroller.hover();
+    for (let step = 0; step < 30; step++) {
+      await page.mouse.wheel(0, -1000);
+      if (await scroller.evaluate((el) => el.scrollTop <= 192)) break;
+      await page.waitForTimeout(50);
+    }
+    await expect(scroller.getByText(notes[0]!, { exact: false }), "the live row just past the window loads").toBeVisible({ timeout: 15_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("ten later notes do not bring a deleted legacy-keyed answer back", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const notes = Array.from({ length: 10 }, (_, index) => `Note ${index + 1}: the greenhouse door was open.`);
+  try {
+    const route = await seedSplitTurn(request, f, { first, second, savedBody: second, deletedSaved: true, savedReceipt: false, savedClientRequestId: true, notes, ordinaryTask: true });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(notes[9]!, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }), "the earlier answer stays visible").toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted legacy-keyed answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a deleted combined reply holding both answers stays gone after reload and does not redraw the earlier answer", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const savedBody = `${first}\n\n${second}`;
+  const note = "Note: I checked the greenhouse while answering.";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody, heldReuse: true, deletedSaved: true,
+      heldSourceEventIds: [2, 4], note,
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }), "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "deleted-combined-reply");
+    await expect(scroller.getByText(first, { exact: false }),
+      "the deleted combined reply's earlier answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted combined reply's later answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a linked combined reply shows its earlier linked answer once after reload", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds need water, see [beds](https://example.test/beds).";
+  const second = "Second part: the seeds arrive Monday, see [seeds](https://example.test/seeds).";
+  const savedBody = `${first}\n\n${second}`;
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody, heldReuse: true });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByRole("link", { name: "seeds" })).toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByRole("link", { name: "seeds" })).toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "linked-combined-reply");
+    await expect(scroller.getByRole("link", { name: "beds" }),
+      "the earlier linked answer is drawn once, inside the combined reply").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByRole("link", { name: "seeds" }),
+      "the later linked answer is drawn once, inside the combined reply").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a deleted older steered reply recorded under a legacy native-final key stays hidden", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const note = "Note: I checked the greenhouse while answering.";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody: second, deletedSaved: true, deletedLegacySteered: true, note,
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(first, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted legacy steered answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("an unkeyed deleted reply behind ten later notes stays hidden", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const notes = Array.from({ length: 10 }, (_, index) => `Note ${index + 1}: the greenhouse door was open.`);
+  const reasoning = "Checking the two parts of the reply.";
+  try {
+    const route = await seedSplitTurn(request, f, {
+      first, second, savedBody: second, deletedUnkeyedReuse: true, notes, ordinaryTask: true,
+    });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(notes[9]!, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(reasoning, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted unkeyed reply is not redrawn from the transcript").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a non-author deletion of an unkeyed reply behind ten notes stays hidden", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const notes = Array.from({ length: 10 }, (_, index) => `Other note ${index + 1}: the tray is labelled.`);
+  try {
+    const route = await seedSplitTurn(request, f, {
+      first, second, savedBody: second, deletedUnkeyedReuse: true, deletedByNonAuthor: true, notes, ordinaryTask: true,
+    });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(notes[9]!, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }))
+      .toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "a non-author deleted reply is not redrawn from the transcript").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a masked unkeyed reply behind ten notes stays withdrawn", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const notes = Array.from({ length: 10 }, (_, index) => `Mask note ${index + 1}: the tray is labelled.`);
+  try {
+    const route = await seedSplitTurn(request, f, {
+      first, second, savedBody: second, maskedUnkeyedReuse: true, notes, ordinaryTask: true,
+    });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(notes[9]!, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }))
+      .toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "a masked reply row is not redrawn from the transcript").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("deleting a linked combined reply hides the earlier answer that lacked a recorded held final", async ({ page, request }) => {
+  const f = await setup(request);
+  const rawFirst = `First part: see [beds](https://paperclip.local/${f.company.issuePrefix}/issues/example).`;
+  const savedFirst = `First part: see [beds](/${f.company.issuePrefix}/issues/example).`;
+  const second = "Second part: the seeds arrive on Monday.";
+  const savedBody = `${savedFirst}\n\n${second}`;
+  const note = "Note: the combined reply was saved before deletion.";
+  try {
+    await seedSplitTurn(request, f, {
+      first: rawFirst, second, savedBody, heldReuse: true, heldSourceEventIds: [4], deletedSaved: true, note,
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }))
+      .toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByRole("link", { name: "beds" }),
+      "the earlier linked answer is not redrawn after the combined reply is deleted").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted combined reply is not redrawn").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a deleted unkeyed reply behind three notes and a later reply stays hidden", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const notes = [
+    "Note one: the greenhouse door was open.",
+    "Note two: the watering timer ran twice.",
+    "Note three: the seed tray is labelled.",
+  ];
+  try {
+    const route = await seedSplitTurn(request, f, {
+      first, second, savedBody: first, secondSavedBody: second, separateUnkeyedPair: true, notes, ordinaryTask: true,
+    });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(notes[2]!, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(second, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the deleted earlier reply outside the four-row window is not redrawn").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a failed carrier read keeps an unkeyed deleted reply hidden", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const notes = Array.from({ length: 10 }, (_, index) => `Read note ${index + 1}: the tray is labelled.`);
+  try {
+    const route = await seedSplitTurn(request, f, {
+      first, second, savedBody: second, deletedUnkeyedReuse: true, notes, ordinaryTask: true,
+    });
+    const stripCarrierRead = async (r: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+      const response = await r.fetch();
+      const body = await response.json();
+      const rows = Array.isArray(body) ? body : body.runs ?? [];
+      for (const run of rows) {
+        if (!run || typeof run !== "object") continue;
+        run.answerCarriersComplete = false;
+        delete run.answerCarriers;
+      }
+      await r.fulfill({ response, json: body });
+    };
+    await page.route(/\/api\/issues\/[^/]+\/runs(?:\?|$)/, stripCarrierRead);
+    await page.route(/\/api\/issues\/[^/]+\/chat-bootstrap(?:\?|$)/, async (r) => {
+      const response = await r.fetch();
+      const body = await response.json();
+      for (const run of body.recentRuns ?? []) {
+        run.answerCarriersComplete = false;
+        delete run.answerCarriers;
+      }
+      await r.fulfill({ response, json: body });
+    });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(notes[9]!, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }))
+      .toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "no unpaired transcript final is drawn when the carrier read fails").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a steered reply that repeats the earlier answer as a whole line shows each answer once after reload", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "The garden beds need full sun in the morning.";
+  const second = `${first}\nAlso, water the beds deeply twice a week.`;
+  const steer = "Please add a watering note.";
+  let savedCommentId = "";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody: second, steer: { body: steer },
+      onSeed: (ids) => { savedCommentId = ids.savedCommentId; },
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "steered-repeated-answer");
+    const bubbles = scroller.getByTestId("task-chat-agent-bubble");
+    await expect(bubbles.filter({ hasText: second }),
+      "the steered reply that repeats the earlier answer is drawn once").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText(first, { exact: true }),
+      "the earlier answer is still drawn once on its own").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.locator(`[id="comment-${savedCommentId}"]`),
+      "the saved reply has one permalink").toHaveCount(1, { timeout: 10_000 });
+    const text = await scroller.innerText();
+    expect(text.indexOf(first), "the earlier answer is drawn before the steered reply").toBeLessThan(text.indexOf(second));
+  } finally {
+    await f.restore();
+  }
+});
+
+test("deleting a distinct steered answer with an exact recorded source keeps the earlier answer after reload", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "The garden beds need full sun in the morning.";
+  const second = "The seeds arrive on Monday morning.";
+  const steer = "Please answer the seed part too.";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody: second, steer: { body: steer },
+      deletedSaved: true, recordedDeletedSaved: true,
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "deleted-steered-answer");
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted steered answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
+    const firstPart = scroller.getByText(first, { exact: false });
+    await expect(firstPart, "the earlier answer stays visible").toBeVisible({ timeout: 10_000 });
+    await expect(firstPart.locator('xpath=ancestor::*[@data-work-disclosure]')).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
+test("deleting the middle steered answer with an exact recorded source keeps both outer answers after reload", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "The garden beds need full sun in the morning.";
+  const second = "The seeds arrive on Monday morning.";
+  const third = "The watering timer runs at six every evening.";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, third, savedBody: second,
+      steer: { body: "Please answer the seed part too." },
+      secondSteer: { body: "Also mention when the timer runs." },
+      deletedSaved: true, recordedDeletedSaved: true,
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "deleted-middle-steered-answer");
+    const bubbles = scroller.getByTestId("task-chat-agent-bubble");
+    await expect(bubbles.filter({ hasText: second }),
+      "the deleted middle answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
+    await expect(bubbles.filter({ hasText: first }),
+      "the first answer stays visible once").toHaveCount(1, { timeout: 10_000 });
+    await expect(bubbles.filter({ hasText: third }),
+      "the third answer stays visible once").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});

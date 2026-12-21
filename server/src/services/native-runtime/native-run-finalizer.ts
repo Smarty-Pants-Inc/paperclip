@@ -599,6 +599,7 @@ async function recordRetryableFailure(input: {
     const issue = await tx
       .select({
         lastStatusDecisionId: issues.lastStatusDecisionId,
+        identifier: issues.identifier,
         status: issues.status, statusVersion: issues.statusVersion,
         assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
       })
@@ -1463,11 +1464,12 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.runId, run.id),
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
+        const completedFinalMessages = rows.flatMap((row) => {
+          const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
+          return candidate ? [candidate] : [];
+        });
         let finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
-          candidates: rows.flatMap((row) => {
-            const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
-            return candidate ? [candidate] : [];
-          }),
+          candidates: completedFinalMessages,
         });
         // A parked turn has no final. Only the accepted chat turn can supply display text for its own card.
         if (!finalAgentMessage && !input.steeredRepliesOnly && currentConversation && accepted.turnId && run.nativeSessionId &&
@@ -1502,6 +1504,11 @@ async function recoverCommittedNativeChatResponseInScope(
           interactionOwnsResponse: conversation && await hasChatRunOwnedProviderInteraction(tx, input),
           existingComment,
           finalAgentMessage,
+          runFinalMessages: completedFinalMessages,
+          inventedHostLinkContext: {
+            companyPrefix: issue?.identifier?.replace(/-[^-]+$/, "") ?? null,
+            ownOrigin: null,
+          },
         };
         // An external-chat reply presents its final answer, as on the live
         // path, over an earlier run comment such as a progress note. A saved
@@ -1580,6 +1587,8 @@ async function recoverCommittedNativeChatResponseInScope(
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
               presentationDecision: { ...(displayOnly ? displayOnlyDecision(resolved.decision) : resolved.decision),
                 reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_reused"] },
+              // The final the reused reply holds (resolver-proven, ids only): the thread pairs them by it.
+              ...(resolved.heldFinal?.commentId === resolved.decision.commentId ? { presentationHeldFinal: resolved.heldFinal } : {}),
             })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
           }).where(eq(heartbeatRuns.id, run.id));
           return false;
