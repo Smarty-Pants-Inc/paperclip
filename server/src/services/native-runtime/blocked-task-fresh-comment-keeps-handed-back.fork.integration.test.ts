@@ -221,4 +221,75 @@ describe("a fresh ordinary comment on a board-blocked task with a person's hande
       .toBe(carrying[0]?.id);
     await service.drainActiveRunExecutions?.();
   }, 90_000);
-});
+
+  // A later authorized follow-up must be judged on its own receipt. A live run holds the task's execution lock while
+  // the board block refuses B and A, so the later person message D arrives while they are refused. D must not merge
+  // into their refused receipt; once the live run ends, the next fresh comment E adopts D and delivers both, while
+  // B and A stay deferred on their own refused receipt.
+  it("delivers a later authorized follow-up D while refused B and A stay deferred", async () => {
+    const { heartbeatService } = await import("../heartbeat.js");
+    const { PersistedExecutionWaitRefusal } = await import("../deferred-execution-wait.js");
+    const seeded = await seed();
+    const service = heartbeatService(db);
+    const handed = await handedBack(seeded);
+
+    const activeRunId = randomUUID(), activeWakeId = randomUUID();
+    const activeAt = new Date();
+    const activeContext = { issueId: seeded.issueId, taskId: seeded.issueId, wakeReason: "issue_commented" };
+    await db.insert(agentWakeupRequests).values({ id: activeWakeId, companyId: seeded.companyId, agentId: seeded.agentId,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", status: "claimed",
+      requestedByActorType: "user", requestedByActorId: "test-other", requestedAt: activeAt, claimedAt: activeAt,
+      runId: activeRunId, payload: { issueId: seeded.issueId, mutation: "comment", _paperclipWakeContext: activeContext } });
+    await db.insert(heartbeatRuns).values({ id: activeRunId, companyId: seeded.companyId, agentId: seeded.agentId,
+      status: "running", runtimeMode: "legacy", contextSnapshot: activeContext, invocationSource: "on_demand",
+      startedAt: activeAt, createdAt: activeAt, wakeupRequestId: activeWakeId });
+    await db.update(issues).set({ executionRunId: activeRunId, executionLockedAt: activeAt }).where(eq(issues.id, seeded.issueId));
+
+    const post = async (author: string, body: string) => {
+      const [comment] = await db.insert(issueComments).values({ companyId: seeded.companyId, issueId: seeded.issueId,
+        authorType: "user", authorUserId: author, body }).returning();
+      await service.wakeup(seeded.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: author,
+        payload: { issueId: seeded.issueId, commentId: comment!.id, mutation: "comment" },
+        contextSnapshot: { issueId: seeded.issueId, taskId: seeded.issueId, commentId: comment!.id, wakeCommentId: comment!.id,
+          source: "issue.comment", wakeReason: "issue_commented" } })
+        .catch((error: unknown) => { if (!(error instanceof PersistedExecutionWaitRefusal)) throw error; });
+      return comment!;
+    };
+    const d = await post("test-board", "TEST: later authorized follow-up D");
+
+    // The live run ends without touching the board block; the next fresh comment E admits the saved follow-up D.
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), error: "TEST: active run ended" })
+      .where(eq(heartbeatRuns.id, activeRunId));
+    await db.update(issues).set({ executionRunId: null, executionLockedAt: null, updatedAt: new Date() })
+      .where(eq(issues.id, seeded.issueId));
+    const e = await post("test-other", "TEST: fresh comment E after D");
+
+    const carried = (row: typeof heartbeatRuns.$inferSelect) => {
+      const snapshot = row.contextSnapshot as Record<string, unknown> | null;
+      return [...new Set([...((snapshot?.wakeCommentIds as string[] | undefined) ?? []), snapshot?.wakeCommentId])]
+        .filter((id): id is string => typeof id === "string");
+    };
+    const others = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, seeded.companyId),
+      ne(heartbeatRuns.id, seeded.runId), ne(heartbeatRuns.id, seeded.ownerRunId), ne(heartbeatRuns.id, activeRunId)));
+    const saved = await handed.savedReceipt();
+    const savedIds = ((saved?.payload as Record<string, any>)?._paperclipWakeContext?.wakeCommentIds ?? []) as string[];
+    const dRuns = others.filter(row => carried(row).includes(d.id));
+    const bAndARuns = others.filter(row => carried(row).some(id => handed.ids.includes(id)));
+    const facts = {
+      runs: others.map(row => `${row.status}:${carried(row).join(",")}`),
+      dRuns: dRuns.map(row => carried(row)),
+      bAndARuns: bAndARuns.map(row => carried(row)),
+      receipt: saved ? { status: saved.status, runId: saved.runId, ids: savedIds } : null,
+    };
+    expect(dRuns.length, `D is delivered by E's run: ${JSON.stringify(facts)}`).toBe(1);
+    expect(new Set(carried(dRuns[0]!)), `E's run carries both D and E: ${JSON.stringify(facts)}`)
+      .toEqual(new Set([d.id, e.id]));
+    expect(saved ? { status: saved.status, runId: saved.runId } : null,
+      `B and A stay deferred on their marked receipt: ${JSON.stringify(facts)}`)
+      .toEqual({ status: "deferred_issue_execution", runId: null });
+    expect(savedIds, `D did not merge into B and A's receipt: ${JSON.stringify(facts)}`).toEqual(handed.ids);
+    expect(bAndARuns.length, `B and A are not delivered yet: ${JSON.stringify(facts)}`).toBe(0);
+    await service.drainActiveRunExecutions?.();
+  }, 90_000);
+})

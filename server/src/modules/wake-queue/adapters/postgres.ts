@@ -1520,6 +1520,9 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // A passive handback cannot absorb a newly authorized request:
             // it joins that request's first turn instead of inheriting its start.
             sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+            // Fork: a refused handed-back receipt keeps only its own handed-back input; a later
+            // authorized follow-up gets its own receipt, so the refusal never covers that follow-up.
+            sql`${agentWakeupRequests.payload}->'handedBackInput' is null`,
             // A removal can expire independently. Never let it absorb the
             // next request or leak its dependency trigger into a user comment.
             sql`(${agentWakeupRequests.requestedByActorType} = 'system'
