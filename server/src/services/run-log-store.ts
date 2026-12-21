@@ -10,6 +10,8 @@ import type { StorageProvider } from "../storage/types.js";
 import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
+// Fork: run log object flush interval from PAPERCLIP_RUN_LOG_OBJECT_FLUSH_MS
+import { runLogObjectFlushMsFromEnv } from "./run-log-flush-setting.fork.js";
 import type { RunLogExcerptReference } from "./run-log-excerpts.js";
 
 export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive";
@@ -735,6 +737,8 @@ export function getRunLogStore() {
   const s3 = resolveRunEvidenceStorage();
   const external = s3 ? createObjectRunLogStore({
     provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
+    // Fork: run log object flush interval from PAPERCLIP_RUN_LOG_OBJECT_FLUSH_MS
+    flushMs: runLogObjectFlushMsFromEnv(),
     assertWriterAuthority: async input => {
       if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
       await input.assertWriterAuthority();
