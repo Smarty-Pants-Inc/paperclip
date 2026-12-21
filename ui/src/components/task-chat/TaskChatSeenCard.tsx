@@ -1,4 +1,4 @@
-import { createContext, useContext, useState } from "react";
+import { createContext, useContext, useRef, useState } from "react";
 import type { AskUserQuestionsAnswer, AskUserQuestionsInteraction } from "@paperclipai/shared";
 import { Inbox } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -26,8 +26,6 @@ export type TaskChatSeenCards = {
   /** Every such card, answered or not: none of them is drawn as a card or a receipt elsewhere. */
   hiddenIds: ReadonlySet<string>;
   submit?: (interaction: AskUserQuestionsInteraction, answers: AskUserQuestionsAnswer[]) => Promise<void> | void;
-  /** Puts the cursor back in the chat's composer when a card goes. */
-  focusComposer?: () => void;
 };
 
 export const TaskChatSeenCardsContext = createContext<TaskChatSeenCards | null>(null);
@@ -74,6 +72,7 @@ function TaskChatSeenLine({ card }: { card: AskUserQuestionsInteraction }) {
   const seen = useContext(TaskChatSeenCardsContext);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const lineRef = useRef<HTMLDivElement>(null);
   const question = questionSetForInteraction(card).questions[0];
   const option = acknowledgementOption(questionSetForInteraction(card));
   if (!seen || !question || !option) return null;
@@ -81,11 +80,13 @@ function TaskChatSeenLine({ card }: { card: AskUserQuestionsInteraction }) {
   const answer = async () => {
     setWorking(true);
     setError(null);
+    // The line goes with its card, so take the message's answer group now, before the answer.
+    const group = lineRef.current?.closest<HTMLElement>("[data-seen-focus-target]");
     try {
       if (!seen.submit) throw new Error("Answering this card is unavailable.");
       await seen.submit(card, [{ questionId: question.id, optionIds: [option.id] }]);
-      // The card goes with its record; keep the person's place in the chat.
-      seen.focusComposer?.();
+      // The card goes with its record. Focus the message it hung under, never the composer: on a phone that raises the keyboard.
+      group?.focus({ preventScroll: true });
     } catch (cause) {
       // A card that was already answered, cancelled or expired goes on the refetch the page makes: no error.
       const failure = describeInteractionResolutionFailure(cause);
@@ -93,7 +94,7 @@ function TaskChatSeenLine({ card }: { card: AskUserQuestionsInteraction }) {
     }
   };
   return (
-    <div className="w-full min-w-0 pt-1" data-testid="task-chat-seen-card" data-interaction-id={card.id}>
+    <div ref={lineRef} className="w-full min-w-0 pt-1" data-testid="task-chat-seen-card" data-interaction-id={card.id}>
       <div role="group" aria-label={`Seen card: ${title}`}
         className="flex min-h-8 w-full min-w-0 items-center gap-2 rounded-md border border-border px-2 text-xs text-muted-foreground pointer-coarse:min-h-11">
         <Link to={`/decisions?decisionId=${card.id}`}

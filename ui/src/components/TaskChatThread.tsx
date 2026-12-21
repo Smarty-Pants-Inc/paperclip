@@ -1585,10 +1585,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     () => conversationMode ? taskChatSeenCards(interactions, comments) : { byMessageId: new Map(), hiddenIds: new Set<string>() },
     [conversationMode, interactions, comments],
   );
-  const focusComposer = useCallback(() => { if (composerRef && typeof composerRef === "object") composerRef.current?.focus(); }, [composerRef]);
   const seenCards = useMemo(
-    () => ({ byMessageId: seenByMessageId, hiddenIds: seenHiddenIds, submit: onSubmitInteractionAnswers, focusComposer }),
-    [seenByMessageId, seenHiddenIds, onSubmitInteractionAnswers, focusComposer],
+    () => ({ byMessageId: seenByMessageId, hiddenIds: seenHiddenIds, submit: onSubmitInteractionAnswers }),
+    [seenByMessageId, seenHiddenIds, onSubmitInteractionAnswers],
   );
   const projectedComments = useMemo(
     () => {

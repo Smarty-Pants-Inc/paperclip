@@ -364,9 +364,12 @@ function TaskChatBubbleContent({
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
+      // Ours: where focus goes when a Seen card under this message is answered (a ring for the keyboard only).
+      {...(isHuman ? {} : { tabIndex: -1, "data-seen-focus-target": "" })}
       ref={readRef}
       className={cn(
         "flex w-full min-w-0 flex-col gap-1",
+        !isHuman && "rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring",
         animateEntry && "tc-enter-bubble",
         isOwnMessage ? "items-end" : "items-start",
       )}

@@ -45,8 +45,17 @@ async function setup(request: APIRequestContext) {
   };
 }
 
+const composerInput = (page: Page) => page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first();
+
+/** After Seen, focus sits on the message the card hung under, never in the composer. */
+async function expectFocusOnMessage(page: Page) {
+  const message = page.locator('[data-conversation-message="agent"]', { hasText: "The weekly report is ready" });
+  await expect(message).toBeFocused();
+  await expect(composerInput(page)).not.toBeFocused();
+}
+
 async function say(page: Page, text: string) {
-  await page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first().fill(text);
+  await composerInput(page).fill(text);
   await page.getByTestId("task-chat-composer-send").last().click();
 }
 
@@ -76,7 +85,8 @@ test("a Seen card raised after the agent's chat message hangs at that message's 
     await expect(line).toBeVisible();
     await line.getByRole("button", { name: "Seen: Weekly report" }).click();
     await expect(line).toHaveCount(0);
-    await expect(page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first()).toBeFocused();
+    // Focus goes to the message the card belonged to, not to the composer.
+    await expectFocusOnMessage(page);
     await expect.poll(async () => (await f.pending()).length).toBe(0);
     await expect.poll(() => f.inboxHolds(card.id)).toBe(false);
     const [answered] = (await json(await request.get(`/api/issues/${f.chat.id}/interactions`))).filter((c: any) => c.id === card.id);
@@ -146,4 +156,24 @@ test("two Seen cards raised by one run hang under its message, each with its own
     await expect(second).toHaveCount(0);
     await expect.poll(async () => (await f.pending()).length).toBe(0);
   } finally { await f.restore(); }
+});
+
+test.describe("on a phone, 390 by 844 with touch", () => {
+  test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
+
+  test("after Seen the card is gone and focus is on its message, so the keyboard stays down", async ({ page, request }) => {
+    const f = await setup(request);
+    try {
+      await page.goto(f.route);
+      await say(page, "How did the week go?");
+      const line = page.getByRole("group", { name: "Seen card: Weekly report" });
+      await expect(line).toBeVisible({ timeout: 60_000 });
+      const [card] = await f.pending();
+      await line.getByRole("button", { name: "Seen: Weekly report" }).tap();
+      // Wait on the record's own status, not on a timer.
+      await expect.poll(async () => (await json(await request.get(`/api/issues/${f.chat.id}/interactions`))).find((c: any) => c.id === card.id).status).toBe("answered");
+      await expect(line).toHaveCount(0);
+      await expectFocusOnMessage(page);
+    } finally { await f.restore(); }
+  });
 });
