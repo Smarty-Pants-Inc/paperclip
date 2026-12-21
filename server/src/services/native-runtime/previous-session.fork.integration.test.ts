@@ -1,0 +1,132 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { eq, sql } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { activityLog, agents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
+import { createHeartbeatRunState, getAdapterSessionCodec } from "../heartbeat/run-state.js";
+import { prepareHeartbeatSession } from "../heartbeat/session-preparation.js";
+import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
+import { nativeHarnessBackupOwner, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
+
+const tool = "read_previous_session";
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+
+describeEmbeddedPostgres("fresh native conversation: previous session", () => {
+  const environment = nativeRestartFixture();
+
+  async function task(options: { backup?: boolean; other?: "task" | "agent" | "generation" | "person" } = {}) {
+    const { companyId, agentId, runtimeRoot, successor } = environment.current;
+    const { db, issueId, runId, native } = await environment.seedRun(randomUUID());
+    const storage = createStorageService(createLocalDiskStorageProvider(join(runtimeRoot, "objects")));
+    const providerSessionId = randomUUID();
+    const normalizedSessionId = native.normalizedSessionId;
+    const earlier = new Date(Date.now() - 60_000);
+    await db.update(heartbeatRuns).set({ scopeKind: "issue", issueId, nativeSessionId: normalizedSessionId,
+      runnerInstanceId: native.runnerInstanceId, createdAt: earlier, startedAt: earlier,
+      contextSnapshot: { issueId, conversationSessionGeneration: 0 },
+      runnerProfileJson: { sessionCheckpoint: { providerSessionId } },
+      responsibleUserId: options.other === "person" ? randomUUID() : null }).where(eq(heartbeatRuns.id, runId));
+    if (options.backup) {
+      await db.update(nativeRunFinalizations).set({ controllerBootId: successor.bootId, controllerGeneration: 1,
+        leaseOwner: "writer", leaseExpiresAt: new Date(Date.now() + 120_000) }).where(eq(nativeRunFinalizations.runId, runId));
+      const owner = await nativeHarnessBackupOwner(db, { companyId, issueId, runId, bootId: successor.bootId });
+      const root = join(runtimeRoot, randomUUID());
+      const dir = join(root, "runner", "pi-sessions", sha(normalizedSessionId));
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(root, "manifest.json"), JSON.stringify({ schema: "paperclip.native-harness-backup.v1",
+        normalizedSessionId, runnerInstanceId: native.runnerInstanceId, providerKind: "pi_rpc", driverKind: "pi_rpc",
+        providerSessionIdentity: { providerSessionId } }));
+      const message = (role: string, text: string) => ({ type: "message", message: { role, content: [{ type: "text", text }] } });
+      await writeFile(join(dir, "session.jsonl"), [
+        { type: "session", id: providerSessionId }, message("user", "Check the bridge."),
+        message("assistant", "Do not repeat the synthetic canary orchard-harbor-map."),
+        message("assistant", "The east pier is complete."),
+      ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+      await persistNativeHarnessBackup({ db, storage, root, owner, scopeDigest: sha(randomUUID()) });
+      // The local working file is not the sealed copy.
+      await writeFile(join(dir, "session.jsonl"), "unsealed");
+    }
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: earlier }).where(eq(heartbeatRuns.id, runId));
+    const caller = options.other === "agent" ? randomUUID() : agentId;
+    const target = options.other === "task" ? randomUUID() : issueId;
+    if (caller !== agentId) await db.insert(agents).values({ id: caller, companyId, name: "Next worker", status: "active", adapterType: "paperclip_runner" });
+    if (target !== issueId) await db.insert(issues).values({ id: target, companyId, title: "Second bridge", status: "in_progress" });
+    const generation = options.other === "generation" ? 1 : 0;
+    await db.insert(issueComments).values({ companyId, issueId: target, body: "Continue the inspection.", createdAt: earlier });
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: caller, status: "running", runtimeMode: "native",
+      scopeKind: "issue", issueId: target, nativeIssueId: target, nativeSessionId: randomUUID(), startedAt: new Date(),
+      contextSnapshot: { issueId: target, conversationSessionGeneration: generation } }).returning();
+    await db.update(issues).set({ executionRunId: run!.id, assigneeAgentId: caller, conversationSessionGeneration: generation })
+      .where(eq(issues.id, target));
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId: caller, issueId: target, runId: run!.id, storage });
+    const read = (args = {}) => authority.execute({ tool, callId: randomUUID(), arguments: args });
+    // The packet Runner prepends to the first provider input, before any detached continuity write.
+    async function firstInput() {
+      const [agent] = await db.select().from(agents).where(eq(agents.id, caller));
+      const prepared = await prepareHeartbeatSession(db, {
+        run: run!, agent: agent!,
+        task: { context: run!.contextSnapshot!, issueRef: { id: target }, issueContext: null, taskProjectContext: null,
+          workspaceProjectContext: null, wakeCommentId: null, acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
+        session: { taskSession: null, taskSessionDecodedParams: null, explicitResumeSessionParams: null,
+          explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec("paperclip_runner") },
+        config: { runtimeConfig: agent!.adapterConfig, agentIdentity: undefined, issueAssigneeOverrides: null, originalAiIssueOverrides: null,
+          managedAiRuntime: undefined, aiBinding: undefined, requestedAiBinding: undefined, secretManifest: [], runtimeSkillEntries: [],
+          routineEnvContext: { env: null } },
+        workspace: { requestedExecutionWorkspaceMode: "agent_default", effectiveExecutionWorkspaceMode: "agent_default",
+          projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
+          requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null },
+        environment: { environmentResolution: { source: "default" }, selectedEnvironmentId: null, selectedEnvironmentForConfig: null } as never,
+        getLatestAgentConfigRevision: createHeartbeatRunState(db).getLatestAgentConfigRevision,
+      });
+      return prepared.getFreshSessionHandoff!();
+    }
+    return { db, read, firstInput, authority, runId, companyId, current: run!.id };
+  }
+
+  it("names the previous conversation and directs the first turn to read it", async () => {
+    const t = await task();
+    const input = await t.firstInput();
+    expect(input).toContain(t.runId);
+    expect(input).toMatch(/read .*previous session.*read_previous_session.*pick up where you left off/i);
+    expect(t.authority.definitions()).toContainEqual(expect.objectContaining({ name: tool }));
+    expect(await t.read()).toMatchObject({ code: "no_backup" });
+  });
+
+  it.each(["generation", "agent", "task"] as const)("no prior conversation across a different %s", async other => {
+    const t = await task({ other, backup: true });
+    const input = await t.firstInput();
+    expect(input).toContain("Continue the inspection.");
+    expect(input).not.toContain(tool);
+    expect(await t.read()).toMatchObject({ code: "no_previous_session" });
+    expect(await t.read({ runId: t.runId })).toMatchObject({ code: "not_yours" });
+  });
+
+  it("pages only verified messages, withholds company values and audits the read", async () => {
+    const t = await task({ backup: true });
+    await createRunSecretRedactionRegistry(t.db).register(t.companyId, t.current, "orchard-harbor-map");
+    const page = await t.read({ limit: 1 });
+    expect(page).toMatchObject({ entries: [{ role: "user", text: "Check the bridge." }], nextOffset: 1 });
+    const rest = await t.read({ offset: 1 });
+    expect(rest).toEqual({ entries: [{ role: "assistant", text: "The east pier is complete." }], nextOffset: null });
+    const rows = await t.db.select().from(activityLog).where(eq(activityLog.entityId, t.runId));
+    expect(rows.filter(row => row.action === "previous_session.redacted_viewed")).toHaveLength(2);
+    expect(JSON.stringify(rows)).not.toContain("east pier");
+  });
+
+  it("does not expose the personal history behind a responsible person change", async () => {
+    const t = await task({ backup: true, other: "person" });
+    expect(await t.read()).toMatchObject({ code: "not_yours" });
+  });
+
+  it("refuses a mismatched stored digest without reading the local file", async () => {
+    const t = await task({ backup: true });
+    await t.db.update(nativeHarnessBackups).set({ reference: sql`jsonb_set(reference, '{sha256}', to_jsonb(${"0".repeat(64)}::text))` })
+      .where(eq(nativeHarnessBackups.runId, t.runId));
+    expect(await t.read()).toEqual({ outcome: "failed", code: "verify_failed" });
+  });
+});
