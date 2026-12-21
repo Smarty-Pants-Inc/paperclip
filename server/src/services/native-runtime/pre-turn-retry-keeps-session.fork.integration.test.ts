@@ -163,7 +163,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
       '{sessionCheckpoint,pendingRuntimeRequests}', '[]'::jsonb)` }).where(eq(heartbeatRuns.id, id));
     expect(await untouched()).toBe(true);
-    for (const eventType of ["turn.submitted", "item.completed", "tool.execution.completed", "turn.completed"]) {
+    for (const eventType of ["turn.submitted", "item.completed", "tool.execution.completed", "turn.completed", "run.result.proposed"]) {
       // Roll each independent contrary fact back: one must suffice without turn.accepted.
       const rollback = new Error("rollback probe");
       await expect(t.db.transaction(async tx => {
@@ -172,6 +172,9 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
         throw rollback;
       })).rejects.toBe(rollback);
     }
+    await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+      '{sessionCheckpoint,providerSessionId}', '"different-thread"'::jsonb)` }).where(eq(heartbeatRuns.id, id));
+    expect(await untouched()).toBe(false);
   }, 60_000);
 
   realProcessIt("an ingress failure followed by a refused predecessor still resumes the original chat", async () => {
@@ -223,7 +226,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(failed, failed?.error ?? "archive").toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: t.first.nativeSessionId });
     expect(failed!.error).toContain("runner_remote_authority_archive_failed");
     const [owner] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed!.id));
-    expect(owner).toMatchObject({ attempt: 1, resultId: null, failureDetail: { providerEventsExist: false } });
+    expect(owner).toMatchObject({ attempt: 1, resultId: null, failureDetail: { providerEventsExist: false, beforeFirstTurn: true } });
     expect(await t.opens()).toEqual(["thread/start:-"]);
     const runs = await next(t, failed!.id, "system");
     expect(runs.at(-1)?.contextSnapshot?.wakeReason).toBe("issue_recovery_action_restored");
@@ -260,16 +263,17 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(continuation).toMatchObject({ status: mode === "resume" ? "succeeded" : "failed", nativeSessionId: t.first.nativeSessionId });
     expect(await readFile(t.turns, "utf8")).toBe(mode === "resume" ? "turn\nturn\n" : "turn\n");
   }, 60_000);
-  realProcessIt("Reset Sessions during setup wins over the queued recovery", async () => {
+  realProcessIt.each(["duringSetup", "afterResume"] as const)("Reset Sessions wins before the retry's first turn: %s", async phase => {
     const t = await open("chat");
     const id = await neverAttached(t);
-    t.edits.duringSetup = async () => {
-      delete t.edits.duringSetup;
+    t.edits[phase] = async () => {
+      delete t.edits[phase];
       expect((await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }))?.clearedTaskSessions).toBe(1);
     };
     const runs = await next(t, id, "comment");
+    expect(await readFile(t.turns, "utf8")).toBe("turn\n");
     expect(runs[2]?.errorCode).toBe("native_checkpoint_resume_refused");
-    expect(await t.opens()).toEqual(["thread/start:-"]);
+    expect(await t.opens()).toEqual(phase === "duringSetup" ? ["thread/start:-"] : ["thread/start:-", t.resume]);
     expect(await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId))).toHaveLength(0);
   }, 60_000);
   realProcessIt.each(["system", "task Retry", "changed workspace", "run Retry", "comment", "/new"])("unsettled predecessor, then %s", async carrier => {
