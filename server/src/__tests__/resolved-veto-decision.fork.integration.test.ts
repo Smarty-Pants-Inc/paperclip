@@ -600,9 +600,11 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     expect(action.nextAction).not.toMatch(/later attempt/i);
     expect(action.evidence).toMatchObject({ continuationDelivery: "invalidated", priorDisposition: { outcome: "blocked",
       automaticRecovery: evidence.automaticRecovery } });
-    expect(await h.db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
-      eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.execution_recovery_handed_off"))))
-      .toMatchObject([{ details: { recoveryActionId: f.actionId, reason: crash } }]);
+    // The disposition worker already recorded recovery_refused when it resolved the save.
+    const handoffs = await h.db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.execution_recovery_handed_off"),
+      sql`${activityLog.details}->>'recoveryActionId' = ${f.actionId}`));
+    expect(handoffs.map(row => row.details?.reason).sort()).toEqual([crash, "recovery_refused"]);
   });
 
   it("the backlog cannot preempt the final refusal or poll it while there is no new receipt", async () => {
