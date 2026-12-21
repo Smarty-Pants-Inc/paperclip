@@ -81,12 +81,20 @@ export function wakeMustNotJoinActiveRun(
   wakeContext: Record<string, unknown>,
   interactionReceipt: boolean,
 ): boolean {
+  // Fork: a restart can act for the task owner instead of its original
+  // commenter. Later messages must get their own dispatch and identity.
+  const active = parseObject(activeRunContext);
+  if (hasRecoveryOpening(active) || hasRecoveryOpening(wakeContext)) return true;
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
   return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
     Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||
     wakeChatConversationsConflict(activeRunContext, wakeContext);
+}
+
+export function hasRecoveryOpening(context: Record<string, unknown>): boolean {
+  return Boolean(context.savedInputFreshContinuation) || context.source === "execution.reconciled";
 }
 
 const WAKE_REASONS_KEY = "wakeReasons";

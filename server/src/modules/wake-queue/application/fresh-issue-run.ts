@@ -6,7 +6,7 @@ import {
   withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
+import { hasInteractionContinuationWakeContext, hasRecoveryOpening, isInteractionResolutionWakePayload } from "../domain/context.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
 
@@ -105,7 +105,7 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   // Durable chat and interaction wakes carry their own actor, source, and session.
   return !wake.idempotencyKey?.startsWith("chat-inbound:") &&
     !isInteractionResolutionWakePayload(payload) &&
-    !hasInteractionContinuationWakeContext(context) &&
+    !hasRecoveryOpening(context) && !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
     payload.preDispatchInputOnly !== true &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
@@ -168,7 +168,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
     const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake))));
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && !hasRecoveryOpening(contextSnapshot) && isOrdinaryBoardComment(wake))));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId

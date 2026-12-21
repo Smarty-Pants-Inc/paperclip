@@ -9,6 +9,7 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
+  runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
@@ -451,7 +452,20 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
-  const messages = rows.map((row) => {
+  // Fork: splitting the wake is not enough. A restart reads task history at claim,
+  // after another person's instruction may have arrived. Only the original opening
+  // and earlier history can enter the task owner's turn, not the next user's text.
+  const savedWakeId = string(object(input.context.savedInputFreshContinuation).wakeId);
+  const [opening] = input.runId && (savedWakeId || input.context.source === "execution.reconciled")
+    ? await db.select({ at: agentWakeupRequests.requestedAt }).from(agentWakeupRequests)
+      .innerJoin(runIdentityContexts, and(eq(runIdentityContexts.companyId, companyId), eq(runIdentityContexts.runId, input.runId),
+        eq(runIdentityContexts.correlationId, "dispatch"), eq(runIdentityContexts.cause, "restart_recovery")))
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
+        eq(agentWakeupRequests.runId, input.runId), savedWakeId ? sql`${agentWakeupRequests.id}::text = ${savedWakeId}`
+          : eq(agentWakeupRequests.requestedByActorId, "execution-recovery"))).limit(1)
+    : [];
+  const messages = rows.filter(row => !opening || !row.authorUserId || row.createdByRunId ||
+    row.createdAt <= opening.at || originCommentIds.includes(row.id)).map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);
