@@ -8,6 +8,7 @@ export type QueuedRunAgentScope = { companyId: string; agentId?: string };
 export type RunDispatchScope = QueuedRunAgentScope & { issueId?: string | null; runId?: string | null; everyTask?: boolean };
 
 export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDispatchScope) {
+  // Fork: the server-wide running-runs limit is read at runtime from instance settings (server-run-limit.ts), with the environment value as its default.
   const unlimited = (await serverRunLimit(transaction)) === null;
   if (crossProcessWorkEnabled() && unlimited && scope && !scope.everyTask && (scope.agentId || scope.runId)) {
     const hint = scope.agentId ? { companyId: scope.companyId, agentId: scope.agentId } : { companyId: scope.companyId, runId: scope.runId };

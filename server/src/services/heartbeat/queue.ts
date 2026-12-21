@@ -3760,6 +3760,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const refreshing = refreshRunAdmission();
     if (refreshing) await refreshing;
     if (isRunAdmissionClosed() || (await getSchedulingSuppression()).suppressed) return;
+    // Fork: the server-wide running-runs limit is read at runtime from instance settings (server-run-limit.ts), with the environment value as its default.
     const serverLimit = await serverRunLimit(db);
     const serverFull = serverLimit === null ? false : await serverRunAtCapacity(db, serverLimit);
     const cutoff = await getWorktreeExecutionCutoff();

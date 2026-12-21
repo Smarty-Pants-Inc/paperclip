@@ -46,6 +46,7 @@ export function serverRunHasRoomSql(limit: number) {
   ) as server_running)`;
 }
 
+// Fork: the server-wide running-runs limit is read at runtime from instance settings (server-run-limit.ts), with the environment value as its default.
 export async function serverRunAtCapacity(
   db: Pick<Db, "execute"> & Partial<Pick<Db, "select">>,
   knownLimit?: number | null,

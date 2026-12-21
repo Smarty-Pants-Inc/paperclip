@@ -342,6 +342,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const result = new Map<string, AssignedWorkFacts>();
     if (!issueRows.length) return result;
     const at = now();
+    // Fork: the server-wide running-runs limit is read at runtime from instance settings (server-run-limit.ts), with the environment value as its default.
     const serverLimited = (await serverRunLimit(database)) !== null;
     const ids = issueRows.map(issue => issue.id);
     const idParam = sql`${sql.param(ids)}::text[]`;

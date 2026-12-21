@@ -437,6 +437,7 @@ async function startServerWithDatabaseTeardown(
   // Error monitoring must be ready before the first request can fail — see
   // sentry.ts.
   await sentryReady;
+  // Fork: the server-wide running-runs limit is read at runtime from instance settings (server-run-limit.ts), with the environment value as its default.
   envServerRunLimit();
   assertRunOwnerSchedulerEnabled();
   const mayOwnRuns = processMayOwnRuns();

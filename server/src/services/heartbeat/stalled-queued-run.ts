@@ -12,6 +12,7 @@ type StalledRunLifecycle = Pick<HeartbeatQueueDependencies,
 
 // Under a server limit another run's start is not an offer to a run the limit holds, so only a run the limit
 // does not hold (a reserved run: reservedRunSql) can be passed over. The same clause guards detection and cancellation.
+// Fork: the server-wide running-runs limit is read at runtime from instance settings (server-run-limit.ts), with the environment value as its default.
 export function stalledRunServerLimitClause(runId: SQLWrapper, serverLimited: boolean) {
   return !serverLimited ? sql.empty()
     : sql` and ${runId} in (select ${heartbeatRuns.id} from ${heartbeatRuns} where ${reservedRunSql()})`;
