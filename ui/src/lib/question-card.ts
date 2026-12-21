@@ -77,6 +77,15 @@ export function questionResponseForInteraction(
   };
 }
 
+// Ours: one required question with one option and no custom answer is an acknowledgement (a "Seen" card): one button.
+// Only its shape decides, never its title, prompt or option text.
+export function acknowledgementOption(questionSet: PaperclipQuestionSet) {
+  const [question, ...more] = questionSet.questions;
+  const [option, ...others] = question?.options ?? [];
+  const single = question?.answerMode === "single_select" && question.required && !more.length && option && !others.length;
+  return single && question.customAnswer?.enabled !== true ? option : null;
+}
+
 export function hasTextConstraints(question: PaperclipQuestionSet["questions"][number]): boolean {
   const rules = question.textValidation;
   return Boolean(rules && (rules.pattern || rules.minLength != null || rules.maxLength != null

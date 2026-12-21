@@ -23,7 +23,7 @@ import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
-import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
+import { attentionDeepLinkable, attentionDetailLine, isInlineResolvable } from "@/lib/attention";
 import { ATTENTION_VIEW_PARAM, EMPTY_ATTENTION_VIEW_COUNTS, attentionAudienceLineNamesResponders, parseAttentionView } from "@/lib/attention-views";
 import { splitArchivedAttentionItems, splitStaleAttentionItems } from "@/lib/attention-close";
 import { useCoordinatorDecisionKeyboard } from "./useCoordinatorDecisionKeyboard";
@@ -632,7 +632,7 @@ export function CoordinatorNeedsYou() {
   selectRestoredCardRef.current = selectRestoredCard;
   useEffect(() => {
     if (!deepLinkDecisionId || !selectedCompanyId || feed.isPlaceholderData) return;
-    if (!pendingItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) {
+    if (!pendingItems.some(item => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId)) {
       if (!feedWaiting && everyone && view !== "all") setView("all");
       return;
     }
@@ -640,12 +640,12 @@ export function CoordinatorNeedsYou() {
     // rendering window. Consume it only after its actual card has mounted.
     if (query || toolbar.agentId || projectFilter) { setQuery(""); clearToolbarFilters(); return; }
     if (forUserId) { setView("all"); return; }
-    if (staleItems.some(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId)) setStaleOpen(true);
-    const index = currentItems.findIndex(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
+    if (staleItems.some(item => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId)) setStaleOpen(true);
+    const index = currentItems.findIndex(item => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId);
     if (index >= renderLimit) { setRenderLimit(Math.ceil((index + 1) / 40) * 40); return; }
     const card = document.getElementById(`coordinator-decision-${deepLinkDecisionId}`);
     if (!card) return;
-    const target = pendingItems.find(item => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId);
+    const target = pendingItems.find(item => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId);
     if (target) setSelectedCardId(target.id);
     card.focus({ preventScroll: true });
     card.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
@@ -736,7 +736,7 @@ export function CoordinatorNeedsYou() {
           onRestore={archivedView || item.dismissal?.isActive ? entry => void closeActions.restore(entry) : undefined} />
       </div>
     );
-    return <motion.div id={item.sourceKind === "decision" ? `coordinator-decision-${item.subject.id}` : undefined} tabIndex={item.sourceKind === "decision" ? -1 : undefined} layout={reducedMotion ? false : "position"} layoutId={reducedMotion ? undefined : id} initial={reducedMotion ? false : { opacity: 0, y: cardMotionTravel, scale: cardMotionEnterScale }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={reducedMotion ? undefined : { opacity: 0, y: cardMotionTravel, scale: cardMotionExitScale }} transition={{ duration }} key={id}>
+    return <motion.div id={attentionDeepLinkable(item) ? `coordinator-decision-${item.subject.id}` : undefined} tabIndex={attentionDeepLinkable(item) ? -1 : undefined} layout={reducedMotion ? false : "position"} layoutId={reducedMotion ? undefined : id} initial={reducedMotion ? false : { opacity: 0, y: cardMotionTravel, scale: cardMotionEnterScale }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={reducedMotion ? undefined : { opacity: 0, y: cardMotionTravel, scale: cardMotionExitScale }} transition={{ duration }} key={id}>
     <CoordinatorTaskMotion eventId={`decision:${selectedCompanyId}:${userId}:${id}`} phase={phase} createdAt={item.activityAt} className="coordinator-decision-motion"
       onSettled={() => {
         if (optimisticResolvedKeysRef.current.has(id)) {

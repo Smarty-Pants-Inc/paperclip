@@ -26,7 +26,7 @@ import {
   useTaskChatComposerTakeoverActions,
 } from "./TaskChatComposerTakeoverContext";
 import { questionImages } from "./question-images";
-import { hasTextConstraints } from "@/lib/question-card";
+import { acknowledgementOption, hasTextConstraints } from "@/lib/question-card";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { matchSafeQuestionValidationPattern } from "./question-validation-pattern";
 
@@ -357,6 +357,8 @@ function QuestionFormForRequest({
     );
   const answer = answers[question.id] ?? {};
   const selected = answer.selectedOptionIds ?? [];
+  // Ours: an acknowledgement (one option, no custom answer) is its prompt and one button.
+  const acknowledgement = inlineTextOption ? null : acknowledgementOption(questionSet);
   const multiple = question.answerMode === "multi_select";
   const allowsCustom =
     question.answerMode !== "text" &&
@@ -463,6 +465,12 @@ function QuestionFormForRequest({
     } finally {
       setWorking(null);
     }
+  }
+
+  function acknowledge(option: { id: string }) {
+    const draft = latestDraft();
+    void submit({ ...draft, answers: { ...draft.answers, [question.id]: { selectedOptionIds: [option.id] } },
+      customActive: { ...draft.customActive, [question.id]: false } });
   }
 
   async function cancel() {
@@ -614,7 +622,7 @@ function QuestionFormForRequest({
               </MarkdownBody>
             </div>
           )}
-          {decision ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
+          {decision && !acknowledgement ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
             {uiRefresh || promptStated ? null : " · "}{question.required ? "Required" : "Optional"}
           </span> : null}
         </div>
@@ -653,7 +661,7 @@ function QuestionFormForRequest({
             attachAriaLabel={`Attach image to answer for ${question.prompt}`}
           />
         </div>
-      ) : (
+      ) : acknowledgement ? null : (
         <div
           className={cn("grid grid-cols-1 gap-1.5", !decision && "mt-3")}
           role={multiple ? "group" : "radiogroup"}
@@ -789,7 +797,7 @@ function QuestionFormForRequest({
       </div>
       <DecisionCardFooter leading={footerSlot} className="mt-3">
         <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
-          {cancelAction ? (
+          {cancelAction && !acknowledgement ? (
             <Button
               type="button"
               size="sm"
@@ -803,7 +811,7 @@ function QuestionFormForRequest({
               Cancel
             </Button>
           ) : null}
-          {!question.required ? (
+          {!question.required && !acknowledgement ? (
             <Button
               type="button"
               size="sm"
@@ -819,12 +827,12 @@ function QuestionFormForRequest({
             size="sm"
             data-wrap-label
             disabled={busy}
-            onClick={progressOrSubmit}
+            onClick={acknowledgement ? () => acknowledge(acknowledgement) : progressOrSubmit}
           >
             {working === "submit" ? (
               <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
             ) : null}
-            {isLastPage ? (questionSet.submitLabel ?? "Submit answers") : "Next"}
+            {acknowledgement ? acknowledgement.label : isLastPage ? (questionSet.submitLabel ?? "Submit answers") : "Next"}
           </Button>
         </div>
       </DecisionCardFooter>

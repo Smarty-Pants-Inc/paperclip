@@ -59,6 +59,7 @@ import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMe
 import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
 import type { TaskChatMessageItem } from "./task-chat-model";
 import { safeNavigableUrl } from "@/lib/safe-url";
+import { TaskChatSeenCard } from "./TaskChatSeenCard";
 
 interface TaskChatBubbleProps {
   item: TaskChatMessageItem;
@@ -96,14 +97,6 @@ interface TaskChatBubbleProps {
   attachments?: IssueAttachment[];
   /** Saved mid-run input without a delivery receipt. Does not change custody. */
   unheard?: boolean;
-}
-
-function initialsForName(name: string) {
-  const parts = name.trim().split(/\s+/);
-  if (parts.length >= 2) {
-    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
-  }
-  return name.slice(0, 2).toUpperCase();
 }
 
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
@@ -295,6 +288,8 @@ function TaskChatBubbleContent({
   }
 
   const isHuman = item.author === "human";
+  // Ours: the message's Seen card, if the chat tied one to it, hangs above its footer line.
+  const seenCard = isHuman ? null : <TaskChatSeenCard messageId={item.id} />;
   const isOwnMessage = isHuman && item.isCurrentUser === true;
   const sentFromIMessage = isHuman && item.sourceChannel === "imessage-photon";
   // Short notes before the timestamp: the message ran as a swarm, or came from iMessage.
@@ -399,7 +394,7 @@ function TaskChatBubbleContent({
             <CommentKvLabelsBar kvLabels={item.kvLabels} />
           </TaskChatMessageBody>
           {/* Only relocated prose takes its footer; retained files stay at source. */}
-          {!isHuman && answerTarget ? footer : null}
+          {!isHuman && answerTarget ? <>{seenCard}{footer}</> : null}
         </TaskChatPlacedAnswer>
       ) : item.schemaBlocks?.length || (item.kvLabels && Object.keys(item.kvLabels).length > 0) ? (
         <div className="w-full px-1 py-1">
@@ -527,6 +522,7 @@ function TaskChatBubbleContent({
         </div>
       ) : null}
       {afterBody && <div className="self-stretch">{afterBody}</div>}
+      {footer === undefined ? seenCard : null}
       {!item.hasContinuation && footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
       {footer !== undefined || (item.hasContinuation && !attachedTurn) ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
@@ -598,7 +594,7 @@ function TaskChatBubbleContent({
         </div>
       ) : null}
       {/* Unmoved answers finish after every image, file and verification caveat. */}
-      {footer !== undefined && (isHuman || !bodyText.length || !answerTarget) ? footer : null}
+      {footer !== undefined && (isHuman || !bodyText.length || !answerTarget) ? <>{seenCard}{footer}</> : null}
       {lightboxSrc !== null && lightboxIndex >= 0 ? (
         <ImageGalleryModal
           items={galleryItems}

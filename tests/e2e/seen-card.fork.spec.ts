@@ -1,0 +1,127 @@
+import path from "node:path";
+import { expect, test, type APIRequestContext, type APIResponse, type Page } from "@playwright/test";
+
+// Ours. "Seen" cards: an acknowledgement question (one required option, no custom answer) is drawn as one button,
+// and in a person's chat it hangs as one thin line at the foot of the message its run posted before it.
+test.setTimeout(150_000);
+// Each test sets the instance-wide chat flags and restores them: run the file's tests one after another, each on its own (a failure does not skip the next).
+test.describe.configure({ mode: "default" });
+
+async function json(response: APIResponse) {
+  expect(response.ok(), `${response.status()} ${await response.text()}`).toBe(true);
+  return response.json();
+}
+
+const seenQuestions = (prompt: string) => ({
+  version: 1,
+  questionSet: {
+    schema: "paperclip.question_set.v1",
+    questions: [{ id: "seen", prompt, required: true, answerMode: "single_select", options: [{ id: "seen", label: "Seen" }] }],
+  },
+});
+
+/** A company with one agent whose runs post a message and a Seen card, and the person's chat with it. */
+async function setup(request: APIRequestContext) {
+  const company = await json(await request.post("/api/companies", { data: { name: `Seen cards ${Date.now()}` } }));
+  const original = await json(await request.get("/api/instance/settings/experimental"));
+  await json(await request.patch("/api/instance/settings/experimental", { data: { enableAgentChat: true, enableClassicTaskInterface: false } }));
+  const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
+    name: "Reporter", adapterType: "process",
+    adapterConfig: { command: process.execPath, args: [path.resolve("tests/e2e/fixtures/seen-card-agent.mjs")], graceSec: 1 },
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+  } }));
+  const chat = await json(await request.post(`/api/companies/${company.id}/chats/${agent.id}`, { data: {} }));
+  const pending = async () => (await json(await request.get(`/api/issues/${chat.id}/interactions`)) as any[])
+    .filter(card => card.status === "pending");
+  /** Whether the Inbox's own feed holds this card's item. */
+  const inboxHolds = async (cardId: string) => ((await json(await request.get(`/api/companies/${company.id}/attention?all=true`))).items as any[])
+    .some(item => item.subject.id === cardId);
+  return {
+    company, agent, chat, pending, inboxHolds,
+    route: `/${company.issuePrefix}/chats/${agent.id}`,
+    restore: () => request.patch("/api/instance/settings/experimental", { data: {
+      enableAgentChat: original.enableAgentChat, enableClassicTaskInterface: original.enableClassicTaskInterface,
+    } }),
+  };
+}
+
+async function say(page: Page, text: string) {
+  await page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first().fill(text);
+  await page.getByTestId("task-chat-composer-send").last().click();
+}
+
+test("a Seen card raised after the agent's chat message hangs at that message's foot, and one click clears it for good", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await say(page, "How did the week go?");
+    const line = page.getByRole("group", { name: "Seen card: Weekly report" });
+    await expect(line).toBeVisible({ timeout: 60_000 });
+    const [card] = await f.pending();
+    expect(card.sourceRunId, "the card carries its run").toBeTruthy();
+
+    // At the foot of the message of its run, as one drawing: no composer takeover, no "Unanswered question" row.
+    await expect(page.locator('[data-conversation-message="agent"]', { hasText: "The weekly report is ready" }).getByRole("group", { name: "Seen card: Weekly report" })).toBeVisible();
+    await expect(page.getByTestId("task-chat-composer-takeover")).toHaveCount(0);
+    await expect(page.getByTestId("task-chat-unanswered-question")).toHaveCount(0);
+    await expect(line.getByRole("link")).toHaveAttribute("href", new RegExp(`/decisions\\?decisionId=${card.id}$`));
+    await expect.poll(() => f.inboxHolds(card.id)).toBe(true);
+
+    // The link opens that card's own Inbox item, which is the same record.
+    await line.getByRole("link").click();
+    await expect(page).toHaveURL(/\/decisions/);
+    await expect(page.locator(`#coordinator-decision-${card.id}`).getByRole("button", { name: "Seen", exact: true })).toBeVisible();
+    await page.goBack();
+
+    await expect(line).toBeVisible();
+    await line.getByRole("button", { name: "Seen: Weekly report" }).click();
+    await expect(line).toHaveCount(0);
+    await expect(page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first()).toBeFocused();
+    await expect.poll(async () => (await f.pending()).length).toBe(0);
+    await expect.poll(() => f.inboxHolds(card.id)).toBe(false);
+    const [answered] = (await json(await request.get(`/api/issues/${f.chat.id}/interactions`))).filter((c: any) => c.id === card.id);
+    expect(answered.status).toBe("answered");
+    expect(answered.result.answers).toEqual([{ questionId: "seen", optionIds: ["seen"] }]);
+
+    // No receipt, and it stays gone after a reload.
+    await page.reload();
+    await expect(page.getByText("The weekly report is ready")).toBeVisible();
+    await expect(page.getByRole("group", { name: /^Seen card:/ })).toHaveCount(0);
+    await expect(page.getByTestId("task-chat-composer-takeover")).toHaveCount(0);
+  } finally { await f.restore(); }
+});
+
+test("the Inbox's Seen card is its prompt and one Seen button, with nothing to select first", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    // A person's or board's card, with no run: it is not tied to a message, so it is drawn as a card.
+    const card = await json(await request.post(`/api/issues/${f.chat.id}/interactions`, { data: {
+      kind: "ask_user_questions", title: "Handbook", continuationPolicy: "none", payload: seenQuestions("Mark the handbook as seen"),
+    } }));
+    await page.goto(`/${f.company.issuePrefix}/decisions`);
+    await expect(page.getByText("Mark the handbook as seen")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("radio")).toHaveCount(0);
+    await expect(page.getByText("Required")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Submit answers" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Seen", exact: true })).toHaveCount(1);
+    await page.getByRole("button", { name: "Seen", exact: true }).click();
+    await expect(page.getByText("Mark the handbook as seen")).toHaveCount(0);
+    await expect.poll(async () => (await json(await request.get(`/api/issues/${f.chat.id}/interactions`))).find((c: any) => c.id === card.id).status).toBe("answered");
+  } finally { await f.restore(); }
+});
+
+test("a one-option question inside a form of two questions keeps its implicit Other", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const seen = seenQuestions("Mark the handbook as seen").questionSet.questions[0];
+    await json(await request.post(`/api/issues/${f.chat.id}/interactions`, { data: {
+      kind: "ask_user_questions", title: "Handbook and lunch", continuationPolicy: "none",
+      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [seen, {
+        id: "lunch", prompt: "Lunch?", required: true, answerMode: "single_select", options: [{ id: "a", label: "Soup" }, { id: "b", label: "Salad" }],
+      }] } },
+    } }));
+    await page.goto(`/${f.company.issuePrefix}/decisions`);
+    await expect(page.getByText("Mark the handbook as seen")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("radio", { name: "Other" })).toBeVisible();
+  } finally { await f.restore(); }
+});

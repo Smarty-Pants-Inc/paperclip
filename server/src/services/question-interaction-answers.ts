@@ -3,6 +3,10 @@ import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "
 import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
+// Ours: an acknowledgement (the form's only question: required, one option, no customAnswer) has one answer, so it gets no implicit Other.
+const isAcknowledgement = (questionSet: PaperclipQuestionSetPayload | undefined, question: PaperclipQuestionSetPayload["questions"][number]) =>
+  questionSet?.questions.length === 1 && question.answerMode === "single_select" && question.required && question.options?.length === 1 && !question.customAnswer;
+
 export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
   if (payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:")) return payload;
   const canonical = new Map(payload.questionSet?.questions.map(question => [question.id, question]));
@@ -10,13 +14,13 @@ export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, i
     ...payload,
     questions: payload.questions.map(question => {
       const source = canonical.get(question.id);
-      const allowOther = source ? source.customAnswer?.enabled !== false : question.allowOther !== false;
+      const allowOther = source ? !isAcknowledgement(payload.questionSet, source) && source.customAnswer?.enabled !== false : question.allowOther !== false;
       return { ...question, allowOther };
     }),
     ...(payload.questionSet ? { questionSet: {
       ...payload.questionSet,
       questions: payload.questionSet.questions.map(question =>
-        question.answerMode === "text" || question.customAnswer ? question : {
+        question.answerMode === "text" || question.customAnswer || isAcknowledgement(payload.questionSet, question) ? question : {
           ...question, customAnswer: { enabled: true as const },
         }),
     } } : {}),
