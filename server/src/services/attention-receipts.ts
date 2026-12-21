@@ -232,6 +232,8 @@ export async function attentionHandledFor(
   }
 }
 
+export const OWNER_RECEIPT_LOOKUP_FAILED = "owner_agent_receipt_lookup_failed";
+
 /**
  * The receipt of an answer that a person's own primary agent gave for them (their switch on). The card was already
  * checked to be theirs; the receipt names the agent, and the For you feed lists it as "Answered by <agent>, for you".
@@ -245,8 +247,10 @@ export async function ownerPrimaryAgentHandledFor(
   let card: Awaited<ReturnType<typeof resolveAttentionCardAudience>> = null;
   try {
     card = await resolveAttentionCardAudience(db, companyId, source, Date.now(), { fresh: true });
-  } catch (err) {
-    logger.warn({ err, companyId, ...source }, "attention receipt audience lookup failed");
+  } catch {
+    // A fixed message and code only: an error's message or stack (a failed query's text and its values) never
+    // reaches the log from this path.
+    logger.warn({ code: OWNER_RECEIPT_LOOKUP_FAILED, companyId, ...source }, "owner agent receipt lookup failed");
   }
   return {
     userId: answer.forUserId,
