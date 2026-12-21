@@ -10,6 +10,8 @@ export async function recentSubtaskParents(
   db: Db, actor: AuthorizationActor, companyId: string, payload: Record<string, unknown>,
   reads?: LiveDeliveryReads,
   knownTask?: { id: string; parentId: string | null },
+  // Fork: one shared access check, decoration and serialization per live event and access class.
+  viewerKey?: string,
 ) {
   if (payload.entityType && payload.entityType !== "issue" && payload.entityType !== "heartbeat_run") return {};
   const issueId = payload.entityType === "issue" ? payload.entityId : payload.issueId;
@@ -24,7 +26,9 @@ export async function recentSubtaskParents(
   const ids = [...new Set([task?.parentId, details?.parentId, previous?.parentId]
     .filter((id): id is string => typeof id === "string" && z.string().uuid().safeParse(id).success))];
   if (!ids.length) return { recentSubtaskParentIds: [] as string[] };
-  const readable = await sharedDeliveryRead(reads, `navigation-readable:${[...ids].sort().join(",")}`, async () =>
+  // Fork: one shared access check, decoration and serialization per live event and access class.
+  const readableKey = `${viewerKey ? `${viewerKey}:` : ""}navigation-readable:${[...ids].sort().join(",")}`;
+  const readable = await sharedDeliveryRead(reads, readableKey, async () =>
     db.select({ id: issues.id }).from(issues).where(and(
       eq(issues.companyId, companyId), inArray(issues.id, ids), isNull(issues.hiddenAt),
       await issueReadSqlCondition(db, actor),
