@@ -3,6 +3,8 @@ export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
 /** The external chat conversation a wake answers. An issue can have several
  * conversations, but a batch must answer only one of them. */
 export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
+/** A peer comment posted to a blocked chat, parked for one post-Unblock turn. */
+export const PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY = "parkedBlockedChatPeerComment";
 
 function parseObject(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -23,6 +25,12 @@ function uniqueIds(value: unknown): string[] {
     seen.add(candidate);
     return [candidate];
   });
+}
+
+export function isParkedBlockedChatPeerCommentPayload(payloadValue: unknown): boolean {
+  const payload = parseObject(payloadValue);
+  const wait = parseObject(payload.executionWait);
+  return wait.reason === "issue_blocked" && wait[PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY] === true;
 }
 
 export function queuedCommentIdsFromWakePayload(payloadValue: unknown): string[] {
