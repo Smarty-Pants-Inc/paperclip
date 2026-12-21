@@ -23,6 +23,7 @@ export const chatCompletionDeliveries = pgTable("chat_completion_deliveries", {
   statusVersion: integer("status_version").notNull(),
   status: text("status").$type<"pending" | "queued" | "delivered" | "superseded" | "exhausted">().notNull().default("pending"),
   attempts: integer("attempts").notNull().default(0),
+  cancelRequeues: integer("cancel_requeues").notNull().default(0),
   nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
   targetRunId: uuid("target_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
   responseCommentId: uuid("response_comment_id").references(() => issueComments.id, { onDelete: "set null" }),
