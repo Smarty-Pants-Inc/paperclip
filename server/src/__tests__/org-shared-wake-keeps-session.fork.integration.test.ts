@@ -1,11 +1,12 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
-import { createDb, agents, agentTaskSessions, authUsers, companies, companyMemberships, heartbeatRuns, issues } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { createDb, agents, agentTaskSessions, authUsers, channels, companies, companyMemberships, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
@@ -60,7 +61,7 @@ async function preparationFor(fixture: Fixture, input: {
   taskSession: unknown; runState: ReturnType<typeof createHeartbeatRunState>;
 }) {
   const { agentId, issueId } = fixture;
-  const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+  const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, fixture.companyId), eq(agents.id, agentId)));
   const codec = getAdapterSessionCodec("paperclip_runner");
   const taskSession = input.taskSession as { sessionParamsJson?: Record<string, unknown> | null } | null;
   return {
@@ -94,7 +95,7 @@ async function preparationFor(fixture: Fixture, input: {
 }
 
 /** Run 1: an automation run of A that starts a conversation and publishes its prepared session row. */
-async function publishFirstAutomationRun(fixture: Fixture, runtime: Runtime, binding: Record<string, unknown>, runState: ReturnType<typeof createHeartbeatRunState>) {
+async function publishFirstAutomationRun(fixture: Fixture, runtime: Runtime, binding: Record<string, unknown>, runState: ReturnType<typeof createHeartbeatRunState>, view?: "full") {
   const { companyId, agentId, issueId, alice } = fixture;
   const runId = randomUUID(), sessionId = randomUUID(), now = new Date();
   const contextSnapshot = { issueId, wakeReason: "routine_execution" };
@@ -108,9 +109,10 @@ async function publishFirstAutomationRun(fixture: Fixture, runtime: Runtime, bin
   const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot });
   await recordRunPromptSources(db, { companyId, runId, context: { paperclipWake: wake } });
   // A normal automation turn refreshes its own task context through the Runner's active-task tool.
-  await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
-  await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId })
-    .execute({ tool: "get_task_context", callId: randomUUID(), arguments: {} });
+  await db.update(issues).set({ executionRunId: runId }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+  const result = await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId })
+    .execute({ tool: "get_task_context", callId: randomUUID(), arguments: view ? { view } : {} });
+  if (!view) expect(result).toMatchObject({ activeTask: { id: issueId } });
   const prepared = await prepareHeartbeatSession(db, await preparationFor(fixture, {
     runId, createdAt: new Date(now.getTime() - 60_000), responsibleUserId: alice, runtime, binding, taskSession: null, runState,
   }) as never);
@@ -129,8 +131,8 @@ async function publishFirstAutomationRun(fixture: Fixture, runtime: Runtime, bin
   }).returning();
   await db.update(heartbeatRuns).set({
     status: "succeeded", finishedAt: new Date(now.getTime() - 10_000),
-  }).where(eq(heartbeatRuns.id, runId));
-  return { runId, sessionId, saved: saved! };
+  }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+  return { runId, sessionId, saved: saved!, record, result };
 }
 
 async function prepareSecondOnDemandRun(fixture: Fixture, input: {
@@ -176,7 +178,46 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
     }, `personal-${fixture.companyId}`);
     return { provider: "anthropic", method: "api_key", mode: "delegated", ...connection } as Record<string, unknown>;
   };
-  beforeAll(() => { fixture = undefined as never; });
+  it.each(["open project and channel", "private channel", "private project", "private task", "private parent", "dashboard", "child", "full"])(
+    "the actual overview determines whether a different member can resume: %s", async scope => {
+      fixture = await companyFixture("scope");
+      const { companyId, agentId, issueId, alice, bob } = fixture;
+      const open = scope === "open project and channel";
+      const settings: Partial<typeof issues.$inferInsert> = { responsibleUserId: alice };
+      if (open || scope === "private channel") {
+        const [channel] = await db.insert(channels).values({ companyId, path: "team-room", visibility: open ? "open" : "private",
+          createdByUserId: alice, createdByAgentId: agentId }).returning();
+        settings.channelId = channel!.id;
+      }
+      if (open || scope === "private project") {
+        const [project] = await db.insert(projects).values({ companyId, name: "Work", visibility: open ? "open" : "private" }).returning();
+        settings.projectId = project!.id;
+      }
+      if (scope === "private task") settings.visibility = "private";
+      if (scope === "private parent") {
+        const [parent] = await db.insert(issues).values({ companyId, title: "Parent", visibility: "private", responsibleUserId: alice }).returning();
+        settings.privacyParentIssueId = parent!.id;
+      }
+      if (scope === "dashboard") { settings.originKind = "responsibility_dashboard"; settings.originId = alice; }
+      if (scope === "child") await db.insert(issues).values({ companyId, parentId: issueId, title: "Child" });
+      await db.update(issues).set(settings).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+      if (!open && scope !== "full" && scope !== "child") {
+        const visible = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId),
+          await issueReadSqlCondition(db, { type: "board", userId: bob })));
+        expect(visible).toHaveLength(0);
+      }
+      const binding = await shared();
+      const a = await prepareRuntime(fixture, alice, binding);
+      runtimes.push(a);
+      const b = await prepareRuntime(fixture, bob, binding);
+      runtimes.push(b);
+      const first = await publishFirstAutomationRun(fixture, a, binding, runState(), scope === "full" ? "full" : undefined);
+      if (settings.channelId) expect(first.result).toMatchObject({ activeTask: { channelPath: "team-room" } });
+      const second = await prepareSecondOnDemandRun(fixture, { responsibleUserId: bob, runtime: b, binding, taskSession: first.saved, runState: runState() });
+      expect({ marked: first.record.personScopedReads, resumes: second.taskResumeSessionId === first.sessionId })
+        .toEqual({ marked: !open, resumes: open });
+    }, 60_000);
+
   afterEach(async () => { for (const runtime of runtimes.splice(0)) await runtime.cleanup(); });
 
   it("RED: user A's automation run, then user B's on-demand wake keeps the conversation on an organization grant", async () => {
