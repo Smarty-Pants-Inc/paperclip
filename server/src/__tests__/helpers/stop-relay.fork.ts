@@ -59,7 +59,7 @@ export async function acknowledgeBlockedNotice(db: Db, companyId: string, issueI
   const { id: runId, agentId, wakeupRequestId } = turns[0]!;
   await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
   await db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: new Date() }).where(eq(agentWakeupRequests.id, wakeupRequestId!));
-  if (path === "checkout") {
+  if (path === "checkout" || path.startsWith("PATCH")) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -68,7 +68,14 @@ export async function acknowledgeBlockedNotice(db: Db, companyId: string, issueI
     });
     app.use("/api", issueRoutes(db, {} as never));
     app.use(errorHandler);
-    await request(app).post(`/api/issues/${issueId}/checkout`).send({ agentId, expectedStatuses: ["blocked"] }).expect(409);
+    if (path === "checkout") {
+      await request(app).post(`/api/issues/${issueId}/checkout`).send({ agentId, expectedStatuses: ["blocked"] }).expect(409);
+    } else {
+      const patch = path === "PATCH status" ? { status: "in_progress" }
+        : { unblockDescriptor: { owner: { agentId }, action: "Replace the instruction" } };
+      const response = await request(app).patch(`/api/issues/${issueId}`).send(patch);
+      expect(response.status, response.body.error).toBe(409);
+    }
   } else {
     const contractId = randomUUID(), sessionId = randomUUID();
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 2,
