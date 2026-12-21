@@ -1253,10 +1253,10 @@ function resolveBlockingIssue(
 
 /**
  * Raw audience inputs a single source branch already has in hand. The resolver
- * reads these plus the per-issue context; it deliberately has no field for
- * `responsibleUserId`, the routine creator, a connected account, the agent
- * owner, or a manual routine starter, so it is structurally impossible to route
- * a card by any of them (PAP-749 plan §1, Rule 2).
+ * reads these plus the per-issue context (which carries the task's responsible
+ * person); it deliberately has no field for the routine creator, a connected
+ * account, the agent owner, or a manual routine starter, so it is structurally
+ * impossible to route a card by any of them (PAP-749 plan §1, Rule 2).
  */
 export const MAX_INSTIGATOR_CHAIN_DEPTH = 50;
 
@@ -1362,6 +1362,7 @@ export async function resolveIssueAudienceContextMap(
   const chain = new Map<string, ChainNode>();
   const starterContext = new Map<string, {
     conversationUserId: string | null;
+    responsibleUserId: string | null;
     assigneeUserId: string | null;
     issueStatus: string;
     projectOwnerUserId: string | null;
@@ -1402,6 +1403,15 @@ export async function resolveIssueAudienceContextMap(
           parentId: issues.parentId,
           status: issues.status,
           conversationUserId: issues.conversationUserId,
+          responsibleUserId: sql<string | null>`case when ${issues.responsibleUserId} is distinct from (
+            select c.default_responsible_user_id from ${companies} c where c.id = ${companyId}
+          ) and exists (
+            select 1 from ${companyMemberships} cm
+            where cm.company_id = ${companyId}
+              and cm.principal_type = 'user'
+              and cm.principal_id = ${issues.responsibleUserId}
+              and cm.status = 'active'
+          ) then ${issues.responsibleUserId} else null end`,
           assigneeUserId: issues.assigneeUserId,
           createdByUserId: issues.createdByUserId,
           humanCreated: human0,
@@ -1441,6 +1451,7 @@ export async function resolveIssueAudienceContextMap(
       applyChainRow(row.id, row.parentId, row.createdByUserId, row.humanCreated);
       starterContext.set(row.id, {
         conversationUserId: row.conversationUserId,
+        responsibleUserId: row.responsibleUserId,
         assigneeUserId: row.assigneeUserId,
         issueStatus: row.status,
         projectOwnerUserId: row.projectOwnerUserId,
@@ -1495,6 +1506,7 @@ export async function resolveIssueAudienceContextMap(
     const context = starterContext.get(start);
     result.set(start, {
       conversationUserId: context?.conversationUserId ?? null,
+      responsibleUserId: context?.responsibleUserId ?? null,
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
       issueStatus: context?.issueStatus ?? null,

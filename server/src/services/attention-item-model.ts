@@ -45,6 +45,12 @@ export type AttentionAudienceInput = {
 
 export type IssueAudienceContext = {
   conversationUserId: string | null;
+  /**
+   * The task's responsible person while an active member, unless that person is
+   * the company's default responsible user (the fallback when no person stands
+   * behind the work).
+   */
+  responsibleUserId?: string | null;
   assigneeUserId: string | null;
   instigatorUserId: string | null;
   issueStatus?: string | null;
@@ -439,6 +445,9 @@ export function resolveAttentionAudience(
   if (input.ownerUserId) return { kind: "user", userId: input.ownerUserId, reason: "assignee" };
   if (ctx?.conversationUserId) return { kind: "user", userId: ctx.conversationUserId, reason: "conversation" };
   if (input.reviewParticipantUserId) return { kind: "user", userId: input.reviewParticipantUserId, reason: "reviewer" };
+  // A card nobody names goes to the person the task answers to, not to whoever
+  // owns decisions for the company.
+  if (ctx?.responsibleUserId) return { kind: "user", userId: ctx.responsibleUserId, reason: "responsible" };
   if (ctx?.assigneeUserId) return { kind: "user", userId: ctx.assigneeUserId, reason: "assignee" };
   if (ctx?.instigatorUserId) return { kind: "user", userId: ctx.instigatorUserId, reason: "instigator" };
   const escalation = escalationOwnerAudience(ctx, companyConfig);

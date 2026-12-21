@@ -255,10 +255,11 @@ export interface AttentionResolverAudience {
  * Where a card *shows* (PAP-749 plan §1, Rule 2) — distinct from
  * {@link AttentionResolverAudience}, which says who may *act*. The server
  * computes this once per item from participation facts (an explicit addressee,
- * the chat user, the review participant or human assignee, or the instigator
- * who created the originating human work) and never from `responsibleUserId`,
- * the routine creator, a connected account, the agent owner, or a manual
- * routine starter. `kind` drives the three-view switch: `user` belongs in that
+ * the chat user, the review participant, the task's responsible person (unless
+ * that is the company's default responsible user), the human assignee, or the
+ * instigator who created the originating human work) and never from the
+ * routine creator, a connected account, the agent owner, or a manual routine
+ * starter. `kind` drives the three-view switch: `user` belongs in that
  * user's "For you" list, `pool` belongs in the claimable "Unassigned" pool, and
  * `company` belongs in the operator "Company" view. Audience governs placement
  * only; the resolver policy still gates every action.
@@ -270,6 +271,8 @@ export type AttentionAudienceReason =
   | "conversation"
   | "reviewer"
   | "assignee"
+  /** The task's responsible person, when no one is named on the card. */
+  | "responsible"
   | "instigator"
   | "requester"
   /** The company's default decision owner (task 1d-lite). */
