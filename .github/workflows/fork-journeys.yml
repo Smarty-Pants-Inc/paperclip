@@ -6,7 +6,8 @@ name: Fork journeys
 # same pull-request events as pr.yml's CI job and on every merge group. Fix-line CI runs them on push.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+    # No label events: a label change must not start a run that cancels the journeys in flight.
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group: null
   workflow_dispatch:
 
@@ -18,21 +19,36 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: fork journeys plan
+    runs-on: ubuntu-slim
+    timeout-minutes: 2
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+    steps:
+      - name: Decide whether the journeys are due
+        id: due
+        # Due on every merge group and dispatch; on a pull request, under pr.yml's CI-job condition (kept verbatim):
+        # marked ready for review, or a ci-base/ci-tip baseline draft. Label events do not start this workflow.
+        env:
+          DUE: >-
+            ${{ github.event_name != 'pull_request' || (
+            !startsWith(github.head_ref, 'mergify/merge-queue/') &&
+            (((startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
+            startsWith(github.event.pull_request.head.ref, 'ci-tip/')) &&
+            ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+            (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
+            github.event.label.name == 'upstream-merge')) ||
+            (!github.event.pull_request.draft &&
+            (github.event.action == 'ready_for_review' ||
+            (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
+            ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == 'upstream-merge'))))) }}
+        run: echo "due=$DUE" >> "$GITHUB_OUTPUT"
+
   journeys:
     name: fork journeys (${{ matrix.label }})
-    # The same condition as pr.yml's CI job, so a pull request runs these when review marks it ready.
-    if: >-
-      github.event_name != 'pull_request' || (
-      !startsWith(github.head_ref, 'mergify/merge-queue/') &&
-        (((startsWith(github.event.pull_request.head.ref, 'ci-base/') ||
-        startsWith(github.event.pull_request.head.ref, 'ci-tip/')) &&
-        ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
-        (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
-        github.event.label.name == 'upstream-merge')) ||
-        (!github.event.pull_request.draft &&
-        (github.event.action == 'ready_for_review' ||
-        (github.event.action == 'labeled' && (github.event.label.name == 'profile-ci' || github.event.label.name == 'full-ci')) ||
-        ((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name == 'upstream-merge')))))
+    needs: [plan]
+    if: ${{ needs.plan.outputs.due == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -166,17 +182,17 @@ jobs:
 
   fork-journeys:
     name: fork journeys
-    if: ${{ always() }}
-    needs: [journeys]
+    # Runs only when the journeys are due, and then passes only when every journey job passed. When they are not due
+    # (a draft, or a push the back-to-draft rule sends back for review) it is skipped like pr.yml's CI job, and a skipped
+    # check is not a success for the merge rules.
+    needs: [plan, journeys]
+    if: ${{ always() && needs.plan.outputs.due == 'true' }}
     runs-on: ubuntu-slim
     timeout-minutes: 2
     steps:
-      # Passes only when every journey job passed. 'skipped' passes only on a pull request whose CI is not due yet
-      # (the same rule as pr.yml's CI job); a failed or cancelled shard fails this job.
       - name: Every journey job passed
         env:
           RESULT: ${{ needs.journeys.result }}
-          EVENT: ${{ github.event_name }}
         run: |
-          echo "journeys: $RESULT ($EVENT)"
-          [[ "$RESULT" == "success" || ( "$RESULT" == "skipped" && "$EVENT" == "pull_request" ) ]]
+          echo "journeys: $RESULT"
+          [[ "$RESULT" == "success" ]]
