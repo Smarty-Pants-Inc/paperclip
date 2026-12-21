@@ -93,6 +93,9 @@ async function main() {
   let env = { ...process.env };
   const anonymousLauncher = ${anonymousLauncher ? 'true' : 'false'};
   let brokerAnonymous = false;
+  // True while the task's broker file is there with no usable broker: its GitHub
+  // session failed (a bridge that did not start, or a transport not yet checked).
+  let brokerWithheld = false;
 ${options.brokerFile ? String.raw`
   delete env.PAPERCLIP_API_URL;
   delete env.PAPERCLIP_API_KEY;
@@ -105,15 +108,17 @@ ${options.brokerFile ? String.raw`
     let broker;
     try { broker = JSON.parse(fs.readFileSync(path.join(directory, 'broker.json'), 'utf8')); }
     catch (error) {
-      if (error && error.code === 'ENOENT') { brokerAnonymous = false; return 'absent'; }
+      if (error && error.code === 'ENOENT') { brokerAnonymous = false; brokerWithheld = false; return 'absent'; }
       return 'unreadable';
     }
     // A failed replacement bridge publishes empty values without anonymous: true.
     if (!broker || typeof broker.url !== 'string' || typeof broker.token !== 'string' || !broker.url || !broker.token) {
       brokerAnonymous = Boolean(broker && broker.anonymous === true);
+      brokerWithheld = !brokerAnonymous;
       return 'absent';
     }
     brokerAnonymous = false;
+    brokerWithheld = false;
     env.PAPERCLIP_GITHUB_BROKER_URL = broker.url;
     env.PAPERCLIP_GITHUB_BROKER_TOKEN = broker.token;
     return 'present';
@@ -605,7 +610,10 @@ ${options.brokerFile ? String.raw`
         }
       }
       }
-    } else if (askBroker) { diagnostic('capability_missing'); }
+    } else if (askBroker) {
+      diagnostic('capability_missing');
+      if (brokerWithheld) brokerFault = 'capability_missing: the GitHub session has no working broker';
+    }
     } catch { brokerFault = 'broker_transport_unavailable'; diagnostic(brokerFault); }
   }
   // A command that writes commits would take the fallback author in silence
