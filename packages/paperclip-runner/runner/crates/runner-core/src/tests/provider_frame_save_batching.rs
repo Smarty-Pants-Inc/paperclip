@@ -617,6 +617,7 @@ fn a_recovered_backend_stores_large_tool_results_beside_its_state_and_replays_th
     state.config.model = None;
     state.tool_bridge = bridge;
     CodexCommandExecutor::new(&directory)
+        // Fork design difference (Ruling C, signed)
         .persist_state(&mut state)
         .unwrap();
 
@@ -671,6 +672,7 @@ fn a_recovered_backend_stores_large_tool_results_beside_its_state_and_replays_th
         .unwrap();
     assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
     recovered.save_state().unwrap();
+    // Fork design difference (Ruling C, signed)
     assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
     let _ = fs::remove_dir_all(&directory);
 }
