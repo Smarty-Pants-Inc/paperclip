@@ -483,7 +483,8 @@ function SortableQueuedMessage({
       ) : null}
 
       {/* A starting run's first turn takes these messages: they join this turn, they are not queued behind it. */}
-      {!stopPending && queue.executionWait?.reason === "first_turn_pending" ? <span className="px-1 text-xs text-muted-foreground">Joins this turn when the agent starts</span> : stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : entry.steeringPending ? (
+      {entry.heldForLaterWake ? <span className="px-1 text-xs text-muted-foreground">Waiting</span> :
+        !stopPending && queue.executionWait?.reason === "first_turn_pending" ? <span className="px-1 text-xs text-muted-foreground">Joins this turn when the agent starts</span> : stopPending || waitingForRun ? <span className="px-1 text-xs text-muted-foreground">Queued</span> : queue.executionWait ? <span className="px-1 text-xs text-muted-foreground">Held</span> : entry.steeringPending ? (
         <span className="px-1 text-xs text-muted-foreground">Steer pending</span>
       ) : entry.automaticHold ? (
         // Not sent into the live reply: it waits for its own next run. The person can still Steer the held message
@@ -691,7 +692,7 @@ function TaskChatQueuedMessageQueue({
   }, [queue.entries, queue.revision]);
 
   const ids = useMemo(
-    () => entries.map((entry) => entry.comment.id),
+    () => entries.filter(entry => !entry.heldForLaterWake).map(entry => entry.comment.id),
     [entries],
   );
 
@@ -761,7 +762,7 @@ function TaskChatQueuedMessageQueue({
     )
       return;
     const next = reorderQueuedMessageEntries(
-      entries,
+      entries.filter(entry => !entry.heldForLaterWake),
       String(active.id),
       String(over.id),
     );
@@ -769,7 +770,7 @@ function TaskChatQueuedMessageQueue({
     const orderedIds = next.map((entry) => entry.comment.id);
     const activeCommentId = String(active.id);
     const to = next.findIndex((entry) => entry.comment.id === activeCommentId);
-    setEntries(next);
+    setEntries([...next, ...entries.filter(entry => entry.heldForLaterWake)]);
     setReordering(true);
     setVisibleError(null);
     setAnnouncement(
@@ -778,7 +779,7 @@ function TaskChatQueuedMessageQueue({
     try {
       const visibleIds = new Set(orderedIds);
       let position = 0;
-      await onReorder(queue.entries.map(entry => visibleIds.has(entry.comment.id)
+      await onReorder(queue.entries.filter(entry => !entry.heldForLaterWake).map(entry => visibleIds.has(entry.comment.id)
         ? orderedIds[position++]! : entry.comment.id), queue.revision);
     } catch (error) {
       setEntries(
@@ -982,7 +983,7 @@ function TaskChatQueuedMessageQueue({
               pending?.commentId === entry.comment.id ? pending.action : null;
             const busy = Boolean(pending || reordering);
             const queueMutationDisabled = Boolean(
-              !queue.queueId || pending || reordering,
+              !queue.queueId || entry.heldForLaterWake || pending || reordering,
             );
             const sender = resolveQueuedMessageSender({
               entry,
