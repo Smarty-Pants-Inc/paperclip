@@ -528,9 +528,31 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
   const taskWakes = (issueId: string) => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
     eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).orderBy(asc(agentWakeupRequests.requestedAt));
 
+  realProcessIt("an automatic system Retry with parked input keeps the source actor and fresh policy", async () => {
+    const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true,
+      wake: { actorType: "system", reason: "issue_assigned" } });
+    await db.delete(issueRecoveryActions).where(holdWhere(f.actionId));
+    await parkComment(f);
+    const retry = await requestInterruptedNativeTurnRetry(db, f.runId);
+    expect(retry).toMatchObject({ requested: true });
+    const requestId = (retry as { requestId: string }).requestId;
+    const [requestRow] = await db.select().from(agentWakeupRequests).where(wakeWhere(requestId));
+    expect.soft(requestRow?.requestedByActorId).toBe(commenter);
+    const release = await occupySlot();
+    await heartbeat.resumeTaskRetry(companyId, requestId);
+    await release();
+    await drain();
+    const next = (await runs(f.issueId)).at(-1)!;
+    expect.soft(next.contextSnapshot?.forceFreshSession).toBe(true);
+    expect(next.status).toBe("succeeded");
+    expect(next.responsibleUserId).toBe(commenter);
+    expect(next.contextSnapshot?.wakeCommentIds).toContain(f.commentId);
+    expect(next.nativeSessionId).not.toBe(f.sessionId);
+  }, 60_000);
+
   realProcessIt.each(["edit", "Pi setup"] as const)("a parked message in an isolated recovery keeps the interrupted actor: %s", async mode => {
-    const board = await openBoard();
     pi = mode === "Pi setup";
+    const board = pi ? null : await openBoard();
     if (pi) await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
       adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" } })
       .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
@@ -548,7 +570,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn",
         piRpcThinkingLevel: "invalid" } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     } else {
-      const browser = await board.boardKey(commenter);
+      const browser = await board!.boardKey(commenter);
       const path = `/api/issues/${f.issueId}/queued-comments`;
       const { body: queue } = await browser.get(path).expect(200);
       expect(queue.entries).toMatchObject([{ comment: { id: f.commentId }, canEdit: true }]);
@@ -578,11 +600,12 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     }
   }, 60_000);
 
-  realProcessIt("a saved batch with two authors is not an owner restart", async () => {
+  realProcessIt.each(["two authors", "a different requester"])("a saved batch with %s is not an owner restart", async shape => {
     const f = await keptConversationTask({ failedAfterTurn: true, realPrior: true });
-    const [other] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user", authorUserId: owner,
-      body: "One more source for the report." }).returning();
-    await parkComment(f, [other!.id, f.commentId]);
+    const [other] = shape === "two authors" ? await db.insert(issueComments).values({ companyId, issueId: f.issueId,
+      authorType: "user", authorUserId: owner, body: "One more source for the report." }).returning() : [];
+    if (other) await parkComment(f, [other.id, f.commentId]);
+    else await parkComment(f, [f.commentId], owner);
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
       .toMatchObject({ kind: "continued", delivery: "saved_input" });
     await deliver();
@@ -594,12 +617,13 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const accepted = await db.select({ id: runIdentityContexts.messageId, user: runIdentityContexts.responsibleUserId,
       cause: runIdentityContexts.cause }).from(runIdentityContexts).where(and(eq(runIdentityContexts.companyId, companyId),
         eq(runIdentityContexts.runId, run.id), eq(runIdentityContexts.status, "accepted"), sql`${runIdentityContexts.messageId} is not null`));
-    expect(accepted).toEqual(expect.arrayContaining([{ id: other!.id, user: owner, cause: "instruction" },
-      { id: f.commentId, user: commenter, cause: "instruction" }]));
+    expect(accepted).toHaveLength(other ? 2 : 1);
+    expect(accepted).toContainEqual({ id: f.commentId, user: commenter, cause: "instruction" });
+    if (other) expect(accepted).toContainEqual({ id: other.id, user: owner, cause: "instruction" });
   }, 60_000);
 
   realProcessIt.each([true, false])("a saved owner message keeps the previous session only at the recorded revision (edited: %s)", async edit => {
-    const board = await openBoard();
+    const board = edit ? await openBoard() : null;
     const f = await keptConversationTask({ failedAfterTurn: true, realPrior: true });
     await db.update(issueComments).set({ authorUserId: owner }).where(and(eq(issueComments.companyId, companyId), eq(issueComments.id, f.commentId)));
     await parkComment(f, [f.commentId], owner);
@@ -608,7 +632,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const release = await occupySlot();
     await deliver();
     await drain();
-    if (edit) {
+    if (board) {
       const browser = await board.boardKey(owner);
       const path = `/api/issues/${f.issueId}/queued-comments`;
       const { body: queue } = await browser.get(path).expect(200);
