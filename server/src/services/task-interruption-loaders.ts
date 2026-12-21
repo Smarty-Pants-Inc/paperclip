@@ -186,6 +186,7 @@ export async function loadLatestInterruptionRuns(
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
     "providerFailure" jsonb,
+    "providerAccountRefusal" jsonb,
     "setupCommandFailure" jsonb,
     "workspaceRestoreFailure" jsonb,
     "workspaceRestoreRecovery" jsonb,
@@ -373,6 +374,8 @@ export async function loadLatestInterruptionRuns(
           'intentAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'intentAuditId'`, 160)},
           'acknowledgementAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'acknowledgementAuditId'`, 160)}),
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
+        -- The typed account refusal that ended the run, beside its first failure: the account repair reads it first.
+        'providerAccountRefusal', ${rjCol("providerAccountRefusal")},
         'setupCommandFailure', coalesce(${rjCol("setupCommandFailure")}, case when ${predNeedsSetup} then "pred_rj"."setupCommandFailure" end),
         'workspaceRestoreFailure', ${rjCol("workspaceRestoreFailure")},
         'workspaceRestoreRecovery', ${rjCol("workspaceRestoreRecovery")},
