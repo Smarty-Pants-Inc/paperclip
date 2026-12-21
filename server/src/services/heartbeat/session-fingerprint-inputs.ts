@@ -1,4 +1,5 @@
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
+import { aiRoutingHarness, aiRoutingModel, type AiProviderRouting } from "@paperclipai/shared";
 import { PI_SESSION_THINKING_LEVELS } from "../native-runtime/native-session-resume.js";
 import { isUnchosenPiTaskLevel, PaperclipRunnerProviderProfileError, piRpcThinking, PI_TASK_LEVEL_KEYS } from "../native-runtime/provider-profile.js";
 import {
@@ -149,6 +150,25 @@ function omitKeys(value: Record<string, unknown>, keys: Iterable<string>): Recor
   const result = { ...value };
   for (const key of keys) delete result[key];
   return result;
+}
+
+// The gateway may offer a task model outside its saved hints. List membership
+// is a property of the agent's selection, never of that turn's override.
+export function sessionStableManagedAiRouting(config: Record<string, unknown>, selectedModel: unknown) {
+  const routing = config.managedAiRouting;
+  if (!isRecord(routing) || !Array.isArray(routing.models) || typeof selectedModel !== "string" || !selectedModel) return config;
+  if (routing.models.length > 0) {
+    const harness = aiRoutingHarness("paperclip_runner", config.provider, config.acpxAgent);
+    const listed = routing.models.some((entry) =>
+      isRecord(entry) && typeof entry.id === "string"
+        && aiRoutingModel(routing as unknown as AiProviderRouting, harness, entry.id) === selectedModel);
+    // A list that no longer offers the selected model is a real configuration change.
+    if (!listed) return config;
+  }
+  // Which other models the connection lists does not change the conversation whose own model
+  // stays available. Keep only the routing fields that affect this session.
+  const { models: _models, ...stableRouting } = routing;
+  return { ...config, managedAiRouting: stableRouting };
 }
 
 export function paperclipRunnerSessionAdapterConfig(config: Record<string, unknown>): Record<string, unknown> {
