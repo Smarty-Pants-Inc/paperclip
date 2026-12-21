@@ -36,7 +36,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { seedCompanyWithBoardAccess } from "./helpers/route-test-harness.js";
-import { acknowledgeBlockedNotice } from "./helpers/stop-relay.fork.js";
+import { acknowledgeBlockedNotice, scheduleNoticeRetry } from "./helpers/stop-relay.fork.js";
+import { claimFirstTurnQueuedInput } from "../services/native-runtime/first-turn-queued-input.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -303,7 +304,7 @@ describePostgres("low-trust child stop relay on every path", () => {
   async function expectOneRelay(
     fixture: RelayFixture,
     status: "blocked" | "cancelled",
-    dependent = false,
+    format: "dependency" | "child" | "linked" = "runId" in fixture ? "child" : "linked",
   ) {
     const state = await parentRelayState(
       fixture.parentId,
@@ -316,8 +317,9 @@ describePostgres("low-trust child stop relay on every path", () => {
     ).toHaveLength(1);
     const relay = state.comments[0]!;
     expect(relay.authorType).toBe("system");
-    if (dependent) {
-      expect(relay.body).toBe("A prerequisite needs attention. Check this task's dependencies.");
+    if (format !== "linked") {
+      expect(relay.body).toBe(format === "dependency" ? "A prerequisite needs attention. Check this task's dependencies."
+        : "A child task needs attention. Check this task's children.");
       expect(relay.clientRequestId).toMatch(/^dependency-stop:[0-9a-f]{64}$/);
       const visible = JSON.stringify([relay, state.activities, state.wakes]);
       for (const field of [fixture.childId, fixture.childIdentifier, fixture.childAgentId, "childStatus"]) expect(visible).not.toContain(field);
@@ -337,8 +339,8 @@ describePostgres("low-trust child stop relay on every path", () => {
       }),
     });
     expect(state.activities, "parent child_stop_relay activities").toHaveLength(1);
-    expect(state.activities[0]!.details).toMatchObject(dependent ? {
-      source: "dependency_stop_relay", commentId: relay.id,
+    expect(state.activities[0]!.details).toMatchObject(format !== "linked" ? {
+      source: format === "dependency" ? "dependency_stop_relay" : "child_stop_relay", commentId: relay.id,
     } : {
       source: "child_stop_relay",
       commentId: relay.id,
@@ -414,7 +416,7 @@ describePostgres("low-trust child stop relay on every path", () => {
     else await request(routeApp(f.boardActor)).patch(`/api/issues/${f.childId}`).send({
       status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect the contained child" },
     }).expect(200);
-    await expectOneRelay(f, "blocked");
+    await expectOneRelay(f, "blocked", path === "native" ? "child" : "linked");
   });
 
   it("does not dispatch an unrelated system comment as a child stop", async () => {
@@ -502,7 +504,8 @@ describePostgres("low-trust child stop relay on every path", () => {
     const f = await seedRelayFixture();
     const app = routeApp(f.boardActor);
     const task = `/api/issues/${f.parentId}`;
-    await db.update(issues).set({ status: "todo", monitorNextCheckAt: new Date(Date.now() + 3_600_000) })
+    await db.update(issues).set({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the request" },
+      monitorNextCheckAt: new Date(Date.now() + 3_600_000) })
       .where(eq(issues.id, f.parentId));
     await request(app).patch(`/api/issues/${f.childId}`).send({
       status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect" },
@@ -543,7 +546,8 @@ describePostgres("low-trust child stop relay on every path", () => {
 
   it("checks out ordinary work even when its context names a real stop intent for the same parent", async () => {
     const f = await seedRelayFixture();
-    await db.update(issues).set({ status: "todo", monitorNextCheckAt: new Date(Date.now() + 3_600_000) })
+    await db.update(issues).set({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for ordinary work" },
+      monitorNextCheckAt: new Date(Date.now() + 3_600_000) })
       .where(eq(issues.id, f.parentId));
     await request(routeApp(f.boardActor)).patch(`/api/issues/${f.childId}`).send({
       status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect" },
@@ -566,6 +570,83 @@ describePostgres("low-trust child stop relay on every path", () => {
     expect(turn!.wakeupRequestId).not.toBe(intent!.id);
     expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.parentId)))
       .toEqual([{ status: "in_progress" }]);
+  });
+
+  it.each(["native", "recovery"])("keeps a %s child made private after the stop out of the thread and first delivery", async path => {
+    const f = await seedRelayFixture({ nativeRun: path === "native" });
+    await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 3_600_000) }).where(eq(issues.id, f.parentId));
+    if (path === "native") await commitNativeStatus(f as NativeRelayFixture, "blocked");
+    else {
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.childId));
+      await recoveryService(db, { enqueueWakeup: heartbeatService(db).wakeup }).escalateStrandedRecoveryIssueInPlace({
+        issue: issue!, previousStatus: "in_progress", latestRun: null,
+      });
+    }
+    await db.update(issues).set({ visibility: "private", privacyRootIssueId: f.childId }).where(eq(issues.id, f.childId));
+    const app = routeApp(f.boardActor);
+    await request(app).get(`/api/issues/${f.childId}`).expect(404);
+    const page = await request(app).get(`/api/issues/${f.parentId}/comments`).expect(200);
+    await dispatch(f);
+    const { comments, activities, wakes } = await parentRelayState(f.parentId, f.parentAgentId, f.childId);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId));
+    expect(runs.map(r => r.contextSnapshot?.wakeCommentId)).toEqual([comments[0]!.id]);
+    const visible = JSON.stringify([page.body, comments, activities, wakes, runs]);
+    for (const field of [f.childId, f.childIdentifier, f.childAgentId, "childStatus", "Contained child task"]) expect(visible.includes(field), field).toBe(false);
+    expect(comments).toMatchObject([{ body: "A child task needs attention. Check this task's children." }]);
+  });
+
+  it("checks out a notice when a late user request is present only in the sealed first turn", async () => {
+    const f = await seedRelayFixture({ nativeRun: true }) as NativeRelayFixture;
+    const { companyId, parentId: issueId, parentAgentId: agentId } = f;
+    const userId = f.boardActor.userId!;
+    await db.update(issues).set({ status: "blocked", responsibleUserId: userId,
+      unblockDescriptor: { owner: "board", action: "Wait for input" } }).where(eq(issues.id, issueId));
+    await commitNativeStatus(f, "blocked");
+    const worker = heartbeatService(db);
+    closeProcessRunAdmission();
+    try {
+      await worker.dispatchPendingNativeStatusWakeups({ companyId });
+      const [turn] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+      const runId = turn!.id;
+      await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId,
+        responsibleUserId: userId, startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: new Date() }).where(eq(agentWakeupRequests.id, turn!.wakeupRequestId!));
+      const person = await issueService(db).addComment(issueId, "Go ahead now", { userId });
+      await worker.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: userId, allowRunCoalescing: false,
+        payload: { issueId, commentId: person.id, mutation: "comment" } });
+      expect(await claimFirstTurnQueuedInput(db, { companyId, issueId, agentId, runId })).toContain(person.id);
+      const [sealed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(sealed!.contextSnapshot).toMatchObject({ wakeCommentIds: [turn!.contextSnapshot!.wakeCommentId],
+        firstTurnQueuedInput: { runId, commentIds: [person.id] } });
+      expect(await issueService(db).checkout(issueId, agentId, ["blocked"], runId)).toMatchObject({ status: "in_progress" });
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  });
+
+  it.each(["native", "recovery"])("a %s notice still protects a manual block across a workspace wait", async path => {
+    const f = await seedRelayFixture({ nativeRun: path === "native" });
+    const unblockDescriptor = { owner: "board", action: "Wait for signature" };
+    await request(routeApp(f.boardActor)).patch(`/api/issues/${f.parentId}`).send({ status: "blocked", unblockDescriptor }).expect(200);
+    if (path === "native") await commitNativeStatus(f as NativeRelayFixture, "blocked");
+    else {
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.childId));
+      await recoveryService(db, { enqueueWakeup: heartbeatService(db).wakeup }).escalateStrandedRecoveryIssueInPlace({
+        issue: issue!, previousStatus: "in_progress", latestRun: null,
+      });
+    }
+    closeProcessRunAdmission();
+    try {
+      await heartbeatService(db).dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+      await scheduleNoticeRetry(db, f.companyId, f.parentId, "workspace_busy");
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+    await dispatch(f);
+    const turns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId));
+    expect(await db.select().from(issues).where(eq(issues.id, f.parentId))).toMatchObject([{ status: "blocked", unblockDescriptor }]);
+    expect(turns.map(t => t.status).sort()).toEqual(["cancelled", "succeeded"]);
   });
 
   it.each(["native", "recovery"])("keeps a private %s stop out of a wider parent thread without an eligible recipient", async path => {
@@ -592,7 +673,7 @@ describePostgres("low-trust child stop relay on every path", () => {
     await commitNativeStatus(f, "blocked");
     const state = await parentRelayState(f.parentId, f.parentAgentId, f.childId);
     expect(state.wakes).toEqual([]);
-    if (visibility === "open") expect(state.comments).toMatchObject([{ body: expect.stringContaining(f.childIdentifier) }]);
+    if (visibility === "open") expect(state.comments).toMatchObject([{ body: "A child task needs attention. Check this task's children." }]);
     else expect([state.comments.length, state.activities.length]).toEqual([0, 0]);
   });
 
@@ -645,7 +726,7 @@ describePostgres("low-trust child stop relay on every path", () => {
         issue: child!, previousStatus: "in_progress", latestRun: null,
       });
     }
-    const { comments } = await expectOneRelay(f, "blocked");
+    const { comments } = await expectOneRelay(f, "blocked", path === "route" ? "linked" : "child");
     await dispatch(f);
     const after = await read();
     expect(after).toMatchObject({ status: "blocked", statusVersion: before.statusVersion,
@@ -680,7 +761,8 @@ describePostgres("low-trust child stop relay on every path", () => {
         }),
       }).expect(200);
     }
-    const { comments } = await expectOneRelay(f, cancelled ? "cancelled" : "blocked", dependent);
+    const { comments } = await expectOneRelay(f, cancelled ? "cancelled" : "blocked",
+      dependent ? "dependency" : path === "native" || path === "recovery" ? "child" : "linked");
     await dispatch(f);
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId));
     const deliveries = runs.filter(r => r.contextSnapshot?.wakeCommentId === comments[0]!.id);
@@ -736,7 +818,7 @@ describePostgres("low-trust child stop relay on every path", () => {
       .from(issues)
       .where(eq(issues.id, fixture.childId));
     expect(after?.status).toBe("blocked");
-    await expectOneRelay(fixture, "blocked");
+    await expectOneRelay(fixture, "blocked", "child");
   }, 60_000);
 
   it("RED: a second native block of the same child writes no second relay (the key dedupes)", async () => {
