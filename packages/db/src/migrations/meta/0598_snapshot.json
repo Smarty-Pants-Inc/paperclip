@@ -1,5 +1,5 @@
 {
-  "id": "3c1a0937-a0d3-4a21-af12-b9418d0721df",
+  "id": "d2beb6af-cd95-4fb8-9fc6-9ea93c7b32e0",
   "prevId": "b5f96528-7442-4245-b83b-6788b0d6e4a5",
   "version": "7",
   "dialect": "postgresql",
@@ -60792,6 +60792,70 @@
           "type": "integer",
           "primaryKey": false,
           "notNull": false
+        },
+        "confirm_count": {
+          "name": "confirm_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "last_confirmed_at": {
+          "name": "last_confirmed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "peer_refusal_count": {
+          "name": "peer_refusal_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "peer_refusal_generation": {
+          "name": "peer_refusal_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "inbound_refusal_count": {
+          "name": "inbound_refusal_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "last_inbound_refusal_at": {
+          "name": "last_inbound_refusal_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_inbound_refusal_reason": {
+          "name": "last_inbound_refusal_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_inbound_refusal_generation": {
+          "name": "last_inbound_refusal_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_inbound_refusal_peer_generation": {
+          "name": "last_inbound_refusal_peer_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "reissue_needed_count": {
+          "name": "reissue_needed_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
         },
         "thread_issue_id": {
           "name": "thread_issue_id",

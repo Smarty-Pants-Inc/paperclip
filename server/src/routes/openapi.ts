@@ -2499,7 +2499,7 @@ registry.registerPath({
 registry.registerPath({
   method: "get", path: "/api/companies/{companyId}/primary-agent-links", tags: ["primary-agent-links"],
   summary: "List this company's primary agent link halves",
-  description: `${primaryAgentLinkAdminNote} Each half with its state (open, waiting_for_peer, stopped, paused, needs_reissue), its blocks, its stops, its stop generation and whether both generations are confirmed. The label given for the other company is left out. Filter by userId.`,
+  description: `${primaryAgentLinkAdminNote} Each half with its state (open, waiting_for_peer, stopped, paused, needs_reissue), its blocks, its stops, its stop generation and whether both generations are confirmed, and the exchange's own events as counts with their last time and generations (confirmations, refusals by the other half, refusals here, re-issues needed). The label given for the other company is left out. Filter by userId.`,
   request: { params: primaryAgentLinkParams, query: z.object({ userId: z.string().optional() }) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
@@ -2507,7 +2507,7 @@ registry.registerPath({
 registry.registerPath({
   method: "get", path: "/api/companies/{companyId}/primary-agent-links/audit", tags: ["primary-agent-links"],
   summary: "This company's primary agent link audit",
-  description: `${primaryAgentLinkAdminNote} Newest first. Ids, results, reasons and generations only: never message text, a key or a signed statement.`,
+  description: `${primaryAgentLinkAdminNote} Newest first. Acts by people and admins on a half (made, remade, stopped, restarted, re-issued), switch changes and the recorded ends; the exchange's own events are counts on each half instead. Ids, results, reasons and generations only: never message text, a key or a signed statement.`,
   request: { params: primaryAgentLinkParams, query: z.object({ linkId: z.string().optional(), limit: z.string().optional() }) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });

@@ -181,8 +181,13 @@ settlement per link and direction. Link activity is the person's own: it is
 hidden from company feeds, and the company event bus carries only an
 invalidation.
 
-The other server cannot grow the audit on its own. A `hello` that confirms
-generations already confirmed, a `stop` already recorded, and a refusal with the
-same reason and generations as the last one write nothing. A half's audit grows
-only with changes that people, admins and switches make. Every write to a half,
-its audit and its seen statements also matches its company.
+The audit holds acts by people and admins on a half (made, remade, stopped,
+restarted, re-issued), switch changes and the recorded ends. The exchange's own
+events are kept on each half as counts, with their last time and generations:
+confirmations, refusals by the other half, refusals here, and re-issues needed.
+They are in the `exchange` field of the admin's list, and the person sees when
+their link was last confirmed. So the other server cannot grow the audit, and
+neither can switch cycles. A `hello` that confirms generations already confirmed,
+a `stop` already recorded, and a refusal with the same reason and generations as
+the last one change nothing at all. Every write to a half, its audit and its seen
+statements also matches its company.

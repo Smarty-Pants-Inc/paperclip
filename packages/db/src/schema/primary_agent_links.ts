@@ -49,6 +49,21 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   peerGeneration: integer("peer_generation"),
   /** This half's generation when both halves last confirmed their generations in a signed `hello` exchange. */
   confirmedGeneration: integer("confirmed_generation"),
+  /**
+   * The exchange's own events, kept as state on the half and never as audit rows: how many times the two
+   * generations were confirmed, refused by the other half, refused here, or found to need a re-issue, and the
+   * last time and generations of each. The audit holds only acts by people and admins and the recorded ends.
+   */
+  confirmCount: integer("confirm_count").notNull().default(0),
+  lastConfirmedAt: timestamp("last_confirmed_at", { withTimezone: true }),
+  peerRefusalCount: integer("peer_refusal_count").notNull().default(0),
+  peerRefusalGeneration: integer("peer_refusal_generation"),
+  inboundRefusalCount: integer("inbound_refusal_count").notNull().default(0),
+  lastInboundRefusalAt: timestamp("last_inbound_refusal_at", { withTimezone: true }),
+  lastInboundRefusalReason: text("last_inbound_refusal_reason"),
+  lastInboundRefusalGeneration: integer("last_inbound_refusal_generation"),
+  lastInboundRefusalPeerGeneration: integer("last_inbound_refusal_peer_generation"),
+  reissueNeededCount: integer("reissue_needed_count").notNull().default(0),
   threadIssueId: uuid("thread_issue_id").references(() => issues.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

@@ -199,6 +199,11 @@ export interface PrimaryAgentLink {
   peerConfirmedAt: string | null;
   peerRefusal: PrimaryAgentLinkPeerRefusal | null;
   peerRefusalAt: string | null;
+  /**
+   * The exchange's own events on this half, kept as counts with the last time and generations (they write no
+   * audit row): confirmations, refusals by the other half, refusals here, and times a re-issue was needed.
+   */
+  exchange: PrimaryAgentLinkExchangeState;
   /** This half's stop generation, the other half's as it last stated, and whether both are confirmed now. */
   stopGeneration: number;
   peerGeneration: number | null;
@@ -209,6 +214,21 @@ export interface PrimaryAgentLink {
   madeBy: string | null;
   madeAt: string;
   updatedAt: string;
+}
+
+export interface PrimaryAgentLinkExchangeState {
+  confirmations: number;
+  lastConfirmedAt: string | null;
+  peerRefusals: number;
+  lastPeerRefusalAt: string | null;
+  /** This half's generation the other half refused. */
+  lastPeerRefusalGeneration: number | null;
+  refusalsHere: number;
+  lastRefusalHereAt: string | null;
+  lastRefusalHereReason: string | null;
+  /** This half's generation and the other half's stated one when this half last refused it. */
+  lastRefusalHereGenerations: { local: number | null; peer: number | null } | null;
+  reissuesNeeded: number;
 }
 
 /** The person's own view of one of their halves. Nothing about the other company but the label they were given. */
@@ -225,6 +245,8 @@ export interface PrimaryAgentLinkForPerson {
   canStop: boolean;
   threadIssueId: string | null;
   peerConfirmedAt: string | null;
+  /** When both halves last confirmed their generations. */
+  lastConfirmedAt: string | null;
   /**
    * What this person's primary agent here is still running for the link (filled once messages exist; null
    * until then). It never describes the other company's work: only local runs started by a link message.
