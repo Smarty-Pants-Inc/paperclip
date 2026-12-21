@@ -46,7 +46,7 @@ export async function updateAgentInteractionPermissions(db: Db, actor: Authoriza
     for (const key of Object.keys(patch) as Array<keyof typeof patch>) {
       const value = patch[key];
       if (value === null) delete overrides[key];
-      else if (value !== undefined) overrides[key] = value;
+      else if (value !== undefined) (overrides as Record<string, unknown>)[key] = value;
     }
     const permissions = { ...agent.permissions };
     if (Object.keys(overrides).length) permissions.interactions = overrides;

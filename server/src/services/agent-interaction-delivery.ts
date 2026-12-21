@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, lte, or, sql } from "drizzle-orm";
 import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
+import { interactionPermissionRefuses } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionInput } from "./agent-interaction-policy.js";
 import { withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -247,7 +248,7 @@ async function unknownOriginDenial(db: Executor, companyId: string, targetAgentI
     : await db.select({ permissions: agents.permissions }).from(agents)
         .where(and(eq(agents.id, targetAgentId), eq(agents.companyId, companyId)));
   const key = operation === "comment" ? "canReceiveCommentsFromAgents" : "canReceiveAssignmentsFromAgents";
-  return record(record(target?.permissions).interactions)[key] === false
+  return interactionPermissionRefuses(record(record(target?.permissions).interactions)[key], null)
     ? { code: "agent_interaction_provenance_unavailable", operation, targetAgentId, issueId } : null;
 }
 
