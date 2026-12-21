@@ -198,7 +198,7 @@ import { createNativeDeliverableTextObservation } from "./native-deliverable-tex
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
 import { inspectPluginRunnerCheckpointSettlement, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
-import { resolveGitHubOperationCredentials } from "../github-operation-credentials.js";
+import { resolveGitHubOperationCredentials, runHasLiveGitHubGrant } from "../github-operation-credentials.js";
 import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
 import { prepareNativeCredentialWriteback } from "./native-credential-writeback.js";
 import { completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
@@ -14326,7 +14326,9 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       const environment = { ...resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment, input.runnerExecutionTarget) };
       applyObservabilityEnvironment(environment, input.observability);
       if (input.execution.provider.kind === "acpx" && input.observability.kind === "codex") environment.PAPERCLIP_OBSERVABILITY_CODEX_CONFIG = JSON.stringify(input.observability.otelConfig);
-      input = { ...input, runnerEnvironment: environment };
+      input.runnerEnvironment ??= {};
+      for (const key of Object.keys(input.runnerEnvironment)) delete input.runnerEnvironment[key];
+      Object.assign(input.runnerEnvironment, environment);
     }
   }
   const runId = input.execution.binding.runId;
@@ -16938,6 +16940,7 @@ async function executePaperclipNativeSessionAttempt(
           cwd: input.execution.workspace.cwd!,
           env: resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment, input.runnerExecutionTarget),
           resolveCredentials: (binding) => resolveGitHubOperationCredentials(input.db, binding),
+          hasLiveGitHubGrant: (binding, responsibleUserId) => runHasLiveGitHubGrant(input.db, { ...binding, responsibleUserId }),
           onLog: input.onLog,
           launcherKey: nativeGitHubLauncherKey(input.execution),
           time: (step, work) => timeController(step, work),
@@ -16946,7 +16949,9 @@ async function executePaperclipNativeSessionAttempt(
         }));
         executionContext?.assertOpen();
         releaseGitHubRun = githubAccess.activate(input.execution.binding);
-        input = { ...input, runnerEnvironment: { ...input.runnerEnvironment, ...githubAccess.env } };
+        // Preserve the object reference so a test Runner backend observes the environment the real Runner receives.
+        if (input.runnerEnvironment) Object.assign(input.runnerEnvironment, githubAccess.env);
+        else input.runnerEnvironment = { ...githubAccess.env };
       }
       return input.runnerEnvironment;
     };

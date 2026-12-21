@@ -11,6 +11,7 @@ import {
 } from "@paperclipai/adapter-utils/execution-target";
 import { githubBrokerEnvironment } from "@paperclipai/adapter-utils/github-launcher";
 import { gitHubRepositoryHint } from "../git-credentials.js";
+import { subscribeRunIdentityAccepted } from "../github-access-identity-events.js";
 
 type Binding = { companyId: string; agentId: string; issueId: string; runId: string };
 type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
@@ -25,11 +26,13 @@ const launcherOwners = new Map<string, symbol>();
  * The resolver still checks the active run and current identity/grants per operation.
  */
 export async function createNativeGitHubAccess(input: {
-  scope: Omit<Binding, "runId">;
+  scope: Omit<Binding, "runId"> & { runId?: string };
   target: LauncherInput["target"];
   cwd: string;
   env: NodeJS.ProcessEnv;
   resolveCredentials: (binding: Binding & { repository?: string }) => Promise<unknown>;
+  /** Presence check for starting the bridge transport: any live managed grant counts. */
+  hasLiveGitHubGrant?: (binding: Binding, responsibleUserId?: string | null) => Promise<boolean>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   launcherKey?: string;
   /** Times one part of the setup. Diagnostic only: it must return what the work returns. */
@@ -63,6 +66,9 @@ export async function createNativeGitHubAccess(input: {
   let verification: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
+  let unsubscribeIdentityAccepted: (() => void) | undefined;
+  let reconcileTransport: ((responsibleUserId?: string | null) => Promise<void>) | undefined;
+  let lazyTransport: Promise<void> | undefined;
   const stopBridge = async () => {
     bridge?.markOrderlyCompletion?.();
     await bridge?.stop();
@@ -127,9 +133,12 @@ export async function createNativeGitHubAccess(input: {
   const stop = (options: { preserveLaunchers?: boolean } = {}) => stopping ??= (async () => {
     stopped = true;
     active = null;
+    unsubscribeIdentityAccepted?.();
+    unsubscribeIdentityAccepted = undefined;
     server.closeAllConnections();
-    // A deferred check may still own the bridge; let it settle before cleanup.
+    // A deferred check or lazy start may still own the bridge; let it settle before cleanup.
     await verification?.catch(() => undefined);
+    await lazyTransport?.catch(() => undefined);
     const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
     if (removeLaunchers) launcherOwners.delete(launcherDirectory);
     const results = await Promise.allSettled([
@@ -217,7 +226,19 @@ export async function createNativeGitHubAccess(input: {
             binding.issueId !== input.scope.issueId) throw new Error("GitHub session scope mismatch");
         const owner = { ...binding };
         active = owner;
-        return () => { if (active === owner) active = null; };
+        if (input.target?.kind === "remote" && input.hasLiveGitHubGrant) {
+          unsubscribeIdentityAccepted?.();
+          unsubscribeIdentityAccepted = subscribeRunIdentityAccepted(binding.runId, (event) => {
+            void reconcileTransport?.(event.responsibleUserId).catch(() => undefined);
+          });
+          // A reused session may move to a run whose grant appeared since session creation.
+          void reconcileTransport?.().catch(() => undefined);
+        }
+        return () => {
+          if (active === owner) active = null;
+          unsubscribeIdentityAccepted?.();
+          unsubscribeIdentityAccepted = undefined;
+        };
       },
       stop,
     });
@@ -232,6 +253,61 @@ export async function createNativeGitHubAccess(input: {
       await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
     };
 
+    const initialBinding = { ...input.scope, runId: input.scope.runId ?? "" } as Binding;
+    let grantLive = true;
+    if (input.target?.kind === "remote" && input.hasLiveGitHubGrant) {
+      grantLive = await input.hasLiveGitHubGrant(initialBinding).catch(() => true);
+    }
+    if (!grantLive) {
+      // No live grant: keep the host listener and staged launcher isolation, but do not start
+      // the sandbox bridge transport or poll its queue. A credential request or an accepted
+      // steering identity that brings a live grant starts the transport on demand.
+      const emptyBroker = { url: "", token: "" };
+      const staged = await stageLaunchers(emptyBroker);
+      reconcileTransport = async (responsibleUserId) => {
+        if (stopped || bridge) return;
+        if (lazyTransport) return lazyTransport;
+        lazyTransport = (async () => {
+          const binding = active ?? initialBinding;
+          const live = await input.hasLiveGitHubGrant!(binding, responsibleUserId).catch(() => false);
+          if (!live || stopped || bridge) return;
+          let started: Awaited<ReturnType<typeof startTransport>> = null;
+          try {
+            started = await (async () => {
+              const next = await startTransport(duplexRequested);
+              if (next) await checkTransport(next);
+              return next;
+            })();
+          } catch (error) {
+            if (stopped || !duplexRequested || bridge?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") throw error;
+            await stopBridge();
+            started = await (async () => {
+              const next = await startTransport(false);
+              if (next) await checkTransport(next);
+              return next;
+            })();
+          }
+          if (!started || stopped) {
+            await stopBridge();
+            return;
+          }
+          if (!ready) {
+            await stopBridge();
+            return;
+          }
+          await stageLaunchers({
+            url: started.env.PAPERCLIP_API_URL ?? url,
+            token: started.env.PAPERCLIP_API_KEY ?? token,
+          });
+        })().catch(async (error) => {
+          await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
+          await stopBridge().catch(() => undefined);
+          throw error;
+        }).finally(() => { lazyTransport = undefined; });
+        return lazyTransport;
+      };
+      return handle(staged);
+    }
     if (!input.deferTransportCheck) {
       // Awaited check (upstream): probe the bridge in parallel with launcher
       // staging before publishing the endpoint. Promise.allSettled ensures
