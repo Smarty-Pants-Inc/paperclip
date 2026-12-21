@@ -116,9 +116,28 @@ const attemptIds = (prefix: string) => Array.from({ length: GITHUB_REVIEW_SWEEP_
 export const githubReviewSweepDelivery = (deliveryId: string) => deliveryId.startsWith(SWEEP_DELIVERY_PREFIX);
 
 /**
+ * Every wake receipt of a review's delivery has ended and none has a run: the
+ * request can no longer start one. A receipt waits while it is queued, deferred
+ * or claimed; every other status (skipped for any reason, silent or not,
+ * cancelled, failed, completed or coalesced) is an end, and only a run it names
+ * keeps the request going. With no receipt yet, it has not ended.
+ */
+async function receiptEndedWithoutRun(db: DbOrTransaction, endpoint: EndpointRow, deliveryId: string) {
+  const receipts = await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+    .from(chatActions).innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId),
+      eq(agentWakeupRequests.id, chatActions.id)))
+    .where(and(eq(chatActions.companyId, endpoint.companyId), eq(chatActions.endpointId, endpoint.id),
+      eq(chatActions.deliveryId, deliveryId), eq(chatActions.kind, "inbound_wakeup")));
+  return receipts.length > 0 && receipts.every(receipt => !receipt.runId &&
+    !(PENDING_WAKE_STATUSES as readonly string[]).includes(receipt.status));
+}
+
+/**
  * A request still owns its head: it has no assessment, and its review is
  * still to run, running or waited on; or it was made less than the grace
  * period ago and its delivery has not yet made a review nor ended without one.
+ * A review whose delivery's receipts all ended with no run can no longer start
+ * one, so it holds the head only while its task has other work live or waiting.
  */
 async function reviewRequestLive(db: DbOrTransaction, endpoint: EndpointRow,
   request: { payload: Record<string, unknown>; fresh: boolean }) {
@@ -129,7 +148,10 @@ async function reviewRequestLive(db: DbOrTransaction, endpoint: EndpointRow,
   )).orderBy(asc(chatGitHubReviews.createdAt), asc(chatGitHubReviews.id));
   if (reviews.some(review => review.assessment)) return false;
   const latest = reviews.at(-1);
-  if (latest) return !await reviewRunEnded(db, latest) || await taskBusy(db, endpoint.companyId, latest.issueId);
+  if (latest) {
+    if (await receiptEndedWithoutRun(db, endpoint, latest.deliveryId)) return taskBusy(db, endpoint.companyId, latest.issueId);
+    return !await reviewRunEnded(db, latest) || await taskBusy(db, endpoint.companyId, latest.issueId);
+  }
   const [delivery] = await db.select({ state: chatDeliveries.state }).from(chatDeliveries).where(and(
     eq(chatDeliveries.companyId, endpoint.companyId), eq(chatDeliveries.endpointId, endpoint.id),
     sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${deliveryId}`,

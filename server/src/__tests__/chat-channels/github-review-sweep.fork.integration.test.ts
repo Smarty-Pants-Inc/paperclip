@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatGitHubReviews, chatMessageLinks, heartbeatRuns } from "@paperclipai/db";
+import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatGitHubReviews, chatMessageLinks, heartbeatRuns, issues } from "@paperclipai/db";
 import type { ChatChannelService } from "../../services/chat-channels.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { idleChatHistoryChecks } from "../../services/chat-channels/idle-history-proof.js";
+import { DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS, recordDeferredChatWakeDecline } from "../../services/durable-chat-wakeup.js";
 import { type TestDb, FakeChatSdkRuntime, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -88,7 +89,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_sweep")));
     const sweep = (now: number) => f.service.processGitHubReviewSweep(now);
     const deliveries = async () => (await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id))).length;
-    const deliver = async (action: "opened" | "synchronize", value: Pull) => {
+    const deliver = async (action: "opened" | "synchronize" | "reopened", value: Pull) => {
       const response = await f.service.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
         event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret,
         payload: { action, installation: { id: 2468 }, repository: REPOSITORY, sender: { id: 42, login: "octocat" },
@@ -357,6 +358,53 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     // Once the running start's grace has passed with no result, its server stopped too: it no longer holds.
     await f.ageSweepClaims(GRACE_MS);
     expect(await idleHolds(f.endpoint.id)).toEqual([]);
+  });
+
+  describe("a sweep review whose wake ended with no run", () => {
+    it.each([
+      ["its task was cancelled before any run", "task_closed"],
+      ["its wake ran out of retries", "retry_exhausted"],
+    ])("lets a reopened delivery start a new review once %s", async (_name, ending) => {
+      const f = await fixture();
+      const head = ending === "task_closed" ? "8".repeat(40) : "9a".repeat(20);
+      const number = ending === "task_closed" ? 93 : 94;
+      const value = pull(number, head);
+      f.setOpen([value]);
+      const t0 = Date.now();
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 1 });
+      await expect.poll(async () => (await f.reviewsOf(number, head)).length, { timeout: 10_000 }).toBe(1);
+      await f.queuedWake();
+      const [review] = await f.reviewsOf(number, head);
+      // The request's wake is admitted and deferred: it waits for the task.
+      const [receipt] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${review!.issueId}`));
+      await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution" }).where(eq(agentWakeupRequests.id, receipt!.id));
+      const scope = { companyId: f.companyId, issueId: review!.issueId, requestId: receipt!.id };
+      if (ending === "task_closed") {
+        // A person cancels the task before any run, and the deferred wake settles as closed.
+        await db.update(issues).set({ status: "cancelled", cancelledAt: new Date() }).where(eq(issues.id, review!.issueId));
+        expect(await recordDeferredChatWakeDecline(db, scope, { settle: "task_closed" })).toMatchObject({ outcome: "settled", reason: "task_closed" });
+      } else {
+        // The wake cannot resume and its retries run out: it settles with no run, the task still open.
+        for (const _ of DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS) await recordDeferredChatWakeDecline(db, scope, { retry: "resume_failed" });
+        expect(await recordDeferredChatWakeDecline(db, scope, { retry: "resume_failed" }))
+          .toMatchObject({ outcome: "settled", reason: "retry_exhausted:resume_failed" });
+      }
+      const [settled] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt!.id));
+      expect(settled).toMatchObject({ status: "skipped", runId: null });
+
+      // The pull request is reopened: its delivery asks for a review of its own, with its own check.
+      await f.deliver("reopened", value);
+      await expect.poll(async () => (await f.reviewsOf(number, head)).length, { timeout: 10_000 }).toBe(2);
+      expect(await inProgressSkips(f.endpoint.id)).toHaveLength(0);
+      expect((await f.checkActionsOf(head)).map(row => (row.payload.event as { event: string }).event).sort())
+        .toEqual(["reopened", "synchronize"]);
+      // The ended wake stays as it was.
+      expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt!.id)))[0])
+        .toMatchObject({ status: "skipped", runId: null });
+    });
   });
 
   it("does nothing for a head that is already assessed", async () => {
