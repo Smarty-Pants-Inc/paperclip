@@ -202,18 +202,110 @@ describePostgres("blocked issue status transitions with unresolved blockers", ()
     },
   );
 
-  it("lets the assigned agent close a blocked task as done with unresolved blockers", async () => {
+  it("refuses a peer agent cancelling another agent's blocked task with unresolved blockers", async () => {
+    const f = await seedBlockedTask();
+    const peerAgentId = randomUUID();
+    const peerRunId = randomUUID();
+    await db.insert(agents).values({
+      id: peerAgentId,
+      companyId: f.companyId,
+      name: "Peer",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: peerRunId,
+      companyId: f.companyId,
+      agentId: peerAgentId,
+      invocationSource: "manual",
+      status: "running",
+      startedAt: new Date(),
+      contextSnapshot: { issueId: f.blockedIssueId },
+    });
+
+    const res = await request(appFor(agentActor(f.companyId, peerAgentId, peerRunId)))
+      .patch(`/api/issues/${f.blockedIssueId}`)
+      .send({ status: "cancelled" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.blockedIssueId));
+    expect(issue?.status).toBe("blocked");
+    expect(issue?.assigneeAgentId).toBe(f.agentId);
+    const [interaction] = await db
+      .select()
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, f.interactionId));
+    expect(interaction?.status).not.toBe("expired");
+    expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+  });
+
+  it("still refuses an assigned agent closing a blocked task as done while blockers are unresolved", async () => {
     const f = await seedBlockedTask();
     const res = await request(appFor(agentActor(f.companyId, f.agentId, f.runId)))
       .patch(`/api/issues/${f.blockedIssueId}`)
       .send({ status: "done" });
 
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.body).toMatchObject({ id: f.blockedIssueId, status: "done" });
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
 
     const [issue] = await db.select().from(issues).where(eq(issues.id, f.blockedIssueId));
-    expect(issue?.status).toBe("done");
-    expect(issue?.completedAt).not.toBeNull();
+    expect(issue?.status).toBe("blocked");
+    expect(issue?.completedAt).toBeNull();
     expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
+    expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
+  });
+
+  it("refuses an assigned agent's done through a review stage while blockers are unresolved", async () => {
+    const f = await seedBlockedTask();
+    const reviewerAgentId = randomUUID();
+    const stageId = randomUUID();
+    await db.insert(agents).values({
+      id: reviewerAgentId,
+      companyId: f.companyId,
+      name: "Reviewer",
+      role: "qa",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db
+      .update(issues)
+      .set({
+        executionPolicy: {
+          stages: [
+            {
+              id: stageId,
+              type: "review",
+              participants: [{ type: "agent", agentId: reviewerAgentId }],
+            },
+          ],
+        },
+      })
+      .where(eq(issues.id, f.blockedIssueId));
+
+    const res = await request(appFor(agentActor(f.companyId, f.agentId, f.runId)))
+      .patch(`/api/issues/${f.blockedIssueId}`)
+      .send({ status: "done" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(409);
+    expect(res.body.error).toBe("Issue follow-up blocked by unresolved blockers");
+
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.blockedIssueId));
+    expect(issue?.status).toBe("blocked");
+    expect(issue?.assigneeAgentId).toBe(f.agentId);
+    expect(issue?.executionState).toBeNull();
+    expect(issue?.executionPolicy).toMatchObject({
+      stages: [{ id: stageId, type: "review" }],
+    });
+    expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
+    expect(await db.select().from(agentWakeupRequests)).toHaveLength(0);
   });
 });
