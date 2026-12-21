@@ -33,6 +33,7 @@ import { notifyNativeStatusReassessment } from "../services/native-status-reasse
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
 import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-notice-notifications.js";
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
+import { withIssueReopenResumeEvidence } from "../services/issue-reopen-resume-evidence.js";
 import { readInboxMine } from "../services/inbox-mine-read.js";
 import { readPreloadedHeartbeatRunRedactions } from "../services/heartbeat/run-state.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
@@ -23049,12 +23050,24 @@ export function issueRoutes(
         scheduledRetrySupersededByComment =
           shouldResumeInProgressScheduledRetry &&
           issue.status === "in_progress";
-        const reopenedIssue = await svc.update(id, { status: "todo" });
+        const reopensClosedOrUnblockedTask =
+          isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers);
+        const reopenedIssue = reopensClosedOrUnblockedTask && resumeRequested === true
+          ? await withIssueReopenResumeEvidence({
+              issueId: id,
+              reopenedFrom: issue.status,
+              actorType: actor.actorType,
+              actorId: actor.actorId,
+              agentId: actor.agentId,
+              runId: actor.runId,
+              agentApiKeyId: actor.agentApiKeyId,
+            }, () => svc.update(id, { status: "todo" }))
+          : await svc.update(id, { status: "todo" });
         if (!reopenedIssue) {
           res.status(404).json({ error: "Issue not found" });
           return;
         }
-        reopened = isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers);
+        reopened = reopensClosedOrUnblockedTask;
         reopenFromStatus = reopened ? issue.status : null;
         currentIssue = reopenedIssue;
 
