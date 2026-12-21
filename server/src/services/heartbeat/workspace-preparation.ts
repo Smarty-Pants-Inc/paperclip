@@ -2286,21 +2286,8 @@ async function prepareHeartbeatWorkspaceLocked(
       const recoveredFileEntries = (Array.isArray(recorded) ? recorded : [])
         .map(value => parseObject(value))
         .filter(file => file.retired !== true);
-      const recoveredSpanAttributes = {
-        fileCount: recoveredFileEntries.length,
-        bytes: recoveredFileEntries.reduce((total, file) => {
-          const size = typeof file.bytes === "number" && Number.isFinite(file.bytes) && file.bytes >= 0
-            ? file.bytes
-            : typeof file.size === "number" && Number.isFinite(file.size) && file.size >= 0
-              ? file.size
-              : typeof file.provenance === "string"
-                ? Buffer.byteLength(file.provenance, "utf8")
-                : typeof file.path === "string"
-                  ? Buffer.byteLength(file.path, "utf8")
-                  : 0;
-          return total + size;
-        }, 0),
-      };
+      // Only the count: the records carry no file sizes, and the provenance text is not the files.
+      const recoveredSpanAttributes = { fileCount: recoveredFileEntries.length };
       await runPreparationSpan("workspace.recovered_files", async () => {
         // Retired copies were removed from the workspace; they are kept only as records.
         const recoveredFiles = recoveredFileEntries.map(file => {

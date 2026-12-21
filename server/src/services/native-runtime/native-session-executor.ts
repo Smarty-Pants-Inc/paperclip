@@ -2675,6 +2675,37 @@ function providerPackManifestShape(
   return { manifestBytes: Buffer.byteLength(text, "utf8"), fileCount };
 }
 
+/**
+ * A provider pack check as a fixed code. The raw check can come from the
+ * sandbox's own output and can carry manifest keys or artifact names after a
+ * colon, so only its leading code is kept, and only from this closed list.
+ */
+const PROVIDER_PACK_CHECK_CODES = new Set([
+  "acpx_profile", "artifact", "artifact_digest", "candidate_digest", "dist_digest",
+  "installed_manifest_invalid", "link_failed", "manifest_invalid", "manifest_mismatch",
+  "manifest_unreadable", "node_version", "opencode_pin_missing", "opencode_proxy",
+  "opencode_verifier_failed", "opencode_verifier_unavailable", "opencode_version",
+  "pack_verifier_failed", "pack_verifier_unavailable", "package_version", "target",
+  "verifier_timeout", "verify_failed",
+]);
+
+export function closedProviderPackCheck(raw: string | undefined): string {
+  const code = (raw ?? "").split(":", 1)[0] ?? "";
+  return PROVIDER_PACK_CHECK_CODES.has(code) ? code : "unrecognized_check";
+}
+
+/**
+ * The `runner.start` outcome comes from the launch receipt: a launch that
+ * resolved without an identity did not start, whether or not it was dispatched.
+ */
+export function runnerStartOutcome(
+  identity: unknown,
+  launchDispatched: boolean,
+): { outcome: "ok" | "failed"; check?: "launch_unconfirmed" | "cancelled_before_dispatch" } {
+  if (identity) return { outcome: "ok" };
+  return { outcome: "failed", check: launchDispatched ? "launch_unconfirmed" : "cancelled_before_dispatch" };
+}
+
 async function measureProviderPackVerify<T>(
   trace: NativeRunTrace | undefined,
   manifest: Pick<ProviderPackIdentity, "payload"> | undefined,
@@ -2683,7 +2714,6 @@ async function measureProviderPackVerify<T>(
 ): Promise<T> {
   if (!trace) return fn();
   const scope = trace.start("provider_pack.verify", {
-    parentName: "heartbeat.prepare_after_environment",
     attributes: { ...providerPackManifestShape(manifest), timedOut: false, ...extraAttributes },
   });
   let outcome: "ok" | "failed" = "ok";
@@ -2693,11 +2723,11 @@ async function measureProviderPackVerify<T>(
     return await trace.run(scope, fn);
   } catch (error) {
     outcome = "failed";
-    check = nativeRunFailureCheck(error);
     timedOut = error instanceof Error && /\btimedOut=true\b/.test(error.message);
-    if (!check && error instanceof Error && /timedOut=true|timed out/i.test(error.message)) {
-      check = "verifier_timeout";
-    }
+    const reported = nativeRunFailureCheck(error);
+    check = reported
+      ? closedProviderPackCheck(reported)
+      : error instanceof Error && /timedOut=true|timed out/i.test(error.message) ? "verifier_timeout" : undefined;
     throw error;
   } finally {
     await trace.end(scope, {
@@ -22835,12 +22865,21 @@ export function createRemoteRunnerProcessLauncher(input: {
       };
       // Preparation can finish before ticket refresh, tracing and the actual launch. Fence every
       // such dispatch through the child's post-check identity receipt, not only the first preparation.
-      const runLaunch = <T>(start: () => Promise<T>): Promise<T> => measureNativeRunnerSpan(
-        input.trace,
-        "runner.start",
-        start,
-        { parentName: "heartbeat.prepare_after_environment", attributes: { target: "remote" } },
-      );
+      // Launch runs after the preparation span has ended, so it stays under the startup parent, and its
+      // outcome comes from the identity receipt: a launch that resolved without one did not start.
+      const runLaunch = async <T>(start: () => Promise<T>): Promise<T> => {
+        const trace = input.trace;
+        if (!trace) return start();
+        const scope = trace.start("runner.start", { parentName: "runner.session.startup", attributes: { target: "remote" } });
+        let ended: { outcome: "ok" | "failed"; check?: string } = { outcome: "failed", check: "launch_failed" };
+        try {
+          const result = await trace.run(scope, start);
+          ended = runnerStartOutcome(result, launchDispatched);
+          return result;
+        } finally {
+          await trace.end(scope, { outcome: ended.outcome, attributes: ended.check ? { check: ended.check } : {} });
+        }
+      };
       const identity = fence
         ? await fence((cut) => runLaunch(() => launch(cut)))
         : attachFence

@@ -288,7 +288,7 @@ export async function stageProviderPackLayers(input: {
       operationId: `runner-provider-layers-${randomUUID()}`,
       files: [{ kind: "file", sourcePath: bundlePath, targetPath: remoteArchive, mode: 0o600 }],
     }], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(byteSize) }),
-    { parentName: "heartbeat.prepare_after_environment", attributes: { bytes: byteSize } });
+    { attributes: { bytes: byteSize } });
     const installCommands = supplement
       ? [
           `test ! -L ${quote(input.targetPath)}; test -d ${quote(input.targetPath)};`,

@@ -8,6 +8,8 @@ import { QUALIFIED_ACPX_PROFILES, QUALIFIED_ACPX_VERSION } from "../vendor/paper
 import { withWorkspacePreparationSpan } from "../services/heartbeat/workspace-preparation.js";
 import { createNativeRunTrace, type NativeRunHistoricalSpan } from "../services/native-runtime/native-run-trace.js";
 import {
+  closedProviderPackCheck,
+  runnerStartOutcome,
   createRemoteRunnerProcessLauncher,
   prepareRemoteProviderPackOnTarget,
   resolveRemoteProviderPackSource,
@@ -116,7 +118,6 @@ describe("prepare_after_environment child spans", () => {
     await withWorkspacePreparationSpan(preparationSpans, "workspace.bind_execution_workspace", async () => {});
     await withWorkspacePreparationSpan(preparationSpans, "workspace.recovered_files", async () => {}, {
       fileCount: 2,
-      bytes: 123,
     });
     for (const span of preparationSpans) await trace.record(span);
 
@@ -171,6 +172,8 @@ describe("prepare_after_environment child spans", () => {
 
     const previousPoll = process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_POLL_MS;
     process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_POLL_MS = "5";
+    // As on the real path, the launch runs inside the open runner startup span.
+    const startupScope = trace.start("runner.session.startup", { parentName: "task.provider_session" });
     try {
       const handle = createRemoteRunnerProcessLauncher({
         target: { kind: "remote", transport: "sandbox", remoteCwd: workspace, environmentId: "env", leaseId: "lease" },
@@ -185,6 +188,7 @@ describe("prepare_after_environment child spans", () => {
       })({ command: "/runtime/runnerd", args: [], cwd: workspace, environment: {} });
       await handle.completion;
     } finally {
+      await trace.end(startupScope, { outcome: "ok" });
       if (previousPoll === undefined) delete process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_POLL_MS;
       else process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_POLL_MS = previousPoll;
     }
@@ -200,10 +204,22 @@ describe("prepare_after_environment child spans", () => {
     ];
     const five = spanEvents.filter(event => names.includes(String(event.payload?.span)));
     expect(five.map(event => event.payload?.span)).toEqual(names);
-    for (const event of five) expect(event.payload?.parentSpan).toBe("heartbeat.prepare_after_environment");
+    const parentOf = (span: string) => five.find(event => event.payload?.span === span)!.payload!.parentSpan;
+    // Preparation children sit under the preparation span; pack and launch work runs after dispatch, so
+    // they stay under their startup parent and never under a span that has already ended.
+    expect(parentOf("workspace.bind_execution_workspace")).toBe("heartbeat.prepare_after_environment");
+    expect(parentOf("workspace.recovered_files")).toBe("heartbeat.prepare_after_environment");
+    expect(parentOf("provider_pack.verify")).not.toBe("heartbeat.prepare_after_environment");
+    expect(parentOf("provider_pack.transfer")).not.toBe("heartbeat.prepare_after_environment");
+    expect(parentOf("runner.start")).toBe("runner.session.startup");
 
     const recovered = five.find(event => event.payload?.span === "workspace.recovered_files")!.payload!;
-    expect(recovered).toMatchObject({ fileCount: 2, bytes: 123 });
+    expect(recovered).toMatchObject({ fileCount: 2 });
+    expect(recovered).not.toHaveProperty("bytes");
+
+    const start = five.find(event => event.payload?.span === "runner.start")!.payload!;
+    expect(start.outcome).toBe("ok");
+    expect(start).not.toHaveProperty("check");
 
     const verify = five.find(event => event.payload?.span === "provider_pack.verify")!.payload!;
     expect(verify).toMatchObject({ check: "manifest_mismatch", timedOut: false });
@@ -233,5 +249,24 @@ describe("prepare_after_environment child span names survive redaction (fork)", 
       expect(sanitized).toMatchObject({ schema: input.schema, span, parentSpan: input.parentSpan, providerHostname: "api.openai.com" });
       expect(redactEventPayload(sanitized)).toEqual(sanitized);
     }
+  });
+});
+
+describe("prepare_after_environment span codes are closed (fork)", () => {
+  it("keeps only a fixed leading code of a provider pack check", () => {
+    expect(closedProviderPackCheck("manifest_mismatch")).toBe("manifest_mismatch");
+    expect(closedProviderPackCheck("manifest_mismatch:secretKey,other")).toBe("manifest_mismatch");
+    expect(closedProviderPackCheck("artifact_digest:nodeCommand")).toBe("artifact_digest");
+    expect(closedProviderPackCheck("artifact:/home/user/.secret@host")).toBe("artifact");
+    expect(closedProviderPackCheck("user@host:/tmp/x")).toBe("unrecognized_check");
+    expect(closedProviderPackCheck("../../etc/passwd")).toBe("unrecognized_check");
+    expect(closedProviderPackCheck(undefined)).toBe("unrecognized_check");
+  });
+
+  it("derives runner.start from the launch receipt", () => {
+    expect(runnerStartOutcome({ pid: 1 }, true)).toEqual({ outcome: "ok" });
+    expect(runnerStartOutcome(null, true)).toEqual({ outcome: "failed", check: "launch_unconfirmed" });
+    expect(runnerStartOutcome(null, false)).toEqual({ outcome: "failed", check: "cancelled_before_dispatch" });
+    expect(runnerStartOutcome(undefined, false)).toEqual({ outcome: "failed", check: "cancelled_before_dispatch" });
   });
 });

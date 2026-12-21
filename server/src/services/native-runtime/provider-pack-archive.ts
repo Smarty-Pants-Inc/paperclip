@@ -76,7 +76,7 @@ export async function stageProviderPackArchive(input: {
       operationId: `runner-provider-archive-${randomUUID()}`,
       files: [{ kind: "file", sourcePath: archive.sourcePath, targetPath: archivePath, mode: 0o600 }],
     }], { minimumTimeoutMs: sandboxSyncMinimumTimeoutMs(archive.bytes) }),
-    { parentName: "heartbeat.prepare_after_environment", attributes: { bytes: archive.bytes } });
+    { attributes: { bytes: archive.bytes } });
     const installCommands = supplement
       ? [
           `test ! -L ${quote(input.targetPath)}; test -d ${quote(input.targetPath)};`,
