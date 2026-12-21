@@ -465,6 +465,7 @@ function SettingsPage({ runtimeContent }: { runtimeContent?: ReactNode }) {
                   companyId={COMPANY}
                   {...callbacks}
                   updatePermissions={permissions}
+                  updatePermissionGrant={{ mutate: () => {}, isPending: false }}
                   content="permissions"
                 />
               )}

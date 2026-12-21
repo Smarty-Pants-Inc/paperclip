@@ -34,8 +34,10 @@ import {
   agentsApi,
   type AgentKey,
   type ClaudeLoginResult,
+  type AgentPermissionGrantUpdate,
   type AgentPermissionUpdate,
 } from "../api/agents";
+import { useAccountIdentity } from "../api/companies-query";
 import { builtInAgentsApi, type BuiltInManagedResourceKind } from "../api/builtInAgents";
 import { heartbeatsApi } from "../api/heartbeats";
 import { runCancellationLabel } from "../lib/run-cancellation-label";
@@ -849,6 +851,22 @@ export function AgentDetail() {
     },
   });
 
+  const updatePermissionGrant = useMutation({
+    mutationFn: (grant: AgentPermissionGrantUpdate) =>
+      agentsApi.updatePermissionGrant(agentLookupRef, grant, resolvedCompanyId ?? undefined),
+    onSuccess: () => {
+      setActionError(null);
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(routeAgentRef) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.agents.detail(agentLookupRef) });
+      if (resolvedCompanyId) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.agents.list(resolvedCompanyId) });
+      }
+    },
+    onError: (err) => {
+      setActionError(err instanceof Error ? err.message : "Failed to update permissions");
+    },
+  });
+
   useEffect(() => {
     const crumbs: { label: string; href?: string }[] = [
       { label: "Agents", href: "/agents" },
@@ -1379,6 +1397,7 @@ export function AgentDetail() {
             onSavingChange={setConfigSaving}
             onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
+            updatePermissionGrant={updatePermissionGrant}
             canConfigureProviderTrace={canUseProviderTrace}
             content="runtime"
             hidePromptTemplate
@@ -1398,6 +1417,7 @@ export function AgentDetail() {
             onSavingChange={setConfigSaving}
             onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
+            updatePermissionGrant={updatePermissionGrant}
             content="secrets"
           />
         </div>
@@ -1429,6 +1449,7 @@ export function AgentDetail() {
             onSavingChange={setConfigSaving}
             onSaved={onConfigSaved}
             updatePermissions={updatePermissions}
+            updatePermissionGrant={updatePermissionGrant}
             content="permissions"
           />
         </div>
@@ -1884,6 +1905,7 @@ export function ConfigurationTab({
   onSavingChange,
   onSaved,
   updatePermissions,
+  updatePermissionGrant,
   hidePromptTemplate,
   hideInstructionsFile,
   content = "runtime",
@@ -1897,6 +1919,7 @@ export function ConfigurationTab({
   onSavingChange: (saving: boolean) => void;
   onSaved?: () => void;
   updatePermissions: { mutate: (permissions: AgentPermissionUpdate) => void; isPending: boolean };
+  updatePermissionGrant: { mutate: (grant: AgentPermissionGrantUpdate) => void; isPending: boolean };
   hidePromptTemplate?: boolean;
   hideInstructionsFile?: boolean;
   content?: "runtime" | "permissions" | "secrets";
@@ -1920,6 +1943,14 @@ export function ConfigurationTab({
   });
 
   const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review";
+  const { userId: signedInUserId } = useAccountIdentity();
+  const canRetryItsTasks = Boolean(
+    signedInUserId
+    && agent.access?.grants?.some((grant) =>
+      grant.permissionKey === "tasks:retry"
+      && (grant.scope == null || Object.keys(grant.scope).length === 0)
+      && grant.grantedByUserId === signedInUserId),
+  );
 
   const { data: boundaryProjects, isLoading: boundaryProjectsLoading } = useQuery({
     ...companyProjectsQuery(companyId ?? ""),
@@ -2109,6 +2140,25 @@ export function ConfigurationTab({
                 })
               }
               disabled={updatePermissions.isPending || taskAssignLocked}
+            />
+          </div>
+          <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-2 text-sm">
+            <div className="space-y-1">
+              <div>Can retry its tasks</div>
+              <p className="text-xs text-muted-foreground">
+                Retries run with your authority.
+              </p>
+            </div>
+            <ToggleSwitch
+              aria-label="Can retry its tasks"
+              checked={canRetryItsTasks}
+              onCheckedChange={(enabled) =>
+                updatePermissionGrant.mutate({
+                  permissionKey: "tasks:retry",
+                  enabled,
+                })
+              }
+              disabled={updatePermissionGrant.isPending || !signedInUserId}
             />
           </div>
         </div>

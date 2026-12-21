@@ -97,6 +97,18 @@ export interface AgentPermissionUpdate {
   authorizationPolicy?: AgentPermissions["authorizationPolicy"];
 }
 
+export interface AgentPermissionGrantUpdate {
+  permissionKey: "tasks:retry";
+  enabled: boolean;
+}
+
+export interface AgentPermissionGrantResult {
+  agentId: string;
+  companyId: string;
+  permissionKey: string;
+  enabled: boolean;
+}
+
 export interface AgentWakeRequest {
   source?: "timer" | "assignment" | "on_demand" | "automation";
   triggerDetail?: "manual" | "ping" | "callback" | "system";
@@ -161,6 +173,8 @@ export const agentsApi = {
     api.patch<Agent & import("@paperclipai/shared").AgentConfigurationResponse>(agentPath(id, companyId), data),
   updatePermissions: (id: string, data: AgentPermissionUpdate, companyId?: string) =>
     api.patch<AgentDetail>(agentPath(id, companyId, "/permissions"), data),
+  updatePermissionGrant: (id: string, data: AgentPermissionGrantUpdate, companyId?: string) =>
+    api.patch<AgentPermissionGrantResult>(agentPath(id, companyId, "/permission-grants"), data),
   instructionsBundle: (id: string, companyId?: string, options?: RequestOptions) =>
     options
       ? api.get<AgentInstructionsBundle>(agentPath(id, companyId, "/instructions-bundle"), options)
