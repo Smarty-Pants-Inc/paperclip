@@ -1,0 +1,244 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agents,
+  companies,
+  createDb,
+  environmentLeases,
+  environments,
+  executionWorkspaces,
+  heartbeatRunEvents,
+  heartbeatRuns,
+  issues,
+  nativeRunFinalizations,
+} from "@paperclipai/db";
+import { remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "../../__tests__/helpers/embedded-postgres.js";
+import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
+import { UNCHANGED_BASELINE_SCHEMA } from "../remote-workspace-unchanged-baseline.js";
+import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+
+(support.supported ? describe : describe.skip)(
+  "a superseded failed remote retry keeps its first cause",
+  () => {
+    let db!: ReturnType<typeof createDb>;
+    let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+    let companyId = "";
+    let agentId = "";
+    let environmentId = "";
+
+    beforeAll(async () => {
+      temporary = await startEmbeddedPostgresTestDatabase("native-superseded-remote-retry-");
+      db = createDb(temporary.connectionString);
+      companyId = randomUUID();
+      agentId = randomUUID();
+      environmentId = randomUUID();
+      await db.insert(companies).values({ id: companyId, name: "Supersession", issuePrefix: "SUP" });
+      await db.insert(agents).values({
+        id: agentId,
+        companyId,
+        name: "Reviewer",
+        adapterType: "paperclip_runner",
+      });
+      await db.insert(environments).values({
+        id: environmentId,
+        name: "Sandbox",
+        driver: "sandbox",
+        status: "active",
+        config: { provider: "fake" },
+      });
+    }, 30_000);
+
+    afterAll(async () => {
+      await db?.$client.end();
+      await temporary?.cleanup();
+    });
+
+    async function seedSupersededFailedRemoteRun() {
+      const issueId = randomUUID();
+      const runId = randomUUID();
+      const workspaceId = randomUUID();
+      const leaseId = randomUUID();
+      const snapshotId = randomUUID();
+      const providerLeaseId = `sandbox-${leaseId}`;
+      const remoteCwd = `/home/daytona/paperclip-workspace/.paperclip-workspaces/${workspaceId}-1-${leaseId}`;
+      const startedAt = new Date(Date.now() - 180_000);
+      const finishedAt = new Date(Date.now() - 120_000);
+      const newerRunId = randomUUID();
+      const errorCode = "paperclip_runner_attachment_staging_not_authorized";
+      const error = "Attachment staging for this runner was not authorized.";
+
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Review PR",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      });
+
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        issueId,
+        nativeIssueId: issueId,
+        nativeSessionId: randomUUID(),
+        runtimeMode: "native",
+        status: "failed",
+        nativePhase: "retryable_failure",
+        createdAt: startedAt,
+        startedAt,
+        finishedAt,
+        nextEventSeq: 2,
+        errorCode,
+        error,
+        contextSnapshot: { issueId },
+        runnerProfileJson: {
+          mode: "native",
+          remoteWorkspace: {
+            schema: remoteWorkspaceRunReferenceSchema.shape.schema.value,
+            state: "prepared",
+            workspaceId,
+            epoch: 1,
+            leaseId,
+            providerLeaseId,
+            remoteCwd,
+            snapshotId,
+          },
+        },
+      });
+
+      await db
+        .update(issues)
+        .set({ executionRunId: runId, checkoutRunId: runId, executionLockedAt: startedAt })
+        .where(eq(issues.id, issueId));
+
+      await db.insert(executionWorkspaces).values({
+        id: workspaceId,
+        companyId,
+        sourceIssueId: issueId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "Task workspace",
+        status: "active",
+        providerType: "cloud_sandbox",
+        metadata: {
+          remoteWorkspace: {
+            schema: remoteWorkspaceAuthoritySchema.shape.schema.value,
+            epoch: 1,
+            snapshotId,
+            source: { kind: "git", repoUrl: "https://github.com/paperclipai/paperclip", ref: null },
+            location: { environmentId, leaseId, providerLeaseId, remoteCwd },
+            writerRunId: runId,
+            dirty: true,
+          },
+          remoteWorkspaceUnchangedBaseline: {
+            schema: UNCHANGED_BASELINE_SCHEMA,
+            epoch: 1,
+            runId,
+            snapshotId,
+          },
+        },
+      });
+
+      await db.insert(environmentLeases).values({
+        id: leaseId,
+        companyId,
+        environmentId,
+        issueId,
+        heartbeatRunId: runId,
+        executionWorkspaceId: workspaceId,
+        status: "active",
+        leasePolicy: "ephemeral",
+        provider: "fake",
+        providerLeaseId,
+        metadata: { driver: "sandbox", remoteCwd },
+      });
+
+      await db.insert(heartbeatRunEvents).values({
+        companyId,
+        runId,
+        agentId,
+        seq: 1,
+        eventType: PROCESS_START_REQUESTED,
+        message: "Native execution requested; prior local stop evidence no longer applies.",
+      });
+
+      await db.insert(nativeRunFinalizations).values({
+        runId,
+        companyId,
+        issueId,
+        phase: "retryable_failure",
+        attempt: 1,
+        nextAttemptAt: new Date(Date.now() - 60_000),
+        recoveryState: "resuming_session",
+        failureCode: errorCode,
+        failureDetail: {
+          message: error,
+          originalFailureCode: errorCode,
+          recoverable: true,
+          recoveryMode: "exact_checkpoint_resume",
+          providerSessionEstablished: false,
+          providerEventsExist: false,
+          checkpointExists: false,
+        },
+      });
+
+      await db.insert(heartbeatRuns).values({
+        id: newerRunId,
+        companyId,
+        agentId,
+        issueId,
+        nativeIssueId: issueId,
+        runtimeMode: "native",
+        status: "queued",
+        createdAt: new Date(finishedAt.getTime() + 5_000),
+        contextSnapshot: { issueId },
+      });
+
+      return { issueId, runId, newerRunId, errorCode, error };
+    }
+
+    it("keeps the original error code and records the superseded reason beside it", async () => {
+      const f = await seedSupersededFailedRemoteRun();
+
+      const dispositions = await claimNativeRestartRecoveries({
+        db,
+        restartKind: "hard",
+        runIds: [f.runId],
+      });
+
+      expect(dispositions).toEqual([
+        { kind: "blocked", runId: f.runId, reason: "native_retry_source_superseded" },
+      ]);
+
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect(run).toMatchObject({
+        status: "failed",
+        nativePhase: "terminal_failure",
+        errorCode: f.errorCode,
+        error: f.error,
+      });
+
+      const [coordinator] = await db
+        .select()
+        .from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(coordinator).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: "native_retry_superseded",
+        failureDetail: {
+          originalFailureCode: f.errorCode,
+          reason: "native_retry_source_superseded",
+          successorRunId: f.newerRunId,
+        },
+      });
+    });
+  },
+);
