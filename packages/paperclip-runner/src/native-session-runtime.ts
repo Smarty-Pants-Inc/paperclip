@@ -80,6 +80,97 @@ const GOVERNED_ACCOUNTING_DRAIN_MS = 15_000;
 const MAX_GOVERNED_ACCOUNTING_DRAIN_MS = 30_000;
 // Text delta receipts a turn may leave unsettled before it waits for them.
 const MAX_PENDING_DELTA_RECEIPTS = 256;
+// A box command whose tool call has been open this long without a progress
+// event is probed. A live command is never cut by a total wall-clock cap.
+// Fork: box-command liveness (bounded probe of an open bash/script tool call; fail-open).
+const DEFAULT_TOOL_COMMAND_LIVENESS_IDLE_MS = 60_000;
+const TOOL_COMMAND_LIVENESS_PROBE_TIMEOUT_MS = 5_000;
+const TOOL_COMMAND_LIVENESS_STEER_TIMEOUT_MS = 5_000;
+const TOOL_COMMAND_LIVENESS_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "bash",
+  "run_paperclip_script",
+]);
+const TOOL_COMMAND_LIVENESS_TRANSPORTS: ReadonlySet<string> = new Set([
+  "process",
+  "builtin",
+]);
+
+function toolCommandLivenessIdleMs(): number {
+  const raw = process.env.PAPERCLIP_TOOL_COMMAND_LIVENESS_IDLE_MS?.trim();
+  if (!raw) return DEFAULT_TOOL_COMMAND_LIVENESS_IDLE_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_TOOL_COMMAND_LIVENESS_IDLE_MS;
+  }
+  return Math.max(1, Math.floor(parsed));
+}
+
+function trackedBoxCommandExecution(
+  payload: Record<string, unknown>,
+): { executionId: string } | null {
+  if (payload.schema !== "paperclip.tool.execution.v1") return null;
+  if (
+    typeof payload.transport !== "string" ||
+    !TOOL_COMMAND_LIVENESS_TRANSPORTS.has(payload.transport)
+  ) {
+    return null;
+  }
+  if (
+    typeof payload.name !== "string" ||
+    !TOOL_COMMAND_LIVENESS_TOOL_NAMES.has(payload.name)
+  ) {
+    return null;
+  }
+  const executionId = payload.executionId;
+  return typeof executionId === "string" && executionId.length > 0
+    ? { executionId }
+    : null;
+}
+
+function normalizeBoxCommandProbeAnswer(
+  answer: unknown,
+): "running" | "unknown" | "completed" | "invalid" {
+  if (answer === "running" || answer === "unknown" || answer === "completed") {
+    return answer;
+  }
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) {
+    return "invalid";
+  }
+  const value = answer as Record<string, unknown>;
+  if (value.command === "completed") return "completed";
+  if (value.state === "active" || value.command === "running") return "running";
+  if (value.state === "idle" && value.command === "unknown") return "unknown";
+  return "invalid";
+}
+
+function withToolCommandLivenessTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`tool command liveness timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 const DEFAULT_NATIVE_CHECKPOINT_TIMEOUT_MS = 30_000;
 /**
  * A retained cleanup owner can only still hold resources it was bound to.
@@ -1342,6 +1433,189 @@ async function consumeTurn(
         }
       })
     : new Promise<never>(() => undefined);
+  const probeBoxCommand = session.probeBoxCommand?.bind(session);
+  const boxCommandLivenessIdleMs = probeBoxCommand
+    ? toolCommandLivenessIdleMs()
+    : 0;
+  let activeProviderTurnId: string | null = null;
+  let livenessStopped = false;
+  let rejectLiveness: ((error: unknown) => void) | null = null;
+  // Fork: box-command liveness tracking for this turn's open tool executions.
+  const livenessFailure = new Promise<never>((_resolve, reject) => {
+    rejectLiveness = reject;
+  });
+  interface OpenBoxCommandExecution {
+    executionId: string;
+    turnId: string | null;
+    generation: number;
+    timer: ReturnType<typeof setTimeout> | undefined;
+    probing: boolean;
+  }
+  const openBoxCommandExecutions = new Map<
+    string,
+    OpenBoxCommandExecution
+  >();
+  const clearBoxCommandTimer = (entry: OpenBoxCommandExecution) => {
+    if (entry.timer !== undefined) clearTimeout(entry.timer);
+    entry.timer = undefined;
+  };
+  const finishBoxCommandExecution = (entry: OpenBoxCommandExecution) => {
+    clearBoxCommandTimer(entry);
+    if (openBoxCommandExecutions.get(entry.executionId) === entry) {
+      openBoxCommandExecutions.delete(entry.executionId);
+    }
+  };
+  const stopBoxCommandLiveness = () => {
+    livenessStopped = true;
+    for (const entry of openBoxCommandExecutions.values()) {
+      clearBoxCommandTimer(entry);
+    }
+    openBoxCommandExecutions.clear();
+  };
+  const armBoxCommandIdleCheck = (entry: OpenBoxCommandExecution) => {
+    if (
+      !probeBoxCommand ||
+      livenessStopped ||
+      stopConsumer ||
+      appendAbort.signal.aborted
+    ) {
+      return;
+    }
+    clearBoxCommandTimer(entry);
+    const generation = ++entry.generation;
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined;
+      if (
+        livenessStopped ||
+        stopConsumer ||
+        appendAbort.signal.aborted ||
+        openBoxCommandExecutions.get(entry.executionId) !== entry ||
+        entry.generation !== generation
+      ) {
+        return;
+      }
+      void checkBoxCommandLiveness(entry, generation);
+    }, boxCommandLivenessIdleMs);
+    entry.timer.unref?.();
+  };
+  const checkBoxCommandLiveness = async (
+    entry: OpenBoxCommandExecution,
+    generation: number,
+  ) => {
+    if (!probeBoxCommand) return;
+    entry.probing = true;
+    let answer: "running" | "unknown" | "completed" | "invalid" = "invalid";
+    try {
+      answer = normalizeBoxCommandProbeAnswer(
+        await withToolCommandLivenessTimeout(
+          Promise.resolve().then(() =>
+            probeBoxCommand({ executionId: entry.executionId }),
+          ),
+          TOOL_COMMAND_LIVENESS_PROBE_TIMEOUT_MS,
+        ),
+      );
+    } catch {
+      // Fail open: a slow, failed or timed-out probe is never proof of loss.
+      answer = "invalid";
+    } finally {
+      entry.probing = false;
+    }
+    if (
+      livenessStopped ||
+      stopConsumer ||
+      appendAbort.signal.aborted ||
+      openBoxCommandExecutions.get(entry.executionId) !== entry
+    ) {
+      return;
+    }
+    if (entry.generation !== generation) {
+      armBoxCommandIdleCheck(entry);
+      return;
+    }
+    if (answer === "completed") {
+      // The command finished between the idle check and the probe: not lost.
+      finishBoxCommandExecution(entry);
+      return;
+    }
+    if (answer !== "unknown") {
+      // Still running or unproven: keep waiting; a live command has no cap.
+      armBoxCommandIdleCheck(entry);
+      return;
+    }
+    finishBoxCommandExecution(entry);
+    const message =
+      `box_command_lost: the box command for tool execution ${entry.executionId} ` +
+      "vanished while the box was idle";
+    const failure = new NativeProviderTerminalFailure(
+      "box_command_lost",
+      false,
+      message,
+    );
+    const turnId = entry.turnId ?? activeProviderTurnId;
+    if (session.steer !== undefined && turnId !== null) {
+      try {
+        await withToolCommandLivenessTimeout(
+          Promise.resolve().then(() =>
+            session.steer!({
+              mode: "steer",
+              turnId,
+              message: { role: "user", text: message },
+            }),
+          ),
+          TOOL_COMMAND_LIVENESS_STEER_TIMEOUT_MS,
+        );
+      } catch {
+        // The turn still ends with the named error the agent must see.
+      }
+    }
+    if (!livenessStopped && !stopConsumer && !appendAbort.signal.aborted) {
+      rejectLiveness?.(failure);
+    }
+  };
+  const noteBoxCommandToolEvent = (
+    event: PrpEvent,
+    payload: Record<string, unknown>,
+  ) => {
+    if (!probeBoxCommand) return;
+    if (event.eventType === "tool.execution.started") {
+      const tracked = trackedBoxCommandExecution(payload);
+      if (!tracked) return;
+      const existing = openBoxCommandExecutions.get(tracked.executionId);
+      if (existing) {
+        existing.turnId = event.turnId ?? activeProviderTurnId ?? existing.turnId;
+        existing.generation += 1;
+        if (!existing.probing) armBoxCommandIdleCheck(existing);
+        return;
+      }
+      const entry: OpenBoxCommandExecution = {
+        executionId: tracked.executionId,
+        turnId: event.turnId ?? activeProviderTurnId,
+        generation: 0,
+        timer: undefined,
+        probing: false,
+      };
+      openBoxCommandExecutions.set(entry.executionId, entry);
+      armBoxCommandIdleCheck(entry);
+      return;
+    }
+    if (
+      event.eventType !== "tool.execution.progressed" &&
+      event.eventType !== "tool.execution.completed"
+    ) {
+      return;
+    }
+    const executionId =
+      typeof payload.executionId === "string" ? payload.executionId : null;
+    if (!executionId) return;
+    const entry = openBoxCommandExecutions.get(executionId);
+    if (!entry) return;
+    if (event.eventType === "tool.execution.completed") {
+      finishBoxCommandExecution(entry);
+      return;
+    }
+    entry.generation += 1;
+    if (!entry.probing) armBoxCommandIdleCheck(entry);
+  };
   const clearInputTimer = (requestId: string) => {
     const inputTimer = inputTimers.get(requestId);
     if (inputTimer !== undefined) clearTimeout(inputTimer);
@@ -1600,6 +1874,7 @@ async function consumeTurn(
       }
       const event = next.value;
       const payload = event.payload as Record<string, unknown>;
+      if (event.turnId) activeProviderTurnId = event.turnId;
       const settlingRequestId =
         [
           "runtime_request.resolved",
@@ -1637,6 +1912,7 @@ async function consumeTurn(
           receipt.highestContiguousSourceSeq,
         );
       }
+      noteBoxCommandToolEvent(event, payload);
       if (payload.transcriptOverflow === true) {
         await settlePendingDeltas();
         throw providerOutputWithoutResult();
@@ -1873,10 +2149,12 @@ async function consumeTurn(
       }),
       handoffFailure,
       externalAbortFailure,
+      livenessFailure,
     ]);
   } catch (error) {
     consumptionFailed = true;
     stopConsumer = true;
+    stopBoxCommandLiveness();
     appendAbort.abort(error);
     for (const inputTimer of inputTimers.values()) clearTimeout(inputTimer);
     inputTimers.clear();
@@ -1908,6 +2186,7 @@ async function consumeTurn(
     throw error;
   } finally {
     stopConsumer = true;
+    stopBoxCommandLiveness();
     for (const inputTimer of inputTimers.values()) clearTimeout(inputTimer);
     inputTimers.clear();
     const activeHandoffCleanupSettlement =
