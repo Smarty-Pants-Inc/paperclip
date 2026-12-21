@@ -1,19 +1,34 @@
 /**
  * A fresh target workspace on a box whose runner cache already holds the exact
  * selected provider pack must reuse that verified pack instead of uploading it
- * again. The environment below is a fake sandbox plugin: commands run on this
- * host with the box's HOME, and syncIn copies a directory while counting the
- * upload. Every first-party action goes through the product's own provider-pack
- * selection, verification and installation services.
+ * again. The environment below is a real plugin-backed sandbox environment in
+ * an embedded PostgreSQL database: the product resolves the remote execution
+ * target and its runner through the environment runtime. Only the plugin worker
+ * at the transport edge is fake: commands run on this host with the box's HOME,
+ * and syncIn copies a directory while counting the upload. Every first-party
+ * action goes through the product's own provider-pack selection, verification
+ * and installation services.
  */
 import { execFile } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { eq } from "drizzle-orm";
+import {
+  companies,
+  createDb,
+  environmentLeases,
+  environments,
+  plugins,
+} from "@paperclipai/db";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { environmentService } from "../environments.js";
+import { resolveEnvironmentExecutionTarget } from "../environment-execution-target.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { QUALIFIED_ACPX_PROFILES, QUALIFIED_ACPX_VERSION } from "../../vendor/paperclip-runner/index.js";
 import { prepareRemoteProviderPackOnTarget, resolveRemoteProviderPackSource, sha256DirectoryTree } from "./native-session-executor.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
@@ -94,59 +109,118 @@ async function directoryBytes(root: string): Promise<number> {
   return total;
 }
 
-function fakeEnvironmentPlugin(home: string, workspace: string) {
-  const usage = { syncInCalls: 0, bytesUploaded: 0, commands: 0 };
-  const runner: CommandManagedRuntimeRunner = {
-    execute: async request => {
-      usage.commands += 1;
-      try {
-        const result = await exec(request.command, request.args ?? [], {
-          cwd: request.cwd,
-          env: { ...process.env, HOME: home, ...(request.env ?? {}) },
-          timeout: request.timeoutMs,
-          maxBuffer: 1 << 24,
-        });
-        return { exitCode: 0, signal: null, pid: null, startedAt: null, timedOut: false, stdout: result.stdout, stderr: result.stderr };
-      } catch (error) {
-        const failed = error as Error & { code?: number; signal?: string | null; stdout?: string; stderr?: string; killed?: boolean };
+type BoxUsage = { syncInCalls: number; bytesUploaded: number; commands: number };
+type PluginBox = { home: string; workspace: string; usage: BoxUsage; providerLeaseId: string };
+
+function environmentPluginWorkerManager(pluginId: string, boxes: Map<string, PluginBox>): PluginWorkerManager {
+  const boxFor = (params: { lease?: { providerLeaseId?: string | null } }) => {
+    const providerLeaseId = params.lease?.providerLeaseId;
+    const box = providerLeaseId ? boxes.get(providerLeaseId) : undefined;
+    if (!box) throw new Error(`fake environment plugin has no box for lease ${String(providerLeaseId)}`);
+    return box;
+  };
+  return {
+    isRunning: (id: string) => id === pluginId,
+    getWorker: (id: string) => id === pluginId
+      ? {
+          supportedMethods: [
+            "environmentExecute",
+            "environmentSyncIn",
+            "environmentSyncOut",
+            "environmentValidateConfig",
+            "environmentAcquireLease",
+            "environmentReleaseLease",
+            "environmentInspectLease",
+            "environmentResumeLease",
+            "environmentDestroyLease",
+            "environmentStopLease",
+          ],
+        }
+      : undefined,
+    call: async (_id: string, method: string, params: any) => {
+      if (method === "environmentValidateConfig") {
+        return { ok: true, normalizedConfig: params.config ?? {}, errors: [], warnings: [] };
+      }
+      if (method === "environmentExecute") {
+        const box = boxFor(params);
+        box.usage.commands += 1;
+        try {
+          const result = await exec(params.command, params.args ?? [], {
+            cwd: params.cwd,
+            env: { ...process.env, HOME: box.home, ...(params.env ?? {}) },
+            timeout: params.timeoutMs ?? params.commandTimeoutMs,
+            maxBuffer: 1 << 24,
+          });
+          return { exitCode: 0, signal: null, pid: null, startedAt: null, timedOut: false, stdout: result.stdout, stderr: result.stderr };
+        } catch (error) {
+          const failed = error as Error & { code?: number; signal?: string | null; stdout?: string; stderr?: string; killed?: boolean };
+          return {
+            exitCode: typeof failed.code === "number" ? failed.code : 127,
+            signal: failed.signal ?? null,
+            pid: null,
+            startedAt: null,
+            timedOut: failed.killed === true,
+            stdout: failed.stdout ?? "",
+            stderr: failed.stderr ?? String(error),
+          };
+        }
+      }
+      if (method === "environmentSyncIn") {
+        const box = boxFor(params);
+        const operations = params.operations as Array<{
+          operationId: string;
+          files: Array<{ kind: string; sourcePath?: string; targetPath: string; mode?: number }>;
+        }>;
+        box.usage.syncInCalls += 1;
+        const results = [];
+        for (const operation of operations) {
+          let bytes = 0;
+          for (const file of operation.files) {
+            if (!file.sourcePath || (file.kind !== "directory" && file.kind !== "file")) throw new Error("unexpected upload");
+            const target = posix.normalize(file.targetPath);
+            const root = posix.normalize(box.workspace);
+            if (target !== root && !target.startsWith(`${root}/`)) throw new Error("upload escapes the workspace");
+            bytes += file.kind === "directory"
+              ? await directoryBytes(file.sourcePath)
+              : (await stat(file.sourcePath)).size;
+            await mkdir(dirname(file.targetPath), { recursive: true });
+            await cp(file.sourcePath, file.targetPath, { recursive: true, verbatimSymlinks: true });
+          }
+          box.usage.bytesUploaded += bytes;
+          results.push({ operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred: bytes });
+        }
+        return { operations: results };
+      }
+      if (method === "environmentSyncOut") {
+        const operations = params.operations as Array<{ operationId: string; files?: unknown[] }>;
         return {
-          exitCode: typeof failed.code === "number" ? failed.code : 127,
-          signal: failed.signal ?? null,
-          pid: null,
-          startedAt: null,
-          timedOut: failed.killed === true,
-          stdout: failed.stdout ?? "",
-          stderr: failed.stderr ?? String(error),
+          operations: (operations ?? []).map(operation => ({
+            operationId: operation.operationId,
+            filesTransferred: operation.files?.length ?? 0,
+            bytesTransferred: 0,
+          })),
         };
       }
+      throw new Error(`Unexpected plugin method: ${method}`);
     },
-    syncIn: async operations => {
-      usage.syncInCalls += 1;
-      const results = [];
-      for (const operation of operations) {
-        let bytes = 0;
-        for (const file of operation.files) {
-          if (file.kind !== "directory" || !file.sourcePath) throw new Error("unexpected upload");
-          const target = posix.normalize(file.targetPath);
-          const root = posix.normalize(workspace);
-          if (target !== root && !target.startsWith(`${root}/`)) throw new Error("upload escapes the workspace");
-          bytes += await directoryBytes(file.sourcePath);
-          await mkdir(dirname(file.targetPath), { recursive: true });
-          await cp(file.sourcePath, file.targetPath, { recursive: true, verbatimSymlinks: true });
-        }
-        usage.bytesUploaded += bytes;
-        results.push({ operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred: bytes });
-      }
-      return { operations: results };
-    },
-  };
-  return { runner, usage };
+  } as unknown as PluginWorkerManager;
 }
 
-describe("provider pack cache discovery on an environment", () => {
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+describeEmbeddedPostgres("provider pack cache discovery on an environment", () => {
   let root: string;
   let serverPack: Awaited<ReturnType<typeof resolveRemoteProviderPackSource>>;
   let otherPack: Awaited<ReturnType<typeof resolveRemoteProviderPackSource>>;
+  let stopDb: (() => Promise<void>) | null = null;
+  let db: ReturnType<typeof createDb>;
+  let companyId: string;
+  let pluginId: string;
+  let providerKey: string;
+  let environment: { id: string; driver: string; config: Record<string, unknown> };
+  let runtime: ReturnType<typeof environmentRuntimeService>;
+  const boxes = new Map<string, PluginBox>();
 
   beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(), "provider-pack-cache-discovery-"));
@@ -158,10 +232,75 @@ describe("provider pack cache discovery on an environment", () => {
     await writePack(otherRoot, { marker: "other", revision: "b" });
     serverPack = resolveRemoteProviderPackSource(serverRoot);
     otherPack = resolveRemoteProviderPackSource(otherRoot);
+
+    const started = await startEmbeddedPostgresTestDatabase("provider-pack-cache-discovery");
+    stopDb = started.cleanup;
+    db = createDb(started.connectionString);
+    companyId = randomUUID();
+    pluginId = randomUUID();
+    providerKey = "fake-provider-pack-environment";
+    const pluginKey = "paperclip.fake-provider-pack-environment";
+    await db.insert(companies).values({
+      id: companyId,
+      name: `Provider Pack Cache ${companyId.slice(0, 8)}`,
+      status: "active",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: "@paperclipai/plugin-fake-provider-pack-environment",
+      version: "1.0.0",
+      apiVersion: 1,
+      categories: ["automation"],
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Fake Provider Pack Environment",
+        description: "Fake environment plugin at the transport edge",
+        author: "Paperclip",
+        categories: ["automation"],
+        capabilities: ["environment.drivers.register"],
+        entrypoints: { worker: "dist/worker.js" },
+        environmentDrivers: [{
+          driverKey: providerKey,
+          kind: "sandbox_provider",
+          displayName: "Fake Provider Pack Environment",
+          configSchema: { type: "object" },
+        }],
+      },
+      status: "ready",
+      installOrder: 1,
+      updatedAt: new Date(),
+    } as any);
+    const inserted = await db.insert(environments).values({
+      name: `provider-pack-cache-${randomUUID().slice(0, 8)}`,
+      driver: "sandbox",
+      status: "active",
+      config: { provider: providerKey },
+      envVars: {},
+    }).returning();
+    environment = inserted[0]!;
+    runtime = environmentRuntimeService(db, {
+      pluginWorkerManager: environmentPluginWorkerManager(pluginId, boxes),
+    });
   });
 
   afterAll(async () => {
     if (root) await rm(root, { recursive: true, force: true });
+    if (db) {
+      try {
+        await db.delete(environmentLeases);
+        await db.delete(environments).where(eq(environments.id, environment.id));
+        await db.delete(plugins).where(eq(plugins.id, pluginId));
+        await db.delete(companies).where(eq(companies.id, companyId));
+      } finally {
+        await db.$client.end({ timeout: 1 });
+      }
+    }
+    await stopDb?.();
   });
 
   async function sandbox(name: string) {
@@ -170,8 +309,36 @@ describe("provider pack cache discovery on an environment", () => {
     const workspace = join(dir, "workspace");
     await mkdir(home, { recursive: true });
     await mkdir(workspace, { recursive: true });
-    const { runner, usage } = fakeEnvironmentPlugin(home, workspace);
-    return { dir, home, workspace, runner, usage };
+    const providerLeaseId = `fake-env-lease-${randomUUID()}`;
+    const usage: BoxUsage = { syncInCalls: 0, bytesUploaded: 0, commands: 0 };
+    boxes.set(providerLeaseId, { home, workspace, usage, providerLeaseId });
+    const lease = await environmentService(db).acquireLease({
+      companyId,
+      environmentId: environment.id,
+      provider: providerKey,
+      providerLeaseId,
+      metadata: {
+        driver: "sandbox",
+        provider: providerKey,
+        pluginId,
+        sandboxProviderPlugin: true,
+        remoteCwd: workspace,
+      },
+    });
+    const target = await resolveEnvironmentExecutionTarget({
+      db,
+      companyId,
+      adapterType: "paperclip_runner",
+      environment: { id: environment.id, driver: environment.driver, config: environment.config },
+      leaseId: lease.id,
+      leaseMetadata: lease.metadata,
+      lease,
+      environmentRuntime: runtime,
+    });
+    if (!target || target.kind !== "remote" || !target.runner) {
+      throw new Error("fake environment plugin did not resolve a remote runner target");
+    }
+    return { dir, home, workspace, runner: target.runner, usage, target, lease };
   }
 
   const cacheEntry = (home: string, digest: string) =>
@@ -179,7 +346,7 @@ describe("provider pack cache discovery on an environment", () => {
 
   async function prepare(box: Awaited<ReturnType<typeof sandbox>>) {
     return prepareRemoteProviderPackOnTarget({
-      target: { kind: "remote", transport: "sandbox", remoteCwd: box.workspace, runner: box.runner } as never,
+      target: box.target as Extract<typeof box.target, { kind: "remote" }>,
       runner: box.runner,
       configuredProviderPackRoot: serverPack.configuredRoot,
       manifest: serverPack.manifest,
