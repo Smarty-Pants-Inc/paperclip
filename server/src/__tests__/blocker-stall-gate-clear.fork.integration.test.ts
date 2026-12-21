@@ -22,6 +22,7 @@ import { notifyAgentRecovery, notifyCompanyRecovery } from "../services/issue-re
 import { issueBlockerStalledWakeKey } from "../services/recovery/blocker-stall-wakeups.js";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../services/remote-workspace-writer-hold.js";
+import { prepareSandboxStopAndRetain, settleStopOnlyCleanup } from "../services/sandbox-stop-and-retain.js";
 import { recoveryService } from "../services/recovery/service.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -86,6 +87,52 @@ const support = await getEmbeddedPostgresTestSupport();
   const stalledWakes = (companyId: string, waiterId: string) => db.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "issue_blocker_stalled"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${waiterId}`));
+
+  type BaseFixture = Awaited<ReturnType<typeof baseFixture>>;
+  async function addWaiter(f: BaseFixture, label: string, agentStatus: "idle" | "paused" = "idle") {
+    const agentId = randomUUID(), issueId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId: f.companyId, name: `Waiter ${label}`, status: agentStatus,
+      role: "engineer", adapterType: "process", adapterConfig: { command: "true" } });
+    await db.insert(issues).values({ id: issueId, companyId: f.companyId, title: `Waiting task ${label}`, status: "blocked",
+      assigneeAgentId: agentId, responsibleUserId: f.userId });
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: f.blockerId, relatedIssueId: issueId, type: "blocks" });
+    return { agentId, issueId };
+  }
+
+  async function holdWorkspaceForEndedWriter(f: BaseFixture, waiter: { agentId: string; issueId: string }, label: string) {
+    const workspaceId = randomUUID(), writerRunId = randomUUID(), writerAgentId = randomUUID(), writerIssueId = randomUUID(),
+      leaseId = randomUUID(), environmentId = randomUUID(), providerLeaseId = `sbx_${randomUUID().slice(0, 8)}`,
+      snapshotId = randomUUID(), remoteCwd = `/tmp/remote-${workspaceId.slice(0, 8)}`;
+    const startedAt = new Date(Date.now() - 2 * 3_600_000), finishedAt = new Date(startedAt.getTime() + 60_000);
+    await db.insert(agents).values({ id: writerAgentId, companyId: f.companyId, name: `Writer ${label}`, status: "idle",
+      adapterType: "process", adapterConfig: { command: "true" } });
+    await db.insert(issues).values({ id: writerIssueId, companyId: f.companyId, title: `Writer task ${label}`,
+      status: "in_progress", assigneeAgentId: writerAgentId });
+    const location = { environmentId, leaseId, providerLeaseId, remoteCwd };
+    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId: f.companyId, sourceIssueId: writerIssueId,
+      mode: "isolated_workspace", strategyType: "git_worktree", name: `Task workspace ${label}`,
+      providerType: "cloud_sandbox", cwd: remoteCwd,
+      metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 4, dirty: false,
+        source: { kind: "empty" }, location, snapshotId, writerRunId } } });
+    await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, waiter.issueId));
+    await db.insert(heartbeatRuns).values({ id: writerRunId, companyId: f.companyId, agentId: writerAgentId,
+      issueId: writerIssueId, status: "succeeded", runtimeMode: "legacy", invocationSource: "assignment",
+      contextSnapshot: { issueId: writerIssueId }, createdAt: startedAt, startedAt, finishedAt });
+    await db.insert(environments).values({ id: environmentId, name: `sandbox-${workspaceId.slice(0, 8)}`, driver: "sandbox" });
+    await db.insert(environmentLeases).values({ id: leaseId, companyId: f.companyId, issueId: writerIssueId,
+      executionWorkspaceId: workspaceId, environmentId, heartbeatRunId: writerRunId, status: "active",
+      leasePolicy: "ephemeral", provider: "fake", providerLeaseId, acquiredAt: startedAt, updatedAt: startedAt,
+      metadata: { remoteCwd } });
+    return { workspaceId, leaseId, writerRunId, providerLeaseId };
+  }
+
+  async function markWaiterSetupRefused(f: BaseFixture, waiter: { agentId: string; issueId: string }) {
+    const at = new Date(Date.now() - 30 * 60_000);
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: waiter.agentId, issueId: waiter.issueId,
+      status: "failed", runtimeMode: "legacy", invocationSource: "assignment", errorCode: "setup_failed",
+      error: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, contextSnapshot: { issueId: waiter.issueId },
+      createdAt: at, startedAt: at, finishedAt: new Date(at.getTime() + 60_000) });
+  }
 
   async function patchAgent(companyId: string, userId: string, agentId: string, body: Record<string, unknown>) {
     const app = express(); app.use(express.json());
@@ -404,5 +451,105 @@ const support = await getEmbeddedPostgresTestSupport();
       .reconcileActiveRecoveryActions({ companyId: f.companyId });
     expect(stillClosed.blockerStallRetryAt).toBeGreaterThan(Date.now() + 8 * 60_000);
     expect(errors).toEqual([]);
+  }, 60_000);
+
+  it("wakes a stalled waiter once when a stop-and-retain receipt frees the workspace's clean ended writer", async () => {
+    const { coordinator: work } = await startWorker();
+    const f = await baseFixture("blocked");
+    const waiter = { agentId: f.agentId, issueId: f.waiterId };
+    const held = await holdWorkspaceForEndedWriter(f, waiter, "main");
+    await markWaiterSetupRefused(f, waiter);
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, held.leaseId));
+    const prepared = await prepareSandboxStopAndRetain(db, lease!);
+    expect(prepared).toMatchObject({ status: "pending_cleanup", failureReason: "sandbox_stop_pending" });
+    // The recovery worker's real pass still sees the ended writer's hold and
+    // schedules its own 60-minute recheck.
+    await db.transaction(tx => notifyCompanyRecovery(tx, f.companyId));
+    await expectDeadline(work, 60);
+    expect(await stalledWakes(f.companyId, f.waiterId)).toEqual([]);
+    const releaseHints: string[] = [];
+    const stop = subscribeDatabaseWork(db, DELIVERY_QUEUES.activeRecoveryActions, (event, hints) => {
+      if (event === "settled" && hints) releaseHints.push(...hints);
+    });
+    try {
+      const settled = await settleStopOnlyCleanup(db, prepared!, {
+        attemptId: String(prepared!.metadata!.pendingCleanupAttemptId),
+        receipt: { providerLeaseId: held.providerLeaseId, state: "stopped" },
+      });
+      expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
+      await vi.waitFor(async () => expect(await stalledWakes(f.companyId, f.waiterId)).toHaveLength(1),
+        { timeout: 5_000, interval: 100 });
+      expect(await stalledWakes(f.companyId, f.waiterId)).toMatchObject([{ agentId: f.agentId }]);
+      expect(releaseHints.map(hint => JSON.parse(hint) as { companyId?: string; stallGate?: { workspaceId?: string } }))
+        .toContainEqual({ companyId: f.companyId, stallGate: { workspaceId: held.workspaceId } });
+      await heartbeat!.drainActiveRunExecutions();
+      await recoveryService(db, { enqueueWakeup: heartbeat!.wakeup }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+      expect(await stalledWakes(f.companyId, f.waiterId)).toHaveLength(1);
+      expect(errors).toEqual([]);
+    } finally { stop(); }
+  }, 60_000);
+
+  it("does not signal on a failed or partial stop receipt, another workspace, or a paused waiter", async () => {
+    const { coordinator: work } = await startWorker();
+    const f = await baseFixture("blocked");
+    const waiter = { agentId: f.agentId, issueId: f.waiterId };
+    const held = await holdWorkspaceForEndedWriter(f, waiter, "main");
+    await markWaiterSetupRefused(f, waiter);
+    const paused = await addWaiter(f, "paused", "paused");
+    await db.update(issues).set({ executionWorkspaceId: held.workspaceId }).where(eq(issues.id, paused.issueId));
+    await markWaiterSetupRefused(f, paused);
+    const other = await addWaiter(f, "other");
+    const otherHeld = await holdWorkspaceForEndedWriter(f, other, "other");
+    await markWaiterSetupRefused(f, other);
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, held.leaseId));
+    const prepared = await prepareSandboxStopAndRetain(db, lease!);
+    expect(prepared).not.toBeNull();
+    const attemptId = String(prepared!.metadata!.pendingCleanupAttemptId);
+    await db.transaction(tx => notifyCompanyRecovery(tx, f.companyId));
+    await expectDeadline(work, 60);
+    expect(await stalledWakes(f.companyId, f.waiterId)).toEqual([]);
+    expect(await stalledWakes(f.companyId, paused.issueId)).toEqual([]);
+    expect(await stalledWakes(f.companyId, other.issueId)).toEqual([]);
+    const releaseHints: string[] = [];
+    const stop = subscribeDatabaseWork(db, DELIVERY_QUEUES.activeRecoveryActions, (event, hints) => {
+      if (event === "settled" && hints) releaseHints.push(...hints);
+    });
+    try {
+      // A stale attempt cannot settle the lease or signal its workspace.
+      expect(await settleStopOnlyCleanup(db, prepared!, { attemptId: randomUUID(),
+        receipt: { providerLeaseId: held.providerLeaseId, state: "stopped" } })).toBeNull();
+      expect(releaseHints).toEqual([]);
+      // A receipt for another sandbox is partial: the stop stays pending and unsignalled.
+      const wrongProvider = await settleStopOnlyCleanup(db, prepared!, { attemptId,
+        receipt: { providerLeaseId: "other-provider-lease", state: "stopped" } });
+      expect(wrongProvider).toMatchObject({ status: "pending_cleanup", cleanupStatus: "failed" });
+      expect(wrongProvider?.metadata?.sandboxStopAndRetainReceipt).toBeUndefined();
+      expect(releaseHints).toEqual([]);
+      // A failed provider result also leaves the workspace held and unsignalled.
+      const failed = await settleStopOnlyCleanup(db, wrongProvider!, { attemptId,
+        receipt: { providerLeaseId: held.providerLeaseId, state: "failed" } });
+      expect(failed).toMatchObject({ status: "pending_cleanup", cleanupStatus: "failed" });
+      expect(failed?.metadata?.sandboxStopAndRetainReceipt).toBeUndefined();
+      expect(releaseHints).toEqual([]);
+      // Only the successful stopped receipt signals this workspace, waking its
+      // active waiter and neither the paused waiter nor the waiter on another workspace.
+      const settled = await settleStopOnlyCleanup(db, failed!, { attemptId,
+        receipt: { providerLeaseId: held.providerLeaseId, state: "stopped" } });
+      expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
+      await vi.waitFor(async () => expect(await stalledWakes(f.companyId, f.waiterId)).toHaveLength(1),
+        { timeout: 5_000, interval: 100 });
+      const stallGates = releaseHints.map(hint => JSON.parse(hint) as { companyId?: string; stallGate?: { workspaceId?: string } })
+        .filter(hint => hint.stallGate !== undefined);
+      expect(stallGates).toEqual([{ companyId: f.companyId, stallGate: { workspaceId: held.workspaceId } }]);
+      expect(await stalledWakes(f.companyId, paused.issueId)).toEqual([]);
+      expect(await stalledWakes(f.companyId, other.issueId)).toEqual([]);
+      await heartbeat!.drainActiveRunExecutions();
+      await recoveryService(db, { enqueueWakeup: heartbeat!.wakeup }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+      expect(await stalledWakes(f.companyId, f.waiterId)).toHaveLength(1);
+      expect(await stalledWakes(f.companyId, paused.issueId)).toEqual([]);
+      expect(await stalledWakes(f.companyId, other.issueId)).toEqual([]);
+      expect(otherHeld.workspaceId).not.toBe(held.workspaceId);
+      expect(errors).toEqual([]);
+    } finally { stop(); }
   }, 60_000);
 });
