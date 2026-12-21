@@ -10,7 +10,7 @@ import { recordRequiredWorkspaceRestoreFailure } from "../../services/legacy-exe
 import { recoverRetainedWorkspace } from "../../services/workspace-recovery.js";
 import { readSystemRecovery } from "../../services/system-recovery-state.js";
 import { settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
-import { continueHeldExecutions, heldExecutionsAwaitingFreshContinuation } from "../../services/fresh-continuation-fallback.js";
+import { continueHeldExecutions, ensureFreshContinuation, heldExecutionsAwaitingFreshContinuation } from "../../services/fresh-continuation-fallback.js";
 import { describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -33,6 +33,7 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
     // Hold capacity until we can observe the independently admitted replacement.
     const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
+    // Replace the transport harness's receipt stub with the real queue.
     f.wakeup.mockImplementation((id, options) => heartbeat.wakeup(id, { ...options, allowRunCoalescing: false }));
     const oldHead = "e".repeat(40), newHead = "f".repeat(40);
     let head = oldHead;
@@ -76,6 +77,8 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     await deliver("synchronize");
     await expect.poll(async () => (await wakes()).find(w => w.status === "deferred_issue_execution")?.id, { timeout: 10_000 }).toBeTruthy();
     const [, replacement] = await wakes();
+    expect(replacement).toMatchObject({ source: "assignment", requestedByActorType: "user", runId: null });
+    expect(replacement.payload).not.toHaveProperty("chatConversationId");
     const review = githubChatReviewService(db, f.providerFetch, id => heartbeat.cancelRun(id,
       "A replacement GitHub review is queued for the current head",
       { expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true }));
@@ -90,8 +93,6 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     const [stopped] = await h.readHeartbeatRunsById(runId);
     expect(stopped.status).toBe("cancelled");
     expect(replacement.requestedAt.getTime()).toBeLessThan(stopped.finishedAt!.getTime());
-    if (scenario === "replacement withdrawn") await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
-      .where(eq(agentWakeupRequests.id, replacement.id));
     await recordRequiredWorkspaceRestoreFailure(db, stopped, { workspaceRestoreFailure: "restore_failed" }, lease, { ownedBySystem: true });
     const [held] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.fingerprint, `native-workspace:${runId}`)));
@@ -109,6 +110,12 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     await settleUnrecoverableExecutions(db);
     const now = new Date(Date.now() + 21 * 60_000);
     const candidates = await heldExecutionsAwaitingFreshContinuation(db, now, 10);
+    if (scenario === "replacement withdrawn") {
+      // A worker can already have the run id when a receipt is withdrawn.
+      await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
+        .where(eq(agentWakeupRequests.id, replacement.id));
+      expect((await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery", now })).kind).not.toBe("continued");
+    }
     const outcome = await continueHeldExecutions(db, now);
     const workspace = async () => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId)))[0];
     for (let i = 0; i < 2; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: replacement.id });
@@ -122,6 +129,10 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     expect.soft(candidates.some(row => row.runId === runId)).toBe(true);
     expect.soft(outcome.continued).toBe(1);
     expect.soft((await hold()).outcome).toBe("restored");
+    const [settled] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${runId}`));
+    expect.soft(settled?.evidence).toMatchObject({ continuationDelivery: "not_requested",
+      freshContinuation: { delivery: "saved_input", isolation: "remote_epoch", stopProof: "unproven_epoch_abandoned" } });
     expect.soft((await workspace()).metadata).toMatchObject({ remoteWorkspace: { epoch: 2, writerRunId: null, dirty: false, location: null },
       remoteWorkspaceAbandonedEpochs: [{ runId, epoch: 1, location }] });
     expect(promoted.runId).toBeTruthy();
