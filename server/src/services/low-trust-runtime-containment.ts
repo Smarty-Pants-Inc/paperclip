@@ -9,6 +9,9 @@ import {
   isIssueWithinLowTrustBoundary,
 } from "./trust-preset-resolver.js";
 
+// Fork: the boundary reads also run inside a caller's open transaction.
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
 export const LOW_TRUST_RUNTIME_MANAGEMENT_TOOL_CLASS = "runtime.manage";
 
 export function isLowTrustRuntimeManagementAllowed(resolution: TrustPresetResolution) {
@@ -16,7 +19,8 @@ export function isLowTrustRuntimeManagementAllowed(resolution: TrustPresetResolu
     (resolution.boundary.allowedToolClasses ?? []).includes(LOW_TRUST_RUNTIME_MANAGEMENT_TOOL_CLASS);
 }
 
-async function issueIdIsDescendantOf(db: Db, issueId: string, rootIssueId: string, companyId: string) {
+// Fork: accepts the caller's open transaction.
+async function issueIdIsDescendantOf(db: Db | DbTransaction, issueId: string, rootIssueId: string, companyId: string) {
   let cursor: string | null = issueId;
   // Keep the runtime preflight aligned with authorization while bounding DB work.
   for (let depth = 0; cursor && depth < LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH; depth += 1) {
@@ -33,7 +37,7 @@ async function issueIdIsDescendantOf(db: Db, issueId: string, rootIssueId: strin
 }
 
 async function workspaceIssueWithinLowTrustBoundary(input: {
-  db?: Db;
+  db?: Db | DbTransaction;
   boundary: Extract<TrustPresetResolution, { kind: "low_trust_review" }>["boundary"];
   issue: { companyId: string; id?: string | null; projectId?: string | null };
 }) {
@@ -45,7 +49,7 @@ async function workspaceIssueWithinLowTrustBoundary(input: {
 /** The run-start boundary test above, without human direction, for a task an agent is about to create or assign:
  * the task itself, or its parent chain up to the boundary's root issue. */
 export async function isTaskWithinLowTrustBoundary(
-  db: Db,
+  db: Db | DbTransaction,
   boundary: Extract<TrustPresetResolution, { kind: "low_trust_review" }>["boundary"],
   task: { companyId: string; id?: string | null; projectId?: string | null; parentId?: string | null },
 ) {

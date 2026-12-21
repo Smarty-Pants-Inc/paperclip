@@ -49,6 +49,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { authorizationService } from "../services/authorization.js";
+import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-trust-boundary.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   addChannelMember,
@@ -103,6 +104,7 @@ import {
   serializeCommentView,
   touchChannelsLastActivity,
   tryResolveFastBoardReadActor,
+  type DbOrTx,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
@@ -409,11 +411,15 @@ export function headlessChannelsSchemasRoutes(
         requiredAction,
       });
 
-      const result = await createChannelPost(db, companyId, actor, body,
+      const result = await createChannelPost(db, companyId, actor, body, {
         // Work for another person's primary agent is theirs to assign (the rule lets some actors through outright).
-        primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
+        ...(primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
           assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
-        });
+        }),
+        // Fork: the assignee trust-boundary check, run on the caller's open transaction.
+        assertTaskInAssigneeTrustBoundary: (tx: DbOrTx, agentId: string, task: { projectId: string | null; parentId: string | null }) =>
+          assertAgentTaskInAssigneeTrustBoundary(tx, req.actor, companyId, agentId, task),
+      });
       if (
         result.created &&
         result.issue.status === "todo" &&
@@ -547,9 +553,14 @@ export function headlessChannelsSchemasRoutes(
         companyId,
         actor,
         req.body ?? {},
-        // Work for another person's primary agent is theirs to assign (the rule lets some actors through outright).
-        primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
-          assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
+        {
+          // Work for another person's primary agent is theirs to assign (the rule lets some actors through outright).
+          ...(primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
+            assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
+          }),
+          // Fork: the assignee trust-boundary check, run on the caller's open transaction.
+          assertTaskInAssigneeTrustBoundary: (tx: DbOrTx, agentId: string, task: { projectId: string | null; parentId: string | null }) =>
+            assertAgentTaskInAssigneeTrustBoundary(tx, req.actor, companyId, agentId, task),
         },
       );
       if (!result.idempotentReplay) {

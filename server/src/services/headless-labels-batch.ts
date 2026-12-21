@@ -51,6 +51,7 @@ import {
   resolveIssueByIdOrIdentifier,
   resolveProjectReference,
   touchChannelsLastActivity,
+  type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
 import {
@@ -287,7 +288,15 @@ export async function createBatchIssuesPlan(
   actor: HeadlessActorContext,
   rawInput: unknown,
   /** Runs before any write with each agent a task would be assigned to; throws to refuse. */
-  options: { assertMayAssignAgent?: (agentId: string) => Promise<void> } = {},
+  options: {
+    assertMayAssignAgent?: (agentId: string) => Promise<void>;
+    // Fork: the assignee trust-boundary check, run on the caller's open transaction.
+    assertTaskInAssigneeTrustBoundary?: (
+      db: DbOrTx,
+      agentId: string,
+      task: { projectId: string | null; parentId: string | null },
+    ) => Promise<void>;
+  } = {},
 ): Promise<BatchCreateIssuesResult> {
   const plan = validateAndSortBatchPlan(rawInput);
   if (!plan.ok) {
@@ -400,7 +409,14 @@ export async function createBatchIssuesPlan(
         assigneeAgentId: task.assigneeAgentId,
         for: task.for,
       });
-      if (assigneeAgentId) await options.assertMayAssignAgent?.(assigneeAgentId);
+      if (assigneeAgentId) {
+        await options.assertMayAssignAgent?.(assigneeAgentId);
+        // Fork: the assignee trust-boundary check, run on the caller's open transaction.
+        await options.assertTaskInAssigneeTrustBoundary?.(tx, assigneeAgentId, {
+          projectId: taskProjectId,
+          parentId: null,
+        });
+      }
 
       resolvedTaskConfigs.push({
         projectId: taskProjectId,
