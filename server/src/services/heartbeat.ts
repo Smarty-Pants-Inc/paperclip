@@ -2681,10 +2681,16 @@ export function heartbeatService(
                   : await executionWorkspacesSvc.releaseAncestorWorkspaceBindingAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
                 const reconciledProjectWorkspace = run.processLossRetryCount > 0 ? false
                   : await executionWorkspacesSvc.reconcileStaleProjectWorkspaceAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
-                if (changed || released || reconciledProjectWorkspace) {
+                if (changed) {
                   delete context.resumeSessionParams;
                   delete context.resumeSessionDisplayId;
                   context.workspaceSelectionChanged = true;
+                } else if (released || reconciledProjectWorkspace) {
+                  // An automatic binding repair moves the workspace, not the conversation:
+                  // the kept native session resumes in the new workspace.
+                  delete context.resumeSessionParams;
+                  delete context.resumeSessionDisplayId;
+                  context.workspaceBindingReconciled = true;
                 }
               }
               return readiness;

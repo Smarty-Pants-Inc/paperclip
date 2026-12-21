@@ -56,6 +56,7 @@ import {
   continueHeldExecutions,
   freshContinuationKeepsSession,
   freshContinuationCheckDue,
+  nativeSessionKeepForSourceRun,
   recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds,
 } from "./fresh-continuation-fallback.js";
@@ -784,6 +785,23 @@ export async function deliverReconciledExecutions(
         releasePace = pace?.release ?? null;
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { releasePace?.(); await deferRefusedContinuation(action); continue; }
+        // A kept conversation survives the workspace repair: the continuation
+        // starts in a fresh isolated workspace, not a fresh provider session.
+        // Only a saved point that cannot be accepted starts fresh, and then the
+        // task names the refusal reason.
+        const keep = freshContinuationKeepsSession(action.evidence)
+          ? { kept: true as const }
+          : action.evidence.freshContinuation
+            ? { kept: false as const }
+            : await nativeSessionKeepForSourceRun(db, { companyId: action.companyId, runId: decision.runId });
+        const keepRefusal = "refusal" in keep && keep.refusal
+          ? keep.refusal
+          : (action.evidence.freshContinuation as { sessionKeepRefusal?: { code?: string } } | undefined)?.sessionKeepRefusal;
+        if (keepRefusal?.code) {
+          await db.update(issueRecoveryActions).set({
+            nextAction: sql`case when coalesce(${issueRecoveryActions.nextAction}, '') like ${`%${keepRefusal.code}%`} then ${issueRecoveryActions.nextAction} else concat(coalesce(${issueRecoveryActions.nextAction}, ''), ${` (${keepRefusal.code})`}) end`,
+          }).where(and(eq(issueRecoveryActions.companyId, action.companyId), eq(issueRecoveryActions.id, action.id)));
+        }
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -798,8 +816,8 @@ export async function deliverReconciledExecutions(
             recoveryActionId: action.id,
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
-            // A continuation of a run that ran no turn of the task's session resumes it; any other starts fresh.
-            ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
+            ...(keep.kept ? {} : { forceFreshSession: true }),
+            ...(keepRefusal?.code ? { sessionKeepRefusal: keepRefusal } : {}),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"

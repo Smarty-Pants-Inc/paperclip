@@ -20,7 +20,7 @@ import {
   reattachHoldScope as configuredReattachHoldScope,
   type ReattachHoldScope,
 } from "./run-admission.js";
-import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
@@ -4436,6 +4436,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (executionReconciliationWake && !issueId) return null;
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
+    let taskRetryKeepsSession = false;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
@@ -4454,10 +4455,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
       personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
-      // An automatic Retry of a run that ended on a controller interruption before any provider turn resumes the
-      // task's session: nothing ran in it. A person's own Retry, and every other source, starts a fresh session.
-      if (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, { companyId: receipt.companyId, runId: retry.sourceRunId }))
-        enrichedContextSnapshot.forceFreshSession = true;
+      // An automatic Retry resumes the task's kept conversation when the run ran nothing in it (controller-lease
+      // failure before any provider turn) or when the task's saved pointer and checkpoint accept that session.
+      // Fresh workspace isolation is not a fresh session. A person's own Retry (no initiatedBy) starts fresh.
+      const keep = retry.initiatedBy
+        ? await nativeSessionKeepForSourceRun(db, { companyId: receipt.companyId, runId: retry.sourceRunId })
+        : { kept: false as const };
+      taskRetryKeepsSession = keep.kept;
+      if (!retry.initiatedBy || !keep.kept) enrichedContextSnapshot.forceFreshSession = true;
+      else delete enrichedContextSnapshot.forceFreshSession;
+      if ("refusal" in keep && keep.refusal) enrichedContextSnapshot.sessionKeepRefusal = keep.refusal;
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
       if (retry.boardMessageOrigin) enrichedContextSnapshot.boardMessageRetry = true;
@@ -7183,7 +7190,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (savedPerson?.kind === "comment") savedPerson = null;
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
-            if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+            if (!taskRetryKeepsSession && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
