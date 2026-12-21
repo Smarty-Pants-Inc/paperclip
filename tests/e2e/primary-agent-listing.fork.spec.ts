@@ -77,6 +77,8 @@ test("a person hides and shows their own Smarty in SMARTIES, and nobody else can
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand } },
     });
     const annSmarty = await agent("Ann's Smarty", true);
+    // Ann's second agent, made now so that nothing its creation sets off is still arriving at the end of the test.
+    const annSpare = await agent("Ann's spare");
     expect(await ok(a.page, "GET", `/api/companies/${company.id}/primary-agent/me`)).toMatchObject({ primaryAgentId: annSmarty.id });
 
     // Bea signs up, joins by Ann's invite, and Ann (instance admin) makes Bea's Smarty hers.
@@ -159,6 +161,22 @@ test("a person hides and shows their own Smarty in SMARTIES, and nobody else can
     await expect(annSwitch).toHaveAttribute("aria-checked", "true", { timeout: 20_000 });
     await b.page.reload();
     await expect(listedRow(b.page, "Ann's Smarty", ann.name)).toBeVisible({ timeout: 45_000 });
+
+    // Ann makes her spare agent her primary, and Bea opens its page: its name is fixed. Bea keeps that page open while
+    // Ann goes back to her Smarty: without a reload, the page drops the fixed name of the agent that is nobody's
+    // primary now, as the server lets it be renamed. (The spare never runs, so nothing else refreshes the page.)
+    await ok(a.page, "PUT", `/api/companies/${company.id}/primary-agent/me`, { primaryAgentId: annSpare.id });
+    await expect(listedRow(b.page, "Ann's spare", ann.name)).toBeVisible({ timeout: 45_000 });
+    await b.page.goto(`/${company.issuePrefix}/agents/${annSpare.id}/instructions`);
+    const spareFixed = b.page.getByRole("heading", { name: "Ann's spare. This Smarty's name is fixed.", exact: true });
+    await expect(spareFixed).toBeVisible({ timeout: 45_000 });
+    await ok(a.page, "PUT", `/api/companies/${company.id}/primary-agent/me`, { primaryAgentId: annSmarty.id });
+    // The change reaches Bea's open page as a live event: her SMARTIES list shows Ann's Smarty again, and the same
+    // event takes the fixed name off the spare.
+    await expect(listedRow(b.page, "Ann's Smarty", ann.name)).toBeVisible({ timeout: 45_000 });
+    await expect(spareFixed).toHaveCount(0);
+    await expect(b.page.getByRole("heading", { name: "Ann's spare", exact: true })).toBeVisible();
+    expect((await ok<{ nameFixed?: boolean }>(b.page, "GET", `/api/agents/${annSpare.id}`)).nameFixed).toBe(false);
   } finally {
     await a.context.close();
     await b.context.close();
