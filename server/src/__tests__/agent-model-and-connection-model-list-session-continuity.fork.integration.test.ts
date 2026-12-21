@@ -216,6 +216,21 @@ describePostgres("a saved Pi session across agent and connection model edits (fo
     expect(again.prepared.taskResumeSessionId).toBe(later.sessionId);
   });
 
+  it("reads a previously list-free session after an addition, never after removal of the selected model", async () => {
+    const model = "paperclip/model-a";
+    const f = await seedAgentFixture({ provider: "pi_rpc", model });
+    const issueId = f.issueIds[0]!;
+    const routing = { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: "http://127.0.0.1:9/v1" };
+    const previous = await prepareSession(f, issueId, { runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: routing }, save: true });
+    const saved = await readTaskSession(f, issueId);
+    const taskSession = { ...saved!, sessionParamsJson: { ...saved!.sessionParamsJson,
+      [SESSION_OMITTED_CATALOG_KEY]: sessionCatalogDigest([{ id: "model-a" }]) } };
+    const read = (ids: string[]) => prepareSession(f, issueId, { taskSession,
+      runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: { ...routing, models: ids.map(id => ({ id })) } } });
+    expect((await read(["model-a", "model-b"])).prepared.taskResumeSessionId).toBe(previous.sessionId);
+    expect((await read(["model-b"])).prepared.taskResumeSessionId).toBeNull();
+  });
+
   it("switches to a gateway-offered task model outside the connection hints without resetting", async () => {
     const server = createServer((_req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
