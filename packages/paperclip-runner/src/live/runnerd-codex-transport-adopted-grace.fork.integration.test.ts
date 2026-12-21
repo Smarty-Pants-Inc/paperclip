@@ -14,7 +14,7 @@ type AdoptedOverride = {
   isAlive: () => Promise<boolean> | boolean;
 };
 
-async function createAdoptedRunnerFixture() {
+async function createAdoptedRunnerFixture(...codexFlags: string[]) {
   const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-adopt-grace-"));
   const server = createServer();
   let authority: DurablePrpControlPlane | null = null;
@@ -58,7 +58,7 @@ async function createAdoptedRunnerFixture() {
   const options = {
     runnerBinary: defaultCapabilityRunnerdBinary(),
     codexCommand: fakeCodex,
-    codexArgs: fakeCodexArgs(stateDirectory),
+    codexArgs: fakeCodexArgs(stateDirectory, ...codexFlags),
     stateDirectory,
     prpIdentity: identity,
     lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
@@ -239,45 +239,135 @@ it("refuses an adopted runner at once when its liveness probe reads not alive", 
   }
 }, 30_000);
 
-it("refuses a request made inside the probe error window instead of serving it", async () => {
-  const fixture = await createAdoptedRunnerFixture();
-  const probeError = new Error("fixture liveness probe unavailable");
-  let rejectLiveness = false;
-  let probeErrors = 0;
+// An adopted, verified Runner loses its connection while its liveness probe starts failing. A probe error proves
+// neither exit nor life: a request made then waits, and its caller hears one outcome, the one that really happened.
+async function disconnectedAdoptedRunner(options: { graceMs?: number; codexFlags?: string[]; startTurn?: boolean } = {}) {
+  const fixture = await createAdoptedRunnerFixture(...(options.codexFlags ?? []));
+  const probe = { mode: "alive" as "alive" | "error" | "exited", errors: 0 };
+  const adopted = fixture.createAdopted({
+    runnerReconnectGraceMs: options.graceMs ?? 60_000,
+    isAlive: () => {
+      if (probe.mode === "error") {
+        probe.errors += 1;
+        return Promise.reject(new Error("fixture liveness probe unavailable"));
+      }
+      return probe.mode === "exited" ? false : process.kill(fixture.runnerPid!, 0);
+    },
+  });
   try {
-    const adopted = fixture.createAdopted({
-      runnerReconnectGraceMs: 60_000,
-      isAlive: () => {
-        if (rejectLiveness) {
-          probeErrors += 1;
-          return Promise.reject(probeError);
-        }
-        try {
-          return process.kill(fixture.runnerPid!, 0);
-        } catch {
-          return false;
-        }
-      },
-    });
-    await expect(adopted.transport.request("thread/read", {})).resolves.toEqual(
-      expect.objectContaining({ thread: expect.objectContaining({ id: "codex-thread-1" }) }),
-    );
+    await adopted.transport.request("thread/read", {});
     await vi.waitFor(() => expect(fixture.authority?.activeRunnerConnectionCount()).toBe(1), { timeout: 5_000 });
+    const authority = fixture.authority!;
+    const turn = options.startTurn
+      ? (await adopted.transport.request("turn/start", { input: [{ type: "text", text: "Wait for my message" }] })).turn as { id: string }
+      : null;
     fixture.denyUpgrades();
     fixture.dropConnections();
-    await vi.waitFor(() => expect(fixture.authority?.activeRunnerConnectionCount()).toBe(0), { timeout: 5_000 });
-    rejectLiveness = true;
-    await vi.waitFor(() => expect(probeErrors).toBeGreaterThanOrEqual(1), { timeout: 5_000 });
-    const before = fixture.authority!.store.state.commands
-      .filter((command) => command.type === "session.snapshot")
-      .map((command) => ({ commandId: command.commandId, status: command.status }));
-    await expect(adopted.transport.request("thread/read", {})).rejects.toThrow(probeError.message);
-    const after = fixture.authority!.store.state.commands
-      .filter((command) => command.type === "session.snapshot")
-      .map((command) => ({ commandId: command.commandId, status: command.status }));
-    expect(after).toHaveLength(before.length + 1);
-    expect(after.at(-1)?.status).toBe("pending");
+    await vi.waitFor(() => expect(authority.activeRunnerConnectionCount()).toBe(0), { timeout: 5_000 });
+    probe.mode = "error";
+    const reconnect = async () => {
+      fixture.allowUpgrades();
+      await vi.waitFor(() => expect(authority.activeRunnerConnectionCount()).toBe(1), { timeout: 10_000 });
+    };
+    const statuses = (type: string) => authority.store.state.commands.filter((command) => command.type === type).map((command) => command.status);
+    // Several probes fail while the request waits.
+    const probesFail = async () => {
+      const before = probe.errors;
+      await vi.waitFor(() => expect(probe.errors).toBeGreaterThan(before + 2), { timeout: 10_000 });
+    };
+    return { fixture, adopted, probe, turn, reconnect, statuses, probesFail };
+  } catch (error) {
+    await fixture.cleanup();
+    throw error;
+  }
+}
+
+/** Follows one request without letting it reject unobserved. */
+function follow(request: Promise<unknown>) {
+  const state = { settled: false, ok: false, message: "" };
+  const done = request.then(() => { state.ok = true; }, (error) => { state.message = String((error as Error).message); })
+    .finally(() => { state.settled = true; });
+  return { state, done };
+}
+
+it("keeps an edit waiting through probe errors and applies it once, with one answer, on reconnect", async () => {
+  const { fixture, adopted, probe, reconnect, statuses, probesFail } = await disconnectedAdoptedRunner();
+  try {
+    const edit = follow(adopted.transport.request("thread/goal/set", { objective: "Edited while disconnected", status: "paused" }));
+    await probesFail();
+    expect(edit.state.settled, edit.state.message).toBe(false);
+    // The probe still fails when the Runner returns: its authenticated connection is the proof.
+    expect(probe.mode).toBe("error");
+    await reconnect();
+    await edit.done;
+    expect(edit.state).toEqual({ settled: true, ok: true, message: "" });
+    expect(statuses("session.goal.set")).toEqual(["completed"]);
+    await expect(adopted.transport.request("thread/goal/get", {})).resolves.toEqual(expect.objectContaining({
+      goal: expect.objectContaining({ objective: "Edited while disconnected" }) }));
   } finally {
     await fixture.cleanup();
   }
-}, 30_000);
+}, 40_000);
+
+it("delivers a person's message once when it is sent, and sent again, inside the window", async () => {
+  const { fixture, adopted, probe, turn, reconnect, statuses, probesFail } = await disconnectedAdoptedRunner({
+    codexFlags: ["--linger-after-turn-start"], startTurn: true });
+  try {
+    const send = () => follow(adopted.transport.request("turn/steer", { expectedTurnId: turn!.id, correlationId: "message-1",
+      input: [{ type: "text", text: "Change direction" }] }));
+    const first = send();
+    await probesFail();
+    expect(first.state.settled, first.state.message).toBe(false);
+    probe.mode = "alive";
+    const again = send();
+    await reconnect();
+    await Promise.all([first.done, again.done]);
+    expect([first.state, again.state]).toEqual([{ settled: true, ok: true, message: "" }, { settled: true, ok: true, message: "" }]);
+    expect(statuses("turn.steer")).toEqual(["completed"]);
+  } finally {
+    await fixture.cleanup();
+  }
+}, 60_000);
+
+it("keeps a turn start waiting through probe errors and starts it once on reconnect", async () => {
+  const { fixture, adopted, reconnect, statuses, probesFail } = await disconnectedAdoptedRunner();
+  try {
+    const start = follow(adopted.transport.request("turn/start", { input: [{ type: "text", text: "Go on" }] }));
+    await probesFail();
+    expect(start.state.settled, start.state.message).toBe(false);
+    await reconnect();
+    await start.done;
+    expect(start.state).toEqual({ settled: true, ok: true, message: "" });
+    expect(statuses("turn.start")).toEqual(["completed"]);
+  } finally {
+    await fixture.cleanup();
+  }
+}, 60_000);
+
+it("fails a waiting request at once when the Runner is proven exited", async () => {
+  const { fixture, adopted, probe, probesFail } = await disconnectedAdoptedRunner();
+  try {
+    const edit = follow(adopted.transport.request("thread/goal/set", { objective: "Never applied", status: "paused" }));
+    await probesFail();
+    expect(edit.state.settled).toBe(false);
+    probe.mode = "exited";
+    await vi.waitFor(() => expect(edit.state.settled).toBe(true), { timeout: 5_000 });
+    expect(edit.state.ok).toBe(false);
+    expect(edit.state.message).toMatch(/runnerd exited|native_adopted_runner_exited/);
+  } finally {
+    await fixture.cleanup();
+  }
+}, 40_000);
+
+it("fails a waiting request when the grace ends with the Runner still unverified", async () => {
+  const { fixture, adopted, probesFail } = await disconnectedAdoptedRunner({ graceMs: 5_000 });
+  try {
+    const edit = follow(adopted.transport.request("thread/goal/set", { objective: "Never applied", status: "paused" }));
+    await probesFail();
+    await vi.waitFor(() => expect(edit.state.settled).toBe(true), { timeout: 12_000 });
+    expect(edit.state.ok).toBe(false);
+    expect(edit.state.message).toContain("native_adopted_runner_identity_unverifiable");
+  } finally {
+    await fixture.cleanup();
+  }
+}, 40_000);
