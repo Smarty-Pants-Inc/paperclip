@@ -37,7 +37,8 @@ import {
   validatePrpEvent,
   validatePrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
-import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeartbeatRunEventInput,
+import { abandonNativeTurnDispatchAdmission, appendHeartbeatRunEvent, appendHeartbeatRunEventBatch,
+  insertNativeTurnDispatchAdmission, type AppendHeartbeatRunEventInput,
   type AppendHeartbeatRunEventResult, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
@@ -309,6 +310,28 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   #assertActive(options?: { signal: AbortSignal }): void {
     this.#assertControllerActive?.();
     options?.signal.throwIfAborted();
+  }
+
+  /**
+   * Persist turn admission before the Runner may release the prompt. The
+   * canonical `turn.accepted` event adopts this row, preserving its time.
+   */
+  async admitTurnDispatch(turnId = ""): Promise<{ abandon(): Promise<void> }> {
+    this.#assertActive();
+    const admission = await insertNativeTurnDispatchAdmission(this.#db, {
+      companyId: this.#binding.companyId,
+      runId: this.#binding.runId,
+      agentId: this.#binding.agentId,
+      turnId,
+    });
+    return {
+      abandon: () => abandonNativeTurnDispatchAdmission(this.#db, {
+        companyId: this.#binding.companyId,
+        runId: this.#binding.runId,
+        agentId: this.#binding.agentId,
+        admissionId: admission.admissionId,
+      }),
+    };
   }
 
   async #waitWhilePending(
@@ -632,6 +655,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         canonicalPayload: event as unknown as Record<string, unknown>,
       },
       assertWritable: () => this.#assertActive(options),
+      ...(event.eventType === "turn.accepted" && event.sourceKind === "runner" ? { adoptTurnDispatchAdmission: true as const } : {}),
       // Across processes a remote run's events commit only while its coordinator still names this owner.
       ...(this.#nativeRecovery && crossProcessWorkEnabled() ? { owner: this.#nativeRecovery.owner } : {}),
     };

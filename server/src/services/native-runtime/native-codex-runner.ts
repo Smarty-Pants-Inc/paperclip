@@ -14,6 +14,7 @@ import { agentSessionGoalActions, agentTaskSessions } from "@paperclipai/db";
 
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { failRunnerGoalAction } from "../runner-goals.js";
+import { abandonNativeTurnDispatchAdmission, insertNativeTurnDispatchAdmission } from "../heartbeat-run-events.js";
 import {
   BUNDLED_REMOTE_RUNNER_IDENTITY_MISMATCH,
   bundledRemoteRunnerRelease,
@@ -459,6 +460,7 @@ export async function executeNativeCodexRunner(input: {
     runnerDigest,
   });
 
+  let turnAdmissionId: string | null = null;
   prepared.queueCommand("run.prepare", buildNativeRunnerPreparePayload({
     cwd: input.cwd,
     model: input.model,
@@ -490,6 +492,13 @@ export async function executeNativeCodexRunner(input: {
       `goal_${recoveryGoalRequestId}`,
     );
   } else {
+    const admission = await insertNativeTurnDispatchAdmission(input.db, {
+      companyId: input.companyId,
+      runId: input.runId,
+      agentId: input.agentId,
+      turnId: input.turnId,
+    });
+    turnAdmissionId = admission.admissionId;
     prepared.queueCommand("turn.start", { text: input.prompt }, `turn_${input.runId}`);
   }
 
@@ -626,6 +635,14 @@ export async function executeNativeCodexRunner(input: {
     }
     throw error;
   } finally {
+    if (turnAdmissionId !== null) {
+      await abandonNativeTurnDispatchAdmission(input.db, {
+        companyId: input.companyId,
+        runId: input.runId,
+        agentId: input.agentId,
+        admissionId: turnAdmissionId,
+      }).catch(() => undefined);
+    }
     await stopChild(child, exit).catch(() => undefined);
     await prepared.release();
   }

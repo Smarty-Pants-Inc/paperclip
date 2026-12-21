@@ -7,9 +7,10 @@ import { isSafeNativeChatProgressEventType } from "../safe-native-chat-progress.
 import { notifyChatNativeProgress } from "../chat-native-progress-notifications.js";
 import { createHash } from "node:crypto";
 
-import { and, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { runActivityTouch } from "../run-activity-clock.js";
 import { readNativeEventEvidenceOutcome } from "./evidence-classifier.js";
+import { NATIVE_TURN_DISPATCH_ADMISSION_KEY } from "../heartbeat-run-events.js";
 
 const NATIVE_TURN_END_EVENT_TYPES = new Set(["turn.completed", "turn.failed", "turn.cancelled", "turn.interrupted"]);
 
@@ -312,6 +313,48 @@ export class NativeRunCoordinatorStore {
       const expectedSourceSeq = (previous?.sourceSeq ?? 0) + 1;
       if (event.sourceSeq !== expectedSourceSeq) {
         throw new Error("native_event_source_gap");
+      }
+
+      if (event.eventType === "turn.accepted") {
+        const [marker] = await tx.execute<Record<string, unknown>>(sql`
+          select id from heartbeat_run_events
+          where run_id = ${this.#binding.runId} and event_type = 'turn.accepted'
+            and source_event_id is null
+            and payload -> ${NATIVE_TURN_DISPATCH_ADMISSION_KEY} is not null
+          order by id desc limit 1
+          for update
+        `);
+        if (marker) {
+          const [adopted] = await tx.execute<Record<string, unknown>>(sql`
+            update heartbeat_run_events
+            set stream = 'system',
+                level = ${event.eventType.includes("failed") ? "error" : "info"}::text,
+                payload = ${sql.param({ prpEvent: canonicalPayload }, heartbeatRunEvents.payload)}::jsonb,
+                source_instance_id = ${event.sourceInstanceId}::text,
+                source_event_id = ${event.sourceEventId}::text,
+                source_seq = ${event.sourceSeq}::bigint,
+                source_payload_sha256 = ${payloadDigest}::text,
+                protocol_schema_version = ${event.schemaVersion}::integer
+            where id = ${Number(marker.id)} and run_id = ${this.#binding.runId}
+            returning seq
+          `);
+          if (!adopted) throw new Error("native_event_not_persisted");
+          await tx
+            .update(heartbeatRuns)
+            .set({ updatedAt: runActivityTouch(new Date()) })
+            .where(eq(heartbeatRuns.id, this.#binding.runId));
+          await tx.execute(sql`
+            delete from heartbeat_run_events
+            where run_id = ${this.#binding.runId} and id <> ${Number(marker.id)} and event_type = 'turn.accepted'
+              and source_event_id is null
+              and payload -> ${NATIVE_TURN_DISPATCH_ADMISSION_KEY} is not null
+          `);
+          return {
+            disposition: "committed" as const,
+            cursor: Number(adopted.seq),
+            highestContiguousSourceSeq: event.sourceSeq,
+          };
+        }
       }
 
       if (isSafeNativeChatProgressEventType(event.eventType)) {
