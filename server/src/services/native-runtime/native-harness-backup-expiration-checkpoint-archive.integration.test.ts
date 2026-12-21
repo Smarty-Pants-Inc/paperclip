@@ -15,7 +15,7 @@ import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import { nativeHarnessBackupExpirationService } from "./native-harness-backup-expiration.js";
-import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
+import { nativeCheckpointRetirement, readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { compactSettledNativeRunnerCheckpoints } from "./native-runner-checkpoint-compaction.js";
 
 const ARCHIVE_NAMESPACE = "native-runner-checkpoint-archive/v1";
@@ -34,6 +34,29 @@ type Archive = {
   manifest: { partCount: number; totalBytes: number; parts: ArchivePart[] };
   parts: Array<{ part: string; updatedAt: string; material: string }>;
 };
+type ArchiveProof = {
+  runId: string;
+  objectKey: string;
+  versionId: string | null;
+  byteSize: number;
+  sha256: string;
+  parts: ArchivePart[];
+};
+type RetirementMaterial = {
+  schema?: string;
+  archives?: ArchiveProof[];
+};
+
+function proofFor(material: unknown, runId: string): ArchiveProof | undefined {
+  const value = material as RetirementMaterial | null;
+  return Array.isArray(value?.archives) ? value.archives.find(entry => entry.runId === runId) : undefined;
+}
+
+async function readStreamBytes(stream: NodeJS.ReadableStream): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as unknown as Uint8Array));
+  return Buffer.concat(chunks);
+}
 
 function sha256(value: string) {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -77,6 +100,7 @@ describeEmbeddedPostgres("checkpoint archive before checkpoint expiration", () =
         recoveryState: null,
       }).where(eq(nativeRunFinalizations.runId, run.runId));
     }
+    await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.companyId, companyId));
     for (const [runIndex, run] of runs.entries()) {
       await db.insert(nativeRunnerCheckpoints).values([
         {
@@ -245,8 +269,192 @@ describeEmbeddedPostgres("checkpoint archive before checkpoint expiration", () =
     expect({ failedRuns: compaction.failedRuns, compactedRuns: compaction.compactedRuns })
       .toEqual({ failedRuns: 0, compactedRuns: 0 });
     expect(await readRows(f.db, runIds)).toEqual(before);
-    await f.db.delete(nativeRunnerCheckpoints).where(and(
-      eq(nativeRunnerCheckpoints.companyId, f.companyId), inArray(nativeRunnerCheckpoints.runId, runIds)));
+  });
+
+  it("persists an archive proof with each retirement and verifies it again after a restart", async () => {
+    const f = await oldSessionFixture();
+    const runIds = f.runs.map(run => run.runId);
+    const first = await nativeHarnessBackupExpirationService(f.db, { storage: f.storage, maxRemovals: 1 }).tickCheckpoints();
+    expect(first.truncated).toBe(true);
+    const remaining = [...new Set((await readRows(f.db, runIds)).map(row => row.runId))];
+    expect(remaining).toHaveLength(2);
+    const headers = await f.db.select({ runId: nativeRunnerCheckpoints.runId, material: nativeRunnerCheckpoints.material })
+      .from(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.companyId, f.companyId),
+        eq(nativeRunnerCheckpoints.part, "header"), inArray(nativeRunnerCheckpoints.runId, remaining)));
+    for (const header of headers) {
+      const proof = proofFor(header.material, header.runId);
+      expect(proof).toBeDefined();
+      expect(proof!.objectKey.startsWith(`${f.companyId}/${ARCHIVE_NAMESPACE}/${f.sessionId}/${header.runId}/`)).toBe(true);
+      expect(proof!.objectKey.endsWith(".json")).toBe(true);
+      expect(proof!.versionId === null || typeof proof!.versionId === "string").toBe(true);
+      expect(proof!.sha256).toMatch(/^[a-f0-9]{64}$/);
+      const expected = f.originalRows.filter(row => row.runId === header.runId)
+        .sort((left, right) => left.part.localeCompare(right.part));
+      expect(proof!.parts).toEqual(expected.map(row => ({ part: row.part,
+        bytes: Buffer.byteLength(row.material, "utf8"), sha256: sha256(row.material) })));
+      const stored = await readStreamBytes((await f.storage.getObject(f.companyId, proof!.objectKey)).stream);
+      expect(stored.length).toBe(proof!.byteSize);
+      expect(sha256(stored.toString("utf8"))).toBe(proof!.sha256);
+    }
+    const second = await nativeHarnessBackupExpirationService(f.db, { storage: f.storage }).tickCheckpoints();
+    expect(second.expiredCheckpoints).toBe(2);
+    expect(await readRows(f.db, runIds)).toEqual([]);
+    expect((await readArchiveObjects(f)).length).toBe(runIds.length);
+  });
+
+  it("keeps a retired run when its archived object no longer matches the proof", async () => {
+    const f = await oldSessionFixture();
+    const runIds = f.runs.map(run => run.runId);
+    await nativeHarnessBackupExpirationService(f.db, { storage: f.storage, maxRemovals: 1 }).tickCheckpoints();
+    const target = [...new Set((await readRows(f.db, runIds)).map(row => row.runId))][0]!;
+    const [header] = await f.db.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints)
+      .where(and(eq(nativeRunnerCheckpoints.companyId, f.companyId), eq(nativeRunnerCheckpoints.runId, target),
+        eq(nativeRunnerCheckpoints.part, "header")));
+    const proof = proofFor(header?.material, target);
+    expect(proof).toBeDefined();
+    await fs.writeFile(join(f.storageRoot, proof!.objectKey), Buffer.from("tampered archive bytes", "utf8"));
+    const before = await readRows(f.db, [target]);
+    await nativeHarnessBackupExpirationService(f.db, { storage: f.storage }).tickCheckpoints();
+    expect(await readRows(f.db, [target])).toEqual(before);
+  });
+
+  it("keeps a retired run when its part rows no longer match the recorded set", async () => {
+    const f = await oldSessionFixture();
+    const runIds = f.runs.map(run => run.runId);
+    await nativeHarnessBackupExpirationService(f.db, { storage: f.storage, maxRemovals: 1 }).tickCheckpoints();
+    const targetRunId = [...new Set((await readRows(f.db, runIds)).map(row => row.runId))][0]!;
+    const targetRun = f.runs.find(run => run.runId === targetRunId)!;
+    const [header] = await f.db.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints)
+      .where(and(eq(nativeRunnerCheckpoints.companyId, f.companyId), eq(nativeRunnerCheckpoints.runId, targetRun.runId),
+        eq(nativeRunnerCheckpoints.part, "header")));
+    expect(proofFor(header?.material, targetRun.runId)).toBeDefined();
+    await f.db.insert(nativeRunnerCheckpoints).values({ companyId: f.companyId, issueId: targetRun.issueId,
+      runId: targetRun.runId, part: "late-extra", material: { arrived: "after retirement" } });
+    const before = await readRows(f.db, [targetRun.runId]);
+    await nativeHarnessBackupExpirationService(f.db, { storage: f.storage }).tickCheckpoints();
+    expect(await readRows(f.db, [targetRun.runId])).toEqual(before);
+  });
+
+  it("keeps a retired run when its receipt pins a different object version", async () => {
+    const f = await oldSessionFixture();
+    const runIds = f.runs.map(run => run.runId);
+    await nativeHarnessBackupExpirationService(f.db, { storage: f.storage, maxRemovals: 1 }).tickCheckpoints();
+    const target = [...new Set((await readRows(f.db, runIds)).map(row => row.runId))][0]!;
+    const [header] = await f.db.select({ material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints)
+      .where(and(eq(nativeRunnerCheckpoints.companyId, f.companyId), eq(nativeRunnerCheckpoints.runId, target),
+        eq(nativeRunnerCheckpoints.part, "header")));
+    const material = structuredClone(header!.material) as { archives: ArchiveProof[] };
+    material.archives.find(entry => entry.runId === target)!.versionId = "version-that-does-not-exist";
+    await f.db.update(nativeRunnerCheckpoints).set({ material: material as Record<string, unknown>, updatedAt: new Date() })
+      .where(and(eq(nativeRunnerCheckpoints.companyId, f.companyId), eq(nativeRunnerCheckpoints.runId, target),
+        eq(nativeRunnerCheckpoints.part, "header")));
+    const before = await readRows(f.db, [target]);
+    await nativeHarnessBackupExpirationService(f.db, { storage: f.storage }).tickCheckpoints();
+    expect(await readRows(f.db, [target])).toEqual(before);
+  });
+
+  it("keeps every legacy retirement that has no archive proof", async () => {
+    const f = await oldSessionFixture();
+    const runIds = f.runs.map(run => run.runId);
+    const legacy = nativeCheckpointRetirement({ companyId: f.companyId, agentId: f.agentId,
+      sessionId: f.sessionId, runIds });
+    await f.db.update(nativeRunnerCheckpoints).set({ material: legacy, updatedAt: new Date() })
+      .where(and(eq(nativeRunnerCheckpoints.companyId, f.companyId), inArray(nativeRunnerCheckpoints.runId, runIds),
+        eq(nativeRunnerCheckpoints.part, "header")));
+    const before = await readRows(f.db, runIds);
+    await nativeHarnessBackupExpirationService(f.db, { storage: f.storage }).tickCheckpoints();
+    expect(await readRows(f.db, runIds)).toEqual(before);
+  });
+
+  it("serializes two concurrent controllers so each run is archived once", async () => {
+    const f = await oldSessionFixture();
+    const runIds = f.runs.map(run => run.runId);
+    const [left, right] = await Promise.all([
+      nativeHarnessBackupExpirationService(f.db, { storage: f.storage }).tickCheckpoints(),
+      nativeHarnessBackupExpirationService(f.db, { storage: f.storage }).tickCheckpoints(),
+    ]);
+    expect(await readRows(f.db, runIds)).toEqual([]);
+    const archives = await readArchiveObjects(f);
+    expect(archives).toHaveLength(runIds.length);
+    expect(archives.every(entry => archiveMatchesRows(f, entry))).toBe(true);
+    expect(left.expiredCheckpoints + right.expiredCheckpoints).toBe(runIds.length);
+    expect(left.failed + right.failed).toBe(0);
+  });
+
+  it("aborts the pass on a failed archive export and leaves every row and part unchanged", async () => {
+    const f = await oldSessionFixture();
+    const runIds = f.runs.map(run => run.runId);
+    const baseProvider = createLocalDiskStorageProvider(f.storageRoot);
+    let archiveAttempts = 0;
+    const provider = {
+      ...baseProvider,
+      async putObject(input: Parameters<typeof baseProvider.putObject>[0]) {
+        if ((input.objectKey ?? "").includes(`${ARCHIVE_NAMESPACE}/`) && (input.objectKey ?? "").includes(`/${f.sessionId}/`)) {
+          archiveAttempts++;
+          if (archiveAttempts === 2) throw new Error("controlled mid-family archive failure");
+        }
+        return baseProvider.putObject(input);
+      },
+    };
+    const storage = createStorageService(provider);
+    const result = await nativeHarnessBackupExpirationService(f.db, { storage }).tickCheckpoints();
+    const remainingRows = await readRows(f.db, runIds);
+    expect(archiveAttempts).toBeGreaterThanOrEqual(2);
+    expect(result.expiredCheckpoints).toBe(0);
+    expect(remainingRows).toEqual(f.originalRows);
+  });
+
+  it("keeps the attempt object and issues no delete when the provider stores bytes then fails the PUT", async () => {
+    const root = join(environment.current.runtimeRoot, `failed-put-${randomUUID()}`);
+    const baseProvider = createLocalDiskStorageProvider(root);
+    let deletes = 0;
+    const provider = {
+      ...baseProvider,
+      async putObject(input: Parameters<typeof baseProvider.putObject>[0]) {
+        await baseProvider.putObject(input);
+        throw new Error("controlled put reply loss");
+      },
+      async deleteObject(input: Parameters<typeof baseProvider.deleteObject>[0]) {
+        deletes++;
+        return baseProvider.deleteObject(input);
+      },
+    };
+    const storage = createStorageService(provider);
+    const companyId = environment.current.companyId;
+    const objectKey = `${companyId}/${ARCHIVE_NAMESPACE}/${randomUUID()}/attempt.json`;
+    const body = Buffer.from("{\"made-up\":\"attempt bytes\"}", "utf8");
+    await expect(storage.putFile({ companyId, namespace: ARCHIVE_NAMESPACE, objectKey,
+      originalFilename: "attempt.json", contentType: "application/json", body }))
+      .rejects.toThrow("controlled put reply loss");
+    expect(deletes).toBe(0);
+    const head = await storage.headObject(companyId, objectKey);
+    expect(head.exists).toBe(true);
+    expect(head.contentLength).toBe(body.length);
+    expect(await readStreamBytes((await storage.getObject(companyId, objectKey)).stream)).toEqual(body);
+  });
+
+  it("keeps local backup and evidence files when only checkpoint archive expiry is enabled", async () => {
+    vi.stubEnv("PAPERCLIP_NATIVE_RUNNER_CHECKPOINT_EXPIRATION_ENABLED", "true");
+    vi.stubEnv("PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED", "false");
+    const { loadConfig } = await import("../../config.js");
+    const config = loadConfig() as ReturnType<typeof loadConfig> & { nativeRunnerCheckpointExpirationEnabled?: boolean };
+    expect(config.nativeRunnerCheckpointExpirationEnabled).toBe(true);
+    expect(config.nativeHarnessBackupExpirationEnabled).toBe(false);
+    const f = await oldSessionFixture();
+    const runIds = f.runs.map(run => run.runId);
+    const stateBase = join(environment.current.runtimeRoot, `state-${randomUUID()}`);
+    const scope = "a".repeat(64);
+    const backupFile = join(stateBase, scope, "failover-backups", "current", "keep.txt");
+    await fs.mkdir(join(stateBase, scope, "failover-backups", "current"), { recursive: true });
+    await fs.writeFile(backupFile, "keep");
+    const evidencePath = join(stateBase, scope, "continuity-breaks", `1-${randomUUID()}`);
+    await fs.mkdir(evidencePath, { recursive: true });
+    await fs.writeFile(join(evidencePath, "keep.txt"), "keep");
+    const result = await nativeHarnessBackupExpirationService(f.db, { storage: f.storage, stateBase }).tickCheckpoints();
+    expect(result.expiredCheckpoints).toBe(runIds.length);
+    expect(await readRows(f.db, runIds)).toEqual([]);
+    expect(await fs.readFile(backupFile, "utf8")).toBe("keep");
+    expect(await fs.readFile(join(evidencePath, "keep.txt"), "utf8")).toBe("keep");
   });
 
   it("archives each run of a session closed 8 days with byte-equal rows before deleting any checkpoint row", async () => {

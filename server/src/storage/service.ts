@@ -3,7 +3,6 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import type { StorageService, StorageProvider, PutFileInput, PutFileResult, PutObjectReceipt } from "./types.js";
 import { badRequest, forbidden, unprocessable } from "../errors.js";
-import { cleanupStorageFailure } from "./failure-cleanup.js";
 
 const MAX_SEGMENT_LENGTH = 120;
 
@@ -125,9 +124,6 @@ export function createStorageService(provider: StorageProvider): StorageService 
           signal: input.signal,
           ...("sourceFile" in input && input.sourceFile ? { sourceFile: input.sourceFile } : {}),
         });
-      } catch (error) {
-        await cleanupStorageFailure(signal => provider.deleteObject({ objectKey, signal }));
-        throw error;
       } finally {
         if (input.body instanceof Readable) input.body.destroy();
       }
@@ -151,7 +147,8 @@ export function createStorageService(provider: StorageProvider): StorageService 
 
     async headObject(companyId: string, objectKey: string, options) {
       ensureCompanyPrefix(companyId, objectKey);
-      return cancellable(options?.signal, () => provider.headObject({ objectKey, signal: options?.signal }));
+      return cancellable(options?.signal, () => provider.headObject({ objectKey, signal: options?.signal,
+        ...(options?.versionId !== undefined ? { versionId: options.versionId } : {}) }));
     },
 
     async deleteObject(companyId: string, objectKey: string, options) {

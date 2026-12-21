@@ -374,6 +374,8 @@ function buildTestConfig(overrides: Record<string, unknown> = {}) {
     heartbeatSchedulerEnabled: false,
     heartbeatSchedulerIntervalMs: 30000,
     companyDeletionEnabled: false,
+    nativeHarnessBackupExpirationEnabled: false,
+    nativeRunnerCheckpointExpirationEnabled: false,
     ...overrides,
   };
 }
@@ -847,20 +849,31 @@ describe("startServer feedback export wiring", () => {
   });
 
 
-  it.each([false, true])("registers runner evidence independently from the backup scan (%s)", async enabled => {
-    loadConfigMock.mockReturnValue(buildTestConfig({ nativeHarnessBackupExpirationEnabled: enabled }));
+  it.each([
+    { backup: false, checkpoint: false, duties: ["backups"], evidence: 0, backupWork: 0, checkpointWork: 0 },
+    { backup: true, checkpoint: false, duties: ["backups", "backups", "evidence"], evidence: 1, backupWork: 1, checkpointWork: 0 },
+    { backup: false, checkpoint: true, duties: ["backups"], evidence: 0, backupWork: 0, checkpointWork: 1 },
+    { backup: true, checkpoint: true, duties: ["backups", "backups", "evidence"], evidence: 1, backupWork: 1, checkpointWork: 1 },
+  ])("registers runner evidence, backup deletion, and checkpoint expirations through separate switches (%o)", async ({ backup, checkpoint, duties, evidence, backupWork, checkpointWork }) => {
+    loadConfigMock.mockReturnValue(buildTestConfig({
+      nativeHarnessBackupExpirationEnabled: backup,
+      nativeRunnerCheckpointExpirationEnabled: checkpoint,
+    }));
     await startServer(); await settleStartupHousekeeping();
-    expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.nativeRunnerEvidenceRetention)).toHaveLength(enabled ? 1 : 0);
-    expect(vi.mocked(nativeHarnessBackupExpirationService).mock.calls.map(([, options]) => options?.duty)).toEqual(enabled ? ["backups", "backups", "evidence"] : ["backups"]);
+    expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.nativeRunnerEvidenceRetention)).toHaveLength(evidence);
+    expect(vi.mocked(nativeHarnessBackupExpirationService).mock.calls.map(([, options]) => options?.duty)).toEqual(duties);
     const backups = vi.mocked(nativeHarnessBackupExpirationService).mock.results[0]!.value;
-    expect(backups.registerCheckpointExpiration).toHaveBeenCalledTimes(enabled ? 1 : 0);
-    expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.nativeHarnessBackupExpiration)).toHaveLength(enabled ? 1 : 0);
+    expect(backups.registerCheckpointExpiration).toHaveBeenCalledTimes(checkpointWork);
+    expect(deliveryWorkRegisterMock.mock.calls.filter(([queue]) => queue === DELIVERY_QUEUES.nativeHarnessBackupExpiration)).toHaveLength(backupWork);
     expect(backups.tick).not.toHaveBeenCalled();
     expect(deliveryWorkErrors.filter(error => error.queue === DELIVERY_QUEUES.nativeHarnessBackupExpiration)).toEqual([]);
   });
 
   it("tracks held evidence reconstruction after HTTP readiness", async () => {
-    loadConfigMock.mockReturnValue(buildTestConfig({ nativeHarnessBackupExpirationEnabled: true }));
+    loadConfigMock.mockReturnValue(buildTestConfig({
+      nativeHarnessBackupExpirationEnabled: true,
+      nativeRunnerCheckpointExpirationEnabled: true,
+    }));
     const pending = Promise.withResolvers<{ truncated: boolean }>();
     vi.mocked(nativeHarnessBackupExpirationService).mockReturnValueOnce({ tick: vi.fn(), noteEvidence: vi.fn(), nextEvidenceAt: () => null,
       tickCheckpoints: vi.fn(), registerCheckpointExpiration: vi.fn() } as never);

@@ -1586,8 +1586,10 @@ async function startServerWithDatabaseTeardown(
   idleDeadlineOwners.externalObjects = bindIdleDeadlineOwner(externalObjectWork.reconciliationSnapshot,
     (tx, now, owner) => externalObjects.readIdleSchedule(tx, now, owner),
     () => ({ coverage: { kind: "external_objects" } }));
-  if (config.nativeHarnessBackupExpirationEnabled) {
+  if (config.nativeRunnerCheckpointExpirationEnabled) {
     nativeHarnessBackupExpiration.registerCheckpointExpiration(deliveryWork);
+  }
+  if (config.nativeHarnessBackupExpirationEnabled) {
     const backupExpirationWork = registerNativeHarnessBackupExpirationWork(deliveryWork, db as any, {
       dryRun: config.nativeHarnessBackupExpirationDryRun,
       closedForDays: config.nativeHarnessBackupExpirationDays,

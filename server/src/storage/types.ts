@@ -65,6 +65,8 @@ export interface HeadObjectResult {
   contentLength?: number;
   etag?: string;
   lastModified?: Date;
+  /** The object version the store checked, when it reports one. */
+  versionId?: string;
 }
 
 export interface PresignObjectInput {
@@ -131,7 +133,7 @@ export interface StorageService {
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
-  headObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "signal">): Promise<HeadObjectResult>;
+  headObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "signal" | "versionId">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
   presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;

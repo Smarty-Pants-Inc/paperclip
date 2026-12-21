@@ -462,6 +462,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           new HeadObjectCommand({
             Bucket: bucket,
             Key: key,
+            ...(input.versionId !== undefined ? { VersionId: input.versionId } : {}),
           }),
           { abortSignal: input.signal },
         ), input.signal), input.signal);
@@ -472,10 +473,11 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           contentLength: output.ContentLength,
           etag: output.ETag,
           lastModified: toDate(output.LastModified),
+          ...(output.VersionId !== undefined ? { versionId: output.VersionId } : {}),
         };
       } catch (err) {
         const code = (err as { name?: string }).name;
-        if (code === "NoSuchKey" || code === "NotFound") return { exists: false };
+        if (code === "NoSuchKey" || code === "NotFound" || code === "NoSuchVersion") return { exists: false };
         throw err;
       }
     },

@@ -13,7 +13,6 @@ import {
   nativeRunFinalizations,
   nativeRunnerCheckpoints,
   nativeHarnessBackups,
-  nativeProviderArtifactReferences,
   type Db,
 } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
@@ -210,6 +209,15 @@ type NativeCheckpointArchiveCandidate = {
   runId: string;
   sessionId: string;
 };
+
+class CheckpointArchiveFailure extends Error {
+  readonly original: unknown;
+  constructor(message: string, original?: unknown) {
+    super(message);
+    this.name = "CheckpointArchiveFailure";
+    this.original = original;
+  }
+}
 
 function checkpointArchiveSha256(value: string | Buffer) {
   return createHash("sha256").update(value).digest("hex");
@@ -440,7 +448,7 @@ async function writeVerifiedCheckpointArchive(input: {
   storage: StorageService;
   candidate: NativeCheckpointArchiveCandidate;
   rows: readonly NativeCheckpointArchiveRow[];
-}) {
+}): Promise<NativeCheckpointArchiveProof> {
   const objectKey = nativeCheckpointArchiveObjectKey({
     companyId: input.candidate.companyId,
     nativeSessionId: input.candidate.sessionId,
@@ -462,7 +470,7 @@ async function writeVerifiedCheckpointArchive(input: {
     || written.sha256 !== checkpointArchiveSha256(body)) {
     throw new Error("native_checkpoint_archive_put_receipt_mismatch");
   }
-  await verifyCheckpointArchiveExport({
+  const verified = await verifyCheckpointArchiveExport({
     storage: input.storage,
     candidate: input.candidate,
     objectKey,
@@ -470,6 +478,14 @@ async function writeVerifiedCheckpointArchive(input: {
     put: { byteSize: written.byteSize, sha256: written.sha256 },
     signal,
   });
+  return {
+    runId: input.candidate.runId,
+    objectKey,
+    versionId: verified.versionId,
+    byteSize: written.byteSize,
+    sha256: written.sha256,
+    parts: checkpointArchiveManifest(input.rows).parts,
+  };
 }
 
 async function sessionRetentionBlocker(
@@ -667,12 +683,41 @@ export function nativeHarnessBackupExpirationService(
     { closedBefore: options.closedBefore, checkpoint: true });
     let processed = 0;
     let removed = 0;
-    // Fork: runs archived in this pass (see writeVerifiedCheckpointArchive).
-    const archivedRunIds = new Set<string>();
     let resolvedStorage: StorageService | null | undefined;
     const getStorage = () => resolvedStorage === undefined
       ? (resolvedStorage = defaults.storage ?? durableNativeHarnessStorage())
       : resolvedStorage;
+    const lockFamilyFinalizations = async (tx: Tx, runIds: string[]) => {
+      if (runIds.length === 0) return;
+      await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+        .where(inArray(nativeRunFinalizations.runId, runIds))
+        .orderBy(asc(nativeRunFinalizations.runId)).for("update");
+    };
+    const verifyUnderLocks = async (tx: Tx, retirement: NativeCheckpointRetirement, runId: string) => {
+      const proof = retirement.archives?.find(entry => entry.runId === runId);
+      if (!proof) return null;
+      const [header] = await tx.select({ companyId: nativeRunnerCheckpoints.companyId,
+        issueId: nativeRunnerCheckpoints.issueId, runId: nativeRunnerCheckpoints.runId,
+        material: nativeRunnerCheckpoints.material }).from(nativeRunnerCheckpoints).where(and(
+          eq(nativeRunnerCheckpoints.companyId, retirement.companyId),
+          eq(nativeRunnerCheckpoints.runId, runId),
+          eq(nativeRunnerCheckpoints.part, "header"))).for("update");
+      if (!header) return null;
+      const current = readNativeCheckpointRetirement(header.material, { companyId: retirement.companyId, runId });
+      if (!current || !current.archives || !sameRetirement(current, retirement)) return null;
+      const currentProof = current.archives.find(entry => entry.runId === runId);
+      if (!currentProof) return null;
+      const storage = getStorage();
+      if (!storage) throw new Error("native_checkpoint_archive_storage_unavailable");
+      const verified = await verifyRetiredCheckpointArchive({
+        tx, storage,
+        candidate: { companyId: retirement.companyId, agentId: retirement.agentId,
+          issueId: header.issueId, runId, sessionId: retirement.sessionId },
+        proof: currentProof,
+        signal: AbortSignal.timeout(60_000),
+      });
+      return verified ? { header, currentProof } : null;
+    };
     for (const candidate of candidates) {
       if (!options.shouldContinue() || processed >= options.maxEntries || removed >= options.maxRemovals) {
         result.truncated = true;
@@ -685,102 +730,132 @@ export function nativeHarnessBackupExpirationService(
       if (assessment && (assessment.reason || assessment.resumable
         || assessment.runIds.length > MAX_NATIVE_CHECKPOINT_RETIREMENT_RUNS)) continue;
       try {
-        const previousRetirement = readNativeCheckpointRetirement(candidate.retirement, candidate);
-        if (previousRetirement && previousRetirement.sessionId !== candidate.sessionId) throw new Error("native_runner_checkpoint_retirement_invalid");
-        // Reader build: accept a proof-keyed retirement written by a newer build,
-        // but keep its rows and parts until the writer build verifies the proof.
-        if (previousRetirement?.archives) continue;
-        let archivedThisTransaction: string[] = [];
-        const retirement = previousRetirement ?? await db.transaction(async tx => {
-          archivedThisTransaction = [];
-          const blocker = await sessionRetentionBlocker(tx, {
-            scopeDigest: null, checkpoint: true, closedBefore: options.closedBefore,
-            identity: { runId: candidate.runId, normalizedSessionId: candidate.sessionId!, environmentLeaseId: null },
-          });
-          if ("reason" in blocker || blocker.runIds.length > MAX_NATIVE_CHECKPOINT_RETIREMENT_RUNS) return false;
-          const [resume] = await tx.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(
-            eq(agentTaskSessions.companyId, blocker.companyId), eq(agentTaskSessions.agentId, blocker.agentId),
-            or(inArray(agentTaskSessions.lastRunId, blocker.runIds),
-              sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${candidate.sessionId}`),
-          )).limit(1);
-          if (resume) return false;
-          result.checkpointCandidates++;
-          if (options.dryRun) return false;
-          // Fork: archive and verify every run's checkpoints before any delete; a failed or unequal read-back aborts.
-          const storage = getStorage();
-          if (!storage) throw new Error("native_checkpoint_archive_storage_unavailable");
-          const family = await tx.select({
-            runId: heartbeatRuns.id,
-            companyId: heartbeatRuns.companyId,
-            agentId: heartbeatRuns.agentId,
-            issueId: sql<string>`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId})`,
-            sessionId: heartbeatRuns.nativeSessionId,
-          }).from(heartbeatRuns).where(and(
-            eq(heartbeatRuns.companyId, blocker.companyId),
-            inArray(heartbeatRuns.id, blocker.runIds),
-          ));
-          for (const runId of blocker.runIds) {
-            if (archivedRunIds.has(runId)) continue;
-            const run = family.find(row => row.runId === runId);
-            if (!run || !run.issueId || !run.sessionId) throw new Error("native_checkpoint_archive_binding_missing");
-            const rows = await readCheckpointArchiveRows(tx, {
-              companyId: run.companyId,
-              agentId: run.agentId,
-              issueId: run.issueId,
-              runId: run.runId,
-              sessionId: run.sessionId,
+        let retirement: NativeCheckpointRetirement | null = null;
+        try {
+          retirement = await db.transaction(async tx => {
+            const [ownerRun] = await tx.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId })
+              .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, candidate.runId),
+                eq(heartbeatRuns.companyId, candidate.companyId)));
+            if (!ownerRun) return null;
+            const familyRuns = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, ownerRun.companyId),
+              eq(heartbeatRuns.agentId, ownerRun.agentId),
+              eq(heartbeatRuns.nativeSessionId, candidate.sessionId!),
+            )).orderBy(asc(heartbeatRuns.id));
+            await lockFamilyFinalizations(tx, familyRuns.map(run => run.id));
+            const [header] = await tx.select({ companyId: nativeRunnerCheckpoints.companyId,
+              runId: nativeRunnerCheckpoints.runId, material: nativeRunnerCheckpoints.material })
+              .from(nativeRunnerCheckpoints).where(and(
+                eq(nativeRunnerCheckpoints.companyId, candidate.companyId),
+                eq(nativeRunnerCheckpoints.runId, candidate.runId),
+                eq(nativeRunnerCheckpoints.part, "header"))).for("update");
+            if (!header) return null;
+            const existing = readNativeCheckpointRetirement(header.material, candidate);
+            if (existing) {
+              if (existing.sessionId !== candidate.sessionId) throw new Error("native_runner_checkpoint_retirement_invalid");
+              if (!existing.archives) {
+                result.skipped.checkpoint_retirement_without_proof =
+                  (result.skipped.checkpoint_retirement_without_proof ?? 0) + 1;
+                return null;
+              }
+              result.checkpointCandidates++;
+              return existing;
+            }
+            const blocker = await sessionRetentionBlocker(tx, {
+              scopeDigest: null, checkpoint: true, closedBefore: options.closedBefore,
+              identity: { runId: candidate.runId, normalizedSessionId: candidate.sessionId!, environmentLeaseId: null },
             });
-            if (rows.length > 0) {
-              await writeVerifiedCheckpointArchive({
-                storage,
-                candidate: {
+            if ("reason" in blocker || blocker.runIds.length > MAX_NATIVE_CHECKPOINT_RETIREMENT_RUNS) return null;
+            const [resume] = await tx.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(
+              eq(agentTaskSessions.companyId, blocker.companyId), eq(agentTaskSessions.agentId, blocker.agentId),
+              or(inArray(agentTaskSessions.lastRunId, blocker.runIds),
+                sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${candidate.sessionId}`),
+            )).limit(1);
+            if (resume) return null;
+            result.checkpointCandidates++;
+            if (options.dryRun) return null;
+            const storage = getStorage();
+            if (!storage) throw new CheckpointArchiveFailure("native_checkpoint_archive_storage_unavailable");
+            const family = await tx.select({
+              runId: heartbeatRuns.id,
+              companyId: heartbeatRuns.companyId,
+              agentId: heartbeatRuns.agentId,
+              issueId: sql<string>`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId})`,
+              sessionId: heartbeatRuns.nativeSessionId,
+            }).from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, blocker.companyId),
+              inArray(heartbeatRuns.id, blocker.runIds),
+            ));
+            const archives: NativeCheckpointArchiveProof[] = [];
+            for (const runId of blocker.runIds) {
+              try {
+                const run = family.find(row => row.runId === runId);
+                if (!run || !run.issueId || !run.sessionId) throw new CheckpointArchiveFailure("native_checkpoint_archive_binding_missing");
+                const rows = await readCheckpointArchiveRows(tx, {
                   companyId: run.companyId,
                   agentId: run.agentId,
                   issueId: run.issueId,
                   runId: run.runId,
                   sessionId: run.sessionId,
-                },
-                rows,
-              });
+                });
+                archives.push(await writeVerifiedCheckpointArchive({
+                  storage,
+                  candidate: {
+                    companyId: run.companyId,
+                    agentId: run.agentId,
+                    issueId: run.issueId,
+                    runId: run.runId,
+                    sessionId: run.sessionId,
+                  },
+                  rows,
+                }));
+              } catch (error) {
+                if (error instanceof CheckpointArchiveFailure) throw error;
+                throw new CheckpointArchiveFailure(error instanceof Error ? error.message : "native_checkpoint_archive_failed", error);
+              }
             }
-            archivedThisTransaction.push(runId);
-          }
-          // Serialize with checkpoint writers and retire every old authority for
-          // this session, including a predecessor authorized for warm handoff.
-          await tx.update(nativeRunFinalizations).set({
-            controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1`,
-          }).where(inArray(nativeRunFinalizations.runId, blocker.runIds));
-          const retired = nativeCheckpointRetirement({ companyId: blocker.companyId, agentId: blocker.agentId,
-            sessionId: candidate.sessionId!, runIds: blocker.runIds });
-          await tx.update(nativeRunnerCheckpoints).set({ material: retired, updatedAt: new Date() }).where(and(
-            eq(nativeRunnerCheckpoints.companyId, blocker.companyId), inArray(nativeRunnerCheckpoints.runId, blocker.runIds),
-            eq(nativeRunnerCheckpoints.part, "header")));
-          return retired;
-        });
-        if (retirement) for (const runId of archivedThisTransaction) archivedRunIds.add(runId);
-        let expired = false;
-        if (retirement && !options.dryRun) {
-          const storage = getStorage();
-          if (!storage) {
-            const [pending] = await db.select({ id: nativeProviderArtifactReferences.id }).from(nativeProviderArtifactReferences).where(and(
-              eq(nativeProviderArtifactReferences.companyId, retirement.companyId), inArray(nativeProviderArtifactReferences.runId, retirement.runIds),
-              isNull(nativeProviderArtifactReferences.backupId))).limit(1);
-            if (pending) throw new Error("native_provider_artifacts_storage_unavailable");
-          }
-          if (storage) for (const runId of retirement.runIds) await releaseExpiredNativeProviderArtifactRun({ db, storage,
-            companyId: retirement.companyId, runId, signal: AbortSignal.timeout(60_000) });
-          expired = !options.dryRun && await db.transaction(async tx => {
-            const [header] = await tx.select().from(nativeRunnerCheckpoints).where(and(
-              eq(nativeRunnerCheckpoints.companyId, retirement.companyId), eq(nativeRunnerCheckpoints.runId, candidate.runId),
-              eq(nativeRunnerCheckpoints.part, "header"))).for("update");
-            const current = header && readNativeCheckpointRetirement(header.material, candidate);
-            if (!current || current.retiredAt !== retirement.retiredAt || current.agentId !== retirement.agentId
-              || current.sessionId !== retirement.sessionId || current.runIds.join(",") !== retirement.runIds.join(",")) return false;
-            const rows = await tx.delete(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.companyId, retirement.companyId),
-              eq(nativeRunnerCheckpoints.runId, candidate.runId))).returning({ part: nativeRunnerCheckpoints.part });
-            return rows.length > 0;
+            // Serialize with checkpoint writers and retire every old authority for
+            // this session, including a predecessor authorized for warm handoff.
+            await tx.update(nativeRunFinalizations).set({
+              controllerGeneration: sql`${nativeRunFinalizations.controllerGeneration} + 1`,
+            }).where(inArray(nativeRunFinalizations.runId, blocker.runIds));
+            const retired = nativeCheckpointRetirement({ companyId: blocker.companyId, agentId: blocker.agentId,
+              sessionId: candidate.sessionId!, runIds: blocker.runIds, archives });
+            await tx.update(nativeRunnerCheckpoints).set({ material: retired, updatedAt: new Date() }).where(and(
+              eq(nativeRunnerCheckpoints.companyId, blocker.companyId), inArray(nativeRunnerCheckpoints.runId, blocker.runIds),
+              eq(nativeRunnerCheckpoints.part, "header")));
+            return retired;
           });
+        } catch (error) {
+          if (error instanceof CheckpointArchiveFailure) {
+            result.failed++;
+            checkpointCursor = null;
+            logger.warn({ err: error.original ?? error, runId: candidate.runId },
+              "native checkpoint archive export failed; pass aborted with rows unchanged");
+            return;
+          }
+          throw error;
         }
+        if (!retirement) continue;
+        if (options.dryRun) continue;
+        if (!retirement.archives?.some(entry => entry.runId === candidate.runId)) continue;
+        const preflight = await db.transaction(async tx => {
+          await lockFamilyFinalizations(tx, retirement.runIds);
+          return verifyUnderLocks(tx, retirement, candidate.runId);
+        });
+        if (!preflight) continue;
+        const storage = getStorage();
+        if (!storage) throw new Error("native_checkpoint_archive_storage_unavailable");
+        for (const runId of retirement.runIds) await releaseExpiredNativeProviderArtifactRun({ db, storage,
+          companyId: retirement.companyId, runId, signal: AbortSignal.timeout(60_000) });
+        const expired = await db.transaction(async tx => {
+          await lockFamilyFinalizations(tx, retirement.runIds);
+          const verified = await verifyUnderLocks(tx, retirement, candidate.runId);
+          if (!verified) return false;
+          const rows = await tx.delete(nativeRunnerCheckpoints).where(and(eq(nativeRunnerCheckpoints.companyId, retirement.companyId),
+            eq(nativeRunnerCheckpoints.runId, candidate.runId))).returning({ part: nativeRunnerCheckpoints.part });
+          return rows.length > 0;
+        });
         if (expired) { removed++; result.expiredCheckpoints++; }
       } catch (err) {
         result.failed++;

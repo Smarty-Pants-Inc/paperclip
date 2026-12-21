@@ -76,6 +76,7 @@ export function createLocalDiskStorageProvider(baseDir: string): StorageProvider
     },
 
     async headObject(input): Promise<HeadObjectResult> {
+      if (input.versionId !== undefined) throw unprocessable("Local disk storage has no object versions");
       const filePath = resolveWithin(root, input.objectKey);
       const stat = await statOrNull(filePath);
       if (!stat || !stat.isFile()) {

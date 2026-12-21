@@ -104,14 +104,15 @@ export function readNativeCheckpointRetirement(
   return record as NativeCheckpointRetirement;
 }
 export function nativeCheckpointRetirement(
-  input: Omit<NativeCheckpointRetirement, "schema" | "retiredAt" | "archives">,
+  input: Omit<NativeCheckpointRetirement, "schema" | "retiredAt">,
 ): NativeCheckpointRetirement {
-  const { archives: _ignoredArchives, ...fields } = input as typeof input & {
-    archives?: NativeCheckpointRetirement["archives"];
-  };
   const record: NativeCheckpointRetirement = {
-    ...fields,
+    ...input,
     runIds: [...input.runIds],
+    ...(input.archives ? { archives: input.archives.map(proof => ({
+      ...proof,
+      parts: proof.parts.map(part => ({ ...part })),
+    })) } : {}),
     schema,
     retiredAt: new Date().toISOString(),
   };

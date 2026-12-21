@@ -97,6 +97,7 @@ export interface Config extends StorageConfig {
   skillVersionRetentionKeepNewest: number;
   skillVersionRetentionGraceMinutes: number;
   nativeHarnessBackupExpirationEnabled: boolean;
+  nativeRunnerCheckpointExpirationEnabled: boolean;
   nativeHarnessBackupExpirationDryRun: boolean;
   nativeHarnessBackupExpirationDays: number;
   nativeRunnerEvidenceRetentionDays: number;
@@ -431,6 +432,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     skillVersionRetentionKeepNewest,
     skillVersionRetentionGraceMinutes,
     nativeHarnessBackupExpirationEnabled: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED === "true",
+    nativeRunnerCheckpointExpirationEnabled: process.env.PAPERCLIP_NATIVE_RUNNER_CHECKPOINT_EXPIRATION_ENABLED === "true",
     nativeHarnessBackupExpirationDryRun: process.env.PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_DRY_RUN === "true",
     nativeHarnessBackupExpirationDays,
     nativeRunnerEvidenceRetentionDays,
