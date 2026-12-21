@@ -317,6 +317,34 @@ type StoredRow = { part: string; material: string };
     expect(mismatched.notDeleted).toEqual({ export_verification_mismatch: 2 });
     expect(mismatched.deletedRuns).toBe(0);
     expect(await snapshot(unwritable)).toEqual(before);
+    // The rows stay, so each failed attempt's object is removed: the store keeps no copy the sweep did not use.
+    expect(mismatched.exportedRuns).toBe(2);
+    const sessionDir = join(root, unwritable[0]!.companyId, ...NATIVE_CHECKPOINT_ARCHIVE_PREFIX.split("/"), unwritable[0]!.sessionId);
+    expect(readdirSync(sessionDir).flatMap(runId => readdirSync(join(sessionDir, runId)))).toEqual([]);
+  });
+
+  it("keeps an unused export when the run's rows are gone by the time the sweep would delete them", async () => {
+    const runs = await fourSettledRuns();
+    const oldest = runs[0]!;
+    const before = await rows(oldest.runId);
+    const { root, storage } = localStore();
+    // Another writer deletes the oldest run's rows between the upload and the delete transaction.
+    const racing: StorageService = {
+      ...storage,
+      async putFile(input) {
+        const written = await storage.putFile(input);
+        if (input.objectKey?.includes(`/${oldest.runId}/`)) {
+          await db.execute(sql`delete from native_runner_checkpoints where run_id = ${oldest.runId}::uuid`);
+        }
+        return written;
+      },
+    };
+    const result = await sweep("on", racing);
+    expect(result.deletedRuns).toBe(1);
+    expect(result.kept).toMatchObject({ header_missing: 1 });
+    const kept = archives(root, oldest)[oldest.runId]!;
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.archive.parts.map(part => ({ part: part.part, material: part.material }))).toEqual(before);
   });
 
   it("skips a run whose finalization row another transaction holds, as the compaction does", async () => {

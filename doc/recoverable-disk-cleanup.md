@@ -186,7 +186,9 @@ each part. The sweep then locks the run's finalization row and checkpoint rows w
 back and compares the part count, the total bytes and every part's SHA-256 with
 the locked rows. It deletes the rows only after that check, in the same
 transaction. A run that is locked, kept, or not verified is not deleted, and the
-reason is counted. With `on`, the settled-checkpoint compaction then runs over what
+reason is counted. When a run is not deleted after a good upload, the sweep removes
+that attempt's object if the run's rows are still there. If the rows are gone, or the
+check cannot be made, the object stays, and the log line names its key. With `on`, the settled-checkpoint compaction then runs over what
 remains, and its before and after bytes are logged separately.
 
 The sweep runs once after each server start, in pages of 100 runs with a

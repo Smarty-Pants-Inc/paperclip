@@ -62,7 +62,7 @@ export function nativeCheckpointArchiveObjectKey(binding: {
   companyId: string; nativeSessionId: string; runId: string; attemptId: string;
 }) {
   for (const id of [binding.companyId, binding.nativeSessionId, binding.runId, binding.attemptId]) {
-    if (!UUID.test(id)) throw new Error("native_checkpoint_archive_key_invalid");
+    if (!UUID.test(id)) throw new SweepFailure("native_checkpoint_archive_key_invalid");
   }
   return `${binding.companyId}/${NATIVE_CHECKPOINT_ARCHIVE_PREFIX}/${binding.nativeSessionId}/${binding.runId}/${binding.attemptId}.json`;
 }
@@ -133,6 +133,11 @@ class KeptRun extends Error {
   constructor(readonly reason: string) { super(reason); }
 }
 
+/** A failure the sweep names itself. Its code is its whole message, and it holds no outside text. */
+class SweepFailure extends Error {
+  constructor(readonly code: string) { super(code); this.name = "SweepFailure"; }
+}
+
 function count(target: Record<string, number>, key: string) {
   target[key] = (target[key] ?? 0) + 1;
 }
@@ -141,14 +146,16 @@ function sha256(value: string | Buffer) {
   return createHash("sha256").update(value).digest("hex");
 }
 
-/** A short code that names a failure without its message, which may carry query text or storage details. */
+/**
+ * A short code that names a failure. It never reads the message, which may carry query text or storage details:
+ * only the error's code (the sweep's own codes, a driver's or the store's) and its class name.
+ */
 function safeCode(error: unknown): string {
   if (error instanceof KeptRun) return error.reason;
   if (error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string") {
     const code = (error as { code: string }).code;
     if (/^[a-z0-9_:.-]{1,80}$/i.test(code)) return code;
   }
-  if (error instanceof Error && /^[a-z0-9_:-]{1,80}$/i.test(error.message)) return error.message;
   return error instanceof Error && /^[A-Za-z]{1,60}$/.test(error.name) ? error.name : "unknown";
 }
 
@@ -350,7 +357,7 @@ async function readObject(storage: StorageService, companyId: string, objectKey:
     bytes += buffer.length;
     if (bytes > maxBytes) {
       object.stream.destroy();
-      throw new Error("export_verification_mismatch");
+      throw new SweepFailure("export_verification_mismatch");
     }
     chunks.push(buffer);
   }
@@ -367,13 +374,13 @@ async function verifyExport(input: {
 }) {
   const head = await input.storage.headObject(input.candidate.companyId, input.objectKey, { signal: input.signal });
   if (!head.exists || (head.contentLength !== undefined && head.contentLength !== input.put.byteSize)) {
-    throw new Error("export_verification_mismatch");
+    throw new SweepFailure("export_verification_mismatch");
   }
   const body = await readObject(input.storage, input.candidate.companyId, input.objectKey, input.put.byteSize, input.signal);
-  if (body.length !== input.put.byteSize || sha256(body) !== input.put.sha256) throw new Error("export_verification_mismatch");
+  if (body.length !== input.put.byteSize || sha256(body) !== input.put.sha256) throw new SweepFailure("export_verification_mismatch");
   let archive: NativeCheckpointArchive;
   try { archive = JSON.parse(body.toString("utf8")) as NativeCheckpointArchive; }
-  catch { throw new Error("export_verification_mismatch"); }
+  catch { throw new SweepFailure("export_verification_mismatch"); }
   const expected = manifestOf(input.rows);
   const carried = Array.isArray(archive.parts) && archive.parts.every(part => typeof part?.part === "string" && typeof part.material === "string")
     ? manifestOf(archive.parts) : null;
@@ -381,7 +388,7 @@ async function verifyExport(input: {
     || archive.agentId !== input.candidate.agentId || archive.issueId !== input.candidate.issueId
     || archive.runId !== input.candidate.runId || archive.nativeSessionId !== input.candidate.sessionId
     || !sameManifest(expected, archive.manifest) || !sameManifest(expected, carried)) {
-    throw new Error("export_verification_mismatch");
+    throw new SweepFailure("export_verification_mismatch");
   }
 }
 
@@ -397,21 +404,21 @@ export async function restoreNativeRunnerCheckpointArchive(db: Db, storage: Stor
   companyId: string; objectKey: string; signal?: AbortSignal;
 }): Promise<NativeCheckpointArchiveRestoreResult> {
   if (!UUID.test(input.companyId) || !input.objectKey.startsWith(`${input.companyId}/${NATIVE_CHECKPOINT_ARCHIVE_PREFIX}/`)) {
-    throw new Error("native_checkpoint_archive_key_invalid");
+    throw new SweepFailure("native_checkpoint_archive_key_invalid");
   }
   const signal = storageSignal(input.signal ?? new AbortController().signal);
   const head = await storage.headObject(input.companyId, input.objectKey, { signal });
-  if (!head.exists) throw new Error("native_checkpoint_archive_missing");
+  if (!head.exists) throw new SweepFailure("native_checkpoint_archive_missing");
   const body = await readObject(storage, input.companyId, input.objectKey, head.contentLength ?? 2 * DEFAULT_MAX_RUN_BYTES, signal);
   let archive: NativeCheckpointArchive;
   try { archive = JSON.parse(body.toString("utf8")) as NativeCheckpointArchive; }
-  catch { throw new Error("native_checkpoint_archive_invalid"); }
+  catch { throw new SweepFailure("native_checkpoint_archive_invalid"); }
   const carried = Array.isArray(archive.parts) && archive.parts.every(part => typeof part?.part === "string"
     && typeof part.material === "string" && typeof part.updatedAt === "string") ? archive.parts : null;
   if (archive.schema !== NATIVE_CHECKPOINT_ARCHIVE_SCHEMA || archive.companyId !== input.companyId || !carried
     || ![archive.agentId, archive.issueId, archive.runId, archive.nativeSessionId].every(id => typeof id === "string" && UUID.test(id))
     || !sameManifest(manifestOf(carried), archive.manifest)) {
-    throw new Error("native_checkpoint_archive_invalid");
+    throw new SweepFailure("native_checkpoint_archive_invalid");
   }
   const run: Candidate = { runId: archive.runId, companyId: archive.companyId, agentId: archive.agentId,
     issueId: archive.issueId, sessionId: archive.nativeSessionId };
@@ -421,10 +428,11 @@ export async function restoreNativeRunnerCheckpointArchive(db: Db, storage: Stor
       where id = ${run.runId}::uuid and company_id = ${run.companyId}::uuid and agent_id = ${run.agentId}::uuid
         and native_issue_id = ${run.issueId}::uuid and native_session_id = ${run.sessionId}::uuid
       for share`);
-    if (!owner) throw new Error("native_checkpoint_archive_run_missing");
+    if (!owner) throw new SweepFailure("native_checkpoint_archive_run_missing");
     const [present] = await tx.execute<{ rows: number }>(sql`
-      select count(*)::int as rows from native_runner_checkpoints where run_id = ${run.runId}::uuid`);
-    if ((present?.rows ?? 0) > 0) throw new Error("native_checkpoint_archive_restore_conflict");
+      select count(*)::int as rows from native_runner_checkpoints
+      where company_id = ${run.companyId}::uuid and run_id = ${run.runId}::uuid`);
+    if ((present?.rows ?? 0) > 0) throw new SweepFailure("native_checkpoint_archive_restore_conflict");
     for (const part of carried) {
       await tx.execute(sql`
         insert into native_runner_checkpoints (company_id, issue_id, run_id, part, material, updated_at)
@@ -432,8 +440,9 @@ export async function restoreNativeRunnerCheckpointArchive(db: Db, storage: Stor
           ${part.updatedAt}::timestamptz)`);
     }
     const restored = [...await tx.execute<{ part: string; material: string }>(sql`
-      select part, material::text as material from native_runner_checkpoints where run_id = ${run.runId}::uuid order by part`)];
-    if (!sameManifest(manifestOf(restored), archive.manifest)) throw new Error("native_checkpoint_archive_restore_mismatch");
+      select part, material::text as material from native_runner_checkpoints
+      where company_id = ${run.companyId}::uuid and run_id = ${run.runId}::uuid order by part`)];
+    if (!sameManifest(manifestOf(restored), archive.manifest)) throw new SweepFailure("native_checkpoint_archive_restore_mismatch");
   });
   return { runId: run.runId, parts: carried.length, bytes: archive.manifest.totalBytes };
 }
@@ -455,6 +464,29 @@ function archiveBody(candidate: Candidate, rows: readonly StoredRow[], exportedA
 
 function storageSignal(signal: AbortSignal) {
   return AbortSignal.any([signal, AbortSignal.timeout(STORAGE_TIMEOUT_MS)]);
+}
+
+/**
+ * After a failure that follows a good upload, removes that attempt's object, best effort. The delete of a run's
+ * rows is all or nothing, so rows still present mean it did not commit and the object copies nothing that is gone.
+ * With no rows (a commit that failed after it applied, or another writer's delete) or no answer, the object stays.
+ * It has its own time limit, so a page that ran out of time still cleans up.
+ */
+async function removeUnusedExport(db: Db, storage: StorageService, candidate: Candidate, objectKey: string) {
+  try {
+    const [present] = await db.execute<{ rows: number }>(sql`
+      select count(*)::int as rows from native_runner_checkpoints
+      where company_id = ${candidate.companyId}::uuid and issue_id = ${candidate.issueId}::uuid and run_id = ${candidate.runId}::uuid`);
+    if ((present?.rows ?? 0) === 0) {
+      logger.warn({ code: "export_attempt_kept_rows_absent", runId: candidate.runId, objectKey },
+        "native checkpoint keep sweep kept an unused export because the run's rows are gone");
+      return;
+    }
+    await storage.deleteObject(candidate.companyId, objectKey, { signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS) });
+  } catch (error) {
+    logger.warn({ code: "export_attempt_cleanup_failed", cause: safeCode(error), runId: candidate.runId, objectKey },
+      "native checkpoint keep sweep could not remove an unused export");
+  }
 }
 
 async function sweepOneRun(db: Db, candidate: Candidate, options: {
@@ -501,6 +533,7 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
     });
     if (written.objectKey !== objectKey || written.byteSize !== body.length || written.sha256 !== sha256(body)) {
       count(result.notDeleted, "export_put_receipt_mismatch");
+      await removeUnusedExport(db, options.storage, candidate, objectKey);
       return;
     }
     put = { byteSize: written.byteSize, sha256: written.sha256 };
@@ -516,24 +549,27 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
     const deleted = await db.transaction(async (tx: Tx) => {
       await assertDeletable(tx, candidate, { lock: true, now: options.now });
       const locked = await readStoredRows(tx, candidate, true);
-      if (!sameManifest(manifestOf(rows), manifestOf(locked))) throw new Error("export_rows_changed");
+      if (!sameManifest(manifestOf(rows), manifestOf(locked))) throw new SweepFailure("export_rows_changed");
       await verifyExport({ storage: options.storage!, candidate, objectKey, rows: locked, put, signal: storageSignal(options.signal) });
       const removed = [...await tx.execute<{ part: string }>(sql`
         delete from native_runner_checkpoints
         where company_id = ${candidate.companyId}::uuid and issue_id = ${candidate.issueId}::uuid and run_id = ${candidate.runId}::uuid
         returning part`)];
-      if (removed.length !== locked.length) throw new Error("delete_count_mismatch");
+      if (removed.length !== locked.length) throw new SweepFailure("delete_count_mismatch");
       return { rows: locked.length, bytes: locked.reduce((sum, row) => sum + row.storedBytes, 0) };
     });
     result.deletedRuns += 1;
     result.deletedRows += deleted.rows;
     result.deletedBytes += deleted.bytes;
   } catch (error) {
-    if (error instanceof KeptRun) { count(result.kept, error.reason); return; }
-    const reason = error instanceof Error && /^(export_[a-z_]+|delete_count_mismatch)$/.test(error.message)
-      ? error.message : "export_verification_failed";
-    count(result.notDeleted, reason);
-    logger.warn({ code: safeCode(error), runId: candidate.runId }, "native checkpoint keep sweep did not verify a run's export; it is kept");
+    if (error instanceof KeptRun) count(result.kept, error.reason);
+    else {
+      const reason = error instanceof SweepFailure && /^(export_[a-z_]+|delete_count_mismatch)$/.test(error.code)
+        ? error.code : "export_verification_failed";
+      count(result.notDeleted, reason);
+      logger.warn({ code: safeCode(error), runId: candidate.runId }, "native checkpoint keep sweep did not verify a run's export; it is kept");
+    }
+    await removeUnusedExport(db, options.storage, candidate, objectKey);
   }
 }
 
