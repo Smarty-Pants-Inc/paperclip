@@ -1,5 +1,5 @@
 import { and, asc, eq, gt, inArray, isNotNull, isNull, not, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, workspaceOperations, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, issues, issueRecoveryActions, nativeRunFinalizations, nativeRunResults, statusDecisionEffects, statusDecisions, workspaceOperations, type Db } from "@paperclipai/db";
 import { textAsUuid } from "../../database-id-filter.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import type { NativeRecoveryNoticeScope } from "../native-recovery-notice-notifications.js";
@@ -78,6 +78,19 @@ function completedExportRetryNotice(runId: string | typeof nativeRunFinalization
   );
 }
 
+// Fork: a lost monitor records an agent watchdog without a wake policy. Once
+// this run commits, settle only the action its own failed decision created.
+function lostMonitorNotice(runId: string | typeof nativeRunFinalizations.runId) {
+  return sql`(${issueRecoveryActions.cause} = 'monitor_wait_authority_lost' and ${issueRecoveryActions.ownerType} = 'agent'
+    and exists (select 1 from ${statusDecisions} d join ${statusDecisionEffects} e
+      on e.company_id = d.company_id and e.issue_id = d.issue_id and e.decision_id = d.id
+      where d.id = ${textAsUuid(sql`${issueRecoveryActions.evidence}->>'decisionId'`)}
+        and d.company_id = ${issueRecoveryActions.companyId} and d.issue_id = ${issueRecoveryActions.sourceIssueId}
+        and d.run_id = ${runId} and d.reason_code = 'monitor_wait_authority_lost'
+        and e.effect_kind = 'record_finalization_error' and e.target_type = 'issue_recovery_action'
+        and e.target_id = ${issueRecoveryActions.id}::text))`;
+}
+
 function matchingNotice(runId: string | typeof nativeRunFinalizations.runId) {
   return and(
     sql`${issueRecoveryActions.kind} = 'active_run_watchdog'`,
@@ -94,7 +107,7 @@ function matchingNotice(runId: string | typeof nativeRunFinalizations.runId) {
             inArray(issueRecoveryActions.cause, ["side_effect_planning_failed", "status_cas_exhausted", "native_finalization_invalid"]),
             sql`${issueRecoveryActions.evidence}->>'originalFailureCode' = ${issueRecoveryActions.cause}`))),
       eq(issueRecoveryActions.cause, "native_workspace_finalization_owner_unverified"),
-      recoveredWorkspaceFinalizationNotice(runId),
+      lostMonitorNotice(runId), recoveredWorkspaceFinalizationNotice(runId),
       recoveredExportNotice(runId), completedExportRetryNotice(runId)),
   );
 }
@@ -106,6 +119,7 @@ function matchingNoticePredicateForJoin(runId: typeof nativeRunFinalizations.run
       sql`${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'`,
     ),
     sql`${issueRecoveryActions.cause} = 'native_workspace_finalization_owner_unverified'`,
+    lostMonitorNotice(runId),
     recoveredWorkspaceFinalizationNotice(runId),
     recoveredExportNotice(runId),
     completedExportRetryNotice(runId),
