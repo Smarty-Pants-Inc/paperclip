@@ -149,17 +149,26 @@ describeEmbeddedPostgres("Pi history admission on an empty replacement sandbox",
     expect(await f.read()).toEqual([]);
   });
 
-  it.each(["retained", "pending_cleanup", "missing"])("does not borrow a released allocation from before the admitted turn: %s", async status => {
+  it.each(["retained", "pending_cleanup", "missing", "late acquisition", "both released"])(
+    "does not borrow a released allocation from before the admitted turn: %s", async status => {
     const f = await setup();
     const at = f.expected[0]!.admitted;
     const source = and(eq(environmentLeases.companyId, f.companyId), eq(environmentLeases.heartbeatRunId, f.sourceRunId));
     // One run, not two runs: the earlier allocation was retired before the actual writer started.
-    await ctx.db.update(environmentLeases).set({ releasedAt: new Date(at - 1000) }).where(source);
-    if (status !== "missing") {
+    await ctx.db.update(environmentLeases).set(status === "late acquisition" ? { acquiredAt: new Date(at + 100) }
+      : { releasedAt: new Date(at - 1000) }).where(source);
+    if (status !== "missing" && status !== "late acquisition") {
       await ctx.db.insert(environmentLeases).values({ ...f.lease, heartbeatRunId: f.sourceRunId, providerLeaseId: `bx_${randomUUID()}`,
-        status, acquiredAt: new Date(at - 500) });
+        acquiredAt: new Date(at - 500), ...(status === "both released"
+          ? { status: "expired", releasedAt: new Date(), cleanupStatus: "success" } : { status }) });
     }
-    expect(await f.read()).toEqual([]);
+    expect.soft(await f.read()).toEqual([]);
+    const profile = f.profile(f.runId);
+    await ctx.db.update(heartbeatRuns).set({ runnerProfileJson: { ...profile, piResumeSourceRunId: f.sourceRunId } })
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+    // No binding must not silently become a fresh start on a restore-enabled destination.
+    await expect(selectPiRestore(ctx.db, { stateDirectory: tmpdir(), runner: { execute }, providerLeaseId: f.box },
+      { ...profile.sessionCheckpoint, backendKind: "runner", driverKind: "pi_rpc" })).rejects.toMatchObject({ code: "native_checkpoint_resume_refused" });
   });
 
   it("refuses while another run holds the source box or after another turn was admitted", async () => {
