@@ -2,8 +2,10 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { mkdir, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, readlink, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { beforeAll, describe, vi } from "vitest";
 import { agents, createDb, environments, issues } from "@paperclipai/db";
@@ -21,7 +23,8 @@ import { prepareMaintenanceRuntime } from "./maintenance/runtime-build.js";
 import { createMaintenanceS3Boundary } from "./maintenance/s3-boundary.js";
 import { startMaintenanceServer, withMaintenanceProvider } from "./maintenance/server-harness.js";
 
-const target = resolve(import.meta.dirname, "../../../../packages/paperclip-runner/runner/target");
+const repoRoot = resolve(import.meta.dirname, "../../../..");
+const target = join(repoRoot, "packages/paperclip-runner/runner/target");
 const bins = ["release", "debug"].map(mode => join(target, mode)).find(dir =>
   existsSync(join(dir, "paperclip-runnerd")) && existsSync(join(dir, "fake-codex-app-server")));
 
@@ -63,11 +66,63 @@ export const STOPPED_SSH_SCENARIOS = ["quiet", "detached child", "lost lease", "
   "rejected upload retry", "unchanged retry", "unchanged quiet"] as const;
 export type StoppedSshScenario = typeof STOPPED_SSH_SCENARIOS[number];
 
+async function buildOwnerIsAlive(lock: string) {
+  const [owner] = await readdir(lock).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return []; // Released since the failed rename.
+    throw error;
+  });
+  if (!owner) return false;
+  if (!/^[1-9]\d*$/.test(owner)) throw new Error(`Invalid maintenance build lock: ${lock}`);
+  try {
+    process.kill(Number(owner), 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    // Remove only the dead PID's entry. Another waiter may already own the lock.
+    await rm(join(lock, owner), { force: true });
+    return false;
+  }
+}
+
+// Vitest forks share the build outputs, but not prepareMaintenanceRuntime's promise.
+async function prepareMaintenanceRuntimeAcrossWorkers() {
+  const key = createHash("sha256").update(repoRoot).digest("hex").slice(0, 12);
+  const stem = join(tmpdir(), `paperclip-runner-test-build-${key}`);
+  const lock = `${stem}.lock`;
+  const built = `${stem}.built-${process.ppid}`;
+  const deadline = Date.now() + 140_000;
+  const candidate = await mkdtemp(`${stem}.worker-`);
+  try {
+    // Publish a nonempty directory atomically: no crash window between locking
+    // and recording the owner. POSIX rename cannot replace a nonempty lock.
+    await writeFile(join(candidate, String(process.pid)), String(process.pid));
+    for (;;) {
+      try {
+        await rename(candidate, lock);
+        break;
+      } catch (error) {
+        if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      }
+      if (Date.now() >= deadline) throw new Error(`Timed out waiting for the maintenance build: ${lock}`);
+      if (await buildOwnerIsAlive(lock)) await delay(500);
+    }
+    try {
+      if (existsSync(built)) return;
+      await prepareMaintenanceRuntime();
+      await writeFile(built, String(process.pid));
+    } finally {
+      await rename(lock, candidate);
+    }
+  } finally {
+    await rm(candidate, { recursive: true, force: true });
+  }
+}
+
 // Each test file runs a few scenarios, so that no file exceeds the per-file time budget.
 // test-budget:allow-standalone-db: the API and controller are separate processes sharing real leases.
 export function describeStoppedSshWorkspace(scenarios: readonly StoppedSshScenario[]) {
 describe("a person stops a native writer on SSH", () => {
-  beforeAll(prepareMaintenanceRuntime, 150_000);
+  beforeAll(prepareMaintenanceRuntimeAcrossWorkers, 150_000);
   for (const scenario of scenarios)
   maintenanceTest(`Stop then a new comment: ${scenario}`, async ({ databaseUrl, expect }) => {
     if (!bins) throw new Error("Build paperclip-runnerd and fake-codex-app-server before the native SSH suite");
