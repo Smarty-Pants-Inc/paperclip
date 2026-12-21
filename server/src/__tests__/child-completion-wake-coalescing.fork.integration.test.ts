@@ -301,6 +301,57 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
     });
   }, 60_000);
 
+  it("caps merged child summaries at the per-wake limit while keeping every child id once", async () => {
+    const f = await seedCompany("Coalesced summaries over cap");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "CAP-1", issueNumber: 1, title: "Parent" });
+    // Matches MAX_CHILD_COMPLETION_SUMMARIES in server/src/services/issues.ts.
+    const summaryCap = 20;
+    const childCount = summaryCap + 1;
+    const baseTime = Date.now();
+    const childIds: string[] = [];
+    for (let index = 0; index < childCount; index += 1) {
+      const child = await createChild(f, parent.parentId, {
+        identifier: `CAP-${index + 2}`,
+        issueNumber: index + 2,
+        title: `Child ${index + 1}`,
+        report: `Child ${index + 1} report.`,
+        reportCreatedAt: new Date(baseTime + index * 1_000),
+      });
+      childIds.push(child);
+      await patchIssue(f, child, { status: "done" });
+      await waitForChildCompletionToCoalesce(f, parent.runId, child);
+      if (index < childCount - 1) {
+        await patchIssue(f, child, { parentId: null });
+      }
+    }
+
+    const runs = await ctx.db
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, f.companyId),
+          eq(heartbeatRuns.agentId, f.agentId),
+          eq(heartbeatRuns.issueId, parent.parentId),
+        ),
+      );
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.id).toBe(parent.runId);
+    const snapshot = childSnapshot(runs[0]!);
+    expect(snapshot.completedChildIssueId).toBe(childIds[childCount - 1]);
+    expect(snapshot.childIssueIds).toEqual(childIds);
+    expect(new Set(snapshot.childIssueIds).size).toBe(childCount);
+    expect(snapshot.summaryIds.length).toBeLessThanOrEqual(summaryCap);
+    expect(snapshot.summaryIds).toEqual(childIds.slice(0, summaryCap));
+    expect(snapshot.summaries).toEqual(
+      Array.from({ length: summaryCap }, (_, index) => ({
+        id: childIds[index],
+        summary: `Child ${index + 1} report.`,
+      })),
+    );
+    expect((runs[0]!.contextSnapshot as Record<string, unknown>).childIssueSummaryTruncated).toBe(true);
+  }, 120_000);
+
   it("control: one child completing alone keeps its single id and summary", async () => {
     const f = await seedCompany("One child");
     const parent = await addParentWithQueuedRecovery(f, { identifier: "ONE-1", issueNumber: 1, title: "Parent" });
