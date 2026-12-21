@@ -305,6 +305,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .map(candidate => ({ ...candidate, retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION })));
   }
+  // A session saved while the routing's catalog-only model list was still hashed: the same
+  // inputs, every earlier candidate included, with managedAiRouting.models put back.
+  if (storedFingerprintDiffers) {
+    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
+      .filter(candidate => parseObjectValue(candidate.effectiveAdapterConfig.managedAiRouting).models !== undefined)
+      .map(candidate => ({ ...candidate, retainManagedAiRoutingModels: true })));
+  }
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
     : [];
