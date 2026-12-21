@@ -49,13 +49,17 @@ assignees, then human instigators. If none applies, the task's responsible user
 comes before the project and company decision owners, provided that user is an
 active company member who can read the task. A company can name service accounts
 (`serviceAccountUserIds`, set by an owner or admin through the company update
-route). This applies to decision and approval cards only, an agent's ask such
-as a `request_human_input` question. For those, routing never treats a service
-account as a task's creator, its responsible user or a decision owner, so the
-card goes on to the next step. Every other card (blocker, failed run, recovery,
-review, budget alert, agent error alert, join request) keeps its reader, and a
-service account counts like any member. A card addressed to a service account
-still goes to it. For approvals, the responsible user must be able to read
+route). The rule goes by card kind, not by who raised the card. It covers
+decision cards, interaction cards (a `request_human_input` question or a
+confirmation, whether an agent or a person created it) and approval cards. For
+those, routing never treats a service account as a task's creator, its
+responsible user or a decision owner, so the card goes on to the next step.
+Every other card (blocker, failed run, recovery, review, budget alert, agent
+error alert, join request) treats a service account like any member. One case
+differs, because one obligation has one placement: a card that is evidence for a
+pending approval, such as the review card of the task that waits on it, follows
+the approval's reader. A card addressed to a service account still goes to it.
+For approvals, the responsible user must be able to read
 every linked task and task referenced in the payload.
 This affects placement, not permission to act.
 A card with no owner enters Unassigned. After seven days it moves to Company. A required
