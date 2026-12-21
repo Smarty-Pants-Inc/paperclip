@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -19,6 +19,9 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { routeApp, seedCompanyWithBoardAccess } from "../../__tests__/helpers/route-test-harness.js";
 import { attentionRoutes } from "../../routes/attention.js";
 import { issueRoutes } from "../../routes/issues.js";
+import { heartbeatService } from "../heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
+import { resolveIssueReviewRequester } from "../issue-review-policy.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 import { finalizeNativeRun } from "./native-run-finalizer.js";
@@ -133,20 +136,20 @@ describeEmbeddedPostgres("native monitor wait on an in_review task without pendi
       runTerminalState: "succeeded",
       reportedWorkDisposition: "yielded",
     };
-    const finish = async () => {
-      await nativeCompletionFeedback(db, runId, result);
+    const finish = async (id = runId) => {
+      await nativeCompletionFeedback(db, id, result);
       const port = new PaperclipControlPlanePort(db, {
-        companyId, issueId, runId, agentId, sessionId: runId,
+        companyId, issueId, runId: id, agentId, sessionId: id,
         completionContractId: contractId, completionContractSha256: contractSha,
         sourceInstanceId, controlPlaneSourceInstanceId: "monitor-review-test",
       });
-      await port.completeRun({ result, terminal, callerResultId: `${runId}:result` });
-      const finalized = await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-      const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+      await port.completeRun({ result, terminal, callerResultId: `${id}:result` });
+      const finalized = await finalizeNativeRun({ db, runId: id, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+      const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id));
+      const decisions = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, id));
       return { finalized, coordinator, decisions };
     };
-    return { companyId, agentId, issueId, runId, read, finish };
+    return { companyId, agentId, issueId, runId, read, finish, board, userId, contractId, contractSha, sourceInstanceId };
   }
 
   it("ends in_progress when the run's own finish reports yielded with a monitor and nothing is pending", async () => {
@@ -166,6 +169,50 @@ describeEmbeddedPostgres("native monitor wait on an in_review task without pendi
     expect(await value.read()).toMatchObject({ status: "in_review", statusVersion: before.statusVersion,
       lastStatusDecisionId: before.lastStatusDecisionId, monitorNextCheckAt: before.monitorNextCheckAt, executionRunId: null });
   });
+
+  it("keeps the board's review when the already scheduled monitor fires and the due run re-arms it", async () => {
+    const f = await fixture();
+    expect((await f.finish()).finalized.phase).toBe("committed");
+    const waiting = await f.read();
+    expect(waiting.status).toBe("in_progress");
+    await f.board.patch(`/api/issues/${f.issueId}`).send({ status: "in_review" }).expect(200);
+    const review = await f.read();
+    expect(review.monitorNextCheckAt).toEqual(waiting.monitorNextCheckAt);
+    expect(await resolveIssueReviewRequester(db, review)).toMatchObject({ type: "user", id: f.userId });
+    const dueAt = review.monitorNextCheckAt!.getTime();
+    // The scheduler and queue own the due run and its execution lock. Supply
+    // only the native runtime binding at the executor boundary.
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const hb = heartbeatService(db, { beforeRunAttempt: () => barrier });
+    closeProcessRunAdmission();
+    try {
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, f.agentId));
+      await hb.tickIssueMonitors(new Date(dueAt + 1));
+      const [due] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+        eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.status, "queued")));
+      expect(due).toMatchObject({ contextSnapshot: { wakeReason: "issue_monitor_due", issueId: f.issueId } });
+      resetProcessRunAdmissionForTests();
+      await hb.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await expect.poll(f.read).toMatchObject({ status: "in_review", executionRunId: due!.id });
+      await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: f.issueId,
+        nativeSessionId: due!.id, runnerInstanceId: f.sourceInstanceId, completionContractId: f.contractId,
+        completionContractSha256: f.contractSha }).where(eq(heartbeatRuns.id, due!.id));
+      const nextCheckAt = new Date(dueAt + 60_000);
+      await new PaperclipRunnerToolAuthority(db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, runId: due!.id })
+        .execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: randomUUID(),
+          monitor: { nextCheckAt: nextCheckAt.toISOString(), notes: "Check the result again" } } });
+      const { finalized, decisions } = await f.finish(due!.id);
+      expect(finalized.phase).toBe("committed");
+      expect(decisions).toMatchObject([{ reasonCode: "scheduled_monitor_waiting", toStatus: "in_review" }]);
+      expect(await f.read()).toMatchObject({ status: "in_review", statusVersion: review.statusVersion,
+        lastStatusDecisionId: review.lastStatusDecisionId, monitorNextCheckAt: nextCheckAt, executionRunId: null });
+    } finally {
+      resetProcessRunAdmissionForTests();
+      release();
+      await hb.drainActiveRunExecutions();
+    }
+  }, 30_000);
 
   it("keeps in_review while a linked approval is pending", async () => {
     const value = await fixture();
