@@ -8,10 +8,12 @@ import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_RESERVATION, RECIPE
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, statfs } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, statfs } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
@@ -1574,6 +1576,57 @@ const SAVED_WORKSPACE_FILE_LIMITS: SavedWorkspaceFileLimits = {
 };
 let savedWorkspaceFileOpen = 0, savedWorkspaceFileReservedBytes = 0;
 
+const recipeGit = promisify(execFile);
+
+/** Public recipe URLs were reduced to a credential-free origin when sealed. */
+function recipeCloneUrl(value: string) {
+  const url = new URL(value);
+  if (!["https:", "http:", "git:", "ssh:"].includes(url.protocol) || !url.hostname || url.password
+    || (url.username && url.protocol !== "ssh:") || url.search || url.hash) {
+    throw new Error("remote_workspace_snapshot_unavailable");
+  }
+  return value;
+}
+
+function recipeCheckoutPath(value: string) {
+  if (value === ".") return "";
+  if (!value || value.length > 4096 || /[\\\u0000-\u001f\u007f]/.test(value) || value.startsWith("/")
+    || value.startsWith("~") || /^[a-z][a-z0-9+.-]*:/i.test(value)
+    || value.split("/").some(part => !part || part === "." || part === "..")) {
+    throw new Error("remote_workspace_snapshot_unavailable");
+  }
+  return value;
+}
+
+/** Re-clone a recipe-only restore point at its pins, in the workspace's own layout. */
+async function checkoutRecipeRestorePoint(recipe: InitialRecipe, root: string, signal?: AbortSignal) {
+  const pins = recipe.repositories.map(pin => ({ ...pin, relative: recipeCheckoutPath(pin.path),
+    url: recipeCloneUrl(pin.repoUrl) }));
+  if (new Set(pins.map(pin => pin.path)).size !== pins.length) throw new Error("remote_workspace_snapshot_unavailable");
+  pins.sort((a, b) => (a.relative === "" ? -1 : b.relative === "" ? 1 : a.relative.localeCompare(b.relative)));
+  await mkdir(root, { recursive: true });
+  for (const pin of pins) {
+    signal?.throwIfAborted();
+    const target = pin.relative ? path.join(root, ...pin.relative.split("/")) : root;
+    const within = path.relative(root, target);
+    if (within.startsWith("..") || path.isAbsolute(within)) throw new Error("remote_workspace_snapshot_unavailable");
+    await mkdir(path.dirname(target), { recursive: true });
+    if (pin.branch !== null && (!pin.branch || pin.branch.startsWith("-") || /[\\\u0000-\u001f\u007f]/.test(pin.branch))) {
+      throw new Error("remote_workspace_snapshot_unavailable");
+    }
+    const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "git:http:https:ssh", GIT_OPTIONAL_LOCKS: "0" };
+    await recipeGit("git", ["clone", "--quiet", "--no-checkout", "--", pin.url, target],
+      { cwd: root, env, timeout: 120_000, signal });
+    const checkout = pin.branch !== null
+      ? ["-C", target, "checkout", "--quiet", "-B", pin.branch, pin.commit]
+      : ["-C", target, "checkout", "--quiet", "--detach", pin.commit];
+    await recipeGit("git", checkout, { cwd: root, env, timeout: 60_000, signal });
+    const { stdout } = await recipeGit("git", ["-C", target, "rev-parse", "HEAD"], { cwd: root, env, timeout: 30_000, signal });
+    if (stdout.trim() !== pin.commit) throw new Error("remote_workspace_snapshot_unavailable");
+  }
+}
+
 export function createSavedWorkspaceLoader(db: Db, storage: StorageService = getStorageService(), options: {
   limits?: Partial<SavedWorkspaceFileLimits>; availableBytes?: () => Promise<bigint>;
 } = {}) {
@@ -1591,13 +1644,31 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     const [row] = await db.select().from(executionWorkspaceSnapshots).where(and(eq(executionWorkspaceSnapshots.companyId, input.companyId),
       eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspaceId), eq(executionWorkspaceSnapshots.id, input.snapshotId),
       eq(executionWorkspaceSnapshots.status, "committed")));
-    const saved = row ? await getWorkspaceSnapshot(db, input) : null;
     input.signal?.throwIfAborted();
-    if (!saved) throw new Error("remote_workspace_snapshot_unavailable");
-    if (saved.byteSize > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
+    if (!row) throw new Error("remote_workspace_snapshot_unavailable");
+    const marker = object(row.metadata?.recipeRestorePoint);
+    let recipe: InitialRecipe | null = null;
+    if (row.objectKey === null && row.byteSize === null && row.key === null && row.sha256 !== null
+        && row.manifestDigest === row.sha256 && marker.schema === RECIPE_RESTORE_POINT_SCHEMA) {
+      const [workspace] = await db.select({ companyId: executionWorkspaces.companyId, id: executionWorkspaces.id,
+        metadata: executionWorkspaces.metadata }).from(executionWorkspaces).where(and(
+        eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.workspaceId))).limit(1);
+      input.signal?.throwIfAborted();
+      let current: InitialRecipe | null = null;
+      try { current = workspace ? initialRecipe(workspace) : null; } catch { current = null; }
+      const digest = current && createHash("sha256").update(JSON.stringify({ schema: RECIPE_RESTORE_POINT_SCHEMA,
+        repositories: current.repositories, provisions: current.provisions, seedId: current.seedId })).digest("hex");
+      if (current && isRecipeRestorePoint(current, input.snapshotId) && digest === row.sha256
+          && marker.sourceOperationId === current.operationId && marker.recipeEpoch === current.epoch
+          && marker.recipeRunId === current.runId) recipe = current;
+    }
+    const saved = recipe ? null : await getWorkspaceSnapshot(db, input);
+    input.signal?.throwIfAborted();
+    if (!saved && !recipe) throw new Error("remote_workspace_snapshot_unavailable");
+    if (saved && saved.byteSize > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
     // Decryption can hold ciphertext, plaintext, and its atomic publication at
     // once. Bound filesystem allocation overhead even for many tiny entries.
-    const reservation = 3 * saved.byteSize + limits.maxEntries * 16 * 1024;
+    const reservation = (saved ? 3 * saved.byteSize : 0) + limits.maxEntries * 16 * 1024;
     if (savedWorkspaceFileOpen >= limits.maxOpen || reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
       throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
     }
@@ -1620,11 +1691,16 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
       }
       input.signal?.throwIfAborted();
       scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-files-"));
-      const archive = path.join(scratch, "archive.pcws"), root = path.join(scratch, "files");
-      await loadWorkspaceSnapshotArchive({ storage, reference: saved, targetPath: archive, signal: input.signal, temporaryParent: scratch });
-      await restoreRemoteWorkspaceArchive({ archivePath: archive, targetDir: root, expectedManifestDigest: saved.manifestDigest,
+      const root = path.join(scratch, "files");
+      if (recipe) {
+        await checkoutRecipeRestorePoint(recipe, root, input.signal);
+        return { root, savedAt: row.updatedAt.toISOString(), cleanup };
+      }
+      const archive = path.join(scratch, "archive.pcws");
+      await loadWorkspaceSnapshotArchive({ storage, reference: saved!, targetPath: archive, signal: input.signal, temporaryParent: scratch });
+      await restoreRemoteWorkspaceArchive({ archivePath: archive, targetDir: root, expectedManifestDigest: saved!.manifestDigest,
         signal: input.signal, maxEntries: limits.maxEntries, maxManifestBytes: limits.maxManifestBytes });
-      return { root, savedAt: row!.updatedAt.toISOString(), cleanup };
+      return { root, savedAt: row.updatedAt.toISOString(), cleanup };
     } catch (error) {
       try { await cleanup(); } catch {
         logger.warn({ workspaceId: input.workspaceId }, "Failed to remove saved workspace extraction; capacity remains reserved");
