@@ -3152,6 +3152,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "allow") {
+          if (blockedByConnectionInstall && (!ctx.agentId || !policyNamesAgentById(policy, ctx.agentId))) continue;
           if (lowTrustCompanyWide) {
             if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
             if (!policyNamesAgentById(policy, ctx.agentId!)) continue;
