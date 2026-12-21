@@ -9,7 +9,7 @@ import {
 } from "./native-restart-recovery.js";
 import { endRefusedOwnerWaitAtBound, WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
-import { currentControllerProcessStamp } from "../controller-process-identity.js";
+import { currentControllerBootId, currentControllerProcessStamp } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
@@ -93,6 +93,7 @@ import { admitNativeSessionResumptionAgent, restoreNativeSessionExecution } from
 import { retireSupersededNativeRetry } from "./native-superseded-retry.js";
 import { carriedStallWait, settleObsoleteStallWaiter } from "./native-blocker-stall-resume.fork.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
+import { resumeClaimAllowedUnderOwnerCap } from "./native-resume-owner-cap.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -516,6 +517,20 @@ export async function claimNativeSessionResumptions(input: {
         return false;
       }
 
+      // The resume claim gives this run to the claiming controller boot, so it must obey the same owned-run cap as
+      // dispatch. At the cap, only a warm resume of a conversation already on this boot below the RSS limit may
+      // claim one more; otherwise leave the run for a peer to resume cold from its saved session.
+      if (!await resumeClaimAllowedUnderOwnerCap(tx as unknown as Db, {
+        companyId: row.run.companyId,
+        agentId: row.run.agentId,
+        runId: row.run.id,
+        normalizedSessionId: row.run.nativeSessionId,
+        warmLifecycle: persistedWarmLifecyclePolicy(profile) !== null,
+        ownerBootId: currentControllerBootId(),
+      })) {
+        refusedBy = "owned_run_cap";
+        return false;
+      }
       const leaseExpiresAt = new Date(now.getTime() + 20 * 60_000);
       await notifyLiveRunRecovery(tx, { companyId: row.run.companyId, runId: row.run.id, agentId: row.run.agentId });
       const stamp = currentControllerProcessStamp();

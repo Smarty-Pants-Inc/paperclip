@@ -1,13 +1,13 @@
-import { and, count, eq, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { agentTaskSessions, controllerInstances, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS } from "@paperclipai/adapter-utils";
 import { publishDatabaseWorkSettled } from "@paperclipai/db/work-signals";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { processMayOwnRuns } from "../server-process-role.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
+import { countOwnedRunningRuns, maxOwnedRunningRuns } from "./owned-run-capacity.js";
 import { deriveTaskKey } from "./run-preparation.js";
-import { memberOwnAgentSql, readReservedRunIds } from "./run-slot-admission.js";
+import { readReservedRunIds } from "./run-slot-admission.js";
 import { shouldResetTaskSessionForWake } from "./run-state.js";
 
 // The prior run can publish success before its workspace and lease settle. Its executor retries this
@@ -18,19 +18,6 @@ const MAX_PENDING_DISPATCH_SCOPES = 4_096;
 
 type DispatchScope = { id: string; companyId: string; agentId: string };
 type Run = typeof heartbeatRuns.$inferSelect;
-
-function maxOwnedRunningRuns(): number | null {
-  const raw = process.env.PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS;
-  if (raw === undefined) return null;
-  const max = Number(raw);
-  if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(max) || max > 2_147_483_647) {
-    throw new Error("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS must be a positive integer or be left unset");
-  }
-  // A run refused for capacity waits for the queued-run dispatch worker, which only the scheduler registers.
-  if (process.env.HEARTBEAT_SCHEDULER_ENABLED === "false" && processMayOwnRuns())
-    throw new Error("PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS requires the heartbeat scheduler; enable it or unset the limit.");
-  return max;
-}
 
 const dispatchers = new WeakMap<Db, ReturnType<typeof createProcessRunDispatch>>();
 
@@ -59,17 +46,7 @@ function createProcessRunDispatch(db: Db) {
   }
 
   async function atCapacity(limit: number, controllerBootId = bootId) {
-    const [row] = await db.select({ owned: count() }).from(heartbeatRuns)
-      .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
-        eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(heartbeatRuns.runtimeMode, "native")))
-      // A member's own agent's runs do not count toward the limit (memberOwnAgentSql).
-      .where(and(sql`${heartbeatRuns.status} = 'running'`,
-        sql`not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)}`, or(
-        and(eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.controllerBootId, controllerBootId)),
-        and(eq(heartbeatRuns.runtimeMode, "native"), sql`coalesce(${nativeRunFinalizations.controllerBootId},
-          ${heartbeatRuns.controllerProcess}->>'bootId') = ${controllerBootId}`),
-      )));
-    return row.owned >= limit;
+    return await countOwnedRunningRuns(db, controllerBootId) >= limit;
   }
 
   return {
