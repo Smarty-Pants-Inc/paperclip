@@ -12462,14 +12462,15 @@ export function nativeStartupFailureSignature(failure: unknown): string | null {
 }
 
 /**
- * A model refusal that requires action stops on every target: restarting a
- * local fresh session or a remote bootstrap cannot change the selected model.
+ * A model refusal that requires action stops before the exit check on a remote
+ * target or when the local Pi driver reported it: restarting a local fresh Pi
+ * session or a remote bootstrap cannot change the selected model. Other local
+ * startup failures keep their existing retry behavior.
  *
  * On a remote target, a definite startup rejection retries on the same run
  * only when the Runner proved its failed runner exited (so no second runner
  * can own the sandbox) and the previous attempt did not fail with the same
- * startup error. Otherwise it ends at once with Retry. A model refusal that
- * requires action stops before that check: restarting cannot change the model.
+ * startup error. Otherwise it ends at once with Retry.
  *
  * A rate limit or an allowance with a reported reset can end as a usage-limit
  * hold, which retries the task at the reset like a limit reported on a turn.
@@ -12484,7 +12485,8 @@ export function nativeRemoteStartupRejectionCode<Code extends string>(
   if (sourceFailureCode !== "provider_session_open_rejected") return sourceFailureCode;
   const failure = providerFailureFromError(error);
   if (failure?.phase !== "startup") return sourceFailureCode;
-  if (failure.category === "model_unavailable" && failure.retryability === "requires_action") {
+  if ((remoteTarget || failure.provider === "pi_rpc")
+      && failure.category === "model_unavailable" && failure.retryability === "requires_action") {
     return "native_provider_model_rejected";
   }
   if (!remoteTarget) return sourceFailureCode;
