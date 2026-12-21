@@ -66,7 +66,8 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     function compare(options: { from?: NativeRuntimeContextSnapshot; to?: NativeRuntimeContextSnapshot; pi?: boolean; refresh?: boolean; tool?: string; thread?: string } = {}) {
       const old = execution(savedId, options.from ?? prior, options.pi ?? true);
       const next = execution(runId, options.to ?? current, options.pi ?? true);
-      const authority = { toolRefreshOnResume: options.refresh ?? refresh, piLegacyMcpDigest: legacy.digest };
+      // Selection binds the comparison to the saved assignment, not the next run's grants.
+      const authority = { toolRefreshOnResume: options.refresh ?? refresh, piLegacyMcpDigest: prior.mcp.digest };
       const previousRun = { id: savedId, companyId, agentId, nativeSessionId: sessionId, runnerProfileJson: {
         nativeExecutionInput: old, nativeToolContractFingerprint: options.tool ?? remoteV20,
         sessionCheckpoint: { backendKind: "runner", driverKind: old.session.driverKind, sessionId: options.thread ?? "kept", providerSessionId: options.thread ?? "kept",
@@ -136,8 +137,11 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     }
   }, 90_000);
 
-  it("rejects a real app assignment change", async () => {
-    expect((await prepare(true)).compare()).toEqual({ checkpoint: null, warm: false });
+  it("permits an assignment change only with refresh, including for the warm predecessor", async () => {
+    // The selection cases also check the granted declarations and refusal on revocation.
+    const { compare } = await prepare(true);
+    expect(compare()).toMatchObject({ checkpoint: { sessionId: "kept" }, warm: true });
+    expect(compare({ refresh: false })).toEqual({ checkpoint: null, warm: false });
   });
 
   it("does not relax the direction, provider, tool contract, legacy shape or refresh requirement", async () => {
@@ -150,6 +154,11 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     const malformed = { ...prior, mcp: { ...prior.mcp, assignmentSetId: "other" } };
     malformed.aggregateDigest = canonicalNativeRuntimeContextDigest(malformed);
     expect(compare({ from: malformed })).toEqual(denied);
+    const wrongRun = { ...prior, mcp: { ...prior.mcp, bindingId: `native-mcp:${randomUUID()}` } };
+    expect(compare({ from: wrongRun })).toEqual(denied);
+    const wrongDigest = { ...prior, mcp: { ...prior.mcp, digest: "a".repeat(64) } };
+    wrongDigest.aggregateDigest = canonicalNativeRuntimeContextDigest(wrongDigest);
+    expect(compare({ from: wrongDigest })).toEqual(denied);
     expect(compare({ from: current }).checkpoint?.sessionId).toBe("kept");
   });
 });
