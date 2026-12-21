@@ -3,6 +3,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import { shellQuote } from "./ssh.js";
+// Fork: the sandbox run-log tail backs off when quiet and drains a finished log to EOF in chunks of 64 KiB or less, keeping producer order.
 
 // Sandbox providers execute commands through batch RPCs, so agent CLI output
 // normally only reaches the host when the process exits. This module streams
@@ -16,6 +17,7 @@ const SANDBOX_EXEC_CHANNEL_ENV = "PAPERCLIP_SANDBOX_EXEC_CHANNEL";
 const SANDBOX_EXEC_CHANNEL_BRIDGE = "bridge";
 
 const DEFAULT_TAIL_POLL_INTERVAL_MS = 250;
+const DEFAULT_TAIL_MAX_POLL_INTERVAL_MS = 2_000;
 const DEFAULT_TAIL_MAX_CHUNK_BYTES = 64 * 1024;
 const DEFAULT_TAIL_TICK_TIMEOUT_MS = 15_000;
 const DEFAULT_TAIL_MAX_CONSECUTIVE_FAILURES = 3;
@@ -87,6 +89,7 @@ export function createSandboxRunLogTailFactory(
 ): SandboxRunLogTailFactory {
   const shellCommand = preferredShellForSandbox(options.shellCommand);
   const pollIntervalMs = normalizePositiveInt(options.pollIntervalMs, DEFAULT_TAIL_POLL_INTERVAL_MS);
+  const maxPollIntervalMs = Math.max(pollIntervalMs, DEFAULT_TAIL_MAX_POLL_INTERVAL_MS);
   const maxChunkBytes = normalizePositiveInt(options.maxChunkBytesPerTick, DEFAULT_TAIL_MAX_CHUNK_BYTES);
   const tickTimeoutMs = normalizePositiveInt(options.tickTimeoutMs, DEFAULT_TAIL_TICK_TIMEOUT_MS);
   const maxConsecutiveFailures = normalizePositiveInt(
@@ -165,7 +168,7 @@ export function createSandboxRunLogTailFactory(
       }
     }
 
-    async function tick(): Promise<void> {
+    async function tick(): Promise<boolean> {
       const result = await options.runner.execute({
         command: shellCommand,
         args: shellCommandArgs(buildTickScript()),
@@ -184,16 +187,21 @@ export function createSandboxRunLogTailFactory(
       }
       await emitBytes(streams[0], sections.stdout);
       await emitBytes(streams[1], sections.stderr);
+      return sections.stdout.length > 0 || sections.stderr.length > 0;
     }
 
     async function loop(): Promise<void> {
       let consecutiveFailures = 0;
+      let currentPollIntervalMs = pollIntervalMs;
       while (!stopped) {
-        await sleep(pollIntervalMs);
+        await sleep(currentPollIntervalMs);
         if (stopped) break;
         try {
-          await tick();
+          const receivedBytes = await tick();
           consecutiveFailures = 0;
+          currentPollIntervalMs = receivedBytes
+            ? pollIntervalMs
+            : Math.min(currentPollIntervalMs * 2, maxPollIntervalMs);
         } catch {
           consecutiveFailures += 1;
           if (consecutiveFailures >= maxConsecutiveFailures) {
@@ -210,6 +218,27 @@ export function createSandboxRunLogTailFactory(
       if (loopPromise) {
         await loopPromise.catch(() => undefined);
         loopPromise = null;
+      }
+    }
+
+    async function drainFinishedLog(): Promise<void> {
+      // A finished run can leave several chunks unread while the poll loop is
+      // backed off. Drain through the same capped tick until the files end.
+      while (await tick()) {
+        // tick() emits at most maxChunkBytes per stream.
+      }
+    }
+
+    async function emitFinalSuffix(state: TailStreamState, finalBytes: Buffer): Promise<void> {
+      let offset = state.offset;
+      while (offset < finalBytes.length) {
+        const nextOffset = Math.min(offset + maxChunkBytes, finalBytes.length);
+        const text = state.decoder.write(finalBytes.subarray(offset, nextOffset));
+        offset = nextOffset;
+        state.offset = offset;
+        if (text.length > 0 && sink) {
+          await sink(state.stream, text);
+        }
       }
     }
 
@@ -245,17 +274,19 @@ export function createSandboxRunLogTailFactory(
       async finish(finalBatch) {
         await stopLoop();
         if (!sink) return;
+        if (!degraded) {
+          try {
+            await drainFinishedLog();
+          } catch {
+            degraded = true;
+          }
+        }
         for (const state of streams) {
           const finalBytes = Buffer.from(
             state.stream === "stdout" ? finalBatch.stdout : finalBatch.stderr,
             "utf8",
           );
-          if (finalBytes.length > state.offset) {
-            const text = state.decoder.write(finalBytes.subarray(state.offset));
-            if (text.length > 0) {
-              await sink(state.stream, text);
-            }
-          }
+          await emitFinalSuffix(state, finalBytes);
           const rest = state.decoder.end();
           if (rest.length > 0) {
             await sink(state.stream, rest);
