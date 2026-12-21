@@ -2176,6 +2176,10 @@ const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
 // one. This build only strips it before the adapter and carries it unread, so a roll-back from that build keeps its sessions.
 const SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY = "__paperclipConfigFingerprintSecretIndependent";
 
+// Fork: EL-85, reader first. A later build saves its connection-guidance fingerprint under this key beside the primary
+// and secret-independent ones. This build only strips it before the adapter and carries it unread, so a roll-back keeps sessions.
+const SESSION_CONFIG_CONNECTION_GUIDANCE_FINGERPRINT_KEY = "__paperclipConfigConnectionGuidanceFingerprint";
+
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   "__paperclipConnectionSources",
   "__paperclipConnectionSourceRunId",
@@ -2187,6 +2191,7 @@ const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_CONFIG_CATEGORIES_KEY,
   SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY,
   SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY,
+  SESSION_CONFIG_CONNECTION_GUIDANCE_FINGERPRINT_KEY,
   SHARED_AUDIENCE_KEY,
 ]);
 
