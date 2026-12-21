@@ -62,7 +62,6 @@ export const SERIAL_SPECS = [
   "document-image-gallery.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
-  "seen-card.fork.spec.ts",
 ];
 
 function extractCliSpecBasenames(argv: string[]): string[] {
