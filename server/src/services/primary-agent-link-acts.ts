@@ -721,9 +721,10 @@ function auditAnswer(row: AuditRow): PrimaryAgentLinkExchangeAnswer {
  * that is still running them, and are left alone.
  */
 export async function expireStalePrimaryAgentLinkActs(db: Db) {
-  const cutoff = new Date(Date.now() - PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS);
+  // As text with its type: next to raw SQL a parameter has no column type to serialize a Date by.
+  const cutoff = new Date(Date.now() - PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS).toISOString();
   const stale = await db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.state, "in_progress"),
-    lt(sql`coalesce(${primaryAgentLinkActs.lastAttemptAt}, ${primaryAgentLinkActs.createdAt})`, cutoff))).limit(500);
+    sql`coalesce(${primaryAgentLinkActs.lastAttemptAt}, ${primaryAgentLinkActs.createdAt}) < ${cutoff}::timestamptz`)).limit(500);
   for (const row of stale) {
     await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
