@@ -47,8 +47,9 @@ describe("a second run waiting on a busy saved-work workspace while the first na
     vi.unstubAllEnvs();
   });
 
-  it.each(["parked", "legacy", "native", "turn.started", PROCESS_START_REQUESTED, "provider work", "unproven", "unrelated retry"])(
-    "checks the later attempt before refusing the original retry: %s", async variant => {
+  it.each(["parked", "legacy", "native", "turn.started", PROCESS_START_REQUESTED, "provider work", "unproven", "unrelated retry",
+    "legacy success", "transient refused", "transient started", "transient cancelled", "reservation", "checkpoint", "other agent",
+    "parked after process start", "waiter after process start"])("checks the later attempt before refusing the original retry: %s", async variant => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     const environmentId = randomUUID(), workspaceId = randomUUID();
     const firstRunId = randomUUID(), endedWriterId = randomUUID();
@@ -180,7 +181,10 @@ describe("a second run waiting on a busy saved-work workspace while the first na
       .where(eq(nativeRunFinalizations.runId, firstRunId));
     const claim = () => claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [firstRunId] });
     const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
-    if (variant === "unrelated retry") {
+    if (variant.endsWith("after process start")) {
+      await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: variant.startsWith("parked") ? waiting.id : waiter.id,
+        seq: 99, eventType: PROCESS_START_REQUESTED });
+    } else if (variant === "unrelated retry") {
       await db.update(heartbeatRuns).set({ retryOfRunId: endedWriterId }).where(eq(heartbeatRuns.id, waiting.id));
     } else {
       if (variant === "parked") {
@@ -194,18 +198,33 @@ describe("a second run waiting on a busy saved-work workspace while the first na
       await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: failedAt, errorCode: "execution_reconciliation_required" })
         .where(eq(heartbeatRuns.id, waiting.id));
       await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, issueId));
-      if (variant !== "parked" && variant !== "legacy") {
+      if (variant === "legacy success") {
+        await db.update(heartbeatRuns).set({ status: "succeeded", errorCode: null, resultJson: null }).where(eq(heartbeatRuns.id, waiter.id));
+      } else if (variant !== "parked" && variant !== "legacy") {
         // The same gate after native selection rather than before it.
         await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, runtimeModeResolvedAt: waiter.startedAt,
           ...(variant === "unproven" ? { resultJson: sql`${heartbeatRuns.resultJson} - 'executionRecovery'` }
             : variant === "provider work" ? { resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{executionRecovery,providerWorkStarted}', 'true')` } : {})
         }).where(eq(heartbeatRuns.id, waiter.id));
+        if (variant.startsWith("transient")) await db.insert(heartbeatRuns).values({ companyId, agentId, issueId,
+          status: "cancelled", retryOfRunId: waiting.id, invocationSource: "automation", scheduledRetryReason: "transient_failure",
+          contextSnapshot: { issueId, wakeReason: "transient_failure_retry" }, finishedAt: failedAt,
+          startedAt: variant === "transient started" ? failedAt : null,
+          errorCode: variant === "transient cancelled" ? "cancelled" : "execution_reconciliation_required" });
+        if (variant === "other agent") {
+          const [other] = await db.insert(agents).values({ companyId, name: "Other", adapterType: "paperclip_runner" }).returning();
+          await db.update(heartbeatRuns).set({ agentId: other!.id }).where(eq(heartbeatRuns.id, waiter.id));
+        }
+        if (variant === "checkpoint") await db.update(heartbeatRuns).set({ runnerProfileJson: { sessionCheckpoint: { activeTurnId: randomUUID() } } })
+          .where(eq(heartbeatRuns.id, waiter.id));
+        if (variant === "reservation") await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"firstTurnDispatchCommitted": true}'::jsonb` })
+          .where(eq(heartbeatRuns.id, waiter.id));
         if (variant === "turn.started" || variant === PROCESS_START_REQUESTED) await db.insert(heartbeatRunEvents).values({
           companyId, agentId, runId: waiter.id, seq: 99, eventType: variant,
         });
       }
     }
-    if (!["parked", "native", "legacy"].includes(variant)) {
+    if (!["parked", "native", "legacy", "transient refused"].includes(variant)) {
       expect(await claim()).toMatchObject([{ kind: "blocked", reason: "native_retry_source_superseded" }]);
       return;
     }
