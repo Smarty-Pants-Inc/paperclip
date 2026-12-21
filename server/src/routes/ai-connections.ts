@@ -5,6 +5,7 @@ import { validateAiApiKey } from "../services/ai-api-key-test.js";
 export { validateAiApiKey } from "../services/ai-api-key-test.js";
 import { supportsHostedGoogleAiLogin, supportsLocalAiLogin } from "../services/local-ai-login-policy.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
+import { aiGatewaySignInService } from "../services/ai-gateway-sign-in.js";
 import { z } from "zod";
 import { Router, type Request } from "express";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -25,6 +26,8 @@ import {
   localAiLoginStartSchema,
   localAiLoginCodeSchema,
   submitLocalAiLoginCodeSchema,
+  aiGatewaySignInStartSchema,
+  aiGatewaySignInCodeSchema,
   isAiConnectionCompatible,
   type AiConnectionLoginIntent,
   type AiProvider,
@@ -171,6 +174,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   const managementGuard = connectionManagementGuard(db, "ai");
   const service = aiConnectionService(db);
   const localLogin = localAiLoginService(db);
+  const gatewaySignIn = aiGatewaySignInService(db);
   const pools = aiConnectionRouterService(db);
   const pluginProviders = aiProviderPluginService(db, options.pluginWorkerManager);
 
@@ -272,6 +276,93 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       allowHostedGoogle: hostedGoogleLoginAvailable(),
     });
     res.json({ ok: true });
+  });
+  function gatewayAudit(req: Request) {
+    const context = connectionRequestContext(req);
+    if (context) return context.audit;
+    const info = getActorInfo(req);
+    return {
+      actorType: info.actorType,
+      actorId: info.actorId,
+      agentId: info.agentId,
+      runId: info.runId,
+      agentApiKeyId: info.agentApiKeyId,
+    };
+  }
+  function gatewayUser(req: Request): string {
+    const userId = responsibleUserForAiRequest(req);
+    if (!userId) throw forbidden("A responsible user is required");
+    return userId;
+  }
+  function gatewayBoardOnly(req: Request): void {
+    assertBoardOrAgent(req);
+    if (req.actor.type === "agent") {
+      throw forbidden("Gateway sign-in is available only in the browser.");
+    }
+  }
+  router.get("/companies/:companyId/ai-connections/gateway/availability", managementGuard("connections:configure", "GET /companies/:companyId/ai-connections/gateway/availability", { personal: true }), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertBoardOrAgent(req);
+    assertCompanyAccess(req, companyId);
+    res.setHeader("Cache-Control", "no-store");
+    res.json(gatewaySignIn.availability());
+  });
+  router.post("/companies/:companyId/ai-connections/gateway/attempts", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/gateway/attempts", { personal: true }), validate(aiGatewaySignInStartSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    gatewayBoardOnly(req);
+    assertCompanyAccess(req, companyId);
+    const userId = gatewayUser(req);
+    const body = aiGatewaySignInStartSchema.parse(req.body);
+    res.setHeader("Cache-Control", "no-store");
+    res.status(201).json(await gatewaySignIn.start({
+      companyId,
+      userId,
+      provider: body.provider,
+      account: body.account,
+      audit: gatewayAudit(req),
+    }));
+  });
+  router.post("/companies/:companyId/ai-connections/gateway/attempts/:sessionId/code", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/gateway/attempts/:sessionId/code", { personal: true }), validate(aiGatewaySignInCodeSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    gatewayBoardOnly(req);
+    assertCompanyAccess(req, companyId);
+    const userId = gatewayUser(req);
+    const body = aiGatewaySignInCodeSchema.parse(req.body);
+    res.setHeader("Cache-Control", "no-store");
+    await gatewaySignIn.submitCode({
+      companyId,
+      userId,
+      sessionId: String(req.params.sessionId),
+      code: body.code,
+      audit: gatewayAudit(req),
+    });
+    res.status(202).json({ ok: true });
+  });
+  router.get("/companies/:companyId/ai-connections/gateway/attempts/:sessionId", managementGuard("connections:configure", "GET /companies/:companyId/ai-connections/gateway/attempts/:sessionId", { personal: true }), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    gatewayBoardOnly(req);
+    assertCompanyAccess(req, companyId);
+    const userId = gatewayUser(req);
+    res.setHeader("Cache-Control", "no-store");
+    res.json(await gatewaySignIn.status({
+      companyId,
+      userId,
+      sessionId: String(req.params.sessionId),
+      audit: gatewayAudit(req),
+    }));
+  });
+  router.delete("/companies/:companyId/ai-connections/gateway/attempts/:sessionId", managementGuard("connections:configure", "DELETE /companies/:companyId/ai-connections/gateway/attempts/:sessionId", { personal: true }), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertBoardOrAgent(req);
+    assertCompanyAccess(req, companyId);
+    const userId = gatewayUser(req);
+    res.setHeader("Cache-Control", "no-store");
+    res.json(await gatewaySignIn.cancel({
+      companyId,
+      userId,
+      sessionId: String(req.params.sessionId),
+      audit: gatewayAudit(req),
+    }));
   });
   router.get("/companies/:companyId/ai-connections", managementGuard("connections:read", "GET /companies/:companyId/ai-connections", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;

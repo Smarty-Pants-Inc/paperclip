@@ -51,6 +51,8 @@ import {
   aiConnectionLoginIntentSchema,
   localAiConnectionSchema,
   localAiLoginStartSchema,
+  aiGatewaySignInStartSchema,
+  aiGatewaySignInCodeSchema,
   browserCodeSchema,
   emailEndpointSetupSchema,
   emailConnectionSchema,
@@ -14974,6 +14976,52 @@ registerCurrentRoute({
   tags: ["ai-connections"], summary: "Check an owned local subscription sign-in without saving a connection",
   body: localAiConnectionSchema,
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+const gatewayRelayUnavailable = { description: "The gateway sign-in relay is not configured or did not answer" };
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "get",
+  path: "/api/companies/{companyId}/ai-connections/gateway/availability",
+  tags: ["ai-connections"], summary: "Report whether gateway sign-in is available for the caller's own subscription",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/ai-connections/gateway/attempts",
+  tags: ["ai-connections"], summary: "Start an owned subscription sign-in through the gateway's sign-in relay",
+  body: aiGatewaySignInStartSchema,
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict, 422: r.unprocessable,
+    503: gatewayRelayUnavailable },
+});
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "get",
+  path: "/api/companies/{companyId}/ai-connections/gateway/attempts/{sessionId}",
+  tags: ["ai-connections"], summary: "Read an owned gateway sign-in's status",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "delete",
+  path: "/api/companies/{companyId}/ai-connections/gateway/attempts/{sessionId}",
+  tags: ["ai-connections"], summary: "Cancel an owned gateway sign-in",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 503: gatewayRelayUnavailable },
+});
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  "x-paperclip-connection-management": "connections:configure",
+  method: "post",
+  path: "/api/companies/{companyId}/ai-connections/gateway/attempts/{sessionId}/code",
+  tags: ["ai-connections"], summary: "Submit the sign-in code for an owned gateway sign-in",
+  body: aiGatewaySignInCodeSchema,
+  responses: { 202: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict,
+    410: { description: "The sign-in attempt expired" }, 422: r.unprocessable, 503: gatewayRelayUnavailable },
 });
 
 registerCurrentRoute({

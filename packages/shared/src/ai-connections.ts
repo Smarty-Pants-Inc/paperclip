@@ -360,6 +360,30 @@ export interface LocalAiLoginAttempt {
   expiresAt: string;
 }
 
+export const AI_GATEWAY_SIGN_IN_ACCOUNT_PATTERN = /^dev[0-9]{2}$/;
+export const AI_GATEWAY_SIGN_IN_CODE_MAX_LENGTH = 4096;
+export const aiGatewaySignInStartSchema = z.object({
+  provider: z.enum(["anthropic", "openai"]),
+  account: z.string().max(64),
+}).strict();
+export const aiGatewaySignInCodeSchema = z.object({
+  code: z.string().min(1).max(AI_GATEWAY_SIGN_IN_CODE_MAX_LENGTH),
+}).strict();
+export type AiGatewaySignInProvider = "anthropic" | "openai";
+export type AiGatewaySignInStatus = "waiting" | "checking" | "verified" | "failed";
+export interface AiGatewaySignInStartResult {
+  sessionId: string;
+  authorizationUrl?: string;
+  expiresAt: string;
+}
+export interface AiGatewaySignInState {
+  status: AiGatewaySignInStatus;
+  email?: string;
+  emailMatches?: boolean;
+  inferenceOk?: boolean;
+  error?: string;
+}
+
 /** Preview-era copies of rotating local credentials must be reconnected. */
 export function aiSubscriptionNeedsIsolatedLogin(config: Record<string, unknown> | undefined): boolean {
   const metadata = aiConnectionMetadataSchema.safeParse(config?.ai);
