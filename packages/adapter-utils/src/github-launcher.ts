@@ -620,7 +620,10 @@ ${options.brokerFile ? String.raw`
   // while the broker fails. Withhold that fallback for it: Git itself then refuses
   // only a commit that needs an identity the command or repository does not name,
   // and a fast-forward, an abort or a commit with a configured author still runs.
-  const identityWithheld = Boolean(brokerFault) && !askpassPrompt && ['commit', 'merge', 'cherry-pick', 'revert', 'rebase', 'am', 'pull'].includes(gitCommand);
+  // Ending or showing an operation in progress writes no commit, but git am checks
+  // the committer even to abort, so those keep the fallback.
+  const identityWithheld = Boolean(brokerFault) && !askpassPrompt && ['commit', 'merge', 'cherry-pick', 'revert', 'rebase', 'am', 'pull'].includes(gitCommand)
+    && !process.argv.slice(2).some(arg => ['--abort', '--quit', '--show-current-patch'].includes(arg) || arg.startsWith('--show-current-patch='));
   if (identityWithheld) env.GIT_CONFIG_GLOBAL = '/dev/null';
   if (askpassPrompt) {
     // Without an answer, Git fails as it did before.
