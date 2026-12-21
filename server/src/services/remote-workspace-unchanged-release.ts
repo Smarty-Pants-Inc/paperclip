@@ -7,6 +7,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { wakeWorkspaceBusyWaitersInTx } from "../modules/run-dispatch/index.js";
 import { persistActivity } from "./activity-log.js";
+import { notifyStallGateRelease } from "./issue-recovery-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyRemoteWorkspaceSnapshots } from "./remote-workspace-snapshot-retention.js";
@@ -119,6 +120,7 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
   }
   const at = new Date();
   const released: RemoteWorkspaceAuthority = { ...authority, dirty: false, writerRunId: null };
+  if (input.wakeWaiters !== false) await notifyStallGateRelease(tx, workspace.companyId, { workspaceId: workspace.id });
   const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: released,
     [UNCHANGED_BASELINE_KEY]: { ...proof.baseline, releasedAt: at.toISOString() } }, updatedAt: at })
     .where(eq(executionWorkspaces.id, workspace.id)).returning();

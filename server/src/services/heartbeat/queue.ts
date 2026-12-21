@@ -101,6 +101,7 @@ import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.
 import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
+import { carriesInput, keepsInputToOnePerson, undeliveredPreProviderInput } from "../pre-provider-input-carry.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import {
   findPendingPluginTaskLeaseCleanup,
@@ -1798,6 +1799,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const initialIssueId = readNonEmptyString(initialContext.issueId);
     const initialProjectId = readNonEmptyString(initialContext.projectId);
     const prefetchedAgent = prefetched?.agent ?? null;
+    const prefetchedPolicy = prefetchedAgent ? parseHeartbeatPolicy(prefetchedAgent) : null;
+    const prefetchedHasDailyCap = Boolean(
+      prefetchedPolicy &&
+      ((prefetchedPolicy.maxDailyRuns ?? 0) > 0 || (prefetchedPolicy.maxDailyCostCents ?? 0) > 0),
+    );
+    const prefetchedCleanupChecked = Boolean(initialIssueId && !run.startedAt && prefetchedAgent);
+    const prefetchedPauseHoldChecked = Boolean(initialIssueId && prefetchedAgent && !prefetchedHasDailyCap);
     const batch1StartMs = Date.now();
     const [
       interactionDeliveryResult,
@@ -1807,6 +1815,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       externalBotResult,
       budgetBlockResult,
       dailyCapBlockResult,
+      prefetchedSettlingOwnerResult,
+      prefetchedCleanupBlockResult,
+      prefetchedActivePauseHoldResult,
+      prefetchedDependencyReadinessResult,
+      prefetchedIssueContextResult,
     ] = await Promise.allSettled([
       recheckQueuedRunInteractions(db, run),
       prefetchedAgent ? Promise.resolve(prefetchedAgent) : getAgent(run.agentId),
@@ -1823,12 +1836,37 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         ? budgets.getInvocationBlock(run.companyId, run.agentId, { issueId: initialIssueId, projectId: initialProjectId, runId: run.id })
         : Promise.resolve(undefined),
       prefetchedAgent
-        ? getHeartbeatDailyCapBlock(prefetchedAgent, parseHeartbeatPolicy(prefetchedAgent), {
+        ? getHeartbeatDailyCapBlock(prefetchedAgent, prefetchedPolicy!, {
             excludeRunId: run.id,
             checkRunCap: true,
             checkCostCap: true,
           })
         : Promise.resolve(undefined),
+      initialIssueId && activeRunExecutions.size > 0
+        ? db
+            .select({ id: heartbeatRuns.id })
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, run.companyId),
+                or(
+                  eq(heartbeatRuns.agentId, run.agentId),
+                  inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+                ),
+                eq(heartbeatRuns.runtimeMode, "native"),
+                inArray(heartbeatRuns.id, [...activeRunExecutions]),
+                sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${initialIssueId}`,
+              ),
+            )
+            .limit(1)
+            .then((rows) => rows[0] ?? null)
+        : Promise.resolve(null),
+      prefetchedCleanupChecked && prefetchedAgent!.adapterType === "paperclip_runner"
+        ? nativeCleanupHoldsAdmission(db, { companyId: run.companyId, issueId: initialIssueId! })
+        : Promise.resolve(null),
+      prefetchedPauseHoldChecked ? treeControlSvc.getActivePauseHoldGate(run.companyId, initialIssueId!) : Promise.resolve(null),
+      initialIssueId ? issuesSvc.listDependencyReadiness(run.companyId, [initialIssueId]) : Promise.resolve(null),
+      initialIssueId ? getIssueExecutionContext(run.companyId, initialIssueId) : Promise.resolve(null),
     ]);
 
     if (interactionDeliveryResult.status === "rejected") throw interactionDeliveryResult.reason;
@@ -1985,6 +2023,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     const batch1Ms = Date.now() - batch1StartMs;
     const batch2StartMs = Date.now();
+    const reusePrefetchedIssueReads = Boolean(issueId && issueId === initialIssueId);
     const [
       attemptResultOutcome,
       settlingOwnerOutcome,
@@ -2005,31 +2044,51 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }),
           })
         : Promise.resolve(null),
-      issueId && activeRunExecutions.size > 0
-        ? db
-            .select({ id: heartbeatRuns.id })
-            .from(heartbeatRuns)
-            .where(
-              and(
-                eq(heartbeatRuns.companyId, run.companyId),
-                or(
-                  eq(heartbeatRuns.agentId, run.agentId),
-                  inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+      reusePrefetchedIssueReads
+        ? (prefetchedSettlingOwnerResult.status === "fulfilled"
+            ? Promise.resolve(prefetchedSettlingOwnerResult.value)
+            : Promise.reject(prefetchedSettlingOwnerResult.reason))
+        : issueId && activeRunExecutions.size > 0
+          ? db
+              .select({ id: heartbeatRuns.id })
+              .from(heartbeatRuns)
+              .where(
+                and(
+                  eq(heartbeatRuns.companyId, run.companyId),
+                  or(
+                    eq(heartbeatRuns.agentId, run.agentId),
+                    inArray(heartbeatRuns.status, [...HEARTBEAT_RUN_TERMINAL_STATUSES]),
+                  ),
+                  eq(heartbeatRuns.runtimeMode, "native"),
+                  inArray(heartbeatRuns.id, [...activeRunExecutions]),
+                  sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
                 ),
-                eq(heartbeatRuns.runtimeMode, "native"),
-                inArray(heartbeatRuns.id, [...activeRunExecutions]),
-                sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-              ),
-            )
-            .limit(1)
-            .then((rows) => rows[0] ?? null)
-        : Promise.resolve(null),
-      issueId && !run.startedAt && agent.adapterType === "paperclip_runner"
-        ? nativeCleanupHoldsAdmission(db, { companyId: run.companyId, issueId })
-        : Promise.resolve(null),
-      issueId ? treeControlSvc.getActivePauseHoldGate(run.companyId, issueId) : Promise.resolve(null),
-      issueId ? issuesSvc.listDependencyReadiness(run.companyId, [issueId]) : Promise.resolve(null),
-      issueId ? getIssueExecutionContext(run.companyId, issueId) : Promise.resolve(null),
+              )
+              .limit(1)
+              .then((rows) => rows[0] ?? null)
+          : Promise.resolve(null),
+      reusePrefetchedIssueReads && prefetchedCleanupChecked
+        ? (prefetchedCleanupBlockResult.status === "fulfilled"
+            ? Promise.resolve(prefetchedCleanupBlockResult.value)
+            : Promise.reject(prefetchedCleanupBlockResult.reason))
+        : issueId && !run.startedAt && agent.adapterType === "paperclip_runner"
+          ? nativeCleanupHoldsAdmission(db, { companyId: run.companyId, issueId })
+          : Promise.resolve(null),
+      reusePrefetchedIssueReads && prefetchedPauseHoldChecked
+        ? (prefetchedActivePauseHoldResult.status === "fulfilled"
+            ? Promise.resolve(prefetchedActivePauseHoldResult.value)
+            : Promise.reject(prefetchedActivePauseHoldResult.reason))
+        : issueId ? treeControlSvc.getActivePauseHoldGate(run.companyId, issueId) : Promise.resolve(null),
+      reusePrefetchedIssueReads
+        ? (prefetchedDependencyReadinessResult.status === "fulfilled"
+            ? Promise.resolve(prefetchedDependencyReadinessResult.value)
+            : Promise.reject(prefetchedDependencyReadinessResult.reason))
+        : issueId ? issuesSvc.listDependencyReadiness(run.companyId, [issueId]) : Promise.resolve(null),
+      reusePrefetchedIssueReads
+        ? (prefetchedIssueContextResult.status === "fulfilled"
+            ? Promise.resolve(prefetchedIssueContextResult.value)
+            : Promise.reject(prefetchedIssueContextResult.reason))
+        : issueId ? getIssueExecutionContext(run.companyId, issueId) : Promise.resolve(null),
     ]);
 
     if (attemptResultOutcome.status === "rejected") throw attemptResultOutcome.reason;
@@ -2359,29 +2418,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         stage: "claim",
       });
     const claimTxStartMs = Date.now();
+    class StaleClaimRollback extends Error {}
     const queuedCommentClaim =
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
         ? await db
             .transaction(async (tx) => {
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
               if (issueClaim.blocked) return { kind: "stale" as const, run: null };
-              const wake = await tx
-                .select()
-                .from(agentWakeupRequests)
-                .where(
-                  and(
-                    eq(agentWakeupRequests.id, run.wakeupRequestId!),
-                    eq(agentWakeupRequests.companyId, run.companyId),
-                    eq(agentWakeupRequests.agentId, run.agentId),
-                  ),
-                )
-                .for("update")
-                .limit(1)
-                .then((rows) => rows[0] ?? null);
-              const authoritativeIds = wake
-                ? queuedCommentIdsFromWakePayload(wake.payload)
-                : [];
-              const [lockedRun, commentRows] = await Promise.all([
+              const [wakeRows, lockedRunRows, prefetchedCommentRows] = await Promise.all([
+                tx
+                  .select()
+                  .from(agentWakeupRequests)
+                  .where(
+                    and(
+                      eq(agentWakeupRequests.id, run.wakeupRequestId!),
+                      eq(agentWakeupRequests.companyId, run.companyId),
+                      eq(agentWakeupRequests.agentId, run.agentId),
+                    ),
+                  )
+                  .for("update")
+                  .limit(1),
                 tx
                   .select()
                   .from(heartbeatRuns)
@@ -2393,26 +2449,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     ),
                   )
                   .for("update")
-                  .limit(1)
-                  .then((rows) => rows[0] ?? null),
-                // Both admitted wake statuses: a configuration supersession requeue keeps its claimed wake.
-                wake && (wake.status === "queued" || wake.status === "claimed") && wake.runId === run.id && authoritativeIds.length > 0
-                  ? tx
-                      .select({
-                        id: issueComments.id,
-                        deletedAt: issueComments.deletedAt,
-                        createdAt: issueComments.createdAt,
-                      })
-                      .from(issueComments)
-                      .where(
-                        and(
-                          eq(issueComments.companyId, run.companyId),
-                          eq(issueComments.issueId, issueId),
-                          inArray(issueComments.id, authoritativeIds),
-                        ),
-                      )
-                  : Promise.resolve([]),
+                  .limit(1),
+                tx
+                  .select({
+                    id: issueComments.id,
+                    deletedAt: issueComments.deletedAt,
+                    createdAt: issueComments.createdAt,
+                  })
+                  .from(issueComments)
+                  .where(
+                    and(
+                      eq(issueComments.companyId, run.companyId),
+                      eq(issueComments.issueId, issueId),
+                      inArray(issueComments.id, queuedCommentIds),
+                    ),
+                  ),
               ]);
+              const wake = wakeRows[0] ?? null;
+              const lockedRun = lockedRunRows[0] ?? null;
               if (
                 !wake ||
                 (wake.status !== "queued" && !(wake.status === "claimed" &&
@@ -2424,6 +2478,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               ) {
                 return { kind: "stale" as const, run: null };
               }
+              // A supersession requeue can also have coalesced comments on its claimed wake.
+              const authoritativeIds = queuedCommentIdsFromWakePayload(wake.payload);
+              const prefetchedCommentIdSet = new Set(queuedCommentIds);
+              const missingAuthoritativeIds = authoritativeIds.filter((id) => !prefetchedCommentIdSet.has(id));
+              const commentRows =
+                missingAuthoritativeIds.length > 0
+                  ? [
+                      ...prefetchedCommentRows,
+                      ...(await tx
+                        .select({
+                          id: issueComments.id,
+                          deletedAt: issueComments.deletedAt,
+                          createdAt: issueComments.createdAt,
+                        })
+                        .from(issueComments)
+                        .where(
+                          and(
+                            eq(issueComments.companyId, run.companyId),
+                            eq(issueComments.issueId, issueId),
+                            inArray(issueComments.id, missingAuthoritativeIds),
+                          ),
+                        )),
+                    ]
+                  : prefetchedCommentRows;
 
               // Both Pause sweeps may have finished since the dispatcher read a ready agent.
               // The issue is already locked. Don't wait behind a lifecycle writer with the
@@ -2630,11 +2708,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
                 await assertNoExternalOverlapAndRunSlotFree(tx, run);
               });
-              await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
-              // Fork (7ba734e6, execution-configuration fence): a run held for a configuration supersession
-              // that is "ready" keeps its wakeup unclaimed here; it is claimed after the fence. Upstream: both
-              // writes run in parallel within the transaction.
+              // For a configuration supersession, leave the wake to the dispatch fence.
               const claimsWakeupInTx = parseObject(lockedRun.resultJson?.configurationSupersession).state !== "ready";
+              const bindIssueExecution = Boolean(issueId && issueClaim.ownsIssue);
+              await Promise.all([
+                notifyChatRunMilestones(tx, { companyId: run.companyId, issueId }),
+                bindIssueExecution ? notifyStatusCardIssueChange(tx, run.companyId) : Promise.resolve(),
+              ]);
               const [, [claimedRun]] = await Promise.all([
                 claimsWakeupInTx
                   ? tx
@@ -2671,19 +2751,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     ),
                   )
                   .returning(),
+                bindIssueExecution
+                  ? tx.update(issues).set({
+                      executionRunId: lockedRun.id,
+                      executionAgentNameKey: normalizeAgentNameKey(agent.name),
+                      executionLockedAt: claimedAt,
+                      updatedAt: claimedAt,
+                    }).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).catch((error: unknown) => {
+                      if (isUniqueViolation(error, "issues_open_routine_execution_uq")) {
+                        throw conflict("Another execution for this routine is already in progress");
+                      }
+                      throw error;
+                    })
+                  : Promise.resolve(),
               ]);
+              if (!claimedRun) throw new StaleClaimRollback();
               if (claimsWakeupInTx) wakeupAlreadyClaimedInTx = true;
-              await bindClaimedIssueExecution(tx as unknown as Db, issueClaim.ownsIssue, claimedRun);
-              // Ours: the first claim's read-tracking stamp, in this claim's transaction, from the locked row.
-              if (claimedRun && !lockedRun.startedAt) await stampReadTrackedRun(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
-              if (localDispatch && claimedRun) await confirmSharedAdmission(tx);
+              if (bindIssueExecution) issueExecutionBoundInClaimTx = true;
+              if (!lockedRun.startedAt) await stampReadTrackedRun(tx as unknown as Db, { companyId: run.companyId, runId: run.id });
+              if (localDispatch) await confirmSharedAdmission(tx);
               confirmRunAdmissionStillOpen(claimedRun, run.agentId);
-              return claimedRun
-                ? { kind: "claimed" as const, run: claimedRun }
-                : { kind: "stale" as const, run: null };
+              return { kind: "claimed" as const, run: claimedRun };
             })
             .catch((error) => {
-              if (isExternalChatWaitAuthorizationContention(error) || error instanceof RunAdmissionClosedDuringClaim)
+              if (error instanceof StaleClaimRollback || isExternalChatWaitAuthorizationContention(error) || error instanceof RunAdmissionClosedDuringClaim)
                 return { kind: "stale" as const, run: null };
               if (error instanceof AgentRunSlotsFull || error instanceof ServerRunSlotsFull) {
                 if (slots) slots.refused = error instanceof AgentRunSlotsFull ? "agent" : "server";
@@ -4645,7 +4736,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       skipReason: string,
       patch: Partial<typeof agentWakeupRequests.$inferInsert> = {},
       waitCondition?: Record<string, unknown>,
-    ): Promise<{ created: boolean; waitSaved?: boolean }> => {
+    ): Promise<{ created: boolean; waitSaved?: boolean; requestId?: string }> => {
       opts.onSkip?.(skipReason);
       if (executionWaitRequestId) {
         const waitSaved = await writeDeferredExecutionWait(db, { companyId: agent.companyId, requestId: executionWaitRequestId }, {
@@ -4683,16 +4774,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         });
       }
       if (durableRequest) {
-        await db.transaction(async tx => {
+        const [inserted] = await db.transaction(async tx => {
           await notifyChatInboundWakeNotices(tx, {
             companyId: durableRequest.companyId, issueId: durableRequest.issueId,
           });
-          await tx.insert(agentWakeupRequests).values(request);
+          return tx.insert(agentWakeupRequests).values(request).returning({ id: agentWakeupRequests.id });
         });
-      } else {
-        await db.insert(agentWakeupRequests).values(request);
+        return { created: true, requestId: inserted!.id };
       }
-      return { created: true };
+      const [inserted] = await db.insert(agentWakeupRequests).values(request).returning({ id: agentWakeupRequests.id });
+      return { created: true, requestId: inserted!.id };
     };
     const writeSkippedHeartbeatRequest = async (
       skipReason: string,
@@ -4994,7 +5085,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const wait = await writeSkippedRequest("budget.blocked", { error: budgetBlock.reason }, {
         scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId,
       });
-      const details = { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId };
+      const details = { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId,
+        ...(wait.requestId ? { requestId: wait.requestId } : {}) };
       throw wait.waitSaved ? new PersistedExecutionWaitRefusal(budgetBlock.reason, details)
         : conflict(budgetBlock.reason, details);
     }
@@ -5007,14 +5099,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         throw await saveDeferredMessage("agent.not_invokable", invokability.message,
           { status: agent.status, reason: invokability.reason });
       let waitSaved = false;
+      let refusalRequestId: string | undefined;
       if (opts.requestedByActorType !== "user" || executionWaitRequestId) {
         const wait = await writeSkippedRequest("agent.not_invokable", {
           error: invokability.message,
         }, { status: agent.status, reason: invokability.reason });
         waitSaved = wait.waitSaved === true;
+        refusalRequestId = wait.requestId;
       }
       const details = { status: agent.status, reason: invokability.reason,
-        invalidOrgChain: invokability.invalidOrgChain, ...invokability.details };
+        invalidOrgChain: invokability.invalidOrgChain, ...invokability.details,
+        ...(refusalRequestId ? { requestId: refusalRequestId } : {}) };
       throw waitSaved ? new PersistedExecutionWaitRefusal(invokability.message, details)
         : conflict(invokability.message, details);
     }
@@ -6841,6 +6936,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               reason,
               liveRunExecutions,
               wakeCommentId,
+              // An agent that keeps each turn to one person (or a run already holding one person's input): a deferred
+              // comment joins only its own person's saved wake, never another person's.
+              onePersonAuthorId: replyUser && (keepsInputToOnePerson(agent)
+                || (holder.resultJson as { quotaInputHeld?: unknown } | null)?.quotaInputHeld === true) ? replyUser : null,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
               contextSnapshot: enrichedContextSnapshot,
@@ -7134,6 +7233,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // legacy delivery filter would discard them. Whether the Retry or a
           // new comment wins admission, carry only the still-owed input.
           const retryQuestionCommentIds = owedBySource ?? [];
+          // A task's source run stopped before provider work (a native startup refusal, a quota stop) never
+          // delivered its person's input. The person's own Retry is that input's next turn.
+          // It then takes only that person's saved comments; another person's comment keeps its own turn.
+          let heldInputAuthorId: string | undefined;
+          if (opts.taskRetryRequestId && taskRetryActorId && personRetryQuestionSource && !owedBySource && !failedChatRetry) {
+            const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.id, personRetryQuestionSource.sourceRunId), eq(heartbeatRuns.agentId, agentId)));
+            const carried = source
+              ? await undeliveredPreProviderInput(tx as unknown as Db, { run: source, issueId: issue.id, author: taskRetryActorId }) : {};
+            if (carriesInput(carried)) {
+              const { wakeCommentIds, wakeCommentId: _latest, commentId: _comment, ...question } = carried;
+              for (const id of Array.isArray(wakeCommentIds) ? wakeCommentIds as string[] : []) {
+                if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
+              }
+              Object.assign(enrichedContextSnapshot, question);
+              heldInputAuthorId = taskRetryActorId;
+            }
+          }
           let liveRestartIds: string[] = [];
           let heldRunId: string | null = null;
           let interruptedFollowupCommentId: string | undefined;
@@ -7200,6 +7317,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentRequestId: opts.queuedCommentRequestId,
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
+            heldInputAuthorId,
+            oneAuthorInput: keepsInputToOnePerson(agent),
             interruptedFollowupCommentId,
             failedChatRetryReceiptId: failedChatRetry ? opts.taskRetryRequestId : undefined,
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),
