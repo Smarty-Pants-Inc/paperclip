@@ -113,9 +113,10 @@ const executionProjectionRunningAgentCountsStatement = preparedStatement((db: Db
     .prepare("execution_projection_running_agent_counts"),
 );
 
+// The newest retry of each run, read through heartbeat_runs_company_retry_of_idx.
 const executionProjectionRetrySuccessorsStatement = preparedStatement((db: Db) =>
   db
-    .select({ retryOfRunId: heartbeatRuns.retryOfRunId, id: heartbeatRuns.id })
+    .selectDistinctOn([heartbeatRuns.retryOfRunId], { retryOfRunId: heartbeatRuns.retryOfRunId, id: heartbeatRuns.id })
     .from(heartbeatRuns)
     .where(
       and(
@@ -123,7 +124,7 @@ const executionProjectionRetrySuccessorsStatement = preparedStatement((db: Db) =
         sql`${heartbeatRuns.retryOfRunId} = any(${sql.placeholder("runIds")}::uuid[])`,
       ),
     )
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .orderBy(heartbeatRuns.retryOfRunId, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
     .prepare("execution_projection_retry_successors_by_run_ids"),
 );
 type WaitingExternalProvider = "muse" | "openai_dot";
@@ -472,13 +473,13 @@ export async function executionProjectionsForRuns(
               runIds: retryParentRunIds,
             })
           : db
-              .select({ retryOfRunId: heartbeatRuns.retryOfRunId, id: heartbeatRuns.id })
+              .selectDistinctOn([heartbeatRuns.retryOfRunId], { retryOfRunId: heartbeatRuns.retryOfRunId, id: heartbeatRuns.id })
               .from(heartbeatRuns)
               .where(and(
                 eq(heartbeatRuns.companyId, companyId),
                 inUuidArray(heartbeatRuns.retryOfRunId, retryParentRunIds),
               ))
-              .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)))
+              .orderBy(heartbeatRuns.retryOfRunId, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)))
       : Promise.resolve([]),
   ]));
 
