@@ -228,10 +228,23 @@ export function createSandboxRunLogTailFactory(
     }
 
     function buildTickScript(): string {
+      const stdoutState = streamState("stdout");
+      const stderrState = streamState("stderr");
+      // Keep the legacy two-stream tick as a fallback for callers that have
+      // no event journal yet, such as mocked runners in upstream tests. When
+      // the journal exists, the ordered event path always wins.
       return [
-        `printf '%s\\n' ${shellQuote(TAIL_MARKER_EVENTS)}`,
-        `if [ -f ${shellQuote(eventsLog)} ]; then tail -c +${eventOffset + 1} ${shellQuote(eventsLog)} | head -c ${transportReadBytes}; fi`,
-        `printf '\\n%s\\n' ${shellQuote(TAIL_MARKER_END)}`,
+        `if [ ! -f ${shellQuote(eventsLog)} ]; then`,
+        `  printf '%s\\n' ${shellQuote(TAIL_MARKER_STDOUT)}`,
+        `  if [ -f ${shellQuote(stdoutState.logFile)} ]; then tail -c +${stdoutState.offset + 1} ${shellQuote(stdoutState.logFile)} | head -c ${maxChunkBytes} | base64; fi`,
+        `  printf '%s\\n' ${shellQuote(TAIL_MARKER_STDERR)}`,
+        `  if [ -f ${shellQuote(stderrState.logFile)} ]; then tail -c +${stderrState.offset + 1} ${shellQuote(stderrState.logFile)} | head -c ${maxChunkBytes} | base64; fi`,
+        `  printf '%s\\n' ${shellQuote(TAIL_MARKER_END)}`,
+        `else`,
+        `  printf '%s\\n' ${shellQuote(TAIL_MARKER_EVENTS)}`,
+        `  tail -c +${eventOffset + 1} ${shellQuote(eventsLog)} | head -c ${transportReadBytes}`,
+        `  printf '\\n%s\\n' ${shellQuote(TAIL_MARKER_END)}`,
+        `fi`,
       ].join("\n");
     }
 

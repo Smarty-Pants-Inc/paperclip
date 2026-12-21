@@ -3,7 +3,7 @@
 // The test reads only process timestamps, emitted log chunks and the final
 // process result. No stream internals, clocks or command results are mocked.
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -693,6 +693,212 @@ describe("sandbox run-log tail cadence (fork integration)", () => {
       expect(ordered).toEqual(["stdout:out-1", "stderr:err-1", "stdout:out-2", "stderr:err-2"]);
     } finally {
       runner.killAll();
+    }
+  }, 30_000);
+
+  it("tails sandbox run log chunks with event-journal byte offsets and dedupes the final batch", async () => {
+    const root = await createRoot("paperclip-log-tail-event-offsets-");
+    const logsDir = path.posix.join(root, ".paperclip-runtime", "bridge", "logs");
+    const eventsLog = path.posix.join(logsDir, "run-1-events.log");
+    const gateFifo = path.join(root, "gate.fifo");
+    await createFifo(gateFifo);
+    await mkdir(logsDir, { recursive: true });
+    await writeFile(eventsLog, "");
+
+    const stdoutText = "stdout-abc\n";
+    const stderrText = "stderr-xyz\n";
+    const baseRunner = createLocalRunner();
+    const requests: Array<Parameters<CommandManagedRuntimeRunner["execute"]>[0]> = [];
+    const runner = {
+      ...baseRunner,
+      execute: async (request: Parameters<CommandManagedRuntimeRunner["execute"]>[0]) => {
+        requests.push(request);
+        return baseRunner.execute(request);
+      },
+    };
+    const factory = createSandboxRunLogTailFactory({
+      runner,
+      remoteCwd: root,
+      logsDir,
+      pollIntervalMs: 1,
+      maxChunkBytesPerTick: 7,
+      tickTimeoutMs: 50,
+    });
+    const handle = factory.create();
+    const events: LogEvent[] = [];
+    const waiter = createWaiter();
+    const script = [
+      `exec 3<> ${shellQuote(gateFifo)}`,
+      "printf 'stdo'",
+      "read -r _ <&3",
+      "printf 'stde' >&2",
+      "read -r _ <&3",
+      "printf 'ut-a'",
+      "read -r _ <&3",
+      "printf 'rr-x' >&2",
+      "read -r _ <&3",
+      "printf 'bc\\n'",
+      "read -r _ <&3",
+      "printf 'yz\\n' >&2",
+      "read -r _ <&3",
+    ].join("\n");
+    const wrapped = handle.wrapCommand("/bin/sh", ["-c", script]);
+    let releases = 0;
+    try {
+      const run = runner.execute({
+        command: wrapped.command,
+        args: wrapped.args,
+        cwd: root,
+        env: {},
+        timeoutMs: 20_000,
+      });
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const existing = await readFile(eventsLog, "utf8");
+        if (existing.split("\n").filter(Boolean).length >= 1) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      handle.start(async (stream, chunk) => {
+        events.push({ stream, chunk });
+        if (releases < 6) {
+          releases += 1;
+          await sendFifo(gateFifo, "next");
+        }
+        waiter.wake();
+      });
+      const result = await run;
+      expect(result.stdout).toBe(stdoutText);
+      expect(result.stderr).toBe(stderrText);
+      await handle.finish({ stdout: stdoutText, stderr: stderrText });
+
+      expect(combined(events, "stdout")).toBe(stdoutText);
+      expect(combined(events, "stderr")).toBe(stderrText);
+      const lines = (await readFile(eventsLog, "utf8")).split("\n").filter(Boolean);
+      expect(lines).toHaveLength(6);
+      const expectedOffsets: number[] = [];
+      let cursor = 0;
+      for (const line of lines) {
+        expectedOffsets.push(cursor + 1);
+        cursor += Buffer.byteLength(`${line}\n`, "utf8");
+      }
+      const requestedOffsets: number[] = [];
+      const tailRequests = requests.filter((request) =>
+        (request.args?.[1] ?? "").includes("__PAPERCLIP_RUN_LOG_EVENTS__"));
+      for (const request of tailRequests) {
+        const scriptText = request.args?.[1] ?? "";
+        for (const line of scriptText.split("\n")) {
+          if (!line.includes("-events.log") || !line.includes("tail -c +")) continue;
+          const match = line.match(/tail -c \+(\d+) /);
+          if (match) requestedOffsets.push(Number(match[1]));
+        }
+      }
+      expect(requestedOffsets.slice(0, lines.length)).toEqual(expectedOffsets);
+      for (const request of tailRequests) {
+        expect(request).toMatchObject({
+          command: "sh",
+          cwd: root,
+          env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" },
+          timeoutMs: 50,
+        });
+      }
+    } finally {
+      runner.killAll();
+    }
+  }, 30_000);
+
+  it("emits only the unstreamed final suffix when the tail loop stops early", async () => {
+    const root = await createRoot("paperclip-log-tail-unstreamed-suffix-");
+    const logsDir = path.posix.join(root, ".paperclip-runtime", "bridge", "logs");
+    const eventsLog = path.posix.join(logsDir, "run-1-events.log");
+    const gateFifo = path.join(root, "gate.fifo");
+    await createFifo(gateFifo);
+
+    const finalStdout = "prefix suffix\n";
+    const events: LogEvent[] = [];
+    const waiter = createWaiter();
+    const baseRunner = createLocalRunner();
+    let tickExecutions = 0;
+    let failedTicks = 0;
+    const runner = {
+      ...baseRunner,
+      execute: async (request: Parameters<CommandManagedRuntimeRunner["execute"]>[0]) => {
+        const scriptText = request.args?.[1] ?? "";
+        if (scriptText.includes("__PAPERCLIP_RUN_LOG_EVENTS__")) {
+          tickExecutions += 1;
+          if (tickExecutions > 1) {
+            failedTicks += 1;
+            return {
+              exitCode: 1,
+              signal: null,
+              timedOut: false,
+              stdout: "",
+              stderr: "tail failed",
+              pid: null,
+              startedAt: new Date().toISOString(),
+            };
+          }
+        }
+        return baseRunner.execute(request);
+      },
+    };
+    const factory = createSandboxRunLogTailFactory({
+      runner,
+      remoteCwd: root,
+      logsDir,
+      pollIntervalMs: 1,
+      maxChunkBytesPerTick: 10,
+      tickTimeoutMs: 50,
+      maxConsecutiveFailures: 1,
+    });
+    const handle = factory.create();
+    const script = [
+      `exec 3<> ${shellQuote(gateFifo)}`,
+      "printf 'prefix '",
+      "read -r _ <&3",
+      "printf 'suffix\\n'",
+    ].join("\n");
+    const wrapped = handle.wrapCommand("/bin/sh", ["-c", script]);
+    try {
+      const run = runner.execute({
+        command: wrapped.command,
+        args: wrapped.args,
+        cwd: root,
+        env: {},
+        timeoutMs: 20_000,
+      });
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const existing = await readFile(eventsLog, "utf8").catch(() => "");
+        if (existing.split("\n").filter(Boolean).length >= 2) break;
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      handle.start(async (stream, chunk) => {
+        events.push({ stream, chunk });
+        waiter.wake();
+      });
+      await waiter.waitUntil(
+        () => combined(events, "stdout") === "prefix ",
+        20_000,
+        "the tail did not emit the prefix before its loop stopped",
+      );
+      const failureDeadline = Date.now() + 5_000;
+      while (failedTicks === 0 && Date.now() < failureDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(failedTicks).toBeGreaterThan(0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      await sendFifo(gateFifo, "release");
+      const result = await run;
+      expect(result.stdout).toBe(finalStdout);
+      await handle.finish({ stdout: result.stdout, stderr: result.stderr });
+
+      expect(combined(events, "stdout")).toBe(finalStdout);
+      expect(events.filter((event) => event.stream === "stdout").map((event) => event.chunk).join("|"))
+        .toBe("prefix |suffix\n");
+      expect(combined(events, "stderr")).toContain("Run log streaming degraded");
+    } finally {
+      baseRunner.killAll();
     }
   }, 30_000);
 
