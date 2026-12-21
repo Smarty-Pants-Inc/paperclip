@@ -599,6 +599,7 @@ async function recordRetryableFailure(input: {
     const issue = await tx
       .select({
         lastStatusDecisionId: issues.lastStatusDecisionId,
+        identifier: issues.identifier,
         status: issues.status, statusVersion: issues.statusVersion,
         assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
       })
@@ -1504,6 +1505,10 @@ async function recoverCommittedNativeChatResponseInScope(
           existingComment,
           finalAgentMessage,
           runFinalMessages: completedFinalMessages,
+          inventedHostLinkContext: {
+            companyPrefix: issue?.identifier?.replace(/-[^-]+$/, "") ?? null,
+            ownOrigin: null,
+          },
         };
         // An external-chat reply presents its final answer, as on the live
         // path, over an earlier run comment such as a progress note. A saved

@@ -66,6 +66,7 @@ export interface IssueChatLinkedRun {
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
   nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
   answerCarriers?: RunAnswerCarrier[] | null;
+  answerCarriersComplete?: boolean;
   execution?: ExecutionProjection | null;
   runId: string;
   runtimeMode?: "legacy" | "native";

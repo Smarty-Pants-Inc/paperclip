@@ -3,6 +3,7 @@ import type {
   RunPresentationSource,
 } from "@paperclipai/shared";
 import { redactNativeReplyText } from "../redaction.js";
+import { mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 
 export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
 export const HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS = 4_096;
@@ -526,6 +527,15 @@ function decision(
 
 /** The text holds every line of `part`, as whole lines in order (spacing ignored). A short answer such as
  * "42" is not held by "Checking ticket 142": a part inside another word or line does not count. */
+/** The saved form of a comment body: made-up-host links rewritten by the same shared rule issues.ts uses. */
+function savedCommentText(text: string, input?: Pick<HeartbeatRunResponseInput, "inventedHostLinkContext">): string {
+  if (!mayContainInventedHostLink(text)) return text;
+  return relativizeInventedHostLinks(text, {
+    companyPrefix: input?.inventedHostLinkContext?.companyPrefix ?? null,
+    ownOrigin: input?.inventedHostLinkContext?.ownOrigin ?? null,
+  });
+}
+
 function holdsWholeLines(text: string, part: string): boolean {
   const lines = (value: string) => value.split(/\r?\n/).map(line => line.trim().replace(/\s+/g, " ")).filter(Boolean).join("\n");
   const whole = lines(part);
@@ -568,6 +578,8 @@ function chooseHeartbeatRunResponse(input: {
   chatProseBesideCard?: boolean;
   /** A native run: its completed final answer is saved even after an earlier, different explicit comment. */
   nativeFinalAnswer?: boolean;
+  /** The company prefix and origin issues.ts uses when it stores an agent's comment links. */
+  inventedHostLinkContext?: { companyPrefix: string | null; ownOrigin?: string | null } | null;
   /** The run's own comments, latest first. With `nativeFinalAnswer`, any of them that already holds the final
    * answer stands for it, not only `existingComment`. */
   runComments?: ReadonlyArray<{ id: string; body?: string | null; presentation?: unknown; clientRequestId?: string | null }> | null;
@@ -789,7 +801,8 @@ function chooseHeartbeatRunResponse(input: {
             commentAction: "create", reasonCodes: ["server_finished_conversation_terminal_message"] }),
         } : null);
     if (final) {
-      const reuse = !!input.existingComment && final.text === existingText;
+      const reuse = !!input.existingComment && (final.text === existingText ||
+        savedCommentText(final.text ?? "", input) === savedCommentText(existingText ?? "", input));
       return { ...final, decision: { ...final.decision,
         commentAction: reuse ? "reuse" : "create",
         commentId: reuse ? input.existingComment!.id : null,
@@ -804,24 +817,27 @@ function chooseHeartbeatRunResponse(input: {
   // A native run's completed final answer is never lost. Its earlier explicit comment stands for the answer
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
   // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
-  const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!finalAgentText &&
-    !isStructuredSemanticResultText(finalAgentText) && !holdsWholeLines(existingText, finalAgentText) &&
+  const savedFinalText = finalAgentText ? savedCommentText(finalAgentText, input) : null;
+  const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!savedFinalText &&
+    !isStructuredSemanticResultText(finalAgentText!) && !holdsWholeLines(existingText, savedFinalText) &&
     !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
   // An earlier comment of the same run may already hold the final answer, with a later note after it.
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
-    .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", finalAgentText!)), input.resultJson) : null;
+    .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", savedFinalText!)), input.resultJson) : null;
   const answerText = readCommentText(answerComment?.body);
   // Every final this reused comment holds, as whole lines (the rule above): readers pair the comment
   // to each of them by these source events, not by text (which deletion removes).
   const finalSourceEventId = readCommentText(input.finalAgentMessage?.sourceEventId);
   const heldFinal = (commentId: string, text: string) => {
-    if (!explicitProviderFinal || !finalAgentText || !finalSourceEventId || !holdsWholeLines(text, finalAgentText)) return {};
+    if (!explicitProviderFinal || !finalAgentText || !finalSourceEventId || !savedFinalText ||
+      !holdsWholeLines(text, savedFinalText)) return {};
     const sourceEventIds: string[] = [];
     for (const candidate of input.runFinalMessages ?? [input.finalAgentMessage]) {
       if (!candidate || candidate.channel !== "final" || candidate.bounded) continue;
       const candidateText = readCommentText(candidate.text);
+      const savedCandidateText = candidateText ? savedCommentText(candidateText, input) : null;
       const sourceEventId = readCommentText(candidate.sourceEventId);
-      if (candidateText && sourceEventId && holdsWholeLines(text, candidateText) && !sourceEventIds.includes(sourceEventId))
+      if (savedCandidateText && sourceEventId && holdsWholeLines(text, savedCandidateText) && !sourceEventIds.includes(sourceEventId))
         sourceEventIds.push(sourceEventId);
     }
     if (!sourceEventIds.includes(finalSourceEventId)) sourceEventIds.push(finalSourceEventId);

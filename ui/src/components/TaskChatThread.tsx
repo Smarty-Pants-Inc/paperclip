@@ -554,6 +554,23 @@ function replyRunId(comment: TaskChatThreadProps["comments"][number] | undefined
   return comment?.runId ?? comment?.createdByRunId ?? comment?.derivedCreatedByRunId;
 }
 
+const MASKED_COMMENT_BODY = "***REDACTED***";
+const QUARANTINED_COMMENT_BODY_PREFIX = "[Quarantined low-trust output omitted";
+
+function isMaskedComment(comment: TaskChatThreadProps["comments"][number]): boolean {
+  const trust = (comment as { sourceTrust?: unknown }).sourceTrust;
+  if (trust && typeof trust === "object" && !Array.isArray(trust)) {
+    const value = trust as Record<string, unknown>;
+    if (value.preset === "low_trust_review" && value.disposition === "quarantined") return true;
+  }
+  const body = comment.body ?? "";
+  return body.trim() === "" || body.includes(MASKED_COMMENT_BODY) || body.startsWith(QUARANTINED_COMMENT_BODY_PREFIX);
+}
+
+function isWithdrawnComment(comment: TaskChatThreadProps["comments"][number]): boolean {
+  return Boolean(comment.deletedAt) || isMaskedComment(comment);
+}
+
 function nativeStopMarker(entry: TranscriptEntry | undefined, runEntries: readonly TranscriptEntry[]) {
   if (entry?.kind !== "assistant" || entry.channel !== "final" || entry.delta ||
       entry.text !== "Stopped." || !entry.contentVersion?.completed || !entry.contentVersion.sourceEventId) return;
@@ -629,7 +646,7 @@ function runSavedComments(
   const receipts = record(result.continuousReplies);
   const keyPrefix = `native-final:${runId}:`;
   const progress = semanticProgressCommentIds(resultJson);
-  type MutableSavedComment = { id: string; body: string; sourceEventIds: string[]; itemIds: string[]; deleted?: boolean };
+  type MutableSavedComment = { id: string; body: string; sourceEventIds: string[]; itemIds: string[]; deleted?: boolean; masked?: boolean };
   const byId = new Map<string, MutableSavedComment>();
   const order: string[] = [];
   const add = (values: string[], value: unknown) => {
@@ -651,6 +668,7 @@ function runSavedComments(
           : comment.clientRequestId?.startsWith(keyPrefix) ? [comment.clientRequestId.slice(keyPrefix.length)] : []),
       ],
       ...(comment.deletedAt ? { deleted: true } : {}),
+      ...(isMaskedComment(comment) ? { masked: true } : {}),
     };
     byId.set(comment.id, saved);
     order.push(comment.id);
@@ -675,6 +693,7 @@ function runSavedComments(
     if (!saved) continue;
     add(saved.itemIds, carrier.itemId);
     if (carrier.deleted) saved.deleted = true;
+    if (carrier.masked) saved.masked = true;
   }
   for (const key of ["presentationDecision", "presentationSource", "stoppedFinalReceipt", "boardResponseReply"]) {
     const value = record(result[key]);
@@ -1691,9 +1710,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const deletedAnswerCarrierIds = useMemo(() => {
     const ids = new Set<string>();
     for (const run of linkedRuns ?? []) {
-      for (const carrier of run.answerCarriers ?? []) if (carrier.deleted) ids.add(carrier.commentId);
+      for (const carrier of run.answerCarriers ?? []) if (carrier.deleted || carrier.masked) ids.add(carrier.commentId);
     }
-    for (const comment of comments) if (comment.deletedAt) ids.add(comment.id);
+    for (const comment of comments) if (isWithdrawnComment(comment)) ids.add(comment.id);
+    return ids;
+  }, [linkedRuns, comments]);
+  const tombstonedRunIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const run of linkedRuns ?? []) {
+      if (run.answerCarriersComplete === false ||
+          (run.answerCarriers ?? []).some(carrier => carrier.deleted || carrier.masked)) ids.add(run.runId);
+    }
+    for (const comment of comments) {
+      if (!isWithdrawnComment(comment)) continue;
+      if (comment.authorType !== "agent" && !comment.authorAgentId && !comment.createdByRunId && !comment.derivedCreatedByRunId) continue;
+      const runId = replyRunId(comment);
+      if (runId) ids.add(runId);
+    }
     return ids;
   }, [linkedRuns, comments]);
   const replyCommentsByRun = useMemo(() => {
@@ -4420,6 +4453,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const answerMatches = matchRunAnswers(segmentFinals.flat(),
         runSavedComments(source.id, answerCommentsByRun.get(source.id) ?? [], meta?.resultJson, nativeReplyKeysByCommentId, meta?.answerCarriers),
         companyPrefix);
+      const failClosedAnswers = tombstonedRunIds.has(source.id);
       const replyByItem = new Map<string, typeof projectedComments[number]>();
       const sourceReplies = replyCommentsByRun.get(source.id) ?? [];
       for (const comment of sourceReplies) {
@@ -4560,7 +4594,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           allowFallback: sourceAllowSummaryFallback,
         });
       };
-      const segmentFinalResponses = projectedSegments.map(({ parsed }, index) => settledSegmentFinalResponse(index, parsed));
+      const segmentFinalResponses = projectedSegments.map(({ parsed }, index) => settledSegmentFinalResponse(index, parsed))
+        .map((response) => failClosedAnswers && response && !messageItemsById.has(response.id) ? undefined : response);
       const completedSegmentFinals = segments.map((segment, index) =>
         messageItemsById.has(segmentFinalResponses[index]?.id ?? "") ||
         segment.entries.some(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta));
@@ -5350,7 +5385,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const tailItems = omitProgressRepeatedByResponseAcrossSegments([streamedTailItems],
     stoppingResponse && !stopMarkerCommentIds.has(stoppingResponse.id) ? stoppingResponse.text : undefined)[0] ?? streamedTailItems;
   // Final-response presentation and its header/tail settle in the same render.
-  const tailFinalResponse = paperclipRunnerTail ? paperclipRunnerFinalResponse(tailItems, {
+  const tailFinalResponseCandidate = paperclipRunnerTail ? paperclipRunnerFinalResponse(tailItems, {
     runId: tailRunId ?? undefined,
     allowFallback: Boolean(paperclipRunnerAcceptedResponseWake(tailItems, tailRunId ?? undefined)) ||
       (!paperclipRunnerTailAwaitingContinuation && isTerminalRunStatus(tailRunStatus) &&
@@ -5358,6 +5393,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     yielded: paperclipRunnerTailAwaitingContinuation,
     waitSummary: acceptedSemanticResultSummary(tailRunId ? linkedRunMetaById.get(tailRunId)?.resultJson : null),
   }) : undefined;
+  const tailFinalResponse = tailRunId && tombstonedRunIds.has(tailRunId) &&
+    tailFinalResponseCandidate && !messageItemsById.has(tailFinalResponseCandidate.id)
+    ? undefined : tailFinalResponseCandidate;
   // A final channel names the answer, not its end: a final item still streaming
   // (Codex labels it final from its first delta) is not a finished reply yet.
   const tailFinalEntry = tailFinalResponse?.transcriptIndex == null
@@ -5378,12 +5416,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // carries stays as prose once the run ends.
   const tailUnsavedNativeFinalIds = useMemo(() => {
     if (!tailRunId || !paperclipRunnerTail) return undefined;
+    if (tombstonedRunIds.has(tailRunId)) return [];
     const finals = runFinalOccurrences(tailItems, tailEntries);
     const { commentByFinal, unknownCarrier } = matchRunAnswers(finals, runSavedComments(tailRunId, answerCommentsByRun.get(tailRunId) ?? [],
       linkedRunMetaById.get(tailRunId)?.resultJson, nativeReplyKeysByCommentId,
       linkedRunMetaById.get(tailRunId)?.answerCarriers), companyPrefix);
     return unknownCarrier ? [] : finals.flatMap(final => commentByFinal.has(final.key) ? [] : [final.key]);
-  }, [tailRunId, paperclipRunnerTail, tailItems, tailEntries, answerCommentsByRun, linkedRunMetaById, nativeReplyKeysByCommentId, companyPrefix]);
+  }, [tailRunId, paperclipRunnerTail, tailItems, tailEntries, answerCommentsByRun, linkedRunMetaById, nativeReplyKeysByCommentId, companyPrefix, tombstonedRunIds]);
   // Match the runner turn's replay latch, including its yielded-wait reset.
   const tailFinalRef = useRef<{ runId: string | null; item?: TaskChatMessageItem; isStopMarker?: boolean }>({ runId: null });
   if (tailFinalRef.current.runId !== tailSegmentKey || (

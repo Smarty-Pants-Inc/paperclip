@@ -1217,6 +1217,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           existingComment: existingRunComment,
           finalAgentMessage,
           runFinalMessages: finalAgentMessage?.completedFinalCandidates,
+          inventedHostLinkContext: {
+            companyPrefix: issueRef?.identifier?.replace(/-[^-]+$/, "") ?? null,
+            ownOrigin: null,
+          },
           preferFinalResponseOverExistingComment:
             externalChatPresentationContext,
           externalChatReviewResponseSummaryAuthorized:

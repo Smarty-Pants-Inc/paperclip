@@ -25,11 +25,15 @@ export interface RunSavedComment {
   itemIds?: readonly string[];
   /** The server's separate read says this carrier was deleted. */
   deleted?: boolean;
+  /** The server's separate read says this carrier row was masked or quarantined. */
+  masked?: boolean;
 }
 
 export interface RunAnswerMatches {
   /** Final occurrence key → the comment that carries it. */
   commentByFinal: Map<string, string>;
+  /** Final occurrence key → the comment that carries it by recorded source/held-final identity. */
+  recordedCommentByFinal: Map<string, string>;
   /** Comment id → the final occurrence key it carries. */
   finalsByComment: Map<string, string[]>;
   /**
@@ -112,6 +116,7 @@ export function matchRunAnswers(
   companyPrefix?: string | null,
 ): RunAnswerMatches {
   const commentByFinal = new Map<string, string>();
+  const recordedCommentByFinal = new Map<string, string>();
   const finalsByComment = new Map<string, string[]>();
   const ownedByComment = new Map<string, string[]>();
   const pair = (finalKey: string, commentId: string) => {
@@ -129,7 +134,10 @@ export function matchRunAnswers(
     const byEvent = finals.filter(candidate => open(candidate) && Boolean(candidate.sourceEventId) && events.has(candidate.sourceEventId!));
     const recorded = byEvent.length > 0 ? byEvent
       : finals.filter(candidate => open(candidate) && Boolean(candidate.itemId) && items.has(candidate.itemId!));
-    for (const final of recorded) pair(final.key, comment.id);
+    for (const final of recorded) {
+      pair(final.key, comment.id);
+      recordedCommentByFinal.set(final.key, comment.id);
+    }
   }
   const exact = new Map(finals.map(final => [final.key, savedFormText(final.text, companyPrefix)]));
   const textOwned = new Set<string>();
@@ -171,7 +179,8 @@ export function matchRunAnswers(
     if (!owned?.length) continue;
     finalsByComment.set(comment.id, [...owned].sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0)));
   }
-  const unknownCarrier = comments.some(comment => !finalsByComment.has(comment.id) && !exactText(comment.body) &&
-    !(comment.sourceEventIds?.length || comment.itemIds?.length));
-  return { commentByFinal, finalsByComment, unknownCarrier };
+  const unknownCarrier = comments.some(comment => !finalsByComment.has(comment.id) &&
+    (comment.deleted || comment.masked || (!exactText(comment.body) &&
+      !(comment.sourceEventIds?.length || comment.itemIds?.length))));
+  return { commentByFinal, recordedCommentByFinal, finalsByComment, unknownCarrier };
 }

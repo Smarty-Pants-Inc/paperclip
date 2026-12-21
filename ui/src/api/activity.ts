@@ -19,6 +19,8 @@ export interface RunAnswerCarrier {
   itemId?: string | null;
   /** True when the carrier comment was deleted; ids only, never a body. */
   deleted: boolean;
+  /** True when the carrier comment row was masked or quarantined in place. */
+  masked?: boolean;
 }
 
 export interface RunForIssue {
@@ -26,8 +28,10 @@ export interface RunForIssue {
   workPreview?: RunWorkMark[];
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
   nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
-  /** Saved reply carriers and their deleted flag, read independently of the comment page. */
+  /** Saved reply carriers and their deleted/masked flags, read independently of the comment page. */
   answerCarriers?: RunAnswerCarrier[] | null;
+  /** False when the carrier/tombstone read failed or was skipped: fail closed on unsaved finals. */
+  answerCarriersComplete?: boolean;
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;
