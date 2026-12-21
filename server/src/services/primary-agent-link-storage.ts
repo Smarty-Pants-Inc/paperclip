@@ -1,11 +1,43 @@
-import { and, eq, gt, isNull, lt, notInArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, isNull, lt, notInArray, sql } from "drizzle-orm";
 import {
+  companies,
   primaryAgentLinkAuditEvents as audit,
   primaryAgentLinkSigningKeys as keys,
   primaryAgentLinks as links,
   type Db,
 } from "@paperclipai/db";
 import { conflict, tooManyRequests, unprocessable } from "../errors.js";
+
+/** Walk the company directory, never a cross-company page of receipts or replay keys. */
+export async function* linkCompanyIds(db: Db) {
+  const batch = 100;
+  let cursor: string | undefined;
+  for (;;) {
+    const rows: { id: string }[] = await db.select({ id: companies.id }).from(companies)
+      .where(cursor ? gt(companies.id, cursor) : undefined).orderBy(companies.id).limit(batch);
+    for (const row of rows) yield row.id;
+    if (rows.length < batch) return;
+    cursor = rows[rows.length - 1]!.id;
+  }
+}
+
+const ACT_ROWS_PER_HALF = 50_000;
+const ACT_ROWS_PER_COMPANY = 200_000;
+
+/**
+ * Both directions take this lock after the half lock and keep it through the audit insert.
+ * Count in a separate statement so a waiter sees the last writer's commit. Count the audit
+ * itself, not live receipts or current links: expiry, moves and ends never replenish a budget.
+ */
+export async function hasActAuditRoom(tx: Db, link: { companyId: string; id: string }) {
+  const key = `primary-agent-link-act-audit:${link.companyId}`;
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+  const [used] = await tx.select({
+    company: sql<number>`count(*)::int`,
+    half: sql<number>`count(*) filter (where ${audit.linkId} = ${link.id})::int`,
+  }).from(audit).where(and(eq(audit.companyId, link.companyId), inArray(audit.event, ["act_sent", "act_received"])));
+  return !!used && used.company < ACT_ROWS_PER_COMPANY && used.half < ACT_ROWS_PER_HALF;
+}
 
 const HALVES_PER_PEER_COMPANY = 256;
 const HALVES_PER_COMPANY = 1024;

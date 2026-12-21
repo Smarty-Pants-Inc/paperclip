@@ -22,6 +22,7 @@ import {
   type PrimaryAgentLinkExchangeKind,
   type PrimaryAgentLinkPeerRefusal,
 } from "@paperclipai/shared";
+import { hasActAuditRoom, linkCompanyIds } from "./primary-agent-link-storage.js";
 import { runtimeCanonicalOrigin } from "./cloud-runtime-identity.js";
 import { guardedRemoteHttpFetch } from "./remote-http-fetch.js";
 import { WORKLOAD_IDENTITY_ALGORITHM, workloadIdentityPublicOrigin, workloadIdentityService } from "./workload-identity.js";
@@ -478,7 +479,10 @@ export function primaryAgentLinkExchangeKinds(): string[] {
 /** Include idle halves at startup. expiresAt already covers the last whole second of allowed skew. */
 export async function purgeExpiredLinkStatements(db: Db) {
   const seen = primaryAgentLinkSeenStatements;
-  await db.delete(seen).where(lt(seen.expiresAt, new Date()));
+  const now = new Date();
+  for await (const companyId of linkCompanyIds(db)) {
+    await db.delete(seen).where(and(eq(seen.companyId, companyId), lt(seen.expiresAt, now)));
+  }
 }
 
 /**
@@ -515,6 +519,11 @@ async function acceptStatementOnce(
   const [current] = await tx.select().from(primaryAgentLinks)
     .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id))).for("update");
   if (!current || current.peerServer !== link.peerServer) return refusal(404, "no_link", "No link matches.");
+  // Budget before even the replay insert. The claim transaction holds the company
+  // budget lock through the audit insert; control messages never take that lock.
+  if (envelope.kind === "act" && !await hasActAuditRoom(tx, current)) {
+    return refusal(429, PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.auditLimit, "The lifetime act audit limit was reached.");
+  }
   const seen = primaryAgentLinkSeenStatements;
   const forHalf = and(eq(seen.companyId, link.companyId), eq(seen.linkId, link.id));
   await tx.delete(seen).where(and(forHalf, lt(seen.expiresAt, new Date())));
@@ -594,6 +603,8 @@ export type PrimaryAgentLinkExchangeHandler = (input: {
   claims: PrimaryAgentLinkAssertionClaims;
   envelope: PrimaryAgentLinkExchangeEnvelope;
   rawBody: Buffer;
+  /** Acts consume their signed statement inside the receipt claim, before any dispatch. */
+  admitAct?: (tx: Db) => Promise<PrimaryAgentLinkExchangeAnswer | null>;
 }) => Promise<PrimaryAgentLinkExchangeAnswer>;
 
 const exchangeHandlers = new Map<PrimaryAgentLinkExchangeKind, PrimaryAgentLinkExchangeHandler>();
@@ -693,18 +704,21 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
     return { answer, authenticated: true };
   }
   if (envelope.data.kind === "act") {
-    // An act's statement is used once under the same lock; the act itself settles in its own transactions.
-    const rejected = await db.transaction(async (rawTx) =>
-      acceptStatementOnce(rawTx as unknown as Db, verified.link, verified.claims, verified.envelope));
-    if (rejected) return { answer: rejected, authenticated: true };
-    // An act verifies only with a key this half trusts for acts, by id and public key; every other kind is checked
-    // against the address alone. With no trusted path the half's acts wait for an instance admin's re-issue.
-    const trustedNow = primaryAgentLinkKeyTrusted(link, signer);
-    if (link.actsReissueNeededAt || !trustedNow) {
-      if (trustedKeysOf(link) !== null) await markActsReissueNeeded(db, link, signer.kid);
-      return { answer: refusal(401, PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.actsNeedReissue,
-        "Acts on this link need an instance admin here to re-issue it."), authenticated: true };
-    }
+    // Replay, trust and receipt admission share one transaction, not the route's
+    // transactions. This leaves no committed slot on a concurrent last-budget miss.
+    const admitAct = async (tx: Db) => {
+      const rejected = await acceptStatementOnce(tx, verified.link, verified.claims, verified.envelope);
+      if (rejected) return rejected;
+      const half = verified.link;
+      if (half.actsReissueNeededAt || !primaryAgentLinkKeyTrusted(half, signer)) {
+        if (trustedKeysOf(half) !== null) await markActsReissueNeeded(tx, half, signer.kid);
+        return refusal(401, PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.actsNeedReissue,
+          "Acts on this link need an instance admin here to re-issue it.");
+      }
+      await noteVerifiedKey(tx, half, signer, statement.claims.link_keys ?? []);
+      return null;
+    };
+    return { answer: await handler({ db, ...verified, admitAct }), authenticated: true };
   }
   await noteVerifiedKey(db, link, signer, statement.claims.link_keys ?? []);
   return { answer: await handler({ db, ...verified }), authenticated: true };

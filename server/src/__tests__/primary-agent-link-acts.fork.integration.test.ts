@@ -116,6 +116,8 @@ const support = await getEmbeddedPostgresTestSupport();
       deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
       authPublicBaseUrl: origin, managedPluginAutoInstall: [], serverMetricsEnabled: false,
       storageService: createStorageService(createLocalDiskStorageProvider(directory)),
+      // Exercise both server policies through real routes: B resets and A refuses.
+      primaryAgentLinkSessionMode: name === "a" ? "refuse" : "reset",
       decisionServiceOptions: { wakeOriginAgent: async () => null },
       resolveSession: async (req) => {
         const userId = req.header(SESSION_HEADER);
@@ -444,29 +446,35 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   }, 60_000);
 
-  it("refuses Quinn's act on Pat's agent on server B by B's own primary-agent rule, and lets Quinn's agent change an unowned agent", async () => {
-    const before = await configuration(b, w.adminB, w.sbP);
+  it("refuses both operations on another person's agent and an unowned agent before dispatch on B", async () => {
     const quinn = await personMessageRun(a, w.oa, w.saQ, w.qA);
-    const refused = await act(a, quinn, w.qLinkA, { operation: "agent.model.update", idempotencyKey: "q-1",
-      arguments: { agentId: w.sbP, model: M2, expectedConfigurationRevision: before.configurationRevision } });
-    expect(refused.status, JSON.stringify(refused.body)).toBe(201);
-    expect(refused.body).toMatchObject({ state: "settled", status: 403, result: null,
-      refusal: { code: "RESPONSIBLE_USER_UNAUTHORIZED", reason: "deny_primary_agent_owner" } });
-    // B's own act record says the same.
-    const [receipt] = (await inboundActs(w.qLinkB)).filter((row) => row.actId === refused.body.actId);
-    expect(receipt).toMatchObject({ state: "settled", httpStatus: 403, agentId: w.sbQ,
-      projection: { refusal: { code: "RESPONSIBLE_USER_UNAUTHORIZED", reason: "deny_primary_agent_owner" } } });
-    const recordB = (await audit(b, w.adminB, w.ob, w.qLinkB)).events.find((event) => event.actId === refused.body.actId);
-    expect(recordB).toMatchObject({ event: "act_received", direction: "inbound", result: "refused", httpStatus: 403,
-      reason: "RESPONSIBLE_USER_UNAUTHORIZED", operation: "agent.model.update", primaryAgentId: w.sbQ });
-    expect((await configuration(b, w.adminB, w.sbP)).adapterConfig.model).toBe(M1);
-    // The control: the same grant changes an agent nobody owns.
-    const unowned = await configuration(b, w.adminB, w.unowned);
-    const allowed = await act(a, quinn, w.qLinkA, { operation: "agent.model.update", idempotencyKey: "q-2",
-      arguments: { agentId: w.unowned, model: M2, expectedConfigurationRevision: unowned.configurationRevision } });
-    expect(allowed.body, JSON.stringify(allowed.body)).toMatchObject({ state: "settled", status: 200,
-      result: { agentId: w.unowned, previousModel: M1, model: M2, unchanged: { provider: true, harness: true, binding: true } } });
-    expect((await configuration(b, w.adminB, w.unowned)).adapterConfig.model).toBe(M2);
+    for (const target of [w.sbP, w.unowned]) {
+      const before = await configuration(b, w.adminB, target);
+      for (const operation of ["agent.model.update", "agent.model.read"]) {
+        const refused = await act(a, quinn, w.qLinkA, {
+          operation, idempotencyKey: `other-${operation}-${target}`,
+          arguments: operation === "agent.model.read" ? { agentId: target }
+            : { agentId: target, model: M2, expectedConfigurationRevision: before.configurationRevision },
+        });
+        const refusal = { code: "act_target_not_mapped", reason: null };
+        expect(refused.status).toBe(201);
+        expect(refused.body).toMatchObject({ state: "settled", status: 403, result: null, refusal });
+        const receipt = (await inboundActs(w.qLinkB)).find((row) => row.actId === refused.body.actId);
+        expect(receipt).toMatchObject({ state: "settled", httpStatus: 403, agentId: w.sbQ, targetAgentId: target,
+          projection: { refusal } });
+        const record = (await audit(b, w.adminB, w.ob, w.qLinkB)).events.find((event) => event.actId === refused.body.actId);
+        expect(record).toMatchObject({ event: "act_received", direction: "inbound", result: "refused", httpStatus: 403,
+          reason: refusal.code, operation, primaryAgentId: w.sbQ });
+        expect(await activityOf(refused.body.actId)).toEqual([]);
+      }
+      expect(await configuration(b, w.adminB, target)).toEqual(before);
+      expect(before.adapterConfig.model).toBe(M1);
+    }
+    const own = await configuration(b, w.adminB, w.sbQ);
+    const stale = await act(a, quinn, w.qLinkA, { operation: "agent.model.update", idempotencyKey: "stale-own",
+      arguments: { agentId: w.sbQ, model: M2, expectedConfigurationRevision: "0".repeat(64) } });
+    expect(stale.body).toMatchObject({ state: "settled", status: 409, result: null });
+    expect(await configuration(b, w.adminB, w.sbQ)).toEqual(own);
   }, 120_000);
 
   it("refuses Quinn's own agent on server B the same change in its own run, on both builds", async () => {
@@ -722,7 +730,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const current = await configuration(b, w.adminB, w.sbP);
     const changePaused = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "paused-change",
       arguments: { model: M1, expectedConfigurationRevision: current.configurationRevision } });
-    expect([readPaused.body.refusal?.code, otherPaused.body.refusal?.code]).toEqual(["receiver_agent_paused", "receiver_agent_paused"]);
+    expect([readPaused.body.refusal?.code, otherPaused.body.refusal?.code]).toEqual(["receiver_agent_paused", "act_target_not_mapped"]);
     expect(changePaused.body).toMatchObject({ state: "settled", status: 200, result: { model: M1 } });
     const [pausedAfter] = await b.db.select().from(agents).where(eq(agents.id, w.sbP));
     expect({ status: pausedAfter!.status, budget: pausedAfter!.budgetMonthlyCents })
@@ -916,6 +924,27 @@ const support = await getEmbeddedPostgresTestSupport();
       repeat: [200, "outcome_unknown", null], onB: "outcome_unknown", recordB: "outcome_unknown",
       repeatSecond: ["outcome_unknown", null], changes: [1, 1], model: M1,
     });
+  }, 180_000);
+
+  // Exercise the in-process receiver before the emergency rotation below invalidates its trusted key.
+  it("keeps a resume pointer on a receiver that refuses resets, and protects a goal without actions", async () => {
+    await quietLink(2, a, w.localLinkA2);
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const cfg = await configuration(a, w.adminA, w.sa2P);
+    const [session] = await a.db.insert(agentTaskSessions).values({
+      companyId: w.oa2, agentId: w.sa2P, adapterType: "paperclip_runner", taskKey: "resume",
+      sessionParamsJson: { sessionId: "resume" },
+    }).returning();
+    const byId = eq(agentTaskSessions.id, session!.id);
+    for (const code of ["act_session_present", "act_goal_history_present"]) {
+      if (code === "act_goal_history_present") await a.db.update(agentTaskSessions).set({ goalStatus: "active" }).where(byId);
+      const before = await a.db.select().from(agentTaskSessions).where(byId);
+      const answer = await act(a, pat, w.localLinkA, { operation: "agent.model.update", idempotencyKey: code,
+        arguments: { model: cfg.adapterConfig.model === M1 ? M2 : M1, expectedConfigurationRevision: cfg.configurationRevision } });
+      expect(answer.body).toMatchObject({ status: 409, result: null, refusal: { code } });
+      expect(await a.db.select().from(agentTaskSessions).where(byId)).toEqual(before);
+      expect(await configuration(a, w.adminA, w.sa2P)).toEqual(cfg);
+    }
   }, 180_000);
 
   it("keeps acts going across a planned rotation of A's link keys with no admin, and needs a re-issue after an emergency one", async () => {

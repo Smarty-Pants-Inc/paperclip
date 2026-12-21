@@ -14,9 +14,9 @@ import { notifyAttentionRetentionWork } from "./retention-work-notifications.js"
 import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
-import { and, eq } from "drizzle-orm";
-import { agents, assets, agentConfigRevisions, agentTaskSessions, agentSessionGoalActions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
-import { primaryAgentLinkActOriginFor } from "./primary-agent-link-act-origin.js";
+import { and, eq, sql } from "drizzle-orm";
+import { agents, assets, agentConfigRevisions, agentTaskSessions, agentSessionGoalActions, agentRuntimeState, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { primaryAgentLinkActOriginFor, primaryAgentLinkActSessionMode } from "./primary-agent-link-act-origin.js";
 import { projectionFits, shownModel } from "./primary-agent-link-act-projection.js";
 import { normalizeAgentUrlKey, extractAgentMentionIds, PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
@@ -53,7 +53,39 @@ export async function lockAgentConfigurationInteractions(tx: Db, id: string, dat
   return options;
 }
 
+/** The configuration writer already holds the agent lock and has checked the revision.
+ * Lock the two FK parents before looking for goal actions. A concurrent insert must
+ * finish first (visible to the next statement) or wait for this transaction. */
+async function guardLinkModelChange(tx: Db, { id, companyId }: AgentConfigurationRecord) {
+  await tx.select({ id: agents.id }).from(agents)
+    .where(and(eq(agents.companyId, companyId), eq(agents.id, id))).for("update");
+  const sessions = and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, id));
+  const locked = await tx.select({
+    hasGoal: sql<boolean>`${agentTaskSessions.goalJson} is not null or ${agentTaskSessions.goalStatus} is not null`,
+  }).from(agentTaskSessions).where(sessions).for("update");
+  const [action] = await tx.select({ id: agentSessionGoalActions.id }).from(agentTaskSessions)
+    .innerJoin(agentSessionGoalActions, eq(agentSessionGoalActions.sessionId, agentTaskSessions.id))
+    .where(and(sessions, eq(agentSessionGoalActions.companyId, companyId))).limit(1);
+  if (action || locked.some((session) => session.hasGoal)) {
+    throw conflict("This model change would discard a session goal or its history.", {
+      code: PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.goalHistoryPresent,
+    });
+  }
+  const [running] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, id), eq(heartbeatRuns.status, "running"),
+  )).limit(1);
+  if (running) {
+    throw conflict("The agent has a running turn. Try again after it finishes.", {
+      code: PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.targetRunning,
+    });
+  }
+}
+
 export async function prepareAgentConfiguration(db: Db, existing: AgentConfigurationRecord, data: AgentConfigurationPatch, options?: UpdateAgentOptions): Promise<AgentConfigurationPatch> {
+  const actorId = options?.recordRevision?.createdByAgentId;
+  if (actorId && primaryAgentLinkActOriginFor({ actorType: "agent", actorId })) {
+    await guardLinkModelChange(db, existing);
+  }
   await assertAgentInteraction(db, { companyId: existing.companyId, actorAgentId: options?.recordRevision?.createdByAgentId,
     operation: "mention", texts: changedConfigurationText(data, existing) });
   if (data.permissions !== undefined) data = { ...data, permissions: preserveAgentInteractionPermissions(existing.permissions, data.permissions) };
@@ -216,19 +248,12 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     });
   }
   if (changedExecution) {
-    if (act) {
-      // Lock both FK parents before checking the cascade, in the same transaction as the reset. A concurrent
-      // session or goal insert must finish first (visible to the next statement), or wait for the reset.
-      const sessions = and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id));
-      await txDb.select({ id: agents.id }).from(agents)
-        .where(and(eq(agents.companyId, existing.companyId), eq(agents.id, id))).for("update");
-      await txDb.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(sessions).for("update");
-      const [action] = await txDb.select({ id: agentSessionGoalActions.id }).from(agentTaskSessions)
-        .innerJoin(agentSessionGoalActions, eq(agentSessionGoalActions.sessionId, agentTaskSessions.id))
-        .where(and(sessions, eq(agentSessionGoalActions.companyId, existing.companyId))).limit(1);
-      if (action) {
-        throw conflict("This model change would discard session goal history.", {
-          code: PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.goalHistoryPresent,
+    if (act && primaryAgentLinkActSessionMode() === "refuse") {
+      const [session] = await txDb.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
+        .where(and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id))).limit(1);
+      if (session) {
+        throw conflict("This model change would discard a task session.", {
+          code: PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.sessionPresent,
         });
       }
     }
@@ -295,7 +320,8 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     }
   }
   // The producer locks affected issues before runs; provider commands follow commit.
-  if (!options?.instructionEntryBindingOnly && !isDeepStrictEqual(heldNativeAgentConfigurationInputs(existing), heldNativeAgentConfigurationInputs(normalizedUpdated))) {
+  // An act never edits a run, even when a new turn started during the change.
+  if (!act && !options?.instructionEntryBindingOnly && !isDeepStrictEqual(heldNativeAgentConfigurationInputs(existing), heldNativeAgentConfigurationInputs(normalizedUpdated))) {
     await requestHeldNativeConfigurationEnd(txDb, { companyId: updated.companyId, agentId: id });
   }
 }

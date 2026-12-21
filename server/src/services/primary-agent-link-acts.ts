@@ -40,6 +40,7 @@ import { DEFAULT_JSON_BODY_LIMIT } from "../http/body-limits.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { loadResponsibleUserMemberships } from "../middleware/auth.js";
 import { logger } from "../middleware/logger.js";
+import { hasActAuditRoom, linkCompanyIds } from "./primary-agent-link-storage.js";
 import { projectionFits, shownModel } from "./primary-agent-link-act-projection.js";
 import { runWithPrimaryAgentLinkActOrigin } from "./primary-agent-link-act-origin.js";
 import {
@@ -60,6 +61,7 @@ import {
 import {
   announcePrimaryAgentLinkState,
   evaluatePrimaryAgentLink,
+  primaryAgentLinksEnabled,
   recordPrimaryAgentLinkAudit,
   recordPrimaryAgentLinkPeerAnswer,
 } from "./primary-agent-links.js";
@@ -131,11 +133,12 @@ export type PrimaryAgentLinkActCall = (
   body?: unknown,
 ) => Promise<{ status: number; json: unknown }>;
 
-const dispatchers = new WeakMap<object, PrimaryAgentLinkActCall>();
+const SESSION_MODE: "reset" | "refuse" = "reset";
+const dispatchers = new WeakMap<object, { call: PrimaryAgentLinkActCall; sessionMode: "reset" | "refuse" }>();
 
 /** Registers how this server runs an act's call: through its own API routes, with the actor the act builds. */
-export function configurePrimaryAgentLinkActDispatch(db: Db, call: PrimaryAgentLinkActCall) {
-  dispatchers.set(db, call);
+export function configurePrimaryAgentLinkActDispatch(db: Db, call: PrimaryAgentLinkActCall, sessionMode: "reset" | "refuse" = SESSION_MODE) {
+  dispatchers.set(db, { call, sessionMode });
 }
 
 /**
@@ -330,10 +333,6 @@ for (const [name, entry] of Object.entries(OPERATIONS)) {
   }
 }
 
-function targetOf(args: Record<string, unknown>, actingAgentId: string) {
-  return typeof args.agentId === "string" && isUuidLike(args.agentId) ? args.agentId : actingAgentId;
-}
-
 // ---- Receipts and the audit ----
 
 type ActRow = typeof primaryAgentLinkActs.$inferSelect;
@@ -413,9 +412,15 @@ async function auditOf(tx: Db, link: PrimaryAgentLinkRow, actId: string, event: 
  * act's identity and status stay in its audit row, which is never purged with it.
  */
 export async function purgeExpiredPrimaryAgentLinkActReceipts(db: Db) {
-  const purged = await db.delete(primaryAgentLinkActs).where(lt(primaryAgentLinkActs.expiresAt, new Date()))
-    .returning({ id: primaryAgentLinkActs.id });
-  return purged.length;
+  const now = new Date();
+  let total = 0;
+  for await (const companyId of linkCompanyIds(db)) {
+    const purged = await db.delete(primaryAgentLinkActs).where(and(
+      eq(primaryAgentLinkActs.companyId, companyId), lt(primaryAgentLinkActs.expiresAt, now),
+    )).returning({ id: primaryAgentLinkActs.id });
+    total += purged.length;
+  }
+  return total;
 }
 
 /** Purges expired receipts every hour in this process, without holding it open; returns how to stop. */
@@ -504,7 +509,7 @@ function rolledBackContention(error: unknown) {
 const EXCHANGE_REFUSALS = new Set<string>([
   CODES.noLink, CODES.stopped, CODES.paused, CODES.staleGeneration, CODES.statementReplayed, CODES.statementLimit,
   CODES.bodyTooLarge, CODES.assertionInvalid, ACT_CODES.idempotencyConflict, ACT_CODES.rateLimited, ACT_CODES.actsNeedReissue,
-  ACT_CODES.unavailable,
+  ACT_CODES.unavailable, ACT_CODES.auditLimit,
 ]);
 
 /** What one answer from the other server means for the sender's receipt. */
@@ -590,12 +595,13 @@ const statusTimers = new WeakMap<object, Map<string, ReturnType<typeof setTimeou
 
 /**
  * After an unanswered attempt the sending server asks by itself, with backoff, for up to 10 minutes (kept in process
- * memory: one timer per act, keyed by its receipt id; the due time is also on the receipt, so a restart resumes).
+ * memory: one timer per act, keyed by company and receipt id; the due time is also on the receipt, so a restart resumes).
  */
 function scheduleStatusQueries(db: Db, row: ActRow) {
   let timers = statusTimers.get(db);
   if (!timers) statusTimers.set(db, timers = new Map());
-  if (timers.has(row.id)) return;
+  const key = `${row.companyId}:${row.id}`;
+  if (timers.has(key)) return;
   const step = Math.min(row.statusQueries, PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS.length - 1);
   // On a quick restart another process might still be saving the answer. Wait until strictly past the
   // bound, then recheck the attempt under lock. Never issue another run from recovery.
@@ -603,8 +609,9 @@ function scheduleStatusQueries(db: Db, row: ActRow) {
     ? (row.lastAttemptAt ?? row.createdAt).getTime() + PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS + 1
     : row.nextStatusAt?.getTime() ?? Date.now() + PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS[step]!;
   const timer = setTimeout(() => {
-    timers!.delete(row.id);
+    timers!.delete(key);
     void (async () => {
+      if (!await primaryAgentLinksEnabled(db)) return;
       if (row.state === "in_progress") {
         const checked = await recheckInProgress(db, row);
         if (checked?.state === "in_progress" || (checked?.state === "outcome_unknown" && checked.nextStatusAt)) {
@@ -632,7 +639,7 @@ function scheduleStatusQueries(db: Db, row: ActRow) {
     });
   }, Math.max(0, due - Date.now()));
   timer.unref?.();
-  timers.set(row.id, timer);
+  timers.set(key, timer);
 }
 
 /** A competing settlement wins. A newer, still-live attempt keeps its own bound. */
@@ -647,14 +654,20 @@ async function recheckInProgress(db: Db, row: ActRow) {
   });
 }
 
-/** Page by immutable receipt id: timers can settle earlier rows while the next page is being read. */
 export async function recoverPrimaryAgentLinkActs(db: Db) {
+  // Startup purges run independently. Do not arm timers for a disabled feature.
+  if (!await primaryAgentLinksEnabled(db)) return;
+  for await (const companyId of linkCompanyIds(db)) await recoverCompanyActs(db, companyId);
+}
+
+/** Page by immutable receipt id: timers can settle earlier rows while the next page is being read. */
+async function recoverCompanyActs(db: Db, companyId: string) {
   const acts = primaryAgentLinkActs;
   const batch = 500;
   let cursor: string | undefined;
   for (;;) {
     const rows: ActRow[] = await db.select().from(acts).where(and(
-      cursor ? gt(acts.id, cursor) : undefined,
+      eq(acts.companyId, companyId), cursor ? gt(acts.id, cursor) : undefined,
       gt(acts.expiresAt, new Date()),
       or(eq(acts.state, "in_progress"),
         and(eq(acts.direction, "outbound"), eq(acts.state, "outcome_unknown"), isNotNull(acts.nextStatusAt))),
@@ -691,12 +704,18 @@ export async function sendPrimaryAgentLinkAct(
     throw refuse(422, ACT_CODES.operationNotAllowed, `An act runs only ${PRIMARY_AGENT_LINK_ACT_OPERATIONS.join(" or ")}.`);
   }
   const operation = input.operation;
-  if (!argumentsFit(operation, input.arguments)) {
+  // Validate the exact bytes we will hash and send. A trimmed value can pass the
+  // model limit while its original is oversized; a masked name must not cross at all.
+  const checked = primaryAgentLinkActOperationArgumentSchemas[operation].safeParse(input.arguments);
+  if (!checked.success || !isDeepStrictEqual(checked.data, input.arguments)
+    || Buffer.byteLength(JSON.stringify(checked.data)) > PRIMARY_AGENT_LINK_EXCHANGE_MAX_ANSWER_BYTES
+    || ("model" in checked.data && shownModel(checked.data) !== checked.data.model)) {
     throw refuse(422, ACT_CODES.argumentsInvalid, operation === "agent.model.update"
       ? "A model change takes model and expectedConfigurationRevision (and optionally agentId) only."
       : "This operation takes agentId only.");
   }
-  const requestSha256 = primaryAgentLinkActRequestSha256(operation, input.arguments);
+  const args = checked.data;
+  const requestSha256 = primaryAgentLinkActRequestSha256(operation, args);
 
   type Accepted = { row: ActRow; link: PrimaryAgentLinkRow; action: "answer" | "run" | "status"; created: boolean }
     | { needsHello: true };
@@ -737,26 +756,38 @@ export async function sendPrimaryAgentLinkAct(
       if (prior.state === "in_progress" && prior.lastAttemptAt && now.getTime() - prior.lastAttemptAt.getTime() < IN_FLIGHT_STALE_MS) {
         return { row: prior, link, action: "answer", created: false };
       }
-      if (!evaluation.usable) throw blockedRefusal(evaluation);
-      if (!evaluation.pairConfirmed) return { needsHello: true };
-      if (prior.state !== "not_executed") return { row: prior, link, action: "status", created: false };
+      if (prior.state !== "not_executed") {
+        if (!evaluation.usable) throw blockedRefusal(evaluation);
+        if (!evaluation.pairConfirmed) return { needsHello: true };
+        return { row: prior, link, action: "status", created: false };
+      }
+    }
+    if (!evaluation.usable) throw blockedRefusal(evaluation);
+    if (!await hasActAuditRoom(tx, link)) {
+      throw refuse(429, ACT_CODES.auditLimit, "The lifetime act audit limit was reached.");
+    }
+    if (!evaluation.pairConfirmed || !(link.peerKinds ?? []).includes("act")) return { needsHello: true };
+    if (prior) {
       // Never ran there: sent again with the same identity, on the generations confirmed now.
       const [again] = await tx.update(primaryAgentLinkActs).set({
+        sourceRunId: actor.runId, sourceTaskId: context.source.id,
         state: "in_progress", attempts: prior.attempts + 1, lastAttemptAt: now, localGeneration: link.stopGeneration,
         peerGeneration: link.peerGeneration, statusQueries: 0, nextStatusAt: null, updatedAt: now,
       }).where(receiptKey(prior)).returning();
-      await tx.update(primaryAgentLinkAuditEvents).set({ result: "in_progress" }).where(and(
+      await tx.update(primaryAgentLinkAuditEvents).set({
+        result: "in_progress", attempt: "run", runId: actor.runId, taskId: context.source.id, originCommentId,
+        localGeneration: link.stopGeneration, peerGeneration: link.peerGeneration,
+        reason: null, httpStatus: null, sizeBytes: null, settledAt: null,
+      }).where(and(
         eq(primaryAgentLinkAuditEvents.companyId, link.companyId), eq(primaryAgentLinkAuditEvents.linkId, link.id),
         eq(primaryAgentLinkAuditEvents.actId, actId), eq(primaryAgentLinkAuditEvents.event, "act_sent")));
       return { row: again!, link, action: "run", created: false };
     }
-    if (!evaluation.usable) throw blockedRefusal(evaluation);
-    if (!evaluation.pairConfirmed || !(link.peerKinds ?? []).includes("act")) return { needsHello: true };
     if (await actsInLastHour(tx, link, "outbound") >= PRIMARY_AGENT_LINK_ACTS_PER_HOUR) {
       throw refuse(429, ACT_CODES.rateLimited, "Too many acts on this link in the last hour.");
     }
     await pruneReceipts(tx, link);
-    const targetAgentId = typeof input.arguments.agentId === "string" ? input.arguments.agentId : null;
+    const targetAgentId = args.agentId ?? null;
     const [row] = await tx.insert(primaryAgentLinkActs).values({
       companyId: link.companyId, linkId: link.id, direction: "outbound", actId, requestSha256, operation, state: "in_progress",
       targetAgentId, agentId: actor.agentId, sourceRunId: actor.runId, sourceTaskId: context.source.id,
@@ -785,7 +816,9 @@ export async function sendPrimaryAgentLinkAct(
     await announcePrimaryAgentLinkState(db, actor.companyId, linkId);
     accepted = await accept();
     if ("needsHello" in accepted) {
-      const [half] = await db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, linkId));
+      const [half] = await db.select().from(primaryAgentLinks).where(and(
+        eq(primaryAgentLinks.companyId, actor.companyId), eq(primaryAgentLinks.id, linkId),
+      ));
       if (half && half.peerGeneration !== null && half.confirmedGeneration === half.stopGeneration) {
         throw refuse(409, ACT_CODES.peerCannotAct, "The other company's server did not say it takes acts.");
       }
@@ -804,7 +837,7 @@ export async function sendPrimaryAgentLinkAct(
 
   const answer = await exchange(db, link, {
     kind: "act", attempt: "run", generation: row.localGeneration, peerGeneration: row.peerGeneration ?? undefined,
-    actId: row.actId, requestSha256: row.requestSha256, operation: row.operation, arguments: input.arguments,
+    actId: row.actId, requestSha256: row.requestSha256, operation: row.operation, arguments: args,
   });
   const settled = await applyAnswer(db, row, readAnswer(answer, row));
   if (answer.status !== 0 && answer.status !== 200) await recordPrimaryAgentLinkPeerAnswer(db, link, row.localGeneration, answer);
@@ -883,21 +916,24 @@ function expiredUnknown(actId: string): PrimaryAgentLinkExchangeAnswer {
   return { status: 200, json: { result: "outcome_unknown", actId, projectionExpired: true } };
 }
 
-registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelope }) => {
+registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelope, admitAct }) => {
   const actId = envelope.actId;
   const attempt = envelope.attempt ?? "run";
   const operation = envelope.operation;
   const args = envelope.arguments ?? {};
-  if (!actId || !envelope.requestSha256 || typeof envelope.peerGeneration !== "number" || (attempt === "run" && !operation)) {
-    return exchangeRefusal(422, CODES.envelopeInvalid, "An act needs an id, its request's hash, the generations it was sent on and, to run, its operation.");
-  }
-  // The identity binds the request the envelope carries: a run whose hash does not match it is refused as malformed.
-  if (attempt === "run" && primaryAgentLinkActRequestSha256(operation!, args) !== envelope.requestSha256) {
-    return exchangeRefusal(422, CODES.envelopeInvalid, "The act's request does not match its hash.");
-  }
-  const requestSha256 = envelope.requestSha256;
+  if (!admitAct) return exchangeRefusal(503, ACT_CODES.unavailable, "Act admission is unavailable.");
   const accepted = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
+    const rejected = await admitAct(tx);
+    if (rejected) return { answer: rejected };
+    const requestSha256 = envelope.requestSha256;
+    if (!actId || !requestSha256 || typeof envelope.peerGeneration !== "number" || (attempt === "run" && !operation)) {
+      return { answer: exchangeRefusal(422, CODES.envelopeInvalid, "An act needs an id, its request's hash, the generations it was sent on and, to run, its operation.") };
+    }
+    // The identity binds the request the envelope carries: a run whose hash does not match it is refused as malformed.
+    if (attempt === "run" && primaryAgentLinkActRequestSha256(operation!, args) !== requestSha256) {
+      return { answer: exchangeRefusal(422, CODES.envelopeInvalid, "The act's request does not match its hash.") };
+    }
     // The half under its lock: every stored stop, the member, the person's current primary agent.
     const evaluation = await evaluatePrimaryAgentLink(tx, verified.companyId, verified.id, { lock: true });
     if (!evaluation) return { answer: exchangeRefusal(404, CODES.noLink, "No link matches.") };
@@ -953,7 +989,10 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
     const listed = isListed(operation!) ? operation as PrimaryAgentLinkActOperation : null;
     // Only a listed name is kept; anything else the sender wrote is stored nowhere.
     const storedOperation = listed ?? UNLISTED_OPERATION;
-    const targetAgentId = listed ? targetOf(args, actingAgentId) : null;
+    // Only a missing id defaults to self. Never turn an explicit UUID (including
+    // one from a newer UUID version) into an operation on a different agent.
+    const validArguments = listed && argumentsFit(listed, args);
+    const targetAgentId = validArguments ? (args.agentId as string | undefined) ?? actingAgentId : null;
     const now = new Date();
     const [row] = await tx.insert(primaryAgentLinkActs).values({
       companyId: link.companyId, linkId: link.id, direction: "inbound", actId, requestSha256, operation: storedOperation,
@@ -973,7 +1012,8 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
       .where(and(eq(agents.id, actingAgentId), eq(agents.companyId, link.companyId)));
     let early: ActOutcome | null = null;
     if (!listed) early = refused(422, ACT_CODES.operationNotAllowed);
-    else if (!argumentsFit(listed, args)) early = refused(422, ACT_CODES.argumentsInvalid);
+    else if (!validArguments) early = refused(422, ACT_CODES.argumentsInvalid);
+    else if (targetAgentId !== actingAgentId) early = refused(403, ACT_CODES.targetNotMapped);
     else if (!agent || ["terminated", "pending_approval"].includes(agent.status) || agent.lifecycleHolds?.includes("setup")) {
       early = refused(409, ACT_CODES.receiverAgentUnavailable);
     } else if (["paused", "error"].includes(agent.status) && !(OPERATIONS[listed].whilePausedOnSelf && targetAgentId === actingAgentId)) {
@@ -989,11 +1029,12 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
   if (!accepted.run) return accepted.answer!;
 
   const { row, link, operation: listed, actingAgentId, label, targetAgentId } = accepted.run;
-  const call = dispatchers.get(db);
+  const dispatcher = dispatchers.get(db);
   let outcome: ActOutcome;
-  if (!call) {
+  if (!dispatcher) {
     outcome = refused(503, ACT_CODES.unavailable);
   } else {
+    const { call, sessionMode } = dispatcher;
     // As the half's current primary agent, in the half's company, for the half's person, over the link, with no run.
     const actor: Express.Request["actor"] = {
       type: "agent", agentId: actingAgentId, companyId: link.companyId, keyScope: { kind: "standard" },
@@ -1002,7 +1043,7 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
       source: "primary_agent_link",
     };
     try {
-      outcome = await runWithPrimaryAgentLinkActOrigin({ linkId: link.id, actId: row.actId, agentId: actingAgentId, label },
+      outcome = await runWithPrimaryAgentLinkActOrigin({ linkId: link.id, actId: row.actId, agentId: actingAgentId, label, sessionMode },
         () => OPERATIONS[listed].run({ db, call, actor, companyId: link.companyId, args, target: targetAgentId }));
     } catch (error) {
       logger.warn({ linkId: link.id, actId: row.actId, err: error instanceof Error ? error.name : "Error" }, "primary agent link act failed to run");

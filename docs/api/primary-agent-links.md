@@ -258,8 +258,7 @@ An act is sent only on a half whose last confirmed `hello` answer listed `act`
 
 ### The operations
 
-`agentId` names an agent of the other company and defaults to the primary agent
-there. Each operation answers these fields and nothing else:
+`agentId` may name only the receiving half's mapped primary agent. Omitting it means that agent. Each operation answers these fields and nothing else:
 
 | Operation | Arguments | Projection |
 |-----------|-----------|------------|
@@ -273,9 +272,9 @@ and after the change.
 Every model name in a projection, `previousModel` included, is redacted as the
 agent routes redact an agent's configuration when they answer it, and each
 server keeps only the listed fields (also inside `unchanged`) and redacts
-them both when storing the receipt and when answering from it. A target
-outside the receiving company settles as `404 not_found` before the agent
-route runs. If the projection would exceed the 16 KiB exchange answer limit,
+them both when storing the receipt and when answering from it. Any other target,
+including one outside the company, settles as `403 act_target_not_mapped` before
+the agent route runs. If the projection would exceed the 16 KiB exchange answer limit,
 the act settles as `422 act_projection_too_large`. A change reserves space
 for the full prior model before it runs; names are never truncated.
 
@@ -289,7 +288,9 @@ result fits.
 
 A model change sends the model alone, on the same harness, provider and AI
 connection, with the configuration revision the caller read; the route's own
-revision check refuses a competing edit. Any other argument is refused
+revision check refuses a competing edit. The sender rejects a name that would
+be redacted or changed by validation, or that exceeds the 200-character model
+limit before trimming. Any other argument is refused
 (`422 act_arguments_invalid`), and so is any other operation
 (`422 operation_not_allowed`), before anything runs.
 
@@ -314,11 +315,13 @@ Never, whatever the list becomes:
 
 Both are refused with `422 operation_not_allowed` before anything runs.
 
-**A model change resets that agent's sessions.** As when a person changes the
-model by hand, it clears the agent's task sessions and runtime session state,
-and it may end a turn the agent holds. The saved model is used from that
-agent's next run. If the reset would also delete a session goal action,
-the remote change is refused with `409 act_goal_history_present` instead.
+**A remote change never ends a turn.** A running turn blocks it
+(`409 act_target_running`); try again when the agent is idle. A run starting
+at the same time keeps its starting model. A goal or goal action blocks the
+reset (`409 act_goal_history_present`). The reset clears only task session
+pointers and runtime session state, as by hand. A receiver that disallows
+discarding any task session refuses instead (`409 act_session_present`).
+Run records, events, logs and provider traces stay intact.
 This does not change the local configuration route for a person.
 
 ### What rights an act carries
@@ -327,14 +330,10 @@ An act carries only what the other company's primary agent may already do on
 that server, acting for the person its half names, as that server's own checks
 decide. It adds no right of its own: the agent's own grants, then
 that person's own permissions in that company as a ceiling. A primary agent
-changes its own model as a self-change. Another person's primary agent is
-refused there as it is for any agent (`403 RESPONSIBLE_USER_UNAUTHORIZED`,
-`details.reason` `deny_primary_agent_owner`), and the act's receipt carries
-that code and reason. While the receiving primary agent is paused, only a model
-change of that agent itself runs, and it wakes, resumes and re-budgets nothing;
-every other act, a model change of another agent included, settles as
-`409 receiver_agent_paused`, which is not the link's `paused`. A model change of another agent is the same model-only
-change, on that agent's same binding, with the same projection. A primary agent that is terminated, awaiting approval or
+changes its own model as a self-change. While paused it accepts only that
+change, which wakes, resumes and re-budgets nothing. A read then settles as
+`409 receiver_agent_paused`, which is not the link's `paused`. A primary
+agent that is terminated, awaiting approval or
 still being set up takes no act (`409 receiver_agent_unavailable`).
 
 ### Where an act may start
@@ -472,6 +471,12 @@ each of their links and can stop it.
   reserved for an emergency rotation. Before adding a key, the server removes
   only keys retired for more than 24 hours, never an active, next or retiring
   key. If no slot is available the rotation rolls back (`429 link_key_limit`).
+- `act_sent` and `act_received` together have a lifetime limit of 50,000
+  per half and 200,000 per company, including moved and ended halves. At
+  either limit the full server refuses admission (`429 act_audit_limit`)
+  without inserting a statement, receipt or audit row. The limits do not
+  apply to controls. At 8 KiB per insert the company limit represents about
+  1.6 GB of act audit payloads, excluding database overhead.
 - The last hour's 60 control changes on a half and 60 switch changes in a
   company count separately. At either limit, changes that restore contact or
   re-issue a link wait (`429 link_change_limit`). Stops, recorded ends and

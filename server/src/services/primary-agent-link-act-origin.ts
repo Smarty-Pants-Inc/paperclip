@@ -12,12 +12,18 @@ export type PrimaryAgentLinkActOrigin = {
   agentId: string;
   /** For example "Ada's Smarty on Acorn, over the link (b.example.test)". */
   label: string;
+  /** Receiver policy only; never taken from a request or included in activity. */
+  sessionMode: "reset" | "refuse";
 };
 
 const storage = new AsyncLocalStorage<PrimaryAgentLinkActOrigin>();
 
 export function runWithPrimaryAgentLinkActOrigin<T>(origin: PrimaryAgentLinkActOrigin, fn: () => Promise<T>): Promise<T> {
   return storage.run(origin, fn);
+}
+
+export function primaryAgentLinkActSessionMode() {
+  return storage.getStore()?.sessionMode;
 }
 
 /** The origin of the act running now, for an activity row its acting agent writes; null outside an act. */

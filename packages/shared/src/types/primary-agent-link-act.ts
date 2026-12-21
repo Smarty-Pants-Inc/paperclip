@@ -11,8 +11,7 @@
 /**
  * The operations an act may name: one registry, here (the names), in the validators (each operation's arguments)
  * and on the receiving server (how each runs and what it answers). A further operation is one entry in each.
- * Each runs as the receiving half's current primary agent, for the half's person, against an agent of that company
- * (by default the primary agent itself):
+ * Each runs as and targets only the receiving half's current primary agent, for the half's person:
  * - `agent.model.read`: the agent's id, model, status, configuration revision and the time it was last updated;
  * - `agent.model.update`: the model only, on the same harness, provider and AI connection binding, with the
  *   configuration revision the caller last read (a competing edit is refused by the route's own revision check).
@@ -100,7 +99,15 @@ export const PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES = {
   repeatExpired: "act_repeat_expired",
   /** The act's receipt is past its retention: its projection is gone, its status stands, and it never runs again. */
   receiptExpired: "act_receipt_expired",
-  /** The receiving agent's task sessions hold durable goal actions that a reset would delete. */
+  /** The receiving half authorizes only its own mapped primary agent. */
+  targetNotMapped: "act_target_not_mapped",
+  /** An act never changes a run or tells a running turn to end. */
+  targetRunning: "act_target_running",
+  /** The receiver refuses a reset that would discard a task session. */
+  sessionPresent: "act_session_present",
+  /** The lifetime act audit budget of the half or its company is full. */
+  auditLimit: "act_audit_limit",
+  /** A session holds goal state or durable goal actions that a reset would delete. */
   goalHistoryPresent: "act_goal_history_present",
   /** The model projection would not fit in the bounded exchange answer. */
   projectionTooLarge: "act_projection_too_large",

@@ -555,6 +555,7 @@ export async function createApp(
     localPluginDir?: string;
     pluginMigrationDb?: Db;
     pluginWorkerManager?: PluginWorkerManager;
+    primaryAgentLinkSessionMode?: "reset" | "refuse";
     decisionServiceOptions: DecisionServiceOptions;
     betterAuthHandler?: express.RequestHandler;
     passwordAuthDisabled?: boolean;
@@ -871,7 +872,7 @@ export async function createApp(
   // Mount API routes
   const api = Router();
   // An act over a primary agent link runs its one call through these same routes, as the acting primary agent.
-  configurePrimaryAgentLinkActDispatch(db, createPrimaryAgentLinkActDispatch(api, app.locals));
+  configurePrimaryAgentLinkActDispatch(db, createPrimaryAgentLinkActDispatch(api, app.locals), opts.primaryAgentLinkSessionMode);
   // A purge failure must never prevent recovery of unanswered acts.
   void recoverPrimaryAgentLinkActs(db).catch((error) => {
     logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link act recovery failed");
