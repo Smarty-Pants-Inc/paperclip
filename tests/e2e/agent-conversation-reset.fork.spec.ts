@@ -50,7 +50,7 @@ test("changing the adapter asks once with the saved count and only repeats the P
     expect(patches).toEqual([patches[0], patches[0], { ...patches[0], confirmResetConversations: true,
       savedSessionFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) }]);
     await save(page);
-    expect(prompts).toEqual([prompts[0], prompts[0], prompts[2], prompts[2]]);
+    expect(prompts).toEqual([prompts[0], prompts[0], expect.stringContaining("changed"), expect.stringContaining("3 saved conversations")]);
     expect(patches.slice(3)).toEqual([patches[0], { ...patches[0], confirmResetConversations: true,
       savedSessionFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) }]);
     expect(patches[4].savedSessionFingerprint).not.toBe(patches[2].savedSessionFingerprint);

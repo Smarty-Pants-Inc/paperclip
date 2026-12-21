@@ -14,7 +14,7 @@ import { notifyAttentionRetentionWork } from "./retention-work-notifications.js"
 import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
-import { and, count, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { agents, assets, agentConfigRevisions, agentTaskSessions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
 import { normalizeAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
@@ -204,17 +204,35 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     || (updated.adapterType === "paperclip_runner" && resetKeys.some(key => priorAdapterConfig[key] !== afterConfig[key]));
   if (changedExecution) {
     const sessions = and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id));
-    if (confirmation === false) {
-      const [{ savedSessionCount }] = await txDb.select({ savedSessionCount: count() }).from(agentTaskSessions).where(sessions);
-      if (savedSessionCount > 0) {
+    if (confirmation === undefined) {
+      await txDb.delete(agentTaskSessions).where(sessions);
+    } else {
+      // Compare and delete in one statement. Lock the exact versions shown to
+      // the caller; a concurrent insert outside this snapshot is never deleted.
+      const consent = confirmation ? options?.savedSessionFingerprint : undefined;
+      const [{ savedSessionCount, savedSessionFingerprint }] = await txDb.execute<{
+        savedSessionCount: number; savedSessionFingerprint: string;
+      }>(sql`
+        with saved as materialized (
+          select id, xmin::text as revision from ${agentTaskSessions}
+          where ${sessions} order by id for update
+        ), prompt as (
+          select count(*)::int as "savedSessionCount",
+            encode(sha256(convert_to(coalesce(string_agg(id::text || ':' || revision, ',' order by id), ''), 'UTF8')), 'hex')
+              as "savedSessionFingerprint" from saved
+        ), cleared as (
+          delete from ${agentTaskSessions} using saved, prompt
+          where ${sessions} and ${agentTaskSessions.id} = saved.id
+            and prompt."savedSessionFingerprint" = ${consent ?? null}
+        ) select * from prompt`);
+      if (savedSessionCount > 0 && consent !== savedSessionFingerprint) {
         throw conflict(
-          `This change would reset ${savedSessionCount} saved conversation${savedSessionCount === 1 ? "" : "s"}. Send confirmResetConversations: true to continue.`,
-          { code: "agent_config_change_resets_conversations", savedSessionCount },
+          `This change would reset ${savedSessionCount} saved conversation${savedSessionCount === 1 ? "" : "s"}. Send confirmResetConversations: true with the returned savedSessionFingerprint to continue.`,
+          { code: "agent_config_change_resets_conversations", savedSessionCount, savedSessionFingerprint },
         );
       }
     }
     await notifyExternalConversationSettlement(txDb, { companyId: existing.companyId });
-    if (confirmation !== false) await txDb.delete(agentTaskSessions).where(sessions);
     await txDb.update(agentRuntimeState).set({ adapterType: updated.adapterType, sessionId: null, stateJson: {}, updatedAt: new Date() })
       .where(and(eq(agentRuntimeState.companyId, existing.companyId), eq(agentRuntimeState.agentId, id)));
   }

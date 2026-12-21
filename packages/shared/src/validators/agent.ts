@@ -180,6 +180,7 @@ export const updateAgentSchema = objectWithoutDefaults(
     runtimeSettings: agentRuntimeSettingsPatchSchema.optional(),
     replaceAdapterConfig: z.boolean().optional(),
     confirmResetConversations: z.boolean().optional(),
+    savedSessionFingerprint: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     expectedConfigurationRevision: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     status: z.enum(["paused", "idle", "terminated"]).optional(),
     spentMonthlyCents: z.never().optional(),

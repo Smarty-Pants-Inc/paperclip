@@ -86,6 +86,7 @@ export interface UpdateAgentOptions {
   recordRevision?: RevisionMetadata;
   /** PATCH always passes a boolean; other writers retain their own reset semantics. */
   confirmResetConversations?: boolean;
+  savedSessionFingerprint?: string;
   allowBuiltInAgentMetadata?: boolean;
   allowPendingApprovalConfigUpdate?: boolean;
   /** Instruction writer already classified bytes; managed-path adoption is not new input. */
