@@ -55,11 +55,15 @@ export async function writeDeferredExecutionWait(db: Db, scope: { companyId: str
     // A replacement drops the previous refusal's details, but never a Pause's marks on
     // the receipt (savedAtPauseStop, its pause_lifted trigger and status): the Resume
     // still sends it, and a later Pause's stop still keeps it. The new condition wins.
+    // Keep a budget-held review's deferredWake marker too: a recovery refusal replaces
+    // only the wait reason, and the receipt must remain the review the lift and restart
+    // scans find.
     const previousWait = sql`${agentWakeupRequests.payload}->'executionWait'`;
     const pauseMarks = sql`case when coalesce(${previousWait}->'savedAtPauseStop' = 'true'::jsonb, false)
         or ${previousWait}->>'trigger' = 'pause_lifted'
       then jsonb_strip_nulls(jsonb_build_object('savedAtPauseStop', ${previousWait}->'savedAtPauseStop',
-        'trigger', ${previousWait}->'trigger', 'status', ${previousWait}->'status')) else '{}'::jsonb end`;
+        'trigger', ${previousWait}->'trigger', 'status', ${previousWait}->'status',
+        'deferredWake', ${previousWait}->'deferredWake')) else '{}'::jsonb end`;
     const [saved] = await tx.update(agentWakeupRequests).set({
       payload: sql`jsonb_set(coalesce(${agentWakeupRequests.payload}, '{}'::jsonb), '{executionWait}',
         ${options.replace ? pauseMarks : sql`coalesce(${previousWait}, '{}'::jsonb)`}
