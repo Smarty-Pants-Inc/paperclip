@@ -1991,7 +1991,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         recoveryHistory: nativeRunFinalizations.recoveryHistory,
       })
       .from(nativeRunFinalizations)
-      .where(eq(nativeRunFinalizations.runId, run.id))
+      .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)))
       .limit(1)
       .then((rows) => rows[0] ?? null)
       .catch(() => null);
