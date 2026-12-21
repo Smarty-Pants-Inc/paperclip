@@ -146,7 +146,8 @@ import {
   splitRemoteUrlCredential,
 } from "./remote-url-credentials.js";
 import { secretService } from "./secrets.js";
-import { connectionCredentialConfigPath as credentialRefConfigPath, validateConnectionGrantSecretOwnership, writeConnectionCredential } from "./connection-credentials.js";
+import { connectionCredentialConfigPath as credentialRefConfigPath, isConnectionOAuthTokenPath, validateConnectionGrantSecretOwnership, writeConnectionCredential } from "./connection-credentials.js";
+import { restrictConnectionTokensLeftWithoutRef } from "./connection-secret-consumers.js";
 
 import type { ConfigureRailwaySsh, RailwaySshSetup } from "@paperclipai/shared";
 import { generateRailwaySshKey, RAILWAY_SSH_SECRET_PATH, validateRailwayKnownHosts } from "./railway-ssh.js";
@@ -5236,6 +5237,9 @@ export function toolAccessService(
       // The connection's secret refs as read under the lock: the grant follows
       // the paths at which this edit changes them.
       let lockedCredentialSecretRefs = existing.credentialSecretRefs;
+      // The secrets the connection named at a sign-in token path before this
+      // edit, as read under the lock.
+      let lockedTokenSecretIds: string[] = [];
       // Credential columns are written only by an edit that names them, and
       // then from the row read under its lock: an edit that read the row
       // before a reconnect committed must not write the earlier refs back.
@@ -5245,6 +5249,10 @@ export function toolAccessService(
           .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId))).for("update");
         const current = locked ?? existing;
         lockedCredentialSecretRefs = current.credentialSecretRefs;
+        lockedTokenSecretIds = [
+          ...current.credentialSecretRefs.filter((ref) => isConnectionOAuthTokenPath(ref.configPath)),
+          ...current.credentialRefs.filter((ref) => isConnectionOAuthTokenPath(credentialRefConfigPath(ref))),
+        ].map((ref) => ref.secretId);
         const requestedCredentials = {
           credentialRefs: input.credentialRefs ?? current.credentialRefs,
           credentialSecretRefs: input.credentialSecretRefs !== undefined
@@ -5307,6 +5315,11 @@ export function toolAccessService(
             if (grantFollowsCredentials)
               await reconcileDefaultOrganizationGrant(tx, rows[0]!, changedCredentialPaths(lockedCredentialSecretRefs, rows[0]!.credentialSecretRefs));
             await syncCredentialBindings(rows[0]!, [], tx);
+            // A sign-in token this edit left named at no token path stays
+            // restricted, whether or not a binding recorded it.
+            await restrictConnectionTokensLeftWithoutRef(tx, {
+              companyId: existing.companyId, connectionId: existing.id, secretIds: lockedTokenSecretIds,
+            });
             await createToolRuntimeSlots(tx, runtimeSupervisor).ensureRuntimeSlot(rows[0]!);
             return rows;
           });

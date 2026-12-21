@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { companySecrets, connectionGrants, toolConnections } from "@paperclipai/db";
 import { connectionCredentialConfigPath, type McpConnectionCredentialRef, type ToolCredentialSecretRef } from "@paperclipai/shared";
 import { unprocessable } from "../../../errors.js";
+import { isConnectionOAuthTokenPath } from "../../connection-credentials.js";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { isRailwayConnection } from "../../railway.js";
 
@@ -192,7 +193,11 @@ export function keepConnectionMadeMarks(
  * path naming the same secret. When an edit of `credentialRefs` removes that
  * credential or moves it to another path, the ref at the old path goes with
  * it. A ref at a path no removed credential used, or naming another secret, is
- * one the operator added and stays.
+ * one the operator added and stays. So does a sign-in token's ref: a sign-in
+ * writes its access token both as a header at `oauth.access_token` and as the
+ * secret ref there, and an edit of the headers alone leaves the connection's
+ * sign-in as it was, as an edit that does not name `credentialSecretRefs`
+ * always did. Its refs keep the token the connection's, for removal to find.
  */
 export function dropRemovedCredentialSecretRefs(
   current: Pick<typeof toolConnections.$inferSelect, "credentialRefs" | "credentialSecretRefs">,
@@ -202,7 +207,7 @@ export function dropRemovedCredentialSecretRefs(
   const removed = current.credentialRefs
     .filter((ref) => (ref.placement === "header" || ref.placement === "url") && !kept.has(connectionCredentialConfigPath(ref)))
     .map((ref) => ({ configPath: connectionCredentialConfigPath(ref), secretId: ref.secretId }));
-  return current.credentialSecretRefs.filter((ref) => !removed.some((gone) =>
+  return current.credentialSecretRefs.filter((ref) => isConnectionOAuthTokenPath(ref.configPath) || !removed.some((gone) =>
     gone.configPath === samePath(ref.configPath) && gone.secretId === ref.secretId));
 }
 
