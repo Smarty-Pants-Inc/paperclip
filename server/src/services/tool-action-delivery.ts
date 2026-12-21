@@ -31,6 +31,7 @@ import {
   projectGitHubActionResult,
 } from "./tool-access/github-access-errors.js";
 import { toolSourceTemplateKeySql } from "./tool-access/source-template-key.js";
+import { RESULT_TEXT_NOT_KEPT, RESULT_TEXT_NOT_KEPT_INSTRUCTIONS } from "./tool-content-guards.js";
 
 const terminalStatuses: Array<typeof toolActionRequests.$inferSelect.status> = [
   "executed",
@@ -243,7 +244,9 @@ export function toolActionDeliveryService(
             } | null;
             const effectiveErrorCode = result?.toolAction?.errorCode ?? invocation.errorCode;
             const instructions =
-              request.status === "executed"
+              request.status === "executed" && invocation.resultSummary?.redactedFields?.includes(RESULT_TEXT_NOT_KEPT)
+                ? RESULT_TEXT_NOT_KEPT_INSTRUCTIONS
+                : request.status === "executed"
                 ? "The approved action already ran. Do not call it again; continue with the recorded result. Process the result and answer the user in your own words. Do not paste the raw tool or transport JSON unless the user asks for it."
                 : request.status === "rejected"
                   ? "The human declined this action. Do not retry the same call on your own. Adjust your approach or explain what is blocked. If the person asks for the same action again in a later message, that is an explicit retry: make the call again so a fresh approval card is posted."

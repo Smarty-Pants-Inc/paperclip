@@ -517,6 +517,8 @@ export const WITHHELD_SHAPE_DIGEST = "withheld_shape_digest";
 /** Marks a stored result whose text was never kept: its connection holds another party's data (call-text-visibility.ts). */
 export const RESULT_TEXT_NOT_KEPT = "result_text_not_kept";
 export const RESULT_TEXT_NOT_KEPT_SUMMARY = "[not kept: this connection holds another party's data, so only the result's hash, size and outcome are saved]";
+/** An approved call of such a connection: the agent that made it gets the result once, from the same call made again (tool-gateway.ts unkeptResults). */
+export const RESULT_TEXT_NOT_KEPT_INSTRUCTIONS = "The approved action already ran. Its result is not stored, because its connection holds another party's data: make the same call once more, with the same arguments, to receive it. The action does not run again. Process the result and answer the user in your own words.";
 
 /** The summary keeps the value's hash, size and redaction notes; its text is replaced. */
 function withoutText<T extends { summary: string; redactedFields: string[] }>(summary: T): T {

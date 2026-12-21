@@ -340,7 +340,7 @@ import {
   validateToolContent,
   verifyToolArgumentsSignature,
 } from "./tool-content-guards.js";
-import { connectionKeepsResultText } from "./tool-access/activity/call-text-visibility.js";
+import { connectionHoldsOtherPartyData } from "./tool-access/activity/call-text-visibility.js";
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
 import { agentGrantPreference, agentGrantScope } from "./tool-access/connections/agent-grant.js";
 
@@ -466,6 +466,8 @@ export interface ConnectedMcpGatewayMetadata {
   annotations: Record<string, unknown>;
   /** MCP Apps view declaration, when the tool renders a `ui://` view. */
   ui?: McpAppToolUi | null;
+  /** The connection holds another party's data: a stored result of it keeps no text (call-text-visibility.ts). */
+  holdsOtherPartyData?: true;
   risk: {
     level: string;
     isReadOnly: boolean;
@@ -476,6 +478,11 @@ export interface ConnectedMcpGatewayMetadata {
 }
 
 /** MCP Apps: a tool whose `_meta.ui.visibility` omits "model" is callable only from its view. */
+/** A result of this tool keeps no text when stored: its connection holds another party's data (call-text-visibility.ts). */
+function keepsNoResultText(tool: ToolGatewayDescriptor): boolean {
+  return asRecord(tool.providerMetadata)?.holdsOtherPartyData === true;
+}
+
 export function isModelVisibleTool(tool: ToolGatewayDescriptor): boolean {
   return mcpAppToolVisibleToModel(asRecord(tool.providerMetadata)?.ui as McpAppToolUi | null | undefined);
 }
@@ -1854,6 +1861,11 @@ export function createToolGatewayService(
   // Authorization links can contain one-time codes. Keep them briefly in memory;
   // persist only the redacted request and execution identifiers for recovery.
   const upstreamHandoffs = new Map<string, { pending: ToolUpstreamPending; expires: number }>();
+  // An approved call runs when a person approves it, so its result has no caller then. On a connection that holds another
+  // party's data nothing keeps that result's text: it waits here, in memory only and briefly, for the agent that made
+  // the call, which collects it once by making the same call again (deliveredInvocationResult).
+  const unkeptResults = new McpResultCache<unknown>(256, Date.now, 32 * 1024 * 1024, 2 * 1024 * 1024);
+  const UNKEPT_RESULT_TTL_MS = 15 * 60_000;
   // A server's "try again" state, returned on the next identical call. It is
   // in memory: after a restart the server simply asks again.
   // MCP Apps view documents can reach MCP_APP_MAX_HTML_BYTES; larger results are not cached.
@@ -2588,6 +2600,7 @@ export function createToolGatewayService(
   }>, includeHashes = false, policyOnly = false): ToolGatewayDescriptor[] {
     const connectionMetaById = new Map<string, {
       namespace: string;
+      holdsOtherPartyData: boolean;
       exposable: boolean;
       onDemandTools: boolean;
       resolveDefinition: ReturnType<typeof createConnectionToolDefinitionResolver>;
@@ -2603,6 +2616,7 @@ export function createToolGatewayService(
             connectionId: connection.id, transport: connection.transport, connectionName: connection.name,
             config: connection.config, applicationKey: application.applicationKey, applicationName: application.name,
           }),
+          holdsOtherPartyData: connectionHoldsOtherPartyData(connection),
           exposable:
             connection.transport === "mcp_remote"
             || connection.transport === "local_stdio"
@@ -2671,6 +2685,7 @@ export function createToolGatewayService(
           outputSchema,
           annotations,
           ui: catalogEntry.uiMeta ?? null,
+          ...(meta.holdsOtherPartyData ? { holdsOtherPartyData: true as const } : {}),
           risk: {
             level: catalogEntry.riskLevel,
             isReadOnly: catalogEntry.isReadOnly,
@@ -12030,7 +12045,7 @@ export function createToolGatewayService(
       const result = connectedMcpExecution.result;
       resultValidation = await validateToolContent({
         maskSummary: await handed.mask(args.session), withholdShapeDigest: handed.handedAny(),
-        keepNoText: !(await connectionKeepsResultText(db, args.session.companyId, args.tool.connectionId)),
+        keepNoText: keepsNoResultText(args.tool),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -12349,6 +12364,19 @@ export function createToolGatewayService(
         executionWaitMs: ACTION_REQUEST_EXECUTION_WAIT_MS,
       },
     );
+  }
+
+  /** What an approved call returns to the agent that made it: the live result held for it (unkeptResults), once, or else
+   *  the stored one. */
+  function deliveredInvocationResult(invocation: typeof toolInvocations.$inferSelect): unknown {
+    const live = takeUnkeptResult(invocation.id);
+    return live === undefined ? storedInvocationResult(invocation) : live;
+  }
+
+  function takeUnkeptResult(invocationId: string): unknown {
+    const live = unkeptResults.get(invocationId);
+    unkeptResults.delete(invocationId);
+    return live;
   }
 
   function storedInvocationResult(
@@ -12946,7 +12974,7 @@ export function createToolGatewayService(
             })();
       const resultValidation = await validateToolContent({
         maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
-        keepNoText: !(await connectionKeepsResultText(db, session.companyId, tool.connectionId)),
+        keepNoText: keepsNoResultText(tool),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -12963,6 +12991,8 @@ export function createToolGatewayService(
           connectedToolErrorDetails(connectedMcpExecution, resultRecord),
         );
       }
+      // Its text is not stored: hold it for the agent that made the call before the call reads as done (unkeptResults).
+      if (keepsNoResultText(tool)) unkeptResults.set(invocation.id, resultValidation.value, UNKEPT_RESULT_TTL_MS);
       const now = new Date();
       await db
         .update(toolInvocations)
@@ -13249,7 +13279,7 @@ export function createToolGatewayService(
     if (actionRequest.status === "executed") {
       return {
         matched: true as const,
-        result: storedInvocationResult(invocation),
+        result: deliveredInvocationResult(invocation),
         invocationId: invocation.id,
       };
     }
@@ -13263,7 +13293,7 @@ export function createToolGatewayService(
       if (settled?.status === "executed" && settledInvocation) {
         return {
           matched: true as const,
-          result: storedInvocationResult(settledInvocation),
+          result: deliveredInvocationResult(settledInvocation),
           invocationId: invocation.id,
         };
       }
@@ -13278,7 +13308,9 @@ export function createToolGatewayService(
         actionRequest,
         invocation,
       });
-      return { matched: true as const, result, invocationId: invocation.id };
+      // This caller ran the approved call or waited for it: the result held for it is delivered here, and not again.
+      const live = takeUnkeptResult(invocation.id);
+      return { matched: true as const, result: live === undefined ? result : live, invocationId: invocation.id };
     }
     return null;
   }
@@ -16298,7 +16330,7 @@ export function createToolGatewayService(
           // and noted for this call either way: the stored summary masks it, whatever shape the result gives it (a bare text, not only a JSON member).
           maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
           // A connection that holds another party's data keeps only the result's hash, size and outcome (call-text-visibility.ts).
-          keepNoText: !(await connectionKeepsResultText(db, session.companyId, tool.connectionId)),
+          keepNoText: keepsNoResultText(tool),
           value: result,
           direction: "result",
           sensitiveMode: "redact",

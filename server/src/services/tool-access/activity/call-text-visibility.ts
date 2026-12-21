@@ -25,6 +25,7 @@ type ConnectionShape = {
  * Another party's data: a connection to another Paperclip (a client's org), recognized by the address it was set up with,
  * or a connection each person signs in to with their own account. Its results stay with that party: the log keeps only
  * their hash, size and outcome, and its stored text is shown only to the person who signed it in and the agents that hold it.
+ * The gateway reads this once per connection when it lists the connection's tools (`holdsOtherPartyData` on each tool).
  */
 export function connectionHoldsOtherPartyData(connection: ConnectionShape): boolean {
   if (connection.credentialPolicy === "per_user" || connection.credentialPolicy === "per_user_with_fallback") return true;
@@ -34,18 +35,6 @@ export function connectionHoldsOtherPartyData(connection: ConnectionShape): bool
   const url = typeof config.url === "string" ? config.url
     : typeof connection.transportConfig?.url === "string" ? connection.transportConfig.url : null;
   return paperclipPeerFromMcpUrl(url) !== null;
-}
-
-/** Whether a stored result of this connection keeps its text; false for a connection that holds another party's data. */
-export async function connectionKeepsResultText(db: Pick<Db, "select">, companyId: string, connectionId: string | null | undefined): Promise<boolean> {
-  if (!connectionId) return true;
-  const [connection] = await db.select({
-    credentialPolicy: toolConnections.credentialPolicy,
-    transport: toolConnections.transport,
-    config: toolConnections.config,
-    transportConfig: toolConnections.transportConfig,
-  }).from(toolConnections).where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, companyId))).limit(1);
-  return !connection || !connectionHoldsOtherPartyData(connection);
 }
 
 export type CallTextRow = { connectionId: string | null; agentId: string | null };
