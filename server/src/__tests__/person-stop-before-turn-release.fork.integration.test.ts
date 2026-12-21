@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, ne } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments,
-  issueRecoveryActions, issues, nativeRunFinalizations,
+  agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRunEvents, heartbeatRuns,
+  issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
@@ -22,6 +22,7 @@ type StopCase = {
   dispatched: boolean;
   beforeProviderTurn: boolean;
   acknowledged?: boolean;
+  events?: Array<{ eventType: string; runnerSourced?: boolean }>;
 };
 
 describeAttentionEmbeddedPostgres("a person's acknowledged run-only Stop before a provider turn", () => {
@@ -64,7 +65,15 @@ describeAttentionEmbeddedPostgres("a person's acknowledged run-only Stop before 
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: workerId, issueId, nativeIssueId: issueId,
       runtimeMode: "native", status: "cancelled", errorCode: "cancelled", error: "Cancelled by operator",
       startedAt, finishedAt, responsibleUserId: presser, runnerInstanceId: randomUUID(),
+      nextEventSeq: (options.events?.length ?? 0) + 1,
       contextSnapshot: { issueId }, resultJson });
+    if (options.events?.length) {
+      await db.insert(heartbeatRunEvents).values(options.events.map((event, index) => ({
+        companyId, runId, agentId: workerId, seq: index + 1, stream: "system", level: "info",
+        eventType: event.eventType,
+        ...(event.runnerSourced ? { sourceEventId: `source:${runId}:${index}` } : {}),
+      })));
+    }
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure",
       failureCode: "native_retry_cancelled", attempt: 1 });
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
@@ -223,6 +232,36 @@ describeAttentionEmbeddedPostgres("a person's acknowledged run-only Stop before 
     const again = await deliveredMessages(beforeTurn.fixture);
     expect(again.runs).toHaveLength(1);
     expect(again.receipts.filter(row => row.runId === again.runs[0]!.id)).toHaveLength(1);
+  }, 60_000);
+
+  it("releases a person's acknowledged run-only Stop with dispatched false and no beforeProviderTurn stamp when the run recorded no provider work", async () => {
+    const noStamp = await runCase({ actor: "user", dispatched: false, beforeProviderTurn: false });
+    expect(noStamp.released).toEqual(unblocked);
+    expect(noStamp.settled).toEqual(unblocked);
+  }, 60_000);
+
+  const providerAndRunnerEvidence = [
+    "harness.ready", "session.started", "session.resumed", "session.updated", "turn.started",
+    "provider.event", "provider.rpc_result", "turn.accepted", "turn.submitted", "turn.completed",
+    "turn.failed", "turn.cancelled", "turn.interrupted", "tool.execution.started",
+    "tool.execution.completed", "item.started", "item.completed", "adapter.invoke",
+  ] as const;
+  it.each([
+    ...providerAndRunnerEvidence.map(eventType => ({ label: eventType, events: [{ eventType }] })),
+    { label: "runner-sourced workspace.ready", events: [{ eventType: "workspace.ready", runnerSourced: true }] },
+  ])("keeps today's hold when a dispatched-false Stop without the stamp followed $label evidence", async ({ events }) => {
+    const withEvidence = await runCase({ actor: "user", dispatched: false, beforeProviderTurn: false, events });
+    expect(withEvidence.released).toMatchObject({
+      runStatus: "cancelled", status: "blocked",
+      holds: [{ status: "active", outcome: null, ownerType: "system", cause: "native_continuation_requires_reconciliation" }],
+      cards: [],
+    });
+    expect(withEvidence.settled.status).toBe("blocked");
+    expect(withEvidence.settled.holds).toMatchObject([
+      { status: "resolved", outcome: "blocked", ownerType: "board", cause: "native_continuation_requires_reconciliation" },
+    ]);
+    expect(withEvidence.settled.cards).toHaveLength(1);
+    expect(withEvidence.settled.cards[0]!.audience).toMatchObject({ kind: "user", userId: withEvidence.fixture.presser });
   }, 60_000);
 
   it("keeps the release and recovery handling of a person's unacknowledged Stop, carding the presser", async () => {
