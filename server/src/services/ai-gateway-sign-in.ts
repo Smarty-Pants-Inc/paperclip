@@ -94,7 +94,7 @@ export function isGatewaySignInAvailable(env: NodeJS.ProcessEnv = process.env): 
   return readGatewayRelayConfig(env) !== null;
 }
 
-fn gatewayEmailDomain(env: NodeJS.ProcessEnv = process.env): string {
+function gatewayEmailDomain(env: NodeJS.ProcessEnv = process.env): string {
   for (const name of GATEWAY_EMAIL_DOMAIN_ENVS) {
     const value = nonEmpty(env[name]);
     if (value) return value.replace(/^@+/, "").toLowerCase();
