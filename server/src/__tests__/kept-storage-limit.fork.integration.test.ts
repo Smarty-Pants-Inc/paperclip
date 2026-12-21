@@ -1147,7 +1147,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
       for (;;) {
         // Read outside the holder's transaction: within one, pg_stat_activity keeps its first snapshot.
         const waiting = (await db.execute(sql`select a.query from pg_locks l join pg_stat_activity a on a.pid = l.pid
-          where l.relation = 'person_stop_receipts'::regclass and not l.granted`) as unknown as Array<{ query: unknown }>)
+          where l.relation = 'person_stop_receipts'::regclass and not l.granted and a.datname = current_database()`) as unknown as
+          Array<{ query: unknown }>)
           .map((row) => String(row.query));
         if (waiting.some((query) => countQueries.includes(query))) break;
         if (Date.now() > deadline) throw new Error("The backup did not wait at person_stop_receipts' row count by the deadline");
@@ -1288,7 +1289,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
     let ddlPid: number | undefined;
     let backup: Promise<{ backupFile: string }> | undefined;
     const waiters = async () => (await db.execute(sql`select a.query, l.mode from pg_locks l join pg_stat_activity a on a.pid = l.pid
-      where l.relation = 'verification'::regclass and not l.granted`) as unknown as Array<{ query: unknown; mode: unknown }>)
+      where l.relation = 'verification'::regclass and not l.granted and a.datname = current_database()`) as unknown as
+      Array<{ query: unknown; mode: unknown }>)
       .map((row) => `${String(row.mode)}: ${String(row.query)}`);
     const until = async (done: (queries: string[]) => boolean, what: string) => {
       const deadline = Date.now() + DEADLINE_MS;
@@ -1606,6 +1608,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
     const relayed = new URL(database.connectionString);
     relayed.hostname = "127.0.0.1";
     relayed.port = String((relay.address() as AddressInfo).port);
+    const applicationName = `kept-storage-cursor-cancel-${randomUUID()}`;
+    relayed.searchParams.set("application_name", applicationName);
     let verified = 0;
     try {
       let settled = false;
@@ -1621,8 +1625,16 @@ describe("what is kept while connection content deletion is off, and its limit, 
         if (Date.now() > deadline) throw new Error("The relay did not hold the cursor's second batch by the deadline");
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
-      const [cancelled] = await db.execute(sql`select pg_cancel_backend(pid) as cancelled from pg_stat_activity
-        where state = 'active' and query ~ ${'^SELECT ".*FROM (ONLY )?"public"\\."verification"'}`) as unknown as Array<{ cancelled: unknown }>;
+      // Only this backup's own session is signalled: it is found by the application name its connection string
+      // carries, in this test's database, and must be the one running verification's cursor.
+      const sessions = await db.execute(sql`select pid, state, query from pg_stat_activity
+        where datname = current_database() and application_name = ${applicationName}`) as unknown as
+        Array<{ pid: unknown; state: unknown; query: unknown }>;
+      expect(sessions.length, "the backup's own sessions").toBe(1);
+      expect(String(sessions[0]!.state)).toBe("active");
+      expect(String(sessions[0]!.query)).toMatch(/^SELECT ".*FROM (ONLY )?"public"\."verification"/);
+      const [cancelled] = await db.execute(sql`select pg_cancel_backend(${Number(sessions[0]!.pid)}) as cancelled`) as unknown as
+        Array<{ cancelled: unknown }>;
       expect(cancelled?.cancelled, "the backup's cursor statement was cancelled").toBe(true);
       (stalled as () => void)();
       while (!settled) {
