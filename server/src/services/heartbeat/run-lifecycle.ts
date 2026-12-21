@@ -1706,6 +1706,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     wakeupRequestId: string | null | undefined,
     status: string,
     patch?: Partial<typeof agentWakeupRequests.$inferInsert>,
+    expectedRunId?: string,
   ) {
     if (!wakeupRequestId) return;
     let settledReviewRun: typeof heartbeatRuns.$inferSelect | null = null;
@@ -1720,6 +1721,9 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       })
         .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeupRequestId)).for("update");
       if (!current || current.status === "cancelled") return;
+      // A Stop can park the opening message before cancellation cleanup.
+      // It may already belong to a later Send. Check under the receipt lock.
+      if (expectedRunId && current.runId !== expectedRunId) return;
       const nextStatus = patch?.status ?? status;
       const runId = patch?.runId ?? current.runId;
       if (current.status !== nextStatus || patch?.payload !== undefined || patch?.runId !== undefined) {

@@ -2547,7 +2547,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),
           error: reason,
-        });
+        }, !cancelled.startedAt && cancelled.resultJson?.cancelledByActorType === "user" ? cancelled.id : undefined);
         await appendRunEvent(cancelled, {
           eventType: "lifecycle",
           stream: "system",

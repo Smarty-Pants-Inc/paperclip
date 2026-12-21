@@ -33,6 +33,7 @@ type SaveWakeReceipt =
   | { kind: "promote"; wakeId: string; agentId: string; payload: WakeReceiptSeed["payload"] };
 
 type DeferredCommentCandidate = {
+  stoppedInputForSend?: boolean;
   id: string;
   reason: string | null;
   idempotencyKey: string | null;
@@ -47,6 +48,7 @@ export type FreshIssueRunStore<Run> = {
     agentId: string;
     handoffRunId: string | null;
     receiptScope: { kind: "all" } | { kind: "exact"; wakeId: string } | null;
+    personSend?: { userId: string; commentId: string };
     checkExecutionBlocker: boolean;
     conversationResetCommentId?: string | null;
   }): Promise<{ handoffAgentId: string | null; candidates: DeferredCommentCandidate[] }>;
@@ -107,7 +109,7 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
-    payload.preDispatchInputOnly !== true &&
+    (payload.preDispatchInputOnly !== true || wake.stoppedInputForSend === true) &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
 
@@ -142,7 +144,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
     const requiredReceiptId = isPromotedDurableChat ? null : rawRequiredReceiptId;
     const exactWakeId = executionWaitRequestId ?? requiredReceiptId;
+    const sendId = readNonEmptyString(contextSnapshot.wakeCommentId);
+    const personSend = canCoalesceComments && !exactWakeId && !handoffRunId && !input.conversationResetCommentId &&
+      receipt.requestedByActorType === "user" && receipt.requestedByActorId && reason === "issue_commented" && sendId && isUuidLike(sendId)
+      ? { userId: receipt.requestedByActorId, commentId: sendId } : undefined;
     const readCandidates = () => store.readCommentCandidates({
+      ...(personSend ? { personSend } : {}),
       issueId: issue.id,
       agentId,
       handoffRunId,
