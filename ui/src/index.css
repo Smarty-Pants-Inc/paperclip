@@ -4488,7 +4488,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   scrollbar-gutter: stable;
 }
 
-/* Stop the viewport's idle color change at the thread boundary. Give nested
+/* Fork: stop the viewport's idle color change at the thread boundary. Give nested
    scrollers a stable thumb even when a card has its own hover rule. */
 .task-chat-scroll-viewport.scrollbar-while-scrolling > .paperclip-mobile-thread,
 .task-chat-scroll-viewport.scrollbar-while-scrolling > .paperclip-mobile-thread * {
