@@ -34,9 +34,12 @@ function captureBusy() {
 const activeByCompany = new Map<string, number>();
 const waiters = new Set<{ companyId: string; admit: () => boolean }>();
 let active = 0;
-function tryAcquireSlot(companyId: string): (() => void) | undefined {
+function tryAcquireSlot(companyId: string, optional = false): (() => void) | undefined {
   const companyActive = activeByCompany.get(companyId) ?? 0;
   if (active >= PROCESS_CAPTURE_SLOTS || companyActive >= COMPANY_CAPTURE_SLOTS) return;
+  // Optional result-body copies must leave a free process and company slot for
+  // a mandatory API response capture instead of taking the last one.
+  if (optional && (active + 1 >= PROCESS_CAPTURE_SLOTS || companyActive + 1 >= COMPANY_CAPTURE_SLOTS)) return;
   active++;
   activeByCompany.set(companyId, companyActive + 1);
   let released = false;
@@ -55,6 +58,13 @@ function tryAcquireSlot(companyId: string): (() => void) | undefined {
 
 export function acquireRunnerApiResponseSlot(companyId: string): () => void {
   const release = tryAcquireSlot(companyId);
+  if (!release) throw captureBusy();
+  return release;
+}
+
+/** Take a slot only when a mandatory capture slot stays free. */
+export function acquireRunnerApiResponseOptionalSlot(companyId: string): () => void {
+  const release = tryAcquireSlot(companyId, true);
   if (!release) throw captureBusy();
   return release;
 }

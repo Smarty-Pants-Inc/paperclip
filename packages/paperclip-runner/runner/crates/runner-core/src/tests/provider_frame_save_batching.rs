@@ -617,7 +617,8 @@ fn a_recovered_backend_stores_large_tool_results_beside_its_state_and_replays_th
     state.config.model = None;
     state.tool_bridge = bridge;
     CodexCommandExecutor::new(&directory)
-        .persist_state(&state)
+        // Fork design difference (Ruling C, signed)
+        .persist_state(&mut state)
         .unwrap();
 
     let mut executor = CodexCommandExecutor::new(&directory);
@@ -661,7 +662,7 @@ fn a_recovered_backend_stores_large_tool_results_beside_its_state_and_replays_th
         .unwrap()
         .unwrap();
     assert_eq!(replay.result, body);
-    // The file is released only after the next turn's state is saved.
+    // Without a server acknowledgement the body survives the next turn's save.
     recovered
         .state
         .as_mut()
@@ -671,7 +672,8 @@ fn a_recovered_backend_stores_large_tool_results_beside_its_state_and_replays_th
         .unwrap();
     assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
     recovered.save_state().unwrap();
-    assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    // Fork design difference (Ruling C, signed)
+    assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
     let _ = fs::remove_dir_all(&directory);
 }
 
