@@ -2974,6 +2974,8 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
   /** Compatibility candidate only: the saved session's skill versions by key (smarty-dev#25608). */
   previousSkillVersions?: Readonly<Record<string, string>>;
+  /** Compatibility candidate only: the saved session's selected skill keys; a newly added key is omitted from the replayed view. */
+  previousSkillKeys?: readonly string[];
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = input.managedInstructions ? {
@@ -2995,15 +2997,23 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   }
   // A selected immutable skill version is its identity; source is merely its
   // disposable projection. Unversioned/local skills retain their path boundary.
-  // A candidate replays the saved session's versions of the same selected skills.
-  // Only the version is replayed: key, name and every other input must still match.
+  // A candidate replays the saved session's versions of the same selected skills,
+  // and omits a newly added skill (the saved lease did not hold it; the next cold
+  // resume mounts the current selection). Key, name and every other input must
+  // still match.
   const previousSkillVersions = input.previousSkillVersions;
-  const replaySkillVersions = (value: unknown) => previousSkillVersions && Array.isArray(value) ? value.map(entry => {
-    const skill = parseObject(entry);
-    const key = readNonEmptyString(skill.key);
-    const previous = key && Object.prototype.hasOwnProperty.call(previousSkillVersions, key) ? previousSkillVersions[key] : null;
-    return previous && readNonEmptyString(skill.versionId) ? { ...skill, versionId: previous } : entry;
-  }) : value;
+  const previousSkillKeys = input.previousSkillKeys ? new Set(input.previousSkillKeys) : null;
+  const replaySkillVersions = (value: unknown) => {
+    if (!Array.isArray(value) || (!previousSkillVersions && !previousSkillKeys)) return value;
+    return value.flatMap(entry => {
+      if (typeof entry === "string") return previousSkillKeys && !previousSkillKeys.has(entry) ? [] : [entry];
+      const skill = parseObject(entry);
+      const key = readNonEmptyString(skill.key);
+      if (previousSkillKeys && key && !previousSkillKeys.has(key)) return [];
+      const previous = key && previousSkillVersions && Object.prototype.hasOwnProperty.call(previousSkillVersions, key) ? previousSkillVersions[key] : null;
+      return [previous && readNonEmptyString(skill.versionId) ? { ...skill, versionId: previous } : entry];
+    });
+  };
   const versionedSkills = (value: unknown) => Array.isArray(value) ? value.map(entry => {
     const skill = parseObject(entry);
     return readNonEmptyString(skill.versionId)
@@ -3013,7 +3023,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   if (effectiveAdapterConfig.paperclipRuntimeSkills !== undefined) {
     effectiveAdapterConfig.paperclipRuntimeSkills = versionedSkills(replaySkillVersions(effectiveAdapterConfig.paperclipRuntimeSkills));
   }
-  if (previousSkillVersions && Array.isArray(parseObject(effectiveAdapterConfig.paperclipSkillSync).desiredSkills)) {
+  if ((previousSkillVersions || previousSkillKeys) && Array.isArray(parseObject(effectiveAdapterConfig.paperclipSkillSync).desiredSkills)) {
     const sync = parseObject(effectiveAdapterConfig.paperclipSkillSync);
     effectiveAdapterConfig.paperclipSkillSync = { ...sync, desiredSkills: replaySkillVersions(sync.desiredSkills) };
   }

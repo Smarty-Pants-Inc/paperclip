@@ -1066,10 +1066,11 @@ export function nativeRuntimeContextsMatch(
 /**
  * smarty-dev#25608: a Pi launch, a resumed session included, reads its selected
  * skills from a fresh lease (--skill) and lists them at startup. A new saved
- * version of the same selected skills therefore reaches a resumed Pi session.
- * Key, runtime name and every other runtime-context input must still match;
- * unversioned skills keep their exact bundle. Only a cold resume may use this:
- * a live warm process still holds its admitted lease and is never reattached.
+ * version of the same selected skills, or a newly added skill, therefore reaches
+ * a resumed Pi session. Runtime name and every other runtime-context input must
+ * still match; unversioned skills keep their exact bundle and a removed key is
+ * refused. Only a cold resume may use this: a live warm process still holds its
+ * admitted lease and is never reattached.
  */
 export function piSkillVersionsOnlyChanged(
   previous: NativeRuntimeContextSnapshot,
@@ -1082,26 +1083,27 @@ export function piSkillVersionsOnlyChanged(
   }) === current.aggregateDigest;
 }
 
-/** The saved skills with the current version of each one whose version changed; null when anything else about the skills differs. */
+/** The current skills when every saved key is unchanged or version-bumped and any extra key is newly added; null when anything else about the skills differs. */
 function replayedSkillVersions(previous: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot) {
-  if (previous.skills.length !== current.skills.length) return null;
   const currentByKey = new Map(current.skills.map(skill => [skill.key, skill]));
-  let changed = false;
-  const skills: NativeRuntimeContextSnapshot["skills"] = [];
+  if (currentByKey.size !== current.skills.length) return null;
+  let changed = current.skills.length !== previous.skills.length;
   for (const skill of previous.skills) {
     const next = currentByKey.get(skill.key);
+    // A removed or renamed key has no current entry; a versioned/unversioned change is refused.
     if (!next || next.runtimeName !== skill.runtimeName || (skill.versionId === null) !== (next.versionId === null)) return null;
-    if (skill.versionId === null) { skills.push(skill); continue; }
-    // An unchanged immutable version must keep its exact bytes.
+    if (skill.versionId === null) {
+      if (next.bundle.digest !== skill.bundle.digest) return null;
+      continue;
+    }
+    // An unchanged immutable version must keep its exact bytes; a new version is the version change replay.
     if (next.versionId === skill.versionId) {
       if (next.bundle.digest !== skill.bundle.digest) return null;
-      skills.push(skill);
       continue;
     }
     changed = true;
-    skills.push(next);
   }
-  return { changed, skills };
+  return { changed, skills: current.skills };
 }
 
 /**

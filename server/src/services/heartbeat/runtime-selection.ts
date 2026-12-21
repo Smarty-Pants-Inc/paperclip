@@ -108,7 +108,7 @@ import { configuredSecretGuidance } from "../native-runtime/configured-secret-gu
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
 import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
-import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
+import { nominateKeptSkillVersions, type SkillVersionChange } from "./skill-version-continuity.js";
 import { authorizationsForSelectedSource } from "./saved-context-authorization.fork.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -235,8 +235,8 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
     configFreshness?: Record<string, unknown>;
-    /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
-    skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
+    /** Skill versions or added skills whose replay kept the saved session at the fingerprint (tracker #25608). */
+    skillVersionsReplayed?: ReadonlyArray<SkillVersionChange>;
     /** The fingerprint kept the saved session across an instructions edit. */
     instructionsReplayed?: boolean;
     /** The fingerprint kept the saved session under its previous connection-instruction composition: this run's omissions. */
@@ -244,7 +244,7 @@ export interface HeartbeatRuntimeSelectionInput {
     /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
     authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<{
       connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;
-      skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
+      skillVersionsReplayed: ReadonlyArray<SkillVersionChange>;
     }>;
     isFailedChatRunRetry: boolean;
     getFreshSessionHandoff: (() => Promise<string | null>) | undefined;

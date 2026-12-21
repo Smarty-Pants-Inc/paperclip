@@ -26,6 +26,7 @@ import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } fr
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON } from "./session-continuity.js";
+import type { SkillVersionChange } from "./skill-version-continuity.js";
 
 /** Session categories whose change alone keeps a saved Pi conversation. */
 const PI_SESSION_CARRIED_CATEGORIES = ["instructions"] as const;
@@ -106,20 +107,37 @@ export function priorConnectionInstructionComposition<T extends { effectiveAdapt
     paperclipConnectionInstructions: connectionInstructionsWithUnavailableNotice(standing, omissions) } };
 }
 
-/** Versions of this run's selected skills that differ from the saved session's last run. */
-async function previousRunSkillVersionChanges(db: Db, companyId: string, lastRunId: string | null, runtimeSkillEntries: unknown) {
+/** Versions of this run's selected skills that differ from the saved session's last run; an added key has no saved version. */
+async function previousRunSkillVersionChanges(db: Db, companyId: string, lastRunId: string | null, runtimeSkillEntries: unknown): Promise<{ changes: SkillVersionChange[]; previousSkillKeys: string[] } | null> {
   if (!lastRunId || !Array.isArray(runtimeSkillEntries)) return null;
   const [previousRun] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, lastRunId), eq(heartbeatRuns.companyId, companyId)));
-  const previous = parseObjectValue(previousRun?.contextSnapshot?.skillVersions);
-  const changes: Array<{ key: string; from: string; to: string }> = [];
+  const recorded = previousRun?.contextSnapshot?.skillVersions;
+  if (typeof recorded !== "object" || recorded === null || Array.isArray(recorded)) return null;
+  const previous = parseObjectValue(recorded);
+  const previousSkillKeys = Object.keys(previous);
+  const currentSkillKeys = new Set<string>();
+  const entries: Array<{ key: string; to: string | null }> = [];
   for (const entry of runtimeSkillEntries) {
     const skill = parseObjectValue(entry);
     const key = readNonEmptyString(skill.key), to = readNonEmptyString(skill.versionId);
-    const from = key && Object.prototype.hasOwnProperty.call(previous, key) ? readNonEmptyString(previous[key]) : null;
-    if (key && to && from && from !== to) changes.push({ key, from, to });
+    if (!key) continue;
+    currentSkillKeys.add(key);
+    entries.push({ key, to });
   }
-  return changes.length > 0 ? changes : null;
+  // A removal or rename is not a replayable change: every saved key must still be selected.
+  if (previousSkillKeys.some(key => !currentSkillKeys.has(key))) return null;
+  const changes: SkillVersionChange[] = [];
+  for (const { key, to } of entries) {
+    if (!Object.prototype.hasOwnProperty.call(previous, key)) {
+      // A new key is replayed like a version change at the next cold resume: the saved lease did not hold it, the current one does.
+      changes.push({ key, from: null, to });
+      continue;
+    }
+    const from = readNonEmptyString(previous[key]);
+    if (to && from && from !== to) changes.push({ key, from, to });
+  }
+  return changes.length > 0 ? { changes, previousSkillKeys } : null;
 }
 
 /** Selects a resumable session before workspace preparation; acquires no runtime resources. */
@@ -278,8 +296,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     ? await previousRunSkillVersionChanges(db, agent.companyId, taskSession.lastRunId, runtimeSkillEntries)
     : null;
   if (skillVersionChanges) {
-    const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
-    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, previousSkillVersions })));
+    const previousSkillVersions = Object.fromEntries(skillVersionChanges.changes
+      .filter((change): change is SkillVersionChange & { from: string } => change.from !== null)
+      .map(change => [change.key, change.from]));
+    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate,
+      previousSkillVersions, previousSkillKeys: skillVersionChanges.previousSkillKeys })));
   }
   // A Pi session saved while its Runner lifecycle keys were still hashed in the environment
   // category: the same inputs with those keys put back (PI_REATTACH_ENVIRONMENT_CONFIG_KEYS).
@@ -375,7 +396,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const taskSessionForRun = resetTaskSession ? null : taskSession;
   // Only a candidate here: runtime selection records it once the native checkpoint
   // proves the saved session itself resumed, so a new thread is never reported as kept.
-  const skillVersionsReplayed = !resetTaskSession && keptBySkillVersionReplay ? skillVersionChanges ?? [] : [];
+  const skillVersionsReplayed = !resetTaskSession && keptBySkillVersionReplay ? skillVersionChanges?.changes ?? [] : [];
   // Only a candidate, as for skills: the native layer must still prove a cold resume.
   // A freshness decision without the fork's kept list (upstream's shape) keeps nothing.
   const owedBefore = !resetTaskSession && piSession && taskSession ? readSessionNoticeOwed(taskSession.sessionParamsJson) : [];
@@ -391,7 +412,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
    * they differ does it call this, and only then are the verified omissions and the previous run's skill versions read, so a run whose
    * saved context equals its own costs no statement. It answers with what preparation already built when the fingerprints differed.
    * The native gate still accepts only a saved block that is exactly the standing block with this run's notice, and skill changes only
-   * when versions are all that changed.
+   * when versions changed or a skill was only added.
    */
   const authorizeSavedContext = async (digests: {
     saved: string | null | undefined; current: string | null | undefined;
@@ -410,9 +431,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const sourceOmissions = (storedFingerprintDiffers ? connectionNoticeReplayed.length > 0 : true) && input.config.connectionInstructionOmissions?.length
       ? await verifiedLegacyNoticeOmissions(db, { companyId: agent.companyId, omissions: input.config.connectionInstructionOmissions,
         savedRunId: digests.savedRunId }) : [];
-    const sourceSkills = (storedFingerprintDiffers ? skillVersionsReplayed.length > 0 : true)
+    const sourceSkills = ((storedFingerprintDiffers ? skillVersionsReplayed.length > 0 : true)
       && piSession && storedConfig?.version === sessionConfigMetadata.version
-      ? await previousRunSkillVersionChanges(db, agent.companyId, digests.savedRunId, runtimeSkillEntries) : null;
+      ? await previousRunSkillVersionChanges(db, agent.companyId, digests.savedRunId, runtimeSkillEntries) : null)?.changes ?? null;
     if (!storedFingerprintDiffers) return { connectionNoticeReplayed: [...sourceOmissions], skillVersionsReplayed: sourceSkills ?? [] };
     const sameOmissions = connectionNoticeReplayed.length > 0 && sourceOmissions.length === connectionNoticeReplayed.length
       && connectionNoticeReplayed.every(({ id }) => sourceOmissions.some(source => source.id === id));
