@@ -1,0 +1,308 @@
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { afterEach, beforeEach, expect, vi } from "vitest";
+import { eq, sql } from "drizzle-orm";
+import { WebSocketServer } from "ws";
+import { agentTaskSessions, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
+import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
+import { DurablePrpControlPlane, type DurablePrpCheckpoint, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { nativeSessionFailureSourceCode, REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT } from "./native-session-executor.js";
+import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
+import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
+import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../fresh-continuation-fallback.js";
+import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
+import { requestTaskRetry } from "../task-retry.js";
+import { retireSandboxRunnerPortHolders } from "./sandbox-runner-port-holders.js";
+
+type Task = Awaited<ReturnType<ReturnType<typeof piConversationFixture>>>;
+
+// A live holder with an unsettled outbox. Run both inventory and process probes on the test's own child.
+async function refuseRetirement(t: Task, runId: string) {
+  const runnerId = t.first.runnerInstanceId!;
+  const root = join(t.root, "sandbox");
+  const marker = join(root, "sessions", "prior", "runner");
+  await mkdir(marker, { recursive: true });
+  const child = spawn(process.execPath, ["-e", "process.stdin.resume()", "--", "--runner-id", runnerId]);
+  const exit = once(child, "exit");
+  try {
+    await once(child, "spawn");
+    await writeFile(join(marker, "runner-process.identity"), `${randomUUID()}\n${child.pid}\n${new Date().toISOString()}\n${runnerId}\n`);
+    await writeFile(join(marker, "runner-state.json"), JSON.stringify({ runId: t.first.id, runnerInstanceId: runnerId,
+      outbox: [{}], pendingTerminalDelivery: null }));
+    await retireSandboxRunnerPortHolders({ db: t.db, companyId: t.companyId, agentId: t.agentId, runId, runtimeRoot: root,
+      ownSessionRoot: join(root, "sessions", "next"), providerLeaseId: randomUUID(), retireInProcess: async () => false,
+      runner: { execute: async request => {
+        const result = spawnSync(request.command, request.args ?? [], { cwd: root, encoding: "utf8", timeout: request.timeoutMs });
+        return { exitCode: result.status, timedOut: !!result.error, stdout: result.stdout, stderr: result.stderr,
+          signal: result.signal, pid: result.pid, startedAt: new Date().toISOString() };
+      } } });
+  } finally {
+    child.stdin.end();
+    await exit;
+  }
+}
+
+// The earlier controller still owns the journal when ingress to the follow-up fails.
+// Use the real checkpoint codec, authentication deadline and the previous turn's actual Pi snapshot.
+async function neverAttached(t: Task) {
+  const { first, companyId, agentId, issueId, db } = t;
+  const id = randomUUID();
+  const previous = parseNativeExecutionInput(first.runnerProfileJson!.nativeExecutionInput);
+  const execution = { ...previous, binding: { ...previous.binding, runId: id,
+    executionWorkspaceId: previous.binding.executionWorkspaceId === first.id ? id : previous.binding.executionWorkspaceId } };
+  const sessionCheckpoint = rebindNativeSessionCheckpoint({ previousRun: first, currentExecution: execution, toolRefreshOnResume: true });
+  expect(sessionCheckpoint?.providerSessionId).toBe(t.checkpoint.providerSessionId);
+  const identity = { runId: first.id, runnerInstanceId: first.runnerInstanceId!, normalizedSessionId: first.nativeSessionId!,
+    environmentLeaseId: previous.binding.executionWorkspaceId!, turnId: `turn-${first.id}`, itemId: `item-${first.id}` };
+  const core = new DurablePrpControlPlane({ stateDirectory: join(t.root, "handover"), expectedRunnerVersion: "0.3.0",
+    expectedRunnerDigest: `sha256:${createHash("sha256").update("test").digest("hex")}`, identity });
+  const socket = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(socket, "listening");
+  const address = socket.address();
+  if (typeof address !== "object" || !address) throw new Error("missing ingress address");
+  const endpoint = { kind: "ssh_loopback_websocket" as const, websocketUrl: `ws://127.0.0.1:${address.port}/`,
+    secretHeaders: [] as [], generation: "test", refresh: async () => endpoint, close: async () => {} };
+  let saved: DurablePrpCheckpoint | undefined;
+  try {
+    core.setCheckpointPersistence(async value => { saved = value; });
+    core.stageRunAttachment({ ...identity, runId: id, turnId: `turn-${id}`, itemId: `item-${id}` }, { provider: execution.provider });
+    await core.flushCheckpoint();
+    const handle = connectRunnerPrpIngress({ authority: core, endpoint, startupDeadlineMs: 100 });
+    const failure = await handle.ready.then(() => null, (error: Error) => error).finally(() => handle.close());
+    expect(failure?.message).toContain("runner_ingress_auth_failed");
+    const code = nativeSessionFailureSourceCode(failure);
+    expect(code).toBe("runner_ingress_startup_failed");
+    expect(saved?.predecessor?.runId).toBe(first.id);
+    // Restore a terminal failed run at the recovery boundary, not a second provider turn.
+    await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
+      status: "failed", driverKind: first.driverKind, runnerInstanceId: first.runnerInstanceId, nativeSessionId: first.nativeSessionId,
+      sessionIdBefore: first.sessionIdAfter, contextSnapshot: { issueId, taskId: issueId }, responsibleUserId: t.owner,
+      errorCode: code, error: failure!.message, invocationSource: "assignment", nativePhase: "terminal_failure", finishedAt: new Date(),
+      runnerProfileJson: { nativeToolContractFingerprint: first.runnerProfileJson!.nativeToolContractFingerprint,
+        nativeExecutionInput: execution, inheritedProcessIdentityRunId: first.id, sessionCheckpoint } });
+    await db.insert(nativeRunFinalizations).values({ runId: id, companyId, issueId, phase: "terminal_failure", failureCode: code,
+      recoveryState: "blocked", failureDetail: { recoveryMode: "ambiguous_state", providerEventsExist: false,
+        providerSessionEstablished: true, checkpointExists: true } });
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId, issueId, runId: id }, saved!));
+    const [environment] = await db.insert(environments).values({ name: `sandbox-${id}`, driver: "sandbox" }).returning();
+    const lease = { id: randomUUID(), companyId, heartbeatRunId: id, provider: "sandbox", providerLeaseId: randomUUID() };
+    await db.insert(environmentLeases).values({ ...lease, issueId, environmentId: environment!.id, status: "released",
+      releasedAt: new Date(), cleanupStatus: "success", metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
+        { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      status: "active", cause: "native_continuation_requires_reconciliation", ownerType: "system", returnOwnerAgentId: agentId,
+      fingerprint: id, nextAction: "Waiting for recovery", evidence: { runId: id, originalFailureCode: code } });
+    return id;
+  } finally {
+    for (const client of socket.clients) client.terminate();
+    socket.close();
+    await core.stop();
+  }
+}
+
+async function next(t: Task, failedId: string, carrier: string) {
+  const { db, heartbeat, companyId, agentId, owner, issueId } = t;
+  if (carrier === "system") {
+    const decision = await ensureFreshContinuation(db, { companyId, runId: failedId, trigger: "recovery_refused",
+      now: new Date(Date.now() + 20 * 60_000) });
+    expect(decision).toMatchObject({ kind: "continued", delivery: "recorded" });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+  } else if (carrier === "run Retry") {
+    await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run",
+      failedRunId: failedId, requestedByActorType: "user", requestedByActorId: owner,
+      payload: { issueId, taskId: issueId }, contextSnapshot: { actorId: owner, responsibleUserId: owner, triggeredBy: "board" } });
+  } else if (carrier === "task Retry") {
+    const retry = await requestTaskRetry({ db, companyId, issueId, actorId: owner, actorSource: "local_implicit",
+      observedRunId: failedId, idempotencyKey: randomUUID() });
+    expect(retry.accepted, JSON.stringify(retry)).toBe(true);
+    await heartbeat.resumeTaskRetry(companyId, retry.requestId!);
+  } else {
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: owner,
+      body: "Please finish checking April." }).returning();
+    await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment!.id, source: "issue.comment",
+        wakeReason: "issue_commented", ...(carrier === "/new" ? { forceFreshSession: true } : {}) } });
+  }
+  return t.drain();
+}
+
+describeEmbeddedPostgres("a failed start never spent a turn of the saved conversation", () => {
+  const open = piConversationFixture();
+  // Use the same disposable key from the opening turn through the last checkpoint read.
+  beforeEach(() => { vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex")); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+  realProcessIt("the next chat message resumes the saved conversation after an ingress timeout", async () => {
+    const t = await open("chat");
+    const id = await neverAttached(t);
+    const runs = await next(t, id, "comment");
+    const continued = runs[2];
+    expect(continued?.contextSnapshot?.explicitUserContinuation).toMatchObject({ previousRunId: id });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(continued!.status, continued!.error ?? "continued").toBe("succeeded");
+    expect(continued!.nativeSessionId).toBe(t.first.nativeSessionId);
+  }, 60_000);
+  realProcessIt("a failed attach cannot erase a provider turn, result, or outstanding request", async () => {
+    const t = await open("chat");
+    const id = await neverAttached(t);
+    const untouched = (companyId = t.companyId) => nativeSessionUntouchedBySourceRun(t.db, { companyId, runId: id });
+    expect(await untouched()).toBe(true);
+    expect(await untouched(randomUUID())).toBe(false);
+    for (const resultJson of [{ executionRecovery: { providerWorkStarted: true } }, { firstTurnDispatchCommitted: true },
+      { nativeResult: { summary: "Recorded work" } }]) {
+      await t.db.update(heartbeatRuns).set({ resultJson }).where(eq(heartbeatRuns.id, id));
+      expect(await untouched()).toBe(false);
+    }
+    await t.db.update(heartbeatRuns).set({ resultJson: null, runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+      '{sessionCheckpoint,pendingRuntimeRequests}', '[{"kind":"user_input"}]'::jsonb)` }).where(eq(heartbeatRuns.id, id));
+    expect(await untouched()).toBe(false);
+    await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+      '{sessionCheckpoint,pendingRuntimeRequests}', '[]'::jsonb)` }).where(eq(heartbeatRuns.id, id));
+    expect(await untouched()).toBe(true);
+    for (const eventType of ["turn.submitted", "item.completed", "tool.execution.completed", "turn.completed", "run.result.proposed"]) {
+      // Roll each independent contrary fact back: one must suffice without turn.accepted.
+      const rollback = new Error("rollback probe");
+      await expect(t.db.transaction(async tx => {
+        await tx.insert(heartbeatRunEvents).values({ runId: id, companyId: t.companyId, agentId: t.agentId, seq: 1, eventType });
+        expect(await nativeSessionUntouchedBySourceRun(tx, { companyId: t.companyId, runId: id })).toBe(false);
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
+    await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+      '{sessionCheckpoint,providerSessionId}', '"different-thread"'::jsonb)` }).where(eq(heartbeatRuns.id, id));
+    expect(await untouched()).toBe(false);
+  }, 60_000);
+
+  realProcessIt("an ingress failure followed by a refused predecessor still resumes the original chat", async () => {
+    const t = await open("chat");
+    const id = await neverAttached(t);
+    t.edits.beforeResume = async execution => {
+      delete t.edits.beforeResume;
+      await refuseRetirement(t, execution.binding.runId);
+    };
+    const [, , failed] = await next(t, id, "comment");
+    expect(failed).toMatchObject({ status: "failed", errorCode: "adapter_failed", nativeSessionId: t.first.nativeSessionId,
+      resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+    const runs = await next(t, failed!.id, "system");
+    expect(runs[3]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+  }, 60_000);
+
+  realProcessIt.each(["follow-up", "task Retry"])("an authority archive failure before the turn preserves the saved conversation: %s", async start => {
+    const t = await open("chat", start === "task Retry");
+    let retrySource: string | undefined;
+    if (start === "task Retry") {
+      t.edits.beforeResume = async execution => {
+        delete t.edits.beforeResume;
+        await refuseRetirement(t, execution.binding.runId);
+      };
+      const [, prior] = await t.wake();
+      expect(prior?.resultJson).toMatchObject({ failureCause: "native_predecessor_retirement_unproven" });
+      retrySource = prior!.id;
+    }
+    t.edits.beforeResume = async execution => {
+      delete t.edits.beforeResume;
+      const runId = execution.binding.runId, workspaceId = randomUUID();
+      const location = { environmentId: randomUUID(), leaseId: randomUUID(), providerLeaseId: randomUUID(), remoteCwd: t.root };
+      await t.db.insert(executionWorkspaces).values({ id: workspaceId, companyId: t.companyId, sourceIssueId: t.issueId,
+        mode: "isolated", strategyType: "remote", name: "Previous sandbox", providerType: "remote", providerRef: t.root,
+        metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: null,
+          source: { kind: "empty" }, location, writerRunId: runId, dirty: true } } });
+      const remoteWorkspace = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId: location.leaseId,
+        providerLeaseId: location.providerLeaseId, remoteCwd: t.root, epoch: 1, state: "prepared", snapshotId: null };
+      await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ remoteWorkspace })}::jsonb` })
+        .where(eq(heartbeatRuns.id, runId));
+      const archive = join(t.root, "empty", "archive");
+      const moved = spawnSync("sh", ["-c", REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT, "paperclip-runner-authority-archive",
+        join(t.root, "empty", "runner-state.json"), archive, join(archive, "runner-state.json")]);
+      if (moved.status !== 0) throw new Error("native_session_recovery_failed: runner_remote_authority_archive_failed");
+    };
+    const failed = (retrySource ? await next(t, retrySource, start) : await t.wake()).at(-1);
+    if (retrySource) expect(failed?.contextSnapshot?.taskRetryRequestId).toBeTruthy();
+    expect(failed, failed?.error ?? "archive").toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: t.first.nativeSessionId });
+    expect(failed!.error).toContain("runner_remote_authority_archive_failed");
+    const [owner] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed!.id));
+    expect(owner).toMatchObject({ attempt: 1, resultId: null, failureDetail: { providerEventsExist: false } });
+    expect(await t.opens()).toEqual(["thread/start:-"]);
+    const runs = await next(t, failed!.id, "system");
+    expect(runs.at(-1)?.contextSnapshot?.wakeReason).toBe("issue_recovery_action_restored");
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(runs.at(-1)!.status).toBe("succeeded");
+    expect(owner!.failureDetail?.beforeFirstTurn).toBe(true);
+  }, 60_000);
+  realProcessIt.each(["resume", "reset during setup"])("a failed Runner bootstrap before native selection: %s", async mode => {
+    const t = await open("chat", true);
+    t.edits.beforeDispatch = async () => {
+      delete t.edits.beforeDispatch;
+      if (mode !== "resume") t.edits.duringSetup = async () => {
+        delete t.edits.duringSetup;
+        await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+      };
+      throw new Error("Workspace preparation failed before selection");
+    };
+    const [, failed, continuation] = await t.wake();
+    expect(failed).toMatchObject({ status: "failed", runtimeMode: "legacy", runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    const source = { companyId: t.companyId, runId: failed!.id };
+    for (const change of [
+      { resultJson: sql`${heartbeatRuns.resultJson} #- '{executionRecovery,providerWorkStarted}'` },
+      { runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{adapterDispatch,adapterType}', '"process"'::jsonb)` },
+    ]) {
+      const rollback = new Error("rollback probe");
+      await expect(t.db.transaction(async tx => {
+        await tx.update(heartbeatRuns).set(change).where(eq(heartbeatRuns.id, source.runId));
+        expect(await nativeSessionUntouchedBySourceRun(tx, source)).toBe(false);
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
+    expect(continuation?.retryOfRunId).toBe(source.runId);
+    expect(await t.opens()).toEqual(mode === "resume" ? ["thread/start:-", t.resume] : ["thread/start:-"]);
+    expect(continuation).toMatchObject({ status: mode === "resume" ? "succeeded" : "failed", nativeSessionId: t.first.nativeSessionId });
+    expect(await readFile(t.turns, "utf8")).toBe(mode === "resume" ? "turn\nturn\n" : "turn\n");
+  }, 60_000);
+  realProcessIt.each(["duringSetup", "afterResume"] as const)("Reset Sessions wins before the retry's first turn: %s", async phase => {
+    const t = await open("chat");
+    const id = await neverAttached(t);
+    t.edits[phase] = async () => {
+      delete t.edits[phase];
+      expect((await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }))?.clearedTaskSessions).toBe(1);
+    };
+    const runs = await next(t, id, "comment");
+    expect(await readFile(t.turns, "utf8")).toBe("turn\n");
+    expect(runs[2]?.errorCode).toBe("native_checkpoint_resume_refused");
+    expect(await t.opens()).toEqual(phase === "duringSetup" ? ["thread/start:-"] : ["thread/start:-", t.resume]);
+    expect(await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId))).toHaveLength(0);
+  }, 60_000);
+  realProcessIt.each(["system", "task Retry", "changed workspace", "run Retry", "comment", "/new"])("unsettled predecessor, then %s", async carrier => {
+    const t = await open("chat", carrier === "task Retry");
+    t.edits.beforeResume = async execution => {
+      delete t.edits.beforeResume;
+      await refuseRetirement(t, execution.binding.runId);
+    };
+    const [, failed] = await t.wake();
+    expect(failed, failed?.error ?? "retirement").toMatchObject({ status: "failed", errorCode: "adapter_failed",
+      resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+    expect(failed!.error).toContain("runner_port_holder_owner_not_settled");
+    expect(await t.opens()).toEqual(["thread/start:-"]);
+    const runs = await next(t, failed!.id, carrier === "changed workspace" ? "task Retry" : carrier);
+    const continued = runs[2];
+    expect(runs).toHaveLength(3);
+    if (carrier === "changed workspace") {
+      expect(await t.opens()).toEqual(["thread/start:-"]);
+      expect(continued!.errorCode).toBe("native_checkpoint_resume_refused");
+      const [saved] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId));
+      expect(saved?.sessionParamsJson?.sessionId).toBe(t.first.nativeSessionId);
+      return;
+    }
+    expect(await t.opens()).toEqual(["thread/start:-", carrier === "/new" ? "thread/start:-" : t.resume]);
+    expect(continued!.status, continued!.error ?? "reply").toBe("succeeded");
+    if (carrier !== "/new") expect(continued!.nativeSessionId).toBe(t.first.nativeSessionId);
+    expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
+  }, 60_000);
+});
