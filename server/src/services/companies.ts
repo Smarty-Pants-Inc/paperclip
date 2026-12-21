@@ -157,7 +157,6 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     defaultResponsibleUserId: companies.defaultResponsibleUserId,
     defaultDecisionOwnerUserId: companies.defaultDecisionOwnerUserId,
     budgetOwnerUserId: companies.budgetOwnerUserId,
-    serviceAccountUserIds: companies.serviceAccountUserIds,
     requireBoardApprovalForNewAgents: companies.requireBoardApprovalForNewAgents,
     instructionsPrefix: companies.instructionsPrefix,
     interactionResolverGovernance: companies.interactionResolverGovernance,
@@ -192,11 +191,13 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     };
   }
 
-  function getCompanyQuery(database: Pick<Db, "select">) {
+  /** The directory reads (`list`, `listByIds`) leave out the service accounts: that list is read only where one company is bound. */
+  function getCompanyQuery(database: Pick<Db, "select">, withServiceAccounts = false) {
     const { start, end } = currentUtcMonthWindow();
     return database
       .select({
         ...companySelection,
+        ...(withServiceAccounts ? { serviceAccountUserIds: companies.serviceAccountUserIds } : {}),
         spentMonthlyCents: sql<number>`(
           select coalesce(sum(${costEvents.costCents}), 0)::double precision
           from ${costEvents}
@@ -307,7 +308,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       // as HTTP 500 from GET /api/companies/:companyId. Treat them as
       // not-found so the route returns 404.
       if (!UUID_RE.test(id)) return null;
-      const row = await getCompanyQuery(db)
+      const row = await getCompanyQuery(db, true)
         .where(eq(companies.id, id))
         .then((rows) => rows[0] ?? null);
       if (!row) return null;
@@ -318,7 +319,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       const created = await createCompanyWithUniquePrefix(data);
       await environmentsSvc.ensureLocalEnvironment(created.id);
       await builtInAgents.autoProvisionBundledAgents(created.id);
-      const row = await getCompanyQuery(db)
+      const row = await getCompanyQuery(db, true)
         .where(eq(companies.id, created.id))
         .then((rows) => rows[0] ?? null);
       if (!row) throw notFound("Company not found after creation");
@@ -459,7 +460,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             scopeType: "company", scopeId: id, amount: data.budgetMonthlyCents, isActive: data.budgetMonthlyCents > 0, windowKind: "calendar_month_utc",
           }, actor.actorType === "user" ? actor.actorId : null);
         }
-        const row = await getCompanyQuery(tx)
+        const row = await getCompanyQuery(tx, true)
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
@@ -536,7 +537,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         const cascade = wasAlreadyArchived ? null : await archiveCompanyInTransaction(tx, id);
         if (!wasAlreadyArchived) await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, id, "archived");
 
-        const row = await getCompanyQuery(tx)
+        const row = await getCompanyQuery(tx, true)
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!row) return null;

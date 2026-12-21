@@ -103,6 +103,23 @@ describe("cards and the company's service accounts", () => {
     expect(await f.audience(f.member, mine)).toMatchObject({ userId: f.member, reason: "instigator" });
   });
 
+  it("keeps another company's service accounts out of the directory and out of every read of it", async () => {
+    const f = await fixture();
+    const other = await seedCompanyWithBoardAccess(pg.db, "Other company");
+    const marker = `marker-${randomUUID()}`;
+    await pg.db.update(companies).set({ serviceAccountUserIds: [marker] }).where(eq(companies.id, other.companyId));
+    await f.nameServiceAccounts([f.setup]).expect(200);
+    for (const path of ["/api/companies", "/api/companies?scope=accessible"]) {
+      const directory = await f.api(f.member).get(path).expect(200);
+      expect(directory.body.map((row: { id: string }) => row.id)).toEqual([f.companyId]);
+      expect(directory.body[0]).not.toHaveProperty("serviceAccountUserIds");
+      expect(JSON.stringify(directory.body)).not.toContain(marker);
+    }
+    await f.api(f.owner).get(`/api/companies/${other.companyId}`).expect(403);
+    const own = await f.api(f.owner).get(`/api/companies/${f.companyId}`).expect(200);
+    expect(own.body.serviceAccountUserIds).toEqual([f.setup]);
+  });
+
   it("lets only an owner or admin name accounts, and only active user members", async () => {
     const f = await fixture();
     await f.nameServiceAccounts([f.setup], f.member).expect(403);

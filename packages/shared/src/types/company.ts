@@ -50,9 +50,10 @@ export interface Company {
    * Member user accounts that are not people, such as the account an automation
    * files tasks through. Card routing never sends a card to one of these through
    * the creator, responsible-member or decision-owner steps. Explicit addressees
-   * are unchanged. Empty by default.
+   * are unchanged. Empty by default. Present when one company is read (detail,
+   * create, update); the directory list leaves it out.
    */
-  serviceAccountUserIds: string[];
+  serviceAccountUserIds?: string[];
   requireBoardApprovalForNewAgents: boolean;
   /**
    * Board-owned text that Paperclip puts first in each new agent's entry
