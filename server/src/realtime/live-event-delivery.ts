@@ -19,6 +19,80 @@ export function sharedDeliveryRead<T>(reads: LiveDeliveryReads | undefined, key:
   pending.catch(() => { if (reads.get(key) === pending) reads.delete(key); });
   return pending;
 }
+// Fork: one shared access check, decoration and serialization per live event and access class.
+export type LiveDeliveryEncoded = { encoded: string; bytes: number };
+export type LiveDeliveryShared = {
+  prepare(
+    source: LiveEvent,
+    accessKey: string,
+    run: () => Promise<LiveDeliveryEncoded | null>,
+  ): { owner: boolean; pending: Promise<LiveDeliveryEncoded | null> };
+};
+const MAX_SHARED_ENCODINGS = 8;
+const sharedEncodings = new WeakMap<object, Array<{ value: unknown; encoded: string; bytes: number }>>();
+const sourceByteSizes = new WeakMap<object, number>();
+// JSON.stringify output depends on key order and JSON value rules. Keep the comparator
+// conservative: when in doubt, serialize again rather than share a different byte string.
+function sameJsonValue(a: unknown, b: unknown, depth = 0): boolean {
+  if (a === b) return true;
+  if (typeof a !== typeof b) return false;
+  if (a === null || b === null || typeof a !== "object") {
+    return typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b);
+  }
+  if (depth > 64) return false;
+  const aArray = Array.isArray(a), bArray = Array.isArray(b);
+  if (aArray !== bArray) return false;
+  if (aArray) {
+    const aList = a as unknown[], bList = b as unknown[];
+    if (aList.length !== bList.length) return false;
+    for (let index = 0; index < aList.length; index++) {
+      const aOwn = Object.hasOwn(aList, index), bOwn = Object.hasOwn(bList, index);
+      if (aOwn !== bOwn) return false;
+      if (aOwn && !sameJsonValue(aList[index], bList[index], depth + 1)) return false;
+    }
+    return true;
+  }
+  const aProto = Object.getPrototypeOf(a), bProto = Object.getPrototypeOf(b);
+  if ((aProto !== Object.prototype && aProto !== null) || (bProto !== Object.prototype && bProto !== null)) return false;
+  if (typeof (a as { toJSON?: unknown }).toJSON === "function" || typeof (b as { toJSON?: unknown }).toJSON === "function") return false;
+  const aKeys = Object.keys(a as object), bKeys = Object.keys(b as object);
+  if (aKeys.length !== bKeys.length) return false;
+  for (let index = 0; index < aKeys.length; index++) {
+    const key = aKeys[index]!;
+    if (key !== bKeys[index]) return false;
+    const av = (a as Record<string, unknown>)[key];
+    const bv = (b as Record<string, unknown>)[key];
+    if (typeof av === "undefined" || typeof bv === "undefined") {
+      if (av !== bv) return false;
+      continue;
+    }
+    if (!sameJsonValue(av, bv, depth + 1)) return false;
+  }
+  return true;
+}
+function encodeSharedEvent(source: LiveEvent, decorated: LiveEvent): LiveDeliveryEncoded {
+  const candidates = sharedEncodings.get(source);
+  if (candidates) {
+    for (const candidate of candidates) {
+      if (sameJsonValue(candidate.value, decorated)) return { encoded: candidate.encoded, bytes: candidate.bytes };
+    }
+  }
+  const encoded = JSON.stringify(decorated);
+  const output = { encoded, bytes: Buffer.byteLength(encoded) };
+  if (candidates) {
+    if (candidates.length < MAX_SHARED_ENCODINGS) candidates.push({ value: decorated, ...output });
+  } else {
+    sharedEncodings.set(source, [{ value: decorated, ...output }]);
+  }
+  return output;
+}
+function sourceEventBytes(event: LiveEvent) {
+  const cached = sourceByteSizes.get(event);
+  if (cached !== undefined) return cached;
+  const bytes = Buffer.byteLength(JSON.stringify(event));
+  sourceByteSizes.set(event, bytes);
+  return bytes;
+}
 // Per-run streams: sent only to clients that asked for the run. Tool progress
 // follows its run's transcript, since only an open transcript shows it.
 const transcript = (event: LiveEvent) => event.type === "heartbeat.run.event" || event.type === "heartbeat.run.log"
@@ -34,8 +108,12 @@ interface Socket {
 export function createLiveEventDelivery(input: {
   socket: Socket;
   companyId?: string;
+  // Fork: one shared access check, decoration and serialization per live event and access class.
+  accessKey?: string;
+  shared?: LiveDeliveryShared;
   authorize(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null>;
-  decorate(event: LiveEvent): Promise<LiveEvent>;
+  // Fork: one shared access check, decoration and serialization per live event and access class.
+  decorate(event: LiveEvent, source?: LiveEvent): Promise<LiveEvent>;
   onError(error: unknown): void;
 }) {
   const { socket } = input;
@@ -127,6 +205,14 @@ export function createLiveEventDelivery(input: {
     return { ...event, type: "heartbeat.run.activity", payload: { runId: id, agentId: event.payload.agentId,
       lastOutputAt: event.createdAt } };
   }
+  // Fork: one shared access check, decoration and serialization per live event and access class.
+  async function renderEvent(source: LiveEvent, reads: LiveDeliveryReads): Promise<LiveDeliveryEncoded | null> {
+    const visible = await input.authorize(source, reads);
+    if (!visible) return null;
+    const decorated = transcript(visible) || visible.type === "heartbeat.run.activity"
+      ? visible : await input.decorate(visible, source);
+    return encodeSharedEvent(source, decorated);
+  }
   async function drain() {
     if (draining) return;
     draining = true;
@@ -138,13 +224,26 @@ export function createLiveEventDelivery(input: {
           if (item.epoch !== epoch || !wants(item.event)) continue;
           pendingReadTimer = setTimeout(closeBacklog, CONGESTION_DEADLINE_MS);
           pendingReadTimer.unref?.();
-          const visible = await input.authorize(item.event, readsFor(item.seq));
-          if (!visible || item.epoch !== epoch || !wants(item.event) || !isOpen()) continue;
-          const decorated = transcript(visible) || visible.type === "heartbeat.run.activity"
-            ? visible : await input.decorate(visible);
-          if (item.epoch !== epoch || !wants(item.event) || !isOpen()) continue;
-          const encoded = JSON.stringify(decorated);
-          const bytes = Buffer.byteLength(encoded);
+          // Fork: one shared access check, decoration and serialization per live event and access class.
+          let prepared: LiveDeliveryEncoded | null;
+          if (input.shared && input.accessKey !== undefined) {
+            const joined = input.shared.prepare(item.event, input.accessKey, () => renderEvent(item.event, readsFor(item.seq)));
+            try {
+              prepared = await joined.pending;
+            } catch (error) {
+              if (joined.owner) throw error;
+              prepared = await renderEvent(item.event, readsFor(item.seq));
+            }
+            if (!prepared || item.epoch !== epoch || !wants(item.event) || !isOpen()) continue;
+          } else {
+            const visible = await input.authorize(item.event, readsFor(item.seq));
+            if (!visible || item.epoch !== epoch || !wants(item.event) || !isOpen()) continue;
+            const decorated = transcript(visible) || visible.type === "heartbeat.run.activity"
+              ? visible : await input.decorate(visible, item.event);
+            if (item.epoch !== epoch || !wants(item.event) || !isOpen()) continue;
+            prepared = encodeSharedEvent(item.event, decorated);
+          }
+          const { encoded, bytes } = prepared;
           if (bytes > LIVE_DELIVERY_MAX_BYTES || retainedBytes - item.bytes + bytes + (socket.bufferedAmount ?? 0) > LIVE_DELIVERY_MAX_BYTES) {
             overflow(); continue;
           }
@@ -204,7 +303,8 @@ export function createLiveEventDelivery(input: {
       if (needsResync) return;
       const event = project(source);
       if (!event) return;
-      const bytes = Buffer.byteLength(JSON.stringify(event));
+      // Fork: one shared access check, decoration and serialization per live event and access class.
+      const bytes = sourceEventBytes(event);
       if (!room(bytes)) { overflow(); return; }
       queued.push({ event, bytes, epoch, seq: ++enqueuedSeq }); retainedBytes += bytes; retainedItems += 1;
       void drain();
