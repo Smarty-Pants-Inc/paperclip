@@ -1,9 +1,11 @@
 import { and, count, eq, gt, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { activityLog, agentWakeupRequests, companyMemberships, heartbeatRuns, principalPermissionGrants } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, heartbeatRuns } from "@paperclipai/db";
 import { HttpError } from "../errors.js";
+import { agentPermissionGrantActor } from "./agent-grant-actor.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+// Fork: an agent granted approvals:decide by a person decides approvals as that person (agentPermissionGrantActor), never its own request.
 
 /** Retries one granted agent may request on one task in a rolling day. */
 export const AGENT_TASK_RETRY_DAILY_CAP = 3;
@@ -11,32 +13,10 @@ export const AGENT_TASK_RETRY_ACTION = "issue.retry_requested_by_agent";
 
 /**
  * The board actor an agent presses Retry as: the active member whose
- * tasks:retry grant names this agent. Only a grant a board user saved counts;
- * a grant row written by an agent has no granting user. A grant saved with a
- * scope does not count, since the Retry runs with the person's full task
- * access and could reach outside that scope. The actor covers only
- * the agent's company, so every Retry gate the person meets applies unchanged.
+ * tasks:retry grant names this agent, with the person's full task access.
  */
 export async function agentTaskRetryActor(db: Db, agent: { companyId: string; agentId: string; runId?: string }) {
-  const [grantor] = await db.select({ userId: companyMemberships.principalId, membershipRole: companyMemberships.membershipRole })
-    .from(principalPermissionGrants)
-    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, principalPermissionGrants.companyId),
-      eq(companyMemberships.principalType, "user"),
-      eq(companyMemberships.principalId, principalPermissionGrants.grantedByUserId),
-      eq(companyMemberships.status, "active")))
-    .where(and(
-      eq(principalPermissionGrants.companyId, agent.companyId),
-      eq(principalPermissionGrants.principalType, "agent"),
-      eq(principalPermissionGrants.principalId, agent.agentId),
-      eq(principalPermissionGrants.permissionKey, "tasks:retry"),
-      sql`coalesce(${principalPermissionGrants.scope}, '{}'::jsonb) = '{}'::jsonb`))
-    .limit(1);
-  if (!grantor) return null;
-  return {
-    type: "board", userId: grantor.userId, companyIds: [agent.companyId], isInstanceAdmin: false,
-    memberships: [{ companyId: agent.companyId, membershipRole: grantor.membershipRole, status: "active" }],
-    source: "board_key", runId: agent.runId,
-  } satisfies Express.Request["actor"];
+  return agentPermissionGrantActor(db, agent, "tasks:retry");
 }
 
 /** Whether the run id the agent sent names one of its own runs in its company. */

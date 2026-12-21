@@ -21,6 +21,7 @@ import {
   type CreateChannelInput,
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound } from "../errors.js";
+import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import {
   logActivity,
   type ActivityPublication,
@@ -673,7 +674,7 @@ export async function ensureChannel(
           await addChannelCreatorMembership(dbOrTx, companyId, childId, actor);
         }
       }
-      await dbOrTx
+      const restricted = await dbOrTx
         .update(issues)
         .set({
           visibility: "private",
@@ -686,7 +687,8 @@ export async function ensureChannel(
             inArray(issues.channelId, affectedChannelIds),
             ne(issues.visibility, "private"),
           ),
-        );
+        ).returning({ id: issues.id });
+      await recordTaskContentWithdrawn(dbOrTx, { companyId, issueIds: restricted.map(row => row.id) });
     }
     if (updated && opts.publications) {
       await logActivity(
