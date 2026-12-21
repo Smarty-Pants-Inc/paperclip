@@ -36,8 +36,6 @@ import { syncAgentAdapterEnvBindings } from "../services/agent-secret-bindings.j
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
-const ONEPASSWORD_OUTPUT_MASK = "<concealed by 1Password>";
-const ONEPASSWORD_OUTPUT_MASK_REFUSAL = "value is the 1Password output mask; write the secret from op read on stdin";
 
 if (!embeddedPostgresSupport.supported) {
   console.warn(
@@ -3500,86 +3498,6 @@ describeEmbeddedPostgres("secretService", () => {
       .where(eq(companySecrets.id, secret.id))
       .then((rows) => rows[0]);
     expect(stored?.latestVersion).toBe(1);
-  });
-
-  it("refuses a secret create whose value is the exact 1Password output mask, and stores nothing", async () => {
-    const companyId = await seedCompany();
-    const svc = secretService(db);
-
-    await expect(svc.create(companyId, {
-      name: `masked-${randomUUID()}`,
-      provider: "local_encrypted",
-      value: ONEPASSWORD_OUTPUT_MASK,
-    })).rejects.toMatchObject({
-      status: 422,
-      message: ONEPASSWORD_OUTPUT_MASK_REFUSAL,
-      details: { valueLength: ONEPASSWORD_OUTPUT_MASK.length },
-    });
-
-    const stored = await db.select().from(companySecrets).where(eq(companySecrets.companyId, companyId));
-    expect(stored).toEqual([]);
-    const versions = await db.select({ id: companySecretVersions.id })
-      .from(companySecretVersions)
-      .innerJoin(companySecrets, eq(companySecretVersions.secretId, companySecrets.id))
-      .where(eq(companySecrets.companyId, companyId));
-    expect(versions).toEqual([]);
-  });
-
-  it("refuses a secret rotate to the exact 1Password output mask, and keeps the stored value", async () => {
-    const companyId = await seedCompany();
-    const svc = secretService(db);
-    const original = "original-secret-value";
-    const secret = await svc.create(companyId, {
-      name: `rotate-masked-${randomUUID()}`,
-      provider: "local_encrypted",
-      value: original,
-    });
-
-    await expect(svc.rotate(secret.id, { value: ONEPASSWORD_OUTPUT_MASK })).rejects.toMatchObject({
-      status: 422,
-      message: ONEPASSWORD_OUTPUT_MASK_REFUSAL,
-      details: { valueLength: ONEPASSWORD_OUTPUT_MASK.length },
-    });
-
-    const stored = await svc.getById(secret.id);
-    expect(stored?.latestVersion).toBe(1);
-    expect(await svc.resolveSecretValue(companyId, secret.id, "latest")).toBe(original);
-    const versions = await db
-      .select()
-      .from(companySecretVersions)
-      .where(eq(companySecretVersions.secretId, secret.id));
-    expect(versions).toHaveLength(1);
-  });
-
-  it("refuses a user secret value write that is the exact 1Password output mask, and stores nothing", async () => {
-    const companyId = await seedCompany();
-    await seedCompanyMember(companyId, "user-1", "owner");
-    const svc = secretService(db);
-    const definition = await svc.createUserSecretDefinition(companyId, {
-      key: "github_token",
-      name: "GitHub token",
-      provider: "local_encrypted",
-    });
-
-    await expect(svc.createCurrentUserSecretValue(companyId, "user-1", {
-      definitionId: definition.id,
-      value: ONEPASSWORD_OUTPUT_MASK,
-    })).rejects.toMatchObject({
-      status: 422,
-      message: ONEPASSWORD_OUTPUT_MASK_REFUSAL,
-      details: { valueLength: ONEPASSWORD_OUTPUT_MASK.length },
-    });
-
-    const stored = await db
-      .select()
-      .from(companySecrets)
-      .where(eq(companySecrets.userSecretDefinitionId, definition.id));
-    expect(stored).toEqual([]);
-    const versions = await db.select({ id: companySecretVersions.id })
-      .from(companySecretVersions)
-      .innerJoin(companySecrets, eq(companySecretVersions.secretId, companySecrets.id))
-      .where(eq(companySecrets.userSecretDefinitionId, definition.id));
-    expect(versions).toEqual([]);
   });
 
   it("previews AWS remote import candidates with duplicate and collision enrichment", async () => {

@@ -6496,6 +6496,8 @@ function createSecretService(db: Db | DbTransaction) {
 
     remove: removeSecretInternal,
 
+    assertNotOnePasswordOutputMask,
+
     assertAdapterConfigPersistable,
 
     normalizeAdapterConfigForPersistence: async (
