@@ -143,6 +143,7 @@ import {
 } from "../lib/issue-chat-bootstrap";
 import { hasFreshIssueChatFirstFrame, ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { recordTaskOpen } from "../lib/persisted-query-cache";
+import { hasUnverifiedSession } from "../lib/cached-session";
 import {
   heartbeatsApi,
   type ActiveRunForIssue,
@@ -1554,6 +1555,8 @@ type IssueDetailChatTabProps = {
   composerPause?: TaskComposerPause | null;
   composerPausePending?: boolean;
   composerAvailability?: { available: boolean; reason?: string };
+  composerAvailabilityPending?: boolean;
+  composerVerified?: boolean;
   composerDisabledReason: string | null;
   composerHint: string | null;
   queuedCommentReason: "hold" | "active_run" | "other";
@@ -1718,6 +1721,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   composerPause,
   composerPausePending = false,
   composerAvailability,
+  composerAvailabilityPending = false,
+  composerVerified = true,
   composerDisabledReason,
   composerHint,
   queuedCommentReason,
@@ -1769,13 +1774,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const { entry: viewedPrimaryConversation } = useReadOnlyPrimaryConversation(chatViewer === "other"
     ? { id: issueId, companyId, conversationAgentId: conversationMode ? issueAssigneeAgentId : null, conversationUserId } : null,
   currentUserId);
-  const conversationReadOnlyNotice = chatViewer === "checking"
-    ? "Checking access to this chat…"
-    : chatViewer === "other"
-      ? viewedPrimaryConversation
-        ? `${ownerLabel(viewedPrimaryConversation.userName)}. You can read, not write.`
-        : `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
-      : null;
+  const conversationReadOnlyNotice = chatViewer === "other"
+    ? viewedPrimaryConversation
+      ? `${ownerLabel(viewedPrimaryConversation.userName)}. You can read, not write.`
+      : `${userLabelMap?.get(conversationUserId!) ?? "Another member"}’s chat. Ask your own Smarty to message them.`
+    : null;
   const welcome = useContext(OnboardingWelcomeContext);
   const welcomeChoice = welcome ? interactions.find(isOnboardingWelcomeChoice) : undefined;
   const firstUserComment = welcome ? comments.find(comment =>
@@ -1809,6 +1812,20 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         <Eye className="size-3.5 shrink-0" aria-hidden />{conversationReadOnlyNotice}
       </p>
     : null;
+  // Draw the composer at once but keep it inert until both access answers and
+  // the verified session are known; only a definite refusal hides it.
+  const composerAccessPending = chatViewer === "checking" || !composerVerified || composerAvailabilityPending;
+  const composerBlocked = chatViewer === "other"
+    || (!composerAvailabilityPending && composerAvailability !== undefined && composerAvailability.available !== true);
+  const showComposer = !composerBlocked;
+  const composerPendingReason = composerAccessPending ? "Checking access to this chat…" : null;
+  const composerReason = readOnlyLine
+    ? null
+    : conversationReadOnlyNotice
+      ?? composerPendingReason
+      ?? composerAvailability?.reason
+      ?? composerDisabledReason
+      ?? (composerPausePending ? "Checking whether this task is paused…" : null);
   const designSandbox = useDesignSandbox();
   const queryClient = useQueryClient();
   const issueQueryRef = queryIssueId ?? issueId;
@@ -3424,9 +3441,10 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             suggestedAssigneeValue={suggestedAssigneeValue}
             mentions={mentions}
             composerPause={composerPause}
-            composerInactive={composerPausePending}
-            showComposer={!conversationReadOnlyNotice && (!composerAvailability || composerAvailability.available === true)}
-            composerDisabledReason={readOnlyLine ? null : conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? (composerPausePending ? "Checking whether this task is paused…" : null)}
+            composerInactive={composerPausePending || composerAccessPending}
+            showComposer={showComposer}
+            composerDisabledReason={composerReason}
+            composerDraftReady={composerVerified}
             composerHint={composerHint}
             onVote={viewedPrimaryConversation ? undefined : onVote}
             onAdd={onAdd}
@@ -4747,6 +4765,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     enabled: !!selectedCompanyId,
   });
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? conversation?.userId ?? null;
+  // A restored session is not proof of who is at the browser: wait for the
+  // live account check before releasing saved chat content or drafts.
+  const sessionVerified = Boolean(sessionResolved && currentUserId && !hasUnverifiedSession(queryClient));
   const canTrackRecents =
     (streamlinedUiEnabled || coordinatorWorkspaceEnabled)
     && sessionResolved
@@ -5188,6 +5209,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       return (await Promise.all(paths.map(path => api.get<{ available: boolean; reason?: string }>(path, { cache: "no-store" })))).find(answer => answer.available !== true) ?? { available: true };
     },
   });
+  const composerAvailabilityFailed = Boolean(availability.isError || availability.failureCount || (!availability.data && availability.errorUpdateCount));
+  const composerAvailabilityPending = Boolean(issue?.conversationAgentId) && !availability.data && !composerAvailabilityFailed;
   const dockablePluginPanelIds = useMemo(
     () => new Set(pluginPanels.map((panel) => taskPluginPanelId(panel))),
     [pluginPanels],
@@ -10462,6 +10485,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   conversationMode={!!issue.conversationAgentId}
                   conversationUserId={issue.conversationUserId ?? null}
                   chatViewer={chatViewer}
+                  composerVerified={sessionVerified}
                   secondaryQueriesReady={isConversationMode ? secondaryQueriesReady : true}
                   onboardingAnalyticsUserId={conversation && session && (session.browserAnalytics || productAnalyticsActive) && issue.originKind === "onboarding_chat"
                     && issue.conversationUserId === session.session.userId ? session.session.userId : undefined}
@@ -10478,7 +10502,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     } : undefined,
                     resumeHref: !activePauseHold.isRoot ? createIssueDetailPath(activePauseHoldRoot?.identifier ?? activePauseHold.rootIssueId) : undefined,
                   } : null}
-                  composerAvailability={!issue.conversationAgentId ? undefined : (availability.isError || availability.failureCount || (!availability.data && availability.errorUpdateCount)) ? { available: false, reason: "Couldn’t check whether you can send messages here. Refresh to try again." } : availability.data ?? { available: false }}
+                  composerAvailability={!issue.conversationAgentId ? undefined : composerAvailabilityFailed ? { available: false, reason: "Couldn’t check whether you can send messages here. Refresh to try again." } : availability.data}
+                  composerAvailabilityPending={!issue.conversationAgentId ? false : composerAvailabilityPending}
                   composerDisabledReason={
                     issue.conversationAgentId && !instanceExperimentalSettings?.enableAgentChat
                       ? "Agent Chat is disabled in Experimental settings."

@@ -802,6 +802,8 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   composerInactive?: boolean; // the dock is drawn but inert until the task's pause state is known
+  /** The saved account is verified, so the composer may restore drafts, attachments and saved identity. */
+  composerDraftReady?: boolean;
   /** Existing host controls only; explicit server remedies still own visibility. */
   refusalRemedyControls?: ExecutionRefusalRemedyControls;
   onFailureNoticeChange?: (runId: string | null) => void;
@@ -992,6 +994,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useSecondTick(connectionStatus === "online" && historyRecoveryGrace);
   const { enabled: streamlinedPreference } = useStreamlinedUiEnabled();
   const streamlinedUiEnabled = coordinatorEnabled || streamlinedPreference;
+  const composerDraftReady = props.composerDraftReady !== false;
   const {
     initialHistoryPending = false,
     preferImmediateReveal = false,
@@ -6684,12 +6687,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [hasBacklog, queuedMessagesActivatedKey, queuedMessagesScopeKey]);
   const mountQueuedMessages =
     showComposer &&
+    composerDraftReady &&
     !composerPause &&
     (hasBacklog || queuedMessagesActivatedKey === queuedMessagesScopeKey);
 
   const QueuedMessagesComponent = resolvedTaskChatQueuedMessages ?? LazyTaskChatQueuedMessages;
 
-  const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
+  const noticeInDock = uiRefresh && showComposer && composerDraftReady && !composerPause && !!composerTakeover;
   const assigneeNotice = assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
     <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2",
       !noticeInDock && "md:mb-[calc(var(--task-composer-dock-height)+var(--task-chat-status-space))]", ANALYTICS_MASK_CLASS)}>
@@ -6983,9 +6987,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
               <TaskChatComposerDock mobile={isMobile} streamlined={streamlinedUiEnabled} concealed={!historyRevealed} inactive={props.composerInactive}>
                 {prepareInitialContent ? (
                   <>
-                    {composerAccessory}
-                    {dismissError ? <p role="alert" className="text-sm text-destructive">{dismissError}</p> : null}
-                    {tailTurnStatus ? (
+                    {composerDraftReady ? composerAccessory : null}
+                    {composerDraftReady && dismissError ? <p role="alert" className="text-sm text-destructive">{dismissError}</p> : null}
+                    {composerDraftReady && tailTurnStatus ? (
                       <TaskChatTurnStatusIsland
                         key={tailRunId ?? "turn-status"}
                         model={tailTurnStatus}
@@ -6993,14 +6997,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         compact={composerTakeover != null || pendingRuntimeRequest != null}
                       />
                     ) : null}
-                    <RunnerGoalWidget control={runnerGoal} />
+                    {composerDraftReady ? <RunnerGoalWidget control={runnerGoal} /> : null}
                     <div
                       className="relative isolate flex flex-col"
                       data-testid="task-chat-composer-stack"
                     >
                       {noticeInDock && assigneeNotice}
                       {/* The reply's live state leads the stack, so the queued strip stays fused to the composer below it. */}
-                      {statusLine}
+                      {composerDraftReady ? statusLine : null}
                       <Suspense fallback={null}>
                         {mountQueuedMessages ? <QueuedMessagesComponent
                           attachments={attachments}
@@ -7103,9 +7107,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           stopScope={stopScope}
                           workMode={issueWorkMode}
                           onWorkModeChange={onWorkModeChange}
-                          disabled={Boolean(runtimeComposerDisabledReason)}
+                          disabled={Boolean(runtimeComposerDisabledReason) || !composerDraftReady}
                           disabledReason={runtimeComposerDisabledReason}
                           resendHeld={props.composerInactive}
+                          draftReady={composerDraftReady}
                           onAttachImage={onAttachImage}
                           onImageUpload={imageUploadHandler}
                           mentions={mentions}
