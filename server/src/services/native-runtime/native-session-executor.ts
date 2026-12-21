@@ -20829,10 +20829,43 @@ export function remoteProviderPackSeal(target: Extract<AdapterExecutionTarget, {
   return { targetKey: `${target.transport}:${target.environmentId}:${lease}` };
 }
 
-/** The normal remote pack installer, without run/session/DB authority. Both
- * native execution and environment Test use the same admitted manifest and
- * complete archive/directory verification before a provider is invoked. */
-export async function prepareRemoteProviderPackOnTarget(input: {
+/** A Pi pack's runtime builds Pi's system prompt from its own installed
+ * directory, so its docs paths are only stable across boxes when the installed
+ * pack path is stable too. Keep uploaded Pi packs at a fixed in-box path keyed
+ * by the manifest digest; different packs never share a directory and a fresh
+ * box recreates the same path. `/opt` is root-owned on non-root sandbox images,
+ * while `/var/tmp` is writable and persists across turns on every Linux box. */
+const FIXED_PI_PROVIDER_PACK_ROOT = "/var/tmp/paperclip/pi-pack";
+const providerPackPreparationLocks = new Map<string, Promise<void>>();
+
+export function stagedPiProviderPackRootForManifest(manifest: Pick<RemoteProviderPackManifest, "digest">): string {
+  return posix.join(FIXED_PI_PROVIDER_PACK_ROOT, manifest.digest.replace(/^sha256:/, ""));
+}
+
+function usesFixedPiProviderPackRoot(manifest: Pick<RemoteProviderPackManifest, "payload">, provider?: PackProvider): boolean {
+  if (provider) return provider.kind === "pi_rpc";
+  return (manifest.payload as { pi_rpc?: unknown } | undefined)?.pi_rpc !== undefined;
+}
+
+/** Serialize preparation of one fixed Pi pack path inside this controller, so a
+ * second lease on the same box verifies and reuses the staged pack instead of
+ * racing a fresh upload over it. */
+async function withFixedProviderPackPreparationLock<T>(root: string, work: () => Promise<T>): Promise<T> {
+  const previous = providerPackPreparationLocks.get(root) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const tail = previous.then(() => gate);
+  providerPackPreparationLocks.set(root, tail);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (providerPackPreparationLocks.get(root) === tail) providerPackPreparationLocks.delete(root);
+  }
+}
+
+type PrepareRemoteProviderPackOnTargetInput = {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
   configuredProviderPackRoot: string | null;
@@ -20842,11 +20875,30 @@ export async function prepareRemoteProviderPackOnTarget(input: {
   trace?: NativeRunTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => void | Promise<void>;
   acceptProvenanceDifferences?: boolean;
-}): Promise<{ root: string; manifest: RemoteProviderPackManifest; source: "staged" | "preinstalled" | "uploaded" }> {
+};
+
+/** The normal remote pack installer, without run/session/DB authority. Both
+ * native execution and environment Test use the same admitted manifest and
+ * complete archive/directory verification before a provider is invoked. */
+export async function prepareRemoteProviderPackOnTarget(
+  input: PrepareRemoteProviderPackOnTargetInput,
+): Promise<{ root: string; manifest: RemoteProviderPackManifest; source: "staged" | "preinstalled" | "uploaded" }> {
+  if (!usesFixedPiProviderPackRoot(input.manifest, input.provider)) {
+    return prepareRemoteProviderPackOnTargetUnlocked(input);
+  }
+  const root = stagedPiProviderPackRootForManifest(input.manifest);
+  return withFixedProviderPackPreparationLock(root, () => prepareRemoteProviderPackOnTargetUnlocked(input));
+}
+
+async function prepareRemoteProviderPackOnTargetUnlocked(
+  input: PrepareRemoteProviderPackOnTargetInput,
+): Promise<{ root: string; manifest: RemoteProviderPackManifest; source: "staged" | "preinstalled" | "uploaded" }> {
   const remoteTarget = input.target, remoteCommandRunner = input.runner;
   const configuredProviderPackRoot = input.configuredProviderPackRoot;
   const expectedProviderPackManifest = input.manifest;
-  const stagedRemoteProviderPackRoot = posix.join(remoteTarget.remoteCwd, ".paperclip-runtime", "paperclip-runner", "provider-pack");
+  const stagedRemoteProviderPackRoot = usesFixedPiProviderPackRoot(expectedProviderPackManifest, input.provider)
+    ? stagedPiProviderPackRootForManifest(expectedProviderPackManifest)
+    : posix.join(remoteTarget.remoteCwd, ".paperclip-runtime", "paperclip-runner", "provider-pack");
   let activeRemoteProviderPackRoot: string | null = null;
   let preinstalledProviderPackRoots: string[] = [];
   let selectedProviderPackManifest = expectedProviderPackManifest;
@@ -24413,7 +24465,7 @@ async function createRunnerdBackendWithinSessionClaim(
       requiresRemoteProviderPack, configuredProviderPackRoot,
       provider: input.execution.provider,
     });
-  const stagedRemoteProviderPackRoot = remoteRuntimeRoot
+  let stagedRemoteProviderPackRoot = remoteRuntimeRoot
     ? posix.join(remoteRuntimeRoot, "provider-pack")
     : null;
   let activeRemoteProviderPackRoot: string | null = null;
@@ -24512,6 +24564,9 @@ async function createRunnerdBackendWithinSessionClaim(
   let providerPackAuthority = adoptingPersistedRemoteRunner ? null : selectProviderPackAuthority(reattachProviderPack);
   let expectedProviderPackManifest: RemoteProviderPackManifest | null = providerPackAuthority?.manifest
     ?? providerArtifacts?.manifest as RemoteProviderPackManifest ?? null;
+  if (remoteRuntimeRoot && input.execution.provider.kind === "pi_rpc" && expectedProviderPackManifest) {
+    stagedRemoteProviderPackRoot = stagedPiProviderPackRootForManifest(expectedProviderPackManifest);
+  }
   let providerPackVerified = false;
   // Set when a persisted-runner reattachment finds that runner settled and
   // exited. The transport then relaunches it from durable state, which needs
