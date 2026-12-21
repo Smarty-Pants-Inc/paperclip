@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { WebSocketServer } from "ws";
 import { agentTaskSessions, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
@@ -51,7 +51,6 @@ async function refuseRetirement(t: Task, runId: string) {
 // The earlier controller still owns the journal when ingress to the follow-up fails.
 // Use the real checkpoint codec, authentication deadline and the previous turn's actual Pi snapshot.
 async function neverAttached(t: Task) {
-  process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("hex");
   const { first, companyId, agentId, issueId, db } = t;
   const id = randomUUID();
   const previous = parseNativeExecutionInput(first.runnerProfileJson!.nativeExecutionInput);
@@ -136,6 +135,9 @@ async function next(t: Task, failedId: string, carrier: string) {
 
 describeEmbeddedPostgres("a failed start never spent a turn of the saved conversation", () => {
   const open = piConversationFixture();
+  // Use the same disposable key from the opening turn through the last checkpoint read.
+  beforeEach(() => { vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex")); });
+  afterEach(() => { vi.unstubAllEnvs(); });
   realProcessIt("the next chat message resumes the saved conversation after an ingress timeout", async () => {
     const t = await open("chat");
     const id = await neverAttached(t);
@@ -226,12 +228,13 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(failed, failed?.error ?? "archive").toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: t.first.nativeSessionId });
     expect(failed!.error).toContain("runner_remote_authority_archive_failed");
     const [owner] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed!.id));
-    expect(owner).toMatchObject({ attempt: 1, resultId: null, failureDetail: { providerEventsExist: false, beforeFirstTurn: true } });
+    expect(owner).toMatchObject({ attempt: 1, resultId: null, failureDetail: { providerEventsExist: false } });
     expect(await t.opens()).toEqual(["thread/start:-"]);
     const runs = await next(t, failed!.id, "system");
     expect(runs.at(-1)?.contextSnapshot?.wakeReason).toBe("issue_recovery_action_restored");
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
     expect(runs.at(-1)!.status).toBe("succeeded");
+    expect(owner!.failureDetail?.beforeFirstTurn).toBe(true);
   }, 60_000);
   realProcessIt.each(["resume", "reset during setup"])("a failed Runner bootstrap before native selection: %s", async mode => {
     const t = await open("chat", true);
