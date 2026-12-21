@@ -88,9 +88,12 @@ a pass can send another `hello` at the same generation. An extra `hello` at
 capacity gets `429 statement_limit`. Acts keep their own 20 current keys per half,
 counted apart, so a burst of acts never refuses a stop.
 
-A new stop advances the generation. It replaces older keys and any hello at its
+A new stop advances the generation. It covers older keys and any hello at its
 own generation **before** the limit is applied, in the same transaction as the
-stop. The stop key lasts at least until all replaced keys would have expired.
+stop. The stop key lasts at least until all covered keys would have expired.
+At capacity only a covered slot can be reused, without shortening its expiry.
+The receiver removes expired slots at startup and on the half's next verified
+statement, only after the last second of allowed clock skew.
 Even after re-issue the receiver refuses earlier generations and a hello at the
 stopped generation while that key is live. A repeated id still held gets
 `409 statement_replayed`; superseded statements get `409 stale_generation`.
@@ -431,6 +434,24 @@ That two logins are one person rests on the checked line an instance admin
 makes each half from; the servers do not check it. A wrong line maps one person
 onto another, and an act then carries the other's authority. The person sees
 each of their links and can stop it.
+
+## Storage limits
+
+- A company keeps up to 1,024 halves, at most 256 with any one other company
+  across all addresses. A stop or end keeps its slot and history. At capacity,
+  a new half gets `409 link_limit`; an existing one can still be read or remade.
+  Normalized server origins and the local maker and admin stop ids each have a
+  1,024-byte limit (`422 link_field_too_long`).
+- All of a company's links share up to 32 signing keys. The last slot is
+  reserved for an emergency rotation. Before adding a key, the server removes
+  only keys retired for more than 24 hours, never an active, next or retiring
+  key. If no slot is available the rotation rolls back (`429 link_key_limit`).
+- The last hour's 60 control changes on a half and 60 switch changes in a
+  company count separately. At either limit, changes that restore contact or
+  re-issue a link wait (`429 link_change_limit`). Stops, recorded ends and
+  switches cutting contact still work. Acts use their own limits. An audit
+  entry over 8 KiB at insertion fails the change (`422 link_audit_too_large`);
+  the server does not truncate or age out the audit.
 
 ## Logs and audit
 

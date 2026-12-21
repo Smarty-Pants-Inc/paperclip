@@ -1090,4 +1090,86 @@ type Answer = { status: number; body: any };
       await peer.close();
     }
   }, 120_000);
+
+  async function storageCompany() {
+    await setGuard(one, ids.admin1, true);
+    await setGuard(two, ids.admin2, true);
+    const id = randomUUID();
+    await one.db.insert(companies).values({ id, name: "Birch", issuePrefix: `BR${id.slice(0, 6).toUpperCase()}` });
+    return id;
+  }
+
+  it("storage: counts stopped halves across addresses and companies, without blocking reads of an existing half", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Morgan", company, "Birch");
+    const half = await halfOf(one, ids.admin1, company, user.one);
+    const request = { userId: user.one, peer: { server: two.base, companyId: ids.bluebird, userId: user.two }, checkedAt: checked };
+    // Fill the remaining slots with stopped halves, as of a company that moved its server.
+    const fill = (n: number, peer: string | null) => one.db.$client.unsafe(`
+      insert into primary_agent_links
+        (company_id, user_id, peer_server, peer_company_id, peer_user_id, checked_at, local_issuer, person_stopped_at)
+      select $1, gen_random_uuid()::text, 'https://old.example.test', coalesce($2::uuid, gen_random_uuid()),
+        gen_random_uuid()::text, now(), $3, now() from generate_series(1, $4::int)`, [company, peer, one.base, n]);
+    await fill(255, ids.bluebird);
+    const other = randomUUID();
+    await person(one.db, other);
+    await member(one.db, company, other);
+    await primary(one.db, company, other, half.primaryAgentId);
+    const next = { ...request, userId: other, peer: { ...request.peer, userId: randomUUID() } };
+    const peerFull = await make(one, ids.admin1, company, next);
+    await fill(768, null);
+    const full = await make(one, ids.admin1, company, { ...next, peer: { ...next.peer, companyId: randomUUID() } });
+    const again = await make(one, ids.admin1, company, request);
+    const [rows] = await one.db.$client.unsafe("select count(*)::int as n from primary_agent_links where company_id = $1", [company]);
+    expect([peerFull.status, full.status, again.status, again.body.link.id, rows?.n]).toEqual([409, 409, 200, half.id, 1024]);
+  }, 120_000);
+
+  it("storage: refuses an oversized maker or audit entry without changing a half or leaving a partial audit", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Drew", company, "Birch");
+    const half = await halfOf(one, ids.admin1, company, user.one);
+    const admin = async (bytes: number) => {
+      const id = randomUUID().padEnd(bytes, "x");
+      await person(one.db, id);
+      await one.db.insert(instanceUserRoles).values({ userId: id, role: "instance_admin" });
+      return asSession(id);
+    };
+    const made = await call(one, "POST", links(company), await admin(1025), {
+      userId: user.one, peer: { server: two.base, companyId: randomUUID(), userId: user.two }, checkedAt: checked,
+    });
+    const changed = await call(one, "POST", `${links(company)}/${half.id}/reissue`, await admin(8500), {});
+    const events = (await call(one, "GET", `${links(company)}/audit`, asSession(ids.admin1))).body.events;
+    const rows = (await call(one, "GET", links(company), asSession(ids.admin1))).body.links;
+    expect([made.status, changed.status, rows.length, rows[0].stopGeneration, events.length])
+      .toEqual([422, 422, 1, half.stopGeneration, 1]);
+  }, 120_000);
+
+  it("storage: two writers contend for the last audit slot, then a person can still stop", async () => {
+    const company = await storageCompany();
+    const user = await linkedPerson("Robin", company, "Birch");
+    const half = await halfOf(one, ids.admin1, company, user.one);
+    await one.db.$client.unsafe(`
+      insert into primary_agent_link_audit_events (company_id, link_id, event, actor_type, actor_id)
+      select $1, $2, 'link_reissued', 'user', $3 from generate_series(1, 58)`, [company, half.id, ids.admin1]);
+    const reissue = () => call(one, "POST", `${links(company)}/${half.id}/reissue`, asSession(ids.admin1), {});
+    const results = await Promise.all([reissue(), reissue()]);
+    const stop = await call(one, "POST", `${links(company)}/me/${half.id}/stop`, asSession(user.one), {});
+    const audit = await call(one, "GET", `${links(company)}/audit`, asSession(ids.admin1));
+    expect([results.map((r) => r.status).sort(), stop.status, stop.body.links[0].state, audit.body.events.length])
+      .toEqual([[200, 429], 200, "stopped", 61]);
+  }, 120_000);
+
+  it("storage: the company shares one bounded signing ring and keeps the active key and recent retirements", async () => {
+    const company = await storageCompany();
+    await linkedPerson("Remy", company, "Birch");
+    const rotate = (step: string) => call(one, "POST", `${links(company)}/key-rotation`, asSession(ids.admin1), { step });
+    for (let i = 0; i < 30; i++) expect((await rotate("emergency")).status).toBe(200);
+    const planned = await rotate("begin");
+    const last = await Promise.all([rotate("emergency"), rotate("emergency")]);
+    const [rows] = await one.db.$client.unsafe(`
+      select count(*)::int as n, count(*) filter (where status = 'active')::int as active,
+        max(pg_column_size(k)) as bytes from primary_agent_link_signing_keys k where company_id = $1`, [company]);
+    expect([planned.status, last.map((r) => r.status).sort(), rows?.n, rows?.active]).toEqual([429, [200, 429], 32, 1]);
+    expect(rows?.bytes).toBeLessThanOrEqual(4096);
+  }, 120_000);
 });

@@ -26,6 +26,7 @@ import { notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { admitLinkAudit, boundedLinkField, requireLinkSlot } from "./primary-agent-link-storage.js";
 import { setPrimaryAgentLinkSettingsAfterCommitHook, setPrimaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 import { setPrimaryAgentLinkKeyPublishedHook } from "./workload-identity.js";
 import {
@@ -114,7 +115,10 @@ export type PrimaryAgentLinkAuditInput = {
  * database, so a delivered message never gains a second outcome.
  */
 export async function recordPrimaryAgentLinkAudit(tx: Db, row: PrimaryAgentLinkAuditInput) {
+  await admitLinkAudit(tx, row);
   await tx.insert(primaryAgentLinkAuditEvents).values({
+    // The transaction may have waited for the half. Count from the write, not the transaction start.
+    createdAt: sql`clock_timestamp()`,
     companyId: row.companyId,
     linkId: row.linkId,
     event: row.event,
@@ -898,13 +902,13 @@ export function primaryAgentLinkService(db: Db) {
     if (!peerServer) {
       throw unprocessable("The other server must be an https origin on a public name.", { code: CODES.invalidPeerServer });
     }
-    return peerServer;
+    return boundedLinkField(peerServer);
   }
 
   function ownOriginOrRefuse() {
     const own = primaryAgentLinkOwnOrigin(db);
     if (!own) throw unprocessable("This server has no public address links may use.", { code: CODES.noPublicOrigin });
-    return own;
+    return boundedLinkField(own);
   }
 
   function parseCheckedAt(value: string) {
@@ -961,7 +965,7 @@ export function primaryAgentLinkService(db: Db) {
           const now = new Date();
           const [remade] = await tx.update(primaryAgentLinks).set({
             endedAt: null, endedReason: null, primaryAgentId: current, checkedAt, localIssuer: issuer,
-            peerCompanyLabel: label ?? row.peerCompanyLabel, madeByUserId: madeBy, madeAt: now, peerRefusal: null, peerRefusalAt: null,
+            peerCompanyLabel: label ?? row.peerCompanyLabel, madeByUserId: boundedLinkField(madeBy), madeAt: now, peerRefusal: null, peerRefusalAt: null,
             trustedKeys: null, trustRecordedAt: null, actsReissueNeededAt: null, updatedAt: now,
           }).where(halfIn(row.companyId, row.id)).returning();
           await advanceGenerations(tx, row.companyId, [row.id], "link_remade", { clearConfirmation: true });
@@ -981,9 +985,10 @@ export function primaryAgentLinkService(db: Db) {
         )).limit(1);
         if (taken) return { conflict: adminView(await evaluateRow(tx, taken, { record: false, settings })) };
         const current = await assertBindable(tx, companyId, input.userId, settings);
+        await requireLinkSlot(tx, companyId, peerCompanyId);
         const [created] = await tx.insert(primaryAgentLinks).values({
           companyId, userId: input.userId, primaryAgentId: current, peerServer, peerCompanyId,
-          peerUserId: input.peer.userId, peerCompanyLabel: label, checkedAt, localIssuer: issuer, madeByUserId: madeBy,
+          peerUserId: input.peer.userId, peerCompanyLabel: label, checkedAt, localIssuer: issuer, madeByUserId: boundedLinkField(madeBy),
         }).returning();
         await recordPrimaryAgentLinkAudit(tx, {
           companyId, linkId: created!.id, event: "link_made", userId: input.userId, primaryAgentId: current,
@@ -1046,7 +1051,7 @@ export function primaryAgentLinkService(db: Db) {
         const now = new Date();
         const [updated] = await tx.update(primaryAgentLinks).set(input.kind === "person"
           ? { personStoppedAt: now, updatedAt: now }
-          : { adminStoppedAt: now, adminStoppedByUserId: input.actorUserId, updatedAt: now })
+          : { adminStoppedAt: now, adminStoppedByUserId: boundedLinkField(input.actorUserId), updatedAt: now })
           .where(halfIn(row.companyId, row.id)).returning();
         await advanceGenerations(tx, row.companyId, [row.id], input.kind === "person" ? "person_stopped" : "admin_stopped");
         await recordPrimaryAgentLinkAudit(tx, {

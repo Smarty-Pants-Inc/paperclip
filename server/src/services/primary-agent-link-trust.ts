@@ -455,10 +455,13 @@ async function noteVerifiedKey(db: Db, link: PrimaryAgentLinkRow, signer: Verifi
  */
 async function markActsReissueNeeded(db: Db, link: PrimaryAgentLinkRow, kid: string) {
   if (link.actsReissueNeededAt) return;
-  const [marked] = await db.update(primaryAgentLinks).set({ actsReissueNeededAt: new Date(), updatedAt: new Date() })
-    .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id), isNull(primaryAgentLinks.actsReissueNeededAt)))
-    .returning({ id: primaryAgentLinks.id });
-  if (marked && actsReissueHook) await actsReissueHook(db, link, kid);
+  await db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const [marked] = await tx.update(primaryAgentLinks).set({ actsReissueNeededAt: new Date(), updatedAt: new Date() })
+      .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id), isNull(primaryAgentLinks.actsReissueNeededAt)))
+      .returning({ id: primaryAgentLinks.id });
+    if (marked && actsReissueHook) await actsReissueHook(tx, link, kid);
+  });
 }
 
 let actsReissueHook: ((db: Db, link: PrimaryAgentLinkRow, kid: string) => Promise<void>) | null = null;
@@ -470,6 +473,12 @@ export function setPrimaryAgentLinkActsReissueHook(hook: (db: Db, link: PrimaryA
 /** The kinds this server accepts on the exchange, listed in its answer to a `hello`. */
 export function primaryAgentLinkExchangeKinds(): string[] {
   return [...exchangeHandlers.keys()].sort();
+}
+
+/** Include idle halves at startup. expiresAt already covers the last whole second of allowed skew. */
+export async function purgeExpiredLinkStatements(db: Db) {
+  const seen = primaryAgentLinkSeenStatements;
+  await db.delete(seen).where(lt(seen.expiresAt, new Date()));
 }
 
 /**
@@ -508,14 +517,13 @@ async function acceptStatementOnce(
   if (!current || current.peerServer !== link.peerServer) return refusal(404, "no_link", "No link matches.");
   const seen = primaryAgentLinkSeenStatements;
   const forHalf = and(eq(seen.companyId, link.companyId), eq(seen.linkId, link.id));
-  const now = new Date();
-  // Current again now that the half is held. A copy that verified in time but waited here past its window would
-  // find its own key already swept: every earlier sweep ran at an earlier time, so a current statement's key is kept.
-  if (Math.floor(now.getTime() / 1000) > claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS) {
+  await tx.delete(seen).where(and(forHalf, lt(seen.expiresAt, new Date())));
+  const rows = await tx.select().from(seen).where(forHalf);
+  // Check again after reading the slots under the half lock. Even a concurrent startup sweep could
+  // have removed this statement's slot while its copy waited; then the copy is no longer current.
+  if (Math.floor(Date.now() / 1000) > claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS) {
     return refusal(401, "assertion_invalid", "The signed statement was refused.");
   }
-  await tx.delete(seen).where(and(forHalf, lt(seen.expiresAt, now)));
-  const rows = await tx.select().from(seen).where(forHalf);
   // The half stays bound to the same remote company and person across an address change.
   const id = sha256Hex(claims.jti);
   const { kind, generation } = envelope;
@@ -535,13 +543,20 @@ async function acceptStatementOnce(
   }
   // `hello` and `stop` are counted without the acts.
   const held = rows.filter((row) => row.kind !== "act");
-  const superseded: string[] = [];
+  // A stop covers every older generation and its own generation's hellos. Keep all slots until expiry;
+  // at capacity only a covered slot may be reused, and never at the cost of a shorter replay window.
+  const latestStop = Math.max(-1, ...held.map((row) => Number(/^stop:(\d+):[a-f0-9]{64}$/.exec(row.jti)?.[1] ?? -1)));
+  let reusable: typeof held[number] | undefined;
   for (const row of held) {
     const key = /^(hello|stop):(\d+):([a-f0-9]{64})$/.exec(row.jti);
     // A bare id from an earlier build has no generation of its own. Keep it until it expires if the
     // half no longer has a known peer generation; otherwise only a strictly later stop can supersede it.
     const priorKind = key?.[1];
     const priorGeneration = key ? Number(key[2]) : current.peerGeneration;
+    if (priorGeneration !== null && (priorGeneration < latestStop || (priorGeneration === latestStop && priorKind === "hello"))) {
+      reusable ??= row;
+      continue; // The covering stop itself rejects a replay as stale, even across a re-issue.
+    }
     if (key ? key[3] === id : row.jti === claims.jti) {
       return refusal(409, "statement_replayed", "This statement was already used.");
     }
@@ -551,20 +566,23 @@ async function acceptStatementOnce(
       return refusal(409, "stale_generation", "This statement is older than one already seen.");
     }
     if (kind === "stop" && (priorGeneration < generation || priorKind === "hello")) {
-      superseded.push(row.id);
+      reusable ??= row;
       if (row.expiresAt > expiresAt) expiresAt = row.expiresAt;
     }
   }
   if (current.peerGeneration !== null && generation < current.peerGeneration) {
     return refusal(409, "stale_generation", "This statement is older than one already seen.");
   }
-  if (held.length - superseded.length >= PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF) {
-    return refusal(429, "statement_limit", "Too many statements for this link; try again later.");
+  const jti = `${kind}:${generation}:${id}`;
+  if (held.length >= PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF) {
+    if (!reusable) return refusal(429, "statement_limit", "Too many statements for this link; try again later.");
+    if (reusable.expiresAt > expiresAt) expiresAt = reusable.expiresAt;
+    const [updated] = await tx.update(seen).set({ jti, expiresAt })
+      .where(and(forHalf, eq(seen.id, reusable.id))).returning({ id: seen.id });
+    if (updated) return null;
+    // A startup sweep on another process removed the expired slot after our read. Still record the new id.
   }
-  if (superseded.length) await tx.delete(seen).where(and(forHalf, inArray(seen.id, superseded)));
-  await tx.insert(seen).values({
-    companyId: link.companyId, linkId: link.id, jti: `${kind}:${generation}:${id}`, expiresAt,
-  });
+  await tx.insert(seen).values({ companyId: link.companyId, linkId: link.id, jti, expiresAt });
   return null;
 }
 
