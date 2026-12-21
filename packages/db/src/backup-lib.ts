@@ -598,10 +598,10 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     await sql`SELECT 1`;
     // Every table is read in one snapshot, as pg_dump reads it: rows that one transaction wrote to several tables,
     // and rows that triggers keep in step with others, are copied as of the same moment. The client has one
-    // connection and no connection lifetime, so BEGIN, every read below (the COPY reads included) and COMMIT run on
-    // that one session. If the driver ever replaced it, later reads would run outside the snapshot: the backup reads
-    // its session's process id inside the transaction, right after BEGIN and again before COMMIT, and fails if they
-    // differ.
+    // connection and no connection lifetime, so BEGIN, every read below on this client and COMMIT run on that one
+    // session. If the driver ever replaced it, later reads would run outside the snapshot: the backup reads its
+    // session's process id inside the transaction, right after BEGIN and again before COMMIT, and fails if they
+    // differ. The COPY reads run on other sessions, each joined to this snapshot (below).
     const sessionProcessId = async () => (await sql<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0]?.pid;
     await sql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     // Read inside the transaction, so a pooler that serves each transaction on its own backend compares one backend.
@@ -988,8 +988,13 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           if (!copySnapshot) throw new Error("The backup's snapshot was not exported, so a table cannot be copied in it");
           // The table is counted and copied only on this client, in the backup's snapshot. The backup's own transaction
           // takes no lock on it, so a lock request queued on the table waits for this client alone, which ends here.
-          const copySql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout, max_lifetime: null });
+          const copyClient = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout, max_lifetime: null });
+          let copySql: Awaited<ReturnType<typeof copyClient.reserve>> | undefined;
           try {
+            // Every query below runs on one reserved session. If its connection closes, even while it waits between the
+            // count and the COPY, each later query on it fails: the driver does not open a new session outside the
+            // imported snapshot for it, so a lost copy session fails the backup instead of mixing two snapshots.
+            copySql = await copyClient.reserve();
             await copySql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
             await copySql.unsafe(`SET TRANSACTION SNAPSHOT '${copySnapshot.replaceAll("'", "''")}'`);
             const copyCount = await copySql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`);
@@ -1014,8 +1019,10 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
             emitStatementBoundary();
             emit("");
           } finally {
-            // Bounded, and no further query on this client: its read-only transaction ends with it.
-            await copySql.end({ timeout: 5 });
+            // Bounded, and no further query on this client: its read-only transaction ends with it. The reservation is
+            // let go first, as the driver ends a reserved connection only once it is released.
+            copySql?.release();
+            await copyClient.end({ timeout: 5 });
           }
           continue;
         }

@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { watch } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
-import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { createConnection, createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -1270,10 +1270,11 @@ describe("what is kept while connection content deletion is off, and its limit, 
     await backupAcrossTeardown("copy");
   }, 600_000);
   it("goes on with a COPY backup while DDL waits for a table the backup has counted", async () => {
-    // The backup counts each table's rows, then copies them. A lock held on verification (one row, no column default)
-    // stops it at that count; an ALTER-strength lock request on the same table then queues behind the backup's. When the
-    // first lock is let go, the backup counts the rows, and the DDL waits for the backup's transaction. Its COPY of those
-    // rows must not wait behind that DDL request: a second session would, while the backup waits for it.
+    // The backup counts each table's rows, then copies them, both on that table's copy session. A lock held on
+    // verification (one row, no column default) stops it at that count; an ALTER-strength lock request on the same table
+    // then queues behind the copy session's. When the first lock is let go, the copy session counts the rows, and the DDL
+    // waits for its transaction. Its COPY of those rows must not wait behind that DDL request: a session that had not
+    // yet locked the table would, while the backup waited for it.
     const backupDir = await mkdtemp(join(home, "backup-"));
     const verificationId = randomUUID();
     await db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
@@ -1314,7 +1315,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
       holder.release();
       held = false;
 
-      // The backup finishes: the DDL request, queued behind its transaction, is granted only after it commits.
+      // The backup finishes: the DDL request, queued behind the copy session's transaction, is granted once it ends.
       let settled = false;
       const finished = backup.then((result) => { settled = true; return result; });
       const deadline = Date.now() + DEADLINE_MS;
@@ -1344,7 +1345,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
 
   it("finishes a COPY backup whose table ends in a row larger than the stream's buffer, and reads on", async () => {
     // A row of 100 KiB, more than a stream's 64 KiB buffer, is the last row COPY sends for verification. The backup
-    // reads it on its transaction's own connection, then must go on to the next tables and commit within the deadline.
+    // reads it on that table's copy session, then must go on to the next tables and commit within the deadline.
     const verificationId = randomUUID();
     const large = "x".repeat(100 * 1024);
     await db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
@@ -1378,6 +1379,87 @@ describe("what is kept while connection content deletion is off, and its limit, 
       expect(statements.at(-1)).toBe("COMMIT;");
     } finally {
       await db.execute(sql`delete from verification where id = ${verificationId}`);
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it("fails a COPY backup whose copy session is lost between its count and its COPY, and keeps no archive", async () => {
+    // The backup reaches the database through a relay in this test. When the session that imported the backup's
+    // snapshot has counted verification's rows, the relay holds that answer, commits a second row from another session,
+    // then hands the answer over and closes that connection, as a dropped connection would be closed. The session is
+    // now lost while it waits between the count and the COPY. A COPY run on a new session would read the second row,
+    // outside the snapshot the backup counted in, and the archive would mix two moments. The backup must fail instead,
+    // leave no archive and prune nothing.
+    const beforeId = randomUUID();
+    const lateId = randomUUID();
+    await db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
+      values (${beforeId}, 'kept-storage-lost-copy', 'before', now() + interval '1 hour', now(), now())`);
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-lost-copy-"));
+    const target = new URL(database.connectionString);
+    const countQuery = Buffer.from('SELECT count(*)::int AS n FROM "public"."verification"');
+    const readyInTransaction = Buffer.from([0x5a, 0, 0, 0, 5, 0x54]);
+    const sockets = new Set<Socket>();
+    let armed = false;
+    let dropped = false;
+    const relay = createNetServer((client) => {
+      sockets.add(client);
+      const upstream = createConnection({ host: target.hostname, port: Number(target.port) });
+      sockets.add(upstream);
+      let sent = Buffer.alloc(0);
+      let held = Buffer.alloc(0);
+      let watching = false;
+      let imported = false;
+      client.on("data", (chunk: Buffer) => {
+        if (!dropped && !armed) {
+          sent = Buffer.concat([sent, chunk]).subarray(-4096);
+          if (sent.includes("SET TRANSACTION SNAPSHOT")) imported = true;
+          if (imported && sent.includes(countQuery)) { armed = true; watching = true; }
+        }
+        upstream.write(chunk);
+      });
+      upstream.on("data", (chunk: Buffer) => {
+        if (!watching) { client.write(chunk); return; }
+        held = Buffer.concat([held, chunk]);
+        if (!held.includes(readyInTransaction)) return;
+        watching = false;
+        const answer = held;
+        void db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
+          values (${lateId}, 'kept-storage-lost-copy', 'late', now() + interval '1 hour', now(), now())`).then(() => {
+          // The answer is handed over first; then both sides close, as when the connection drops.
+          dropped = true;
+          client.end(answer, () => { client.destroy(); upstream.destroy(); });
+        }, (error: unknown) => client.destroy(error as Error));
+      });
+      const close = () => { client.destroy(); upstream.destroy(); };
+      client.on("error", close).on("close", close);
+      upstream.on("error", close).on("close", () => { if (!dropped) close(); });
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = new URL(database.connectionString);
+    relayed.hostname = "127.0.0.1";
+    relayed.port = String((relay.address() as AddressInfo).port);
+    let verified = 0;
+    try {
+      let failure: unknown = null;
+      let result: { backupFile: string } | null = null;
+      try {
+        result = await runDatabaseBackup({
+          connectionString: relayed.toString(), backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+          backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
+          verifyBeforePrune: async () => { verified += 1; },
+        });
+      } catch (error) {
+        failure = error;
+      }
+      expect(dropped, "the relay closed the copy session between its count and its COPY").toBe(true);
+      const mixed = result ? gunzipSync(await readFile(result.backupFile)).toString("utf8").includes(lateId) : false;
+      expect(failure, `the backup succeeded${mixed ? ", holding the row committed after its count" : ""}`).not.toBeNull();
+      expect(verified, "no archive reached the check before pruning").toBe(0);
+      expect(await readdir(backupDir), "no archive or partial file is left").toEqual([]);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => relay.close(() => resolve()));
+      await db.execute(sql`delete from verification where id in (${beforeId}, ${lateId})`);
       await rm(backupDir, { recursive: true, force: true });
     }
   }, 180_000);
