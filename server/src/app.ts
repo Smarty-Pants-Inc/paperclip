@@ -200,8 +200,7 @@ import {
 } from "./routes/chat-channels.js";
 import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
-import { agentChatMessageRoutes } from "./routes/agent-chat-messages.js";
-import { agentPrimaryAgentLinkRoutes } from "./routes/agent-primary-agent-links.js";
+import { agentChatMessageRoutes, agentPrimaryAgentLinkRoutes } from "./routes/agent-chat-messages.js";
 import {
   configurePrimaryAgentLinkActDispatch, createPrimaryAgentLinkActDispatch, expireStalePrimaryAgentLinkActs, resumePrimaryAgentLinkActStatusQueries,
 } from "./services/primary-agent-link-acts.js";
