@@ -1,4 +1,4 @@
-import { liveAppContext, usesLiveApps } from "./app-tool-contract.js";
+import { LIVE_APP_CONTRACT, liveAppContext, usesLiveApps } from "./app-tool-contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
@@ -966,6 +966,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   /** null = the requested crash resume has no matching watchdog delivery. */
   keptPiCrash?: KeptPiCrash | null;
   vetoPiPromptComposition?: boolean;
+  piLegacyMcpDigest?: string;
   codeModeEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
@@ -991,6 +992,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
+        piLegacyMcpDigest: input.piLegacyMcpDigest,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
@@ -1010,6 +1012,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: execution,
+        piLegacyMcpDigest: input.piLegacyMcpDigest,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
@@ -1214,9 +1217,30 @@ export function piConnectionNoticeMoved(
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
 }
 
+// Fork: compare the old assigned MCP set to THIS run's authorized set,
+// not to the constant live contract. Project only the MCP field, only in
+// the comparison copy. Pi must refresh declarations before its next turn.
+export function piLiveAppComparison(previous: NativeExecutionInput, current: NativeExecutionInput,
+  options: { toolRefreshOnResume?: boolean; piLegacyMcpDigest?: string }): NativeExecutionInput {
+  const digest = options.piLegacyMcpDigest;
+  if (!digest || !options.toolRefreshOnResume || !/^[a-f0-9]{64}$/.test(digest) ||
+      previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" ||
+      previous.binding.runId === current.binding.runId || previous.binding.companyId !== current.binding.companyId ||
+      previous.binding.agentId !== current.binding.agentId || previous.binding.issueId !== current.binding.issueId ||
+      previous.session.normalizedSessionId !== current.session.normalizedSessionId ||
+      !("runtimeContext" in previous && "runtimeContext" in current)) return previous;
+  const saved = previous.runtimeContext, next = current.runtimeContext;
+  if (saved.prompt.revision !== "paperclip-execution.v8" || saved.mcp.assignmentSetId !== `sha256:${digest}` ||
+      saved.mcp.digest !== digest || (saved.mcp.bindingId !== null && saved.mcp.bindingId !== `native-mcp:${previous.binding.runId}`) ||
+      !liveAppContext(next) || next.mcp.bindingId !== null || next.mcp.digest !== createHash("sha256").update(LIVE_APP_CONTRACT).digest("hex")) return previous;
+  const projected = { ...saved, mcp: next.mcp };
+  return { ...previous, runtimeContext: { ...projected, aggregateDigest: canonicalNativeRuntimeContextDigest(projected) } } as NativeExecutionInput;
+}
+
 function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput,
-  options: PiReplayAuthority & { allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>; vetoPiPromptComposition?: boolean }): boolean {
+  options: PiReplayAuthority & { allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>; vetoPiPromptComposition?: boolean; piLegacyMcpDigest?: string }): boolean {
   const { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange, allowPiConnectionNotice } = options;
+  if (!options.vetoPiPromptComposition) previous = piLiveAppComparison(previous, current, options);
   // A Pi prompt, skill or notice exception cannot authorize stale app declarations.
   if (usesLiveApps(previous) !== usesLiveApps(current) || (usesLiveApps(current) && !toolRefreshOnResume)) return false;
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
@@ -1265,6 +1289,7 @@ export function rebindNativeSessionCheckpoint(input: {
   requireSameSession?: boolean;
   keptPiCrash?: KeptPiCrash | null;
   vetoPiPromptComposition?: boolean;
+  piLegacyMcpDigest?: string;
   codeModeEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {

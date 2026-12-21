@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fakeCodexAppServer, realProcessIt, stopOwnedProcessGroup } from "./helpers/native-restart.js";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { agents, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { createRemoteMcpToolFixture, createToolGatewayDbHarness, describeToolGatewayEmbeddedPostgres } from "./helpers/tool-gateway-service-harness.js";
@@ -7,7 +10,7 @@ import { buildNativeRuntimeContext, resolveNativeRuntimeMcpSnapshot } from "../s
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
 import { matchesRemoteWarmExecution } from "../services/native-runtime/native-session-executor.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
-import { canonicalNativeRuntimeContextDigest, describeRunnerdNativeSessionBackend, type NativeRuntimeContextSnapshot } from "../vendor/paperclip-runner/index.js";
+import { canonicalNativeRuntimeContextDigest, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, describeRunnerdNativeSessionBackend, type NativeRuntimeContextSnapshot } from "../vendor/paperclip-runner/index.js";
 import { toolAccessService } from "../services/tool-access.js";
 // Built by 8b07c495 buildNativeRuntimeContext for the agent below. The
 // machine-local rootPath is replaced; it is not part of the aggregate.
@@ -60,13 +63,13 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     };
     const refresh = (await describeRunnerdNativeSessionBackend(execution(runId, current, true))).capabilities.toolRefreshOnResume === true;
     expect(refresh).toBe(true);
-    function compare(options: { from?: NativeRuntimeContextSnapshot; to?: NativeRuntimeContextSnapshot; pi?: boolean; refresh?: boolean; tool?: string } = {}) {
+    function compare(options: { from?: NativeRuntimeContextSnapshot; to?: NativeRuntimeContextSnapshot; pi?: boolean; refresh?: boolean; tool?: string; thread?: string } = {}) {
       const old = execution(savedId, options.from ?? prior, options.pi ?? true);
       const next = execution(runId, options.to ?? current, options.pi ?? true);
       const authority = { toolRefreshOnResume: options.refresh ?? refresh, piLegacyMcpDigest: legacy.digest };
       const previousRun = { id: savedId, companyId, agentId, nativeSessionId: sessionId, runnerProfileJson: {
         nativeExecutionInput: old, nativeToolContractFingerprint: options.tool ?? remoteV20,
-        sessionCheckpoint: { backendKind: "runner", driverKind: old.session.driverKind, sessionId: "kept", providerSessionId: "kept",
+        sessionCheckpoint: { backendKind: "runner", driverKind: old.session.driverKind, sessionId: options.thread ?? "kept", providerSessionId: options.thread ?? "kept",
           identity: { runId: savedId, agentId, companyId, issueId, sessionId }, cursor: "42", terminal: { schema: "paperclip.prp.terminal.v1",
             turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "done" },
           activeTurnId: null, pendingRuntimeRequests: [], terminalTurns: [], lineage: [{ threadId: "kept" }] },
@@ -74,7 +77,7 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
       return { checkpoint: rebindNativeSessionCheckpoint({ previousRun, currentExecution: next, executionTargetKind: "remote", ...authority }),
         warm: matchesRemoteWarmExecution(old, next, { ...authority, recordedPreviousToolContractFingerprint: options.tool ?? remoteV20, codeModeEnabled: false }) };
     }
-    return { compare, current };
+    return { compare, current, savedId, runId, sessionId };
   }
 
   it("selects the old Pi checkpoint and verifies its warm predecessor under the same tool set", async () => {
@@ -83,6 +86,55 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     expect.soft(result.checkpoint?.sessionId).toBe("kept");
     expect(result.warm).toBe(true);
   });
+
+  realProcessIt("cold Pi rotation sends current declarations on thread/resume before the next turn", async () => {
+    const { compare, current, savedId, runId, sessionId } = await prepare();
+    const root = join(home.home, "rotation"), log = join(root, "requests"), proxy = join(root, "pi-proxy");
+    await mkdir(root);
+    const args = [fakeCodexAppServer, "--state-file", join(root, "provider"), "--request-log", log, "--durable-turn-ids"];
+    await writeFile(proxy, `#!/bin/sh\nexec ${args.map(arg => `'${arg.replaceAll("'", "'\\''")}'`).join(" ")}\n`, { mode: 0o700 });
+    const tool = (name: string) => ({ name, description: name, inputSchema: { type: "object" } });
+    const open = (id: string, runtimeContext: NativeRuntimeContextSnapshot, resume = false) => createRunnerdCodexTransport({
+      provider: "pi_rpc", stateDirectory: root, runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer,
+      codexArgs: args.slice(1), piProxyPath: proxy, piRpcModel: "paperclip/test-model", runtimeContext,
+      prpIdentity: { runnerInstanceId: "runner", environmentLeaseId: "lease", normalizedSessionId: sessionId,
+        runId: id, turnId: `turn-${id}`, itemId: `item-${id}` }, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+      ...(resume ? { resumeDynamicTools: [tool("call_api")] } : {}),
+    });
+    const turn = async (bundle: ReturnType<typeof open>) => {
+      const events = bundle.transport.notifications()[Symbol.asyncIterator]();
+      await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Check this task" }] });
+      for (;;) if ((await events.next()).value?.method === "turn/completed") return;
+    };
+    const before = { ...prior, instructions: current.instructions };
+    expect(canonicalNativeRuntimeContextDigest(before)).toBe(prior.aggregateDigest);
+    const first = open(savedId, before);
+    let second: ReturnType<typeof open> | undefined;
+    try {
+      const thread = (await first.transport.request("thread/start", { cwd: root, model: "paperclip/test-model",
+        dynamicTools: [tool("resolve_review")] })).thread as { id: string };
+      await turn(first);
+      await first.transport.close();
+      const { checkpoint } = compare({ thread: thread.id });
+      expect(checkpoint?.sessionId).toBe(thread.id);
+      second = open(runId, current, true);
+      await second.transport.request("thread/read", { threadId: checkpoint!.sessionId });
+      await turn(second);
+      const frames = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+        .filter(frame => ["thread/start", "thread/resume", "turn/start"].includes(frame.method));
+      expect(frames.map(frame => frame.method)).toEqual(["thread/start", "turn/start", "thread/resume", "turn/start"]);
+      expect(frames[2].params.threadId).toBe(thread.id);
+      const names = (i: number) => frames[i].params.dynamicTools.map((t: { name: string }) => t.name);
+      expect(names(0)).toContain("resolve_review");
+      expect(names(2)).toContain("call_api");
+      expect(names(2)).not.toContain("resolve_review");
+    } finally {
+      for (const bundle of [second, first]) if (bundle) {
+        await bundle.transport.close().catch(() => undefined);
+        await stopOwnedProcessGroup(bundle.evidence().runnerPid, root);
+      }
+    }
+  }, 90_000);
 
   it("rejects a real app assignment change", async () => {
     expect((await prepare(true)).compare()).toEqual({ checkpoint: null, warm: false });
