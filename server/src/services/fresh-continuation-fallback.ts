@@ -37,7 +37,7 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession } from "./native-runtime/pre-turn-session.js";
+import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
@@ -229,17 +229,23 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
 /** A pre-upgrade keep may belong to a saved message, not the delivery worker.
  * Under the task lock, pin its original writer or keep the message waiting and
  * tell the person why. Never manufacture a receiver-only pin. */
-export async function legacySavedInputRefused(tx: Db, task: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId">,
-  agentId: string, payload: Record<string, unknown>) {
-  const context = object(payload[DEFERRED_WAKE_CONTEXT_KEY]);
+export async function savedInputKeepRefused(tx: Db, task: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId">,
+  agentId: string, payload: Record<string, unknown> | null, path: "release" | "resolved_wait") {
+  const context = object(payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
   if (context.forceFreshSession === true || !context[SAVED_INPUT_CONTINUATION_KEY]) return false;
   const { companyId, id: issueId } = task;
   const decision = await savedInputContinuationDecision(tx, { companyId, issueId, context });
-  if (!decision || !freshContinuationKeepsSession(decision.evidence) ||
-      Object.hasOwn(object(decision.evidence.freshContinuation), "preTurnWriter")) return false;
+  if (!decision || !freshContinuationKeepsSession(decision.evidence)) return false;
+  const fresh = object(decision.evidence.freshContinuation);
+  const pinned = Object.hasOwn(fresh, "preTurnWriter");
+  // Release copies the recorded restriction directly onto its receiver. A
+  // resolved wait instead goes through wakeup(), which reads the writer anew.
+  if (pinned && path === "release") return false;
   if (decision.evidence.continuationDelivery !== "not_requested" || task.assigneeAgentId !== agentId ||
       decision.returnOwnerAgentId !== agentId || !isUuidLike(decision.sourceRunId)) return true;
-  const writer = await legacyPreTurnWriter(tx, { companyId, agentId, issueId, runId: decision.sourceRunId });
+  const source = { companyId, agentId, issueId, runId: decision.sourceRunId };
+  if (pinned && samePreTurnWriter(fresh.preTurnWriter, await preTurnRetrySession(tx, source, true))) return false;
+  const writer = pinned ? null : await legacyPreTurnWriter(tx, source);
   const current = and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, decision.id),
     eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
     sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'not_requested'`,
