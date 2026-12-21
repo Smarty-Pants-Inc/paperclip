@@ -126,7 +126,7 @@ export function ComposerRunSettingsPicker({
   const mobileViewportStyle = useMobileEntityPickerViewportStyle(open);
   const agentId = assigneeValue.startsWith("agent:") ? assigneeValue.slice(6) : "";
   const agent = agents.get(agentId);
-  const reasoning = useReasoningDisplay(agent?.adapterType, agentId || null);
+  const reasoning = useReasoningDisplay(agent?.adapterType, agentId || null, companyId);
   const toolDisplay = useContext(ToolDisplayContext);
   const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
@@ -421,6 +421,7 @@ export function ComposerRunSettingsPicker({
     {showDelivery || reasoning.supported || toolDisplay ? <div className="mt-2 border-t border-border pt-2" data-testid="composer-run-preferences">
       {showDelivery && agent ? <AgentChatDeliverySetting agent={agent} companyId={companyId} steerUnavailable={steerUnavailable} /> : null}
       {reasoning.supported ? selectRow("Show reasoning", reasoning.display, [["inline", "Inline"], ["folded", "Folded"]], value => reasoning.setDisplay(value as ReasoningDisplay), !reasoning.canSave) : null}
+      {reasoning.supported && reasoning.error ? <p role="alert" className="px-2 pb-1 text-xs text-destructive">Couldn’t save Show reasoning. Check your connection and try again.</p> : null}
       {toolDisplay ? selectRow("Show tools", toolDisplay.full ? "full" : "condensed", [["condensed", "Condensed"], ["full", "Full"]], value => toolDisplay.setFull(value === "full")) : null}
     </div> : null}
   </div> : view === "agents" ? <div className="composer-run-settings-list-view p-2">
