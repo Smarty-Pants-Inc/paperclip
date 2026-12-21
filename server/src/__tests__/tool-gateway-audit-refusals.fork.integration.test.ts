@@ -72,6 +72,7 @@ async function startServerProcess(databaseUrl: string, home: string) {
   await ready;
   const origin = `http://127.0.0.1:${port}`;
   return {
+    origin,
     async api(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
       const response = await fetch(`${origin}/api${path}`, {
         method,
@@ -315,6 +316,43 @@ describe.skipIf(!support.supported)("the tool gateway's audit of refused and fai
         agentDisplayName: f.agentName, connectionId: f.connectionId,
         details: { invocationId, reasonCode: "deny_policy_block", matchedPolicyIds: [f.policyId], decision: "deny" } });
       expect(JSON.stringify(lines[0]!.details.argumentsSummary)).toContain("noteId");
+    }
+  });
+
+  // A client outside the company calls through a named gateway. A person reading the audit, or a manager whose reach is
+  // that one gateway, finds the refusal under the gateway it came through, as a refusal stored before this fix is found.
+  it("a call a policy refuses through a named gateway stands in the audit under that gateway", async () => {
+    const f = await fixture();
+    const profile = await server.api("POST", `/companies/${f.companyId}/tools/profiles`, {
+      profileKey: `notes-client-${f.companyId.slice(0, 8)}`, name: "Notes client", defaultAction: "deny",
+      entries: [{ selectorType: "connection", effect: "include", connectionId: f.connectionId }],
+    });
+    expect(profile.status, JSON.stringify(profile.body)).toBe(201);
+    const gateway = await server.api("POST", `/companies/${f.companyId}/tools/gateways`, { name: "Notes client", profileId: profile.body.id });
+    expect(gateway.status, JSON.stringify(gateway.body)).toBe(201);
+    const gatewayId = gateway.body.id as string;
+    const minted = await server.api("POST", `/tool-gateway/gateways/${gatewayId}/tokens`,
+      { companyId: f.companyId, name: "Desktop client", clientLabel: "Desktop client", ownerNote: "test client" });
+    expect(minted.status, JSON.stringify(minted.body)).toBe(201);
+    // The client speaks MCP to the gateway's own endpoint, with the gateway's token.
+    const response = await fetch(`${server.origin}${gateway.body.endpointPath as string}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
+        authorization: `Bearer ${minted.body.token as string}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: f.gatewayName("note_purge"), arguments: { noteId: "n-45" } } }),
+    });
+    const refused = await response.json() as Record<string, any>;
+    expect(response.status, JSON.stringify(refused)).toBe(403);
+    expect(refused.error?.data).toMatchObject({ reasonCode: "deny_policy_block" });
+
+    const refusalsUnder = async (filters: Record<string, string>) =>
+      (await f.audit(filters)).filter((event) => event.action === "tool_gateway.call_denied" && event.details?.upstreamToolName === "note_purge");
+    for (const filters of [{}, { gateway: gatewayId }, { outcome: "blocked" }] as Record<string, string>[]) {
+      const lines = await refusalsUnder(filters);
+      expect(lines, JSON.stringify(filters)).toHaveLength(1);
+      expect(lines[0]).toMatchObject({ normalizedOutcome: "blocked", connectionId: f.connectionId,
+        details: { gatewayId, reasonCode: "deny_policy_block", matchedPolicyIds: [f.policyId], decision: "deny" } });
     }
   });
 

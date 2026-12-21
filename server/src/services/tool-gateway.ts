@@ -3440,6 +3440,8 @@ export function createToolGatewayService(
       "allow" | "deny" | "require_approval" | "rate_limited" | "defer_runtime" | null;
     reasonCode?: string | null;
     matchedPolicyIds?: string[] | null;
+    /** The named gateway the call came through, in the row's own column (the audit's gateway scope reads it). */
+    gatewayId?: string | null;
     argumentsSummary?: ReturnType<typeof summarizeToolValue> | null;
     resultSummary?: ReturnType<typeof summarizeToolValue> | null;
     detectorMetadata?: PromptInjectionDetectorMetadata;
@@ -3465,6 +3467,7 @@ export function createToolGatewayService(
       agentId: input.session.agentId,
       issueId: input.session.issueId,
       runId: input.session.runId,
+      gatewayId: input.gatewayId ?? null,
       applicationId: input.tool?.applicationId ?? null,
       connectionId: input.tool?.connectionId ?? null,
       catalogEntryId: input.tool?.catalogEntryId ?? null,
@@ -14676,6 +14679,7 @@ export function createToolGatewayService(
           policyDecision: accessDecision.decision,
           reasonCode: accessDecision.reasonCode,
           matchedPolicyIds: accessDecision.matchedPolicyIds,
+          gatewayId: session.gatewayId ?? null,
           errorMessage: accessDecision.explanation,
           argumentsSummary: argumentValidation.summary,
           metadata: { source: "test" },
@@ -16170,6 +16174,7 @@ export function createToolGatewayService(
             policyDecision: accessDecision.decision,
             reasonCode: accessDecision.reasonCode,
             matchedPolicyIds: accessDecision.matchedPolicyIds,
+            gatewayId: session.gatewayId ?? null,
             errorMessage: accessDecision.explanation,
             argumentsSummary: effectiveArgumentsSummary,
             metadata: virtualToolName ? { virtualToolName, targetToolName: tool.name } : null,
@@ -16701,6 +16706,7 @@ export function createToolGatewayService(
           policyDecision: accessDecision.decision,
           reasonCode: accessDecision.reasonCode,
           matchedPolicyIds: accessDecision.matchedPolicyIds,
+          gatewayId: sessionLike.gatewayId ?? null,
           errorMessage: accessDecision.explanation,
           argumentsSummary: argumentValidation.summary,
           tool,
