@@ -10631,7 +10631,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     >,
   ): void {
     let checking = false;
-    let unverifiedSince: number | null = null;
+    // Fork: an adopted Runner stays unverified until a probe succeeds, so a probe error continues this window.
+    let unverifiedSince: number | null = Date.now();
     this.#adoptedRunnerMonitor = setInterval(() => {
       if (checking || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
       // A connected Runner reports its own end: probe only while it cannot,
@@ -10654,8 +10655,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         .catch(() => {
           const now = Date.now();
           unverifiedSince ??= now;
-          if ((this.#core?.activeRunnerConnectionCount() ?? 0) > 0
-            && now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
+          // Fork: probe errors use the reconnect grace even with no live connection.
+          if (now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
           if (!this.#closed && !(this.#releaseEpisode && !this.#releaseEpisode.claimed)) {
             this.#failTransport(
               new Error(
