@@ -7816,7 +7816,7 @@ export function issueRoutes(
     issue: Parameters<typeof decideIssueAccess>[1],
     options: {
       resumeIntent?: boolean;
-      leavingBlockedToClosedStatus?: boolean;
+      leavingBlockedToCancelledForAssignee?: boolean;
     } = {},
   ) {
     if (
@@ -7866,7 +7866,7 @@ export function issueRoutes(
 
     if (
       issue.status === "blocked" &&
-      options.leavingBlockedToClosedStatus !== true
+      options.leavingBlockedToCancelledForAssignee !== true
     ) {
       const readiness = await svc.getDependencyReadiness(issue.id);
       if (readiness.unresolvedBlockerCount > 0) {
@@ -17043,13 +17043,17 @@ export function issueRoutes(
         }))
       )
         return;
-      // Moving from blocked to a closed status (done or cancelled) is not a
-      // follow-up. Keep the ownership check, but skip the unresolved-blocker
-      // resume gate that belongs to reopening blocked work.
-      const agentBlockedExitToClosedStatus =
+      // Cancelling a blocked task is not a follow-up. Only its assigned agent
+      // may cancel it past the unresolved-blocker resume gate; every other
+      // agent keeps the base refusal. The assignee is rechecked under the task
+      // lock before the write. "done" stays gated: a review stage can turn the
+      // requested done into in_review and wake a reviewer, so it is not an
+      // effective exit from blocked.
+      const agentBlockedCancelAsAssignee =
         isBlocked &&
-        typeof updateFields.status === "string" &&
-        isClosedIssueStatus(updateFields.status);
+        updateFields.status === "cancelled" &&
+        req.actor.type === "agent" &&
+        req.actor.agentId === existing.assigneeAgentId;
       const agentStatusTransitionRequiresResumeAuthority =
         req.actor.type === "agent" &&
         typeof updateFields.status === "string" &&
@@ -17111,7 +17115,7 @@ export function issueRoutes(
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
         !(await assertExplicitResumeIntentAllowed(req, res, existing, {
-          leavingBlockedToClosedStatus: agentBlockedExitToClosedStatus,
+          leavingBlockedToCancelledForAssignee: agentBlockedCancelAsAssignee,
         }))
       ) {
         return;
@@ -17987,7 +17991,12 @@ export function issueRoutes(
         (updateFields.resultSchemaRef !== undefined ||
           updateFields.status === "done" ||
           deferredNativeStageApproval);
+      const needsBlockedCancellationLockGuard =
+        req.actor.type === "agent" &&
+        isBlocked &&
+        updateFields.status === "cancelled";
       const needsLockedIssueHook =
+        needsBlockedCancellationLockGuard ||
         needsAgentResultSchemaLockGuard ||
         rawOutputBody !== undefined ||
         completesTaskOrFinalStage ||
@@ -18024,6 +18033,32 @@ export function issueRoutes(
                   validatedPatchCommentSchemaBlocks: validatedBaseCommentSchemaBlocks,
                 });
                 resolvedLockedOutputBlock = completion.lockedOutputBlock;
+                if (
+                  needsBlockedCancellationLockGuard &&
+                  req.actor.type === "agent" &&
+                  lockedIssue.status === "blocked" &&
+                  (lockedPatch.status ?? lockedIssue.status) === "cancelled"
+                ) {
+                  // Recheck the assignee under the task row lock: a concurrent
+                  // reassignment must not let the former assignee cancel a
+                  // blocked task past the unresolved-blocker gate.
+                  const lockedReadiness = await svc.getDependencyReadiness(
+                    lockedIssue.id,
+                    tx,
+                  );
+                  if (
+                    lockedReadiness.unresolvedBlockerCount > 0 &&
+                    lockedIssue.assigneeAgentId !== req.actor.agentId
+                  ) {
+                    throw conflict(
+                      "Issue follow-up blocked by unresolved blockers",
+                      {
+                        unresolvedBlockerIssueIds:
+                          lockedReadiness.unresolvedBlockerIssueIds,
+                      },
+                    );
+                  }
+                }
               },
             }
           : {}),
