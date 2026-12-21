@@ -7,7 +7,7 @@ import { NativeProviderStateIncompatibleError, providerFailureFromError } from "
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD, failureCauseFromAdapterResult, failureCauseFromError,
   isNativePreDispatchTransientFailure } from "./run-failure-cause.js";
 import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
-import { PREDECESSOR_RETIREMENT_FALLBACK_KEY, readPredecessorRetirementFallback, type PredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
+import { PREDECESSOR_RETIREMENT_FALLBACK_KEY, findNativePredecessorRetirementUnproven, readPredecessorRetirementFallback, type PredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
 import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fallback.js";
 import { endUnstartedNativeCoordinator } from "../native-runtime/native-failed-workspace-recovery.js";
@@ -1805,6 +1805,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // child. Let the cancellation write settle before attempting failure.
     await processRunCancellationSettlements.get(run.id)?.settled;
     const providerFailure = providerFailureFromError(err);
+    // A start refused because its reused box's earlier Runner was never retired
+    // did no provider work. Its failure is the typed refusal; neither an
+    // immediate recovery chain nor a continuation retry is started beside it.
+    const refusedPredecessorRetirement = findNativePredecessorRetirementUnproven(err) !== null;
     let preserveFailedWorkspace = false;
     let runnerRevisionWaitOutcome: string | undefined;
     let runtimeUpdateWaitScheduled = false;
@@ -2116,7 +2120,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             // Native recovery owns the original heartbeat run through
             // exhaustion. A terminal coordinator must not spawn a generic
             // retryOfRunId chain for the same provider work.
-            suppressImmediateRecovery: retirementDecided || nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
+            suppressImmediateRecovery: retirementDecided || refusedPredecessorRetirement || nativeTerminalFailureCode !== null || storageWait?.outcome === "scheduled"
               || storageWait?.outcome === "retry_exhausted" || runnerRevisionWait?.outcome === "scheduled"
               || runnerRevisionWait?.outcome === "retry_exhausted" || workspaceStorageWait?.outcome === "scheduled"
               || workspaceStorageWait?.outcome === "retry_exhausted" || nativeRetry?.outcome === "scheduled",
@@ -2124,7 +2128,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           await handleIssueReviewPathDisposition(livenessRun);
         };
         const defer = input.deferRetirementRetry;
-        const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null ? null
+        const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null
+          || refusedPredecessorRetirement ? null
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback,
               defer && await isNativeRetirementRetryCandidate(db, livenessRun, predecessorRetirementFallback).catch(error => {
@@ -2146,6 +2151,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           && runnerRevisionWait?.outcome !== "scheduled" && runnerRevisionWait?.outcome !== "retry_exhausted"
           && workspaceStorageWait?.outcome !== "scheduled" && workspaceStorageWait?.outcome !== "retry_exhausted"
           && nativePreDispatchRetry === null
+          && !refusedPredecessorRetirement
           && !(predecessorRetirementFallback && !stoppedDuringFailure)) {
           fallbackRetry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
             livenessRun,

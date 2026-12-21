@@ -14,6 +14,7 @@ import { settledHeartbeat } from "./heartbeat/agent-status.js";
 import {
   agents,
   heartbeatRuns,
+  issueRecoveryActions,
   issues,
   nativeRunFinalizations,
   type Db,
@@ -29,6 +30,39 @@ import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED, EXECUTION_FINALIZATION_DEADLI
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { NATIVE_STARTUP_CLEANUP_PENDING, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-runtime/native-startup-cleanup.js";
 import { releaseAbandonedNativeOwners } from "./native-runtime/native-failed-run-owner-release.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE } from "./native-runtime/predecessor-retirement.js";
+
+/** A run whose start was refused before provider work because its reused box still held an unretired Runner. */
+function typedPredecessorRefusal(run: typeof heartbeatRuns.$inferSelect,
+  coordinator: typeof nativeRunFinalizations.$inferSelect | undefined): boolean {
+  const result = run.resultJson && typeof run.resultJson === "object" && !Array.isArray(run.resultJson)
+    ? run.resultJson as Record<string, unknown> : {};
+  const detail = coordinator?.failureDetail && typeof coordinator.failureDetail === "object"
+    ? coordinator.failureDetail as Record<string, unknown> : {};
+  return [run.errorCode, result.failureCause, result.originalFailureCode, coordinator?.failureCode,
+    detail.originalFailureCode, detail.failureCode].includes(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE);
+}
+
+/** The product already has a fresh continuation or a replacement scheduled for this run. */
+async function refusalHandledByProduct(tx: Db, input: { companyId: string; issueId: string;
+  run: typeof heartbeatRuns.$inferSelect }): Promise<boolean> {
+  const [continuation] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, input.companyId),
+    eq(issueRecoveryActions.sourceIssueId, input.issueId),
+    sql`${issueRecoveryActions.evidence}->'freshContinuation'->>'sourceRunId' = ${input.run.id}`,
+    sql`${issueRecoveryActions.evidence}->>'continuationDelivery' in ('pending', 'delivered', 'delegated')`,
+  )).limit(1);
+  if (continuation) return true;
+  const [successor] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId),
+    sql`${heartbeatRuns.id} <> ${input.run.id}`,
+    sql`(${heartbeatRuns.nativeIssueId} = ${input.issueId} or ${heartbeatRuns.issueId} = ${input.issueId}
+      or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId} or ${heartbeatRuns.retryOfRunId} = ${input.run.id})`,
+    sql`(${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')
+      or (${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${input.run.createdAt.toISOString()}::timestamptz, ${input.run.id}::uuid))`,
+  )).limit(1);
+  return Boolean(successor);
+}
 
 /** Only newly recorded control deadlines are eligible. Upgrades never replay ambiguous historical runs. */
 export async function reconcileAbandonedExecutionControl(
@@ -248,6 +282,12 @@ export async function reconcileAbandonedExecutionControl(
           // The deadline replaces the run's error code. Keep the earlier
           // diagnosis as its root cause, as the native finalizer does.
           const priorFailureCode = coordinator?.failureCode ?? run.errorCode;
+          // A typed predecessor-retirement refusal that already has a fresh
+          // continuation or replacement scheduled is still the system's to
+          // settle; hand it to a person only when nothing is continuing it.
+          const refusalHandled = typedPredecessorRefusal(run, coordinator) && task
+            ? await refusalHandledByProduct(tx as unknown as Db, { companyId: run.companyId, issueId: task.id, run })
+            : false;
           const recordsOriginalFailure = Boolean(priorFailureCode) && priorFailureCode !== cause &&
             typeof run.resultJson?.originalFailureCode !== "string";
           if (coordinator)
@@ -264,7 +304,7 @@ export async function reconcileAbandonedExecutionControl(
                 failureDetail: {
                   ...coordinator.failureDetail,
                   nextAction,
-                  recoveryOwner: { kind: "board" },
+                  recoveryOwner: { kind: refusalHandled ? "system" : "board" },
                 },
                 updatedAt: now,
               })
@@ -347,7 +387,7 @@ export async function reconcileAbandonedExecutionControl(
             companyId: run.companyId,
             sourceIssueId: task.id,
             kind: "active_run_watchdog",
-            ownerType: "board",
+            ownerType: refusalHandled ? "system" : "board",
             ownerAgentId: null,
             returnOwnerAgentId: task.assigneeAgentId,
             cause,

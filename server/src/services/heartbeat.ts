@@ -46,7 +46,8 @@ import { registerNativePendingEffectWork } from "./native-runtime/native-pending
 import { registerUnsafeWorkspaceExportWork } from "./native-runtime/native-workspace-export-recovery.js";
 import { registerAutomaticCompletionReviewWork } from "./native-runtime/automatic-completion-reviews.js";
 import { registerObsoletePolicyReviewWork } from "./native-runtime/obsolete-policy-reviews.js";
-import { registerCancelledWorkspacePreservationWork } from "./native-runtime/native-failed-workspace-recovery.js";
+import { endUnstartedNativeCoordinator, registerCancelledWorkspacePreservationWork } from "./native-runtime/native-failed-workspace-recovery.js";
+import { findNativePredecessorRetirementUnproven } from "./native-runtime/predecessor-retirement.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { readUpgradeReadiness } from "./heartbeat/upgrade-readiness.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -4872,9 +4873,10 @@ export function heartbeatService(
           logger.warn({ err: error, runId: run.id }, "could not prepare a fresh sandbox for the next attempt; keeping the failed workspace");
           return null;
         });
+        const refusedPredecessorRetirement = findNativePredecessorRetirementUnproven(err) !== null;
         const workspacePreserved = Boolean(predecessorRetirementFallback) || await preserveNativeWorkspaceOnFailure({ error: err });
         if (resumeHandedBack) return;
-        if (!predecessorRetirementFallback && !workspacePreserved) {
+        if (!predecessorRetirementFallback && !workspacePreserved && !refusedPredecessorRetirement) {
           const claim = runOptions.nativeRestartRecovery;
           let releaseFailed = false;
           restartClaimLapsed = claim !== undefined && await releaseLapsedNativeRestartClaim({ db, companyId: run.companyId, runId: run.id,
@@ -4901,6 +4903,14 @@ export function heartbeatService(
           goalCheckpointSession, previousSessionDisplayId, taskSession, predecessorRetirementFallback,
           deferRetirementRetry: finish => { retirementRetry.finish = finish; },
         });
+        // A refusal that settled before provider work owns no live claim on its
+        // coordinator. Close that unstarted claim once the typed failure is on
+        // the run, instead of leaving the run to its 60 s control deadline.
+        if (refusedPredecessorRetirement) {
+          await endUnstartedNativeCoordinator(db, run).catch(error => {
+            logger.warn({ err: error, runId: run.id }, "could not close the unstarted coordinator of a refused start");
+          });
+        }
         // The failed run's workspace could not be proven unchanged: keep it as today.
         if (failed?.preserveFailedWorkspace) await preserveNativeWorkspaceOnFailure();
       }
