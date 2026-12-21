@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
@@ -236,7 +236,10 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
       const { issueId, app, api } = await fileRecovery(phase);
       const detail = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
       const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: issueId }).expect(200)).body;
-      const covered = ["scheduled", "running", "active terminal"].includes(phase);
+      // 'awaiting evidence' is the system still proving the stopped run before
+      // its deadline and start bound. A person cannot supply stop proof; the
+      // board handoff exists only once the save is exhausted.
+      const covered = ["scheduled", "running", "awaiting evidence", "active terminal"].includes(phase);
       const state = covered ? "covered" : "needs_attention";
       expect.soft(detail.blockerAttention).toMatchObject({ state, terminalBlockerIssueId: covered ? null : issueId });
       expect.soft(summary.blockerAttention.state).toBe(state);
@@ -301,6 +304,91 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     expect.soft(mine.items).toMatchObject(overdue ? [{ sourceKind: "blocker_attention", subject: { id: issueId } }] : []);
     expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(overdue ? 1 : 0);
   });
+
+  it.each(["past deadline", "outside the start bound", "for another run"])(
+    "keeps the card for an awaiting-evidence file save that is %s", async (control) => {
+      const { issueId, runId, api, app } = await fileRecovery("awaiting evidence");
+      const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      const state = readSystemRecovery(hold!.evidence)!;
+      const next = { ...state };
+      if (control === "past deadline") {
+        next.deadlineAt = Date.now() - 1_000;
+      } else if (control === "outside the start bound") {
+        const old = Date.now() - SAVED_WORK_RECOVERY_START_BOUND_MS - 60_000;
+        next.nextAttemptAt = old;
+        await h.db.update(heartbeatRuns).set({ createdAt: new Date(old), finishedAt: new Date(old) })
+          .where(eq(heartbeatRuns.id, runId));
+      } else {
+        next.sourceRunId = randomUUID();
+      }
+      await h.db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence, systemRecovery: next } })
+        .where(eq(issueRecoveryActions.id, hold!.id));
+      const detail = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
+      expect.soft(detail.blockerAttention).toMatchObject({ state: "needs_attention", blockingTreeLive: false,
+        terminalBlockerIssueId: issueId });
+      const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: issueId }).expect(200)).body;
+      expect.soft(summary.blockerAttention.state).toBe("needs_attention");
+      const mine = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body;
+      expect.soft(mine.items).toMatchObject([{ sourceKind: "blocker_attention", subject: { id: issueId },
+        audience: { reason: "escalation_owner" } }]);
+      expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(1);
+    });
+
+  async function pendingFreshContinuation(issueId: string, marker: Record<string, unknown>) {
+    const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(hold).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "board",
+      evidence: { systemRecovery: { state: "exhausted" } } });
+    await h.db.update(issueRecoveryActions).set({ ownerType: "system",
+      evidence: { ...hold!.evidence, freshContinuationCheck: marker } }).where(eq(issueRecoveryActions.id, hold!.id));
+  }
+
+  it("keeps a blocked task covered while its exhausted save still has a pending fresh-continuation check", async () => {
+    const { issueId, app, api } = await fileRecovery("exhausted");
+    const now = Date.now();
+    await pendingFreshContinuation(issueId, { kind: "exact_recovery_pending", reason: "workspace_recovery_owns_restore",
+      checks: 14, checkedAt: now, firstPendingAt: now - 60_000, nextCheckAt: now + 60_000 });
+    const detail = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
+    expect.soft(detail.blockerAttention).toMatchObject({ state: "covered", blockingTreeLive: true, terminalBlockerIssueId: null });
+    const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: issueId }).expect(200)).body;
+    expect.soft(summary.blockerAttention.state).toBe("covered");
+    expect.soft((await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body.items).toEqual([]);
+    expect.soft((await request(app).get(`${api}/attention?view=company&all=true`).expect(200)).body.items).toEqual([]);
+    expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(0);
+
+    // Once the fallback gives up, the board is the owner and the card appears.
+    await h.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+      '{freshContinuationCheck}', ${JSON.stringify({ kind: "person_owned", reason: "blocked_by_another_decision",
+        checks: 15, checkedAt: now, nextCheckAt: now + 3_600_000 })}::jsonb)` })
+      .where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    const after = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
+    expect.soft(after.blockerAttention).toMatchObject({ state: "needs_attention", blockingTreeLive: false,
+      terminalBlockerIssueId: issueId });
+    expect.soft((await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body.items)
+      .toMatchObject([{ sourceKind: "blocker_attention", subject: { id: issueId }, audience: { reason: "escalation_owner" } }]);
+    expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(1);
+  });
+
+  it.each(["fallback gave up", "past check", "for another run"])(
+    "keeps the card for an exhausted save whose fresh-continuation check is %s", async (control) => {
+      const { issueId, app, api } = await fileRecovery("exhausted");
+      const now = Date.now();
+      const marker: Record<string, unknown> = control === "fallback gave up"
+        ? { kind: "person_owned", reason: "blocked_by_another_decision", checks: 14, checkedAt: now, nextCheckAt: now + 3_600_000 }
+        : { kind: "exact_recovery_pending", reason: "workspace_recovery_owns_restore", checks: 14,
+          checkedAt: now - 60_000, firstPendingAt: now - 120_000,
+          nextCheckAt: control === "past check" ? now - 1_000 : now + 60_000,
+          ...(control === "for another run" ? { sourceRunId: randomUUID() } : {}) };
+      await pendingFreshContinuation(issueId, marker);
+      const detail = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
+      expect.soft(detail.blockerAttention).toMatchObject({ state: "needs_attention", blockingTreeLive: false,
+        terminalBlockerIssueId: issueId });
+      const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: issueId }).expect(200)).body;
+      expect.soft(summary.blockerAttention.state).toBe("needs_attention");
+      const mine = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body;
+      expect.soft(mine.items).toMatchObject([{ sourceKind: "blocker_attention", subject: { id: issueId },
+        audience: { reason: "escalation_owner" } }]);
+      expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(1);
+    });
 
   it.each(["scheduled", "running"])("keeps a cancelled dependency visible during a %s save, including with a deferred Retry", async phase => {
     const { issueId, companyId, reviewerId, runId, userId, app, api } = await fileRecovery(phase);
