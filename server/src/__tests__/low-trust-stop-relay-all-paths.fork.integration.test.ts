@@ -24,6 +24,7 @@ import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { readChatControlNativeParent } from "../services/chat-control-recovery-stop.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { recoveryService } from "../services/recovery/index.js";
 import { commitNativeStatusDecision } from "../services/native-runtime/status-decision-committer.js";
 import {
@@ -495,6 +496,49 @@ describePostgres("low-trust child stop relay on every path", () => {
       const turns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, parentId));
       expect(turns).toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comments[0]!.id } }]);
     }
+  });
+
+  it("checks out a person's queued request even when the last comment is the real stop notice", async () => {
+    const f = await seedRelayFixture();
+    const app = routeApp(f.boardActor);
+    const task = `/api/issues/${f.parentId}`;
+    await db.update(issues).set({ status: "todo", monitorNextCheckAt: new Date(Date.now() + 3_600_000) })
+      .where(eq(issues.id, f.parentId));
+    await request(app).patch(`/api/issues/${f.childId}`).send({
+      status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect" },
+    }).expect(200);
+    const { commentWakes: [intent], comments: [notice] } = await expectOneRelay(f, "blocked");
+    const worker = heartbeatService(db);
+    closeProcessRunAdmission();
+    let orderedCommentIds: string[];
+    try {
+      await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+      // A plug-in relays the person's request while the notice is queued.
+      const person = await issueService(db).addComment(f.parentId, "Review the next step", { userId: f.boardActor.userId });
+      await worker.wakeup(f.parentAgentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: person.authorUserId!,
+        payload: { issueId: f.parentId, commentId: person.id, mutation: "comment" },
+        contextSnapshot: { issueId: f.parentId, taskId: f.parentId, sourceCommentId: person.id,
+          wakeCommentId: person.id, wakeReason: "issue_commented", source: "plugin:inbox" },
+      });
+      orderedCommentIds = [person.id, notice!.id];
+      const { body } = await request(app).get(`${task}/queued-comments`).expect(200);
+      // Reordering puts the genuine stop id back in the trigger slot. It
+      // must not hide the other input when the server claims this batch.
+      await request(app).put(`${task}/queued-comments/order`).send({
+        queueId: body.queueId, revision: body.revision, orderedCommentIds,
+      }).expect(200);
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+    await worker.resumeQueuedRunsForAgent(f.companyId, f.parentAgentId);
+    await worker.drainActiveRunExecutions();
+    const turns = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId));
+    expect(turns).toMatchObject([{ status: "succeeded", contextSnapshot: { stopRelay: true,
+      nativeStatusWakeIntentId: intent!.id, wakeCommentId: notice!.id, wakeCommentIds: orderedCommentIds } }]);
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.parentId)))
+      .toEqual([{ status: "in_progress" }]);
   });
 
   it("checks out ordinary work even when its context names a real stop intent for the same parent", async () => {
