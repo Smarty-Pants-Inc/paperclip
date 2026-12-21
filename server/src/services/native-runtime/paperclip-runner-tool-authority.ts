@@ -582,6 +582,7 @@ export class PaperclipRunnerToolAuthority {
     }
     if (RECOVERABLE_READ_OPERATIONS.has(call.tool)) return this.#recoverRead(call);
     if (call.tool === "update_case" || call.tool === "create_workflow" || call.tool === "update_workflow") {
+      if (call.tool !== "update_case") await this.#refuseLowTrustCompanyWrite(context, call.tool);
       const callApi = (receiptKey: string, request: RunnerApiCall) => this.#callApi(receiptKey, request, {
         dedicatedCaseTool: call.tool, caseId: request.pathParams?.id, receiptOnly: true,
       });
@@ -1042,6 +1043,8 @@ export class PaperclipRunnerToolAuthority {
       case "update_workflow":
         if (call.tool === "list_workflows" || call.tool === "read_workflow") {
           await this.#refuseLowTrustCompanyRead(context, call.tool);
+        } else {
+          await this.#refuseLowTrustCompanyWrite(context, call.tool);
         }
         return executeNativeWorkflowTool({ db: this.db, binding: this.binding, tool: call.tool, arguments: call.arguments,
           callApi: (receiptKey, request) => this.#callApi(receiptKey, request, { dedicatedCaseTool: call.tool }) });
@@ -1065,18 +1068,21 @@ export class PaperclipRunnerToolAuthority {
         return this.#withInstructionMutationReceipt(call.tool, call.callId, input);
       }
       case "create_skill": {
+        await this.#refuseLowTrustCompanyWrite(context, call.tool);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Skill tool authentication is unavailable");
         return callCreateSkillTool({ arguments: input, apiUrl, token, companyId: this.binding.companyId });
       }
       case "update_skill": {
+        await this.#refuseLowTrustCompanyWrite(context, call.tool);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Skill tool authentication is unavailable");
         return callUpdateSkillTool({ arguments: input, apiUrl, token, companyId: this.binding.companyId });
       }
       case "update_skill_details": {
+        await this.#refuseLowTrustCompanyWrite(context, call.tool);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Skill tool authentication is unavailable");
@@ -2219,6 +2225,15 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #refuseLowTrustCompanyRead(
+    context: { run: { responsibleUserId: string | null; contextSnapshot?: unknown } },
+    tool: string,
+  ): Promise<void> {
+    if (await this.#isLowTrustRun(context)) {
+      throw forbidden(`paperclip_runner_low_trust_boundary_denied: Low-trust review runs cannot call ${tool}.`);
+    }
+  }
+
+  async #refuseLowTrustCompanyWrite(
     context: { run: { responsibleUserId: string | null; contextSnapshot?: unknown } },
     tool: string,
   ): Promise<void> {
