@@ -1,10 +1,14 @@
-import { toolConnections, chatEndpoints, type Db } from "@paperclipai/db";
+import { afterTransactionCommit, toolConnections, chatEndpoints, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+// Fork: active native GitHub access notices grant credential changes after commit.
+import { notifyGitHubGrantActivated } from "./github-access-identity-events.js";
 export async function notifyGitHubCredentialChange(transaction: object, connection: Pick<typeof toolConnections.$inferSelect, "config" | "companyId">) {
   if (connection.config.sourceTemplateKey !== "github") return;
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.connectionContinuity, connection.companyId);
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.connectionEvents, connection.companyId);
+  // Fork: wake lazy GitHub access handles once the grant write commits.
+  afterTransactionCommit(() => notifyGitHubGrantActivated({ companyId: connection.companyId }));
 }
 
 /** Company lifecycle changes only activate owners with a supported registration. */

@@ -34,6 +34,10 @@
   "server/src/services/native-runtime/pi-declared-pack-successor.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-pack-successor-cold-resume.fork.integration.test.ts",
   "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts",
+<<<<<<< 66fd4eda6ffcf1ab3d9bdf5986cbeb4577c7377e
   "server/src/__tests__/new-session-reason-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/native-new-session-reason.fork.integration.test.ts"
+=======
+  "server/src/__tests__/native-github-launchers-grant-gating.fork.integration.test.ts"
+>>>>>>> 64627bb7dca7a6b5aeeac502c748c53dc84a28b9
 ]
