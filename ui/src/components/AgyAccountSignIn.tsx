@@ -18,7 +18,8 @@ interface Assignment {
 }
 type Available = Assignment & { connectionId: null; environmentId: string };
 type Connected = Assignment & { connectionId: string; account: string; terminalCommand: string | null; needsDirectAccess: boolean };
-type AccountStatus = { signedIn: boolean | null; creditsOff: boolean };
+/** `reason` says why `signedIn` is null; an older provider pack sends none and gave null only for a session bus. */
+type AccountStatus = { signedIn: boolean | null; creditsOff: boolean; reason?: "session_bus" | "status_unanswered" };
 
 function accountsPath(companyId: string) {
   return `/companies/${companyId}/ai-connections`;
@@ -118,14 +119,16 @@ function Account({ companyId, userId, seat }: { companyId: string; userId: strin
       ) : (
         <div role="status" className="flex flex-wrap gap-2">
           <Badge variant="secondary" className="max-w-full shrink whitespace-normal">
-            {status.data.signedIn === null ? "Sign-in unknown: this host user has a session bus"
+            {status.data.signedIn === null
+              ? status.data.reason === "status_unanswered" ? "Sign-in unknown: the sign-in check did not answer"
+                : "Sign-in unknown: this host user has a session bus"
               : status.data.signedIn ? "Signed in" : "Not signed in, or this host user has a session bus"}
           </Badge>
           <Badge variant="secondary">Credits off at launch</Badge>
           <Badge variant="secondary">Telemetry off at launch</Badge>
         </div>
       )}
-      {status.data && !status.data.signedIn && (
+      {status.data && !status.data.signedIn && status.data.reason !== "status_unanswered" && (
         <a className="self-start text-xs underline underline-offset-4" target="_blank" rel="noopener noreferrer"
           href="https://github.com/Smarty-Pants-Inc/paperclip/blob/fix-line/docs/adapters/antigravity.md#operator-managed-host-let-agy-own-google-sign-in">
           Operator note: session bus
