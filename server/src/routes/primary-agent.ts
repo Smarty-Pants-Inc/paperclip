@@ -12,7 +12,7 @@ import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
 import { sendPrimaryAgentMessage } from "../services/primary-agent-messages.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { LOCAL_BOARD_USER_ID, listPrimaryAgents, primaryAgentService } from "../services/primary-agent.js";
-import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, hasCompanyAccess, isProfileLockedBoardKey } from "./authz.js";
 
 /** Sign-up saves the email as the display name when none is given: never show that, or an address-like name. */
 function displayNameOrNull(name: string | null, email: string | null): string | null {
@@ -112,12 +112,15 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
     res.json(visible);
   });
   // The agents the operator marks as principals' agents (experimental.principalAgentIds), limited to this company's
-  // agents the actor may read, or null while the mark is unset. Same audience as the people's list above, so a member
-  // who is not an instance admin gets it: the sidebar leaves chats with every other agent out of its pins and Recents.
+  // agents the actor may read, or null while the mark is unset. The sidebar uses this board-only list to filter
+  // chat pins and Recents for company members, including those who are not instance admins.
   router.get("/companies/:companyId/principal-agents", async (req, res) => {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    if (isProfileLockedBoardKey(req)) {
+      throw forbidden("Profile-locked board API keys cannot list principals' agents", { code: "scope_denied" });
+    }
     const listed = (await instanceSettingsService(db).getExperimental()).principalAgentIds;
     if (!listed) {
       res.json({ agentIds: null });
