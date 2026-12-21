@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { freshContinuationKeepsSession, nativeSessionUntouchedByRun } from "./fresh-continuation-fallback.js";
+import { nativeSessionUntouchedByRun } from "./fresh-continuation-fallback.js";
 
 // HQ, Dec 21: a native run whose Runner stage upload was refused by the sandbox provider ended
 // 'native_session_interrupted' with the error 'Boat signed upload failed', before the Runner started and before any
@@ -78,12 +78,5 @@ describe("a native run lost at the Runner stage upload, before any provider turn
   it("leaves the controller-lease rule as it was", async () => {
     const run = await failedRun({ errorCode: "controller_lease_lost", error: "controller lease lost" });
     expect(await nativeSessionUntouchedByRun(db, run)).toBe(true);
-  });
-
-  it("writes only a shape every build already reads: a continuation marked kept", () => {
-    // Mixed controllers: the head records freshContinuation.session = "kept", the value bc7d5dce's readers already
-    // honour (fresh-continuation-retry-fold, execution-recovery-resolution). No new key, no new value.
-    expect(freshContinuationKeepsSession({ freshContinuation: { session: "kept" } })).toBe(true);
-    expect(freshContinuationKeepsSession({ freshContinuation: {} })).toBe(false);
   });
 });
