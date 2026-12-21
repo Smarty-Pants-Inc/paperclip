@@ -835,52 +835,129 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(byP.body).toMatchObject({ status: "accepted", resolvedByUserId: w.P, resolvedForUserId: null });
   }, 60_000);
 
-  /** SP reads P's Inbox; returns the status and the reason the read row records. */
-  async function readInbox(w: World, agentId: string, userId = w.P) {
+  /** An agent's read of P's Inbox (or `userId`'s) with `actor`; returns the status and the reason the read row records. */
+  async function readInboxAs(w: World, actor: unknown, userId = w.P) {
     const before = new Set((await activityFor(w, "inbox.read_by_agent")).map(row => row.id));
-    const actor = { type: "agent", source: "agent_key", companyId: w.companyId, agentId };
     const res = await request(app(actor)).get(`/api/agents/me/inboxes/${userId}`);
     const added = (await activityFor(w, "inbox.read_by_agent")).filter(row => !before.has(row.id));
     expect(added.length).toBeLessThanOrEqual(1);
     return { status: res.status, reason: added[0] ? (added[0].details as { reason?: string }).reason ?? null : null };
   }
+  /** `agentId`'s agent key, whose person is P, with no run. */
+  const keyOf = (w: World, agentId: string) => ({ type: "agent", source: "agent_key", companyId: w.companyId, agentId,
+    onBehalfOfUserId: w.P, onBehalfOfMemberships: [{ companyId: w.companyId, membershipRole: "owner", status: "active" }] });
+  /** P's own chat turn with `agentId` (origin A): a live run that P's message in P's chat with that agent started. */
+  const turnOf = async (w: World, agentId = w.SP, chatId = w.pChat) => (await runFrom(w, agentId, w.P, chatId)).actor;
+  /**
+   * Runs of SP that P's own message in P's chat did not start, or that are no longer live: none is origin A. Each is a
+   * live run of SP for P except the last, P's own chat turn after it has ended.
+   */
+  async function runsNotOriginA(w: World) {
+    const assigned = (await ctx.db.insert(issues).values({ companyId: w.companyId, title: "Sort my Inbox",
+      status: "in_progress", assigneeAgentId: w.SP, createdByUserId: w.P }).returning())[0]!.id;
+    const ended = await runFrom(w, w.SP, w.P, w.pChat);
+    await ctx.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, ended.runId));
+    return [
+      ["a routine", (await runFrom(w, w.SP, w.P, w.pChat, { initiating: { source: "timer", reason: "routine_scheduled",
+        requestedByActorType: "system", requestedByActorId: "routine-scheduler", idempotencyKey: `routine:${randomUUID()}` } })).actor],
+      ["a monitor", (await runFrom(w, w.SP, w.P, w.pChat, { initiating: { source: "automation", reason: "issue_monitor_due",
+        requestedByActorType: "system", requestedByActorId: "monitor", idempotencyKey: `monitor:${randomUUID()}` } })).actor],
+      ["an assignment", (await runFrom(w, w.SP, w.P, assigned, { initiating: { source: "assignment", reason: "issue_assigned",
+        requestedByActorType: "user", requestedByActorId: w.P, idempotencyKey: `assignment:${randomUUID()}` } })).actor],
+      ["X's comment", (await runFrom(w, w.SP, w.P, w.pChat, { initiating: { requestedByActorType: "agent",
+        requestedByActorId: w.X } })).actor],
+      ["P's message joined by X's comment", (await runFrom(w, w.SP, w.P, w.pChat, { joined: [{ requestedByActorType: "agent",
+        requestedByActorId: w.X, idempotencyKey: `comment:${randomUUID()}`, payload: { issueId: w.pChat } }] })).actor],
+      ["SP's agent key with no run", keyOf(w, w.SP)],
+      ["P's chat turn after it ended", ended.actor],
+    ] as Array<[string, unknown]>;
+  }
 
-  it("A18: an admin's unscoped inbox:read grant is untouched by the switch; on, the read is by the switch; off, by the grant", async () => {
+  it("A18: an admin's unscoped inbox:read grant is untouched by the switch and keeps its own reason, switch on or off, in P's chat turn or not", async () => {
     const w = await world();
     await ctx.db.insert(principalPermissionGrants).values({ companyId: w.companyId, principalType: "agent",
       principalId: w.SP, permissionKey: "inbox:read", scope: null, grantedByUserId: w.K });
     const grantsBefore = await inboxGrants(w);
+    const byGrant = { status: 200, reason: "allow_explicit_grant" };
     expect((await switchFor(w, w.asP, true)).status).toBe(200);
     expect(await inboxGrants(w)).toEqual(grantsBefore);
-    expect(await readInbox(w, w.SP)).toEqual({ status: 200, reason: "allow_owner_switch" });
+    expect(await readInboxAs(w, keyOf(w, w.SP))).toEqual(byGrant);
+    expect(await readInboxAs(w, await turnOf(w))).toEqual(byGrant);
     expect((await switchFor(w, w.asP, false)).status).toBe(200);
     expect(await inboxGrants(w)).toEqual(grantsBefore);
-    expect(await readInbox(w, w.SP)).toEqual({ status: 200, reason: "allow_explicit_grant" });
+    expect(await readInboxAs(w, keyOf(w, w.SP))).toEqual(byGrant);
+    expect(await readInboxAs(w, await turnOf(w))).toEqual(byGrant);
   }, 60_000);
 
-  it("A19: a grant scoped to K is untouched; with P's switch on SP reads P's Inbox by the switch; off, it is refused", async () => {
+  it("A18d: with no saved Inbox policy, the default-open read for the run's own person is as before: switch on or off, in P's chat turn or a routine's run", async () => {
+    const w = await world();
+    expect(await ctx.db.select().from(userInboxAgentPolicies).where(eq(userInboxAgentPolicies.userId, w.P))).toEqual([]);
+    // A task in P's Inbox: P made it, and X works on it.
+    const inbox = await task(w, { createdByAgentId: null, createdByUserId: w.P });
+    const routine = { initiating: { source: "timer", reason: "routine_scheduled", requestedByActorType: "system",
+      requestedByActorId: "routine-scheduler", idempotencyKey: `routine:${randomUUID()}` } };
+    const results: unknown[] = [];
+    for (const enabled of [true, false]) {
+      // A build without the switch answers 404 here and keeps none: the reads below are the same either way.
+      expect([200, 404]).toContain((await switchFor(w, w.asP, enabled)).status);
+      for (const [label, start] of [["P's chat turn", {}], ["a routine's run", routine]] as const) {
+        const run = await runFrom(w, w.SP, w.P, w.pChat, start as Parameters<typeof runFrom>[4]);
+        const before = (await activityFor(w, "inbox.read_by_agent")).length;
+        // P's own view, read by an agent whose run acts for P: no grant and no read record, as before.
+        const mine = await request(run.http).get("/api/agents/me/inbox/mine").query({ userId: w.P });
+        // The Inbox agent policy's default-open path for the run's own person (inbox:manage, allow_self).
+        const archived = await request(run.http).post(`/api/issues/${inbox}/inbox-archive`).send({});
+        const archivedRows = (await activityFor(w, "issue.inbox_archived")).filter(row => row.runId === run.runId);
+        await request(run.http).delete(`/api/issues/${inbox}/inbox-archive`).send({});
+        results.push({ enabled, label, mine: mine.status, listed: (mine.body as Array<{ id: string }>).some(row => row.id === inbox),
+          readRows: (await activityFor(w, "inbox.read_by_agent")).length - before, archived: archived.status,
+          archive: archivedRows.map(row => row.details) });
+      }
+    }
+    const same = { mine: 200, listed: true, readRows: 0, archived: 200,
+      archive: [{ userId: w.P, archivedAt: expect.any(String), targetResolvedFrom: "responsible_user", policyMode: "open" }] };
+    expect(results).toEqual([
+      { enabled: true, label: "P's chat turn", ...same }, { enabled: true, label: "a routine's run", ...same },
+      { enabled: false, label: "P's chat turn", ...same }, { enabled: false, label: "a routine's run", ...same },
+    ]);
+  }, 90_000);
+
+  it("A19: with P's switch on SP reads P's Inbox by the switch only in P's own chat turn; every other run or credential is refused; off, the turn is refused too, and a grant scoped to K keeps its own reason", async () => {
     const w = await world();
     await ctx.db.insert(principalPermissionGrants).values({ companyId: w.companyId, principalType: "agent",
       principalId: w.SP, permissionKey: "inbox:read", scope: { userId: w.K } });
-    expect((await readInbox(w, w.SP)).status).toBe(403);
+    const refused = { status: 403, reason: null };
+    expect(await readInboxAs(w, await turnOf(w))).toEqual(refused);
     expect((await switchFor(w, w.asP, true)).status).toBe(200);
     expect(await inboxGrants(w)).toEqual([{ principal_id: w.SP, scope: { userId: w.K } }]);
-    expect(await readInbox(w, w.SP)).toEqual({ status: 200, reason: "allow_owner_switch" });
-    expect((await readInbox(w, w.SP, w.K)).status).toBe(200);
+    expect(await readInboxAs(w, await turnOf(w))).toEqual({ status: 200, reason: "allow_owner_switch" });
+    for (const [label, actor] of await runsNotOriginA(w)) {
+      expect([label, await readInboxAs(w, actor)]).toEqual([label, refused]);
+    }
+    expect(await readInboxAs(w, await turnOf(w), w.K)).toEqual({ status: 200, reason: "allow_explicit_grant" });
     expect((await switchFor(w, w.asP, false)).status).toBe(200);
-    expect((await readInbox(w, w.SP)).status).toBe(403);
-  }, 60_000);
+    expect(await readInboxAs(w, await turnOf(w))).toEqual(refused);
+    expect(await readInboxAs(w, await turnOf(w), w.K)).toEqual({ status: 200, reason: "allow_explicit_grant" });
+    expect(await inboxGrants(w)).toEqual([{ principal_id: w.SP, scope: { userId: w.K } }]);
+  }, 120_000);
 
-  it("A20: SP replaced as P's primary agent while the switch is on: the new agent reads P's Inbox, SP does not; a restricted one is refused", async () => {
+  it("A20: SP replaced as P's primary agent while the switch is on: the new agent reads P's Inbox in its own chat turn only; SP is refused at once, even in P's chat turn; a restricted one is refused", async () => {
     const w = await world();
     expect((await switchFor(w, w.asP, true)).status).toBe(200);
     const next = await agent(w.companyId, "Pat's next agent");
+    const nextChat = (await ctx.db.insert(issues).values({ companyId: w.companyId, title: "Pat and Pat's next agent",
+      status: "in_progress", assigneeAgentId: next, conversationAgentId: next, conversationUserId: w.P,
+      conversationState: "active", createdByUserId: w.P }).returning())[0]!.id;
     await ctx.db.update(userCompanyPreferences).set({ primaryAgentId: next }).where(and(
       eq(userCompanyPreferences.companyId, w.companyId), eq(userCompanyPreferences.userId, w.P)));
-    expect(await readInbox(w, next)).toEqual({ status: 200, reason: "allow_owner_switch" });
-    expect((await readInbox(w, w.SP)).status).toBe(403);
+    const refused = { status: 403, reason: null };
+    expect(await readInboxAs(w, await turnOf(w, next, nextChat))).toEqual({ status: 200, reason: "allow_owner_switch" });
+    expect(await readInboxAs(w, keyOf(w, next))).toEqual(refused);
+    expect(await readInboxAs(w, await turnOf(w))).toEqual(refused);
+    expect(await readInboxAs(w, keyOf(w, w.SP))).toEqual(refused);
     await ctx.db.update(agents).set({ permissions: { trustPreset: "low_trust_review" } }).where(eq(agents.id, next));
-    expect((await readInbox(w, next)).status).toBe(403);
+    expect((await readInboxAs(w, await turnOf(w, next, nextChat))).status).toBe(403);
   }, 60_000);
 
   it("A21: in a fresh run SP answers P's cards on cap + 1 distinct tasks, the cap read from the instance; the answer past it is refused 429", async () => {
