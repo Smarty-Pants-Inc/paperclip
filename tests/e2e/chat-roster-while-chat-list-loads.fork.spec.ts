@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { json, setup } from "./agent-chat.shared";
@@ -153,6 +154,7 @@ async function measureHold(options: {
   });
 
   let holdStartedAt = 0;
+  let holdStartedPerf = 0;
   let holdReleasedAt: number | null = null;
   let markHoldStarted: (() => void) | null = null;
   const holdStarted = new Promise<void>((resolve) => { markHoldStarted = resolve; });
@@ -167,6 +169,7 @@ async function measureHold(options: {
     heldRequests += 1;
     if (holdStartedAt === 0) {
       holdStartedAt = Date.now();
+      holdStartedPerf = performance.now();
       markHoldStarted?.();
     }
     const releaseAt = holdStartedAt + HOLD_MS;
@@ -195,11 +198,10 @@ async function measureHold(options: {
   })();
 
   for (let plannedMs = 0; plannedMs <= HOLD_MS + SAMPLE_AFTER_RELEASE_MS; plannedMs += SAMPLE_MS) {
-    const targetAt = holdStartedAt + plannedMs;
-    const wait = targetAt - Date.now();
+    const wait = holdStartedPerf + plannedMs - performance.now();
     if (wait > 0) await sleep(wait);
-    const offsetMs = Date.now() - holdStartedAt;
     const state = await readRowState(page, agentNames);
+    const offsetMs = performance.now() - holdStartedPerf;
     samples.push({ plannedMs, offsetMs, ...state });
   }
 
@@ -209,7 +211,7 @@ async function measureHold(options: {
   const afterScreenshotPath = path.join(outDir, `${target}-hold-after.png`);
   await page.screenshot({ path: afterScreenshotPath, fullPage: false });
 
-  const duringHoldAfterWarmup = samples.filter((sample) => sample.plannedMs >= 500 && sample.plannedMs <= HOLD_MS - SAMPLE_MS);
+  const duringHoldAfterWarmup = samples.filter((sample) => sample.offsetMs >= 500 && sample.offsetMs <= HOLD_MS - SAMPLE_MS);
   const rowsVisibleDuringHold = duringHoldAfterWarmup.length > 0
     && duringHoldAfterWarmup.every((sample) => sample.alpha && sample.beta && sample.gamma);
   const skeletonDuringHold = duringHoldAfterWarmup.length > 0
@@ -339,6 +341,79 @@ test("chat list page keeps the already-loaded agent roster visible while the cha
     expect(chatsHold.rowsVisibleDuringHold, "each agent's row stayed visible throughout the chat-list hold").toBe(true);
     expect(chatsHold.skeletonDuringHold, "chat-list hold did not show the roster skeleton").toBe(false);
   } finally {
+    await f.restore();
+  }
+});
+
+test("mobile picker shows no chat label while chat history loads and labels each agent once it settles", async ({ browser, request }) => {
+  test.setTimeout(120_000);
+  const f = await setup(request, { agentCount: 3 });
+  const [alpha, beta, gamma] = f.agents;
+  const baseURL = test.info().project.use.baseURL as string;
+  const chatsPath = `/api/companies/${f.company.id}/chats`;
+  const context = await browser.newContext({
+    baseURL,
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+    storageState: {
+      cookies: [],
+      origins: [{ origin: baseURL, localStorage: [{ name: "paperclip:browser-data-owner", value: "local-board" }] }],
+    },
+  });
+  const page = await context.newPage();
+  let release!: () => void;
+  const chatsReleased = new Promise<void>((resolve) => { release = resolve; });
+  let markHeld!: () => void;
+  const chatsHeld = new Promise<void>((resolve) => { markHeld = resolve; });
+  let heldRequests = 0;
+  try {
+    for (const agent of [alpha, beta]) {
+      await json(await request.post(`${chatsPath}/${agent.id}`, { data: {} }));
+    }
+    const chats = await json(await request.get(chatsPath));
+    expect(new Set(chats.map((chat: any) => chat.conversationAgentId))).toEqual(new Set([alpha.id, beta.id]));
+
+    await page.route((url) => url.pathname === chatsPath, async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.continue();
+        return;
+      }
+      heldRequests += 1;
+      markHeld();
+      await chatsReleased;
+      await route.continue();
+    });
+
+    await page.goto(`/${f.company.issuePrefix}/chats`, { waitUntil: "domcontentloaded" });
+    await Promise.race([
+      chatsHeld,
+      sleep(30_000).then(() => { throw new Error("Timed out waiting for chats list GET"); }),
+    ]);
+
+    const browseChats = page.getByRole("button", { name: "Browse chats", exact: true });
+    await expect(browseChats).toBeVisible({ timeout: 30_000 });
+    await browseChats.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("heading", { name: "Chat with an agent", exact: true })).toBeVisible();
+    const rows = dialog.locator('[data-slot="command-item"]');
+    await expect(rows).toHaveCount(3, { timeout: 30_000 });
+    const rowFor = (name: string) => rows.filter({ hasText: name });
+
+    expect(heldRequests).toBe(1);
+    for (const agent of f.agents) {
+      await expect(rowFor(agent.name), `${agent.name} has one picker row`).toHaveCount(1);
+      await expect(rowFor(agent.name).getByText("New chat", { exact: true }), `${agent.name} must not guess New chat while chat history loads`).toHaveCount(0);
+      await expect(rowFor(agent.name).getByText("Open chat", { exact: true }), `${agent.name} must not guess Open chat while chat history loads`).toHaveCount(0);
+    }
+
+    release();
+    await expect(rowFor(alpha.name).getByText("Open chat", { exact: true })).toBeVisible();
+    await expect(rowFor(beta.name).getByText("Open chat", { exact: true })).toBeVisible();
+    await expect(rowFor(gamma.name).getByText("New chat", { exact: true })).toBeVisible();
+  } finally {
+    release();
+    await context.close();
     await f.restore();
   }
 });
