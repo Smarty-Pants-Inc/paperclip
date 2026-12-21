@@ -7,24 +7,25 @@ import { isAbsolute, join } from "node:path";
 import { AntigravitySavedStateIncompatibleError } from "./antigravity-admission.js";
 import { MAX_ACPX_RUNTIME_EXECUTABLE_BYTES } from "./private-snapshot.js";
 import { retireAntigravityProcess } from "./antigravity-process.js";
-import { openInstalledNativeCommand, type VerifiedAcpxInstallation } from "./installation-integrity.js";
+import { openInstalledNativeCommand, type VerifiedAcpxCommandLease, type VerifiedAcpxInstallation } from "./installation-integrity.js";
 
 export const AGY_OS_USER = "PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER";
+export const AGY_OS_HOME = "PAPERCLIP_ACPX_ANTIGRAVITY_OS_HOME";
 
 function refusal(code: string, message: string): Error {
   return Object.assign(new Error(`${code}: ${message}`), { code, retryable: false });
 }
 
 /** Resolve on the execution host, never from the controller's HOME or task env. */
-export function agyAccountHome(osUser: string): string {
+export function agyAccountHome(osUser: string, assignedHome: string | undefined): string {
   const account = userInfo();
-  if (account.username !== osUser || !isAbsolute(account.homedir) || account.homedir === "/") {
-    throw new Error("Run Antigravity as the OS user assigned to this connection.");
+  if (account.username !== osUser || account.homedir !== assignedHome || !isAbsolute(account.homedir) || account.homedir === "/") {
+    throw refusal("AGY_ACCOUNT_MISMATCH", "Run Antigravity as the OS user with the home assigned to this connection.");
   }
   return account.homedir;
 }
 
-async function settings(file: string): Promise<Record<string, unknown>> {
+export async function settings(file: string): Promise<Record<string, unknown>> {
   if (await realpath(file) !== file) throw new Error("Invalid agy settings path");
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -38,22 +39,25 @@ async function settings(file: string): Promise<Record<string, unknown>> {
   } finally { await handle.close(); }
 }
 
-/** Google documents sparse defaults. A missing default is not a positive read-back. */
-export async function assertAgyCreditsOff(home: string): Promise<void> {
+/** Runner-owned launch policy. --settings is a top-level override, not an `acp` flag. */
+export function agyAcpArguments(args: readonly string[] = []): readonly string[] {
+  return ["--settings", '{"useG1Credits":false}', "acp", ...args];
+}
+
+/** Startup can remove a default-valued key. Only this command's sealed override can replace it. */
+export async function assertAgyCreditsOff(home: string, command?: VerifiedAcpxCommandLease): Promise<void> {
   try {
     const root = join(home, ".gemini");
     const cli = await settings(join(root, "antigravity-cli", "settings.json"));
-    if (cli.useG1Credits === false) {
-      // Older installations may also carry the shared app's credit preference.
-      const config = await settings(join(root, "config", "config.json")).catch(error => {
-        if (error.code === "ENOENT") return undefined;
-        throw error;
-      });
-      const shared = config?.userSettings as Record<string, unknown> | undefined;
-      if (shared?.useAiCredits === undefined || shared.useAiCredits === false) return;
+    const args = command?.fixedArguments;
+    const overridesDefault = args && agyAcpArguments().every((arg, i) => args[i] === arg);
+    if (cli.useG1Credits === false || (!Object.hasOwn(cli, "useG1Credits") && overridesDefault)) {
+      const config = await settings(join(root, "config", "config.json"));
+      const shared = config.userSettings as Record<string, unknown> | undefined;
+      if (shared?.useAiCredits === false) return;
     }
   } catch { /* Never echo account file contents or a parse error. */ }
-  throw refusal("AGY_CREDITS_NOT_OFF", "Antigravity requires useG1Credits: false and no enabled AI credit setting. Check the signed-in user's settings.");
+  throw refusal("AGY_CREDITS_NOT_OFF", "Check the signed-in user's settings. Antigravity requires useG1Credits and userSettings.useAiCredits off.");
 }
 
 export interface InstalledAgy {
@@ -65,8 +69,11 @@ export interface InstalledAgy {
 }
 
 /** Bind the account's hand-installed executable, not a pack copy or a PATH lookup. */
-export async function installedAgy(osUser: string, agyPath?: string): Promise<InstalledAgy> {
-  const home = agyAccountHome(osUser);
+export async function installedAgy(osUser: string, assignedHome: string | undefined, agyPath?: string): Promise<InstalledAgy> {
+  const home = agyAccountHome(osUser, assignedHome);
+  if (await realpath(home).catch(() => null) !== home) {
+    throw refusal("AGY_ACCOUNT_MISMATCH", "The assigned agy home must be the OS user's canonical home.");
+  }
   const path = agyPath ?? join(home, ".local/bin/agy");
   if (!isAbsolute(path) || await realpath(path) !== path) throw new Error("Invalid installed agy path.");
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
@@ -88,13 +95,13 @@ export function agyInstallation(agy: InstalledAgy, args: () => string[]): Verifi
     agentServerPackageJsonPath: null, agentRuntimePackageJsonPath: null,
     async openCommand(options) {
       options?.signal?.throwIfAborted();
-      return openInstalledNativeCommand(agy.path, agy.sha256, agy.size, ["acp", ...args()]);
+      return openInstalledNativeCommand(agy.path, agy.sha256, agy.size, agyAcpArguments(args()));
     },
   };
 }
 
 export async function assertSameAgy(agy: InstalledAgy): Promise<void> {
-  const current = await installedAgy(agy.osUser, agy.path);
+  const current = await installedAgy(agy.osUser, agy.home, agy.path);
   if (current.sha256 !== agy.sha256 || current.home !== agy.home) {
     throw new AntigravitySavedStateIncompatibleError("agy binary changed: fresh session");
   }
@@ -110,21 +117,21 @@ export async function agyVersion(agy: InstalledAgy, signal?: AbortSignal): Promi
   return version;
 }
 
-export async function runAgyAccountCommand(osUser: string, command: "status" | "usage", signal?: AbortSignal, agyPath?: string): Promise<string> {
-  const agy = await installedAgy(osUser, agyPath);
+export async function runAgyAccountCommand(osUser: string, home: string, command: "status" | "usage", signal?: AbortSignal, agyPath?: string): Promise<string> {
+  const agy = await installedAgy(osUser, home, agyPath);
   await agyVersion(agy, signal);
   return accountCommand(agy, command, signal);
 }
 
-export async function checkAgySignIn(agy: InstalledAgy, signal?: AbortSignal): Promise<string> {
-  await assertAgyCreditsOff(agy.home);
+export async function checkAgySignIn(agy: InstalledAgy, signal?: AbortSignal, command?: VerifiedAcpxCommandLease): Promise<string> {
+  await assertAgyCreditsOff(agy.home, command);
   const version = await agyVersion(agy, signal);
   await accountCommand(agy, "status", signal);
   return version;
 }
 
 /** Never capture login output or stderr. All commands use the same descriptor check as ACP. */
-async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "version", signal?: AbortSignal): Promise<string> {
+export async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "version", signal?: AbortSignal): Promise<string> {
   const args = command === "version" ? ["--version"] : command === "status" ? ["login", "--status"] : ["usage", "--json"];
   const { home } = agy;
   const lease = await openInstalledNativeCommand(agy.path, agy.sha256, agy.size, args);
@@ -132,7 +139,7 @@ async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "
     signal?.throwIfAborted();
     const child = lease.spawn([], { cwd: home, env: {
       HOME: home, GEMINI_HOME: home, PATH: "/usr/bin:/bin", BROWSER: "/usr/bin/true",
-      AGY_CLI_DISABLE_AUTO_UPDATE: "1", NO_COLOR: "1",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true", NO_COLOR: "1",
     } }) as ChildProcessWithoutNullStreams;
     const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
     const deadline = AbortSignal.timeout(15_000);
@@ -158,7 +165,17 @@ async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "
     } finally { abort.removeEventListener("abort", cancel); }
     if (failed || abort.aborted || child.exitCode !== 0 || size > maxOutput) {
       if (command === "version") throw refusal("AGY_VERSION_UNAVAILABLE", "Could not verify the installed agy version.");
-      if (command === "status") throw refusal("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.");
+      if (command === "status") {
+        // Google documents `agy login --status` as exiting 0 when signed in and 1 otherwise. Only that definite 1,
+        // from a check that started and ended by itself, says the account is signed out. A cancelled run stops here;
+        // a timeout, a spawn failure or any other ending says nothing about the account and stays retryable.
+        signal?.throwIfAborted();
+        if (!failed && !deadline.aborted && child.exitCode === 1) {
+          throw refusal("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.");
+        }
+        throw Object.assign(new Error("AGY_SIGN_IN_STATUS_UNKNOWN: Could not confirm the Antigravity sign-in on this host."),
+          { code: "AGY_SIGN_IN_STATUS_UNKNOWN", retryable: true });
+      }
       throw new Error("Antigravity usage is unavailable.");
     }
     return Buffer.concat(chunks).toString("utf8");

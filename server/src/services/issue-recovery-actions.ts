@@ -1,3 +1,4 @@
+import { logActivityAfterCommit } from "./activity-log.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyNativeRecoveryNotices } from "./native-recovery-notice-notifications.js";
@@ -154,6 +155,33 @@ function isUniqueRecoveryActionConflict(error: unknown) {
   return false;
 }
 
+type RecoveryOwner = Pick<IssueRecoveryActionRow, "ownerType" | "ownerUserId">;
+
+// The read that planned the upsert can precede a competing handoff. Retry from
+// the new owner rather than announcing the same transfer twice (or missing one).
+function ownerUnchanged(owner: RecoveryOwner) {
+  return and(eq(issueRecoveryActions.ownerType, owner.ownerType),
+    sql`${issueRecoveryActions.ownerUserId} is not distinct from ${owner.ownerUserId}`);
+}
+
+export async function logRecoveryAssignment(
+  tx: DbOrTransaction,
+  action: RecoveryOwner & Pick<IssueRecoveryActionRow, "id" | "companyId" | "sourceIssueId" | "cause" | "kind">,
+  previous?: RecoveryOwner,
+  reason?: string,
+) {
+  if (action.ownerType !== "board" && action.ownerType !== "user") return;
+  if (previous?.ownerType === action.ownerType &&
+      (action.ownerType === "board" || previous.ownerUserId === action.ownerUserId)) return;
+  await logActivityAfterCommit(tx, {
+    companyId: action.companyId, actorType: "system", actorId: "execution-recovery",
+    action: previous ? "issue.execution_recovery_handed_off" : "issue.recovery_action_created",
+    entityType: "issue", entityId: action.sourceIssueId,
+    details: { recoveryActionId: action.id, kind: action.kind, cause: action.cause, ownerType: action.ownerType,
+      ...(action.ownerType === "user" ? { ownerUserId: action.ownerUserId } : {}), ...(reason ? { reason } : {}) },
+  });
+}
+
 export function issueRecoveryActionService(db: DbOrTransaction) {
   const upsertQueues = new Map<string, Promise<void>>();
 
@@ -255,7 +283,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         and(
           eq(issueRecoveryActions.companyId, companyId),
           eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
-          inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+          sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         ),
       )
       .orderBy(desc(issueRecoveryActions.updatedAt))
@@ -276,7 +304,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         and(
           eq(issueRecoveryActions.companyId, companyId),
           inArray(issueRecoveryActions.sourceIssueId, [...new Set(sourceIssueIds)]),
-          inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
+          sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
         ),
       )
       .orderBy(desc(issueRecoveryActions.updatedAt));
@@ -376,6 +404,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
           .insert(issueRecoveryActions)
           .values(buildInsertValues(input, ownerType, now))
           .returning();
+        if (row) await logRecoveryAssignment(tx, row);
         return row ?? null;
       });
       if (!created) return retryUpsertSourceScoped(input, retryCount);
@@ -470,7 +499,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
             || (input.evidence?.runId !== undefined && input.evidence.runId !== existing.evidence?.runId)) {
             await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
           }
-          return tx
+          const rows = await tx
             .update(issueRecoveryActions)
             .set({
               status: "escalated",
@@ -513,12 +542,15 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
             .where(
               and(
                 eq(issueRecoveryActions.id, existing.id),
+                ownerUnchanged(existing),
                 inArray(issueRecoveryActions.status, [
                   ...ACTIVE_RECOVERY_ACTION_STATUSES,
                 ]),
               ),
             )
             .returning();
+          if (rows[0]) await logRecoveryAssignment(tx, rows[0], existing);
+          return rows;
         }, { companyId: input.companyId, issueId: input.sourceIssueId });
         if (!exhausted) {
           return retryUpsertSourceScoped(input, retryCount);
@@ -532,7 +564,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
           || (input.evidence?.runId !== undefined && input.evidence.runId !== existing.evidence?.runId)) {
           await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         }
-        return tx
+        const rows = await tx
           .update(issueRecoveryActions)
           .set({
             recoveryIssueId: input.preserveExistingOwner
@@ -588,10 +620,13 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
           .where(
             and(
               eq(issueRecoveryActions.id, existing.id),
+              ownerUnchanged(existing),
               inArray(issueRecoveryActions.status, [...ACTIVE_RECOVERY_ACTION_STATUSES]),
             ),
           )
           .returning();
+        if (rows[0]) await logRecoveryAssignment(tx, rows[0], existing);
+        return rows;
       }, { companyId: input.companyId, issueId: input.sourceIssueId });
       if (!updated) {
         return retryUpsertSourceScoped(input, retryCount);
@@ -604,10 +639,12 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         await notifyIssueGraphRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyNativeRecoveryNotices(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
-        return tx
+        const rows = await tx
           .insert(issueRecoveryActions)
           .values(buildInsertValues(input, ownerType, now))
           .returning();
+        if (rows[0]) await logRecoveryAssignment(tx, rows[0]);
+        return rows;
       }, { companyId: input.companyId, issueId: input.sourceIssueId });
       return toReadModel(created!);
     } catch (error) {

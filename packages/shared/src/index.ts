@@ -227,6 +227,8 @@ export type {
   AttentionResolverAudience,
   AttentionSeverity,
   AttentionSortMode,
+  AttentionPriorityScore,
+  AttentionPrioritizationMeta,
   AttentionSourceKind,
   AttentionStale,
   AttentionStaleReason,
@@ -320,7 +322,9 @@ export {
   LOW_TRUST_REVIEW_PRESET,
   LOW_TRUST_REVIEW_PRESET_VERSION,
   LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION,
+  LOW_TRUST_PR_PROPOSE_TOOL_CLASS,
   LOW_TRUST_TOOL_CLASSES,
+  isLowTrustPullRequestProposalToolAllowed,
   type TrustPreset,
   type LowTrustToolClass,
   type LowTrustOutputPromotionTarget,
@@ -1967,6 +1971,7 @@ export {
 
 export {
   sidebarOrderPreferenceSchema,
+  upsertCompanySidebarPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
 } from "./validators/sidebar-preferences.js";
@@ -3214,9 +3219,10 @@ export {
   type GitHubVerificationCheckCode,
 } from "./types/github-app-setup.js";
 export * from "./decision-models.js";
-export { updatePrimaryAgentSchema, type UpdatePrimaryAgent, type PrimaryAgentPreference } from "./primary-agent.js";
+export { updatePrimaryAgentSchema, type UpdatePrimaryAgent, type PrimaryAgentPreference, primaryAgentMessageSchema, type PrimaryAgentMessage } from "./primary-agent.js";
 
 export * from "./agent-avatar-upload.js";
+export { updatePrimaryAgentListingSchema, type UpdatePrimaryAgentListing } from "./primary-agent-listing.js";
 
 export type { DotBinding, DotInvitation, DotConnection, DotPairing } from "./dot-invitations.js";
 export {

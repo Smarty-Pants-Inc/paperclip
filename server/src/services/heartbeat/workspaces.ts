@@ -800,6 +800,27 @@ export function isWorkspaceValidationFailure(
   );
 }
 
+/**
+ * Resolve the persisted run error code for a `WorkspaceValidationFailure`.
+ * Deterministic ownership or plugin capability rejections carry their own
+ * non-retryable codes instead of generic `workspace_validation_failed`.
+ */
+export function resolveWorkspaceValidationErrorCode(
+  failure: WorkspaceValidationFailureLike,
+): string {
+  const reason = readNonEmptyString(failure.resultJson.reason);
+  if (reason === "plugin_workspace_owner_mismatch") {
+    return "plugin_workspace_owner_mismatch";
+  }
+  if (
+    reason === "plugin_workspace_strategy_unsupported" ||
+    reason === "plugin_workspace_services_unsupported"
+  ) {
+    return "configuration_incomplete";
+  }
+  return failure.code;
+}
+
 export function isWorkspaceValidationFailedRun(
   run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode"> | null | undefined,
 ) {
@@ -2152,6 +2173,8 @@ const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
 const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
 
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
+  "__paperclipConnectionSources",
+  "__paperclipConnectionSourceRunId",
   SESSION_NOTICE_OWED_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
@@ -2195,6 +2218,10 @@ type EffectiveRunWorkspaceConfigCategory =
   (typeof EFFECTIVE_RUN_WORKSPACE_CONFIG_CATEGORIES)[number];
 
 export type EffectiveRunSessionConfigMetadata = {
+  /** Server-only comparison evidence for Pi, independent of tool access and the session fingerprint. */
+  connectionSources?: Record<string, string>;
+  /** Before hashes were recorded, keep the original evidence cutoff across publications. */
+  connectionSourceRunId?: string;
   aiCredentialIdentity?: string;
   /** For an organization AI grant: the audience record of the conversation this run continued (run completion saves the next). */
   sharedAudience?: SharedAudienceCarry;
@@ -2414,12 +2441,14 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
 
   let restored: T | null = null;
   let reuseFailure: string | null = null;
+  let reuseCause: unknown;
   try {
     restored = (await input.restoreExistingWorkspace?.()) ?? null;
   } catch (error) {
     if (isWorkspaceValidationFailure(error)) {
       throw error;
     }
+    reuseCause = error;
     reuseFailure = formatInheritedExecutionWorkspaceReuseFailure({
       reason: "inherited_workspace_reuse_failed",
       issueRef: input.issueRef,
@@ -2442,7 +2471,9 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
       });
   }
 
-  if (reuseFailure) throw new Error(reuseFailure);
+  if (reuseFailure) {
+    throw new Error(reuseFailure, reuseCause !== undefined ? { cause: reuseCause } : undefined);
+  }
   if (!restored) {
     throw new Error(
       "Expected restored execution workspace after reuse fallback handling",
@@ -3317,6 +3348,10 @@ export function attachPaperclipSessionMetadataToSessionParams(
     next[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY] =
       configMetadata.categoryFingerprints;
     // Every save states what is owed: a run that is not a compaction clears it, whatever the earlier params held.
+    delete next.__paperclipConnectionSources;
+    delete next.__paperclipConnectionSourceRunId;
+    if (configMetadata.connectionSources) next.__paperclipConnectionSources = configMetadata.connectionSources;
+    else if (configMetadata.connectionSourceRunId) next.__paperclipConnectionSourceRunId = configMetadata.connectionSourceRunId;
     delete next[SESSION_NOTICE_OWED_KEY];
     if (configMetadata.noticeOwed?.length) next[SESSION_NOTICE_OWED_KEY] = [...configMetadata.noticeOwed];
   }

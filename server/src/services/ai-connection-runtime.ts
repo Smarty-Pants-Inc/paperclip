@@ -5,6 +5,7 @@ import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
 import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { HttpError, unprocessable } from "../errors.js";
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
@@ -17,7 +18,6 @@ import {
   type AiConnectionBinding,
 } from "@paperclipai/shared";
 import { managedProviderRouting } from "./ai-provider-routing.js";
-import { assertAgySignInAllowed } from "./agy-sign-in.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { subscriptionService } from "./subscriptions.js";
 import { refreshSubscriptionConnection } from "./subscription-refresh.js";
@@ -71,6 +71,8 @@ export const AI_AUTH_ENV_KEYS = [
   "OPENAI_API_KEY",
   "CODEX_API_KEY",
   "OPENROUTER_API_KEY",
+  "BOUNDLESS_API_KEY",
+  "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
   "XAI_API_KEY",
   "GROK_API_KEY",
   "GROQ_API_KEY",
@@ -301,13 +303,12 @@ export async function prepareManagedAiRuntime(
   if (projectAuthResult.status === "rejected") throw projectAuthResult.reason;
   if (selectionResult.status === "rejected") throw selectionResult.reason;
   const selection = selectionResult.value;
-  const { routing, agyOsUser, agyEnvironmentId, agyPath } = aiConnectionMetadataSchema.parse(selection.connection.config.ai);
-  const agySignIn = agyOsUser && agyEnvironmentId !== undefined ? { agyOsUser, agyEnvironmentId, agyPath } : undefined;
+  const { routing } = aiConnectionMetadataSchema.parse(selection.connection.config.ai);
+  const { agySignIn } = selection;
   if (agySignIn) {
     if (harness !== "antigravity_runtime" || selection.grant.kind !== "organization" || selection.grant.credentialSecretRefs.length) {
       throw unprocessable("An agy-managed subscription cannot use stored credentials or another harness.");
     }
-    assertAgySignInAllowed(input.companyId, agySignIn);
   }
   const retainedCleanupScope = { companyId: input.companyId, accountKey: selection.grant.id };
   if (!agySignIn) void reconcileRetainedAiCleanup(retainedCleanupScope).catch(() => undefined);
@@ -754,6 +755,16 @@ export async function prepareManagedAiRuntime(
       }
     })().finally(() => { cleanupRunning = undefined; });
     return {
+      // A speculative acquisition can outlive authorization. Re-select for the
+      // consuming turn, including the current default, membership and install.
+      async isCurrentForHandoff(turn: Parameters<typeof service.select>[0]): Promise<boolean> {
+        const current = await service.select(turn);
+        if (!isDeepStrictEqual(current, selection)) return false;
+        // A rotation need not change the grant, reference or session epoch.
+        if (!freshness) return true; // Plugin-managed or no stored credential.
+        const live = await readFreshness();
+        return !!live && live.epoch === freshness.epoch && live.version === freshness.version;
+      },
       sessionIdentity,
       ...(agySignIn ? { agySignIn } : {}),
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),

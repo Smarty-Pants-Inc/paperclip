@@ -36,14 +36,15 @@ import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePrese
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
-import { executionFailureRetryCount } from "../execution-recovery-attempt.js";
+import { executionFailureRetryCount, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
-import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop } from "./native-tool-receipt-limit.js";
+import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
@@ -128,7 +129,7 @@ import {
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
-import { chatProseBesideCardEnabled } from "../chat-prose-beside-card.js";
+import { chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD } from "../chat-prose-beside-card.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { ensureNativePlanReviewCard } from "./native-plan-review-card.js";
 import { hasChatRunOwnedProviderInteraction } from "../chat-interaction-arbitration.js";
@@ -1462,12 +1463,20 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.runId, run.id),
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
-        const finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
+        let finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
           candidates: rows.flatMap((row) => {
             const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
             return candidate ? [candidate] : [];
           }),
         });
+        // A parked turn has no final. Only the accepted chat turn can supply display text for its own card.
+        if (!finalAgentMessage && !input.steeredRepliesOnly && currentConversation && accepted.turnId && run.nativeSessionId &&
+            result.reportedWorkDisposition === "yielded" && chatProseBesideCardEnabled() && await hasChatRunOwnedProviderInteraction(tx, input)) {
+          finalAgentMessage = await findCommentaryBeforeOwnCard(tx, {
+            companyId: input.companyId, runId: run.id, agentId: run.agentId, sessionId: run.nativeSessionId,
+            turnId: accepted.turnId, resultJson: run.resultJson,
+          });
+        }
         if (!finalAgentMessage && !blockedTaskReply && !boardResponseTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
           clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
@@ -1477,6 +1486,7 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(issueComments.createdByRunId, run.id),
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
         const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
+        const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
         const responseInput = {
           // Chosen from the accepted result as written; the resolver masks the text it posts.
           resultJson: { ...record(run.resultJson), nativeResult: result },
@@ -1510,7 +1520,7 @@ async function recoverCommittedNativeChatResponseInScope(
         if (currentConversation && !externalChatContext && !(responseInput.interactionOwnsResponse && !responseInput.chatProseBesideCard) &&
             replyAuthorization === "internal_agent_write" && run.nativeSessionId && accepted.turnId && issue.conversationUserId &&
             resolved.decision.commentAction === "create" && resolved.decision.chosenSource === "final_agent_message" &&
-            resolved.decision.sourceEventId && rows.length < 200) {
+            resolved.decision.sourceEventId && rows.length < 200 && !displayOnly) {
           const replies = await readSteeredChatReplies(tx, {
             companyId: run.companyId, issueId: issue.id, agentId: run.agentId, userId: issue.conversationUserId,
             boundaryId: issue.conversationBoundaryCommentId, runId: run.id, sessionId: run.nativeSessionId,
@@ -1568,7 +1578,7 @@ async function recoverCommittedNativeChatResponseInScope(
           // it but did not record its decision). Record it; never post again.
           await tx.update(heartbeatRuns).set({
             resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-              presentationDecision: { ...resolved.decision,
+              presentationDecision: { ...(displayOnly ? displayOnlyDecision(resolved.decision) : resolved.decision),
                 reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_reused"] },
             })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
           }).where(eq(heartbeatRuns.id, run.id));
@@ -1591,11 +1601,14 @@ async function recoverCommittedNativeChatResponseInScope(
         await notifyChatRunMilestones(tx, input);
         const comment = await issueService(db).addComment(input.issueId, resolved.text,
           { agentId: run.agentId, runId: run.id },
-          { authorizationReason: replyAuthorization, completionReply: true }, tx);
+          // Display text must not acknowledge a queued completion report.
+          displayOnly && finalAgentMessage?.replyKey
+            ? { authorizationReason: replyAuthorization, clientRequestId: finalAgentMessage.replyKey }
+            : { authorizationReason: replyAuthorization, completionReply: true }, tx);
         await persistValidFencedSchemaBlocksOnComment(tx, input.companyId, comment.id, resolved.text);
         await tx.update(heartbeatRuns).set({
           resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({
-            presentationDecision: { ...resolved.decision, commentId: comment.id,
+            presentationDecision: { ...(displayOnly ? displayOnlyDecision(resolved.decision) : { ...resolved.decision, commentId: comment.id }),
               reasonCodes: [...resolved.decision.reasonCodes, "committed_task_response_recovered"] },
           })}::jsonb || ${settledResponsePublicationSql()}`, updatedAt: new Date(),
         }).where(eq(heartbeatRuns.id, run.id));
@@ -2174,6 +2187,11 @@ export async function finalizeNativeRun(input: {
     const clearedMonitorWaitCandidate = clearedMonitorWaitBeforeGovernance && !governanceGate;
     unwrapSettled(cancelContinuationSettled);
     const toolReceiptLimitStopped = unwrapSettled(toolReceiptLimitStoppedSettled);
+    const capSequence = ownsProviderFailureDecision && !reviewContext && !stopRequested
+      ? await verifiedTurnSignalSequence(input.db, run, resultRow.turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE) : null;
+    const externalWaitRefusedAfterCap = capSequence !== null && assessment.blocker?.ownerKind === "external" &&
+      await verifiedTurnSignalSequence(input.db, run, resultRow.turnId,
+        { eventType: "harness.diagnostic", field: "code", value: "completion_wait_refused" }, capSequence) !== null;
     const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
     const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
@@ -2194,11 +2212,23 @@ export async function finalizeNativeRun(input: {
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerFailureSuperseded: providerFailure?.errorCode === "native_provider_overloaded" && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
+      toolCallLimitStopped: capSequence !== null,
+      externalWaitRefusedAfterCap,
+      toolCallLimitContinuationCount: executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE),
+      // A reason only a person can resolve (credential, permission, policy, budget) is never continued: the same
+      // rule as the environment-blocker lane, read from the Runner's own list.
+      toolCallLimitBlockerNeedsPerson: typeof (result.blocker as { reasonCode?: unknown } | null | undefined)?.reasonCode === "string"
+        && !isNativeEnvironmentBlocker({ reportedWorkDisposition: "blocked",
+          blocker: { owner: { kind: "system" }, reasonCode: (result.blocker as { reasonCode: string }).reasonCode } }),
       environmentBlocker: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && isNativeEnvironmentBlocker(result),
       agentBlockerRecoverable: terminalState === "succeeded" && ownsProviderFailureDecision && !reviewContext && !stopRequested
         && result.reportedWorkDisposition === "blocked",
-      hasQueuedChatRequest: queuedChatRequest,
+      // The earlier lookup covers successful blocked reports. A cap can also
+      // end in a plain reply, yield or failure with older chat context.
+      hasQueuedChatRequest: queuedChatRequest || (capSequence !== null &&
+        !(terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") &&
+        await hasQueuedChatRequest(input.db, childCompletionRecipient)),
       failureRetryCount: executionFailureRetryCount(run),
       failedTurnContinuationUsed,
       toolCallLoopContinuation: assessment.reportedDisposition === "yielded"
@@ -2250,12 +2280,30 @@ export async function finalizeNativeRun(input: {
       proposedDecision = supersedeStaleOwnerCompletion(proposedDecision, authoritativeIssue, run.agentId, run.id);
       if (!reviewContext) proposedDecision = supersedeHandedOffDecision(proposedDecision, authoritativeIssue);
     }
-    if (proposedDecision.statusAction === "done" && !isConversation(authoritativeIssue) &&
-        reportsOnlyProviderMessage(result) && await pendingOwnQuestionId(input.db, {
-          companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId,
-        })) {
+    // A later comment can make a pending question historical for governance,
+    // but its answer still needs the review wait, even at cap exhaustion.
+    const capDecision = (reason: string | null) => reason === NATIVE_TOOL_CALL_LIMIT_CODE || reason === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE;
+    const capReport = capDecision(proposedDecision.reasonCode);
+    const providerReply = (proposedDecision.statusAction === "done" || (capReport && result.reportedWorkDisposition === "done"))
+      && reportsOnlyProviderMessage(result);
+    const ownQuestion = (providerReply || capReport) && !isConversation(authoritativeIssue)
+      ? await pendingOwnQuestionId(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId }) : null;
+    if (ownQuestion) {
       proposedDecision = { ...proposedDecision, statusAction: "in_review", toStatus: "in_review",
         reasonCode: OWN_QUESTION_UNANSWERED_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    } else if (capReport) {
+      // A dismissal before the status commit cannot have released an applied
+      // question wait. Do not manufacture that wait or continue past it.
+      const [dismissed] = await input.db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, authoritativeIssue.id),
+        eq(issueThreadInteractions.sourceRunId, run.id), eq(issueThreadInteractions.kind, "ask_user_questions"),
+        isNotNull(issueThreadInteractions.dismissedAt),
+      )).limit(1);
+      if (dismissed) {
+        const action = redactNativeResultText(assessment.blocker?.unblockAction || CAP_START_MESSAGE);
+        proposedDecision = { ...proposedDecision, statusAction: "blocked", toStatus: "blocked", reasonCode: CAP_START_REFUSED,
+          unblockDescriptor: { owner: "board", action }, effects: [{ kind: "bind_blocker", owner: "board", action }] };
+      }
     }
     if (proposedDecision.statusAction === "done" || proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
       if (authoritativeIssue.resultSchemaRef) {
@@ -2326,6 +2374,15 @@ export async function finalizeNativeRun(input: {
     else if (stoppedStatusOverride || stoppedContinuation)
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    // A verified stall notice owns no task transition, even when its result
+    // would request review, completion or a different blocker. Keep governance
+    // and workspace repair, never schedule more work from the notification.
+    if (authoritativeIssue.status === "blocked" && run.wakeupRequestId &&
+        coordinator.recoveryHistory?.some(entry => record(entry).blockerStallWakeId === run.wakeupRequestId)) {
+      proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: "blocked", unblockDescriptor: null,
+        effects: proposedDecision.effects.filter(effect => effect.kind === "create_interaction" || effect.kind === "release_checkout" ||
+          effect.kind === "release_run_resources" || (effect.kind === "record_finalization_error" && effect.cause === "workspace_finalization_failed")) };
+    }
     proposedDecision = gateDoneOnConfiguredReview(proposedDecision, reviewStage, run.agentId);
     let decision = conversationNativeDecision({
       conversation: isConversation(authoritativeIssue), terminalState,
@@ -2405,7 +2462,8 @@ export async function finalizeNativeRun(input: {
         requirePlanWaitSource:
           decision.reasonCode === "native_plan_accepted_waiting_for_continuation"
             ? planWait?.source : undefined,
-        requireNoPendingChildCompletion: decision.statusAction === "done" && !reviewContext
+        requirePendingCapQuestionId: capReport && decision.reasonCode === OWN_QUESTION_UNANSWERED_REASON ? ownQuestion ?? undefined : undefined,
+        requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode)) && !reviewContext
           ? childCompletionRecipient : undefined,
         requireModelRejectionOwner: decision.reasonCode === "native_provider_model_rejected"
           ? { agentId: run.agentId, reviewContext }
@@ -2413,6 +2471,7 @@ export async function finalizeNativeRun(input: {
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
+          || capDecision(decision.reasonCode) || decision.reasonCode === CAP_START_REFUSED
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE

@@ -57,6 +57,7 @@ import {
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
   isIssueWithinLowTrustBoundary,
+  isProjectWithinLowTrustBoundary,
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "./trust-preset-resolver.js";
@@ -84,6 +85,8 @@ export type AuthorizationActor =
     onBehalfOfMemberships?: Array<{ companyId: string; membershipRole?: string | null; status?: string }>;
     isInstanceAdmin?: boolean;
     ignoreInstanceAdmin?: boolean;
+    /** A destructive request must pass the original privacy checks without owner-primary reach. */
+    ignoreOwnerPrimary?: boolean;
     agentId?: string | null;
     companyId?: string | null;
     keyId?: string | null;
@@ -164,6 +167,7 @@ export type AuthorizationDecision = {
     | "allow_instance_admin"
     | "allow_explicit_grant"
     | "allow_role_default"
+    | "allow_primary_peer_management"
     | "allow_user_inbox_policy"
     | "allow_direct_change"
     | "allow_consented_change"
@@ -740,14 +744,15 @@ function projectPrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
       and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, own);
 }
 export async function canActorReadProjectPrivacy(db: Db | DbTransaction, actor: AuthorizationActor, project: ProjectPrivacyRow) {
-  if (supportsPreparedStatements(db)) {
+  const owner = await ownerPrimaryAccess(db, actor, project.companyId);
+  if (!owner && supportsPreparedStatements(db)) {
     const { shape, params } = singleActorPrivacyBinding(actor);
     return authorizationCanReadProjectPrivacyStatement(db, shape)
       .execute({ ...params, projectId: project.id, companyId: project.companyId })
       .then(rows => rows.length > 0);
   }
   return db.select({ id: projects.id }).from(projects)
-    .where(and(eq(projects.id, project.id), eq(projects.companyId, project.companyId), projectPrivacyCondition(actor)))
+    .where(and(eq(projects.id, project.id), eq(projects.companyId, project.companyId), owner ? undefined : projectPrivacyCondition(actor)))
     .limit(1).then(rows => rows.length > 0);
 }
 
@@ -881,14 +886,15 @@ function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {
       and m.principal_type = 'user' and m.principal_id = ${userId} and m.status = 'active'))`, own);
 }
 export async function canActorReadIssuePrivacy(db: Db | DbTransaction, actor: AuthorizationActor, issue: IssuePrivacyRow) {
-  if (supportsPreparedStatements(db)) {
+  const owner = await ownerPrimaryAccess(db, actor, issue.companyId);
+  if (!owner && supportsPreparedStatements(db)) {
     const { shape, params } = singleActorPrivacyBinding(actor);
     return authorizationCanReadIssuePrivacyStatement(db, shape)
       .execute({ ...params, issueId: issue.id, companyId: issue.companyId })
       .then(rows => rows.length > 0);
   }
   return db.select({ id: issues.id }).from(issues)
-    .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId), issuePrivacyCondition(actor)))
+    .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId), owner ? undefined : issuePrivacyCondition(actor)))
     .limit(1).then(rows => rows.length > 0);
 }
 
@@ -946,19 +952,41 @@ const authorizationPrincipalGrantStatement = preparedStatement((db: Authorizatio
     .prepare("authorization_principal_grant"),
 );
 
+const agentFields = {
+  id: agents.id,
+  companyId: agents.companyId,
+  role: agents.role,
+  status: agents.status,
+  reportsTo: agents.reportsTo,
+  permissions: agents.permissions,
+};
+
+// A boolean lookup needs neither the owners' names nor one result per binding.
+// Correlate to the agent row being authorized, never to the person running it.
+const ownerPrimaryRows = sql`
+  from ${userCompanyPreferences} p
+  join ${companyMemberships} m on m.company_id = p.company_id and m.principal_type = 'user'
+    and m.principal_id = p.user_id and m.status = 'active'
+  where p.company_id = ${agents}.company_id and p.primary_agent_id = ${agents}.id
+    and (m.membership_role = 'owner' or exists (
+      select 1 from ${instanceUserRoles} r where r.user_id = p.user_id and r.role = 'instance_admin'
+    ))`;
+const ownerPrimary = sql<boolean>`exists (select 1 ${ownerPrimaryRows})`;
+// A short-lived cache discriminator, not a durable version. Reassigning the same
+// agent changes the preference row version even if both edits share a timestamp.
+const ownerPrimaryGeneration = sql<string | null>`(
+  select string_agg(p.id::text || ':' || p.xmin::text || ':' || m.xmin::text, ',' order by p.id)
+  ${ownerPrimaryRows}
+)`;
+
 const authorizationLoadAgentStatement = preparedStatement((db: AuthorizationDb) =>
-  db
-    .select({
-      id: agents.id,
-      companyId: agents.companyId,
-      role: agents.role,
-      status: agents.status,
-      reportsTo: agents.reportsTo,
-      permissions: agents.permissions,
-    })
-    .from(agents)
-    .where(eq(agents.id, sql.placeholder("agentId")))
+  db.select(agentFields).from(agents).where(eq(agents.id, sql.placeholder("agentId")))
     .prepare("authorization_load_agent"),
+);
+
+const authorizationLoadReadActorStatement = preparedStatement((db: AuthorizationDb) =>
+  db.select({ ...agentFields, ownerPrimary }).from(agents).where(eq(agents.id, sql.placeholder("agentId")))
+    .prepare("authorization_load_read_actor"),
 );
 
 const authorizationLoadProjectStatement = preparedStatement((db: AuthorizationDb) =>
@@ -1097,10 +1125,51 @@ const authorizationDecideSingleActorIssuesStatement = preparedStatements(
         visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
         responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
         readable: issuePrivacyConditionForShape(shape),
+        projectCompanyId: projects.companyId,
+        projectExecutionWorkspacePolicy: projects.executionWorkspacePolicy,
+        projectVisibility: projects.visibility,
+        projectReadable: sql<boolean | null>`case when ${projects.id} is null then null else (${projectPrivacyConditionForShape(shape)}) end`,
       })
       .from(issues)
+      .leftJoin(projects, eq(projects.id, issues.projectId))
       .where(sql`${issues.id} = ANY(${sql.placeholder("ids")}::uuid[])`)
       .prepare(`authorization_decide_single_actor_issues_${shape.replace(":", "_")}`),
+);
+
+const authorizationDecideSingleAgentIssuesStatement = preparedStatements(
+  (db: AuthorizationDb, shape: "agent:0" | "agent:1" | "agent:2") =>
+    db
+      .select({
+        id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
+        conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+        checkoutRunId: issues.checkoutRunId,
+        status: issues.status, executionPolicy: issues.executionPolicy, originKind: issues.originKind, originId: issues.originId,
+        visibility: issues.visibility, privacyRootIssueId: issues.privacyRootIssueId,
+        responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
+        readable: issuePrivacyConditionForShape(shape),
+        projectCompanyId: projects.companyId,
+        projectExecutionWorkspacePolicy: projects.executionWorkspacePolicy,
+        projectVisibility: projects.visibility,
+        projectReadable: sql<boolean | null>`case when ${projects.id} is null then null else (${projectPrivacyConditionForShape(shape)}) end`,
+        actorAgentId: agents.id,
+        actorAgentCompanyId: agents.companyId,
+        actorAgentRole: agents.role,
+        actorAgentStatus: agents.status,
+        actorAgentReportsTo: agents.reportsTo,
+        actorAgentPermissions: agents.permissions,
+        actorOwnerPrimary: ownerPrimary,
+        actorRunId: heartbeatRuns.id,
+        actorRunCompanyId: heartbeatRuns.companyId,
+        actorRunAgentId: heartbeatRuns.agentId,
+        actorRunContextSnapshot: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.id} is null then null else jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy') end`,
+      })
+      .from(issues)
+      .leftJoin(projects, eq(projects.id, issues.projectId))
+      .leftJoin(agents, sql`${agents.id} = ${sql.placeholder("principalId")}::uuid`)
+      .leftJoin(heartbeatRuns, sql`${heartbeatRuns.id} = ${sql.placeholder("actorRunId")}::uuid`)
+      .where(sql`${issues.id} = ANY(${sql.placeholder("ids")}::uuid[])`)
+      .prepare(`authorization_decide_single_agent_issues_${shape.replace(":", "_")}`),
 );
 
 const authorizationDecideSingleActorProjectsStatement = preparedStatements(
@@ -1152,12 +1221,47 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
 }
 
-/**
- * The actors the primary-agent rule always lets through, known from the actor alone: no actor (the route answers),
- * an agent under its own grants with no person behind it, the local board, and a signed-in instance admin. The
- * rule's decisions below return null for each of them; routes ask this first so they look nothing up for them.
- * (An instance admin without the flag on the actor is found by the decisions' own lookup.)
- */
+/** Resolve the agent's current primary binding, never the person who happened to start its run.
+ * Management and redacted session reads additionally require the primary agent of an owner or admin. */
+export async function agentPeerAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string,
+  operation: "contact" | "session_read" | "manage") {
+  if (actor.type !== "agent" || !actor.agentId || actor.companyId !== companyId) return false;
+  if (operation === "contact") return (await primaryAgentOwners(db, companyId, actor.agentId)).length > 0;
+  const [row] = await db.select({ ownerPrimary }).from(agents)
+    .where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)));
+  return row?.ownerPrimary === true;
+}
+
+const readActorKey = (agentId: string) => `read-actor:${agentId}`;
+
+function ownerPrimaryCandidate(actor: AuthorizationActor, companyId: string) {
+  return actor.type === "agent" && actor.agentId && actor.companyId === companyId && !actor.authorizingUserId
+    && !actor.ignoreOwnerPrimary && (!actor.keyScope || actor.keyScope.kind === "standard") ? actor.agentId : null;
+}
+
+async function readOwnerPrimaryGeneration(db: AuthorizationDb, actor: AuthorizationActor, companyId: string) {
+  const agentId = ownerPrimaryCandidate(actor, companyId);
+  if (!agentId) return null;
+  return readOncePerRequest(`owner-primary:${companyId}:${agentId}`, async () => {
+    const [row] = await db.select({ ownerPrimaryGeneration }).from(agents)
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    return row?.ownerPrimaryGeneration ?? null;
+  });
+}
+
+/** Company-scoped authority of an owner's actual primary agent. Never infer it from a run's
+ * responsible person, and never extend it to a narrower tool scope or external authorizer. */
+export async function ownerPrimaryAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string) {
+  return (await readOwnerPrimaryGeneration(db, actor, companyId)) !== null;
+}
+
+export async function canManagePrimaryPeer(db: Db | DbTransaction, actor: AuthorizationActor,
+  target: { id: string; companyId: string }) {
+  if (actor.agentId === target.id || !await ownerPrimaryAccess(db, actor, target.companyId)) return false;
+  return (await primaryAgentOwners(db, target.companyId, target.id)).length > 0;
+}
+
+/** Only actors known to pass without a lookup. Agent access depends on a primary binding. */
 export function primaryAgentRuleAlwaysAllows(actor: AuthorizationActor): boolean {
   if (actor.type === "none") return true;
   if (actor.type === "agent") return !actor.onBehalfOfUserId?.trim();
@@ -1184,6 +1288,19 @@ function primaryAgentControlTarget(action: AuthorizationAction, resource: Author
 }
 
 export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
+  return (await issueListReadAccess(db, actor)).readCondition;
+}
+
+/** The predicate and the key used to share its results must come from the same read. */
+export async function issueListReadAccess(db: AuthorizationDb, actor: AuthorizationActor) {
+  const generation = actor.companyId ? await readOwnerPrimaryGeneration(db, actor, actor.companyId) : null;
+  const readCondition = generation !== null
+    ? sql<boolean>`${issues.companyId} = ${actor.companyId}`
+    : await ordinaryIssueReadCondition(db, actor);
+  return { readCondition, generation };
+}
+
+async function ordinaryIssueReadCondition(db: AuthorizationDb, actor: AuthorizationActor): Promise<SQL<boolean>> {
   const personal = dashboardConversationCondition(actor);
   if (actor.authorizingUserId) return sql<boolean>`(${personal} and ${issuePrivacyCondition(actor)})`;
   if (issuePrivacyMode() !== "enforce") return personal;
@@ -1195,6 +1312,9 @@ export async function issueReadSqlCondition(db: Db | DbTransaction, actor: Autho
 
 /** SQL equivalent used for project list/search pushdown. */
 export async function projectReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
+  if (actor.companyId && await ownerPrimaryAccess(db, actor, actor.companyId)) {
+    return sql<boolean>`${projects.companyId} = ${actor.companyId}`;
+  }
   if (actor.authorizingUserId) return projectPrivacyCondition(actor);
   if (issuePrivacyMode() !== "enforce") return sql<boolean>`true`;
   if (actor.source === "local_implicit" || actor.isInstanceAdmin) return sql<boolean>`true`;
@@ -1271,11 +1391,113 @@ export function authorizationDeniedDetails(decision: AuthorizationDecision) {
 }
 
 type ReadAuthorizationSnapshot = {
-  issues: Map<string, IssueAuthorizationRow & IssuePrivacyRow & { readable: boolean }>;
-  projects: Map<string, ProjectAuthorizationRow & ProjectPrivacyRow & { readable: boolean }>;
+  /** `readable` is absent when the actor's privacy predicate was not evaluated; decide() then reads it. */
+  issues: Map<string, IssueAuthorizationRow & IssuePrivacyRow & { readable?: boolean }>;
+  projects: Map<string, ProjectAuthorizationRow & Partial<ProjectPrivacyRow> & { readable?: boolean }>;
+  agents: Map<string, AgentAuthorizationRow | null>;
   runs: Map<string, { companyId: string; agentId: string; contextSnapshot: Record<string, unknown> } | null>;
   memo: Map<string, Promise<unknown>>;
+  /** Whether a user row exists, read in the same request. */
+  users?: Map<string, boolean>;
+  /** Active user membership in a company, read in the same request. */
+  responsibleUserMemberships?: Map<string, { companyId: string; membershipRole: string | null; status: string } | null>;
+  /** A task privacy result evaluated in the caller's read; used only for the same task and privacy actor. */
+  issuePrivacy?: { issueId: string; actorKey: string; readable: boolean };
 };
+
+/** The parts of an actor that the issue privacy predicate reads. */
+function issuePrivacyActorKey(actor: AuthorizationActor): string {
+  const agent = actor.type === "agent";
+  return JSON.stringify([actor.type, issuePrivacyPrincipal(actor)?.id ?? null,
+    agent ? actor.onBehalfOfUserId ?? null : null, agent ? actor.authorizingUserId ?? null : null]);
+}
+
+/**
+ * A column that evaluates decide()'s task privacy predicate for one actor in
+ * the caller's own read of an `issues` row. Only this module creates it; see
+ * `issueReadPrivacySelection`.
+ */
+export type IssueReadPrivacySelection = {
+  readonly column: SQL<boolean>;
+  readonly actorKey: string;
+};
+const issuedPrivacySelections = new WeakSet<IssueReadPrivacySelection>();
+
+/**
+ * The task privacy column for `actor`, to select with the `issues` row (it
+ * references the unaliased `issues` table), or null when decide() would not
+ * use it. Pass the selection and its value as `RetainedAuthorizationRows.issuePrivacy`.
+ * decide() uses the value only for the same task and an actor with the same
+ * privacy identity; otherwise it reads privacy itself.
+ */
+export function issueReadPrivacySelection(actor: AuthorizationActor): IssueReadPrivacySelection | null {
+  if (!actor.authorizingUserId && issuePrivacyMode() === "off") return null;
+  const selection: IssueReadPrivacySelection = Object.freeze({
+    column: sql<boolean>`(${issuePrivacyCondition(actor)})`.mapWith((value) => value === true || value === "t"),
+    actorKey: issuePrivacyActorKey(actor),
+  });
+  issuedPrivacySelections.add(selection);
+  return selection;
+}
+
+/**
+ * Raw rows a caller already read in the same request (for example the native
+ * runner's run/task/agent binding), so decide() does not read them again.
+ * Every row must be the current row for its id; decide() applies its usual
+ * company, status, policy, privacy and membership rules to them unchanged.
+ * Membership, grants, project privacy, and anything not supplied are still read.
+ */
+export type RetainedAuthorizationRows = {
+  agent?: AgentAuthorizationRow;
+  issue?: IssueAuthorizationRow & IssuePrivacyRow;
+  /** The issue's project row. Project privacy is still read when needed. */
+  project?: ProjectAuthorizationRow;
+  run?: { id: string; companyId: string; agentId: string; contextSnapshot: unknown };
+  /** The responsible or authorizing user's id and whether its user row exists. */
+  user?: { id: string; exists: boolean };
+  /** The responsible user's active membership row in the company, read in the same request. */
+  responsibleUserMembership?: {
+    companyId: string;
+    userId: string;
+    membership: { companyId: string; membershipRole: string | null; status: string } | null;
+  };
+  /** The value of an `issueReadPrivacySelection` column read with `issue`. */
+  issuePrivacy?: { selection: IssueReadPrivacySelection; readable: unknown };
+};
+
+/** An authorization service that uses rows the caller already read in this request. */
+export function authorizationServiceWithRetainedRows(db: Db | DbTransaction, retained: RetainedAuthorizationRows) {
+  const snapshot: ReadAuthorizationSnapshot = { issues: new Map(), projects: new Map(), agents: new Map(), runs: new Map(), memo: new Map(), users: new Map(), responsibleUserMemberships: new Map() };
+  if (retained.agent) {
+    const { id, companyId, role, status, reportsTo, permissions } = retained.agent;
+    snapshot.agents.set(id, { id, companyId, role, status, reportsTo, permissions });
+  }
+  if (retained.issue) {
+    // Raw rows only: a privacy verdict reaches decide() only through issuePrivacy.
+    const { readable: _readable, ...issue } = retained.issue as typeof retained.issue & { readable?: unknown };
+    snapshot.issues.set(issue.id, issue);
+    const privacy = retained.issuePrivacy;
+    if (privacy && issuedPrivacySelections.has(privacy.selection) && typeof privacy.readable === "boolean") {
+      snapshot.issuePrivacy = { issueId: issue.id, actorKey: privacy.selection.actorKey, readable: privacy.readable };
+    }
+  }
+  if (retained.project) {
+    const { id, companyId, executionWorkspacePolicy } = retained.project;
+    snapshot.projects.set(id, { id, companyId, executionWorkspacePolicy });
+  }
+  if (retained.run) {
+    snapshot.runs.set(retained.run.id, { companyId: retained.run.companyId, agentId: retained.run.agentId,
+      contextSnapshot: isPlainRecord(retained.run.contextSnapshot) ? retained.run.contextSnapshot : {} });
+  }
+  if (retained.user) snapshot.users!.set(retained.user.id, retained.user.exists);
+  if (retained.responsibleUserMembership) {
+    snapshot.responsibleUserMemberships!.set(
+      `${retained.responsibleUserMembership.companyId}:${retained.responsibleUserMembership.userId}`,
+      retained.responsibleUserMembership.membership,
+    );
+  }
+  return createAuthorizationService(db, snapshot);
+}
 
 type ReadAuthorizationResource = Extract<AuthorizationResource, { type: "issue" | "project" | "company" }>;
 
@@ -1311,6 +1533,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     actor: AuthorizationActor,
     resources: ReadAuthorizationResource[],
     options?: {
+      requireExistingIssues?: boolean;
       wrapDecision?: (
         resource: ReadAuthorizationResource,
         run: () => Promise<AuthorizationDecision>,
@@ -1324,6 +1547,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     actors: AuthorizationActor[],
     resources: ReadAuthorizationResource[],
     options?: {
+      requireExistingIssues?: boolean;
       wrapDecision?: (
         resource: ReadAuthorizationResource,
         run: () => Promise<AuthorizationDecision>,
@@ -1332,23 +1556,15 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   ): Promise<AuthorizationDecision[][]> {
     if (!actors.length) return [];
     const memo = new Map<string, Promise<unknown>>();
+    const agentRows: ReadAuthorizationSnapshot["agents"] = new Map();
     const runs: ReadAuthorizationSnapshot["runs"] = new Map();
-    const snapshots: ReadAuthorizationSnapshot[] = actors.map(() => ({ issues: new Map(), projects: new Map(), runs, memo }));
+    const snapshots: ReadAuthorizationSnapshot[] = actors.map(() => ({ issues: new Map(), projects: new Map(), agents: agentRows, runs, memo }));
     const batchActors: ResponsibleUserActorWithMemo[] = actors.map(actor => ({ ...actor, __responsibleUserSnapshotMemo: undefined }));
     // Only canonical IDs take this fast path. Other inputs keep the ordinary
     // lookup behavior, including PostgreSQL's handling of invalid UUIDs.
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     const runIds = resources.length ? [...new Set(batchActors.flatMap(actor => actor.type === "agent" && actor.runId
       && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(actor.runId) ? [actor.runId] : []))] : [];
-    for (let offset = 0; offset < runIds.length; offset += 500) {
-      const ids = runIds.slice(offset, offset + 500);
-      for (const id of ids) runs.set(id, null);
-      const rows = ids.length === 1 && supportsPreparedStatements(db)
-        ? await authorizationLoadRunPolicyStatement(db).execute({ runId: ids[0]! })
-        : await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
-            contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
-          }).from(heartbeatRuns).where(ids.length === 1 ? eq(heartbeatRuns.id, ids[0]!) : inArray(heartbeatRuns.id, ids));
-      for (const row of rows) runs.set(row.id, row);
-    }
     const allBypassPrivacy = batchActors.every((actor) =>
       actor.type === "board"
       && (actor.source === "local_implicit"
@@ -1357,13 +1573,52 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const privacyKey = (actor: AuthorizationActor) => JSON.stringify([actor.type, actor.agentId, actor.userId, actor.onBehalfOfUserId]);
     const privacyActors = [...new Map(batchActors.map(actor => [privacyKey(actor), actor])).values()];
     const privacyIndexes = batchActors.map(actor => privacyActors.findIndex(peer => privacyKey(peer) === privacyKey(actor)));
-    const issueIds = [...new Set(resources.flatMap(resource => resource.type === "issue" && resource.issueId ? [resource.issueId] : []))];
-    const initialProjectIds = new Set(resources.flatMap(resource => resource.type === "project" && resource.projectId ? [resource.projectId]
-      : resource.type === "issue" && resource.projectId ? [resource.projectId] : []));
+    const issueIds = [...new Set(resources.flatMap(resource =>
+      resource.type === "issue" && resource.issueId
+      && (!options?.requireExistingIssues || uuidPattern.test(resource.issueId))
+        ? [resource.issueId]
+        : [],
+    ))];
     const usePrepared = supportsPreparedStatements(db);
     const singlePrivacyBinding = usePrepared && privacyActors.length === 1
       ? singleActorPrivacyBinding(privacyActors[0]!)
       : null;
+    const singleAgentShape = singlePrivacyBinding
+      && (singlePrivacyBinding.shape === "agent:0" || singlePrivacyBinding.shape === "agent:1" || singlePrivacyBinding.shape === "agent:2")
+      ? singlePrivacyBinding.shape
+      : null;
+    const foldSingleAgentContext = Boolean(
+      !allBypassPrivacy
+      && singleAgentShape
+      && issueIds.length > 0
+      && runIds.length <= 1
+      && typeof singlePrivacyBinding?.params.principalId === "string"
+      && uuidPattern.test(singlePrivacyBinding.params.principalId),
+    );
+    if (!foldSingleAgentContext) {
+      for (let offset = 0; offset < runIds.length; offset += 500) {
+        const ids = runIds.slice(offset, offset + 500);
+        for (const id of ids) runs.set(id, null);
+        const rows = ids.length === 1 && supportsPreparedStatements(db)
+          ? await authorizationLoadRunPolicyStatement(db).execute({ runId: ids[0]! })
+          : await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+              contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
+            }).from(heartbeatRuns).where(ids.length === 1 ? eq(heartbeatRuns.id, ids[0]!) : inArray(heartbeatRuns.id, ids));
+        for (const row of rows) runs.set(row.id, row);
+      }
+    }
+    const eagerProjectIds = new Set(resources.flatMap(resource =>
+      resource.type === "project" && resource.projectId
+        ? [resource.projectId]
+        : resource.type === "issue" && resource.projectId && (!singlePrivacyBinding || !resource.issueId)
+          ? [resource.projectId]
+          : [],
+    ));
+    const issueResourceProjectIds = singlePrivacyBinding
+      ? new Set(resources.flatMap(resource =>
+          resource.type === "issue" && resource.issueId && resource.projectId ? [resource.projectId] : [],
+        ))
+      : new Set<string>();
     const loadProjectPrivacyChunks = async (idsToLoad: string[]) => {
       for (let offset = 0; offset < idsToLoad.length; offset += 500) {
         const chunkIds = idsToLoad.slice(offset, offset + 500);
@@ -1410,11 +1665,118 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         for (let offset = 0; offset < issueIds.length; offset += 500) {
           const chunkIds = issueIds.slice(offset, offset + 500);
           if (singlePrivacyBinding) {
+            if (foldSingleAgentContext && singleAgentShape) {
+              const actorAgentId = singlePrivacyBinding.params.principalId!;
+              const actorRunId = runIds[0] ?? null;
+              const rows = await authorizationDecideSingleAgentIssuesStatement(db, singleAgentShape)
+                .execute({ ...singlePrivacyBinding.params, ids: chunkIds, actorRunId });
+              if (rows.length > 0) {
+                const first = rows[0]!;
+                agentRows.set(
+                  actorAgentId,
+                  first.actorAgentId && first.actorAgentCompanyId && first.actorAgentRole && first.actorAgentStatus
+                    ? {
+                        id: first.actorAgentId,
+                        companyId: first.actorAgentCompanyId,
+                        role: first.actorAgentRole,
+                        status: first.actorAgentStatus,
+                        reportsTo: first.actorAgentReportsTo,
+                        permissions: first.actorAgentPermissions,
+                      }
+                    : null,
+                );
+                // Only the joined agent carries a current primary-owner check. Never
+                // seed this decision from caller-supplied retained rows.
+                const joinedActor = agentRows.get(actorAgentId);
+                if (joinedActor && ownerPrimaryCandidate(privacyActors[0]!, joinedActor.companyId) === joinedActor.id) {
+                  memo.set(readActorKey(actorAgentId), Promise.resolve({ ...joinedActor, ownerPrimary: first.actorOwnerPrimary }));
+                }
+                if (actorRunId) {
+                  runs.set(
+                    actorRunId,
+                    first.actorRunId && first.actorRunCompanyId && first.actorRunAgentId
+                      ? {
+                          companyId: first.actorRunCompanyId,
+                          agentId: first.actorRunAgentId,
+                          contextSnapshot: first.actorRunContextSnapshot ?? {},
+                        }
+                      : null,
+                  );
+                }
+              }
+              for (const row of rows) {
+                const issueSnapshot = {
+                  id: row.id,
+                  companyId: row.companyId,
+                  projectId: row.projectId,
+                  parentId: row.parentId,
+                  assigneeAgentId: row.assigneeAgentId,
+                  assigneeUserId: row.assigneeUserId,
+                  conversationAgentId: row.conversationAgentId,
+                  conversationUserId: row.conversationUserId,
+                  checkoutRunId: row.checkoutRunId,
+                  status: row.status,
+                  executionPolicy: row.executionPolicy,
+                  originKind: row.originKind,
+                  originId: row.originId,
+                  visibility: row.visibility,
+                  privacyRootIssueId: row.privacyRootIssueId,
+                  responsibleUserId: row.responsibleUserId,
+                  createdByUserId: row.createdByUserId,
+                  readable: row.readable,
+                };
+                const projectSnapshot = row.projectId && row.projectCompanyId !== null && row.projectVisibility !== null
+                  ? {
+                      id: row.projectId,
+                      companyId: row.projectCompanyId,
+                      executionWorkspacePolicy: row.projectExecutionWorkspacePolicy,
+                      visibility: row.projectVisibility,
+                      readable: row.projectReadable === true,
+                    }
+                  : null;
+                for (let index = 0; index < snapshots.length; index++) {
+                  snapshots[index].issues.set(row.id, issueSnapshot);
+                  if (projectSnapshot) snapshots[index].projects.set(projectSnapshot.id, projectSnapshot);
+                }
+              }
+              continue;
+            }
             const rows = await authorizationDecideSingleActorIssuesStatement(db, singlePrivacyBinding.shape)
               .execute({ ...singlePrivacyBinding.params, ids: chunkIds });
             for (const row of rows) {
-              for (let index = 0; index < snapshots.length; index++) snapshots[index].issues.set(row.id, row);
-              if (row.projectId && !initialProjectIds.has(row.projectId)) discoveredProjectIds.add(row.projectId);
+              const issueSnapshot = {
+                id: row.id,
+                companyId: row.companyId,
+                projectId: row.projectId,
+                parentId: row.parentId,
+                assigneeAgentId: row.assigneeAgentId,
+                assigneeUserId: row.assigneeUserId,
+                conversationAgentId: row.conversationAgentId,
+                conversationUserId: row.conversationUserId,
+                checkoutRunId: row.checkoutRunId,
+                status: row.status,
+                executionPolicy: row.executionPolicy,
+                originKind: row.originKind,
+                originId: row.originId,
+                visibility: row.visibility,
+                privacyRootIssueId: row.privacyRootIssueId,
+                responsibleUserId: row.responsibleUserId,
+                createdByUserId: row.createdByUserId,
+                readable: row.readable,
+              };
+              const projectSnapshot = row.projectId && row.projectCompanyId !== null && row.projectVisibility !== null
+                ? {
+                    id: row.projectId,
+                    companyId: row.projectCompanyId,
+                    executionWorkspacePolicy: row.projectExecutionWorkspacePolicy,
+                    visibility: row.projectVisibility,
+                    readable: row.projectReadable === true,
+                  }
+                : null;
+              for (let index = 0; index < snapshots.length; index++) {
+                snapshots[index].issues.set(row.id, issueSnapshot);
+                if (projectSnapshot) snapshots[index].projects.set(projectSnapshot.id, projectSnapshot);
+              }
             }
             continue;
           }
@@ -1430,14 +1792,19 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           }).from(issues).where(inArray(issues.id, chunkIds));
           for (const row of rows) {
             for (let index = 0; index < snapshots.length; index++) snapshots[index].issues.set(row.id, { ...row, readable: row.readable[privacyIndexes[index]] });
-            if (row.projectId && !initialProjectIds.has(row.projectId)) discoveredProjectIds.add(row.projectId);
+            if (row.projectId && !eagerProjectIds.has(row.projectId)) discoveredProjectIds.add(row.projectId);
           }
         }
       };
       await Promise.all([
         loadIssuePrivacyChunks(),
-        loadProjectPrivacyChunks([...initialProjectIds]),
+        loadProjectPrivacyChunks([...eagerProjectIds]),
       ]);
+      for (const projectId of issueResourceProjectIds) {
+        if (!eagerProjectIds.has(projectId) && !snapshots[0]!.projects.has(projectId)) {
+          discoveredProjectIds.add(projectId);
+        }
+      }
       if (discoveredProjectIds.size > 0) {
         await loadProjectPrivacyChunks([...discoveredProjectIds]);
       }
@@ -1450,10 +1817,24 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       // a few at a time, so a long list neither waits on them one by one nor
       // takes every pool connection at once.
       results.push(await mapWithConcurrency(resources, READ_DECISION_CONCURRENCY, resource => {
-        const runDecision = () => batch.decide({
-          actor: batchActors[index], resource,
-          action: resource.type === "issue" ? "issue:read" : resource.type === "project" ? "project:read" : "company_scope:read",
-        });
+        const runDecision = () => {
+          if (options?.requireExistingIssues && resource.type === "issue") {
+            const existing = resource.issueId
+              ? (snapshots[index]!.issues.get(resource.issueId) ?? snapshots[index]!.issues.get(resource.issueId.toLowerCase()))
+              : undefined;
+            if (!existing || existing.companyId !== resource.companyId) {
+              return Promise.resolve(deny({
+                action: "issue:read",
+                reason: "deny_company_boundary",
+                explanation: "Issue does not exist in the target company.",
+              }));
+            }
+          }
+          return batch.decide({
+            actor: batchActors[index], resource,
+            action: resource.type === "issue" ? "issue:read" : resource.type === "project" ? "project:read" : "company_scope:read",
+          });
+        };
         return options?.wrapDecision ? options.wrapDecision(resource, runDecision) : runDecision();
       }));
     }
@@ -1481,15 +1862,15 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   /**
-   * Another person's primary agent: only its owner and instance admins may change, pause, wake or assign
-   * work to it. Returns the denial, or null where the rule allows the actor or does not apply: the agent is
-   * nobody's primary agent, it acts on itself, or an agent acts under its own grants with no person behind it.
+   * Primary agents may communicate and assign work to peers. Changing a primary agent needs
+   * an owner's primary agent. Ordinary permissions and interaction policy still apply.
    */
   async function decidePrimaryAgentControl(input: {
     actor: AuthorizationActor;
     action: AuthorizationAction;
     companyId: string;
     agentId: string;
+    recurringAssignment?: true;
   }): Promise<AuthorizationDecision | null> {
     if (input.actor.type === "none") return null;
     if (input.actor.type === "agent" && input.actor.agentId === input.agentId) return null;
@@ -1497,7 +1878,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     if (input.actor.type === "agent" && !person) return null;
     if (await exemptFromPrimaryAgentRule(input.actor)) return null;
     const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
+    // Keep the existing right to direct one's own primary agent, including through a worker.
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
+    // Managing a peer agent never grants edits to a person's conversation with it.
+    if (input.actor.type === "agent" && input.action !== "issue:mutate") {
+      const contact = input.action === "agent:wake" || input.action === "issue:comment"
+        || (input.action === "tasks:assign" && !input.recurringAssignment);
+      if (await agentPeerAccess(db, input.actor, input.companyId, contact ? "contact" : "manage")) return null;
+    }
     return deny({
       action: input.action,
       reason: "deny_primary_agent_owner",
@@ -1538,18 +1926,19 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   /**
-   * A person's conversation with their own primary agent: company members may read it (subject to the
-   * ordinary issue:read and privacy decision); only that person and instance admins may write to it.
+   * A primary agent can message a peer. A person still needs to own the conversation or be an
+   * instance admin. The ordinary issue and privacy checks apply to both.
    */
   async function decidePrimaryConversationWrite(
     actor: AuthorizationActor,
     conversation: { companyId: string; conversationAgentId: string | null; conversationUserId: string | null },
+    postingComment = false,
   ): Promise<AuthorizationDecision | null> {
     const { companyId, conversationAgentId, conversationUserId } = conversation;
     if (!conversationAgentId || !conversationUserId || actor.type === "none") return null;
-    if (actor.type === "agent" && actor.agentId === conversationAgentId) return null;
-    const person = primaryAgentRulePerson(actor);
-    if (person === conversationUserId || (actor.type === "agent" && !person)) return null;
+    if (actor.type === "agent" && (actor.agentId === conversationAgentId || !actor.onBehalfOfUserId?.trim())) return null;
+    if (primaryAgentRulePerson(actor) === conversationUserId) return null;
+    if (postingComment && await agentPeerAccess(db, actor, companyId, "contact")) return null;
     if (await exemptFromPrimaryAgentRule(actor)) return null;
     const owner = (await primaryAgentOwners(db, companyId, conversationAgentId)).find((row) => row.userId === conversationUserId);
     if (!owner) return null;
@@ -1587,12 +1976,16 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   async function loadResponsibleUserSnapshot(companyId: string, userId: string): Promise<ResponsibleUserSnapshot> {
+    const retainedUser = readSnapshot?.users?.get(userId);
+    const membershipKey = `${companyId}:${userId}`;
+    const hasRetainedMembership = readSnapshot?.responsibleUserMemberships?.has(membershipKey) ?? false;
+    const retainedMembership = hasRetainedMembership ? readSnapshot!.responsibleUserMemberships!.get(membershipKey) ?? null : null;
     const [user, membershipRow] = await Promise.all([
-      (supportsPreparedStatements(db)
+      retainedUser !== undefined ? (retainedUser ? { id: userId } : null) : (supportsPreparedStatements(db)
         ? authorizationAuthUserStatement(db).execute({ userId })
         : db.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, userId))
       ).then((rows) => rows[0] ?? null),
-      getActiveMembership(companyId, "user", userId),
+      hasRetainedMembership ? retainedMembership : getActiveMembership(companyId, "user", userId),
     ]);
     const membership = membershipRow
       ? {
@@ -1740,20 +2133,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }
 
   async function loadAgent(agentId: string): Promise<AgentAuthorizationRow | null> {
+    if (readSnapshot?.agents.has(agentId)) return readSnapshot.agents.get(agentId)!;
     return batchRead(`agent:${agentId}`, async () => {
       return (supportsPreparedStatements(db)
         ? authorizationLoadAgentStatement(db).execute({ agentId })
-        : db
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            role: agents.role,
-            status: agents.status,
-            reportsTo: agents.reportsTo,
-            permissions: agents.permissions,
-          })
-          .from(agents)
-          .where(eq(agents.id, agentId))
+        : db.select(agentFields).from(agents).where(eq(agents.id, agentId))
       ).then((rows) => rows[0] ?? null);
     });
   }
@@ -1982,10 +2366,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     projectId: string | null | undefined,
   ) {
     if (!projectId) return false;
-    if (boundary.projectIds?.includes(projectId)) return true;
+    if (isProjectWithinLowTrustBoundary(boundary, projectId)) return true;
     if (!boundary.rootIssueId) return false;
-    const rootIssue = await loadIssue(boundary.rootIssueId);
-    return rootIssue?.companyId === boundary.companyId && rootIssue.projectId === projectId;
+    return isProjectWithinLowTrustBoundary(boundary, projectId, await loadIssue(boundary.rootIssueId));
   }
 
   function agentWithinLowTrustBoundary(
@@ -2505,7 +2888,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     action: AuthorizationAction;
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
-  }): Promise<AuthorizationDecision> {
+    primaryPeerIntent?: "resume";
+  }, primaryRuleActor = input.actor, readActor?: AgentAuthorizationRow | null): Promise<AuthorizationDecision> {
     const permissionKey = permissionForAction(input.action);
     const companyId = companyIdForResource(input.resource);
     if (input.action === "project:write_workspace" && (input.resource.type !== "issue" || !input.resource.projectId)) {
@@ -2764,7 +3148,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
       const primaryAgentId = primaryAgentControlTarget(input.action, input.resource);
       if (primaryAgentId) {
-        const denial = await decidePrimaryAgentControl({ actor: input.actor, action: input.action, companyId, agentId: primaryAgentId });
+        // Ordinary configure grants, self-assignment and self-edits must still pass
+        // the person's primary check. Waking oneself is still allowed.
+        const actor = input.action === "agent_config:update" || input.action === "agent_instructions:update"
+          || (primaryRuleActor.type === "agent" && primaryRuleActor.agentId === primaryAgentId && input.action !== "agent:wake")
+          ? input.actor : primaryRuleActor;
+        const denial = await decidePrimaryAgentControl({ actor, action: input.action, companyId, agentId: primaryAgentId });
         if (denial) return denial;
       }
       if (input.action === "attention:route") {
@@ -3030,13 +3419,19 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
-    const actorAgent = await loadAgent(actorAgentId);
+    const actorAgent = readActor === undefined ? await loadAgent(actorAgentId) : readActor;
     if (!actorAgent || actorAgent.companyId !== companyId) {
       return deny({
         action: input.action,
         reason: "deny_company_boundary",
         explanation: "Actor agent was not found in the target company.",
       });
+    }
+
+    // Waking a different agent used to be self-only, including for unattended workers.
+    if (input.action === "agent:wake" && input.resource.type === "agent" && input.resource.agentId !== actorAgentId
+        && !await agentPeerAccess(db, input.actor, companyId, "contact")) {
+      return deny({ action: input.action, reason: "deny_scope", explanation: "Only a primary agent may wake a peer." });
     }
 
     if (isConnectionManagementAction(input.action) &&
@@ -3370,12 +3765,14 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       });
     }
 
-    if (input.action === "agent:wake" && input.resource.type === "agent" && input.resource.agentId === actorAgentId) {
-      return allow({
-        action: input.action,
-        reason: "allow_self",
-        explanation: "Allowed because the actor is waking itself.",
-      });
+    if (input.action === "agent:wake" && input.resource.type === "agent" && input.resource.agentId) {
+      if (input.resource.agentId === actorAgentId) {
+        return allow({ action: input.action, reason: "allow_self", explanation: "Allowed because the actor is waking itself." });
+      }
+      const target = await loadAgent(input.resource.agentId);
+      if (target?.companyId === companyId && isSimpleAssignableAgentStatus(actorAgent.status)) {
+        return allow({ action: input.action, reason: "allow_company_agent", explanation: "Primary agents may wake peers in the same company." });
+      }
     }
 
     if (taskAssignmentAction) {
@@ -3440,6 +3837,28 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       }
       if (visibleIssueWriteDecision) return visibleIssueWriteDecision;
     }
+    // Only peer management, after the agent, scope and trust checks. This is not an
+    // instance-admin identity and grants no access to secrets or company settings.
+    if (input.resource.type === "agent" && input.resource.agentId && isSimpleAssignableAgentStatus(actorAgent.status)
+        && (input.action === "agent_config:read" || input.action === "agent_config:update"
+          || input.action === "agent_instructions:update" || input.action === "skill_config:update")
+        && await canManagePrimaryPeer(db, input.actor, { companyId, id: input.resource.agentId })) {
+      // Only the dedicated handlers name these operations. Other configuration
+      // requests need the ordinary grants below, never the peer exception.
+      const operation = input.scope?.primaryPeerOperation;
+      // Saving skills or binding instructions can normalize legacy ACPX Codex to
+      // native Codex and clear the peer's sessions. A migration needs ordinary grants.
+      const writesAdapter = input.action === "agent_instructions:update" || operation === "instructions" || operation === "skills";
+      const [migration] = writesAdapter ? await db.select({ id: agents.id }).from(agents).where(and(
+        eq(agents.companyId, companyId), eq(agents.id, input.resource.agentId), eq(agents.adapterType, "paperclip_runner"),
+        sql`${agents.adapterConfig}->>'provider' = 'acpx' and ${agents.adapterConfig}->>'acpxAgent' = 'codex'`,
+      )).limit(1) : [];
+      if (!migration && (input.action !== "agent_config:update" || operation === "profile" || operation === "instructions"
+          || operation === "skills" || operation === "pause" || input.primaryPeerIntent === "resume")) {
+        return allow({ action: input.action, reason: "allow_primary_peer_management", explanation: "An owner's primary agent may manage a peer primary agent." });
+      }
+    }
+
     if (
       input.action === "agent_config:update" &&
       input.resource.type === "agent" &&
@@ -3578,6 +3997,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         ? "RESPONSIBLE_USER_UNAUTHORIZED"
         : "RESPONSIBLE_USER_UNAVAILABLE";
 
+    if (agentDecision.reason === "allow_primary_peer_management" && input.resource.type === "agent"
+        && (input.action === "agent_config:read" || input.action === "agent_config:update"
+          || input.action === "agent_instructions:update" || input.action === "skill_config:update")
+        && snapshot.userExists && snapshot.activeMembership && snapshot.activeMembership.membershipRole !== "viewer") {
+      return agentDecision;
+    }
+
     if (
       activeResponsibleUserCanAuthorizeAgentGrantedSkillChange(
         input.action,
@@ -3605,7 +4031,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
             ignoreInstanceAdmin: true,
             source: "session",
           },
-        })
+        }, input.actor) // Check the person's permissions without mistaking an agent operation for a board click.
       : deny({
           action: input.action,
           reason: "deny_missing_membership",
@@ -3693,8 +4119,22 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     action: AuthorizationAction;
     resource: AuthorizationResource;
     scope?: Record<string, unknown> | null;
+    /** Internal to the resume handler. Never part of the caller's permission scope. */
+    primaryPeerIntent?: "resume";
   }, options?: { interactionPolicy: "defer_to_mutation" }): Promise<AuthorizationDecision> {
-    const agentDecision = await measureWorkspaceAuthorization("authorization.base", () => decideBase(input));
+    // Read the current primary binding in the same statement as the actor. Share the
+    // result only within this batch, not across requests or with a delegated user.
+    const readActorId = input.action === "issue:read" || input.action === "project:read"
+      ? ownerPrimaryCandidate(input.actor, input.resource.companyId) : null;
+    const { agentDecision, readActor } = await measureWorkspaceAuthorization("authorization.base", async () => {
+      const readActor = readActorId ? await batchRead(readActorKey(readActorId), async () => {
+        const rows = supportsPreparedStatements(db)
+          ? await authorizationLoadReadActorStatement(db).execute({ agentId: readActorId })
+          : await db.select({ ...agentFields, ownerPrimary }).from(agents).where(eq(agents.id, readActorId));
+        return rows[0] ?? null;
+      }) : undefined;
+      return { agentDecision: await decideBase(input, input.actor, readActor), readActor };
+    });
     const responsibleDecision = await measureWorkspaceAuthorization("authorization.responsible_user", () => applyResponsibleUserIntersection(input, agentDecision));
     const intersectedDecision = await measureWorkspaceAuthorization("authorization.authorizing_user", () => applyAuthorizingUserIntersection(input, responsibleDecision));
     const interactionActorId = currentPluginInteractionOrigin()?.agentId
@@ -3720,6 +4160,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: `Agent interaction is disabled by ${denial.permission}. A human permission manager can change this setting.` };
       }
     }
+    // The privacy layer is last: keep all earlier authorization and interaction decisions.
+    if (intersectedDecision.allowed && readActor?.ownerPrimary === true) return intersectedDecision;
     if (
       input.action === "project:read"
       && input.resource.type === "project"
@@ -3732,13 +4174,18 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       const resource = input.resource;
       const privacyDecision = await measureWorkspaceAuthorization("authorization.project_privacy", async () => {
         const retainedProject = readSnapshot?.projects.get(resource.projectId!);
-        const project = retainedProject?.companyId === resource.companyId ? retainedProject : await db
+        const retainedReadable = retainedProject?.companyId === resource.companyId
+          && typeof retainedProject.visibility === "string" && typeof retainedProject.readable === "boolean"
+          ? { project: { id: retainedProject.id, companyId: retainedProject.companyId, visibility: retainedProject.visibility },
+              readable: retainedProject.readable }
+          : null;
+        const project = retainedReadable ? retainedReadable.project : await db
           .select({ id: projects.id, companyId: projects.companyId, visibility: projects.visibility })
           .from(projects)
           .where(and(eq(projects.id, resource.projectId!), eq(projects.companyId, resource.companyId)))
           .then((rows) => rows[0] ?? null);
-        if (project && !(retainedProject?.companyId === resource.companyId
-          ? retainedProject.readable : await canActorReadProjectPrivacy(db, input.actor, project))) {
+        if (project && !(retainedReadable
+          ? retainedReadable.readable : await canActorReadProjectPrivacy(db, input.actor, project))) {
           const denied = deny({
             action: input.action,
             reason: "deny_project_private",
@@ -3827,11 +4274,17 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: "This personal dashboard conversation is private.",
         });
       }
-      const readable = typeof issue?.readable === "boolean"
-        ? issue.readable
-        : issue
-          ? await canActorReadIssuePrivacy(db, input.actor, issue)
-          : true;
+      const retainedPrivacy = readSnapshot?.issuePrivacy;
+      const retainedReadable = retainedPrivacy && retainedIssue?.companyId === resource.companyId
+        && retainedPrivacy.issueId === resource.issueId && retainedPrivacy.actorKey === issuePrivacyActorKey(input.actor)
+        ? retainedPrivacy.readable : undefined;
+      const readable = typeof retainedReadable === "boolean"
+        ? retainedReadable
+        : typeof issue?.readable === "boolean"
+          ? issue.readable
+          : issue
+            ? await canActorReadIssuePrivacy(db, input.actor, issue)
+            : true;
       if (!issue || readable) return intersectedDecision;
 
       const denied = deny({
@@ -3907,8 +4360,12 @@ export async function executionWorkspaceReadSqlCondition(db: Db | DbTransaction,
 }
 
 /** An approval may contain task-derived payload; every linked task must be readable. */
-export async function approvalReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
-  const readable = await issueReadSqlCondition(db, actor);
+export async function approvalReadSqlCondition(
+  db: Db | DbTransaction,
+  actor: AuthorizationActor,
+  precomputedReadCondition?: SQL<boolean>,
+): Promise<SQL<boolean>> {
+  const readable = precomputedReadCondition ?? await issueReadSqlCondition(db, actor);
   return sql<boolean>`not exists (
     select 1 from (values (${approvals.payload}->>'issueId'), (${approvals.payload}->>'sourceIssueId')) claimed(id)
       where claimed.id is not null and not exists (

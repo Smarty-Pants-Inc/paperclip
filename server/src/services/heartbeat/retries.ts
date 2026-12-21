@@ -1,4 +1,8 @@
+import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
+import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
+import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -74,6 +78,8 @@ import { logger } from "../../middleware/logger.js";
 import { parseObject } from "../../adapters/utils.js";
 import { logActivity } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
+import type { StrandedWorkspaceRetry } from "../recovery/service.js";
+import { workspaceWaitContext } from "../recovery/run-context-read.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
@@ -135,7 +141,7 @@ export interface HeartbeatRetryDependencies {
     message?: string;
     payload?: Record<string, unknown>;
     retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
-  }) => Promise<unknown>;
+  }, stage?: StrandedWorkspaceRetry["stageRefusal"]) => Promise<unknown>;
   escalatePlanApprovalResumeFailureNeedsAttention: (input: PlanApprovalResumeFailure) => Promise<string | null>;
   recordPlanApprovalResumeFailureRetry: (input: PlanApprovalResumeFailure & { retryRunId: string | null }) => Promise<string | null>;
   setRunStatusIfRunning: (runId: string, status: string, patch?: Partial<typeof heartbeatRuns.$inferInsert>) => Promise<{
@@ -541,8 +547,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       delayMs?: number;
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
+      workspaceWait?: StrandedWorkspaceRetry;
     },
   ) {
+    if (await refuseCapRetry(db, run)) {
+      return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: CAP_START_MESSAGE };
+    }
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
@@ -699,13 +709,15 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // issue binding: that could either violate the FK or misclassify history.
     const issueId = run.scopeKind === "issue" ? run.issueId : null;
 
+    const recordRefusal = (event: Parameters<typeof appendRunEvent>[1]) =>
+      opts?.workspaceWait?.stageRefusal ? appendRunEvent(run, event, opts.workspaceWait.stageRefusal) : appendRunEvent(run, event);
     const reportRetryExhausted = async () => {
       const exhaustion = {
         retryReason,
         scheduledRetryAttempt: consumedAttempts,
         maxAttempts,
       };
-      await appendRunEvent(run, {
+      await recordRefusal({
         eventType: "lifecycle",
         stream: "system",
         level: "warn",
@@ -752,7 +764,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (retryReason !== MAX_TURN_CONTINUATION_RETRY_REASON) {
       const invokability = await getAgentInvokability(agent);
       if (!invokability.invokable) {
-        await appendRunEvent(run, {
+        await recordRefusal({
           eventType: "lifecycle",
           stream: "system",
           level: "warn",
@@ -806,7 +818,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         now,
       });
       if (!gate.allowed) {
-        await appendRunEvent(run, {
+        await recordRefusal({
           eventType: "lifecycle",
           stream: "system",
           level: "warn",
@@ -860,6 +872,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...contextSnapshot,
         executionRetryAccounting: accountingForScheduledRetry(run, retryReason, schedule.attempt, now),
         retryOfRunId: run.id,
+        // The normal transient backoff must not outlive a newly linked approval.
+        ...(opts?.workspaceWait ? workspaceWaitContext(opts.workspaceWait) : {}),
         ...(opts?.preserveWakeContext
           ? { preparationWait: { kind: retryReason, attempt: schedule.attempt, nextAttemptAt: schedule.dueAt.toISOString() } }
           : { wakeReason, retryReason }),
@@ -949,6 +963,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "continuation_user_authorization_missing"
             | "workspace_verification_cleanup_pending"
             | "issue_execution_lock_changed"
+            | "workspace_wait_changed"
             | "person_stopped";
           issueId: string | null;
           details: Record<string, unknown>;
@@ -971,9 +986,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           retryReason !== MAX_TURN_CONTINUATION_RETRY_REASON &&
           retryReason !== INTERACTION_CONTINUATION_INFRA_RETRY_REASON
         ) {
-          if (issueId)
+          const lockIssueId = issueId ?? opts?.workspaceWait?.issueId;
+          if (lockIssueId)
             await tx.execute(
-              sql`select id from issues where company_id = ${run.companyId} and id = ${issueId} for update`,
+              sql`select id from issues where company_id = ${run.companyId} and id = ${lockIssueId} for update`,
             );
           await tx.execute(
             sql`select id from heartbeat_runs where company_id = ${run.companyId} and id = ${run.id} for update`,
@@ -997,8 +1013,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          if (opts?.workspaceWait && (opts.workspaceWait.issueId !== lockIssueId || !await opts.workspaceWait.stillNeeded(tx as unknown as Db))) {
+            return { outcome: "not_scheduled", errorCode: "workspace_wait_changed", issueId, details: {},
+              reason: "The task or its shared workspace wait changed before the retry was scheduled." };
+          }
           if (transientIssueId !== null) {
-            if (transientIssueId !== issueId)
+            if (transientIssueId !== lockIssueId)
               await tx.execute(
                 sql`select id from issues where company_id = ${run.companyId} and id = ${transientIssueId} for update`,
               );
@@ -1296,6 +1316,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               {
                 ...(issueId ? { issueId } : {}),
                 retryOfRunId: run.id,
+                ...(issueId ? await removalRetryPayload(tx as unknown as Db, run, issueId) : undefined),
                 ...interactionContinuationPayload,
                 retryReason,
                 ...(transientRecovery
@@ -1504,7 +1525,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     if (scheduleResult.outcome === "task_cap_spent") return reportRetryExhausted();
     if (scheduleResult.outcome === "not_scheduled") {
-      await appendRunEvent(run, {
+      await recordRefusal({
         eventType: "lifecycle",
         stream: "system",
         level: "warn",
@@ -2257,7 +2278,7 @@ export async function querySharedWorkspaceHolder(db: Db, input: {
       issues,
       and(
         eq(issues.companyId, heartbeatRuns.companyId),
-        sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+        eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`)),
       ),
     )
     .where(
@@ -2270,7 +2291,7 @@ export async function querySharedWorkspaceHolder(db: Db, input: {
         or(sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= ${staleCutoff.toISOString()}::timestamptz`,
           runOwnerFenceHeldSql()),
         eq(issues.projectWorkspaceId, input.projectWorkspaceId),
-        ne(sql`${issues.id}::text`, input.excludeIssueId),
+        isCanonicalUuid(input.excludeIssueId) ? ne(issues.id, input.excludeIssueId) : undefined,
         ...(input.honorIsolatedWorkspaceModes
           ? [
               or(
@@ -2319,7 +2340,7 @@ export async function queryExecutionWorkspaceHolder(db: Db, input: {
         eq(issues.executionWorkspaceId, input.executionWorkspaceId),
         or(
           eq(issues.executionRunId, heartbeatRuns.id),
-          sql`${issues.id}::text = coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`,
+          eq(issues.id, textAsUuid(sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`)),
         ),
       ),
     )

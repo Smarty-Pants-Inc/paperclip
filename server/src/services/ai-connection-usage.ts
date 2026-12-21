@@ -1,4 +1,5 @@
 import {
+  boundlessApiOrigin,
   supportsAiConnectionUsage,
   type AiConnectionMetadata,
   type AiConnectionUsage,
@@ -7,7 +8,7 @@ import {
 } from "@paperclipai/shared";
 import { parseGrokAuthPayload } from "@paperclipai/adapter-grok-local/server";
 import type { Db } from "@paperclipai/db";
-import { assertAgySignInAllowed } from "./agy-sign-in.js";
+import { resolveAgySignIn } from "./agy-sign-in.js";
 
 type Observation = Pick<AiConnectionUsage, "source" | "planType" | "limits" | "overage">;
 type ObjectValue = Record<string, unknown>;
@@ -317,6 +318,83 @@ async function openrouter(credential: string, request: typeof fetch): Promise<Ob
   return { source: "openrouter_key", planType: null, limits, overage: null };
 }
 
+async function boundless(credential: string, region: string | undefined, request: typeof fetch): Promise<Observation> {
+  const body = await readUsage(`${boundlessApiOrigin(region)}/v1/credits`, {
+    Authorization: `Bearer ${requireToken(credential)}`,
+  }, request);
+  const unit = (string(body.currency) ?? "USD").toUpperCase();
+  const availableBalance = signedNumber(body.balance);
+  const totalCredits = number(body.total_credits);
+  const totalSpent = number(body.total_spent);
+  const key = object(body.key);
+  const keySpent = number(key.spent);
+  const keyLimit = number(key.limit);
+  const plan = object(body.plan);
+  const planAllowance = number(plan.allowance);
+  const planUsed = number(plan.used);
+  const planLeft = number(plan.left);
+  const planPercent = number(plan.percent);
+  const planTeamCredits = number(plan.team_credits);
+  const planOverage = bool(plan.overage);
+  const hasSeatPlan = planAllowance != null || planUsed != null || planLeft != null || planPercent != null;
+  const limits: AiConnectionUsageLimit[] = [];
+  if (hasSeatPlan) {
+    limits.push(limit({
+      id: "seat_plan",
+      label: string(plan.name) ? `${string(plan.name)} plan` : "Seat plan",
+      scope: "seat_plan",
+      used: planUsed,
+      limit: planAllowance,
+      remaining: planLeft,
+      usedPercent: planPercent,
+      unit,
+      resetsAt: timestamp(plan.period_end),
+      limitReached: planLeft != null ? planLeft <= 0 : null,
+    }));
+  }
+  if (keySpent != null || keyLimit != null) {
+    const remaining = keyLimit != null && keySpent != null ? Math.max(0, keyLimit - keySpent) : null;
+    limits.push(limit({
+      id: "key_credits",
+      label: "API key credit cap",
+      scope: "api_key",
+      used: keySpent,
+      limit: keyLimit,
+      remaining,
+      unit,
+      limitReached: keyLimit != null && keySpent != null ? keySpent >= keyLimit : null,
+    }));
+  }
+  if (totalCredits != null || totalSpent != null || planTeamCredits != null || (!hasSeatPlan && availableBalance != null)) {
+    // Boundless's top-level `balance` combines seat plan left + Team credits when a seat plan is active,
+    // while `total_credits - total_spent` (and `plan.team_credits`) report Team credits specifically.
+    const remaining = totalCredits != null && totalSpent != null
+      ? Math.max(0, totalCredits - totalSpent)
+      : planTeamCredits ?? (!hasSeatPlan ? availableBalance : null);
+    limits.push(limit({
+      id: "team_credits",
+      label: "Team credits",
+      scope: null,
+      used: totalSpent,
+      limit: totalCredits,
+      remaining,
+      unit,
+      limitReached: remaining != null ? remaining <= 0 : null,
+    }));
+  }
+  return {
+    source: "boundless_credits",
+    planType: string(plan.name) ?? string(plan.tier),
+    limits,
+    overage: availableBalance == null && planOverage == null ? null : overage({
+      enabled: planOverage,
+      available: availableBalance == null ? null : availableBalance > 0,
+      balance: availableBalance,
+      unit: availableBalance == null ? null : unit,
+    }),
+  };
+}
+
 /** agy reports remaining fractions per model group, not account-wide usage.
  * A bucket with no count or fraction is still a window, not a zero balance. */
 export function parseAgyUsage(stdout: string): Observation {
@@ -376,17 +454,17 @@ const messages: Record<NonNullable<AiConnectionUsage["errorCode"]>, string> = {
 };
 
 /** Keep the existing usage response fields, never the execution account or path. */
-export function usageMetadata({ agyOsUser, agyEnvironmentId, agyPath, ...metadata }: AiConnectionMetadata) {
+export function usageMetadata({ agyOsUser, agyEnvironmentId, agyPath, agyAgentId, ...metadata }: AiConnectionMetadata) {
   return metadata;
 }
 
 export function accountUsageSupported(metadata: AiConnectionMetadata, companyId?: string): boolean {
-  const { provider, method, agyOsUser, agyEnvironmentId, agyPath } = metadata;
-  if (!supportsAiConnectionUsage(provider, method, agyOsUser)) return false;
+  const { provider, method, agyOsUser, agyEnvironmentId } = metadata;
+  if (!supportsAiConnectionUsage(provider, method, metadata.routing, agyOsUser)) return false;
   if (provider !== "google") return true;
   if (!companyId || !agyOsUser || agyEnvironmentId === undefined || metadata.routing || metadata.usePaidCredits !== false) return false;
   try {
-    assertAgySignInAllowed(companyId, { agyOsUser, agyEnvironmentId, agyPath });
+    resolveAgySignIn(companyId, metadata, metadata.agyAgentId);
     return true;
   } catch {
     // Stale assignments must not advertise usage after the operator disables them.
@@ -399,7 +477,7 @@ export async function probeAiConnectionUsage(
   credential: string,
   options: { request?: typeof fetch; db?: Db; companyId?: string } = {},
 ): Promise<Omit<AiConnectionUsage, "connectionId" | "grantId">> {
-  const { provider, agyOsUser, agyEnvironmentId, agyPath } = metadata;
+  const { provider, agyOsUser, agyEnvironmentId } = metadata;
   const base = { ...usageMetadata(metadata), checkedAt: new Date().toISOString(), source: null, planType: null, limits: [], overage: null };
   if (provider === "github" || !accountUsageSupported(metadata, options.companyId)) {
     return { ...base, status: "unsupported", errorCode: "unsupported", message: messages.unsupported };
@@ -410,10 +488,13 @@ export async function probeAiConnectionUsage(
         throw new ProbeFailure("connection_unavailable");
       }
       const { readAgyUsage } = await import("./agy-usage.js");
-      const stdout = await readAgyUsage(options.db, options.companyId, { agyOsUser, agyEnvironmentId, agyPath });
+      const stdout = await readAgyUsage(options.db, options.companyId, metadata);
       return { ...base, ...parseAgyUsage(stdout), status: "ok", checkedAt: new Date().toISOString() };
     }
-    const observation = await probes[provider](credential, options.request ?? fetch);
+    const request = options.request ?? fetch;
+    const observation = metadata.routing?.kind === "boundless"
+      ? await boundless(credential, metadata.routing.region, request)
+      : await probes[provider](credential, request);
     if (!observation.limits.some((entry) => entry.usedPercent != null || entry.used != null || entry.limit != null || entry.limitReached != null || entry.allowed != null)
       && !Object.values(observation.overage ?? {}).some((value) => typeof value === "number" || typeof value === "boolean")) throw new ProbeFailure("invalid_response");
     return { ...base, ...observation, status: "ok", checkedAt: new Date().toISOString() };

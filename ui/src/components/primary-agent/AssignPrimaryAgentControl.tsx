@@ -26,14 +26,18 @@ function personLabel(entry: { principalId: string; user: { name: string | null; 
   return name && name !== unique ? `${name} (${unique})` : unique;
 }
 
-export function AssignPrimaryAgentControl({ agent }: { agent: Agent }) {
+export function AssignPrimaryAgentControl({ agent, enabled = true }: { agent: Agent; enabled?: boolean }) {
   const [open, setOpen] = useState(false);
   const [userId, setUserId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
-  const access = useQuery({ queryKey: queryKeys.access.currentBoardAccess, queryFn: () => accessApi.getCurrentBoardAccess() });
-  const mayAssign = access.data?.isInstanceAdmin === true || access.data?.source === "local_implicit";
+  const access = useQuery({
+    queryKey: queryKeys.access.currentBoardAccess,
+    queryFn: () => accessApi.getCurrentBoardAccess(),
+    enabled,
+  });
+  const mayAssign = enabled && (access.data?.isInstanceAdmin === true || access.data?.source === "local_implicit");
   const people = useQuery({
     queryKey: ["primary-agent", agent.companyId, "assign-people"] as const,
     queryFn: () => accessApi.listUserDirectory(agent.companyId),

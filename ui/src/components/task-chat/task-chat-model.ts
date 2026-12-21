@@ -135,6 +135,8 @@ export interface TaskChatMessageItem {
   nativeEndPending?: boolean;
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
+  hasContinuation?: boolean;
+  fastReplyText?: string;
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
   id: string;
@@ -149,6 +151,8 @@ export interface TaskChatMessageItem {
   kvLabels?: Record<string, string> | null;
   schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
   text: string;
+  /** "plain": a person's text from the plain chat composer, shown exactly as typed. Unset: Markdown. */
+  bodyFormat?: "plain";
   /** Runner-authored output channel. Legacy adapters leave this unset. */
   channel?: "progress" | "final" | "unknown";
   /** Transport attribution for an inbound human comment. */

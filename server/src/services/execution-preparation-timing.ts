@@ -41,6 +41,14 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "github_stop" | "coordinator_release" | "instruction_checkpoint"
   | "instruction_changes" | "warm_release" | "instruction_collection"
   | "attachment_staging" | "warm_restore" | "span_persistence" | "state_migration"
+  | "retire_superseded_warm" | "wait_warm_settled" | "retire_ended_sandbox_warm"
+  | "retire_warm_entry" | "warm_session_close" | "warm_instruction_collection"
+  | "refresh_warm_projection" | "accounting_history" | "plugin_task_describe"
+  | "instruction_copy_check" | "retire_released_controller" | "startup_context_fallback"
+  | "usage_delivery" | "instruction_rehydrate" | "review_run" | "runner_env"
+  | "plugin_task_owner" | "plugin_task_credentials" | "plugin_task_credential_handoff"
+  | "plugin_task_resume_lookup" | "plugin_task_resumed_reset"
+  | "warm_app_catalog" | "startup_reuse_emit"
   | "warm_predecessor_retire" | "warm_predecessor_close" | "warm_predecessor_instruction_collection";
 
 export type ExecutionPhase =
@@ -122,7 +130,7 @@ export type ExecutionPhase =
   | "workspace.remote.export_cleanup" | "workspace.remote.snapshot_lookup" | "workspace.remote.retired_check"
   | "workspace.remote.snapshot_download" | "workspace.remote.directory_prepare" | "workspace.remote.repositories"
   | "workspace.remote.recovery_attachments" | "workspace.remote.commit" | "workspace.remote.provision"
-  | "workspace.remote.initial_save"
+  | "workspace.remote.initial_stage" | "workspace.remote.initial_save"
   | "environment.acquire.settle_wait" | "environment.acquire.fingerprint" | "environment.acquire.pass_over"
   | "environment.acquire.candidates" | "environment.acquire.guards" | "environment.acquire.last_run"
   | "environment.acquire.snapshot_qualification" | "environment.acquire.guard_export_pending" | "environment.acquire.guard_legacy_shutdown"
@@ -139,7 +147,9 @@ export type ExecutionPhase =
   | "execution.usage_startup" | "execution.mcp_handoff" | "execution.secret_store" | "execution.dispatch_admission" | "execution.budget_reservation" | "execution.dispatch_gate"
   | "completion.run" | "completion.output" | "completion.terminal_write" | "completion.cost" | "completion.liveness" | "completion.summary"
   | "response.transaction" | "response.transaction.entry" | "response.transaction.commit" | "response.transaction.rollback" | "response.row_lock" | "response.write"
-  | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish";
+  | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish"
+  | "warm_close.release" | "warm_close.retire_controller" | "warm_close.checkpoint"
+  | "warm_close.checkpoint.sync_out" | "warm_close.checkpoint.row_lock";
 
 // recordRunId: the run whose preparation log receives nested measureRunPhase
 // steps. A traced step opens its own scope, so it carries its preparation
@@ -206,13 +216,18 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  * dispatch is visible without an OTLP endpoint. Bounded: phases under 50 ms are
  * left out, at most 200 per run, and at most 256 runs are held until drained.
  */
-/** What a step may say about itself beyond its timing: sizes, and for a retirement the reason it was taken. */
-export type PhaseDetails = { fileCount?: number; bytes?: number; reason?: string };
+/** What a step may say about itself beyond its timing: sizes, the dispatched method, and for a retirement the reason it was taken. */
+export type PhaseDetails = { fileCount?: number; bytes?: number; reason?: string; method?: string };
 export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed";
-  attributes?: { reason: string } };
-function reasonAttributes(details: PhaseDetails | undefined): RecordedPreparationPhase["attributes"] {
-  const reason = details?.reason;
-  return typeof reason === "string" && /^[\x20-\x7e]{1,120}$/.test(reason) ? { reason } : undefined;
+  attributes?: { reason?: string; method?: string } };
+function detailAttributes(details: PhaseDetails | undefined): RecordedPreparationPhase["attributes"] {
+  if (!details) return undefined;
+  const attributes: NonNullable<RecordedPreparationPhase["attributes"]> = {};
+  for (const key of ["reason", "method"] as const) {
+    const value = details[key];
+    if (typeof value === "string" && /^[\x20-\x7e]{1,120}$/.test(value)) attributes[key] = value;
+  }
+  return Object.keys(attributes).length > 0 ? attributes : undefined;
 }
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
@@ -334,13 +349,16 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
   try {
     const parent = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
     const trigger = parent ? undefined : trace.getActiveSpan()?.spanContext();
-    const reason = reasonAttributes(counts)?.reason;
+    const details = detailAttributes(counts);
+    const reason = details?.reason;
+    const method = details?.method;
     const traced = trace.getTracer(name.startsWith("heartbeat.prepare.") ? "paperclip.heartbeat-preparation"
       : name.startsWith("native.controller.") ? "paperclip.native-controller" : "paperclip.execution").startActiveSpan(name, {
       attributes: { [EXECUTION_PREPARATION_SPAN_ATTRS.runId]: createHash("sha256").update(runId).digest("hex").slice(0, 12),
         ...Object.fromEntries((["fileCount", "bytes"] as const).flatMap(key =>
           typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && counts[key]! >= 0
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
+        ...(method ? { [EXECUTION_PREPARATION_SPAN_ATTRS.method]: method } : {}),
         ...(reason ? { "paperclip.execution.reason": reason } : {}),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
@@ -394,7 +412,7 @@ export function measureRunPhase<T>(phase: ExecutionPhase, work: () => T | Promis
       return value;
     } finally {
       if (recordedRunId) {
-        const attributes = reasonAttributes(counts);
+        const attributes = detailAttributes(counts);
         recordPreparationPhase(recordedRunId, { name: phase, startedAtMs, endedAtMs: Date.now(), outcome, ...(attributes ? { attributes } : {}) });
       }
     }

@@ -1,7 +1,8 @@
+import { liveAppContext, usesLiveApps } from "./app-tool-contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
-import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../connection-instructions.js";
+import { connectionInstructionsWithUnavailableNotice, type ConnectionReplay } from "../connection-instructions.js";
 import { readNativeStartupCleanup } from "./native-startup-cleanup-marker.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
@@ -23,6 +24,7 @@ import { hasNativeExecutionStartEvidence } from "./native-execution-start-eviden
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
+import type { KeptPiCrash } from "./native-terminal-hold.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
@@ -78,18 +80,19 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
-  options?: { codeModeEnabled?: boolean },
+  options?: { codeModeEnabled?: boolean; liveApps?: boolean },
 ): string {
   // Ours: the deployment switch is the outer gate. While it is off (the default)
   // the served contract is exactly the earlier v20 one, whatever the instance's
   // Code Mode setting says, so a kept provider session resumes across builds.
-  // While it is on, upstream's Code Mode setting decides (v22).
+  // While on, live app discovery uses v23 and legacy discovery uses v22.
   const scriptTool = runPaperclipScriptEnabled();
   const codeModeEnabled = scriptTool && options?.codeModeEnabled === true;
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: scriptTool ? "paperclip.native-tool-contract.v22" : "paperclip.native-tool-contract.v20",
+        schema: !scriptTool ? "paperclip.native-tool-contract.v20"
+          : options?.liveApps ? "paperclip.native-tool-contract.v23" : "paperclip.native-tool-contract.v22",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -222,7 +225,7 @@ export const LEGACY_V21_REMOTE_CODEX_TOOL_CONTRACT_FINGERPRINT =
 /**
  * Returns `lockedFingerprint` when it is one of the server's valid native
  * tool-contract fingerprints for `(executionTargetKind, providerKind)` — either
- * `v22` (`codeModeEnabled: false | true`) or, for Codex, the previous-release
+ * the switch-selected contract (v20 or v22/v23), or, for Codex, the previous-release
  * `v21` contract. Rejects unrecognized, foreign-target, or foreign-provider
  * fingerprints by returning `undefined`.
  */
@@ -234,14 +237,14 @@ export function resolveValidLockedToolContractFingerprint(input: {
   if (typeof input.lockedFingerprint !== "string" || input.lockedFingerprint.length === 0) {
     return undefined;
   }
-  const allowed = new Set<string>([
-    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-      codeModeEnabled: false,
-    }),
-    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-      codeModeEnabled: true,
-    }),
-  ]);
+  const allowed = new Set<string>();
+  for (const liveApps of [false, true]) {
+    for (const codeModeEnabled of [false, true]) {
+      allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+        codeModeEnabled, liveApps,
+      }));
+    }
+  }
   if (input.providerKind === "codex") {
     allowed.add(legacyV21CodexToolContractFingerprintForTarget(input.executionTargetKind));
   }
@@ -955,11 +958,14 @@ export function buildNativeExecutionWithCheckpoint(input: {
   allowPiSkillVersionChange?: boolean;
   /** The fingerprint kept this exact saved task session across an instructions edit. */
   allowPiInstructionChange?: boolean;
-  /** The fingerprint kept this exact saved task session under its previous connection-instruction composition: this run's omissions. */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  /** The fingerprint verified the prior guidance and app selection of this task session. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
+  /** null = the requested crash resume has no matching watchdog delivery. */
+  keptPiCrash?: KeptPiCrash | null;
+  vetoPiPromptComposition?: boolean;
   codeModeEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
@@ -985,6 +991,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
+        vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
@@ -993,6 +1000,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         allowPiInstructionChange: input.allowPiInstructionChange,
         allowPiConnectionNotice: input.allowPiConnectionNotice,
         requireSameSession: input.requireSameSession,
+        keptPiCrash: input.keptPiCrash,
         codeModeEnabled: input.codeModeEnabled,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
@@ -1002,6 +1010,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: execution,
+        vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
         toolRefreshOnResume: input.toolRefreshOnResume,
@@ -1010,6 +1019,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         allowPiInstructionChange: input.allowPiInstructionChange,
         allowPiConnectionNotice: input.allowPiConnectionNotice,
         requireSameSession: input.requireSameSession,
+        keptPiCrash: input.keptPiCrash,
         codeModeEnabled: input.codeModeEnabled,
       })
     : null;
@@ -1024,6 +1034,9 @@ export function buildNativeExecutionWithCheckpoint(input: {
     warnNativeCheckpointNotAccepted("fresh_execution", execution.binding.runId,
       input.previousRun?.nativeSessionId, "accepted", input.previousRun ? "rejected" : "missing");
   } catch { /* measuring only */ }
+  // No bootstrap fallback for this delivery. The executor settles the missing rebind as a
+  // permanent checkpoint refusal under its lease, before it dispatches to the provider.
+  if (input.keptPiCrash !== undefined) return { execution, checkpoint: null, normalizedSessionId: input.normalizedSessionId };
   // Rebuild both task context and wake instructions. Merely rotating the ID
   // leaves a fresh provider with a compact delta and missing task context.
   const normalizedSessionId = randomUUID();
@@ -1042,6 +1055,10 @@ export function nativeRuntimeContextsMatch(
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
 ): boolean {
+  if (liveAppContext(previous) !== liveAppContext(current)) return false;
+  // A live snapshot pins the contract only. A driver that retains yesterday's
+  // declarations cannot safely resume it without refreshing the tools.
+  if (liveAppContext(current) && !toolRefreshOnResume) return false;
   return previous.aggregateDigest === current.aggregateDigest ||
     (toolRefreshOnResume === true && canonicalNativeRuntimeContextDigest({ ...previous, mcp: current.mcp }) === current.aggregateDigest);
 }
@@ -1122,58 +1139,93 @@ export function piInstructionsOnlyChanged(
   }) === current.aggregateDigest;
 }
 
-/**
- * Fork (pi_rpc): a release that changes only the runtime prompt (its template revision and text). The prompt reaches a Pi session only as
- * the system text of each launch (composeNativeSystemInstructions), which a resumed Pi session takes at its next turn, as it does an edited
- * AGENTS.md. Strict and alone: both sides Pi with exactly the same provider (model and settings), and every other part of the runtime
- * context exactly equal (the tool set, skills, instructions and connection instructions). It never composes with another rule (tool refresh,
- * a skill or instructions replay, a Pi model change): a prompt change together with any other change still refuses.
- */
-export function piRuntimePromptOnlyChanged(previous: NativeExecutionInput, current: NativeExecutionInput): boolean {
+type PiReplayAuthority = {
+  toolRefreshOnResume?: boolean;
+  allowPiSkillVersionChange?: boolean;
+  allowPiInstructionChange?: boolean;
+};
+
+function piReplayMatches(saved: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot,
+  { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange }: PiReplayAuthority): boolean {
+  return nativeRuntimeContextsMatch(saved, current, toolRefreshOnResume) ||
+    (allowPiSkillVersionChange === true && piSkillVersionsOnlyChanged(saved, current, toolRefreshOnResume)) ||
+    (allowPiInstructionChange === true && piInstructionsOnlyChanged(saved, current, toolRefreshOnResume)) ||
+    (allowPiSkillVersionChange === true && allowPiInstructionChange === true &&
+      piSkillVersionsAndInstructionsChanged(saved, current, toolRefreshOnResume));
+}
+
+/** Pi reads the release prompt at launch. Substitute only that part, then apply the same
+ * independent replay checks as a same-release turn. This never authorizes live process reuse. */
+export function piRuntimePromptRefreshMatches(previous: NativeExecutionInput, current: NativeExecutionInput,
+  authority?: PiReplayAuthority): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return false;
   if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" || JSON.stringify(previous.provider) !== JSON.stringify(current.provider)) return false;
-  const { aggregateDigest: _previousDigest, ...parts } = previous.runtimeContext;
-  return !isDeepStrictEqual(previous.runtimeContext.prompt, current.runtimeContext.prompt) &&
-    canonicalNativeRuntimeContextDigest({ ...parts, prompt: current.runtimeContext.prompt }) === current.runtimeContext.aggregateDigest;
+  const saved = previous.runtimeContext, next = current.runtimeContext;
+  if (isDeepStrictEqual(saved.prompt, next.prompt)) return false;
+  const refreshed = { ...saved, prompt: next.prompt };
+  refreshed.aggregateDigest = canonicalNativeRuntimeContextDigest(refreshed);
+  // Preserve the existing prompt-only match. Composing other changes requires a different
+  // release and run of this exact session, never a model or connection-text change.
+  if (refreshed.aggregateDigest === next.aggregateDigest) return true;
+  return authority !== undefined && saved.prompt.revision !== next.prompt.revision &&
+    previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
+    previous.binding.agentId === current.binding.agentId && previous.binding.companyId === current.binding.companyId &&
+    previous.session.normalizedSessionId === current.session.normalizedSessionId &&
+    isDeepStrictEqual(saved.connectionInstructions, next.connectionInstructions) &&
+    piReplayMatches(refreshed, next, authority);
 }
 
 /**
- * Fork (pi_rpc): a session saved while connection-availability notices were part of the standing connection instructions.
- * Its saved block is exactly this run's standing block with this run's notice appended (the previous composition,
- * connection-instructions.ts). The previous context with the current block in its place, or null when it is not exactly
- * that. `omissions` is the fingerprint's own authorization for this saved task session: this run's omissions, verified by
- * connection id (verifiedLegacyNoticeOmissions); without them nothing is accepted, and no text is recognized. A Pi launch, a resumed
- * session included, carries the connection instructions in its system text, so the session takes the standing text at its
- * next turn, and this turn's notice reaches it in the wake.
+ * Compare the previous Pi context with this turn's connection selection substituted. Require either the exact
+ * availability change verified at preparation, or a saved block with the verified legacy notice appended.
+ * The result is for comparison only: the next launch takes the current instructions and skill lease.
  */
 export function piConnectionNoticeMoved(
   previous: NativeRuntimeContextSnapshot,
   current: NativeRuntimeContextSnapshot,
-  omissions: ReadonlyArray<ConnectionInstructionOmission> | undefined,
+  omissions: ReadonlyArray<ConnectionReplay> | undefined,
 ): NativeRuntimeContextSnapshot | null {
   const saved = previous.connectionInstructions, standing = current.connectionInstructions ?? null;
-  if (!saved || isDeepStrictEqual(saved, standing) || !omissions?.length) return null;
-  // Exactly the previous composition of this run's standing block and this run's verified omissions, byte for byte.
-  if (!isDeepStrictEqual(connectionInstructionsWithUnavailableNotice(standing, omissions), saved)) return null;
+  if (!omissions?.length || isDeepStrictEqual(saved ?? null, standing)) return null;
+  if (omissions.length === 1 && "availability" in omissions[0]!) {
+    const { from, to, removed, added } = omissions[0].availability;
+    const digest = (block: typeof saved | null) => block ? createHash("sha256").update(block.text).digest("hex") : null;
+    if (digest(saved) !== from || digest(standing) !== to || (saved?.digest ?? null) !== from || (standing?.digest ?? null) !== to) return null;
+    // Only whole approved app skills from the sources that changed availability can move. The usual matcher below
+    // still checks every other skill (including version replay), the prompt, instructions and tool contract.
+    const skills = [...previous.skills];
+    for (const [key, name, bundle] of removed) {
+      const index = skills.findIndex(s => s.key === key && s.runtimeName === name && s.bundle.digest === bundle && s.versionId === null);
+      if (index < 0 || current.skills.some(s => s.key === key)) return null;
+      skills.splice(index, 1);
+    }
+    for (const [key, name, bundle] of added) {
+      const skill = current.skills.find(s => s.key === key && s.runtimeName === name && s.bundle.digest === bundle && s.versionId === null);
+      if (!skill || skills.some(s => s.key === key)) return null;
+      skills.push(skill);
+    }
+    previous = { ...previous, skills };
+  } else {
+    const notices = omissions.filter(o => "id" in o);
+    if (!saved || notices.length !== omissions.length || !isDeepStrictEqual(connectionInstructionsWithUnavailableNotice(standing, notices), saved)) return null;
+  }
   const { aggregateDigest: _digest, connectionInstructions: _saved, ...parts } = previous;
   const moved = { ...parts, ...(standing ? { connectionInstructions: standing } : {}) };
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
 }
 
-function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput, toolRefreshOnResume?: boolean,
-  allowPiSkillVersionChange?: boolean, allowPiInstructionChange?: boolean,
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>): boolean {
+function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: NativeExecutionInput,
+  options: PiReplayAuthority & { allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>; vetoPiPromptComposition?: boolean }): boolean {
+  const { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange, allowPiConnectionNotice } = options;
+  // A Pi prompt, skill or notice exception cannot authorize stale app declarations.
+  if (usesLiveApps(previous) !== usesLiveApps(current) || (usesLiveApps(current) && !toolRefreshOnResume)) return false;
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return true;
   const pi = previous.provider.kind === "pi_rpc" && current.provider.kind === "pi_rpc";
+  if (!pi) return nativeRuntimeContextsMatch(previous.runtimeContext, current.runtimeContext, toolRefreshOnResume);
+  const authority = { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange };
   const matches = (saved: NativeExecutionInput & { runtimeContext: NativeRuntimeContextSnapshot }) =>
-    nativeRuntimeContextsMatch(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
-    (allowPiSkillVersionChange === true && pi &&
-      piSkillVersionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
-    (allowPiInstructionChange === true && pi &&
-      piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
-    (allowPiSkillVersionChange === true && allowPiInstructionChange === true && pi &&
-      piSkillVersionsAndInstructionsChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) ||
-    piRuntimePromptOnlyChanged(saved, current);
+    piReplayMatches(saved.runtimeContext, current.runtimeContext, authority) ||
+    piRuntimePromptRefreshMatches(saved, current, saved === previous && !options.vetoPiPromptComposition ? authority : undefined);
   if (matches(previous)) return true;
   // The previous composition of this run's connection instructions, then every other rule on the rest as before.
   const moved = pi && allowPiConnectionNotice?.length
@@ -1206,11 +1258,13 @@ export function rebindNativeSessionCheckpoint(input: {
   allowPiSkillVersionChange?: boolean;
   /** The fingerprint kept this exact saved task session across an instructions edit. */
   allowPiInstructionChange?: boolean;
-  /** The fingerprint kept this exact saved task session under its previous connection-instruction composition: this run's omissions. */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  /** The fingerprint verified the prior guidance and app selection of this task session. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** Resume only this exact session: a refused resume is reported, never answered by archiving it and opening a
    * replacement. A blocker continuation that kept its task session (no fresh-session request) sets this. */
   requireSameSession?: boolean;
+  keptPiCrash?: KeptPiCrash | null;
+  vetoPiPromptComposition?: boolean;
   codeModeEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {
@@ -1249,8 +1303,19 @@ export function rebindNativeSessionCheckpoint(input: {
   }
   if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) return null;
   if (input.previousRun.errorCode === NATIVE_RESTART_RECOVERY_BLOCKED) return null;
-  if (input.previousRun.supersededByFreshContinuation === true) return null;
   const previousProfile = record(input.previousRun.runnerProfileJson);
+  // Preserve the superseded writer fence. Only the exact successor named by the system's
+  // kept Pi crash decision may read that failed start's checkpoint; all ordinary checks still apply.
+  const crash = input.keptPiCrash;
+  if (input.previousRun.supersededByFreshContinuation === true || crash !== undefined) {
+    const { binding, provider, session } = input.currentExecution;
+    const saved = record(previousProfile.sessionCheckpoint);
+    if (!crash || !input.requireSameSession || input.previousRun.supersededByFreshContinuation !== true
+      || input.previousRun.errorCode !== NATIVE_PROVIDER_PROCESS_CRASHED || input.previousRun.id !== crash.sourceRunId
+      || binding.companyId !== crash.companyId || binding.issueId !== crash.issueId || binding.agentId !== crash.agentId
+      || binding.runId !== crash.runId || provider.kind !== "pi_rpc" || session.normalizedSessionId !== crash.nativeSessionId
+      || saved.sessionId !== crash.sessionId || saved.providerSessionId !== crash.providerSessionId) return null;
+  }
   // The source's result was accepted, but its provider state was never saved
   // and its sandbox is gone. Resuming would only fail, so start fresh now.
   if (isNativeProviderStateUnsaved(previousProfile)) {
@@ -1268,7 +1333,7 @@ export function rebindNativeSessionCheckpoint(input: {
     nativeToolContractFingerprintForTarget(
       executionTargetKind,
       input.currentExecution.provider.kind,
-      { codeModeEnabled: input.codeModeEnabled === true },
+      { codeModeEnabled: input.codeModeEnabled === true, liveApps: usesLiveApps(input.currentExecution) },
     );
   if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint) {
     // TEST build only (smarty-dev#4605).
@@ -1337,8 +1402,7 @@ export function rebindNativeSessionCheckpoint(input: {
     !providerMatches ||
     previousExecution.schema !== current.schema ||
     ("homeMode" in previousExecution ? previousExecution.homeMode : "isolated") !== ("homeMode" in current ? current.homeMode : "isolated") ||
-    !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange, input.allowPiConnectionNotice)
+    !rebindRuntimeContextsMatch(previousExecution, current, input)
   ) {
     // TEST build only (smarty-dev#4605): original predicate order and null return stay intact.
     try {
@@ -1361,8 +1425,7 @@ export function rebindNativeSessionCheckpoint(input: {
         warnRefusal("home_mode", "homeMode" in current ? current.homeMode : "isolated", "homeMode" in previousExecution ? previousExecution.homeMode : "isolated");
       }
       else if ("runtimeContext" in previousExecution && "runtimeContext" in current &&
-          !rebindRuntimeContextsMatch(previousExecution, current, input.toolRefreshOnResume, input.allowPiSkillVersionChange,
-      input.allowPiInstructionChange, input.allowPiConnectionNotice)) {
+          !rebindRuntimeContextsMatch(previousExecution, current, input)) {
         warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
       }
     } catch { /* measuring only */ }
