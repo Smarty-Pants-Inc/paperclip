@@ -313,6 +313,7 @@ test("a plain message file reference in prose keeps its file chip and opens the 
     const savedComments = async () => (await json(await request.get(`/api/issues/${task.id}/comments`))).filter((c: any) => c.body === body);
     await expect.poll(async () => (await savedComments()).length, { timeout: 15_000 }).toBe(1);
     const comments = await savedComments();
+    expect(comments).toHaveLength(1);
     expect(comments[0].metadata?.bodyFormat).toBe("plain");
     const chip = row.getByRole("link", { name: "Open notes.txt", exact: true });
     await expect(chip).toBeVisible();
