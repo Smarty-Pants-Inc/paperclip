@@ -2125,7 +2125,7 @@ export function CompanyImport() {
         <Field label="Target" hint="Import into this organization or create a new one.">
           <select
             className={uiStyle("w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "w-full rounded-md border field-outline bg-transparent px-2.5 py-1.5 text-sm")}
-            aria-label={uiRefresh ? "Target" : undefined}
+            aria-label="Target"
             value={targetMode}
             disabled={importMutation.isPending}
             onChange={(e) => {
@@ -2164,7 +2164,7 @@ export function CompanyImport() {
         >
           <select
             className={uiStyle("w-full rounded-md border border-border bg-transparent px-2.5 py-1.5 text-sm outline-none", "w-full rounded-md border field-outline bg-transparent px-2.5 py-1.5 text-sm")}
-            aria-label={uiRefresh ? "Collision strategy" : undefined}
+            aria-label="Collision strategy"
             value={collisionStrategy}
             disabled={importMutation.isPending}
             onChange={(e) => {
