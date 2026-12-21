@@ -1261,6 +1261,8 @@ async function retireRetryableNativeRun(
     outcome:
       | { kind: "cancelled" }
       | { kind: "superseded"; successorRunId: string };
+    /** Receives the run row this retirement wrote, for the caller's post-commit report. */
+    onRetiredRun?: (run: typeof heartbeatRuns.$inferSelect) => void;
   },
 ) {
   const { run, coordinator, controller, restartKind, recoveryRequestId, now, outcome } = input;
@@ -1373,6 +1375,7 @@ async function retireRetryableNativeRun(
     );
 
   if (updatedRun) {
+    input.onRetiredRun?.(updatedRun);
     await preserveNativeFailedWorkspace(
       tx,
       updatedRun,
@@ -1816,6 +1819,10 @@ export async function claimNativeRestartRecoveries(input: {
             recoveryRequestId: input.recoveryRequestId ?? null,
             now,
             outcome: { kind: "superseded", successorRunId: newer.id },
+            // The run leaves its pending retry here: report the terminal failure after commit.
+            onRetiredRun: (retired) => {
+              if (isNewTerminalRunFailure(row.run, retired)) terminalRunToReport = retired;
+            },
           });
         }
       }
