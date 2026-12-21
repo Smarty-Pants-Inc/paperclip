@@ -197,6 +197,8 @@ interface MarkdownBodyProps {
    * (`ANALYTICS_WORK_CONTENT_CLASS`).
    */
   replayContent?: "customer" | "work";
+  /** Render already-known plain text without invoking the Markdown parser. */
+  plainText?: boolean;
 }
 
 export function MarkdownIssueLink({
@@ -1129,6 +1131,7 @@ function MarkdownBodyImpl({
   mediaMode = "render",
   resolveWorkspaceFileRef,
   replayContent = "customer",
+  plainText = false,
 }: MarkdownBodyProps) {
   const { theme } = useTheme();
   const coordinator = useCoordinatorPresentation();
@@ -1236,6 +1239,23 @@ function MarkdownBodyImpl({
     if (children.trim().length > 0 && !root.textContent?.trim()
       && !root.querySelector("img, video, audio, svg, iframe, canvas, input")) setBlankSource(children);
   }, [blankSource, children, invisibleConstructs]);
+
+  if (plainText) {
+    return (
+      <div
+        data-body-format="plain"
+        className={cn(
+          "paperclip-markdown prose prose-sm min-w-0 max-w-full break-words overflow-hidden",
+          theme === "dark" && "prose-invert",
+          replayContent === "work" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS,
+          className,
+        )}
+        style={mergeWrapStyle(style)}
+      >
+        {children}
+      </div>
+    );
+  }
 
   return (
     <div
