@@ -39,7 +39,7 @@ export function preDispatchResourceWaitSql(alias: HeartbeatRunSqlAlias): SQL {
   return sql`(${sql.raw(alias)}.runtime_mode = 'legacy' and ${typedResourceWaitSql(alias)})`;
 }
 
-function noDispatchEvidence(alias: "heartbeat_runs" | "waiter") {
+function noDispatchEvidence(alias: "heartbeat_runs" | "waiter" | "prior") {
   const r = sql.identifier(alias);
   return sql`${r}.process_pid is null and ${r}.process_group_id is null and ${r}.process_started_at is null
     and ${r}.session_id_after is null and ${r}.result_json->'firstTurnDispatchCommitted' is null
@@ -68,13 +68,26 @@ export function waitsBeforeNativeRetrySql(source: { id: string; agentId: string 
   return sql`coalesce(${r.agentId} = ${source.agentId} and ${r.issueId} = ${issueId}
     and (${r.nativeIssueId} is null or ${r.nativeIssueId} = ${issueId}) and (
     (${r.runtimeMode} = 'native' and ${cancelledByResourceGate("heartbeat_runs")})
-    or (${r.id} = ${ownerId} and ${r.status} = 'scheduled_retry' and ${r.scheduledRetryReason} = 'workspace_busy'
-      and ${r.startedAt} is null and ${r.runtimeModeResolvedAt} is null
-      and ${r.contextSnapshot}#>>'{workspaceBusyWait,holderRunId}' = ${source.id}
-      and exists (select 1 from heartbeat_runs waiter where waiter.id = ${r.retryOfRunId}
-        and waiter.company_id = ${r.companyId} and waiter.agent_id = ${r.agentId} and waiter.issue_id = ${r.issueId}
-        and waiter.error_code = 'workspace_busy' and waiter.result_json#>>'{workspaceBusy,holderRunId}' = ${source.id}
-        and ${cancelledByResourceGate("waiter")} and ${noDispatchEvidence("waiter")}))
+    or (${r.id} = ${ownerId} and ${r.status} = 'scheduled_retry'
+      and ${r.scheduledRetryReason} in ('workspace_busy', 'transient_failure')
+      and ${r.startedAt} is null and ${r.runtimeModeResolvedAt} is null and exists (
+        -- Follow only the two bounded transient backoffs. Never trust inherited
+        -- context alone or walk through a predecessor that reached dispatch.
+        with recursive chain(parent_id, reason, depth) as (
+          select ${r.retryOfRunId}, ${r.scheduledRetryReason}, 0
+          union all
+          select prior.retry_of_run_id, prior.scheduled_retry_reason, chain.depth + 1
+          from chain join heartbeat_runs prior on prior.id = chain.parent_id
+          where chain.reason = 'transient_failure' and chain.depth < 2
+            and prior.company_id = ${r.companyId} and prior.agent_id = ${r.agentId} and prior.issue_id = ${r.issueId}
+            and prior.status = 'cancelled' and prior.error_code = 'execution_reconciliation_required'
+            and prior.started_at is null and prior.finished_at is not null and ${noDispatchEvidence("prior")}
+        )
+        select 1 from chain join heartbeat_runs waiter on waiter.id = chain.parent_id
+        where chain.reason = 'workspace_busy' and waiter.company_id = ${r.companyId}
+          and waiter.agent_id = ${r.agentId} and waiter.issue_id = ${r.issueId}
+          and waiter.error_code = 'workspace_busy' and waiter.result_json#>>'{workspaceBusy,holderRunId}' = ${source.id}
+          and ${cancelledByResourceGate("waiter")} and ${noDispatchEvidence("waiter")}))
     ) and ${noDispatchEvidence("heartbeat_runs")}, false)`;
 }
 
