@@ -16,6 +16,9 @@ import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import { heartbeatService } from "../heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES } from "../provider-input-redaction.js";
+import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION } from "./assigned-work-sweep.js";
 
@@ -72,12 +75,12 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     return { companyId, userId, agentId, projectId, workspaceId, app };
   }
 
-  async function createTask(f: Awaited<ReturnType<typeof seed>>) {
+  async function createTask(f: Awaited<ReturnType<typeof seed>>, provisionCommand = SETUP_FAILURE_COMMAND) {
     const created = await request(f.app).post(`/api/companies/${f.companyId}/issues`).send({
       title: "Task", status: "in_progress", assigneeAgentId: f.agentId, projectId: f.projectId, projectWorkspaceId: f.workspaceId,
       executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: {
         type: "git_worktree", baseRef: "main", branchTemplate: "task-{{issue.identifier}}",
-        provisionCommand: SETUP_FAILURE_COMMAND,
+        provisionCommand,
       } },
     });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
@@ -286,6 +289,70 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     expect(result.escalated).toBe(1);
     expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(1);
   });
+
+  it("checks the setup window even when assigned work runs before the stranded handoff", async () => {
+    const f = await seed();
+    const hb = heartbeatService(db);
+    const { issueId, run } = await createTask(f);
+    const scope = { companyId: f.companyId, issueId };
+    await finishQueuedRun(hb, f.companyId, run.id);
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(0);
+    await ageIssueIntoRecovery(f.companyId, issueId, 8 * 24 * 60 * 60_000);
+    await hb.checkAssignedWorkInvariant(scope);
+    await hb.drainActiveRunExecutions();
+    expect((await issueRuns(f.companyId, issueId)).map(row => row.id)).toEqual([run.id]);
+    await hb.reconcileStrandedAssignedIssues({ ...scope, skipExternalConversationSettlement: true, skipRelatedRecovery: true });
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(1);
+  });
+
+  it("hands a refused provider input to the board at release and does not replay it", async () => {
+    const f = await seed();
+    const hb = heartbeatService(db);
+    closeProcessRunAdmission();
+    let task: Awaited<ReturnType<typeof createTask>>;
+    try {
+      task = await createTask(f, "exit 0");
+      // The wake must carry the task ID. Register this test ID so the real
+      // input builder refuses the unmaskable field before dispatch.
+      await createRunOutputSecretStore(db).registerAll(f.companyId, task.run.id, [task.issueId]);
+    } finally { resetProcessRunAdmissionForTests(); }
+    const { issueId, run } = task;
+    const failed = await finishQueuedRun(hb, f.companyId, run.id);
+    expect({ status: failed.status, code: failed.errorCode, error: failed.error, recovery: failed.resultJson?.executionRecovery })
+      .toMatchObject({ status: "failed", code: "setup_failed", error: PROVIDER_INPUT_ID_HOLDS_VALUE,
+        recovery: { kind: "bootstrap", providerWorkStarted: false } });
+    const holds = await activeBoardHolds(f.companyId, issueId);
+    expect.soft(holds).toHaveLength(1);
+    await ageIssueIntoRecovery(f.companyId, issueId, 120_000);
+    await hb.checkAssignedWorkInvariant({ companyId: f.companyId, issueId });
+    await hb.drainActiveRunExecutions();
+    expect((await issueRuns(f.companyId, issueId)).map(row => row.id)).toEqual([run.id]);
+    expect((await activeBoardHolds(f.companyId, issueId)).map(row => row.id)).toEqual(holds.map(row => row.id));
+  });
+
+  it.each(["dns_failure", PROVIDER_INPUT_ID_HOLDS_VALUE, ...PROVIDER_INPUT_NOT_SENT_CODES])(
+    "keeps the board handoff on ordinary reconciliation: %s", async reason => {
+      const f = await seed();
+      const hb = heartbeatService(db);
+      const { issueId, run } = await createTask(f);
+      const failed = await finishQueuedRun(hb, f.companyId, run.id);
+      // Replay the stored setup evidence after release, before the second opt-in.
+      await db.update(heartbeatRuns).set({ error: reason === "dns_failure" ? "Could not resolve hostname" : reason,
+        resultJson: { executionRecovery: failed.resultJson?.executionRecovery,
+          ...(reason === "dns_failure" ? { connectionFailure: { schemaVersion: 1, provider: "git", operation: "clone", reason } } : {}) },
+      }).where(eq(heartbeatRuns.id, run.id));
+      await ageIssueIntoRecovery(f.companyId, issueId, 120_000);
+      const result = await hb.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId,
+        skipExternalConversationSettlement: true, skipRelatedRecovery: true });
+      expect(result.escalated).toBe(1);
+      expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(1);
+      if (reason !== "dns_failure") {
+        await hb.checkAssignedWorkInvariant({ companyId: f.companyId, issueId });
+        await hb.drainActiveRunExecutions();
+        expect((await issueRuns(f.companyId, issueId)).map(row => row.id)).toEqual([run.id]);
+      }
+    },
+  );
 
   it("keeps the board card for a setup failure after provider work started", async () => {
     const f = await seed();
