@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { agents, connectionGrantMembers, connectionGrants, environments, heartbeatRuns, instanceSettings, issueComments, issues,
+import { agents, connectionGrantMembers, connectionGrants, environments, heartbeatRunEvents, heartbeatRuns, instanceSettings, issueComments, issues,
   toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import request from "supertest";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -78,9 +78,10 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     return res.body;
   }
 
-  async function fixture(options: { task?: boolean; known?: boolean; noChat?: boolean } = {}) {
+  async function fixture(options: { task?: boolean; known?: boolean; noChat?: boolean; sized?: boolean } = {}) {
     const { companyId, actor, userId } = await seedCompanyWithBoardAccess(ctx.db, "Selection");
-    const environmentId = await pin(options.noChat ? { anthropic: chatModels.anthropic } : chatModels, limits);
+    const environmentId = await pin(options.noChat ? { anthropic: chatModels.anthropic } : chatModels,
+      options.sized ? { ...limits, openai: { "gpt-sample": chatLimits } } : limits);
     const applicationId = randomUUID();
     await ctx.db.insert(toolApplications).values({ id: applicationId, companyId, name: "Gateway", type: "mcp_http" });
     const agentId = randomUUID();
@@ -116,7 +117,8 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     const send = (chatSelection: object | null = null) => request(app).post(`${path}/comments`)
       .send({ body: "Continue", clientRequestId: randomUUID(), chatSelection });
     const remove = (id: string) => ctx.db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, id));
-    return { own, responses, deep, save, send, read, remove, install, companyId, issueId, agentId };
+    const list = (id = agentId) => request(app).get(`${path}/pi-selection-rows`).query({ agentId: id });
+    return { own, responses, deep, save, send, read, remove, install, companyId, issueId, agentId, list };
   }
 
   function pick(aiConnection?: object, model?: string, piRpcThinkingLevel?: string) {
@@ -128,6 +130,56 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     expect(res.status, res.body.error).toBe(422);
     expect(res.body).toMatchObject({ code, error: expect.stringMatching(message) });
   }
+
+  it("lists one installed route per model and drops a family only after its last install", async () => {
+    const f = await fixture({ task: true });
+    const dedicated = await f.install("Dedicated", "responses", ["gpt-sample"], "agent");
+    const first = await f.list().expect(200);
+    expect(first.body).toMatchObject([
+      { model: claude.id, aiConnection: f.own, isAgentDefault: true, available: true, family: "anthropic" },
+      { model: chat.id, aiConnection: f.deep, family: "deepseek", harness: "pi_rpc", levels: chatLevels, ...chatLimits },
+      { model: open.id, aiConnection: dedicated, family: "openai", levels: open.levels },
+    ]);
+    await f.remove(dedicated.connectionId);
+    expect((await f.list().expect(200)).body[2].aiConnection).toEqual(f.responses);
+    await f.remove(f.responses.connectionId);
+    await f.remove(f.own.connectionId);
+    expect((await f.list().expect(200)).body).toMatchObject([
+      { isAgentDefault: true, available: false, unavailableReason: expect.stringMatching(/not available/i) },
+      { model: chat.id, available: true },
+    ]);
+  });
+
+  it("requires the current assignee and the task's responsible person for the list", async () => {
+    const f = await fixture({ task: true });
+    await f.list(randomUUID()).expect(422);
+    await ctx.db.update(issues).set({ responsibleUserId: null }).where(eq(issues.id, f.issueId));
+    await f.list().expect(403);
+  });
+
+  it("uses reported size and separate pack thresholds for the chat list", async () => {
+    const f = await fixture({ sized: true });
+    const runId = randomUUID();
+    const base = { companyId: f.companyId, agentId: f.agentId };
+    await ctx.db.insert(heartbeatRuns).values({ ...base, id: runId, issueId: f.issueId, status: "succeeded" });
+    const session = randomUUID();
+    async function report(seq: number, usedTokens: number) {
+      await ctx.db.insert(heartbeatRunEvents).values({ ...base, runId, seq, eventType: "item.completed",
+        payload: { prpEvent: { normalizedSessionId: session, payload: { kind: "usage",
+          usage: { context: { usedTokens, windowTokens: 500000 } } } } } });
+      return (await f.list().expect(200)).body;
+    }
+    const below = await report(1, chatLimits.compactAbove);
+    expect(below[2].notice).toBeUndefined();
+    const within = await report(2, chatLimits.contextWindow);
+    expect(within[0].notice).toBeUndefined();
+    expect(within[1].notice).toBe("deepseek-sample summarizes this chat when it arrives.");
+    expect(within[2]).toMatchObject({ available: true, notice: expect.stringMatching(/leaving gpt-sample starts a new session/) });
+    const above = await report(3, chatLimits.contextWindow + 1);
+    expect(above[0].available).toBe(true);
+    expect(above[1].available).toBe(false);
+    expect(above[2].available).toBe(false);
+  });
 
   it("refuses a connection without a model", async () => {
     const f = await fixture();
