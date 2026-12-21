@@ -15,6 +15,7 @@ import { isInterruptedNativePreparationCandidate } from "./cancelled-native-star
 import { persistActivity } from "./activity-log.js";
 import { issueRecoveryActionService, logRecoveryAssignment, SOURCE_TERMINAL_RESOLUTION } from "./issue-recovery-actions.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
+import { parkReplayInputs } from "./replay-held-obligation.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
 import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
 import { logger } from "../middleware/logger.js";
@@ -404,8 +405,14 @@ export async function markExecutionReconciliation(
         cause: issueRecoveryActions.cause,
         fingerprint: issueRecoveryActions.fingerprint,
         kind: issueRecoveryActions.kind,
+        agentId: issueRecoveryActions.returnOwnerAgentId,
         evidence: issueRecoveryActions.evidence,
       });
+    if (source?.agentId && source.evidence.replayDisposition && source.evidence.runId === decision.runId
+        && (source.evidence.continuationDelivery === "pending" || options?.workspaceRepairOnly)) {
+      await parkReplayInputs(tx as unknown as Db, { companyId: action.companyId, issueId: action.sourceIssueId,
+        agentId: source.agentId, actionId: action.id }, new Date());
+    }
     if (options?.controllerContainmentOnly) {
       // A Retry clicked before the operator reviewed the effects must not turn
       // into an automatic replay after containment. Retain only that exact,

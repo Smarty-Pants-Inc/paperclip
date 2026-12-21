@@ -70,6 +70,8 @@ type FreshIssueRunInput = {
   durableChatReceiptId?: string;
   /** Keep the person's original request as the run's only primary receipt. */
   savedPersonId?: string;
+  replayDecision?: Record<string, unknown> | null;
+  replayActionId?: string | null;
   allowRunCoalescing?: boolean;
   executionWaitRequestId?: string;
   queuedCommentInterruptId?: string;
@@ -98,6 +100,22 @@ type FreshIssueRunInput = {
   resolveResponsibleUserId(): Promise<string>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
+
+/** Both fresh admission and a promoted board Continue take the exact hold's
+ * inputs. A child report contributes results, never its authority or actor. */
+export function takeReplayInput(wake: Pick<DeferredCommentCandidate, "payload">, actionId: string | null | undefined, context: Record<string, unknown>) {
+  const data = parseObject(wake.payload);
+  const wait = parseObject(data.executionWait);
+  if (!actionId || data.preDispatchInputOnly !== true || typeof data.replayInputOnlyAt !== "number" ||
+      wait.reason !== "execution_recovery" || wait.recoveryActionId !== actionId) return false;
+  const signal = parseObject(data[DEFERRED_WAKE_CONTEXT_KEY]);
+  if (signal.wakeReason === "issue_children_completed") {
+    for (const key of ["completedChildIssueId", "childIssueIds", "childIssueSummaries", "childIssueSummaryTruncated"]) {
+      if (signal[key] !== undefined) context[key] = signal[key];
+    }
+  }
+  return true;
+}
 
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   const payload = parseObject(wake.payload);
@@ -142,11 +160,13 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
     const requiredReceiptId = isPromotedDurableChat ? null : rawRequiredReceiptId;
     const exactWakeId = executionWaitRequestId ?? requiredReceiptId;
+    const allComments = canCoalesceComments || Boolean(executionWaitRequestId && input.boardRetryReceiptId);
+    const grant = !handoffRunId && !issue.isConversation && !durableChatReceiptId && !input.retryOnlySource ? input.replayActionId : null;
     const readCandidates = () => store.readCommentCandidates({
       issueId: issue.id,
       agentId,
       handoffRunId,
-      receiptScope: !input.retryOnlySource && (canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId))
+      receiptScope: !input.retryOnlySource && (allComments || grant)
         ? { kind: "all" }
         : exactWakeId ? { kind: "exact", wakeId: exactWakeId } : null,
       checkExecutionBlocker: !input.ownsReconstructionContinuation,
@@ -166,15 +186,27 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
-    const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
-      wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake))));
+    // Input saved behind a replay veto needs this hold's recorded turn or a
+    // new request from a person. A different sweep cannot claim it.
+    const replayComments: string[] = [];
+    const adopted = candidates.filter(wake => {
+      if (wake.id === savedId) return false;
+      const data = parseObject(wake.payload);
+      if (data.preDispatchInputOnly === true && typeof data.replayInputOnlyAt === "number") {
+        if (!takeReplayInput(wake, grant, contextSnapshot)) return false;
+        replayComments.push(...queuedCommentIdsFromWakePayload(data));
+        return true;
+      }
+      return wake.id === executionWaitRequestId || wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
+        wake.id === input.boardRetryReceiptId || (allComments && !input.retryOnlySource && isOrdinaryBoardComment(wake));
+    });
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId
       ? { kind: "promote", wakeId: savedId, agentId, payload }
       : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
     if (!primary) return undefined;
+    if (input.replayDecision) contextSnapshot.savedPersonDecision = { ...input.replayDecision, wakeId: primary.id };
     let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
     // not become A, A, B: the last instruction selects the active user. Leave other
@@ -192,6 +224,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
+      // That filter only knows user authors. These unbound receipts can
+      // also carry a peer's original message, never a newly authored copy.
+      if (replayComments.length) commentIds = [...new Set([...commentIds, ...replayComments])];
     }
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
     // independently validated owed-question attribution after legacy filtering.

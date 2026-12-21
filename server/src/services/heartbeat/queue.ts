@@ -25,7 +25,7 @@ import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/n
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
-import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
+import { endedBeforeStartingWorkSql, notifyLateReplayWait } from "../fresh-continuation-eligibility.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
@@ -65,6 +65,7 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
+import { beforeReplayHandoff, personReplayGrant, recordReplayGrant, replayAdmission, replayInput, replayTurn, replayWait } from "../replay-held-obligation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
@@ -2724,6 +2725,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       payload: withQueuedCommentIdsInWakePayload(
                         wake.payload,
                         liveIds,
+                        // The comments are inputs, not the author of the board move.
+                        { preserveSource: wake.reason === "issue_execution_promoted" &&
+                          savedDecision(lockedRun)?.wait?.reason === "replay_continuation" },
                       ),
                       updatedAt: claimedAt,
                     })
@@ -5685,6 +5689,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (previousRetry) return { kind: "replayed" as const, run: previousRetry };
           }
 
+          let replay: Omit<SavedDecision, "wakeId"> | null = null;
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
           delete enrichedContextSnapshot.requireSameSession;
@@ -5824,6 +5829,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 return { kind: "skipped" as const };
               }
             }
+            const authority = await replayAdmission(tx as unknown as Db, issue, agentId, sourceRunId, action.evidence);
+            if (authority === false) {
+              await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"task_changed"}'::jsonb` })
+                .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, action.id)));
+              await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: issue.companyId, primaryId: action.id, delivery: "invalidated" });
+              await upsertParkedAgentMessageNotice(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
+              return { kind: "skipped" as const };
+            }
+            replay = authority;
             const [reconciledRun] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sourceRunId),
             ));
@@ -5859,12 +5873,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let continuationWait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
           const deferBlockedExecution = async (
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
+            replayInputOnly = false,
           ) => {
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
             const deferred = await recovery.defer({
               onReceiptSaved,
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
+              replayInputOnly,
               contextSnapshot: enrichedContextSnapshot,
               condition: { recoveryActionId: executionBlocker.recoveryActionId, ...continuationWait },
               nextAction: executionBlocker.nextAction,
@@ -5881,6 +5897,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // person's own message or Retry is saved, its backed-off task continues now.
             if (opts.requestedByActorType === "user") {
               await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
+            } else if (!wakeCommentId && !taskRetryActorId && executionBlocker.recoveryActionId && continuationWait.reason === "execution_recovery") {
+              await notifyLateReplayWait(tx as unknown as Db, issue.companyId, issue.id, executionBlocker.recoveryActionId);
             }
             return deferred;
           };
@@ -5925,6 +5943,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               : null,
             shouldCheckUndeliveredContinuation && !maintenance ? readPending() : null,
           ]);
+          const report = reason === "issue_children_completed";
+          const waiting = !executionReconciliationWake && issue.assigneeAgentId === agentId && !isConversation(issue)
+            ? await replayWait(tx as unknown as Db, issue, agentId, report ? executionBlocker?.recoveryActionId : null) : null;
+          const keepReplayInput = async (actionId: string) => {
+            const childId = readNonEmptyString(enrichedContextSnapshot.completedChildIssueId);
+            if (!await replayInput(tx as unknown as Db, issue, { reason, actorType: opts.requestedByActorType,
+              actorId: opts.requestedByActorId, commentId: wakeCommentId, childId: isUuidLike(childId) ? childId : null })) {
+              return { kind: "skipped" as const };
+            }
+            return deferBlockedExecution({ recoveryActionId: actionId, cause: "native_continuation_requires_reconciliation",
+              nextAction: "Wait for the board to continue this task." }, true);
+          };
+          // A child's report is input even when the pending outbox already
+          // owns the automatic start. Don't reduce it to a skipped diagnostic.
+          if (waiting && report) return keepReplayInput(waiting.id);
           if ((systemWake || maintenance) && await recoveryOwnsAutomaticWake(tx as unknown as Db,
               issue.companyId, issue.id, agentId, maintenance || !executionBlocker)) {
             if (isManualContextCompactionWake()) throw new ContextCompactionError("agent_busy",
@@ -5941,6 +5974,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Run detail names one failed run. Never substitute another run's crash decision.
           const continuationToDeliver = pendingContinuation?.requireSameSession && opts.failedRunId &&
             opts.failedRunId !== pendingContinuation.sourceRunId ? null : pendingContinuation;
+          if (waiting) {
+            // A pending continuation can ride this wake, but cannot lend it a
+            // way past a newer board decision. Check before busy coalescing.
+            if (continuationToDeliver?.recoveryActionId === waiting.id) {
+              replay = await replayAdmission(tx as unknown as Db, issue, agentId, continuationToDeliver.sourceRunId, waiting.evidence) || null;
+            } else if (opts.requestedByActorType === "user" && opts.requestedByActorId && !personRetryQuestionSource?.automatic &&
+                await personReplayGrant(tx as unknown as Db, issue, waiting.evidence, { actorId: opts.requestedByActorId,
+                  requestedAt: incomingRequestedAt, reason, retry: Boolean(taskRetryActorId || opts.failedRunId), commentId: wakeCommentId })) {
+              replay = { ...replayTurn(issue), kind: "comment", sourceRunId: null,
+                wait: { reason: "replay_continuation", recoveryActionId: waiting.id } };
+            }
+            // Losing authority to start never loses the input. In particular, a
+            // peer can move the task to To do but cannot grant a board turn.
+            if (!replay && (waiting.needsGrant || continuationToDeliver?.recoveryActionId === waiting.id ||
+                !["todo", "in_progress"].includes(issue.status) || wakeCommentId)) {
+              return keepReplayInput(waiting.id);
+            }
+          }
           if (continuationToDeliver) {
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
             // Move Forward and run-detail Retry both request fresh implicitly. Never withdraw /new.
@@ -5966,7 +6017,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // gate (daily limit, slots, pause, budget), a skip or a crash can
             // never consume it. This system wake is coalesced into it.
             const fresh = freshSourceRunId ? await continueFreshInTransaction(tx as unknown as Db, {
-              companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record" }) : null;
+              companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record",
+              admissionHoldId: executionBlocker?.recoveryActionId }) : null;
             if (fresh?.kind === "person_owned" && fresh.reason === CAP_START_REFUSED) return { kind: "skipped" as const };
             if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") {
               // R53: a save the workspace's Git state refuses clears only by a
@@ -6905,6 +6957,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
 
+            // Keep inputs and status decisions separate. A status wake can
+            // authorize work only while the exact board move is still current.
+            const boardMove = reason === "issue_status_changed" || reason === "issue_reopened_via_comment";
+            const behindReplay = ((reason === "issue_commented" && wakeCommentId) || boardMove ||
+              reason === "issue_children_completed") && !durableRequest && !executionWaitRequestId &&
+              holder.agentId === agentId && savedDecision(holder)?.wait?.reason === "replay_continuation" && beforeReplayHandoff(holder);
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -6919,7 +6977,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
+              allowRunCoalescing: behindReplay || isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
                 (exactResume && (opts.failedRunId || maintenance || enrichedContextSnapshot.forceFreshSession === true)) ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
@@ -6936,7 +6994,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload: source === "automation" && reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON
+              payload: behindReplay ? { ...payload, replayCarrierRunId: holder.id,
+                ...(boardMove ? { replayStatus: replay } : {}) }
+                : source === "automation" && reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON
                 ? { ...payload, dependencyWait: { runId: activeExecutionRun.id, statusVersion: issue.statusVersion,
                   lastStatusDecisionId: issue.lastStatusDecisionId } } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
@@ -7283,6 +7343,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,
+            replayDecision: replay && wakeCommentId && (reason === "issue_commented" || reason === "issue_reopened_via_comment")
+              ? { ...replay, wait: { ...replay.wait, openingCommentId: wakeCommentId } } : replay,
+            replayActionId: replay ? reconciledRecoveryActionId ?? waiting?.id : null,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
@@ -7312,6 +7375,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               : undefined,
             resolveResponsibleUserId: () => resolveQueuedResponsibleUserId(issue, tx),
             async recordContinuationDelivery(runId) {
+              if (waiting?.needsGrant && replay) {
+                await recordReplayGrant(tx as unknown as Db, issue.companyId, issue.id, agentId, waiting.id, runId);
+              }
               // Bind an automatic crash continuation to its run before dispatch can read the decision.
               if (ownsReconstructionContinuation || (keptCrash && reconciledSourceRunId)) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
