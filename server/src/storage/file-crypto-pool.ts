@@ -31,6 +31,8 @@ export interface FileEncryptRequest {
   target: string;
   /** Leave the tag out of `target` and return it as `authTag`, for a format that keeps it elsewhere. */
   detachTag?: boolean;
+  /** Compress the source before it is encrypted. The plaintext digest and size stay those of the source. */
+  compress?: "zstd";
   prefix: Uint8Array;
   key: Uint8Array;
   iv: Uint8Array;
@@ -86,6 +88,8 @@ function fileCryptoWorker(require: NodeJS.Require): void {
   const fs = require("node:fs") as typeof import("node:fs");
   const crypto = require("node:crypto") as typeof import("node:crypto");
   const { promisify } = require("node:util") as typeof import("node:util");
+  const { pipeline } = require("node:stream/promises") as typeof import("node:stream/promises");
+  const zlib = require("node:zlib") as typeof import("node:zlib");
   const readFrom = promisify(fs.read), writeTo = promisify(fs.write);
   const chunks = [Buffer.allocUnsafe(1024 * 1024), Buffer.allocUnsafe(1024 * 1024)];
   const cancelled = {};
@@ -153,7 +157,23 @@ function fileCryptoWorker(require: NodeJS.Require): void {
           let byteSize = 0;
           const store = (data: Uint8Array) => { stored.update(data); byteSize += data.length; return data; };
           await writeAll(target, store(bytes(job.prefix)));
-          const plaintextBytes = await pump(input, undefined, Infinity, cancel, target, part => { plaintext.update(part); return store(cipher.update(part)); });
+          let plaintextBytes = 0;
+          if (job.compress) {
+            const source = fs.createReadStream("", { fd: input, autoClose: false, highWaterMark: 256 * 1024 });
+            try {
+              await pipeline(source, async function* (parts: AsyncIterable<Buffer>) {
+                for await (const part of parts) {
+                  if (Atomics.load(cancel, 0) !== 0) throw new Error("cancelled");
+                  plaintext.update(part); plaintextBytes += part.length;
+                  yield part;
+                }
+              }, zlib.createZstdCompress(), async (parts: AsyncIterable<Buffer>) => {
+                for await (const part of parts) await writeAll(target, store(cipher.update(part)));
+              });
+            } catch (error) { throw Atomics.load(cancel, 0) !== 0 ? cancelled : error; }
+          } else {
+            plaintextBytes = await pump(input, undefined, Infinity, cancel, target, part => { plaintext.update(part); return store(cipher.update(part)); });
+          }
           await writeAll(target, store(cipher.final()));
           const authTag = new Uint8Array(cipher.getAuthTag());
           if (!job.detachTag) await writeAll(target, store(authTag));
