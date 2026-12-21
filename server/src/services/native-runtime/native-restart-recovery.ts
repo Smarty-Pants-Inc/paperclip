@@ -182,15 +182,20 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
 
 /**
  * The warm owner's own record that it closed the run's warm session (its idle or hand-over close succeeded and
- * saved the session). Written by that controller on the run's coordinator row, beside the controller identity the
- * live-owner wait checks; `updatedAt` is left as it is, since the owner proof reads it.
+ * saved the session), or, with `notHeld`, that it holds no warm session of the run when a waiting run asked.
+ * Written by that controller on the run's coordinator row, beside the controller identity the live-owner wait
+ * checks; `updatedAt` is left as it is, since the owner proof reads it.
  */
-export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date }) {
-  const closed = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString() };
+export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date;
+  notHeld?: true }) {
+  const closed = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString(),
+    ...(input.notHeld ? { notHeld: true } : {}) };
   await db.update(nativeRunFinalizations)
     .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
-      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
+      // An answer never replaces a record already there: a real close keeps its own provenance.
+      input.notHeld ? sql`${nativeRunFinalizations.failureDetail} -> 'warmSessionClosed' is null` : undefined));
 }
 
 /** True when the live controller that holds this run's warm session has recorded that it closed it. */
@@ -200,6 +205,38 @@ export function warmSessionOwnerClosed(owner: { controllerBootId: string | null;
     ? (detail as Record<string, unknown>).warmSessionClosed : undefined;
   return Boolean(owner.controllerBootId) && closed !== null && typeof closed === "object"
     && (closed as Record<string, unknown>).controllerBootId === owner.controllerBootId;
+}
+
+// Fork: a warm owner whose close has started counts as held until the close settles.
+/**
+ * Record that the live controller holding the run's warm session started closing it. Until the close settles (its
+ * success or a proven end), the owner counts as held: a waiting run must not read "closed" or "not held" from the
+ * controller's liveness while its close is still in flight. The record is removed when the close settles.
+ */
+export async function recordWarmSessionOwnerClosing(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date }) {
+  const closing = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString() };
+  await db.update(nativeRunFinalizations)
+    .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosing: closing })}::jsonb` })
+    .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
+}
+
+export async function clearWarmSessionOwnerClosing(db: Db, input: { companyId: string; runId: string; controllerBootId: string }) {
+  await db.update(nativeRunFinalizations)
+    .set({ failureDetail: sql`case when ${nativeRunFinalizations.failureDetail} -> 'warmSessionClosing' ->> 'controllerBootId' = ${input.controllerBootId}
+      then coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) - 'warmSessionClosing'
+      else ${nativeRunFinalizations.failureDetail} end` })
+    .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
+}
+
+/** True when the live controller holding this run's warm session has started a close that has not settled. */
+export function warmSessionOwnerClosing(owner: { controllerBootId: string | null; failureDetail?: unknown }): boolean {
+  const detail = owner.failureDetail;
+  const closing = detail !== null && typeof detail === "object" && !Array.isArray(detail)
+    ? (detail as Record<string, unknown>).warmSessionClosing : undefined;
+  return Boolean(owner.controllerBootId) && closing !== null && typeof closing === "object"
+    && (closing as Record<string, unknown>).controllerBootId === owner.controllerBootId;
 }
 
 export async function liveWarmSessionOwnerRetryAt(input: {
@@ -215,6 +252,9 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   // The owner closed the session (for example, handing it over to this waiting run): nothing is left to wait for,
   // although its process is still alive.
   if (warmSessionOwnerClosed(owner)) return null;
+  // Fork: a closing owner is still held until its close settles, but the closing
+  // marker never removes the finite idle-plus-margin cutoff: a stale marker
+  // must not strand a waiter forever.
   const releasedAt = (input.finishedAt ?? owner.updatedAt).getTime();
   const closesBy = releasedAt + (input.idleTimeoutMs ?? PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS) + WARM_OWNER_CLOSE_MARGIN_MS;
   if (closesBy <= now.getTime()) return null;
