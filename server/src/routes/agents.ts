@@ -604,6 +604,14 @@ function agentStopOutcome(error: unknown) {
   };
 }
 
+/** A wake route's caller payload. The quota question holder is bound by the annotation route under the task lock, never by
+ * a caller; an agent's wake also cannot name the comments it delivers. */
+function callerWakePayload(actorType: string, payload: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!payload) return payload;
+  const { quotaQuestionHolderRunId: _holder, ...rest } = payload;
+  return actorType === "agent" ? { ...rest, commentId: undefined, wakeCommentId: undefined, wakeCommentIds: undefined } : rest;
+}
+
 export function agentRoutes(
   db: Db,
   options: {
@@ -7440,9 +7448,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       source: opts.source,
       triggerDetail: req.body.triggerDetail ?? "manual",
       reason: req.body.reason ?? null,
-      payload: req.actor.type === "agent" && wakePayload
-        ? { ...wakePayload, commentId: undefined, wakeCommentId: undefined, wakeCommentIds: undefined }
-        : wakePayload,
+      payload: callerWakePayload(req.actor.type, wakePayload),
       idempotencyKey: req.body.idempotencyKey ?? null,
       requestedByActorType: req.actor.type === "agent" ? "agent" : "user",
       requestedByActorId: req.actor.type === "agent" ? req.actor.agentId ?? null : req.actor.userId ?? null,
@@ -7587,9 +7593,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       wakeOpts.reason = body.reason;
     }
     if (body.payload && typeof body.payload === "object" && !Array.isArray(body.payload)) {
-      wakeOpts.payload = req.actor.type === "agent"
-        ? { ...body.payload, commentId: undefined, wakeCommentId: undefined, wakeCommentIds: undefined }
-        : body.payload as Record<string, unknown>;
+      wakeOpts.payload = callerWakePayload(req.actor.type, body.payload as Record<string, unknown>) ?? undefined;
     }
     if (typeof body.idempotencyKey === "string" && body.idempotencyKey.length > 0) {
       wakeOpts.idempotencyKey = body.idempotencyKey;

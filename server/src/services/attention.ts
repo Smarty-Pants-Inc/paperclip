@@ -5,7 +5,7 @@ import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInval
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -1083,6 +1083,17 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
   return amountLimit > 0 ? Math.round((amountObserved / amountLimit) * 10_000) / 100 : 0;
 }
 
+/** Whether `userId` is an active user member of the company. */
+function isActiveUserMember(companyId: string, userId: AnyPgColumn) {
+  return sql<boolean>`exists (
+    select 1 from ${companyMemberships} cm
+    where cm.company_id = ${companyId}
+      and cm.principal_type = 'user'
+      and cm.principal_id = ${userId}
+      and cm.status = 'active'
+  )`;
+}
+
 /**
  * Company-level facts the feed needs once per request: the issue prefix for
  * href building and the company's active escalation owners for the audience
@@ -1149,20 +1160,13 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
   const row = await db
     .select({
       issuePrefix: companies.issuePrefix,
-      defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null and exists (
-        select 1 from ${companyMemberships} cm
-        where cm.company_id = ${companyId}
-          and cm.principal_type = 'user'
-          and cm.principal_id = ${companies.defaultDecisionOwnerUserId}
-          and cm.status = 'active'
-      ) then ${companies.defaultDecisionOwnerUserId} else null end`,
-      budgetOwnerUserId: sql<string | null>`case when ${companies.budgetOwnerUserId} is not null and exists (
-        select 1 from ${companyMemberships} cm
-        where cm.company_id = ${companyId}
-          and cm.principal_type = 'user'
-          and cm.principal_id = ${companies.budgetOwnerUserId}
-          and cm.status = 'active'
-      ) then ${companies.budgetOwnerUserId} else null end`,
+      defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null
+        and ${isActiveUserMember(companyId, companies.defaultDecisionOwnerUserId)}
+        and not (${companies.defaultDecisionOwnerUserId} = any(${companies.serviceAccountUserIds}))
+        then ${companies.defaultDecisionOwnerUserId} else null end`,
+      budgetOwnerUserId: sql<string | null>`case when ${companies.budgetOwnerUserId} is not null
+        and ${isActiveUserMember(companyId, companies.budgetOwnerUserId)}
+        then ${companies.budgetOwnerUserId} else null end`,
     })
     .from(companies)
     .where(eq(companies.id, companyId))
@@ -1307,8 +1311,6 @@ function resolveBlockingIssue(
   return null;
 }
 
-/** Search ancestors for the human instigator only. The responsible member
- * must come from the starting task and be able to read the card. */
 export const MAX_INSTIGATOR_CHAIN_DEPTH = 50;
 
 export type AttentionObligationHint = { key: string; anchor: boolean };
@@ -1399,7 +1401,9 @@ function keepObligationsTogether(items: AttentionItem[]) {
  * human assignee and active responsible member of each start issue, plus the instigator found by walking the
  * parent chain to the nearest human-created ancestor. The human-created test is
  * the shared {@link humanCreatedIssueCondition} predicate (no copy), so this
- * never attributes agent- or routine-created work to a person.
+ * never attributes agent- or routine-created work to a person. The company's
+ * service accounts are not people: a task one created does not count as made by
+ * hand, and one is never the responsible member or the project decision owner.
  */
 export async function resolveIssueAudienceContextMap(
   db: Db,
@@ -1421,9 +1425,14 @@ export async function resolveIssueAudienceContextMap(
 
   const parent1 = alias(issues, "audience_parent_1");
   const parent2 = alias(issues, "audience_parent_2");
-  const human0 = humanCreatedIssueCondition(issues);
-  const human1 = humanCreatedIssueCondition(parent1);
-  const human2 = humanCreatedIssueCondition(parent2);
+  const isServiceAccount = (userId: AnyPgColumn) => sql<boolean>`coalesce(${userId} = any(coalesce((
+    select ${companies.serviceAccountUserIds} from ${companies} where ${companies.id} = ${companyId}
+  ), '{}'::text[])), false)`;
+  const personCreated = (table: { createdByAgentId: AnyPgColumn; createdByUserId: AnyPgColumn; originKind: AnyPgColumn }) =>
+    sql<boolean>`(${humanCreatedIssueCondition(table)} and not ${isServiceAccount(table.createdByUserId)})`;
+  const human0 = personCreated(issues);
+  const human1 = personCreated(parent1);
+  const human2 = personCreated(parent2);
 
   const applyChainRow = (
     id: string,
@@ -1457,21 +1466,15 @@ export async function resolveIssueAudienceContextMap(
           assigneeUserId: issues.assigneeUserId,
           createdByUserId: issues.createdByUserId,
           humanCreated: human0,
-          responsibleUserId: sql<string | null>`case when ${issues.responsibleUserId} is not null and exists (
-            select 1 from ${companyMemberships} cm
-            where cm.company_id = ${companyId}
-              and cm.principal_type = 'user'
-              and cm.principal_id = ${issues.responsibleUserId}
-              and cm.status = 'active'
-          ) and ${memberIssueReadSqlCondition(sql`${issues.responsibleUserId}`)}
+          responsibleUserId: sql<string | null>`case when ${issues.responsibleUserId} is not null
+            and ${isActiveUserMember(companyId, issues.responsibleUserId)}
+            and ${memberIssueReadSqlCondition(sql`${issues.responsibleUserId}`)}
+            and not ${isServiceAccount(issues.responsibleUserId)}
             then ${issues.responsibleUserId} else null end`,
-          projectOwnerUserId: sql<string | null>`case when ${projects.decisionOwnerUserId} is not null and exists (
-            select 1 from ${companyMemberships} cm
-            where cm.company_id = ${companyId}
-              and cm.principal_type = 'user'
-              and cm.principal_id = ${projects.decisionOwnerUserId}
-              and cm.status = 'active'
-          ) then ${projects.decisionOwnerUserId} else null end`,
+          projectOwnerUserId: sql<string | null>`case when ${projects.decisionOwnerUserId} is not null
+            and ${isActiveUserMember(companyId, projects.decisionOwnerUserId)}
+            and not ${isServiceAccount(projects.decisionOwnerUserId)}
+            then ${projects.decisionOwnerUserId} else null end`,
           p1Id: parent1.id,
           p1ParentId: parent1.parentId,
           p1CreatedByUserId: parent1.createdByUserId,
@@ -1526,7 +1529,7 @@ export async function resolveIssueAudienceContextMap(
             id: issues.id,
             parentId: issues.parentId,
             createdByUserId: issues.createdByUserId,
-            humanCreated: humanCreatedIssueCondition(),
+            humanCreated: personCreated(issues),
           })
           .from(issues)
           .where(and(eq(issues.companyId, companyId), sql`${issues.id} = any(${sql.param(chunk)}::uuid[])`)),
