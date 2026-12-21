@@ -102,7 +102,8 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     return { db, runId, issueId, companyId, agentId, runtime, first, acquire, root, native, contract };
   }
 
-  it.each(["pending", "without files", "committed", "terminal_failure", "retryable_failure"])("uses the saved files and only binds a committed Runner: %s", async phase => {
+  it.each(["pending", "without files", "other snapshot", "committed", "terminal_failure", "retryable_failure"])(
+    "uses the saved files and only binds a committed Runner: %s", async phase => {
     const { db, runId, issueId, companyId, agentId, runtime, first, acquire, root, native, contract } = await setup(phase === "retryable_failure");
     // Make the source unavailable through the three finalization passes, then restore access to it.
     const offline = first.remoteRoot + ".offline";
@@ -135,7 +136,12 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     }
     expect(settled.evidence).toMatchObject({ systemRecovery: { state: "complete" }, workspaceRecovery: { status: "recovered" } });
     expect(await verifiedWorkspaceRepairReceipt(db, saved)).toBeTruthy();
-    if (phase !== "terminal_failure") {
+    if (phase === "other snapshot") {
+      const remoteWorkspace = saved.runnerProfileJson!.remoteWorkspace as Record<string, unknown>;
+      await db.update(heartbeatRuns).set({ runnerProfileJson: { ...saved.runnerProfileJson,
+        remoteWorkspace: { ...remoteWorkspace, snapshotId: randomUUID() } } }).where(eq(heartbeatRuns.id, runId));
+    }
+    if (phase === "retryable_failure" || phase === "committed") {
       await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
       expect(await resumePreservedResultFinalization(db, companyId, runId)).toBe(true);
       await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded" });
@@ -160,8 +166,18 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
       normalizedSessionId: native.normalizedSessionId, runtimeContext: nativeRuntimeContextFixture(),
       completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: buildNativeCompletionContract(issue, { revision: contract.revision }) } });
-    await restoreRemoteSuspendedRunnerCheckpoint({ db, execution, runnerExecutionTarget: successor.target }, root);
+    const restore = () => restoreRemoteSuspendedRunnerCheckpoint({ db, execution, runnerExecutionTarget: successor.target }, root);
+    if (phase === "other snapshot") {
+      await expect(restore()).rejects.toThrow("native_controller_recovery_missing_evidence:retained_sandbox_binding");
+      return;
+    }
+    await restore();
     expect(successor.lease.providerLeaseId).not.toBe(first.lease.providerLeaseId);
+    expect(successor.target.sandboxLeaseAcquisition?.outcome).toBe("replacement");
+    const [kept] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
+    expect(kept).toMatchObject({ status: "released", cleanupStatus: "success", metadata: {
+      reusableSandboxKeptAfterReplacement: { runId: next, replacementLeaseId: successor.lease.id },
+    } });
     expect(await readFile(join(successor.remoteRoot, "answer.txt"), "utf8")).toBe("previous work\n");
     const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(after.status).toBe("in_progress");
