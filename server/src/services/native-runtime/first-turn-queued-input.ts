@@ -167,6 +167,10 @@ export function deferredWakeJoinsFirstTurn(
   const requester = wake.requestedByActorType === "user"
     ? wake.requestedByActorId === run.responsibleUserId
     : wake.requestedByActorType === "system" || wake.requestedByActorType === null;
+  // Fork: the saved recovery owns its own opening. Never append it to a
+  // different turn, or send the next instruction into a pending Resume.
+  const active = record(run.contextSnapshot);
+  if (context.savedInputFreshContinuation || active.savedInputFreshContinuation || active.wakeReason === "resume_process_lost_run") return false;
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
     Boolean(run.responsibleUserId) && requester && !run.otherQuotaAuthor &&
@@ -468,6 +472,7 @@ export function firstTurnWakeContextFields(payload: typeof agentWakeupRequests.p
     'interactionId', ${payload}->'_paperclipWakeContext'->'interactionId',
     'interactionStatus', ${payload}->'_paperclipWakeContext'->'interactionStatus',
     'resumeIntent', ${payload}->'_paperclipWakeContext'->'resumeIntent',
+    'savedInputFreshContinuation', ${payload}->'_paperclipWakeContext'->'savedInputFreshContinuation',
     'chatConversationId', ${payload}->'_paperclipWakeContext'->'chatConversationId',
     'antigravitySwarmCommentId', ${payload}->'_paperclipWakeContext'->'antigravitySwarmCommentId'`;
 }
@@ -505,6 +510,7 @@ export async function firstTurnQueuedCommentIds(
     swarmCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'antigravitySwarmCommentId'`,
     conversationGeneration: sql<number | null>`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration'`,
     wakeReason: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeReason'`,
+    savedInputFreshContinuation: sql<unknown>`${heartbeatRuns.contextSnapshot}->'savedInputFreshContinuation'`,
     chatCompletionDeliveryIds: sql<unknown>`${heartbeatRuns.contextSnapshot}->'chatCompletionDeliveryIds'`,
     executionRunId: issues.executionRunId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
     assigneeAgentId: issues.assigneeAgentId, conversationState: issues.conversationState,
@@ -515,7 +521,7 @@ export async function firstTurnQueuedCommentIds(
   if (!row || row.status !== "running" || row.agentId !== wake.agentId) return [];
   const run = { ...row, runnerProfileJson: { adapterDispatch: { adapterType: row.dispatchAdapterType } },
     contextSnapshot: { [FIRST_TURN_QUEUED_INPUT_KEY]: row.receipt, conversationSessionGeneration: row.conversationGeneration,
-      wakeReason: row.wakeReason, chatCompletionDeliveryIds: row.chatCompletionDeliveryIds,
+      wakeReason: row.wakeReason, savedInputFreshContinuation: row.savedInputFreshContinuation, chatCompletionDeliveryIds: row.chatCompletionDeliveryIds,
       ...(row.swarmCommentId == null ? {} : { antigravitySwarmCommentId: row.swarmCommentId }) } };
   const receipt = readFirstTurnQueuedInputReceipt(run);
   if (receipt) {

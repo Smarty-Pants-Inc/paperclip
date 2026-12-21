@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { resolveTaskOwnerUserId } from "./task-owner.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import type { NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
@@ -230,7 +231,7 @@ type Outcome ={ requested: true; requestId: string } | { requested: false; reaso
  * keeps the visible Retry. A system wake continues this way only when the
  * controller journal proved that no turn was ever issued, or when it carried
  * owed work (an automatic retry, a system assignment, or a chat message still
- * on the task) whose Runner is proven gone, under the run's responsible user. Admission keeps every gate, including stop proof and
+ * on the task) whose Runner is proven gone, under the task owner. Admission keeps every gate, including stop proof and
  * saved-work recovery before the next turn.
  */
 export async function requestRestartInterruptedTurnRetry(db: Db, claim: NativeRestartRecoveryClaim): Promise<Outcome> {
@@ -261,23 +262,26 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
   let actorId = userActorId;
   let restartCommentIds: string[] | undefined;
   if (!userActorId) {
+    // Fork: only recover system wakes for the task owner. A person's own request keeps its actor.
     // System wakes keep their policy (only a new user turn continues them),
     // except when the controller journal positively proves that no turn was
     // ever issued: nothing the run did can be repeated, so the Retry runs once
-    // under the run's responsible user. Missing events alone prove nothing,
-    // because a turn can reach the provider before its events are stored.
-    // Work the wake still owes the task also continues once the Runner is
-    // proven gone: an automatic retry of earlier owed work, a system
-    // assignment (a routine's dispatch), or a chat message that is still on
-    // the task. Monitors and other system wakes keep their policy.
+    // under the task's owner by the product's owner rule, never the run's
+    // responsible user (which may be the newest commenter). Missing events
+    // alone prove nothing, because a turn can reach the provider before its
+    // events are stored. Work the wake still owes the task also continues once
+    // the Runner is proven gone: an automatic retry of earlier owed work, a
+    // system assignment (a routine's dispatch), or a chat message that is
+    // still on the task. Monitors and other system wakes keep their policy.
     const owedRedelivery = runnerExit !== null && wake !== undefined && (run.retryOfRunId !== null
       || reason === "issue_assigned" || await wakeMessageStillOwed(db, run.companyId, issueId, reason, context, wake));
-    if (!wake || reason === "task_retry" || !run.responsibleUserId
+    if (!wake || reason === "task_retry"
       || !(owedRedelivery || await hasProvenNoProviderTurn(db, run, runnerExit)))
       return { requested: false, reason: "not_user_request" };
     if (owedRedelivery && await chainUsedAutomaticRetry(db, run) && !await lostControllerToRestart(db, run))
       return { requested: false, reason: "automatic_retry_used" };
-    actorId = run.responsibleUserId;
+    actorId = await resolveTaskOwnerUserId(db, run.companyId, issueId);
+    if (!actorId) return { requested: false, reason: "not_user_request" };
   } else if (reason === "task_retry") {
     // A Retry this hook already requested gets no second automatic attempt unless a deploy interrupted it.
     const retryId = typeof context.taskRetryRequestId === "string" ? context.taskRetryRequestId : null;

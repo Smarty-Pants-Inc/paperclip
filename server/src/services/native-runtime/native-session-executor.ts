@@ -118,7 +118,7 @@ import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
-  nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
+  nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError, SELECTED_CHECKPOINT_REFUSED } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
   inspectSandboxSessionRunner, retireSandboxRunnerPortHolders, sandboxSessionRunnerExited, type SandboxSessionRunnerInspection,
@@ -15534,7 +15534,8 @@ async function executePaperclipNativeSessionAttempt(
   let scheduledResumeContinuation = false;
   let requireSameSession = false;
   let keptCrash: KeptPiCrash | null = null;
-  let crashResumeOpened = false;
+  let selectedResume: Record<string, unknown> = {};
+  let exactResumeOpened = false;
   const startupContextBeforeClaim = nativeSessionStartups.get(input.execution.binding.runId)?.executionContext;
   try {
     attempt = await trace.measure(
@@ -15608,6 +15609,8 @@ async function executePaperclipNativeSessionAttempt(
             throw new Error("native_execution_binding_changed");
           }
           requireSameSession = boundRun.requireSameSession === true;
+          // Fork: explicit Resume is a verified checkpoint selection, not Pi crash authority.
+          selectedResume = record(boundRun.runnerProfileJson?.nativeSelectedResume);
           // A cancellation can win after heartbeat dispatch admission but
           // before this claim. Never revive a terminal run or a settled startup.
           const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
@@ -17806,7 +17809,19 @@ async function executePaperclipNativeSessionAttempt(
             }
             persistedWarmSession = { ...checkpoint, providerRecoveryPolicy: "same_session_only" };
           }
-          const stateLossCheckpoint = !requireSameSession && priorOwnerRetired && !existingWarmSession
+          // Fork: recheck the actual Runner input, including a re-taken run. A missing
+          // checkpoint must not become a bootstrap, even after owner retirement.
+          if (selectedResume.sourceRunId) {
+            const checkpoint = persistedWarmSession ?? await controlPlane.loadSessionCheckpoint();
+            if (!checkpoint || checkpoint.identity.sessionId !== selectedResume.nativeSessionId ||
+                checkpoint.sessionId !== selectedResume.sessionId || (checkpoint.providerSessionId ?? null) !== selectedResume.providerSessionId ||
+                nativeSessionKey(input.execution) !== selectedResume.nativeSessionId ||
+                (existingWarmSession && existingWarmSession.identity().sessionId !== selectedResume.nativeSessionId)) {
+              throw new NativeCheckpointResumeRefusedError("selected_checkpoint_refused", SELECTED_CHECKPOINT_REFUSED);
+            }
+            if (!existingWarmSession) persistedWarmSession = { ...checkpoint, providerRecoveryPolicy: "same_session_only" };
+          }
+          const stateLossCheckpoint = !selectedResume.sourceRunId && !requireSameSession && priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
           return executeNativeSession({
@@ -18114,7 +18129,7 @@ async function executePaperclipNativeSessionAttempt(
               );
             },
             onSession: async (session) => {
-              if (session && requireSameSession) crashResumeOpened = true;
+              if (session && (requireSameSession || selectedResume.sourceRunId)) exactResumeOpened = true;
               // Publication proves that the successor Runner started successfully.
               // Persist before a held run can survive another server restart. A new
               // provider generation differs from this exact key and remains a loss.
@@ -18809,7 +18824,8 @@ async function executePaperclipNativeSessionAttempt(
       const startupFailure = nativeSessionFailureSourceCode(error, sandboxDiskFullObserved);
       // The Runner may refuse run.attach without a typed provider failure. This is the one
       // authorized attempt, not an interrupted turn to retry or a request for a fresh provider.
-      const startupClassifiedFailureCode = requireSameSession && !crashResumeOpened && (
+      const startupClassifiedFailureCode = (requireSameSession || selectedResume.sourceRunId) && !exactResumeOpened && (
+        (selectedResume.sourceRunId && startupFailure === "runner_task_admission_rejected") ||
         startupFailure === "native_session_interrupted" || startupFailure === NATIVE_PROVIDER_STATE_INCOMPATIBLE
         || startupFailure === "provider_session_open_rejected" || startupFailure === "provider_session_open_timeout"
       ) ? NATIVE_CHECKPOINT_RESUME_REFUSED : startupFailure;
@@ -19409,7 +19425,7 @@ async function executePaperclipNativeSessionAttempt(
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
             failureTask.checkoutRunId === input.execution.binding.runId);
-        const replaceRefusedResume = !requireSameSession && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
+        const replaceRefusedResume = !selectedResume.sourceRunId && !requireSameSession && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
           // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
           && !findNativeCheckpointResumeRefusal(error);
