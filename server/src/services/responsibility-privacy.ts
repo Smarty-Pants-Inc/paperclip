@@ -1,4 +1,4 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { activityLog, issueComments, issueDocuments, issues } from "@paperclipai/db";
 import { textAsUuid } from "../database-id-filter.js";
 import type { AuthorizationActor } from "./authorization.js";
@@ -38,7 +38,7 @@ const personalConversationKinds = sql.join(
   sql`, `,
 );
 
-export function dashboardConversationCondition(actor: AuthorizationActor) {
+export function dashboardConversationCondition(actor: AuthorizationActor | { type: "board"; userId: SQL }) {
   const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end`;
   const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null}`
     : actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}

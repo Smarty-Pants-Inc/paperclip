@@ -34,6 +34,7 @@ import {
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { preserveNativeFailedWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
+import { settleStoppedSshWorkspace } from "../native-runtime/stopped-ssh-workspace.js";
 import { NativeWorkspaceFinalizationBusyError } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
 import { isProviderAccessRecoverySuppressed } from "../ai-auth-failure.js";
@@ -984,6 +985,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           await preserveNativeFailedWorkspace(db, cancelledRun, { allowPreterminal: true });
+          await settleStoppedSshWorkspace(db, cancelledRun, activeRunExecutions.has(input.runId));
           deferral = null;
           break;
         } catch (error) {

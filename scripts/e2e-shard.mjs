@@ -36,7 +36,6 @@ export const SERIAL_SPECS = [
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
   "document-image-gallery.spec.ts",
-  "for-you-blocked-zero-count.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
   "seen-card.fork.spec.ts",
