@@ -1,5 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { AcpRuntimeEvent } from "acpx/runtime";
+import { NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX } from "./native-distribution-integrity.js";
 
 const EXIT_OUTPUT_GRACE_MS = 200;
 
@@ -12,6 +13,29 @@ export class AntigravityRpcError extends Error {
   constructor(readonly method: string, readonly error: Json) {
     super(`${method} failed: ${typeof error.message === "string" ? error.message.slice(0, 500) : "provider error"}`);
   }
+}
+
+export class AntigravityAcpBootstrapRefusalError extends Error {
+  readonly retryable = false;
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "AntigravityAcpBootstrapRefusalError";
+  }
+}
+
+function bootstrapRefusal(stderr: string): AntigravityAcpBootstrapRefusalError | null {
+  const start = stderr.lastIndexOf(NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX);
+  if (start < 0) return null;
+  const end = stderr.indexOf("\n", start);
+  if (end < 0) return null;
+  try {
+    const parsed = JSON.parse(stderr.slice(start + NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX.length, end)) as { code?: unknown; message?: unknown };
+    if (typeof parsed.code === "string" && /^ERR_ACPX_[A-Z0-9_]+$/.test(parsed.code)
+      && typeof parsed.message === "string" && parsed.message.length > 0) {
+      return new AntigravityAcpBootstrapRefusalError(parsed.code, parsed.message);
+    }
+  } catch { /* A partial or malformed marker stays an ordinary process loss. */ }
+  return null;
 }
 
 export interface AntigravityAcpConnectionOptions {
@@ -72,6 +96,13 @@ export class AntigravityAcpConnection {
           })));
         }
       }
+    });
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-16_384);
+      const refusal = bootstrapRefusal(stderr);
+      if (refusal) this.#fail(refusal);
     });
     child.stderr.resume();
     child.stdin.on("error", () => undefined);

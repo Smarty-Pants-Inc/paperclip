@@ -1,5 +1,5 @@
 import { MAX_ACPX_RUNTIME_EXECUTABLE_BYTES, ACPX_PRIVATE_SNAPSHOT_ENV, createAcpxPrivateSnapshot, type AcpxPrivateSnapshot } from "./private-snapshot.js";
-import { createNativeAcpxDistributionSnapshot, createNativeLaunch, type NativeAcpxDistributionSnapshot, NATIVE_ACPX_BOOTSTRAP_NAME, readNativeAcpxDistributionEntries, type NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
+import { createNativeAcpxDistributionSnapshot, createNativeLaunch, type NativeAcpxDistributionSnapshot, NATIVE_ACPX_BOOTSTRAP_NAME, NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX, readNativeAcpxDistributionEntries, type NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
 export type { NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
 import { createHash } from "node:crypto";
 import { executableDigestCache, type ExecutableFileIdentity } from "../../executable-digest-cache.js";
@@ -2070,7 +2070,7 @@ function snapshotBootstrap(format: AcpxCommandFormat, guarded = false): string {
     "} finally { fs.closeSync(moduleFd); }",
     "});",
     "} });",
-    "import(target).catch((error) => { console.error(error); process.exitCode = 1; });",
+    `import(target).catch((error) => { const code=typeof error?.code==="string"?error.code:"ERR_ACPX_BOOTSTRAP_FAILED"; const message=error instanceof Error?error.message:"ACPX provider bootstrap failed"; const detail=error instanceof Error&&error.stack?error.stack:String(error); try{fs.writeSync(2,detail+"\\n");}catch{} try{fs.writeSync(2,${JSON.stringify(NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX)}+JSON.stringify({code,message})+"\\n");}catch{} process.exit(1); });`,
   ].join("");
 }
 
