@@ -46,6 +46,46 @@ cleanup run. This includes descriptor reads that fail inside runtime selection. 
 preparation failure; another owner or a stale claim prevents cleanup. Settling
 that claim and recording file retention share a transaction.
 
+A person's Stop on SSH is different: releasing an SSH lease only updates a
+record. It does not stop the computer, prove the writer exited, or save any
+files. Before releasing a stopped native writer without an accepted result,
+Paperclip checks the original SSH binding, the suspended Runner and the host's
+process view. A detached tool using the directory also prevents a save. So
+does any other live process of the directory owner's or the SSH account: only
+the check's own ancestors are allowed, because a loop elsewhere can open,
+write and close a task file between two samples. The check runs before the
+capture and again after the upload; each records the size, mode and change
+times of every saved entry, and any difference prevents publication. Before
+the capture it waits up to 20 seconds for other processes to end: Runner's
+detached stderr trimmer can outlive Runner by 15 seconds. After the upload it
+does not wait. Only a
+verified writer can publish under the finalizer lock; publication checks the
+same owner, source, lease and workspace generation before waking waiters. A
+stopped save runs once. If an earlier attempt did not publish, a later pass
+reuses neither its capture nor its upload, which can predate later writes; it
+records the repair instead.
+
+If the host cannot be checked completely, any other process of those accounts
+is alive, capture fails, or the conversation seal is unverified, the next
+message waits on a board repair. A host whose SSH account also runs a service
+manager, other sessions or other tasks therefore always gets the repair. A
+process started after the second check, such as a timer, is not covered. This includes
+Pi over SSH: this path has no proof of the final history receipt. The repair
+identifies the source run, lease, host, directory and session. Have the host
+operator verify the writer stopped and copy that directory to a separate
+recovery location. Preserve the session file and verify the history end too.
+Lease expiry is not permission to discard changes or to replay the stopped
+turn. A failed repair write defers lease release.
+
+The task read marks this hold as a required repair, so the task page shows it
+before and after the person writes again, with no Retry. Recording an outcome
+for the stopped run (with or without a note about the files) is refused: it
+cannot release this hold or deliver the held message. If a stopped save's
+controller ends after it claimed the run, the next pass takes the same lock,
+checks the exact task, run, workspace and lease, records the same repair and
+retires the claim. It does not save, copy or clean the files, and the retired
+claim cannot publish. It does not prove that processes on the host stopped.
+
 Modern `remoteWorkspace` preparation references use the same failure-retention
 producer as workspace-sync descriptors. A failed native run can also retain an
 expired `awaiting_runner_reattach` coordinator after its task execution lock was
