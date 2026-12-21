@@ -9,7 +9,7 @@ import { environmentLeases, environments, heartbeatRuns, issueComments, issueRec
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import { DurablePrpControlPlane, type DurablePrpCheckpoint, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
-import { nativeSessionFailureSourceCode } from "./native-session-executor.js";
+import { nativeSessionFailureSourceCode, REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT } from "./native-session-executor.js";
 import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -144,6 +144,23 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
     expect(continued!.status, continued!.error ?? "continued").toBe("succeeded");
     expect(continued!.nativeSessionId).toBe(t.first.nativeSessionId);
+  }, 60_000);
+  realProcessIt("a missing Runner state during authority archival does not replace a saved conversation", async () => {
+    const t = await open("chat");
+    t.edits.beforeResume = async () => {
+      delete t.edits.beforeResume;
+      const archive = join(t.root, "empty", "archive");
+      const moved = spawnSync("sh", ["-c", REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT, "paperclip-runner-authority-archive",
+        join(t.root, "empty", "runner-state.json"), archive, join(archive, "runner-state.json")]);
+      if (moved.status !== 0) throw new Error("native_session_recovery_failed: runner_remote_authority_archive_failed");
+    };
+    const [, failed] = await t.wake();
+    expect(failed).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: t.first.nativeSessionId });
+    expect(failed!.error).toContain("runner_remote_authority_archive_failed");
+    expect(await t.opens()).toEqual(["thread/start:-"]);
+    const runs = await next(t, failed!.id, "system");
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(runs[2]!.status).toBe("succeeded");
   }, 60_000);
   realProcessIt.each(["system", "task Retry", "run Retry", "comment", "/new"])("unsettled predecessor, then %s", async carrier => {
     const t = await open("chat");
