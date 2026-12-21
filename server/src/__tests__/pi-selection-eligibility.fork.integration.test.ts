@@ -201,12 +201,15 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     const stored = pick(f.deep, chat.id, "high");
     await ctx.db.update(issues).set({ assigneeAdapterOverrides: stored }).where(eq(issues.id, f.issueId));
     await refused(f.send(), "pi_selection_model_unavailable", /does not serve/);
+    // A paused agent accepts the message into its outbox without starting a provider turn.
     await ctx.db.update(agents).set({
-      runtimeConfig: { aiConnection: f.deep },
+      status: "paused", runtimeConfig: { aiConnection: f.deep },
       adapterConfig: { provider: "pi_rpc", model: chat.id, piRpcThinkingLevel: "high" },
     }).where(eq(agents.id, f.agentId));
     expect((await f.save(null)).status).toBe(200);
     expect((await f.send()).status).toBe(201);
+    expect(await ctx.db.select({ body: issueComments.body }).from(issueComments)
+      .where(eq(issueComments.issueId, f.issueId))).toEqual([{ body: "Continue" }]);
   });
 
   it("uses the selected gateway's list and only retains an unchanged eligible chat choice with a prior run", async () => {
