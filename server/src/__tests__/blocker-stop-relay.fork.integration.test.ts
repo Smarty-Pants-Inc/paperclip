@@ -234,6 +234,62 @@ describe("blocker stop relay for dependents", () => {
     expect(wakes.filter(wake => (wake.payload as { issueId?: string } | null)?.issueId === unassignedId)).toEqual([]);
   });
 
+  it("relays a capped refusal even when the blocker was already blocked", async () => {
+    const f = await seed({ withRefusalRun: true });
+    await ctx.db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(Date.now() - 3 * HOUR) })
+      .where(eq(issues.id, f.wId));
+    await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
+    await f.check();
+    await f.check(new Date(Date.now() + 6 * 60_000));
+    expect(await f.comments(f.cId)).toHaveLength(1);
+    expect(await f.wakes(f.cAgentId)).toHaveLength(1);
+    expect(await f.issue(f.wId)).toMatchObject({ status: "blocked" });
+  });
+
+  it("does not tell dependents that a retryable second refusal stopped the blocker", async () => {
+    const f = await seed({ parent: true, withRefusalRun: true });
+    await f.priorAttempts(1, 20 * 60_000);
+    expect(await f.check()).toMatchObject({ outcome: "enqueue_refused" });
+    expect(await f.comments(f.parentId!)).toHaveLength(1);
+    expect(await f.comments(f.cId)).toHaveLength(0);
+    expect(await f.wakes(f.cAgentId)).toHaveLength(0);
+  });
+
+  it("sends one report to a parent even when it also depends on the child", async () => {
+    const f = await seed({ lowTrust: true, parent: true });
+    await ctx.db.insert(issueRelations).values({ companyId: f.companyId, issueId: f.wId, relatedIssueId: f.parentId!, type: "blocks" });
+    await request(routeApp(ctx.db, f.actor, issueRoutes)).patch(`/api/issues/${f.wId}`).send({ status: "cancelled" }).expect(200);
+    await vi.waitFor(async () => expect(await f.wakes(f.parentAgentId)).toHaveLength(1));
+    expect(await f.comments(f.parentId!)).toHaveLength(1);
+    expect(await f.comments(f.cId)).toHaveLength(1);
+    expect(await f.wakes(f.cAgentId)).toHaveLength(1);
+  });
+
+  it.each(["blocked", "cancelled"])("dispatches one notice per dependent without resolving the %s blocker", async status => {
+    const f = await seed({ dependents: [{}, {}] });
+    const app = routeApp(ctx.db, f.actor, issueRoutes);
+    await request(app).patch(`/api/issues/${f.wId}`).send({ status,
+      ...(status === "blocked" && { unblockDescriptor: { owner: "board", action: "Investigate" } }) }).expect(200);
+    const heartbeat = heartbeatService(ctx.db);
+    for (let i = 0; i < 2; i++) await heartbeat.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+    resetProcessRunAdmissionForTests();
+    await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.cAgentId);
+    await heartbeat.drainActiveRunExecutions();
+    const pending = await f.wakes(f.cAgentId);
+    for (const issueId of f.cIds) {
+      const comments = await f.comments(issueId);
+      expect(comments).toHaveLength(1);
+      const links = pending.filter(w => w.runId && w.payload?.issueId === issueId && w.payload?.commentId === comments[0]!.id);
+      // The outbox and its delivery both point to the same run.
+      expect(new Set(links.map(w => w.runId)).size).toBe(1);
+      expect(links.filter(w => w.requestedByActorId !== "native-status-committer")).toHaveLength(1);
+      const turns = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId));
+      expect(turns).toMatchObject([{ id: links[0]!.runId, status: "succeeded", contextSnapshot: { wakeCommentId: comments[0]!.id } }]);
+      expect((await f.issue(issueId))?.status).toBe("blocked");
+    }
+    expect(await f.wakes(f.cAgentId, "issue_blockers_resolved")).toEqual([]);
+  });
+
   it("keeps the blocker's parent relay unchanged", async () => {
     const f = await seed({ lowTrust: true, parent: true });
     const app = routeApp(ctx.db, f.actor, issueRoutes);
