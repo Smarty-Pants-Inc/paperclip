@@ -486,6 +486,7 @@ import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertNewPrivateRootAllowed } from "../services/new-private-root.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
@@ -15067,6 +15068,7 @@ export function issueRoutes(
       assertActorMayWriteIssueScope(req, createBody.scope);
       const resolveStructuredCreateFields = () => resolveStructuredIssueCreateFields(db, req, companyId, {
         rawChannel,
+        visibility: createBody.visibility,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
         schemaBlocks: createBody.schemaBlocks,
@@ -15540,6 +15542,7 @@ export function issueRoutes(
         patch: structuredChildPatch,
       } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
         rawChannel: rawChildChannel,
+        visibility: createBody.visibility,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
         schemaBlocks: createBody.schemaBlocks,
@@ -16587,6 +16590,11 @@ export function issueRoutes(
           return;
         }
       }
+      // A repeated private mark can still start a personal project. Refuse before interrupting any run.
+      const needsPersonalPrivateProject = req.body.visibility === "private" && !existing.projectId && req.body.projectId === undefined;
+      if (req.body.visibility === "private" && (existing.visibility !== "private" || needsPersonalPrivateProject)) {
+        assertNewPrivateRootAllowed("task");
+      }
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
       if (req.body.visibility !== undefined
@@ -17614,7 +17622,7 @@ export function issueRoutes(
           ? existing.assigneeUserId
           : (updateFields.assigneeUserId as string | null);
       let expectedPersonalProjectResponsibleUserId: string | undefined;
-      if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined) {
+      if (needsPersonalPrivateProject) {
         const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
           previousAssigneeAgentId: existing.assigneeAgentId,
           previousAssigneeUserId: existing.assigneeUserId,

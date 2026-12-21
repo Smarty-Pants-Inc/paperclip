@@ -241,6 +241,16 @@ Daytona snapshot for future leases.
   hidden draft overrides so the server applies the existing defaults. Tasks
   launched from a workspace or parent task keep that explicit context. Hide the two
   experimental isolation toggles separately when the operator manages them.
+- `tasks.privacy` turns off new private work. The "Private task" choice on a
+  new task, "Make private" on a task, and the private switch on an open project
+  disappear, and every request that would make a task, project or channel
+  private by its own mark returns `403 settings_operator_managed`, whoever sends
+  it: a person, an agent, or a product feature such as a responsibility
+  conversation or a project skill's test run. Only the first-run welcome chat
+  stays private. Work that inherits privacy is unchanged: a task under a private
+  task, handed off from a private chat, created by a run on a private task, or
+  filed in a private project or channel is still private. Private work that
+  already exists keeps its readers, and "Make public" still works.
 
 Unknown keys are logged and ignored, so one list can be rolled across a fleet
 of mixed app versions, and retired keys (like `instance.heartbeats`, whose

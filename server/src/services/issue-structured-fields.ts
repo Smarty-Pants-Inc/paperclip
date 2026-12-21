@@ -17,6 +17,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import type { ActivityPublication } from "./activity-log.js";
+import { newPrivateRootsDisabled } from "./new-private-root.js";
 import {
   assertChannelPathWritePreconditions,
   ensureChannel,
@@ -78,6 +79,7 @@ export function validateIssueKvLabelsOrThrow(
 export interface PreparedCanonicalChannelWrite {
   existingChannel: typeof channels.$inferSelect | null;
   materialize: (opts?: {
+    tx?: DbOrTx;
     publications?: ActivityPublication[];
   }) => Promise<typeof channels.$inferSelect>;
 }
@@ -134,7 +136,7 @@ export async function prepareCanonicalChannelForWrite(
     existingChannel: null,
     materialize: (opts = {}) =>
       ensureChannel(
-        dbOrTx,
+        opts.tx ?? dbOrTx,
         companyId,
         headlessActor,
         { path: normalizedPath },
@@ -307,6 +309,7 @@ export async function resolveStructuredIssueCreateFields(
   companyId: string,
   input: {
     rawChannel: string | null | undefined;
+    visibility?: string;
     kvLabels: Record<string, unknown> | undefined;
     resultSchemaRef: string | null | undefined;
     schemaBlocks: readonly SchemaBlock[] | undefined;
@@ -316,6 +319,7 @@ export async function resolveStructuredIssueCreateFields(
   channelPublications: ActivityPublication[];
   patch: {
     channelId?: string;
+    materializeChannel?: (tx: DbOrTx) => Promise<string>;
     kvLabels?: Record<string, string>;
     resultSchemaRef?: string | null;
     schemaBlocks?: SchemaBlock[];
@@ -340,17 +344,19 @@ export async function resolveStructuredIssueCreateFields(
         )
       : undefined;
   const channelPublications: ActivityPublication[] = [];
-  const resolvedChannel =
-    input.rawChannel != null
-      ? await resolveCanonicalChannelForWrite(db, req, companyId, input.rawChannel, {
-          publications: channelPublications,
-        })
-      : null;
+  const channel = input.rawChannel != null
+    ? await prepareCanonicalChannelForWrite(db, req, companyId, input.rawChannel)
+    : null;
+  // Check access now, but let a new channel and its activity roll back with a refused private task.
+  const channelPatch = !channel ? {}
+    : !channel.existingChannel && input.visibility === "private" && newPrivateRootsDisabled()
+      ? { materializeChannel: async (tx: DbOrTx) => (await channel.materialize({ tx, publications: channelPublications })).id }
+      : { channelId: (await channel.materialize({ publications: channelPublications })).id };
 
   return {
     channelPublications,
     patch: {
-      ...(resolvedChannel ? { channelId: resolvedChannel.id } : {}),
+      ...channelPatch,
       ...(validatedKvLabels !== undefined ? { kvLabels: validatedKvLabels } : {}),
       ...(validatedResultSchemaRef !== undefined
         ? { resultSchemaRef: validatedResultSchemaRef }
