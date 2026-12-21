@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { heartbeatRuns, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { queuedInteractionId } from "./queued-interaction-response.js";
-import { ordinaryQuestionCondition } from "./issue-question-context.js";
+import { notDismissedInteractionCondition, ordinaryQuestionCondition } from "./issue-question-context.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-runtime/native-environment-blocker.js";
 
@@ -25,7 +25,7 @@ export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input
     eq(issueThreadInteractions.issueId, input.issueId),
     eq(issueThreadInteractions.createdByAgentId, input.agentId),
     eq(issueThreadInteractions.status, "pending"),
-    isNull(issueThreadInteractions.dismissedAt),
+    notDismissedInteractionCondition(),
     ordinaryQuestionCondition(),
   ));
   return rows.map((row) => row.id).sort();
