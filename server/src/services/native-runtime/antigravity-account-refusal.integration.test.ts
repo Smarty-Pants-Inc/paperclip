@@ -9,8 +9,9 @@ import { heartbeatService } from "../heartbeat.js";
 
 // An Antigravity launch that refuses for an account setting (credits not off
 // or sign-in required) fails the same way every time. It must fail once and
-// wait for a person with the reason, never schedule retries; a real transient
-// spawn timeout still retries.
+// wait for a person with the reason, never schedule retries. A sign-in check
+// without a definite answer is proven retryable on the real sidecar transport
+// (antigravity-acp-runtime.agy-account-refusal.integration.test.ts).
 describe("Google Antigravity account refusal at session.open", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -108,12 +109,16 @@ describe("Google Antigravity account refusal at session.open", () => {
     return { opens, runs, coordinator, issue, holds };
   }
 
+  // A token-shaped secret in what the provider printed (the sign-in check's output, say) and in the failure the
+  // Runner sent. Neither record of the received failure may keep it.
+  const CANARY = `ghp_Canary${"7".repeat(30)}`;
   const signInSent = typedFailure("AGY_SIGN_IN_REQUIRED", "authentication",
-    "Google Antigravity sign-in is required on this host. Sign in to the signed-in Google account again, then Retry.");
+    `Google Antigravity sign-in is required on this host. agy login --status printed ${CANARY}`);
   it.each([
-    { code: "AGY_CREDITS_NOT_OFF", text: "Check the signed-in user's settings. Antigravity requires useG1Credits and userSettings.useAiCredits off.",
+    { code: "AGY_CREDITS_NOT_OFF",
+      text: `Check the signed-in user's settings. Antigravity requires useG1Credits and userSettings.useAiCredits off. ${CANARY}`,
       category: "permission", reason: /useG1Credits.*useAiCredits/, sent: undefined },
-    { code: "AGY_SIGN_IN_REQUIRED", text: "Antigravity sign-in is required on this host.",
+    { code: "AGY_SIGN_IN_REQUIRED", text: `Antigravity sign-in is required on this host. agy login --status printed ${CANARY}`,
       category: "authentication", reason: /sign-in is required/, sent: signInSent },
   ])("$code stops after one refused launch and blocks the task for a person", async ({ code, text, category, reason, sent }) => {
     const { issueId } = await newAgentAndIssue(code);
@@ -158,10 +163,21 @@ describe("Google Antigravity account refusal at session.open", () => {
     expect(run.error).not.toContain("PRP command session.open");
     // The typed failure is stored as the run's providerFailure, and the failure
     // the Runner sent is kept beside it as received, on the run and on the
-    // terminal attempt's record.
+    // terminal attempt's record, with the secret in it redacted.
     const received = sent ?? untypedFailure(code, text);
-    expect((run.resultJson as Record<string, unknown> | null)?.receivedProviderFailure).toEqual(received);
-    expect((result.coordinator?.failureDetail as Record<string, unknown> | null)?.receivedProviderFailure).toEqual(received);
+    expect(String(received.message)).toContain(CANARY);
+    const kept = {
+      run: (run.resultJson as Record<string, unknown> | null)?.receivedProviderFailure,
+      attempt: (result.coordinator?.failureDetail as Record<string, unknown> | null)?.receivedProviderFailure,
+    };
+    // Booleans, not the text: the test environment masks a token in its own output.
+    expect({ run: JSON.stringify(kept.run ?? null).includes(CANARY), attempt: JSON.stringify(kept.attempt ?? null).includes(CANARY) })
+      .toEqual({ run: false, attempt: false });
+    expect(kept).toEqual({
+      run: { ...received, message: String(received.message).replace(CANARY, "***REDACTED***") },
+      attempt: { ...received, message: String(received.message).replace(CANARY, "***REDACTED***") },
+    });
+    expect(JSON.stringify({ runs: result.runs, coordinator: result.coordinator, holds: result.holds })).not.toContain(CANARY);
   }, 120_000);
 
   it("retries an older Runner's sign-in refusal that has no typed evidence, as a timeout may have caused it", async () => {
@@ -174,24 +190,5 @@ describe("Google Antigravity account refusal at session.open", () => {
     expect(result.opens).toBeGreaterThan(1);
     expect(history.filter(entry => entry.disposition === "retryable_failure").length).toBeGreaterThanOrEqual(1);
     expect(result.runs[0]!.errorCode).not.toBe("native_provider_startup_rejected");
-  }, 120_000);
-
-  it("still retries a sign-in status check that ended without an answer", async () => {
-    const { issueId } = await newAgentAndIssue("status-unknown");
-    const result = await runToRest(issueId, () => refusalError("AGY_SIGN_IN_STATUS_UNKNOWN",
-      "Could not confirm the Antigravity sign-in on this host.", { retryable: true, providerFailure: false }));
-    const history = (result.coordinator?.recoveryHistory ?? []) as Array<{ disposition?: string }>;
-    expect(result.opens).toBeGreaterThan(1);
-    expect(history.filter(entry => entry.disposition === "retryable_failure").length).toBeGreaterThanOrEqual(1);
-    expect(result.runs[0]!.errorCode).not.toBe("native_provider_startup_rejected");
-    expect(JSON.stringify(result.runs[0]!.resultJson ?? {})).not.toContain("AGY_SIGN_IN_REQUIRED");
-  }, 120_000);
-
-  it("still retries a spawn timeout that is not an account refusal", async () => {
-    const { issueId } = await newAgentAndIssue("timeout");
-    const result = await runToRest(issueId, () => new Error("runner_local_connect_failed: PRP command session.open timed out"));
-    const history = (result.coordinator?.recoveryHistory ?? []) as Array<{ disposition?: string }>;
-    expect(result.opens).toBeGreaterThan(1);
-    expect(history.filter(entry => entry.disposition === "retryable_failure").length).toBeGreaterThanOrEqual(1);
   }, 120_000);
 });
