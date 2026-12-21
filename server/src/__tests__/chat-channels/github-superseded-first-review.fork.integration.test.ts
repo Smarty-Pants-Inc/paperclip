@@ -1,4 +1,10 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { issueRoutes } from "../../routes/issues.js";
+import { errorHandler } from "../../middleware/index.js";
+import { initializeRunIdentity } from "../../services/run-identity.js";
+import { queuedCommentIdsFromWakePayload } from "../../services/issue-queued-comment-queue.js";
 import { and, eq, sql } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { agents, agentWakeupRequests, companies, environmentLeases, environments, executionWorkspaces, issueApprovals,
@@ -13,7 +19,7 @@ import { recoverRetainedWorkspace } from "../../services/workspace-recovery.js";
 import { readSystemRecovery } from "../../services/system-recovery-state.js";
 import { settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { continueHeldExecutions, ensureFreshContinuation, heldExecutionsAwaitingFreshContinuation, resetBacklogContinuationPacingForTests } from "../../services/fresh-continuation-fallback.js";
-import { describeEmbeddedPostgres } from "./providers.js";
+import { boardActor, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
@@ -24,7 +30,8 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
   const reviews = createGitHubReviewHarness(h, github);
 
   it.each(["superseded", "person stopped", "replacement withdrawn", "two pushes", "last push withdrawn", "assigned sweep",
-    "legacy single", "legacy competing", "legacy last withdrawn", "out of order"])(
+    "legacy single", "legacy competing", "legacy last withdrawn", "out of order", "unacknowledged steering",
+    "repeat old head", "board follow-up", "push during stop", "head unavailable"])(
     "starts only the independently queued head after six unconfirmed stop checks: %s", async scenario => {
     const db = h.db;
     resetBacklogContinuationPacingForTests(db);
@@ -77,24 +84,58 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     await db.update(heartbeatRuns).set({ runnerProfileJson: { ...source.runnerProfileJson, remoteWorkspace: {
       schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId, providerLeaseId: location.providerLeaseId,
       remoteCwd: location.remoteCwd, epoch: 1, state: "prepared", snapshotId: null } } }).where(eq(heartbeatRuns.id, runId));
-    const twoPushes = ["two pushes", "last push withdrawn", "legacy competing", "legacy last withdrawn", "out of order"].includes(scenario);
+    if (scenario === "unacknowledged steering") await initializeRunIdentity(db, {
+      companyId, issueId, runId, responsibleUserId: "owner-user", messageIds: [String(first.payload!.wakeCommentId)], cause: "assignment",
+    });
+    const twoPushes = ["two pushes", "last push withdrawn", "legacy competing", "legacy last withdrawn", "out of order",
+      "unacknowledged steering", "repeat old head", "board follow-up", "push during stop"].includes(scenario);
     const pending = async () => (await wakes()).filter(w => w.status === "deferred_issue_execution");
     if (twoPushes) {
-      head = scenario === "out of order" ? newHead : "d".repeat(40);
+      head = scenario === "repeat old head" ? oldHead : scenario === "out of order" ? newHead : "d".repeat(40);
       await deliver("synchronize");
       await expect.poll(pending, { timeout: 10_000 }).toHaveLength(1);
     }
-    head = scenario === "out of order" ? "d".repeat(40) : newHead;
-    await deliver("synchronize");
-    await expect.poll(pending, { timeout: 10_000 }).toHaveLength(twoPushes ? 2 : 1);
-    // The live pull, not the order in which webhooks arrived, determines the new head.
-    head = newHead;
-    const replacement = (await pending()).at(scenario === "out of order" ? 0 : -1)!;
+    const older = (await pending())[0];
+    let boardId: string | undefined;
+    if (scenario === "board follow-up") {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.actor = boardActor(companyId); next(); });
+      app.use("/api", issueRoutes(db, h.createStorageService().storage, { chatRunRetries: f.service }));
+      app.use(errorHandler);
+      const posted = await request(app).post(`/api/issues/${issueId}/comments`).send({ body: "Please also check the changelog." }).expect(201);
+      boardId = posted.body.id;
+      expect(boardId).toBeTruthy();
+      await expect.poll(async () => (await pending()).flatMap(w => queuedCommentIdsFromWakePayload(w.payload)),
+        { timeout: 10_000 }).toContain(boardId);
+      expect((await wakes()).find(w => w.payload?.coalescedIntoWakeupRequestId === older.id && w.payload?.commentId === boardId))
+        .toMatchObject({ status: "coalesced", runId: null });
+    }
+    if (scenario === "unacknowledged steering") {
+      await expect.poll(async () => (await pending())[0]?.payload?.githubSteering, { timeout: 10_000 }).toBeTruthy();
+      // The first steer was not acknowledged. The next push is queued independently.
+      await db.update(agents).set({ adapterType: "paperclip_runner",
+        runtimeConfig: { heartbeat: { chatDelivery: "queue", wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    }
+    const push = async () => {
+      head = scenario === "out of order" ? "d".repeat(40) : newHead;
+      await deliver("synchronize");
+      await expect.poll(async () => (await pending()).filter(w => w.idempotencyKey?.startsWith("chat-inbound:")),
+        { timeout: 10_000 }).toHaveLength(twoPushes ? 2 : 1);
+      // The live pull, not the order in which webhooks arrived, determines the new head.
+      head = newHead;
+      const next = (await pending()).filter(w => w.idempotencyKey?.startsWith("chat-inbound:")).at(scenario === "out of order" ? 0 : -1)!;
+      await expect.poll(async () => (await h.readChatActionsById(next.id))[0]?.status, { timeout: 10_000 }).toBe("processed");
+      return next;
+    };
+    let replacement = scenario === "push during stop" ? older : await push();
     expect(replacement).toMatchObject({ source: "assignment", requestedByActorType: "user", runId: null });
     expect(replacement.payload).not.toHaveProperty("chatConversationId");
-    const review = githubChatReviewService(db, f.providerFetch, id => heartbeat.cancelRun(id,
-      "A replacement GitHub review is queued for the current head",
-      { expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true }));
+    const review = githubChatReviewService(db, f.providerFetch, async id => {
+      if (scenario === "push during stop") replacement = await push();
+      return heartbeat.cancelRun(id, "A replacement GitHub review is queued for the current head",
+        { expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true });
+    });
     if (scenario === "person stopped") {
       await heartbeat.cancelRun(runId, "Stop this review", { expectedStatus: "running",
         resultJson: { cancelledByActorType: "user", cancelledByUserId: "owner-user" } });
@@ -155,13 +196,22 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
         .where(eq(agentWakeupRequests.id, replacement.id));
       expect.soft((await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery", now })).kind).not.toBe("continued");
     }
-    const outcome = await continueHeldExecutions(db, now);
+    if (scenario === "head unavailable") {
+      f.setSupplementalProviderFetch(async input => String(input).endsWith("/pulls/418") ? new Response(null, { status: 404 }) : undefined);
+    }
+    const outcome = await continueHeldExecutions(db, now, undefined, f.providerFetch);
     const workspace = async () => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId)))[0];
-    // Drain the whole task, not just the receipt selected by the test.
+    // Give the obsolete request the first chance at admission, then drain the whole task.
+    if (older && older.id !== replacement.id) await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: older.id });
+    if (boardId) {
+      const rider = (await wakes()).find(w => w.payload?.commentId === boardId && w.id !== older.id)!;
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: rider.id });
+    }
     for (let i = 0; i < 2; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId });
     const receipts = (await wakes()).filter(w => w.id !== first.id);
     const promoted = receipts.find(w => w.id === replacement.id)!;
-    if (!["superseded", "two pushes", "legacy single", "out of order"].includes(scenario)) {
+    if (!["superseded", "two pushes", "legacy single", "out of order", "unacknowledged steering",
+      "repeat old head", "board follow-up", "push during stop"].includes(scenario)) {
       expect(outcome.continued).toBe(0);
       expect(receipts.every(w => !w.runId)).toBe(true);
       expect((await hold()).evidence.freshContinuation).toBeUndefined();
@@ -177,9 +227,14 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
       freshContinuation: { delivery: "saved_input", isolation: "remote_epoch", stopProof: "unproven_epoch_abandoned" } });
     expect.soft((await workspace()).metadata).toMatchObject({ remoteWorkspace: { epoch: 2, writerRunId: null, dirty: false, location: null },
       remoteWorkspaceAbandonedEpochs: [{ runId, epoch: 1, location }] });
+    if (boardId) {
+      const followup = receipts.filter(w => w.status === "deferred_issue_execution" && queuedCommentIdsFromWakePayload(w.payload).includes(boardId!));
+      expect.soft(followup).toMatchObject([{ requestedByActorType: "user", requestedByActorId: "owner-user", runId: null }]);
+      expect.soft(followup.flatMap(w => queuedCommentIdsFromWakePayload(w.payload))).toEqual([boardId]);
+    }
     expect.soft(receipts.filter(w => w.runId).map(w => w.id)).toEqual([replacement.id]);
     if (twoPushes) {
-      expect.soft(receipts.find(w => w.id !== replacement.id)).toMatchObject({
+      expect.soft(receipts.find(w => w.id !== replacement.id && w.idempotencyKey?.startsWith("chat-inbound:"))).toMatchObject({
         status: "skipped", runId: null, error: "github_review_superseded",
       });
     }
