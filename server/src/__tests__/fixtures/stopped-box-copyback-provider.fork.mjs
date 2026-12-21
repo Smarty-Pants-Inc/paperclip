@@ -118,8 +118,17 @@ runWorker(definePlugin({
     return { providerLeaseId: params.providerLeaseId, state: readState().state };
   },
   async onEnvironmentAcquireLease(params) {
-    updateState(state => { state.acquireCalls += 1; state.state = "active"; });
-    return { providerLeaseId: randomUUID(), metadata: { ...params.config, remoteCwd: "/workspace" } };
+    const providerLeaseId = randomUUID();
+    updateState(state => {
+      state.acquireCalls += 1;
+      state.state = "active";
+      if (process.env.STOPPED_BOX_LOSE_SECOND_REPLY === "true") (state.allocations ??= []).push(providerLeaseId);
+    });
+    // The provider allocated the box, but the caller never received its ID.
+    if (process.env.STOPPED_BOX_LOSE_SECOND_REPLY === "true" && readState().acquireCalls === 2) {
+      throw new Error("allocation result unconfirmed");
+    }
+    return { providerLeaseId, expiresAt: params.requestedExpiresAt, metadata: { ...params.config, remoteCwd: "/workspace" } };
   },
   async onEnvironmentExecute(params) {
     return await runProviderCommand(params.command, params.args ?? [], {

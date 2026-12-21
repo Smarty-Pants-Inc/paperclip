@@ -32,7 +32,7 @@ import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-na
 describeEmbeddedPostgres("the first message after a sandbox file save recovers", () => {
   const fixture = nativeRestartFixture();
 
-  async function setup(monitor: boolean, processTurn = false) {
+  async function setup(monitor: boolean, processTurn = false, fault?: string) {
     const seeded = await fixture.seedRun(randomUUID());
     const { db, runId, issueId, native } = seeded;
     const { companyId, agentId, runtimeRoot, temporary } = fixture.current;
@@ -53,10 +53,13 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     };
     await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: "directory-sandbox",
       version: manifest.version, apiVersion: 1, categories: manifest.categories, status: "ready", manifestJson: manifest });
+    const stateDir = join(runtimeRoot, pluginId);
+    const state = async () => JSON.parse(await readFile(join(stateDir, "state.json"), "utf8"));
     const manager = createPluginWorkerManager();
     onTestFinished(() => manager.stopAll());
     await manager.startWorker(pluginId, { entrypointPath: join(import.meta.dirname, "fixtures", worker), manifest, config: {},
-      execArgv: ["--import", import.meta.resolve("tsx")], env: { STOPPED_BOX_PROVIDER_STATE_DIR: join(runtimeRoot, pluginId) },
+      execArgv: ["--import", import.meta.resolve("tsx")], env: { STOPPED_BOX_PROVIDER_STATE_DIR: stateDir,
+        STOPPED_BOX_LOSE_SECOND_REPLY: String(fault === "lost reply") },
       instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" }, apiVersion: 1, hostHandlers: {} });
     const [env] = await db.insert(environments).values({ name: runId, driver: "sandbox", status: "active",
       config: { provider, reuseLease: true } }).returning();
@@ -65,11 +68,15 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     const acquire = async (id: string, existingWorkspaceId: string | null) => {
       const workspace = await reserveRemoteWorkspace({ db, storage, ...scope, runId: id, existingWorkspaceId });
       const acquired = await runtime.acquireRunLease({ companyId, agentId, issueId, environment: env as Environment,
-        heartbeatRunId: id, adapterType: "paperclip_runner", persistedExecutionWorkspace: { id: workspace.id, mode: "isolated_workspace" } });
+        heartbeatRunId: id, adapterType: "paperclip_runner", requestedExpiresAt: fault === "no expiry" || fault === "neither" ? undefined : new Date(Date.now() + 3_600_000),
+        persistedExecutionWorkspace: { id: workspace.id, mode: "isolated_workspace" } });
       let lease = acquired.lease;
       // The fixture worker executes locally. Every new allocation lives under the private test root.
       if (lease.metadata?.remoteCwd === "/workspace") {
-        const remoteCwd = join(runtimeRoot, lease.providerLeaseId!);
+        // Each real box exposes the same /workspace mount. Move the old
+        // mount out of view and give the next allocation an empty directory.
+        const remoteCwd = join(runtimeRoot, pluginId, "mount");
+        if (existingWorkspaceId) await rename(remoteCwd, remoteCwd + ".stopped");
         await mkdir(remoteCwd);
         const [updated] = await db.update(environmentLeases).set({ metadata: { ...lease.metadata, remoteCwd } })
           .where(eq(environmentLeases.id, lease.id)).returning();
@@ -84,9 +91,9 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     const first = await acquire(runId, null);
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
     const root = join(runtimeRoot, runId);
-    const common = { db, runId, issueId, companyId, agentId, runtime, first, acquire, root, native, contract };
+    const common = { db, runId, issueId, companyId, agentId, runtime, first, acquire, root, native, contract, state };
     if (processTurn) {
-      const calls = await runExportTurn({ ...common, target: first.target, sessionId: native.normalizedSessionId,
+      const calls = await runExportTurn({ ...common, monitor, target: first.target, sessionId: native.normalizedSessionId,
         runnerInstanceId: native.runnerInstanceId, workspaceId: first.workspace.id });
       expect(calls.map(c => c.method)).toEqual(["thread/start", "turn/start"]);
       return common;
@@ -173,13 +180,20 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     }
   }
 
-  realProcessIt("resumes the same provider thread with the saved file and preserves the accepted result", async () => {
-    const f = await setup(false, true);
+  realProcessIt.each(["terminal_failure", "retryable_failure", "monitor after direct save"])(
+    "resumes the same provider thread with the saved file and preserves the accepted result: %s", async phase => {
+    const f = await setup(phase !== "terminal_failure", true);
     const { db, companyId, agentId, issueId, runId, first, native } = f;
     const result = async (id: string) => (await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, id)))[0];
     const accepted = await result(runId);
     expect(accepted.schemaStatus).toBe("accepted");
-    await finishSource(f, "terminal_failure");
+    await finishSource(f, phase);
+    const [stopped] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
+    expect(stopped.metadata?.nativeHarnessBackup).toMatchObject({ authorizedProviderLeaseId: first.lease.providerLeaseId,
+      normalizedSessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId });
+    expect(stopped.expiresAt?.getTime()).toBeGreaterThan(Date.now());
+    const stamp = stopped.metadata?.nativeHarnessBackup as { completedAt: string };
+    expect(Date.parse(stamp.completedAt)).toBeGreaterThanOrEqual(accepted.createdAt.getTime());
     const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
       invocationSource: "assignment", runtimeMode: "native", status: "running", contextSnapshot: { issueId, wakeReason: "issue_commented" } }).returning();
     const [issue] = await db.update(issues).set({ status: "in_progress", executionRunId: next.id, executionWorkspaceId: first.workspace.id })
@@ -189,6 +203,12 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     const successor = await f.acquire(next.id, first.workspace.id);
     expect(successor.lease.providerLeaseId).not.toBe(first.lease.providerLeaseId);
     expect(await readFile(join(successor.remoteRoot, "answer.txt"), "utf8")).toBe("previous work\n");
+    expect(successor.target.sandboxLeaseAcquisition?.outcome).toBe("replacement");
+    const [kept] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
+    expect(kept).toMatchObject({ status: "released", expiresAt: stopped.expiresAt, cleanupStatus: "success", metadata: {
+      sandboxStopAndRetainReceipt: stopped.metadata!.sandboxStopAndRetainReceipt,
+      reusableSandboxKeptAfterReplacement: { runId: next.id, replacementLeaseId: successor.lease.id },
+    } });
     const calls = await runExportTurn({ ...f, runId: next.id, previousRunId: runId, target: successor.target,
       sessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId, workspaceId: first.workspace.id });
     expect(calls.map(c => c.method)).toEqual(["thread/start", "turn/start", "thread/resume", "turn/start"]);
@@ -197,11 +217,50 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     expect(calls[3].thread).toBe(calls[1].thread);
     expect(await result(runId)).toEqual(accepted);
     expect(await result(next.id)).toMatchObject({ schemaStatus: "accepted", issueId });
+    expect(await f.state()).toMatchObject({ acquireCalls: 2 });
+    const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(after.status).toBe("in_progress");
+    const cards = (await attentionService(db).list(companyId, { userId: "board", view: "company" })).items;
+    expect(cards.filter(item => item.relatedIssue?.id === issueId && item.sourceKind === "recovery_action")).toHaveLength(0);
   }, 90_000);
 
-  it.each(["pending", "without files", "receipt pending", "other snapshot", "committed", "terminal_failure", "retryable_failure", "monitor after direct save"])(
+  realProcessIt.each(["no expiry", "no backup", "neither", "bad manifest", "wrong conversation", "lost reply"])(
+    "does not spend another allocation: %s", async fault => {
+    const f = await setup(false, fault !== "no backup" && fault !== "neither", fault);
+    const { db, companyId, agentId, issueId, first } = f;
+    await finishSource(f, "terminal_failure");
+    const prior = async () => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id)))[0]!;
+    const stopped = await prior();
+    if (fault === "wrong conversation") {
+      await db.update(heartbeatRuns).set({ nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, f.runId));
+    }
+    if (fault === "bad manifest") {
+      const backup = stopped.metadata?.nativeHarnessBackup as Record<string, unknown>;
+      expect(backup.manifestSha256).toBeTruthy();
+      await db.update(environmentLeases).set({ metadata: { ...stopped.metadata,
+        nativeHarnessBackup: { ...backup, manifestSha256: `sha256:${"0".repeat(64)}` } } }).where(eq(environmentLeases.id, stopped.id));
+    }
+    const attempt = async () => {
+      const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
+        runtimeMode: "native", status: "running", invocationSource: "assignment", contextSnapshot: { issueId } }).returning();
+      await db.update(issues).set({ executionRunId: next.id, status: "in_progress" }).where(eq(issues.id, issueId));
+      try { return await f.acquire(next.id, first.workspace.id); }
+      finally { await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, next.id)); }
+    };
+    if (fault === "lost reply") {
+      await expect(attempt()).rejects.toThrow("allocation result unconfirmed");
+      expect((await f.state()).allocations).toEqual([first.lease.providerLeaseId, expect.any(String)]);
+    }
+    const error = await attempt().then(() => null, (failure: unknown) => failure);
+    expect.soft(error).toMatchObject({ code: "reusable_sandbox_resume_failed" });
+    expect(await f.state()).toMatchObject({ acquireCalls: fault === "lost reply" ? 2 : 1 });
+    expect(await prior()).toMatchObject({ status: "released", expiresAt: stopped.expiresAt,
+      metadata: { sandboxStopAndRetainReceipt: stopped.metadata!.sandboxStopAndRetainReceipt } });
+  }, 90_000);
+
+  it.each(["pending", "without files", "receipt pending", "other snapshot", "committed"])(
     "uses the saved files and only binds a committed Runner: %s", async phase => {
-    const f = await setup(phase === "retryable_failure" || phase === "monitor after direct save");
+    const f = await setup(false);
     await finishSource(f, phase);
     const { db, runId, issueId, companyId, agentId, first, acquire, root, native, contract } = f;
     const next = randomUUID();
@@ -212,8 +271,15 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
       await expect(acquire(next, first.workspace.id)).rejects.toBeInstanceOf(RemoteWorkspaceWriterActiveError);
       return;
     }
+    const sourceResults = () => db.select().from(nativeRunResults).where(and(eq(nativeRunResults.companyId, companyId),
+      eq(nativeRunResults.runId, runId), eq(nativeRunResults.issueId, issueId)));
+    const before = await sourceResults();
     const successor = await acquire(next, first.workspace.id);
     if (phase === "committed") {
+      expect(before).toMatchObject([{ schemaStatus: "accepted" }]);
+      expect(await sourceResults()).toEqual(before);
+      expect(await readFile(join(successor.remoteRoot, "answer.txt"), "utf8")).toBe("previous work\n");
+      expect(await f.state()).toMatchObject({ acquireCalls: 1 });
       const [prior] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
       expect(prior).toMatchObject({ status: "expired", cleanupStatus: "success" });
       expect(successor.lease.providerLeaseId).toBe(first.lease.providerLeaseId);
@@ -227,21 +293,6 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
       completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: buildNativeCompletionContract(issue, { revision: contract.revision }) } });
     const restore = () => restoreRemoteSuspendedRunnerCheckpoint({ db, execution, runnerExecutionTarget: successor.target }, root);
-    if (phase === "other snapshot" || phase === "receipt pending") {
-      await expect(restore()).rejects.toThrow("native_controller_recovery_missing_evidence:retained_sandbox_binding");
-      return;
-    }
-    await restore();
-    expect(successor.lease.providerLeaseId).not.toBe(first.lease.providerLeaseId);
-    expect(successor.target.sandboxLeaseAcquisition?.outcome).toBe("replacement");
-    const [kept] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
-    expect(kept).toMatchObject({ status: "released", cleanupStatus: "success", metadata: {
-      reusableSandboxKeptAfterReplacement: { runId: next, replacementLeaseId: successor.lease.id },
-    } });
-    expect(await readFile(join(successor.remoteRoot, "answer.txt"), "utf8")).toBe("previous work\n");
-    const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect(after.status).toBe("in_progress");
-    const cards = (await attentionService(db).list(companyId, { userId: "board", view: "company" })).items;
-    expect(cards.filter(item => item.relatedIssue?.id === issueId && item.sourceKind === "recovery_action")).toHaveLength(0);
+    await expect(restore()).rejects.toThrow("native_controller_recovery_missing_evidence:retained_sandbox_binding");
   }, 60_000);
 });

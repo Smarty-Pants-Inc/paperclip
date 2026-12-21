@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { chmod, cp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
@@ -15,6 +15,8 @@ import { buildNativeExecutionInput } from "../../services/native-runtime/native-
 import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession } from "../../services/native-runtime/native-session-executor.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../../services/native-runtime/native-session-resume.js";
 import { sha256DirectoryTreeStreamed, sha256FileStreamed } from "../../services/native-runtime/off-loop-file-work.js";
+import { buildIssueMonitorTriggeredPatch, normalizeIssueExecutionPolicy } from "../../services/issue-execution-policy.js";
+import { PaperclipRunnerToolAuthority } from "../../services/native-runtime/paperclip-runner-tool-authority.js";
 import { canonicalProviderPackJson } from "../../services/native-runtime/remote-provider-pack-verification.js";
 import { materializeAsset } from "../../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../../services/native-runtime/runtime-context.test-fixture.js";
@@ -25,7 +27,7 @@ const hash = (value: string) => createHash("sha256").update(value).digest("hex")
 
 // Only the external Pi peer is deterministic. Its history and state are on each
 // allocation, never in the shared test directory. The second process must find both.
-async function installPeer(root: string, sessionId: string, log: string, resume: boolean) {
+async function installPeer(root: string, sessionId: string, log: string) {
   const runtime = join(root, ".paperclip-runtime/paperclip-runner");
   const pack = join(runtime, "provider-pack");
   const history = join(runtime, "sessions", hash(sessionId), "runner/pi-sessions", hash(sessionId));
@@ -35,9 +37,9 @@ async function installPeer(root: string, sessionId: string, log: string, resume:
   await cp(process.execPath, join(pack, nodePath));
   await writeFile(join(pack, lock), "test\n");
   await writeFile(join(pack, "dist/cli/pi-rpc-command.sh"),
-    `#!/bin/sh\nset -eu\n` + (resume
-      ? `test -s '${history}/provider.json'\ngrep -qx 'previous work' '${root}/answer.txt'\ngrep -qx 'first turn' '${history}/session.jsonl'\n`
-      : `mkdir -p '${history}'\necho 'first turn' > '${history}/session.jsonl'\necho 'previous work' > '${root}/answer.txt'\n`) +
+    `#!/bin/sh\nset -eu\nif test -s '${log}/calls.ndjson'; then\n` +
+    `test -s '${history}/provider.json'\ngrep -qx 'previous work' '${root}/answer.txt'\ngrep -qx 'first turn' '${history}/session.jsonl'\n` +
+    `else\nmkdir -p '${history}'\necho 'first turn' > '${history}/session.jsonl'\necho 'previous work' > '${root}/answer.txt'\nfi\n` +
     `exec '${fakeCodexAppServer}' --state-file '${history}/provider.json' --terminal-result-file '${log}/result.json' --durable-turn-ids --request-log '${log}/calls.ndjson'\n`, { mode: 0o755 });
   const artifact = async (path: string) => ({ path, sha256: await sha256FileStreamed(join(pack, path)) });
   const distDigest = await sha256DirectoryTreeStreamed(join(pack, "dist"), path => new Error(path));
@@ -73,9 +75,11 @@ async function ingress(root: string) {
 
 export async function runExportTurn(input: {
   db: Db; companyId: string; issueId: string; agentId: string; runId: string; previousRunId?: string;
-  root: string; sessionId: string; runnerInstanceId: string; workspaceId: string; target: AdapterSandboxExecutionTarget;
+  root: string; sessionId: string; runnerInstanceId: string; workspaceId: string; target: AdapterSandboxExecutionTarget; monitor?: boolean;
 }) {
   const { db, companyId, agentId, issueId, runId, previousRunId, root, sessionId, workspaceId, target } = input;
+  const { leaseId, environmentId } = target;
+  if (!leaseId || !environmentId || !target.runner) throw new Error("missing sandbox binding");
   const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
   const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
   const runtimeContext = nativeRuntimeContextFixture();
@@ -88,10 +92,15 @@ export async function runExportTurn(input: {
     completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
       contract: buildNativeCompletionContract(issue, { revision: contract.revision }) } });
   await mkdir(root, { recursive: true });
-  await writeFile(join(root, "result.json"), JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
-    summary: "Finished.", completionClaim: { contractRevision: execution.completionContract.contract.revision, objectiveSatisfied: true,
+  const monitor = input.monitor && new PaperclipRunnerToolAuthority(db, { companyId, agentId, runId, issueId });
+  if (monitor) await monitor.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: "schedule",
+    monitor: { nextCheckAt: new Date(Date.now() + 300_000).toISOString(), notes: "Check the answer." } } });
+  await writeFile(join(root, "result.json"), JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: monitor ? "yielded" : "done",
+    ...(monitor ? { continuation: { kind: "monitor", summary: "Wait for the next check", idempotencyKey: "check" } } : {}),
+    summary: "Saved the answer.", completionClaim: { contractRevision: execution.completionContract.contract.revision, objectiveSatisfied: !monitor,
       criteria: execution.completionContract.contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "satisfied", evidenceRefs: [] })),
-      remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+      remainingWork: monitor ? [{ description: "Check the answer", blocksCompletion: true }] : [] },
+    evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
   const run = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
   const previous = previousRunId ? await run(previousRunId) : null;
   const checkpoint = previous && rebindNativeSessionCheckpoint({ previousRun: previous, currentExecution: execution,
@@ -105,7 +114,7 @@ export async function runExportTurn(input: {
   await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "deepseek/fixture" } }).where(eq(agents.id, agentId));
   vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "state"));
   vi.stubEnv("PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT", "true");
-  const pack = await installPeer(target.remoteCwd, sessionId, root, !!previous);
+  const pack = await installPeer(target.remoteCwd, sessionId, root);
   const tunnel = await ingress(root);
   try {
     const runnerExecutionTarget: AdapterSandboxExecutionTarget = { ...target,
@@ -117,17 +126,30 @@ export async function runExportTurn(input: {
       } },
       async getRunnerIngressEndpoint({ path }) {
         const endpoint = { kind: "authenticated_websocket" as const, websocketUrl: `${tunnel.url}${path}`, secretHeaders: [],
-          generation: target.leaseId, refresh: async () => endpoint, close: async () => {} };
+          generation: leaseId, refresh: async () => endpoint, close: async () => {} };
         return endpoint;
       } };
     expect(await executePaperclipNativeSession({ db, execution, useRunnerd: true, runnerInstanceId: input.runnerInstanceId,
       runnerIngressAuthorized: true, runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: pack,
       runnerEnvironment: { PATH: process.env.PATH! }, runnerExecutionTarget, turnTimeoutMs: 30_000, toolRefreshOnResume: true }))
       .toMatchObject({ exitCode: 0, timedOut: false });
+    if (monitor) {
+      // The check came due while finalization waited. No successor has taken it.
+      const [scheduled] = await db.select().from(issues).where(eq(issues.id, issueId));
+      await db.update(issues).set(buildIssueMonitorTriggeredPatch({ issue: scheduled,
+        policy: normalizeIssueExecutionPolicy(scheduled.executionPolicy), triggeredAt: scheduled.monitorNextCheckAt! }))
+        .where(eq(issues.id, issueId));
+    }
   } finally {
     try {
-      expect(await closeWarmNativeSessionsForEnvironment({ environmentId: target.environmentId, reason: "end turn", db })).toMatchObject({ failed: 0 });
-    } finally { await tunnel.close(); }
+      expect(await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "end turn", db })).toMatchObject({ failed: 0 });
+    } finally {
+      await tunnel.close();
+      // Unseal only this fixture's own materialized instructions for cleanup.
+      for (const item of await readdir(target.remoteCwd, { recursive: true, withFileTypes: true })) {
+        if (item.isDirectory() && item.name === "instructions") await chmod(join(item.parentPath, item.name), 0o700);
+      }
+    }
   }
   return (await readFile(join(root, "calls.ndjson"), "utf8")).trim().split("\n").map(s => JSON.parse(s))
     .filter(f => ["thread/start", "thread/resume", "turn/start"].includes(f.method))
