@@ -503,9 +503,6 @@ setPrimaryAgentLinkSettingsAfterCommitHook(async (db, change) => {
 // Before the exchange reads a key set or verifies anything: is contact on here for this half's company?
 setPrimaryAgentLinkContactGate(async (db, link) => (await contactOn(db, link.companyId)) ? null : "paused");
 
-/** Refused statements in a row, per half: keyed by its company and its id, never by the id alone. */
-const assertionRefusals = new Map<string, number>();
-const refusalKey = (companyId: string, linkId: string) => `${companyId}:${linkId}`;
 
 async function markReissueNeeded(db: Db, link: PrimaryAgentLinkRow, reason: string) {
   await db.transaction(async (rawTx) => {
@@ -534,49 +531,64 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
   const peerGeneration = typeof answer.json.generation === "number" && Number.isInteger(answer.json.generation)
     ? answer.json.generation as number : null;
   if (answer.status === 200 && peerGeneration !== null) {
-    assertionRefusals.delete(refusalKey(link.companyId, link.id));
     await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
       const [row] = await tx.select().from(primaryAgentLinks).where(halfIn(link.companyId, link.id)).for("update");
-      if (!row || row.stopGeneration !== sentGeneration) return;
-      if (row.peerGeneration !== null && peerGeneration < row.peerGeneration) return;
-      // Already confirmed at these generations: nothing to store, and no audit row (the other server cannot grow it).
-      if (row.peerGeneration === peerGeneration && row.confirmedGeneration === sentGeneration && row.peerRefusal === null) return;
+      if (!row) return;
       const now = new Date();
+      // An answer that verified ends a run of refused statements.
+      const reset = row.assertionRefusalCount !== 0 ? { assertionRefusalCount: 0 } : null;
+      const confirms = row.stopGeneration === sentGeneration
+        && !(row.peerGeneration !== null && peerGeneration < row.peerGeneration)
+        // Already confirmed at these generations: nothing to store (the other server cannot grow anything).
+        && !(row.peerGeneration === peerGeneration && row.confirmedGeneration === sentGeneration && row.peerRefusal === null);
+      if (!confirms) {
+        if (reset) await tx.update(primaryAgentLinks).set({ ...reset, updatedAt: now }).where(halfIn(row.companyId, row.id));
+        return;
+      }
       // A confirmation is state on the half (a count and the last time), not an audit row.
       await tx.update(primaryAgentLinks).set({
         peerGeneration, confirmedGeneration: sentGeneration, peerConfirmedAt: row.peerConfirmedAt ?? now,
-        peerRefusal: null, peerRefusalAt: null, updatedAt: now,
+        peerRefusal: null, peerRefusalAt: null, updatedAt: now, assertionRefusalCount: 0,
         confirmCount: sql`${primaryAgentLinks.confirmCount} + 1`, lastConfirmedAt: now,
       }).where(halfIn(row.companyId, row.id));
     });
     return;
   }
   if (answer.status === 409 && (code === CODES.stopped || code === CODES.paused || code === CODES.staleGeneration)) {
-    assertionRefusals.delete(refusalKey(link.companyId, link.id));
     await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
       const now = new Date();
       const refusal: PrimaryAgentLinkPeerRefusal = code === CODES.stopped ? "stopped" : "paused";
       const [row] = await tx.select().from(primaryAgentLinks).where(halfIn(link.companyId, link.id)).for("update");
-      // The same refusal again changes nothing: no write and no audit row.
-      if (!row || (row.peerRefusal === refusal && row.confirmedGeneration === null)) return;
+      if (!row) return;
+      // The same refusal again changes nothing but the end of a run of refused statements; no audit row.
+      if (row.peerRefusal === refusal && row.confirmedGeneration === null) {
+        if (row.assertionRefusalCount !== 0) {
+          await tx.update(primaryAgentLinks).set({ assertionRefusalCount: 0, updatedAt: now }).where(halfIn(row.companyId, row.id));
+        }
+        return;
+      }
       // The other half's refusal is state on the half (which, when, at which generation, how often), not an audit row.
       await tx.update(primaryAgentLinks).set({
-        peerRefusal: refusal, peerRefusalAt: now, confirmedGeneration: null, updatedAt: now,
+        peerRefusal: refusal, peerRefusalAt: now, confirmedGeneration: null, updatedAt: now, assertionRefusalCount: 0,
         peerRefusalCount: sql`${primaryAgentLinks.peerRefusalCount} + 1`, peerRefusalGeneration: sentGeneration,
-      }).where(halfIn(link.companyId, link.id));
+      }).where(halfIn(row.companyId, row.id));
     });
     return;
   }
   if (answer.status === 401 && code === CODES.assertionInvalid) {
-    const key = refusalKey(link.companyId, link.id);
-    const count = (assertionRefusals.get(key) ?? 0) + 1;
-    assertionRefusals.set(key, count);
-    if (count >= 2) {
-      assertionRefusals.delete(key);
-      await markReissueNeeded(db, link, "peer_refused_statement");
-    }
+    // Counted on the half itself, under its row lock: every server process and every restart sees the same run.
+    const second = await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as Db;
+      const [row] = await tx.select().from(primaryAgentLinks).where(halfIn(link.companyId, link.id)).for("update");
+      if (!row) return false;
+      const count = row.assertionRefusalCount + 1;
+      await tx.update(primaryAgentLinks).set({ assertionRefusalCount: count >= 2 ? 0 : count, updatedAt: new Date() })
+        .where(halfIn(row.companyId, row.id));
+      return count >= 2;
+    });
+    if (second) await markReissueNeeded(db, link, "peer_refused_statement");
   }
 }
 
@@ -1019,7 +1031,7 @@ export function primaryAgentLinkService(db: Db) {
         }
         const now = new Date();
         const [updated] = await tx.update(primaryAgentLinks).set({
-          reissueNeededAt: null, reissueReason: null, localIssuer: primaryAgentLinkIssuer(own, companyId),
+          reissueNeededAt: null, reissueReason: null, assertionRefusalCount: 0, localIssuer: primaryAgentLinkIssuer(own, companyId),
           peerRefusal: null, peerRefusalAt: null,
           ...(moving ? { peerServer: peerServer!, checkedAt: checkedAt! } : {}), updatedAt: now,
         }).where(halfIn(row.companyId, row.id)).returning();
@@ -1035,7 +1047,6 @@ export function primaryAgentLinkService(db: Db) {
       const done = outcome as { publication: ActivityPublication; previousPeerServer: string; peerCompanyId: string };
       publishAll([done.publication]);
       evictPrimaryAgentLinkKeySetCache({ peerServer: done.previousPeerServer, peerCompanyId: done.peerCompanyId });
-      assertionRefusals.delete(refusalKey(companyId, linkId));
       await announcePrimaryAgentLinkState(db, companyId, linkId);
       return (await view(companyId, linkId))!;
     },

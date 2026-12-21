@@ -68,7 +68,12 @@ passes only public facts: an address, a company id and a user id.
 
 The receiver accepts a statement from `iat` − 30 s to `exp` + 30 s, a window of
 at most 120 seconds. It refuses a `hello` or `stop` whose `jti` it has already
-seen. That store survives restarts and is shared by every server process. The
+seen. That store survives restarts and is shared by every server process. A half
+holds at most 20 current statement ids (about 91 seconds each); real ones come
+only on a transition, so a statement beyond that is refused with
+`429 statement_limit` before anything is written. Two statements of this server
+refused in a row by the other server mark the half "needs re-issue"; that run is
+counted on the half itself, so a restart or a second process does not lose it. The
 body is at most 128 KiB, checked before anything parses it, on HTTP and on the
 in-process path alike.
 
@@ -168,7 +173,7 @@ Another person's link answers `404`.
 
 Exchange refusals: `401 assertion_invalid`, `404 no_link`, `409 stopped`,
 `paused`, `stale_generation` or `statement_replayed`, `413 body_too_large`,
-`422 envelope_invalid`. No company name is ever sent. The person's label for the
+`422 envelope_invalid`, `429 statement_limit`. No company name is ever sent. The person's label for the
 other company comes only from the admin's make call.
 
 ## Logs and audit

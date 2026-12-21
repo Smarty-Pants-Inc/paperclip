@@ -1,5 +1,5 @@
 {
-  "id": "d2beb6af-cd95-4fb8-9fc6-9ea93c7b32e0",
+  "id": "9021a6ac-9ada-4496-bad4-59fe42dad132",
   "prevId": "b5f96528-7442-4245-b83b-6788b0d6e4a5",
   "version": "7",
   "dialect": "postgresql",
@@ -60852,6 +60852,13 @@
         },
         "reissue_needed_count": {
           "name": "reissue_needed_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "assertion_refusal_count": {
+          "name": "assertion_refusal_count",
           "type": "integer",
           "primaryKey": false,
           "notNull": true,

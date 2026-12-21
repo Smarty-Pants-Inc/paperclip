@@ -74,6 +74,12 @@ export const PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES = [
 export type PrimaryAgentLinkAuditEventType = (typeof PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES)[number];
 
 /** Every machine code a link route or the exchange between servers answers with. */
+/**
+ * At most this many `hello` and `stop` statement ids are kept for one half while they are current (about 91 s).
+ * Real ones come only on a transition, so a statement beyond it is refused with 429 `statement_limit`.
+ */
+export const PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF = 20;
+
 export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   // Admin routes (make, list, stop, restart, re-issue, audit).
   instanceAdminRequired: "instance_admin_required",
@@ -101,6 +107,7 @@ export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   linkRateLimited: "link_rate_limited",
   staleGeneration: "stale_generation",
   statementReplayed: "statement_replayed",
+  statementLimit: "statement_limit",
   // An agent's own routes (messages).
   notAPrimaryAgent: "not_a_primary_agent",
   notLinkPerson: "not_link_person",
