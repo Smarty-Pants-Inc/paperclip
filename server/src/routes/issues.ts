@@ -9378,7 +9378,8 @@ export function issueRoutes(
       ),
       limitBatch(() => documentsSvc.getIssueDocumentPayloads(companyId, readableIssues)),
       limitBatch(() => workProductsSvc.listForIssues(companyId, issueIds)),
-      limitBatch(() => svc.listAttachmentsForIssues(companyId, issueIds)),
+      // Fork: an unsent draft upload (unbound, not task-level) is listed only to its uploader (draft attachments).
+      limitBatch(() => svc.listAttachmentsForIssues(companyId, issueIds, { viewerUserId })),
       limitBatch(() => interactionsSvc.listForIssues(companyId, readableIssues)),
       limitBatch(() => resolveVisibleChannelPathsForIssues(req, companyId, readableIssues)),
     ]);
@@ -9554,7 +9555,8 @@ export function issueRoutes(
           ),
       preloaded?.attachments !== undefined
         ? Promise.resolve(preloaded.attachments)
-        : timePhase("attachments", () => svc.listAttachments(issue.id, issue.companyId).then((rows) => rows.map(withContentPath))),
+        // Fork: an unsent draft upload (unbound, not task-level) is listed only to its uploader (draft attachments).
+        : timePhase("attachments", () => svc.listAttachments(issue.id, issue.companyId, { viewerUserId }).then((rows) => rows.map(withContentPath))),
       presencePromise.then(async (result) => ({
         liveRuns: await withoutGoogleRuns<(typeof result.liveRuns)[number]>(result.liveRuns, (run) => run.id),
         activeRun: result.activeRun && (await withoutGoogleRuns([result.activeRun], (run) => run.id))[0]!,
@@ -10807,6 +10809,8 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    // Fork: an unsent draft upload (unbound, not task-level) is listed only to its uploader (draft attachments).
+    const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
 
     const wakeCommentId =
       typeof req.query.wakeCommentId === "string" &&
@@ -10844,7 +10848,8 @@ export function issueRoutes(
         .listReviewAttention(issue.companyId, [issue])
         .then((map) => map.get(issue.id) ?? null),
       svc.getCurrentScheduledRetry(issue.id),
-      svc.listAttachments(issue.id, issue.companyId),
+      // Fork: an unsent draft upload (unbound, not task-level) is listed only to its uploader (draft attachments).
+      svc.listAttachments(issue.id, issue.companyId, { viewerUserId }),
       documentsSvc.getIssueDocumentByKey(
         issue.id,
         ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
@@ -19499,7 +19504,8 @@ export function issueRoutes(
     );
     if (!existing) return;
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
-    const attachments = await svc.listAttachments(id, existing.companyId);
+    // Fork: this write path still sees every unbound draft upload (draft attachments).
+    const attachments = await svc.listAttachments(id, existing.companyId, { includeUnboundDrafts: true });
 
     const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
     if (!issue) {
@@ -23966,7 +23972,9 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const attachments = await svc.listAttachments(issueId, issue.companyId);
+    // Fork: an unsent draft upload (unbound, not task-level) is listed only to its uploader (draft attachments).
+    const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
+    const attachments = await svc.listAttachments(issueId, issue.companyId, { viewerUserId });
     res.json(attachments.map(withContentPath));
   });
 

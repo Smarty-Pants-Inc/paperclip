@@ -24,6 +24,10 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-unsent-draft-attachments.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-pinned-navigation.config.ts",
       "mode": "strict"
     },
