@@ -4121,8 +4121,15 @@
     {
       "idx": 597,
       "version": "7",
-      "when": 1797836214745,
-      "tag": "0597_company_service_accounts",
+      "when": 1797839677402,
+      "tag": "0597_heartbeat_runs_analyze_frequency",
+      "breakpoints": true
+    },
+    {
+      "idx": 598,
+      "version": "7",
+      "when": 1797876182514,
+      "tag": "0598_company_service_accounts",
       "breakpoints": true
     }
   ]

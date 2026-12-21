@@ -62,6 +62,8 @@ export {
   inspectUnclaimedBootstrapState,
   type PrpWireConnection,
   type PrpWireAttachment,
+  type PrpAuthStage,
+  type PrpAuthProgress,
   type TransportCloseReason,
   type RunnerProcessConnection,
   type RunnerProcessLaunchSpec,

@@ -7,7 +7,7 @@ export const ANTIGRAVITY_CLI_DISTRIBUTION = {
     "acp"
   ],
   environment: {
-    AGY_CLI_DISABLE_AUTO_UPDATE: "1"
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true"
   },
   platforms: {
     "darwin-arm64": {
