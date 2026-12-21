@@ -2,10 +2,10 @@ import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
-  issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
+  issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, statusDecisions, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
-  EXECUTION_RECONCILIATION_CAUSES, isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
+  EXECUTION_RECONCILIATION_CAUSES, ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
@@ -25,6 +25,8 @@ import { issueService } from "./issues.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
+import { issueBlockerStalledWakeKey } from "./recovery/blocker-stall-wakeups.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
@@ -147,7 +149,7 @@ export type FreshContinuationTrigger = "recovery_refused" | "held_recovery" | "c
 export const PROVIDER_CRASH_BOARD_REASONS = ["provider_crash_person_input_waiting", "provider_crash_session_not_kept"] as const;
 
 export type FreshContinuationResult =
-  | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only"; isolation: FreshContinuationIsolation }
+  | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only"; isolation: FreshContinuationIsolation; releasedDependency?: true }
   | { kind: "already_continued"; recoveryActionId: string }
   | { kind: "successor_exists" }
   | { kind: "dependency_wait" }
@@ -175,6 +177,8 @@ type Input = {
    */
   savedInputOnly?: boolean;
   assignedWorkClaim?: true;
+  // Fork: only the native committer's claimed completion can release a dependency the failure didn't set.
+  dependencyCompletion?: { issueId: string; agentId: string; blockerId: string; actionId: string };
 };
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -630,6 +634,40 @@ async function gitStateRetryReceipt(tx: Db, input: { companyId: string; issueId:
     || (state.intentId === null && activeAt !== null && activeAt > retry.requestedAt.getTime())));
 }
 
+// Fork: a stalled-blocker wake can fail while the task still carries the earlier
+// native dependency decision. Prove both that decision and the interrupted wake
+// under the task lock, not from a scheduled check or the wake reason alone.
+async function completedStalledDependency(tx: Db, completion: NonNullable<Input["dependencyCompletion"]>,
+  issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect, owned: Array<typeof issueRecoveryActions.$inferSelect>) {
+  const hold = owned.find(row => row.id === completion.actionId);
+  const recovery = object(hold?.evidence.automaticRecovery);
+  const stall = object(run.contextSnapshot?.blockerStall);
+  const actionId = object(stall.recoveryAction).id;
+  if (issue.id !== completion.issueId || !issue.lastStatusDecisionId || !issue.blockedTransitionAt ||
+      issue.blockedTransitionAt > run.createdAt || run.agentId !== completion.agentId || run.runtimeMode !== "native" ||
+      run.status !== "failed" || !run.wakeupRequestId || run.contextSnapshot?.wakeReason !== ISSUE_BLOCKER_STALLED_WAKE_REASON ||
+      stall.relation !== "blocker" || typeof stall.stalledIssueId !== "string" || typeof actionId !== "string" ||
+      hold?.kind !== "active_run_watchdog" || hold.cause !== "native_continuation_requires_reconciliation" ||
+      hold.status !== "resolved" || hold.outcome !== "blocked" || hold.evidence.runId !== run.id ||
+      hold.evidence.nativeFailureBlock !== undefined || hold.evidence.workspaceFinalizationBlock !== undefined ||
+      recovery.runId !== run.id || recovery.policy !== "preserve_without_replay_v1" || recovery.replay !== "blocked") return false;
+  const [receipt] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).innerJoin(statusDecisions, and(
+    eq(statusDecisions.companyId, issue.companyId), eq(statusDecisions.issueId, issue.id),
+    eq(statusDecisions.id, issue.lastStatusDecisionId), eq(statusDecisions.reasonCode, "durable_dependency_blocker_bound"),
+    sql`${statusDecisions.decisionJson}->>'projectedStatusVersion' = ${String(issue.statusVersion)}`,
+  )).where(and(
+    eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+    eq(agentWakeupRequests.requestedByActorType, "system"), eq(agentWakeupRequests.requestedByActorId, "issue-blocker-stall"),
+    eq(agentWakeupRequests.reason, ISSUE_BLOCKER_STALLED_WAKE_REASON),
+    eq(agentWakeupRequests.idempotencyKey, issueBlockerStalledWakeKey({ waiterIssueId: issue.id,
+      stalledIssueId: stall.stalledIssueId, recoveryActionId: actionId }))));
+  if (!receipt || !await hasCurrentDependencyBlock(tx, issue.companyId, issue.id)) return false;
+  const ready = (await issueService(tx).listDependencyReadiness(issue.companyId, [issue.id], tx)).get(issue.id);
+  return ready?.isDependencyReady === true && ready.blockerIssueIds.includes(stall.stalledIssueId)
+    && ready.blockerIssueIds.includes(completion.blockerId);
+}
+
 export async function continueFreshInTransaction(tx: Db, input: Input): Promise<FreshContinuationResult> {
   const now = input.now && Number.isFinite(input.now.getTime()) ? input.now : new Date();
   const { companyId } = input;
@@ -843,12 +881,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // leaves that wait for the person (R53).
   const restoreBesideWait = gitStateRetry && (taskWait === "question_pending" || taskWait === "approval_pending");
   if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
-  let ownsBlock = false;
+  let releasedDependency = false;
   if (issue.status === "blocked") {
-    ownsBlock = failureOwnsBlock(holds, issue, run);
-    if (!ownsBlock) return { kind: "person_owned", reason: "blocked_by_another_decision" };
-    const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
-    if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
+    if (failureOwnsBlock(holds, issue, run)) {
+      const readiness = await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx);
+      if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
+    } else {
+      if (!input.dependencyCompletion || !await completedStalledDependency(tx, input.dependencyCompletion, issue, run, owned))
+        return { kind: "person_owned", reason: "blocked_by_another_decision" };
+      releasedDependency = true;
+    }
   }
 
   // Saved user input (a message or a Retry the person pressed) continues the
@@ -975,6 +1017,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
+    // The blocked → todo transition below increments statusVersion once. A
+    // delayed delivery must never adopt a later board decision as its own.
+    // Fork: saved input releases the same block, even without an outbox delivery.
+    ...(releasedDependency && delivery !== "restore_only" ? { dependencyRelease: {
+      statusVersion: issue.statusVersion + 1, lastStatusDecisionId: issue.lastStatusDecisionId,
+    } } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
@@ -1110,7 +1158,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       delivery, workspaceEpochAbandoned: Boolean(fenced), unverifiedActionCount: unverified.length } });
   logger.info({ runId: run.id, issueId: issue.id, failureCode: run.errorCode, trigger: input.trigger, delivery },
     "Unfinished run continues in a fresh run from saved work");
-  return { kind: "continued", recoveryActionId: primaryId, delivery, isolation };
+  return { kind: "continued", recoveryActionId: primaryId, delivery, isolation, ...(releasedDependency ? { releasedDependency: true } : {}) };
 }
 
 export async function settleHoldIntoAbandonedEpochContinuation(db: Db, input: {
