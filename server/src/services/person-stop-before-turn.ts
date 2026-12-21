@@ -233,7 +233,9 @@ export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
  * into it while both waited (`coalescedIntoWakeupRequestId`), back to that own receipt: the chat's owner admits a receipt with
  * its own message only (chat-channels/inbound/wakeups.ts), so a message left on another's receipt would never get a run. Each
  * reopened receipt is marked as given back by this run, so it absorbs nothing and is admitted in its saved order after the
- * ones before it. A receipt left with none of its messages is put back as it was before the release (`before`).
+ * ones before it. A moved message is kept off the old receipt. One left with none of its messages is cancelled, as a Steer of
+ * all its messages leaves it, without the moved ids: a receipt that still waited before the release would otherwise hold them
+ * a second time.
  * Returns each moved message's own receipt id. The caller holds the issue lock and these wakes' row locks.
  */
 async function splitMergedChatReceipt(tx: Pick<Db, "select" | "update">, input: { companyId: string; runId: string;
@@ -264,7 +266,9 @@ async function splitMergedChatReceipt(tx: Pick<Db, "select" | "update">, input: 
   const rest = held.filter(id => !moved.has(id));
   await tx.update(agentWakeupRequests).set(rest.length
     ? { updatedAt: input.now, payload: withQueuedCommentIdsInWakePayload(host.payload, rest) }
-    : { status: before.status, finishedAt: before.finishedAt, error: before.error, updatedAt: input.now, payload: before.payload })
+    : { status: "cancelled", finishedAt: before.status === "cancelled" ? before.finishedAt : input.now, error: before.error,
+      updatedAt: input.now, payload: withQueuedCommentIdsInWakePayload(before.payload,
+        queuedCommentIdsFromWakePayload(before.payload).filter(id => !moved.has(id)), { preserveSource: true }) })
     .where(and(eq(agentWakeupRequests.id, host.id), eq(agentWakeupRequests.companyId, input.companyId)));
   return moved;
 }
