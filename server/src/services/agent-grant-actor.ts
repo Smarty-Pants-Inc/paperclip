@@ -2,6 +2,8 @@ import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companyMemberships, principalPermissionGrants } from "@paperclipai/db";
 import type { PermissionKey } from "@paperclipai/shared";
+import { APPROVALS_DECIDE_PERMISSION, isPersonsCurrentMainAgent } from "./approvals-decide-grant.js";
+// Fork: an approvals:decide grant counts only while the agent is the grantor's current main agent.
 
 /**
  * The board actor an agent acts as while it holds a person's unscoped grant of
@@ -30,6 +32,10 @@ export async function agentPermissionGrantActor(
       sql`coalesce(${principalPermissionGrants.scope}, '{}'::jsonb) = '{}'::jsonb`))
     .limit(1);
   if (!grantor) return null;
+  // Fork: approvals:decide is a person's own delegation to their current main agent; a worker or
+  // former main agent holding a stale grant no longer acts for that person.
+  if (permissionKey === APPROVALS_DECIDE_PERMISSION
+    && !await isPersonsCurrentMainAgent(db, agent.companyId, grantor.userId, agent.agentId)) return null;
   return {
     type: "board", userId: grantor.userId, companyIds: [agent.companyId], isInstanceAdmin: false,
     memberships: [{ companyId: agent.companyId, membershipRole: grantor.membershipRole, status: "active" }],
