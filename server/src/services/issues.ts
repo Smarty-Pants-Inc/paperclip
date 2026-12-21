@@ -344,8 +344,10 @@ import {
 } from "./recovery/origins.js";
 import {
   classifyIssueGraphLiveness,
+  hasScheduledIssueMonitorPath,
   type IssueGraphLivenessInput,
   type IssueLivenessFinding,
+  type IssueLivenessIssueInput,
 } from "./recovery/issue-graph-liveness.js";
 import {
   issueKvLabelFilterCondition,
@@ -4395,6 +4397,7 @@ type IssueBlockerAttentionEdge = {
   blockerIssueId: string;
 };
 type IssueBlockerAttentionQueryRow = IssueBlockerAttentionNode & {
+  reviewMonitor: Pick<IssueLivenessIssueInput, "monitorNextCheckAt" | "monitorAttemptCount" | "executionPolicy" | "executionState"> | null;
   executionWorkspaceId?: string | null;
   issueId: string | null;
   blockerIssueId: string;
@@ -4960,6 +4963,19 @@ async function listIssueBlockerAttentionMap(
   return (await readIssueBlockerAttentionBatch(dbOrTx, companyId, issueRows, options)).attention;
 }
 
+// Both graph readers need the same monitor limits. Avoid fetching the full
+// policy and state on each edge, especially for tasks without a check date.
+function blockerReviewMonitor(alias: "bi" | "child" | "issues") {
+  const task = sql.identifier(alias);
+  return sql<IssueBlockerAttentionQueryRow["reviewMonitor"]>`case
+    when ${task}.status = 'in_review' and ${task}.monitor_next_check_at is not null then jsonb_build_object(
+      'monitorNextCheckAt', ${task}.monitor_next_check_at,
+      'monitorAttemptCount', ${task}.monitor_attempt_count,
+      'executionPolicy', jsonb_build_object('monitor', ${task}.execution_policy -> 'monitor'),
+      'executionState', jsonb_build_object('monitor', ${task}.execution_state -> 'monitor')
+    ) end`;
+}
+
 type RecursiveBlockerGraphEdgeRow = IssueBlockerAttentionQueryRow & {
   pendingFinalize: boolean;
   capped: boolean;
@@ -5097,6 +5113,7 @@ async function readBlockerGraphSingleQuery(
           bi.execution_workspace_id as "executionWorkspaceId",
           bi.assignee_agent_id as "assigneeAgentId",
           bi.assignee_user_id as "assigneeUserId",
+          ${blockerReviewMonitor("bi")} as "reviewMonitor",
           (bi.status = 'done') as "pendingFinalize",
           0 as "edgeKind"
         from expandable_nodes en
@@ -5125,6 +5142,7 @@ async function readBlockerGraphSingleQuery(
           child.execution_workspace_id as "executionWorkspaceId",
           child.assignee_agent_id as "assigneeAgentId",
           child.assignee_user_id as "assigneeUserId",
+          ${blockerReviewMonitor("child")} as "reviewMonitor",
           false as "pendingFinalize",
           1 as "edgeKind"
         from expandable_nodes en
@@ -5153,6 +5171,7 @@ async function readBlockerGraphSingleQuery(
         "executionWorkspaceId",
         "assigneeAgentId",
         "assigneeUserId",
+        "reviewMonitor",
         "pendingFinalize",
         "edgeKind"
       from bounded_raw_edges
@@ -5173,6 +5192,7 @@ async function readBlockerGraphSingleQuery(
         e."executionWorkspaceId",
         e."assigneeAgentId",
         e."assigneeUserId",
+        e."reviewMonitor",
         e."pendingFinalize",
         false as "capped"
       from deduped_edges e
@@ -5193,6 +5213,7 @@ async function readBlockerGraphSingleQuery(
         null::uuid as "executionWorkspaceId",
         null::uuid as "assigneeAgentId",
         null::text as "assigneeUserId",
+        null::jsonb as "reviewMonitor",
         false as "pendingFinalize",
         true as "capped"
       where (select capped from edge_status)
@@ -5255,7 +5276,7 @@ async function readIssueBlockerAttentionBatch(
   const edgesByIssueId = new Map<string, IssueBlockerAttentionEdge[]>();
   // Returned rows are already bounded by the residual fetch budget. Keep their
   // positive live-work evidence even when they cannot enter the traversal graph.
-  const observedNodes = new Map<string, IssueBlockerAttentionNode>();
+  const observedNodes = new Map<string, IssueBlockerAttentionQueryRow>();
   const observedChildrenByParent = new Map<string, Set<string>>();
   const admittedRoots = roots.slice(0, BLOCKER_ATTENTION_MAX_NODES);
   for (const root of admittedRoots) nodesById.set(root.id, { ...root });
@@ -5405,6 +5426,7 @@ async function readIssueBlockerAttentionBatch(
         executionWorkspaceId: issues.executionWorkspaceId,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        reviewMonitor: blockerReviewMonitor("issues"),
       };
       const explicitBlockerRowsPromise: Promise<IssueBlockerAttentionQueryRow[]> = dbOrTx
         .select(explicitSelectFields)
@@ -5460,6 +5482,7 @@ async function readIssueBlockerAttentionBatch(
           executionRunId: issues.executionRunId,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
+          reviewMonitor: blockerReviewMonitor("issues"),
         })
         .from(issues)
         .where(
@@ -5888,6 +5911,12 @@ async function readIssueBlockerAttentionBatch(
       interactionHost.status !== "cancelled"
     ) {
       explicitWaitingIssueIds.add(row.issueId);
+    }
+  }
+  const now = Date.now();
+  for (const node of observedNodes.values()) {
+    if (node.reviewMonitor && hasScheduledIssueMonitorPath({ ...node, ...node.reviewMonitor }, now)) {
+      explicitWaitingIssueIds.add(node.id);
     }
   }
   for (const row of explicitApprovalRows) explicitWaitingIssueIds.add(row.issueId);
