@@ -6,6 +6,12 @@ import { notFound, unprocessable } from "../errors.js";
 
 export const resolvableApprovalStatuses = ["pending", "revision_requested"];
 
+// Fork: hooks let a delegated approval decision validate its grant and write attribution in the decision transaction.
+export type ApprovalResolutionHooks = {
+  beforeWrite?: (database: Db, approval: typeof approvals.$inferSelect) => Promise<void>;
+  afterWrite?: (database: Db, approval: typeof approvals.$inferSelect) => Promise<void>;
+};
+
 export function approvalResolutionRecords(db: Db) {
   const canResolveStatuses = new Set(resolvableApprovalStatuses);
   const resolvableStatuses = resolvableApprovalStatuses;
@@ -28,6 +34,7 @@ export function approvalResolutionRecords(db: Db) {
     decisionNote: string | null | undefined,
     database: Db = db,
     beforeDecision?: (approval: ApprovalRecord) => Promise<void>,
+    hooks?: ApprovalResolutionHooks,
   ): Promise<ResolutionResult> {
     // A decision preflight must see the exact proposal that will be resolved in this transaction.
     if (beforeDecision) await database.select({ id: approvals.id }).from(approvals).where(eq(approvals.id, id)).for("update");
@@ -45,7 +52,9 @@ export function approvalResolutionRecords(db: Db) {
     const now = new Date();
     const updated = await writeApprovalChange(database, existing.companyId, async tx => {
       await notifyToolReviewChange(tx, existing.companyId);
-      return tx.update(approvals)
+      // Fork: validation and attribution hooks run inside the decision transaction after its approval lock.
+      await hooks?.beforeWrite?.(tx as unknown as Db, existing);
+      const row = await tx.update(approvals)
       .set({
         status: targetStatus,
         decidedByUserId,
@@ -56,6 +65,8 @@ export function approvalResolutionRecords(db: Db) {
       .where(and(eq(approvals.id, id), inArray(approvals.status, resolvableStatuses)))
       .returning()
       .then((rows) => rows[0] ?? null);
+      if (row) await hooks?.afterWrite?.(tx as unknown as Db, row);
+      return row;
     }, { approvalId: id });
 
     if (updated) {
