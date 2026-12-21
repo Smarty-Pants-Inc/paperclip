@@ -867,35 +867,6 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(server.count("tools/call")).toBe(1);
   });
 
-  it("hands an approved task's result once to overlapping repeats when its connection keeps no result text", async () => {
-    const server = taskServer();
-    const ctx = await setup(server, { askFirst: ["build"] });
-    // A connection to another Paperclip (its address ends in /mcp/paperclip): its results are held for the calling run, not stored.
-    const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, ctx.connected.connectionId));
-    const config = connection!.config as Record<string, unknown>;
-    expect(String(config.url)).toMatch(/\/mcp$/);
-    await db.update(toolConnections).set({ config: { ...config, url: `${config.url}/paperclip` } }).where(eq(toolConnections.id, connection!.id));
-    // Each round: one approved action whose provider task outlives the approval, then four overlapping repeats and one more.
-    // Overlap is a race, so the case runs ten rounds: one caller runs the action while the others wait for it to settle.
-    for (let round = 0; round < 10; round++) {
-      const parameters = { ref: `round-${round}` };
-      await expect(ctx.call("build", { parameters })).rejects.toMatchObject({ reasonCode: "approval_required" });
-      const [pending] = await db.select().from(toolActionRequests)
-        .where(and(eq(toolActionRequests.companyId, ctx.org.id), eq(toolActionRequests.status, "pending")));
-      if (pending!.approvalId) await db.update(approvals).set({ status: "approved", decidedByUserId: actor.actorId, decidedAt: new Date() }).where(eq(approvals.id, pending!.approvalId));
-      server.failGets(3);
-      await ctx.gateway().approveActionRequest({ companyId: ctx.org.id, actionRequestId: pending!.id, actor: { userId: actor.actorId } }).catch((error) => error);
-      const [request] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, pending!.id));
-      expect(request).toMatchObject({ status: "approved" });
-      server.finish();
-      const overlapping = await Promise.all([0, 1, 2, 3].map(() => ctx.call("build", { parameters, timeoutMs: 3_000 })));
-      const later = await ctx.call("build", { parameters, timeoutMs: 3_000 });
-      const answered = [...overlapping, later].filter((result) => JSON.stringify(result).includes("build finished"));
-      expect(answered, `round ${round}: ${JSON.stringify([...overlapping, later]).slice(0, 1500)}`).toHaveLength(1);
-      expect(server.count("tools/call")).toBe(round + 1);
-    }
-  }, 120_000);
-
   it("keeps tasks for different forwarded tenants apart and forwards the tenant in the background", async () => {
     const server = taskServer();
     const ctx = await setup(server);

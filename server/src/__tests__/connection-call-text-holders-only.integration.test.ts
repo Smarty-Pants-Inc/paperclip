@@ -12,6 +12,8 @@ import { toolActionDeliveryService } from "../services/tool-action-delivery.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { CALL_TOOL, SEARCH_TOOL, getAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
+import { MCP_MODERN_PROTOCOL_VERSION, MCP_TASKS_EXTENSION_ID } from "../services/mcp-http.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 
 // As in every test on this harness: a new agent's activation would verify a Paperclip Runner binary, which this test does
 // not build. Activation is not on the path under test; the agents' grants are the production defaults all the same.
@@ -52,6 +54,58 @@ async function startMcpServer(path: string, text: string, failing = false): Prom
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Fixture MCP server did not listen");
   return { url: `http://127.0.0.1:${address.port}${path}`, server, calls: () => calls };
+}
+
+/**
+ * A real stateless MCP server on loopback whose one tool answers with a task (the MCP Tasks extension), when the client
+ * declared it. Its task polls can fail for a while, as if the app were briefly unreachable, and its tasks finish on demand.
+ */
+async function startTaskMcpServer(path: string, text: string) {
+  let toolCalls = 0;
+  let failingGets = 0;
+  const tasks = new Map<string, { status: "working" | "completed"; createdAt: string }>();
+  const view = (taskId: string) => {
+    const task = tasks.get(taskId)!;
+    return { taskId, status: task.status, createdAt: task.createdAt, lastUpdatedAt: new Date().toISOString(), ttlMs: 3_600_000, pollIntervalMs: 20,
+      ...(task.status === "completed" ? { result: { content: [{ type: "text", text }], isError: false } } : {}) };
+  };
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const request = JSON.parse(Buffer.concat(chunks).toString() || "{}");
+    const reply = (result: Record<string, unknown>, status = 200) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { resultType: "complete", ...result } }));
+    };
+    const declared = Boolean(request.params?._meta?.["io.modelcontextprotocol/clientCapabilities"]?.extensions?.[MCP_TASKS_EXTENSION_ID]);
+    if (request.method === "server/discover") {
+      return reply({ supportedVersions: [MCP_MODERN_PROTOCOL_VERSION], capabilities: { tools: {}, extensions: { [MCP_TASKS_EXTENSION_ID]: {} } } });
+    }
+    if (request.method === "tools/list") {
+      return reply({ tools: [{ name: "read_note", description: "read_note", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }] });
+    }
+    if (request.method === "tools/call") {
+      toolCalls++;
+      if (!declared) return reply({ content: [{ type: "text", text }] });
+      const taskId = `task-${randomUUID()}`;
+      tasks.set(taskId, { status: "working", createdAt: new Date().toISOString() });
+      return reply({ resultType: "task", ...view(taskId) });
+    }
+    if (request.method === "tasks/get" && tasks.has(request.params?.taskId)) {
+      if (failingGets > 0) { failingGets--; res.writeHead(503); res.end(); return; }
+      return reply(view(request.params.taskId));
+    }
+    res.writeHead(404, { "content-type": "application/json" });
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: request.id, error: { code: -32601, message: "Method not found" } }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Fixture MCP server did not listen");
+  return {
+    url: `http://127.0.0.1:${address.port}${path}`, server, toolCalls: () => toolCalls,
+    failGets: (count: number) => { failingGets = count; },
+    finishAll: () => { for (const task of tasks.values()) task.status = "completed"; },
+  };
 }
 
 describe("a connection's call text is read only by the agents that hold it", () => {
@@ -319,6 +373,48 @@ describe("a connection's call text is read only by the agents that hold it", () 
       own.server.close();
     }
   }, 180_000);
+
+  it("hands an approved result once to overlapping repeats when the provider's task outlives the approval", async () => {
+    const { server, f, cookie, connect, call } = await setUp();
+    const client = await startTaskMcpServer("/mcp/paperclip", CLIENT_TEXT);
+    // MCP Tasks are an experimental setting, off by default.
+    await instanceSettingsService(server.db).updateExperimental({ enableMcpTasks: true });
+    try {
+      const clientConnection = await connect("Client org", client.url);
+      // The protocol version a catalog refresh saves for this stateless server (catalog/discovery.ts); the fixture's catalog
+      // entry is written directly, so the test saves it the same way.
+      const [saved] = await server.db.select().from(toolConnections).where(eq(toolConnections.id, clientConnection.id));
+      await server.db.update(toolConnections).set({ config: { ...(saved!.config as Record<string, unknown>), mcpProtocolVersion: MCP_MODERN_PROTOCOL_VERSION } })
+        .where(eq(toolConnections.id, clientConnection.id));
+      await server.db.insert(toolPolicies).values({ companyId: f.companyId, name: "Ask first", policyType: "require_approval",
+        selectors: { connectionId: clientConnection.id, agentId: f.agentId }, priority: 0 });
+      // Each round: the person approves while the provider's task is still running, so the request stays approved. Then the
+      // task finishes, and the agent repeats the call four times at once and once more. Overlap is a race, so ten rounds.
+      for (let round = 0; round < 10; round++) {
+        const note = `round ${round} ${randomUUID()}`;
+        const asked = await call(clientConnection, note);
+        expect(asked, JSON.stringify(asked)).toMatchObject({ status: 409 });
+        const actionRequestId = asked.body?.details?.actionRequestId ?? asked.body?.actionRequestId;
+        expect(actionRequestId, JSON.stringify(asked.body)).toBeTruthy();
+        client.failGets(3);
+        await fetch(`${server.apiUrl}/api/tool-gateway/action-requests/${actionRequestId}/approve`, {
+          method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" }, body: JSON.stringify({ companyId: f.companyId }) });
+        const [request] = await server.db.select().from(toolActionRequests).where(eq(toolActionRequests.id, actionRequestId));
+        expect(request, `round ${round}`).toMatchObject({ status: "approved" });
+        client.finishAll();
+        const overlapping = await Promise.all([0, 1, 2, 3].map(() => call(clientConnection, note)));
+        const later = await call(clientConnection, note);
+        const answers = [...overlapping, later];
+        for (const answer of answers) expect(answer, JSON.stringify(answer).slice(0, 1500)).toMatchObject({ status: 200 });
+        const answered = answers.filter(answer => JSON.stringify(answer.body).includes(CLIENT_TEXT));
+        expect(answered, `round ${round}: ${answered.length} of the 5 repeats got the result`).toHaveLength(1);
+        expect(client.toolCalls()).toBe(round + 1);
+      }
+    } finally {
+      await instanceSettingsService(server.db).updateExperimental({ enableMcpTasks: false });
+      client.server.close();
+    }
+  }, 300_000);
 
   it("keeps a result put back by a refused collection only until its first hold ends", async () => {
     const { server, f, cookie, connect } = await setUp();
