@@ -10,7 +10,7 @@ import {
   nativeRunFinalizations,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import { captureClientQueries, explainGenericPlan } from "./helpers/query-plan.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 
 // A server-retried failure continues in a new run whose retryOfRunId names the
@@ -144,5 +144,32 @@ describe.skipIf(!support.supported)("automatic retry successor projection", () =
       return entry.query.includes('from "heartbeat_runs"') && where.includes("retry_of_run_id");
     });
     expect(retryQueries).toHaveLength(1);
+  });
+
+  it("reads retry successors through an index that covers retries in every status", async () => {
+    const f = await fixture();
+    const failedId = await f.failedRun(at(300));
+    const finishedRetryId = await f.automaticRetry(failedId, at(60), "failed");
+
+    const { result: projections, queries } = await captureClientQueries(db, () =>
+      executionProjectionsForRuns(db, f.companyId, [failedId], now));
+
+    // A retry that already ran (here it failed too) is still the failed run's successor.
+    expect(projections.get(failedId)?.successorRunId).toBe(finishedRetryId);
+    const [retryQuery] = queries.filter((entry) => {
+      const where = entry.query.toLowerCase().replace(/\s+/g, " ").split(" where ")[1] ?? "";
+      return entry.query.includes('from "heartbeat_runs"') && where.includes("retry_of_run_id");
+    });
+    expect(retryQuery).toBeDefined();
+    // The generic plan, as a large table would get it: no scan of the whole run history.
+    const planDb = createDb(database.connectionString, { maxConnections: 1 });
+    let plan: Awaited<ReturnType<typeof explainGenericPlan>>;
+    try {
+      plan = await explainGenericPlan(planDb, retryQuery!, { disableSeqScan: true });
+    } finally {
+      await planDb.$client.end({ timeout: 5 });
+    }
+    expect(plan.filter((node) => node.relation === "heartbeat_runs" && node.type === "Seq Scan")).toEqual([]);
+    expect(plan.some((node) => node.index === "heartbeat_runs_company_retry_of_idx")).toBe(true);
   });
 });
