@@ -107,6 +107,21 @@ async function seedStoppedSshRepair(sql: SqlClient, input: {
     )
   `;
   await sql`
+    insert into environment_leases (
+      id, company_id, issue_id, heartbeat_run_id, status, lease_policy, provider, provider_lease_id, metadata
+    ) values (
+      ${leaseId}::uuid, ${input.companyId}::uuid, ${input.issueId}::uuid, ${runId}::uuid,
+      'active', 'ephemeral', 'ssh', 'ssh://writer@ssh-host.example.test:22/srv/paperclip/workspaces/task',
+      ${sql.json({ driver: "ssh", host: "ssh-host.example.test", port: 22, username: "writer",
+        remoteWorkspacePath: "/srv/paperclip/workspaces", remoteCwd: "/srv/paperclip/workspaces/task" })}
+    )
+  `;
+  await sql`
+    update agents
+    set adapter_type = 'paperclip_runner'
+    where id = ${input.agentId}::uuid and company_id = ${input.companyId}::uuid
+  `;
+  await sql`
     update issues
     set assignee_agent_id = ${input.agentId}::uuid, status = 'in_progress',
         created_at = now() - interval '10 minutes', updated_at = now()
@@ -162,6 +177,17 @@ test("a stopped SSH repair is named before and after a follow-up message, with n
 
     await expect.soft(notice).toContainText(REPAIR_COPY, { timeout: 20_000 });
     await expect.soft(page.getByTestId("task-execution-retry")).toHaveCount(0);
+    let queued: { executionWait?: { reason?: string; message?: string } } = {};
+    await expect.poll(async () => {
+      queued = await json(await request.get(`/api/issues/${task.id}/queued-comments`));
+      return queued.executionWait?.reason;
+    }, { timeout: 20_000, message: "follow-up comment should settle its saved wait" }).toBe("workspace_repair_required");
+    expect(queued.executionWait?.message).toContain(REPAIR_COPY);
+    expect(queued.executionWait?.message).not.toMatch(/start automatically/i);
+    const queuedStrip = page.getByTestId("task-chat-queued-messages");
+    await expect.soft(queuedStrip).toContainText("Held", { timeout: 20_000 });
+    await expect.soft(queuedStrip).not.toContainText("start automatically");
+    await expect.soft(page.locator("body")).not.toContainText("start automatically");
     await page.screenshot({ path: testInfo.outputPath("after-follow-up.png"), fullPage: true });
   } finally {
     await sql.end();
