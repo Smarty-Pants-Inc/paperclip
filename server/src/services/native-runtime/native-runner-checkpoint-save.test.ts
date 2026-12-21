@@ -19,7 +19,7 @@ import {
   restoreNativeRunnerCheckpoint,
 } from "./native-runner-checkpoint.js";
 import { compactSettledNativeRunnerCheckpoints } from "./native-runner-checkpoint-compaction.js";
-import { nativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
+import { nativeCheckpointRetirement, readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { DurablePrpControlPlane, inspectUnclaimedBootstrapCheckpoint, safeErrorCauseCode } from "../../vendor/paperclip-runner/index.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -284,6 +284,49 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect(
       f.write(f.checkpoint(new Map([["cmd:snap3", "{}"]]), false)),
     ).rejects.toThrow("native_runner_checkpoint_owner_lost");
+  });
+
+  it("cross-build (b): a proof-keyed retirement parses and checkpoint writes reject with retired, not invalid", async () => {
+    const f = await fixture(new Date(Date.now() + 3_600_000));
+    const sessionId = randomUUID();
+    const proofKeyed = {
+      schema: "paperclip.native-runner-checkpoint-retirement.v1",
+      companyId: f.companyId,
+      agentId: f.agentId,
+      sessionId,
+      runIds: [f.runId],
+      retiredAt: new Date().toISOString(),
+      archives: [{
+        runId: f.runId,
+        objectKey: `${f.companyId}/native-runner-checkpoint-archive/v1/${sessionId}/${f.runId}/proof.json`,
+        versionId: null,
+        byteSize: 2,
+        sha256: "a".repeat(64),
+        parts: [],
+      }],
+    };
+    expect(readNativeCheckpointRetirement(proofKeyed, { companyId: f.companyId, runId: f.runId })).not.toBeNull();
+    await db.insert(nativeRunnerCheckpoints).values({
+      companyId: f.companyId,
+      issueId: f.issueId,
+      runId: f.runId,
+      part: "header",
+      material: proofKeyed,
+    });
+    await expect(
+      f.write(f.checkpoint(new Map([["header", "{\"v\":2}"]]), true)),
+    ).rejects.toThrow("native_runner_checkpoint_retired");
+    expect(await parts(f.runId)).toEqual(["header"]);
+
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, f.runId));
+    await db.update(nativeRunFinalizations).set({
+      phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, recoveryState: null,
+    }).where(eq(nativeRunFinalizations.runId, f.runId));
+    const compaction = await compactSettledNativeRunnerCheckpoints(db, { maxRuns: 50 });
+    expect({ failedRuns: compaction.failedRuns, compactedRuns: compaction.compactedRuns })
+      .toEqual({ failedRuns: 0, compactedRuns: 0 });
+    expect(await parts(f.runId)).toEqual(["header"]);
   });
 
   it("saves a fresh active-owner reset with predecessor in 4 statements and fails closed on missing predecessor or retired header", async () => {

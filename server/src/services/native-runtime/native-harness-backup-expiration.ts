@@ -1,4 +1,5 @@
-import { readNativeCheckpointRetirement, nativeCheckpointRetirement, MAX_NATIVE_CHECKPOINT_RETIREMENT_RUNS } from "./native-runner-checkpoint-retirement.js";
+import { readNativeCheckpointRetirement, nativeCheckpointRetirement, MAX_NATIVE_CHECKPOINT_RETIREMENT_RUNS,
+  type NativeCheckpointArchiveProof, type NativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -277,8 +278,16 @@ async function readCheckpointArchiveObject(
   objectKey: string,
   maxBytes: number,
   signal: AbortSignal,
+  versionId?: string,
 ) {
-  const object = await storage.getObject(companyId, objectKey, { signal });
+  const object = await storage.getObject(companyId, objectKey, {
+    signal,
+    ...(versionId !== undefined ? { versionId } : {}),
+  });
+  if (versionId !== undefined && object.versionId !== versionId) {
+    object.stream.destroy();
+    throw new Error("native_checkpoint_archive_version_mismatch");
+  }
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of object.stream) {
@@ -290,7 +299,7 @@ async function readCheckpointArchiveObject(
     }
     chunks.push(buffer);
   }
-  return Buffer.concat(chunks);
+  return { body: Buffer.concat(chunks), versionId: object.versionId ?? null };
 }
 
 async function verifyCheckpointArchiveExport(input: {
@@ -305,13 +314,14 @@ async function verifyCheckpointArchiveExport(input: {
   if (!head.exists || (head.contentLength !== undefined && head.contentLength !== input.put.byteSize)) {
     throw new Error("native_checkpoint_archive_verification_mismatch");
   }
-  const body = await readCheckpointArchiveObject(
+  const read = await readCheckpointArchiveObject(
     input.storage,
     input.candidate.companyId,
     input.objectKey,
     input.put.byteSize,
     input.signal,
   );
+  const body = read.body;
   if (body.length !== input.put.byteSize || checkpointArchiveSha256(body) !== input.put.sha256) {
     throw new Error("native_checkpoint_archive_verification_mismatch");
   }
@@ -335,6 +345,95 @@ async function verifyCheckpointArchiveExport(input: {
     || !sameCheckpointArchiveManifest(expected, carried)) {
     throw new Error("native_checkpoint_archive_verification_mismatch");
   }
+  return { versionId: read.versionId };
+}
+
+function sameCheckpointArchiveProof(left: NativeCheckpointArchiveProof, right: NativeCheckpointArchiveProof) {
+  if (left.runId !== right.runId || left.objectKey !== right.objectKey || left.versionId !== right.versionId
+    || left.byteSize !== right.byteSize || left.sha256 !== right.sha256
+    || left.parts.length !== right.parts.length) return false;
+  const byPart = new Map(right.parts.map(part => [part.part, part]));
+  return left.parts.every(part => {
+    const other = byPart.get(part.part);
+    return other !== undefined && other.bytes === part.bytes && other.sha256 === part.sha256;
+  });
+}
+
+function sameRetirement(left: NativeCheckpointRetirement, right: NativeCheckpointRetirement) {
+  if (left.schema !== right.schema || left.companyId !== right.companyId || left.agentId !== right.agentId
+    || left.sessionId !== right.sessionId || left.retiredAt !== right.retiredAt
+    || left.runIds.length !== right.runIds.length || left.runIds.some((id, index) => id !== right.runIds[index])
+    || !left.archives || !right.archives || left.archives.length !== right.archives.length) return false;
+  const byRun = new Map(right.archives.map(proof => [proof.runId, proof]));
+  return left.archives.every(proof => {
+    const other = byRun.get(proof.runId);
+    return other !== undefined && sameCheckpointArchiveProof(proof, other);
+  });
+}
+
+async function verifyRetiredCheckpointArchive(input: {
+  tx: Tx;
+  storage: StorageService;
+  candidate: NativeCheckpointArchiveCandidate;
+  proof: NativeCheckpointArchiveProof;
+  signal: AbortSignal;
+}): Promise<boolean> {
+  const { tx, storage, candidate, proof, signal } = input;
+  if (proof.runId !== candidate.runId) return false;
+  const head = await storage.headObject(candidate.companyId, proof.objectKey, {
+    signal,
+    ...(proof.versionId !== null ? { versionId: proof.versionId } : {}),
+  });
+  if (!head.exists || (head.contentLength !== undefined && head.contentLength !== proof.byteSize)) return false;
+  if (proof.versionId !== null && head.versionId !== proof.versionId) return false;
+  const object = await readCheckpointArchiveObject(storage, candidate.companyId, proof.objectKey, proof.byteSize,
+    signal, proof.versionId !== null ? proof.versionId : undefined);
+  if (object.body.length !== proof.byteSize || checkpointArchiveSha256(object.body) !== proof.sha256) return false;
+  if (proof.versionId !== null && object.versionId !== proof.versionId) return false;
+  let archive: NativeCheckpointArchive;
+  try {
+    archive = JSON.parse(object.body.toString("utf8")) as NativeCheckpointArchive;
+  } catch {
+    return false;
+  }
+  if (archive.schema !== NATIVE_CHECKPOINT_ARCHIVE_SCHEMA
+    || archive.companyId !== candidate.companyId
+    || archive.agentId !== candidate.agentId
+    || archive.issueId !== candidate.issueId
+    || archive.runId !== candidate.runId
+    || archive.nativeSessionId !== candidate.sessionId) return false;
+  const expected = {
+    partCount: proof.parts.length,
+    totalBytes: proof.parts.reduce((sum, part) => sum + part.bytes, 0),
+    parts: proof.parts,
+  };
+  const carried = Array.isArray(archive.parts) && archive.parts.every(part =>
+    typeof part?.part === "string" && typeof part.material === "string")
+    ? checkpointArchiveManifest(archive.parts) : null;
+  if (!sameCheckpointArchiveManifest(expected, archive.manifest)
+    || !carried || !sameCheckpointArchiveManifest(expected, carried)) return false;
+  const rows = await tx.select({
+    part: nativeRunnerCheckpoints.part,
+    material: sql<string>`${nativeRunnerCheckpoints.material}::text`,
+  }).from(nativeRunnerCheckpoints).where(and(
+    eq(nativeRunnerCheckpoints.companyId, candidate.companyId),
+    eq(nativeRunnerCheckpoints.runId, candidate.runId),
+  )).orderBy(asc(nativeRunnerCheckpoints.part)).for("update");
+  if (rows.length !== proof.parts.length) return false;
+  const expectedParts = new Map(proof.parts.map(part => [part.part, part]));
+  for (const row of rows) {
+    const expectedPart = expectedParts.get(row.part);
+    if (!expectedPart) return false;
+    if (row.part === "header") {
+      let material: unknown;
+      try { material = JSON.parse(row.material); } catch { return false; }
+      if (!readNativeCheckpointRetirement(material, { companyId: candidate.companyId, runId: candidate.runId })) return false;
+      continue;
+    }
+    if (Buffer.byteLength(row.material, "utf8") !== expectedPart.bytes
+      || checkpointArchiveSha256(row.material) !== expectedPart.sha256) return false;
+  }
+  return true;
 }
 
 async function writeVerifiedCheckpointArchive(input: {
@@ -588,6 +687,9 @@ export function nativeHarnessBackupExpirationService(
       try {
         const previousRetirement = readNativeCheckpointRetirement(candidate.retirement, candidate);
         if (previousRetirement && previousRetirement.sessionId !== candidate.sessionId) throw new Error("native_runner_checkpoint_retirement_invalid");
+        // Reader build: accept a proof-keyed retirement written by a newer build,
+        // but keep its rows and parts until the writer build verifies the proof.
+        if (previousRetirement?.archives) continue;
         let archivedThisTransaction: string[] = [];
         const retirement = previousRetirement ?? await db.transaction(async tx => {
           archivedThisTransaction = [];

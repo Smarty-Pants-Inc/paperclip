@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   agentTaskSessions,
   heartbeatRuns,
@@ -15,6 +15,8 @@ import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
 import { nativeHarnessBackupExpirationService } from "./native-harness-backup-expiration.js";
+import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
+import { compactSettledNativeRunnerCheckpoints } from "./native-runner-checkpoint-compaction.js";
 
 const ARCHIVE_NAMESPACE = "native-runner-checkpoint-archive/v1";
 const ARCHIVE_SCHEMA = "paperclip.native-runner-checkpoint-archive.v1";
@@ -201,6 +203,51 @@ describeEmbeddedPostgres("checkpoint archive before checkpoint expiration", () =
         && part.bytes === Buffer.byteLength(expected[index]!.material, "utf8")
         && part.sha256 === sha256(expected[index]!.material));
   }
+
+  it("cross-build (b): the reader build parses a proof-keyed retirement and keeps every row and part", async () => {
+    const f = await oldSessionFixture();
+    const runIds = f.runs.map(run => run.runId);
+    const archives = runIds.map(runId => {
+      const parts = f.originalRows.filter(row => row.runId === runId)
+        .sort((left, right) => left.part.localeCompare(right.part))
+        .map(row => ({ part: row.part, bytes: Buffer.byteLength(row.material, "utf8"), sha256: sha256(row.material) }));
+      return {
+        runId,
+        objectKey: `${f.companyId}/${ARCHIVE_NAMESPACE}/${f.sessionId}/${runId}/${randomUUID()}.json`,
+        versionId: null,
+        byteSize: parts.reduce((sum, part) => sum + part.bytes, 0),
+        sha256: sha256(`proof-${runId}`),
+        parts,
+      };
+    });
+    const proofKeyed = {
+      schema: "paperclip.native-runner-checkpoint-retirement.v1",
+      companyId: f.companyId,
+      agentId: f.agentId,
+      sessionId: f.sessionId,
+      runIds,
+      retiredAt: new Date().toISOString(),
+      archives,
+    };
+    expect(readNativeCheckpointRetirement(proofKeyed, { companyId: f.companyId, runId: runIds[0]! }))
+      .not.toBeNull();
+    await f.db.update(nativeRunnerCheckpoints).set({ material: proofKeyed, updatedAt: new Date() })
+      .where(and(eq(nativeRunnerCheckpoints.companyId, f.companyId),
+        inArray(nativeRunnerCheckpoints.runId, runIds), eq(nativeRunnerCheckpoints.part, "header")));
+    const before = await readRows(f.db, runIds);
+
+    const result = await nativeHarnessBackupExpirationService(f.db, { storage: f.storage }).tickCheckpoints();
+    expect({ failed: result.failed, expiredCheckpoints: result.expiredCheckpoints })
+      .toEqual({ failed: 0, expiredCheckpoints: 0 });
+    expect(await readRows(f.db, runIds)).toEqual(before);
+
+    const compaction = await compactSettledNativeRunnerCheckpoints(f.db, { maxRuns: 50 });
+    expect({ failedRuns: compaction.failedRuns, compactedRuns: compaction.compactedRuns })
+      .toEqual({ failedRuns: 0, compactedRuns: 0 });
+    expect(await readRows(f.db, runIds)).toEqual(before);
+    await f.db.delete(nativeRunnerCheckpoints).where(and(
+      eq(nativeRunnerCheckpoints.companyId, f.companyId), inArray(nativeRunnerCheckpoints.runId, runIds)));
+  });
 
   it("archives each run of a session closed 8 days with byte-equal rows before deleting any checkpoint row", async () => {
     const f = await oldSessionFixture();
