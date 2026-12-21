@@ -25,7 +25,7 @@ import { CEO_HIRING_DENIAL_KEY, ceoHiringDenial, normalizeAgentPermissions } fro
 import type { ActivityPublication } from "../types/activity-publication.js";
 import { logActivity } from "./activity-log.js";
 import { retireInboxReadWhenRestrictionLifted } from "./inbox-read-grant-scope.js";
-import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
+import { secretService, assertClaudeOAuthBindingInvariant, assertAgentEnvBindingChangesAllowed } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { clearPrimaryAgent } from "./primary-agent.js";
 import { budgetServiceInTransaction } from "./budgets.js";
@@ -57,6 +57,10 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
   if (data.permissions !== undefined) data = { ...data, permissions: preserveAgentInteractionPermissions(existing.permissions, data.permissions) };
   if (options?.recordRevision?.createdByAgentId && data.budgetMonthlyCents !== undefined && data.budgetMonthlyCents !== existing.budgetMonthlyCents) {
     throw forbidden("Only users can change agent budgets");
+  }
+  if (options?.recordRevision?.createdByAgentId && isPlainRecord(data.adapterConfig)) {
+    const existingAdapterConfig = isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : null;
+    assertAgentEnvBindingChangesAllowed(existingAdapterConfig?.env ?? null, data.adapterConfig.env ?? null);
   }
   await notifyAttentionRetentionWork(db, { companyId: existing.companyId });
   const id = existing.id;

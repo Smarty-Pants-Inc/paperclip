@@ -201,7 +201,7 @@ import { evaluateCodexCredentialReadiness } from "@paperclipai/adapter-codex-loc
 import type { AdapterAuthSignal, AdapterAuthSignalResponse, CodexAccountBindingClaim } from "@paperclipai/shared";
 import { adapterSettingsService } from "../services/adapter-settings.js";
 import { skillVersionSelectionMap } from "../services/runtime-skill-selections.js";
-import { isFixedClaudeOAuthBinding, secretService } from "../services/secrets.js";
+import { isFixedClaudeOAuthBinding, secretService, assertAgentEnvBindingChangesAllowed } from "../services/secrets.js";
 import { agentPeerAccess, authorizationDeniedDetails, authorizationService, canManagePrimaryPeer, issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
 import { agentActivitySummaryQuerySchema, countAgentActivitySince } from "../services/agent-activity-summary.js";
@@ -5237,6 +5237,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       ...hireInput
     } = req.body;
 
+    if (req.actor.type === "agent") {
+      assertAgentEnvBindingChangesAllowed(null, asRecord(hireInput.adapterConfig)?.env ?? null);
+    }
+
     if (setupAgentId) {
       assertBoard(req);
       if (!req.actor.userId) throw forbidden("User identity required for agent setup");
@@ -5476,6 +5480,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           ...(setupAgentId ? { setupAgentId } : {}),
           createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
           createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+          skipAgentEnvBindingCheck: req.actor.type === "agent",
           interactionTexts: [JSON.stringify(req.body)],
           ...(req.actor.type === "board" && req.body.budgetMonthlyCents > 0 ? { initialBudgetPolicyUserId: getActorInfo(req).actorId } : {}),
           runnerResolved: true,
@@ -5680,6 +5685,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
     } = req.body;
     const agentId = setupId ?? randomUUID();
     const requestedCreateConfig = (createInput.adapterConfig ?? {}) as Record<string, unknown>;
+    if (req.actor.type === "agent") {
+      assertAgentEnvBindingChangesAllowed(null, asRecord(createInput.adapterConfig)?.env ?? null);
+    }
     if ((createInput.runtimeConfig as Record<string, unknown> | undefined)?.cloudTrialInference === true) {
       await assertCloudTrialInferenceEligible(db, companyId);
     }
@@ -5791,6 +5799,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ...(setupId ? { setupOnly: true } : {}),
         createdByUserId: req.actor.type === "board" ? req.actor.userId : null,
         createdByAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
+        skipAgentEnvBindingCheck: req.actor.type === "agent",
         interactionTexts: [JSON.stringify(req.body)],
         ...(req.actor.type === "board" && req.body.budgetMonthlyCents > 0 ? { initialBudgetPolicyUserId: getActorInfo(req).actorId } : {}),
         runnerResolved: true,

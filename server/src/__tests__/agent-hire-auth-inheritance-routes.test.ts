@@ -513,11 +513,9 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(childEnvOf(res).ANTHROPIC_API_KEY).toMatchObject({ type: "secret_ref", secretId: secret.id });
   });
 
-  it("keeps the child-supplied ANTHROPIC_API_KEY and inherits no Claude credential at all", async () => {
+  it("refuses an agent-supplied ANTHROPIC_API_KEY binding on a hire", async () => {
     const companyId = await seedCompany();
     const childSecret = await createCompanySecret(companyId, "ant-child-key");
-    // The parent holds the fixed Claude OAuth binding, which is normally
-    // inheritable, but the child already supplies its own Claude credential.
     const parent = await seedParentAgent(companyId, "claude_local", {
       CLAUDE_CODE_OAUTH_TOKEN: { ...FIXED_CLAUDE_OAUTH_BINDING },
     });
@@ -529,10 +527,9 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       adapterConfig: { env: { ANTHROPIC_API_KEY: secretRef(childSecret.id) } },
     });
 
-    expect(res.status, JSON.stringify(res.body)).toBe(201);
-    const childEnv = childEnvOf(res);
-    expect(childEnv.ANTHROPIC_API_KEY).toMatchObject({ type: "secret_ref", secretId: childSecret.id });
-    expect(childEnv.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.code).toBe("secret_binding_requires_board");
+    expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
   });
 
   it("does not inherit a plain environment value", async () => {
@@ -1172,7 +1169,7 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     expect(detailsText).not.toContain("CLAUDE_CODE_OAUTH_TOKEN");
   });
 
-  it("treats OpenCode Google alias keys as one credential and permits child direct provider secret refs", async () => {
+  it("refuses an agent-supplied direct OpenCode provider secret ref on a hire", async () => {
     const companyId = await seedCompany();
     const parentSecret = await createCompanySecret(companyId, "parent-google-genai-key");
     const childSecret = await createCompanySecret(companyId, "child-gemini-key");
@@ -1190,9 +1187,9 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
       },
     });
 
-    expect(res.status, JSON.stringify(res.body)).toBe(201);
-    expect(childEnvOf(res).GEMINI_API_KEY).toMatchObject({ type: "secret_ref", secretId: childSecret.id });
-    expect(childEnvOf(res).GOOGLE_GENERATIVE_AI_API_KEY).toBeUndefined();
+    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.body.code).toBe("secret_binding_requires_board");
+    expect(await db.select().from(agents).where(eq(agents.companyId, companyId))).toHaveLength(1);
   });
 
   it("inherits only the matching OpenCode provider credential from a multi-provider parent", async () => {
