@@ -378,7 +378,7 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
 }
 
 type SweepScope = { companyId?: string | null; issueId?: string | null; maxStalls?: number };
-type AssignedCap = { companyId: string; issueId: string; parentId: string; noticeEpisode: string };
+type AssignedCap = { companyId: string; issueId: string; parentId: string | null; noticeEpisode: string };
 
 export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup, opts: SweepScope = {}) {
   return sweepWaiters(db, opts, enqueueWakeup);
@@ -481,12 +481,25 @@ async function sweepWaiters(db: Db, opts: SweepScope, enqueueWakeup: BlockerStal
           prior?.hasStop ? sql`${heartbeatRuns.contextSnapshot}->>'nativeStatusWakeIntentId' in (
             select w.id::text from ${agentWakeupRequests} w where w.company_id = ${stall.companyId}
               and w.idempotency_key = ${stopKey} and w.requested_by_actor_id = 'native-status-committer')` : undefined);
+        // A setup wait can cancel the first attempt while an unkeyed retry
+        // owns the delivery. A successful notice belongs to the task even
+        // after reassignment. Neither case exhausts the episode.
+        const [carried] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, stall.companyId),
+            or(eq(heartbeatRuns.agentId, waiter.assigneeAgentId!), stopKey ? eq(heartbeatRuns.status, "succeeded") : undefined),
+            inArray(heartbeatRuns.status, DELIVERING_RUN_STATUSES),
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
+            carriesStall)).limit(1);
+        if (carried) { result.alreadyWoken += 1; continue; }
         const [failed] = await db.select({
-          runs: sql<number>`count(*)::int`,
+          // Count a terminal notice once, not every setup cancellation along
+          // the way to a live or successful retry of the same intent.
+          runs: stopKey ? sql<number>`count(distinct coalesce(${heartbeatRuns.contextSnapshot}->>'nativeStatusWakeIntentId',
+            ${heartbeatRuns.id}::text))::int` : sql<number>`count(*)::int`,
           lastAt: sql<string | null>`max(coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}))`,
         }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.companyId, stall.companyId),
-            stopKey ? inArray(heartbeatRuns.status, ["failed", "timed_out"]) : eq(heartbeatRuns.status, "failed"),
+            stopKey ? inArray(heartbeatRuns.status, ["failed", "timed_out", "cancelled"]) : eq(heartbeatRuns.status, "failed"),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
             carriesStall));
         const failedRuns = Number(failed?.runs ?? 0) + Number(prior?.skipped ?? 0);
@@ -514,16 +527,6 @@ async function sweepWaiters(db: Db, opts: SweepScope, enqueueWakeup: BlockerStal
             continue;
           }
         }
-        // A resource wait cancels the stall wake's run and schedules a retry
-        // with no idempotency key; the retry keeps the stall in its context.
-        const [carried] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.companyId, stall.companyId),
-            // A successful notice belongs to this waiting task, not its next assignee.
-            or(eq(heartbeatRuns.agentId, waiter.assigneeAgentId!), stopKey ? eq(heartbeatRuns.status, "succeeded") : undefined),
-            inArray(heartbeatRuns.status, DELIVERING_RUN_STATUSES),
-            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
-            carriesStall)).limit(1);
-        if (carried) { result.alreadyWoken += 1; continue; }
         if (await waiterWorkspaceRefusesStart(db, stall.companyId, waiter)) {
           result.deferred += 1;
           retryAt(Date.now() + HELD_WORKSPACE_RECHECK_MS);

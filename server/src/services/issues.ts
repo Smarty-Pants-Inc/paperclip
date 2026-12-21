@@ -13909,6 +13909,13 @@ export function issueService(db: Db) {
             agentId: actorAgentId, runId: actorRunId, stopId: actorRunStopId,
           });
           assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
+          // A notification can reply, not move its own task or replace the
+          // board's instruction through a direct agent update instead of checkout.
+          if ((patch.status !== undefined || patch.unblockDescriptor !== undefined || blockedByIssueIds !== undefined) &&
+              await isStopRelayDelivery(tx as unknown as Db, { companyId: receiptExisting.companyId,
+                issueId: id, agentId: actorAgentId, runId: actorRunId })) {
+            throw conflict("This notification cannot change the task status, blockers or unblock instruction.");
+          }
         }
         if (blockedByIssueIds !== undefined) {
           await assertOnboardingFirstTaskDependenciesAllowed(tx as Db, {
@@ -14799,9 +14806,9 @@ export function issueService(db: Db) {
           companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
-        const noticeOnly = checkoutRunId && expectedStatuses.includes("blocked") && await isStopRelayDelivery(tx as unknown as Db, {
+        if (checkoutRunId && await isStopRelayDelivery(tx as unknown as Db, {
           companyId, issueId: id, agentId, runId: checkoutRunId,
-        });
+        })) throw conflict("Issue checkout conflict", { issueId: id });
         if (options.savedRun && !await savedRunCurrent(tx as unknown as Db, options.savedRun, "checkout")) {
           throw conflict("Issue checkout conflict", { issueId: id });
         }
@@ -14890,7 +14897,6 @@ export function issueService(db: Db) {
                 sql`${issues.lastStatusDecisionId} is not distinct from ${options.continuationState.lastStatusDecisionId}`,
                 sql`${issues.executionRunId} = ${checkoutRunId}`,
               ) : inArray(issues.status, expectedStatuses),
-              noticeOnly ? ne(issues.status, "blocked") : undefined,
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),

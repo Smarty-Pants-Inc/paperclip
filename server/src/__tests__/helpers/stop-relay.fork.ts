@@ -23,21 +23,37 @@ export async function scheduleNoticeRetry(db: Db, companyId: string, issueId: st
   const marker = directory ? "preparationWaitDeferredWhileAssignee" : reason === "workspace_busy"
     ? "workspaceBusyDeferredWhileAssignee" : "aiConnectionBusyDeferredWhileAssignee";
   await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, issueId));
-  const errorCode = reason === "ai_connection_pool_wait" ? "ai_connection_pool_exhausted" : reason;
-  await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: now, finishedAt: now, errorCode,
-    contextSnapshot: { ...run!.contextSnapshot, [marker]: true },
-    resultJson: { executionRecovery: { kind, providerWorkStarted: false }, cancellation: { source: "control_plane", expected: true,
+  const setup = reason === "runner_revision_wait" || reason === "storage_unavailable_wait";
+  const errorCode = reason === "ai_connection_pool_wait" ? "ai_connection_pool_exhausted"
+    : reason === "runner_revision_wait" ? "runner_revision_mismatch" : reason === "storage_unavailable_wait" ? "storage_unavailable" : reason;
+  const status = setup ? "failed" : "cancelled";
+  await db.update(heartbeatRuns).set({ status, startedAt: now, finishedAt: now, errorCode,
+    contextSnapshot: setup ? run!.contextSnapshot : { ...run!.contextSnapshot, [marker]: true },
+    resultJson: setup ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
+      : { executionRecovery: { kind, providerWorkStarted: false }, cancellation: { source: "control_plane", expected: true,
       initiator: { type: "system" }, reason: "Waiting for a resource", recordedAt: now.toISOString() } },
   }).where(eq(heartbeatRuns.id, run!.id));
-  await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now }).where(eq(agentWakeupRequests.id, run!.wakeupRequestId!));
+  await db.update(agentWakeupRequests).set({ status, finishedAt: now }).where(eq(agentWakeupRequests.id, run!.wakeupRequestId!));
   const retry = await heartbeatService(db).scheduleBoundedRetry(run!.id, { now, retryReason: reason,
-    wakeReason: reason === "ai_connection_pool_wait" ? "ai_connection_pool_retry" : `${reason}_retry`,
+    wakeReason: `${reason.replace(/_wait$/, "")}_retry`,
     delayMs: 60_000, maxAttempts: 4, preserveWakeContext: directory });
   expect(retry.outcome).toBe("scheduled");
   if (retry.outcome !== "scheduled") throw new Error("Expected scheduled resource retry");
   if (promote) expect(await createRunDispatch(db).promoteScheduledRetry({ companyId, runId: retry.run.id,
     now: retry.run.scheduledRetryAt! })).toMatchObject({ outcome: "promoted" });
   return retry.run;
+}
+
+export function agentIssueApp(db: Db, companyId: string, agentId: string, runId: string) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = { type: "agent", companyId, agentId, runId, source: "agent_jwt" };
+    next();
+  });
+  app.use("/api", issueRoutes(db, {} as never));
+  app.use(errorHandler);
+  return app;
 }
 
 /** Start from a real outbox delivery with process admission closed. Supply
@@ -55,16 +71,19 @@ export async function acknowledgeBlockedNotice(db: Db, companyId: string, issueI
   const { id: runId, agentId, wakeupRequestId } = turns[0]!;
   await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
   await db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: new Date() }).where(eq(agentWakeupRequests.id, wakeupRequestId!));
-  if (path === "checkout") {
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      req.actor = { type: "agent", companyId, agentId, runId, source: "agent_jwt" };
-      next();
-    });
-    app.use("/api", issueRoutes(db, {} as never));
-    app.use(errorHandler);
-    await request(app).post(`/api/issues/${issueId}/checkout`).send({ agentId, expectedStatuses: ["blocked"] }).expect(409);
+  if (path === "checkout" || path.startsWith("PATCH")) {
+    const app = agentIssueApp(db, companyId, agentId, runId);
+    if (path === "checkout") {
+      await request(app).post(`/api/issues/${issueId}/checkout`).send({ agentId, expectedStatuses: ["blocked"] }).expect(409);
+    } else {
+      const blockerId = randomUUID();
+      if (path === "PATCH edge") await db.insert(issues).values({ id: blockerId, companyId, title: "Another prerequisite",
+        status: "in_progress", assigneeAgentId: agentId, responsibleUserId: before.responsibleUserId });
+      const patch = path === "PATCH status" ? { status: "in_progress" } : path === "PATCH edge" ? { blockedByIssueIds: [blockerId] }
+        : { unblockDescriptor: { owner: { agentId }, action: "Replace the instruction" } };
+      const response = await request(app).patch(`/api/issues/${issueId}`).send(patch);
+      expect(response.status, response.body.error).toBe(409);
+    }
   } else {
     const contractId = randomUUID(), sessionId = randomUUID();
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 2,

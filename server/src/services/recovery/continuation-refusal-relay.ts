@@ -117,6 +117,17 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   const { companyId, id, assigneeAgentId } = issue;
   if (!assigneeAgentId) return;
   const episode = refusalEpisode(issue, source);
+  // A never-started task changes version when we block it and again when
+  // the board hands it back. Carry only the band number across that exact
+  // transition. A new assignment, run or other decision starts over.
+  const [handoff] = !source && issue.status !== "blocked" && issue.statusVersion > 0
+    ? await tx.select({ band: sql<unknown>`${issueRecoveryActions.evidence}->'band'`, resolvedAt: issueRecoveryActions.resolvedAt })
+      .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, id), eq(issueRecoveryActions.returnOwnerAgentId, assigneeAgentId),
+        eq(issueRecoveryActions.cause, CONTINUATION_REFUSAL_EXHAUSTED_CAUSE), eq(issueRecoveryActions.status, "resolved"),
+        inArray(issueRecoveryActions.outcome, ["handed_back", "restored"]), isNotNull(issueRecoveryActions.resolvedAt),
+        sql`${issueRecoveryActions.evidence}->>'restoreEpisode' = ${episode}`)).limit(1) : [];
+  const priorBands = typeof handoff?.band === "number" && Number.isSafeInteger(handoff.band) ? handoff.band : 0;
   const [row] = await tx.select({ count: sql<number>`count(*)::int` }).from(activityLog).where(and(
     eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, id),
     eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION),
@@ -126,16 +137,16 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
     or(eq(sql`${activityLog.details}->>'refusalEpisode'`, episode),
       // Before the episode was recorded, use this assignee's refusals since the last run ended.
       and(sql`${activityLog.details}->>'refusalEpisode' is null`, eq(activityLog.agentId, assigneeAgentId),
-        gte(activityLog.createdAt, source?.finishedAt ?? issue.createdAt))),
+        gte(activityLog.createdAt, source?.finishedAt ?? handoff?.resolvedAt ?? issue.createdAt))),
   ));
   const count = row?.count ?? 0;
   const attempt = (count - 1) % CONTINUATION_CAP + 1;
   const completedBands = Math.floor(count / CONTINUATION_CAP);
   if (!completedBands && (capped || attempt !== 2)) return;
-  const band = Math.ceil(count / CONTINUATION_CAP);
+  const band = priorBands + Math.ceil(count / CONTINUATION_CAP);
   // Both the board and an assigned parent own the same sixth refusal. The
   // ledger still names that completed band after the rolling cap expires.
-  const noticeEpisode = `${episode}:${completedBands}:${CONTINUATION_CAP}`;
+  const noticeEpisode = `${episode}:${priorBands + completedBands}:${CONTINUATION_CAP}`;
   const [current] = await tx.select({ id: issues.id, companyId: issues.companyId, identifier: issues.identifier,
     parentId: issues.parentId, status: issues.status, statusVersion: issues.statusVersion }).from(issues).where(and(
     eq(issues.companyId, companyId), eq(issues.id, id), eq(issues.status, issue.status), eq(issues.statusVersion, issue.statusVersion),
@@ -157,7 +168,8 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   // mean this parent already received the episode, not that the board is next.
   const [recipient] = current.parentId ? await tx.select()
     .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, current.parentId))).for("update", { noWait: true }) : [];
-  if (recipient?.assigneeAgentId && recipient.status !== "done" && recipient.status !== "cancelled") {
+  const parentOwns = recipient?.assigneeAgentId && recipient.status !== "done" && recipient.status !== "cancelled";
+  if (parentOwns) {
     if (attempt === CONTINUATION_CAP || (attempt === 2 && !capped)) {
       // At two only the parent hears. It can become a dependent or gain new readers later.
       const recipients = await lockStopDependents(tx, current, attempt === CONTINUATION_CAP ? undefined : recipient.id);
@@ -165,13 +177,14 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
       await relayDependentStops(tx, current, recipients, key);
       if (!recipients.some(task => task.id === recipient.id)) await relayDependentStops(tx, current, [recipient], key, "child");
     }
-    if (completedBands) {
-      const { recheckAssignedCap } = await import("./blocker-stall-wakeups.js");
-      await recheckAssignedCap(tx, { companyId, issueId: id, parentId: recipient.id, noticeEpisode });
-    }
-    return;
   }
-  if (attempt !== CONTINUATION_CAP) return;
+  // The parent can disappear during the hourly backoff. A waiter is still
+  // owed its notice at seven, independently of who now owns the handoff.
+  if (completedBands && (parentOwns || attempt !== CONTINUATION_CAP)) {
+    const { recheckAssignedCap } = await import("./blocker-stall-wakeups.js");
+    await recheckAssignedCap(tx, { companyId, issueId: id, parentId: current.parentId, noticeEpisode });
+  }
+  if (parentOwns || attempt !== CONTINUATION_CAP) return;
   const fingerprint = `issue-continuation-refusal:${id}:${episode}:${band}`;
   // Neither another open hold nor a person's resolution of this band is ours to replace.
   const [handled] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
@@ -182,7 +195,9 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   const action = await issueRecoveryActionService(tx).upsertSourceScoped({ companyId, sourceIssueId: id, kind: "stranded_assigned_issue",
     ownerType: "board", returnOwnerAgentId: assigneeAgentId, createOnly: true, fingerprint,
     cause: CONTINUATION_REFUSAL_EXHAUSTED_CAUSE, attemptCount: attempt,
-    evidence: { runId: source?.id, band, attempt, noticeEpisode },
+    evidence: { runId: source?.id, band, attempt, noticeEpisode,
+      restoreEpisode: source ? undefined : refusalEpisode({ ...issue, status: "todo",
+        statusVersion: issue.statusVersion + (current.status === "blocked" ? 1 : 2) }, null) },
     nextAction: "Automatic continuation could not start. Review the task, then retry or reassign it." });
   if (action.fingerprint !== fingerprint) return;
   const stopped = { ...current, status: "blocked" };
