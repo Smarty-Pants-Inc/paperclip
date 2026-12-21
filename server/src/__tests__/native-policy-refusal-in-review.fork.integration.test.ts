@@ -385,7 +385,7 @@ describeEmbeddedPostgres("a Pi policy refusal on a task already in review", () =
     const report = JSON.stringify(result.report, null, 2);
     console.log(report);
     expect.soft(result.report.review?.before, report).toMatchObject({ state: "covered" });
-    expect.soft(result.report.review?.before?.paths.some((path: { kind: string; ref: string }) => path.kind === "interaction" && path.ref === result.reviewInteractionId), report).toBe(true);
+    expect.soft(result.report.review?.before?.paths.some((path) => path.kind === "interaction" && path.ref === result.reviewInteractionId), report).toBe(true);
     expect.soft(result.task.status, report).toBe("in_review");
     expect.soft(result.task.unblockDescriptor, report).toBeNull();
     expect.soft(result.report.review?.rowStatus, report).toBe("pending");
