@@ -25,8 +25,8 @@ export interface AgentConversationSidebarProps {
   agents: Agent[];
   compact?: boolean;
   mobileSwitcher?: boolean;
-  /** Agents with a saved conversation; defaults to every listed agent. */
-  existingChatAgentIds?: readonly string[];
+  /** Agents with a saved conversation; null while the chat list is still loading (no label); defaults to every listed agent. */
+  existingChatAgentIds?: readonly string[] | null;
   availableAgents?: Agent[];
   activeId?: string;
   activeAgent?: Agent;
@@ -116,7 +116,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
   const picker = <AgentChatPicker agents={compact || mobileSwitcher ? agents : availableAgents} open={pickerOpen} onOpenChange={setPickerOpen}
     trigger={pickerTrigger}
     unreadMessageCounts={unreadMessageCounts}
-    existingChatAgentIds={existingChatAgentIds ?? agents.map(agent => agent.id)} loading={loading} error={error} onRetry={onRetry}
+    existingChatAgentIds={existingChatAgentIds === undefined ? agents.map(agent => agent.id) : existingChatAgentIds} loading={loading} error={error} onRetry={onRetry}
     renderAgentIcon={agent => <AgentAvatar agent={agent} size={32} />}
     onSelect={async (agent, signal) => {
       if (onAddChat) await onAddChat(agent, signal);
@@ -178,7 +178,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         <Button variant="outline" size="sm" onClick={onRetryHistory}>Retry chat history</Button>
       </div>}
       {pinError && <p role="alert" className="px-2 text-xs text-destructive">{pinError}</p>}
-      {error ? <div role="alert" className="flex flex-col items-start gap-2 px-2 py-6"><p className="text-sm">Couldn’t load your chats.</p><Button variant="outline" size="sm" onClick={onRetry}>Try again</Button></div> : loading ? <div aria-hidden="true" className="flex flex-col gap-1">
+      {error ? <div role="alert" data-query-view="error" className="flex flex-col items-start gap-2 px-2 py-6"><p className="text-sm">Couldn’t load your chats.</p><Button variant="outline" size="sm" onClick={onRetry}>Try again</Button></div> : loading ? <div aria-hidden="true" className="flex flex-col gap-1">
         {[0, 1, 2, 3].map(index => <div key={index} className="flex items-center gap-3 rounded-md px-2 py-3 motion-safe:animate-pulse">
           <div className="size-8 shrink-0 rounded-lg bg-muted" />
           <div className="flex flex-1 flex-col gap-2"><div className="h-3 w-2/3 rounded-sm bg-muted" /><div className="h-2 w-full rounded-sm bg-muted" /></div>
