@@ -235,23 +235,29 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     return app;
   }
 
-  it.each(["queued", "before checkout"])("never clears a person's new block: %s", async when => {
-    const f = await recover("in_progress", "board block");
+  it.each(["queued", "during claim", "before checkout", "review before checkout"])("never clears a person's new block: %s", async when => {
+    const f = await recover(when === "review before checkout" ? "in_review" : "in_progress", "board block");
     const { db, companyId, issueId, agentId } = f;
     const descriptor = { owner: "board", action: "Wait for sign-off" };
     await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
     const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${issueId}:${f.monitor.nextCheckAt}`)));
+    let blocked = false;
     const block = async () => {
+      if (blocked) return;
       await request(board(f)).patch(`/api/issues/${issueId}`).send({ status: "blocked", unblockDescriptor: descriptor }).expect(200);
       expect(await f.task()).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
+      blocked = true;
     };
     if (when === "queued") await block();
     const attempts: string[] = [], selections: string[] = [];
     const worker = heartbeatService(db, {
+      beforeChatControlRecoveryCheck: async ({ stage }) => {
+        if (when === "during claim" && stage === "claim") await block();
+      },
       beforeRunAttempt: async id => {
         attempts.push(id);
-        if (when === "before checkout") await block();
+        if (when.endsWith("before checkout")) await block();
       },
       beforeNativeRuntimeSelection: async id => {
         selections.push(id);
@@ -261,7 +267,8 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     await worker.resumeQueuedRunsForAgent(companyId, agentId);
     await worker.drainActiveRunExecutions();
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
-    expect.soft(attempts).toEqual(when === "queued" ? [] : [run.id]);
+    expect.soft(blocked).toBe(true);
+    expect.soft(attempts).toEqual(when.endsWith("before checkout") ? [run.id] : []);
     expect.soft(selections).toEqual([]);
     expect.soft(run.status).toBe("cancelled");
     expect(await f.task()).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
