@@ -346,6 +346,19 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     return removed;
   }
 
+  async function handOffCapture<T>(traceRef: string, handoff: () => Promise<T>): Promise<T> {
+    try {
+      return await handoff();
+    } catch (error) {
+      try {
+        await objectStore().stop(traceRef);
+      } catch (stopError) {
+        throw new AggregateError([error, stopError], "provider trace handoff and capture release failed");
+      }
+      throw error;
+    }
+  }
+
   async function prepare(input: {
     runId: string;
     companyId: string;
@@ -371,16 +384,17 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
         if (!input.assertWriterAuthority) throw new Error("External trace capture requires admitted writer authority");
         await fs.mkdir(traceRoot(), { recursive: true, mode: 0o700 });
         await objectStore().open(existing.traceRef, tracePath(existing.traceRef), input.assertWriterAuthority);
-        const current = await getByRun(input.runId, input.companyId);
-        const now = new Date();
-        if (!current || current.deletedAt || current.expiresAt.getTime() <= now.getTime()) {
-          if (current && !current.deletedAt && current.expiresAt.getTime() <= now.getTime()) {
-            await expireRow(current, now);
+        return await handOffCapture(existing.traceRef, async () => {
+          const current = await getByRun(input.runId, input.companyId);
+          const now = new Date();
+          if (!current || current.deletedAt || current.expiresAt.getTime() <= now.getTime()) {
+            if (current && !current.deletedAt && current.expiresAt.getTime() <= now.getTime()) {
+              await expireRow(current, now);
+            }
+            throw new Error("provider_trace_unavailable");
           }
-          await objectStore().stop(existing.traceRef);
-          throw new Error("provider_trace_unavailable");
-        }
-        return { metadata: asMetadata(current), path: tracePath(current.traceRef) };
+          return { metadata: asMetadata(current), path: tracePath(current.traceRef) };
+        });
       }
       return { metadata: asMetadata(existing), path: tracePath(existing.traceRef) };
     }
@@ -410,16 +424,17 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     if (objectProviderTraceRef(traceRef)) {
       if (!input.assertWriterAuthority) throw new Error("External trace capture requires admitted writer authority");
       await objectStore().open(traceRef, filePath, input.assertWriterAuthority);
-      const current = await getByRun(input.runId, input.companyId);
-      const now = new Date();
-      if (!current || current.deletedAt || current.expiresAt.getTime() <= now.getTime()) {
-        if (current && !current.deletedAt && current.expiresAt.getTime() <= now.getTime()) {
-          await expireRow(current, now);
+      return await handOffCapture(traceRef, async () => {
+        const current = await getByRun(input.runId, input.companyId);
+        const now = new Date();
+        if (!current || current.deletedAt || current.expiresAt.getTime() <= now.getTime()) {
+          if (current && !current.deletedAt && current.expiresAt.getTime() <= now.getTime()) {
+            await expireRow(current, now);
+          }
+          throw new Error("provider_trace_unavailable");
         }
-        await objectStore().stop(traceRef);
-        throw new Error("provider_trace_unavailable");
-      }
-      return { metadata: asMetadata(current), path: filePath };
+        return { metadata: asMetadata(current), path: filePath };
+      });
     }
     return { metadata: asMetadata(row), path: filePath };
   }

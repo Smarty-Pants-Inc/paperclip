@@ -4,7 +4,12 @@ import { createServer } from 'node:http';
 /** Adapted from the real-SDK loopback fixture in managed-cloud-prerequisites.test.ts.
  * Small owned objects only; no provider credentials/IAM/durability qualification. */
 export function createMaintenanceS3Boundary() {
-  const objects = new Map<string, { bytes: Buffer; etag: string; contentType: string }>();
+  type StoredObject = { bytes: Buffer; etag: string; contentType: string };
+  type StoredVersion = StoredObject & { versionId: string; lastModified: Date; deleteMarker?: boolean };
+  const objects = new Map<string, StoredObject>();
+  const versions = new Map<string, StoredVersion[]>();
+  let versioned = false;
+  let nextVersion = 1;
   const requests: Array<{ method: string; path: string; status: number }> = [];
   const errors: string[] = [];
   const xml = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -13,7 +18,15 @@ export function createMaintenanceS3Boundary() {
     const operation = { method: req.method!, path: url.pathname + url.search, status: 0 }; requests.push(operation);
     const reply = (status: number, body?: string | Buffer) => { operation.status = status; res.statusCode = status; res.end(body); };
     try {
-      if (!url.pathname.startsWith('/maintenance-test/') && url.pathname !== '/maintenance-test') throw new Error('Unknown S3 fixture bucket');
+      if (!url.pathname.startsWith('/maintenance-test/') && url.pathname !== '/maintenance-test' && url.pathname !== '/maintenance-test/') throw new Error('Unknown S3 fixture bucket');
+      if (req.method === 'PUT' && ['/maintenance-test', '/maintenance-test/'].includes(url.pathname) && url.searchParams.has('versioning')) {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        const status = /<Status>([^<]+)<\/Status>/.exec(Buffer.concat(chunks).toString('utf8'))?.[1];
+        if (status !== 'Enabled' && status !== 'Suspended') throw new Error('Unknown S3 versioning status');
+        versioned = status === 'Enabled';
+        reply(200); return;
+      }
       const key = decodeURIComponent(url.pathname.slice('/maintenance-test/'.length));
       if (req.method === 'GET' && ['/maintenance-test', '/maintenance-test/'].includes(url.pathname) && url.searchParams.get('list-type') === '2'
         && [...url.searchParams.keys()].every(key => ['list-type', 'prefix', 'max-keys', 'x-id'].includes(key))) {
@@ -22,7 +35,20 @@ export function createMaintenanceS3Boundary() {
         res.setHeader('content-type', 'application/xml');
         reply(200, `<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>${keys.map(key => `<Contents><Key>${xml(key)}</Key><Size>${objects.get(key)!.bytes.length}</Size></Contents>`).join('')}</ListBucketResult>`); return;
       }
-      if (!key || [...url.searchParams.keys()].some(key => key !== 'x-id')) throw new Error('Unknown S3 fixture operation/query');
+      if (req.method === 'GET' && ['/maintenance-test', '/maintenance-test/'].includes(url.pathname) && url.searchParams.has('versions')
+        && [...url.searchParams.keys()].every(key => ['versions', 'prefix', 'key-marker', 'version-id-marker', 'max-keys', 'x-id'].includes(key))) {
+        const prefix = url.searchParams.get('prefix') ?? '';
+        const entries = [...versions.entries()].filter(([key]) => key.startsWith(prefix)).flatMap(([key, list]) => {
+          const latest = list.at(-1);
+          return list.map(value => ({ key, value, isLatest: value === latest }));
+        }).sort((left, right) => left.key.localeCompare(right.key) || left.value.versionId.localeCompare(right.value.versionId));
+        const body = entries.map(({ key, value, isLatest }) => value.deleteMarker
+          ? `<DeleteMarker><Key>${xml(key)}</Key><VersionId>${xml(value.versionId)}</VersionId><IsLatest>${isLatest}</IsLatest><LastModified>${value.lastModified.toISOString()}</LastModified></DeleteMarker>`
+          : `<Version><Key>${xml(key)}</Key><VersionId>${xml(value.versionId)}</VersionId><IsLatest>${isLatest}</IsLatest><LastModified>${value.lastModified.toISOString()}</LastModified><ETag>${xml(value.etag)}</ETag><Size>${value.bytes.length}</Size><StorageClass>STANDARD</StorageClass></Version>`).join('');
+        res.setHeader('content-type', 'application/xml');
+        reply(200, `<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>maintenance-test</Name><Prefix>${xml(prefix)}</Prefix><KeyMarker></KeyMarker><VersionIdMarker></VersionIdMarker><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${body}</ListVersionsResult>`); return;
+      }
+      if (!key || [...url.searchParams.keys()].some(key => !['x-id', 'versionId'].includes(key))) throw new Error('Unknown S3 fixture operation/query');
       if (req.method === 'PUT') {
         const chunks: Buffer[] = []; let length = 0;
         for await (const chunk of req) { length += chunk.length; if (length > 17 * 1024 * 1024) throw new Error('S3 fixture object too large'); chunks.push(Buffer.from(chunk)); }
@@ -40,14 +66,48 @@ export function createMaintenanceS3Boundary() {
         const total = [...objects.values()].reduce((sum, object) => sum + object.bytes.length, 0) - (previous?.bytes.length ?? 0) + bytes.length;
         if (bytes.length > 16 * 1024 * 1024 || total > 256 * 1024 * 1024 || objects.size >= 2048) throw new Error('S3 fixture storage bound exceeded');
         const object = { bytes, etag: `"${createHash('md5').update(bytes).digest('hex')}"`, contentType: String(req.headers['content-type'] ?? 'application/octet-stream') };
-        objects.set(key, object); res.setHeader('ETag', object.etag); reply(200); return;
+        objects.set(key, object); res.setHeader('ETag', object.etag);
+        if (versioned) {
+          const version: StoredVersion = { ...object, versionId: `v${nextVersion++}`, lastModified: new Date() };
+          const list = versions.get(key) ?? [];
+          list.push(version); versions.set(key, list);
+          res.setHeader('x-amz-version-id', version.versionId);
+        }
+        reply(200); return;
       }
-      if (req.method === 'DELETE') { objects.delete(key); reply(204); return; }
+      if (req.method === 'DELETE') {
+        if (!versioned) { objects.delete(key); reply(204); return; }
+        const list = versions.get(key) ?? [];
+        const requested = url.searchParams.get('versionId');
+        if (requested) {
+          const index = list.findIndex(version => version.versionId === requested);
+          if (index >= 0) list.splice(index, 1);
+          if (list.length) versions.set(key, list); else versions.delete(key);
+          const latest = [...list].reverse().find(version => !version.deleteMarker);
+          if (latest) objects.set(key, latest); else objects.delete(key);
+          reply(204); return;
+        }
+        objects.delete(key);
+        const marker: StoredVersion = { bytes: Buffer.alloc(0), etag: '', contentType: '', versionId: `v${nextVersion++}`, lastModified: new Date(), deleteMarker: true };
+        list.push(marker); versions.set(key, list);
+        res.setHeader('x-amz-version-id', marker.versionId);
+        reply(204); return;
+      }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new Error('Unknown S3 fixture method');
-      const object = objects.get(key);
+      const requested = url.searchParams.get('versionId');
+      let object: StoredObject | undefined = objects.get(key);
+      let versionId: string | undefined;
+      if (requested) {
+        const version = versions.get(key)?.find(version => version.versionId === requested);
+        if (!version || version.deleteMarker) { res.setHeader('content-type', 'application/xml'); reply(404, req.method === 'GET' ? '<Error><Code>NoSuchVersion</Code></Error>' : undefined); return; }
+        object = version; versionId = version.versionId;
+      } else if (versioned) {
+        versionId = versions.get(key)?.at(-1)?.versionId;
+      }
       if (!object) { res.setHeader('content-type', 'application/xml'); reply(404, req.method === 'GET' ? '<Error><Code>NoSuchKey</Code></Error>' : undefined); return; }
       if (req.headers.range) throw new Error('Range is outside this small-object fixture contract');
       res.setHeader('ETag', object.etag); res.setHeader('content-type', object.contentType); res.setHeader('content-length', object.bytes.length);
+      if (versionId !== undefined) res.setHeader('x-amz-version-id', versionId);
       reply(200, req.method === 'GET' ? object.bytes : undefined);
     } catch (error) {
       errors.push(`${req.method} ${url.pathname + url.search}: ${error instanceof Error ? error.message : String(error)}`);
