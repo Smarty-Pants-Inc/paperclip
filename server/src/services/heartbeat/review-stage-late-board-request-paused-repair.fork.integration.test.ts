@@ -202,6 +202,9 @@ describe("late board review request saved during a pause after missed-review rep
     const runs = await reviewerRuns(f.companyId, f.reviewerId);
     expect(probe.startedRunIds).toHaveLength(1);
     expect(runs).toHaveLength(1);
-    expect(savedBoardWake.status).not.toBe("deferred_issue_execution");
+    // savedBoardWake is the row read before Resume; read it again to see its state now.
+    const savedAfter = (await reviewerWakes(f.companyId, f.reviewerId)).find(wake => wake.id === savedBoardWake.id);
+    expect(savedAfter).toBeDefined();
+    expect(savedAfter!.status).not.toBe("deferred_issue_execution");
   });
 });
