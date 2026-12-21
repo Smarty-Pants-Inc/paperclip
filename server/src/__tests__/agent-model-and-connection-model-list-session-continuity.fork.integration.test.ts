@@ -8,14 +8,18 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import priorSession from "./fixtures/pi-routing-session.fork.json" with { type: "json" };
 import { validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentRuntimeState, agentTaskSessions, companies, companyMemberships, createDb, heartbeatRuns, issues, toolConnections } from "@paperclipai/db";
+import { agents, agentRuntimeState, agentTaskSessions, companies, companyMemberships, createDb, heartbeatRuns, issues, plugins, toolConnections } from "@paperclipai/db";
+import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { aiConnectionRoutes } from "../routes/ai-connections.js";
+import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { agentRoutes } from "../routes/agents.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
@@ -162,14 +166,14 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     return { f, account, binding };
   }
 
-  async function setConnectionRoutingModels(connectionId: string, modelIds: string[]) {
-    const [row] = await db.select({ config: toolConnections.config }).from(toolConnections).where(eq(toolConnections.id, connectionId));
-    const config = (row!.config ?? {}) as Record<string, unknown>;
-    const ai = (config.ai ?? {}) as Record<string, unknown>;
-    const routing = (ai.routing ?? {}) as Record<string, unknown>;
-    await db.update(toolConnections).set({ config: { ...config, ai: { ...ai, routing: { ...routing,
-      models: modelIds.map(id => ({ id, label: id })) } } }, updatedAt: new Date() }).where(eq(toolConnections.id, connectionId));
-  }
+  it("does not turn a gateway reconnect into a catalog editor", async () => {
+    const { f, account } = await seedGatewayFixture();
+    await expect(aiConnectionService(db).save(f.companyId, f.userId, {
+      provider: "openai", method: "api_key", ownership: "personal", name: "Fixture gateway", apiKey: "fixture-gateway-key",
+      agentIds: [f.agentId], allAgents: false, connectionId: account.connectionId,
+      routing: { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: "http://127.0.0.1:9/v1", models: [{ id: "model-c" }] },
+    }, "fixture-gateway-key")).rejects.toThrow("Reconnect must retain");
+  });
 
   it("reads a session saved with the original routing list on an unchanged follow-up, not on a different destination", async () => {
     // Exact task-session params saved by b820330e with this synthetic routing input.
@@ -182,12 +186,22 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     await createHeartbeatRunState(db).upsertTaskSession({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner",
       taskKey: issueId, sessionParamsJson: priorSession, sessionDisplayId: priorSession.sessionId, lastRunId: writer!.id, lastError: null });
     const taskSession = await readTaskSession(f, issueId);
-    const followUp = (baseUrl: string) => prepareSession(f, issueId, { taskSession,
-      runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: { ...routing, baseUrl } } });
-    expect((await followUp("http://127.0.0.1:8/v1")).prepared.resetTaskSession).toBe(true);
-    const next = await followUp(routing.baseUrl);
+    const followUp = (managedAiRouting: typeof routing) => prepareSession(f, issueId, { taskSession,
+      runtimeConfig: { provider: "pi_rpc", model, managedAiRouting } });
+    expect((await followUp({ ...routing, baseUrl: "http://127.0.0.1:8/v1" })).prepared.resetTaskSession).toBe(true);
+    // If the catalog changed before the first follow-up, its previous bytes
+    // cannot be inferred from the saved hash. Do not waive the whole adapter.
+    const expanded = { ...routing, models: [...routing.models, { id: "model-b" }] };
+    expect((await followUp(expanded)).prepared.resetTaskSession).toBe(true);
+    const next = await followUp(routing);
     expect(next.prepared.resetTaskSession, String(next.prepared.sessionResetReason)).toBe(false);
     expect(next.prepared.taskResumeSessionId).toBe(priorSession.sessionId);
+    const saved = await prepareSession(f, issueId, { taskSession, sessionId: priorSession.sessionId, save: true,
+      runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: routing } });
+    expect(saved.prepared.taskResumeSessionId).toBe(priorSession.sessionId);
+    const later = await prepareSession(f, issueId, { taskSession: await readTaskSession(f, issueId),
+      runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: expanded } });
+    expect(later.prepared.taskResumeSessionId).toBe(priorSession.sessionId);
   });
 
   it("switches to a gateway-offered task model outside the connection hints without resetting", async () => {
@@ -242,59 +256,71 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     expect(next.prepared.configuredModel).toBe("paperclip/gpt-6.2-sol");
   }, 120_000);
 
-  it("editing the bound AI connection model list keeps the agent's session when its selected model is still listed", async () => {
-    const { f, account, binding } = await seedGatewayFixture();
+  it.each(["reconnect", "managed sync"])("%s: expanding a plugin catalog keeps the session; removing the selected model resets it", async writer => {
+    const model = "paperclip/model-a";
+    const f = await seedAgentFixture({ provider: "pi_rpc", model });
     const issueId = f.issueIds[0]!;
-    const input = { companyId: f.companyId, agentId: f.agentId, responsibleUserId: f.userId, adapterType: "paperclip_runner",
-      binding, config: { provider: "pi_rpc", model: "paperclip/model-a" } };
-    const beforeRuntime = await prepareManagedAiRuntime(db, input);
-    const beforeIdentity = beforeRuntime.sessionIdentity;
-    let saved: Awaited<ReturnType<typeof prepareSession>>;
+    const manager = createPluginWorkerManager();
+    const pluginId = randomUUID(), catalog = path.join(home, pluginId);
+    const manifest: PaperclipPluginManifestV1 = {
+      id: `catalog.${pluginId}`, apiVersion: 1, version: "1.0.0", author: "Tests", displayName: "Catalog", description: "File catalog",
+      categories: ["connector"], capabilities: ["ai.providers.provide", "http.outbound"], entrypoints: { worker: "connection-catalog.fork.mjs" },
+      aiProvider: { name: "Catalog", protocol: "responses", description: "Offers models",
+        ...(writer === "managed sync" ? { managedHarness: { baseHarness: "codex_local", autoEnable: true,
+          hideModelSelector: false, hideFromPlugins: true } } : {}) },
+    };
+    await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: manifest.id,
+      version: manifest.version, apiVersion: 1, status: "ready", categories: manifest.categories, manifestJson: manifest });
+    const providers = aiProviderPluginService(db, manager);
+    const api = express();
+    api.use(express.json());
+    api.use((req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", userId: f.userId, companyIds: [f.companyId], isInstanceAdmin: true };
+      next();
+    });
+    api.use("/api", aiConnectionRoutes(db, { pluginWorkerManager: manager }));
+    const save = async (ids: string[], connectionId?: string) => {
+      await writeFile(catalog, JSON.stringify(ids));
+      if (writer === "managed sync") {
+        await providers.ensureManagedConnectionsForPlugin(manifest.id);
+        const entries = await providers.listProviders({ companyId: f.companyId });
+        return entries.find(entry => entry.pluginKey === manifest.id)!.managedConnection!;
+      }
+      const res = await request(api).post(`/api/companies/${f.companyId}/ai-connections`).send({ connectionId,
+        provider: "openai", method: "api_key", name: "Account", ownership: "shared", allAgents: true,
+        routing: { kind: "plugin", pluginKey: manifest.id, protocol: "responses", auth: "bearer" } });
+      expect(res.status, res.body.error).toBe(201);
+      return res.body as { connectionId: string; grantId: string };
+    };
     try {
-      saved = await prepareSession(f, issueId, { runtimeConfig: beforeRuntime.config, managedAiRuntime: beforeRuntime, aiBinding: binding, save: true });
-    } finally {
-      await beforeRuntime.cleanup();
-    }
-    const savedTaskSession = await readTaskSession(f, issueId);
-    expect(savedTaskSession).not.toBeNull();
-    expect((savedTaskSession!.sessionParamsJson as Record<string, unknown>).paperclipAiCredentialIdentity).toBe(beforeIdentity);
-    await setConnectionRoutingModels(account.connectionId, ["model-a", "model-b", "model-c"]);
-    const afterRuntime = await prepareManagedAiRuntime(db, input);
-    try {
-      expect(afterRuntime.sessionIdentity).toBe(beforeIdentity);
-      const next = await prepareSession(f, issueId, { taskSession: savedTaskSession, runtimeConfig: afterRuntime.config,
-        managedAiRuntime: afterRuntime, aiBinding: binding });
-      expect(next.prepared.resetTaskSession, String(next.prepared.sessionResetReason)).toBe(false);
-      expect(next.prepared.taskResumeSessionId).toBe(saved.sessionId);
-      expect(next.prepared.configuredModel).toBe("paperclip/model-a");
-    } finally {
-      await afterRuntime.cleanup();
-    }
-  }, 120_000);
-
-  it("removing the agent's selected model from the bound connection list still resets its session", async () => {
-    const { f, account, binding } = await seedGatewayFixture();
-    const issueId = f.issueIds[0]!;
-    const input = { companyId: f.companyId, agentId: f.agentId, responsibleUserId: f.userId, adapterType: "paperclip_runner",
-      binding, config: { provider: "pi_rpc", model: "paperclip/model-a" } };
-    const beforeRuntime = await prepareManagedAiRuntime(db, input);
-    try {
-      await prepareSession(f, issueId, { runtimeConfig: beforeRuntime.config, managedAiRuntime: beforeRuntime, aiBinding: binding, save: true });
-    } finally {
-      await beforeRuntime.cleanup();
-    }
-    const savedTaskSession = await readTaskSession(f, issueId);
-    await setConnectionRoutingModels(account.connectionId, ["model-b", "model-c"]);
-    const afterRuntime = await prepareManagedAiRuntime(db, input);
-    try {
-      const next = await prepareSession(f, issueId, { taskSession: savedTaskSession, runtimeConfig: afterRuntime.config,
-        managedAiRuntime: afterRuntime, aiBinding: binding });
-      expect(next.prepared.resetTaskSession).toBe(true);
-      expect(next.prepared.taskResumeSessionId).toBeNull();
-      expect(next.prepared.sessionResetReason).toContain("adapter config");
-    } finally {
-      await afterRuntime.cleanup();
-    }
+      await manager.startWorker(pluginId, { entrypointPath: path.join(import.meta.dirname, "fixtures", manifest.entrypoints.worker),
+        manifest, env: { CATALOG_FILE: catalog }, config: {}, hostHandlers: {}, execArgv: ["--import", import.meta.resolve("tsx")],
+        apiVersion: 1, instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" } });
+      const { connectionId, grantId } = await save(["model-a", "model-b"]);
+      const binding = { provider: "openai" as const, method: "api_key" as const, mode: "shared" as const, connectionId, grantId };
+      await db.update(agents).set({ runtimeConfig: { aiConnection: binding } }).where(eq(agents.id, f.agentId));
+      const turn = async (initial: boolean) => {
+        const runtime = await prepareManagedAiRuntime(db, { companyId: f.companyId, agentId: f.agentId, responsibleUserId: f.userId,
+          adapterType: "paperclip_runner", binding, config: { provider: "pi_rpc", model }, pluginWorkerManager: manager });
+        try {
+          const taskSession = await readTaskSession(f, issueId);
+          if (!initial) expect(taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity).toBe(runtime.sessionIdentity);
+          return await prepareSession(f, issueId, { taskSession, runtimeConfig: runtime.config, managedAiRuntime: runtime, aiBinding: binding, save: initial });
+        } finally { await runtime.cleanup(); }
+      };
+      const saved = await turn(true);
+      for (const ids of [["model-a", "model-b", "model-c"], ["model-b", "model-c"]]) {
+        expect(await save(ids, connectionId)).toMatchObject({ connectionId, grantId });
+        const [row] = await db.select().from(toolConnections).where(eq(toolConnections.id, connectionId));
+        expect(row?.config.ai).toMatchObject({ routing: { models: ids.map(id => ({ id })) } });
+        const next = await turn(false);
+        const removed = !ids.includes("model-a");
+        expect(next.prepared.resetTaskSession, String(next.prepared.sessionResetReason)).toBe(removed);
+        expect(next.prepared.taskResumeSessionId).toBe(removed ? null : saved.sessionId);
+        if (removed) expect(next.prepared.sessionResetReason).toContain("adapter config");
+        else expect(next.prepared.configuredModel).toBe(model);
+      }
+    } finally { await manager.stopAll(); }
   }, 120_000);
 
   it("a provider change on a runner agent still deletes its task sessions and clears runtime state", async () => {
