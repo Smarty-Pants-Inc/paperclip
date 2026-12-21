@@ -1,4 +1,5 @@
 import { RepositoryUnreadableError, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
+import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { hostCommandsRestricted, permittedHostFolder, repositorySourceAllowed } from "../managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
 import type { UnusedSavedFolder } from "./unused-saved-settings.js";
@@ -3026,9 +3027,12 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   if (effectiveAdapterConfig.paperclipRuntimeSkills !== undefined) {
     effectiveAdapterConfig.paperclipRuntimeSkills = versionedSkills(replaySkillVersions(effectiveAdapterConfig.paperclipRuntimeSkills));
   }
-  if (previousSkillVersions && Array.isArray(parseObject(effectiveAdapterConfig.paperclipSkillSync).desiredSkills)) {
-    const sync = parseObject(effectiveAdapterConfig.paperclipSkillSync);
-    effectiveAdapterConfig.paperclipSkillSync = { ...sync, desiredSkills: replaySkillVersions(sync.desiredSkills) };
+  const sync = parseObject(effectiveAdapterConfig.paperclipSkillSync);
+  if (previousSkillVersions && Array.isArray(sync.desiredSkills)) {
+    // Removing the first versioned skill leaves an unversioned selection.
+    // Its saved preference used bare keys, not objects with a null version.
+    const prior = readPaperclipSkillSyncPreference({ paperclipSkillSync: { desiredSkills: replaySkillVersions(sync.desiredSkills) } });
+    effectiveAdapterConfig.paperclipSkillSync = writePaperclipSkillSyncPreference(effectiveAdapterConfig, prior.desiredSkillEntries).paperclipSkillSync;
   }
   const previousPi = input.adapterType === "paperclip_runner" && effectiveAdapterConfig.provider === "pi_rpc" && !input.legacyComposition
     ? input.previousPiFingerprint : undefined;
