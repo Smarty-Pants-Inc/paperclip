@@ -73,6 +73,7 @@ import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { evaluatePluginRpcRecoveryBackoff } from "./recovery/plugin-rpc-recovery-backoff.js";
+import { resolveTaskOwnerUserId } from "./heartbeat/task-owner.js";
 export {
   PLUGIN_RPC_RECOVERY_BACKOFF_BASE_MS,
   PLUGIN_RPC_RECOVERY_BACKOFF_MAX_MS,
@@ -802,6 +803,7 @@ export async function deliverReconciledExecutions(
             nextAction: sql`case when coalesce(${issueRecoveryActions.nextAction}, '') like ${`%${keepRefusal.code}%`} then ${issueRecoveryActions.nextAction} else concat(coalesce(${issueRecoveryActions.nextAction}, ''), ${` (${keepRefusal.code})`}) end`,
           }).where(and(eq(issueRecoveryActions.companyId, action.companyId), eq(issueRecoveryActions.id, action.id)));
         }
+        const taskOwnerUserId = await resolveTaskOwnerUserId(db, action.companyId, task.id);
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -816,6 +818,7 @@ export async function deliverReconciledExecutions(
             recoveryActionId: action.id,
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
+            ...(taskOwnerUserId ? { responsibleUserId: taskOwnerUserId } : {}),
             ...(keep.kept ? {} : { forceFreshSession: true }),
             ...(keepRefusal?.code ? { sessionKeepRefusal: keepRefusal } : {}),
             wakeReason: "issue_recovery_action_restored",

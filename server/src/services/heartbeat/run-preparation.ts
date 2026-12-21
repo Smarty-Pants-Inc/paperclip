@@ -3598,6 +3598,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       : readNonEmptyString(input.contextSnapshot.wakeCommentId)
         ? [String(input.contextSnapshot.wakeCommentId)]
         : [];
+    if (contextResponsibleUserId) return contextResponsibleUserId;
     if (
       input.issueContext &&
       messageIds.length &&
@@ -3639,7 +3640,6 @@ export function createHeartbeatRunPreparation(db: Db) {
         );
       if (origin?.responsibleUserId) return origin.responsibleUserId;
     }
-    if (contextResponsibleUserId) return contextResponsibleUserId;
     if (input.existingRunResponsibleUserId)
       return input.existingRunResponsibleUserId;
     const routineEnvContext =

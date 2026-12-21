@@ -4455,6 +4455,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
       personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
+      // The retry acts for its receipt's actor (the task owner for an automatic retry), never the newest commenter.
+      enrichedContextSnapshot.responsibleUserId = retry.actorId;
       // An automatic Retry resumes the task's kept conversation when the run ran nothing in it (controller-lease
       // failure before any provider turn) or when the task's saved pointer and checkpoint accept that session.
       // Fresh workspace isolation is not a fresh session. A person's own Retry (no initiatedBy) starts fresh.

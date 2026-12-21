@@ -1,5 +1,6 @@
-import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, companies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { resolveTaskOwnerUserId } from "./task-owner.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import type { NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
@@ -116,32 +117,7 @@ async function chainUsedAutomaticRetry(db: Db, run: { companyId: string; id: str
 const RESTART_CLAIM_DISPOSITIONS = ["reattach_remote_runner", "reattach_existing_runner", "resume_dead_runner",
   "bootstrap_incomplete"];
 
-/** The task's owner by the product's owner rule (run-preparation.ts:3651-3665):
- * the task's responsible user, else its parent task's, else the company's default/owner/first active user. */
-export async function resolveTaskOwnerUserId(db: Pick<Db, "select">, companyId: string, issueId: string): Promise<string | null> {
-  const [issue] = await db.select({ responsibleUserId: issues.responsibleUserId, parentId: issues.parentId })
-    .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).limit(1);
-  if (!issue) return null;
-  if (issue.responsibleUserId) return issue.responsibleUserId;
-  if (issue.parentId) {
-    const [parent] = await db.select({ responsibleUserId: issues.responsibleUserId })
-      .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.parentId))).limit(1);
-    if (parent?.responsibleUserId) return parent.responsibleUserId;
-  }
-  const [company] = await db.select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
-    .from(companies).where(eq(companies.id, companyId)).limit(1);
-  if (company?.defaultResponsibleUserId) return company.defaultResponsibleUserId;
-  const [owner] = await db.select({ userId: companyMemberships.principalId }).from(companyMemberships).where(and(
-    eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
-    eq(companyMemberships.status, "active"), eq(companyMemberships.membershipRole, "owner"),
-  )).orderBy(asc(companyMemberships.createdAt), asc(companyMemberships.id)).limit(1);
-  if (owner?.userId) return owner.userId;
-  const [first] = await db.select({ userId: companyMemberships.principalId }).from(companyMemberships).where(and(
-    eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
-    eq(companyMemberships.status, "active"),
-  )).orderBy(asc(companyMemberships.createdAt), asc(companyMemberships.id)).limit(1);
-  return first?.userId ?? null;
-}
+export { resolveTaskOwnerUserId };
 
 async function lostControllerToRestart(db: Db, run: { companyId: string; id: string }) {
   const [evidence] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
