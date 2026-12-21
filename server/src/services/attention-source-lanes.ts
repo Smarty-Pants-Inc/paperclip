@@ -297,7 +297,9 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
       cause: issueRecoveryActions.cause,
       fingerprint: issueRecoveryActions.fingerprint,
       evidence: summaryOnly
-        ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') and ${issueRecoveryActions.cause} = 'native_provider_usage_limit' then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
+        ? sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board')
+            and ${issueRecoveryActions.cause} in ('native_provider_usage_limit', 'native_restart_recovery_blocked')
+            then ${issueRecoveryActions.evidence} else '{}'::jsonb end`
         : sql<Record<string, unknown>>`case when ${issueRecoveryActions.ownerType} in ('user', 'board') then ${issueRecoveryActions.evidence} else '{}'::jsonb end`,
       nextAction: summaryOnly
         ? dismissedRecoveryIssueIds.length > 0
@@ -913,7 +915,8 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         .map((row) => row.issueId)
         .filter((id) => !alreadyLoaded(id));
       const allNeededIssueIds = [...neededExecutionIssueIds, ...neededInteractionIssueIds];
-      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0;
+      // Recovery cards on chat tasks need their conversation issue row too.
+      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0 || pre.recoveryRows.length > 0;
 
       // Project/workspace context is loaded only for the final visible page in
       // `attention.ts`; keep this lookup lean (`includeContext = false`) for
