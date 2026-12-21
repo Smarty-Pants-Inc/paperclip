@@ -4,8 +4,9 @@ import request from "supertest";
 import { expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships,
-  heartbeatRuns, issueApprovals, issueComments, issues, principalPermissionGrants, runIdentityContexts, userCompanyPreferences,
+  heartbeatRuns, issueApprovals, issueComments, issues, issueThreadInteractions, principalPermissionGrants, runIdentityContexts, userCompanyPreferences,
 } from "@paperclipai/db";
+import { issueRoutes } from "../routes/issues.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
@@ -35,7 +36,7 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     }
     await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true });
     const routes = (who: typeof actor | Express.Request["actor"]) =>
-      routeApp(db, who as typeof actor, primaryConversationWriteGate, primaryAgentListingRoutes, approvalRoutes);
+      routeApp(db, who as typeof actor, primaryConversationWriteGate, primaryAgentListingRoutes, approvalRoutes, issueRoutes);
     const person = routes(actor);
     await request(person).put(`/api/companies/${companyId}/primary-agent/me/answers`).send({ enabled: true }).expect(200);
 
@@ -134,5 +135,48 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     });
     expect({ http: (await response).status, ...await w.state() }).toEqual({ http: 403, ...pending });
     await request(w.person).get(w.path).expect(404);
+  });
+
+  async function confirmation(visibility: "private" | "open") {
+    const w = await setup(visibility);
+    const { companyId, taskId, requesterId, userId } = w;
+    const sourceRunId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: requesterId, status: "running",
+      invocationSource: "assignment", issueId: taskId, startedAt: new Date() });
+    const id = randomUUID();
+    await ctx.db.insert(issueThreadInteractions).values({ id, companyId, issueId: taskId, sourceRunId,
+      kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee", createdByAgentId: requesterId,
+      requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only", resolverPolicyProvenance: "explicit",
+      effectiveResolverPolicySource: "requested", addresseeUserId: userId, title: "Publish the draft?",
+      payload: { version: 1, prompt: "Publish the draft?", acceptLabel: "Publish", rejectLabel: "Hold" } });
+    const path = `/api/issues/${taskId}`;
+    const accept = () => request(w.agent).post(`${path}/interactions/${id}/accept`).send({});
+    const read = async () => (await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id)))[0]!;
+    const events = () => ctx.db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+      eq(activityLog.action, "issue.thread_interaction_accepted")));
+    return { ...w, path, accept, read, events };
+  }
+
+  it("does not accept an addressed confirmation on a task the addressee cannot read", async () => {
+    const w = await confirmation("private");
+    await request(w.person).get(w.path).expect(404);
+    const before = await w.read();
+    const result = await w.accept();
+    const after = await w.read();
+    expect({ http: result.status, status: after.status, byAgent: after.resolvedByAgentId === w.agentId,
+      forPerson: after.resolvedForUserId === w.userId, events: (await w.events()).length })
+      .toEqual({ http: 403, status: "pending", byAgent: false, forPerson: false, events: 0 });
+    expect(after).toEqual(before);
+    expect(await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, w.taskId))).toEqual([]);
+    expect(await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, w.requesterId))).toEqual([]);
+  });
+
+  it("accepts the same confirmation for the addressee on a readable task", async () => {
+    const w = await confirmation("open");
+    await request(w.person).get(w.path).expect(200);
+    await w.accept().expect(200);
+    expect(await w.read()).toMatchObject({ status: "accepted", resolvedByAgentId: w.agentId,
+      resolvedByRunId: w.runId, resolvedForUserId: w.userId });
+    expect(await w.events()).toHaveLength(1);
   });
 });

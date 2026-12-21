@@ -4,6 +4,7 @@ import {
   companies,
   companyMemberships,
   heartbeatRuns,
+  issues,
   userCompanyPreferences,
   userInboxAgentPolicies,
   type Db,
@@ -17,7 +18,7 @@ import {
 } from "@paperclipai/shared";
 import { approvalSubmittedByAgentId } from "../lib/approval-records.js";
 import { resolveAttentionCardAudience } from "./attention-receipts.js";
-import { canActorReadApproval, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
+import { canActorReadApproval, issueReadSqlCondition, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
 import { connectedAppQuestionLink } from "./connected-app-questions.js";
 import {
   conversationInteractionResponderAllowed,
@@ -326,6 +327,11 @@ export async function evaluateOwnerPrimaryAgentAnswer(
       audienceReason = audienceIsPersonal(fresh?.audience, forUserId);
     }
     if (!audienceReason) return NOT_APPLICABLE;
+    // Being addressed to the person does not give them access to the task.
+    const [readable] = await db.select({ id: issues.id }).from(issues).where(and(
+      eq(issues.companyId, companyId), eq(issues.id, card.issue.id), await issueReadSqlCondition(db, person),
+    ));
+    if (!readable) return NOT_APPLICABLE;
     const personDecision = evaluateIssueThreadInteractionResolverAudience({
       actor: { type: "user", userId: forUserId },
       interaction,
