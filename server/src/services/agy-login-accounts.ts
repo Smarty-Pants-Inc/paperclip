@@ -98,10 +98,11 @@ export async function assignedAgyAccount(db: Db, companyId: string, userId: stri
   return resolveAgySignIn(companyId, account.metadata, account.summary.agentId);
 }
 
-// `reason` says why `signedIn` is null: the host user's session bus, or a status check without a definite answer.
-// An older provider pack sends no reason; it gave null only for the session bus.
+// `reason` says why `signedIn` is null: the host user's session bus, a status check without a definite answer, or
+// credits not off, so agy was not launched to check. An older provider pack sends no reason; it gave null only for
+// the session bus.
 const status = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean(),
-  reason: z.enum(["session_bus", "status_unanswered"]).optional() }).strict();
+  reason: z.enum(["session_bus", "status_unanswered", "credits_on", "credits_unconfirmed"]).optional() }).strict();
 
 async function runAccountCommand(db: Db, companyId: string, account: AgySignIn, action: "status" | "credits-off") {
   const { runner, root, command } = await prepareAgySsh(db, companyId, account);
