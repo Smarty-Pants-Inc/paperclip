@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, lte, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, piCustodyDebts, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, piCustodyDebts, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -292,13 +292,25 @@ async function settleCoveredQuarantinedRuns(db: Db, debt: CustodyDebt) {
         }).where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, debt.companyId)));
       }
       if (issue) {
+        const blocksTask = ["in_progress", "in_review"].includes(issue.status);
         await tx.update(issues).set({
-          ...(["in_progress", "in_review"].includes(issue.status) ? { status: "blocked" } : {}),
+          ...(blocksTask ? { status: "blocked" } : {}),
           executionRunId: sql`case when ${issues.executionRunId} = ${runId} then null else ${issues.executionRunId} end`,
           checkoutRunId: sql`case when ${issues.checkoutRunId} = ${runId} then null else ${issues.checkoutRunId} end`,
           updatedAt: now,
         }).where(and(eq(issues.id, issue.id), eq(issues.companyId, debt.companyId),
           or(eq(issues.executionRunId, runId), eq(issues.checkoutRunId, runId))));
+        if (blocksTask) {
+          await tx.update(issueRecoveryActions).set({
+            nextAction: "custody covered; monitor lost. Pi History now covers this quarantined run's custody debt, so the run was settled and its task was blocked. Review the task and choose whether to retry or replace the run.",
+            evidence: sql`coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb) || ${JSON.stringify({
+              custodyCovered: true, custodyDebtEpoch: debt.epoch })}::jsonb`,
+            updatedAt: now,
+          }).where(and(
+            eq(issueRecoveryActions.companyId, debt.companyId),
+            eq(issueRecoveryActions.sourceIssueId, issue.id),
+            sql`${issueRecoveryActions.status} in ('active', 'escalated')`));
+        }
       }
       await appendHeartbeatRunEvent(tx, { companyId: debt.companyId, agentId: run.agentId, runId,
         eventType: "lifecycle", stream: "system", level: "info",
