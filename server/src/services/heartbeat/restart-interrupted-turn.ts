@@ -262,12 +262,13 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
   let actorId = userActorId;
   let restartCommentIds: string[] | undefined;
   if (!userActorId) {
-    // Fork: only recover system wakes for the task owner. A person's own request keeps its actor.
+    // Fork: only a system wake with no parked user input can switch to the
+    // task owner. Retry rechecks that under the issue lock before writing.
     // System wakes keep their policy (only a new user turn continues them),
     // except when the controller journal positively proves that no turn was
     // ever issued: nothing the run did can be repeated, so the Retry runs once
-    // under the task's owner by the product's owner rule, never the run's
-    // responsible user (which may be the newest commenter). Missing events
+    // under the task owner unless a parked request keeps the interrupted
+    // actor. Missing events
     // alone prove nothing, because a turn can reach the provider before its
     // events are stored. Work the wake still owes the task also continues once
     // the Runner is proven gone: an automatic retry of earlier owed work, a
@@ -315,6 +316,7 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
     const receipt = await requestTaskRetry({ db, companyId: run.companyId, issueId, actorId,
       actorSource: actorId === "local-board" ? "local_implicit" : "session",
       idempotencyKey: `${RESTART_RETRY_KEY_PREFIX}${run.id}`, observedRunId: run.id, initiatedBy: "restart_recovery",
+      ...(!userActorId ? { interruptedSystemActorId: run.responsibleUserId } : {}),
       restartCommentIds, prepareChatRetry: interruptedTurnChatRetry });
     return receipt.accepted && receipt.requestId
       ? { requested: true, requestId: receipt.requestId } : { requested: false, reason: "retry_stale" };

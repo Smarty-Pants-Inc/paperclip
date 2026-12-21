@@ -71,6 +71,7 @@ const taskRetryIntentSchema = z.object({
   queuedChatRequestId: z.string().uuid().optional(),
   modelCorrection: z.lazy(() => piChatModelRetrySelectionSchema).optional(),
   initiatedBy: z.enum(["restart_recovery", "provider_limit_reset", "person_comment"]).optional(),
+  restartWithoutSavedInput: z.literal(true).optional(),
   wakeCommentIds: z.array(z.string().uuid()).optional(),
   boardMessageOrigin: z.object({ commentId: z.string().uuid(), identityContextId: z.string().uuid() }).optional(),
   acceptedConfirmationOrigin: z.object({
@@ -270,6 +271,8 @@ type TaskRetryRequest = {
    * unstarted turn, once a provider usage limit it waited on has reset, or
    * when a person's comment meets a hold that only a Retry clears. */
   initiatedBy?: "restart_recovery" | "provider_limit_reset" | "person_comment";
+  /** Fork: only the system restart hook supplies its interrupted actor. */
+  interruptedSystemActorId?: string | null;
   /** Validated input from a lost runner, before its first provider turn. */
   restartCommentIds?: string[];
   prepareChatRetry?: (tx: Db, scope: { companyId: string; issueId: string; agentId: string;
@@ -349,8 +352,19 @@ export async function requestTaskRetry(input: TaskRetryRequest) {
   }
 }
 
-function admitTaskRetry(input: TaskRetryRequest) {
-  return writeExecutionControl(input.db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
+// Fork: check under the issue lock at request and again at admission. The
+// automatic Retry receipt itself is not independently saved user input.
+export async function restartHasSavedInput(db: Pick<Db, "select">, companyId: string, issueId: string, key: string | null) {
+  const [saved] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    key ? sql`${agentWakeupRequests.idempotencyKey} is distinct from ${key}` : undefined)).limit(1);
+  return Boolean(saved);
+}
+
+function admitTaskRetry(request: TaskRetryRequest) {
+  return writeExecutionControl(request.db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
+    let input = request;
     const db = tx as unknown as Db;
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId))).for("update");
@@ -363,8 +377,14 @@ function admitTaskRetry(input: TaskRetryRequest) {
       inArray(issueRecoveryActions.status, ["active", "escalated"]),
       sql`${issueRecoveryActions.evidence} ? ${GIT_STATE_RESTORED_KEY}`)).limit(1);
     if (restored) throw conflict(GIT_STATE_RESTORED_TEXT, { code: "task_retry_saved_files_restored" });
-    assertTaskRetryConversationAllowed(issue, input.actorId);
     const key = `task-retry:${input.idempotencyKey}`;
+    const restartWithoutSavedInput = input.initiatedBy === "restart_recovery" && !await restartHasSavedInput(db, issue.companyId, issue.id, key);
+    if (input.initiatedBy === "restart_recovery" && !restartWithoutSavedInput && input.interruptedSystemActorId !== undefined) {
+      const actorId = input.interruptedSystemActorId;
+      if (!actorId) throw conflict("The interrupted run has no responsible user for its saved input.");
+      input = { ...input, actorId, actorSource: actorId === "local-board" ? "local_implicit" : "session" };
+    }
+    assertTaskRetryConversationAllowed(issue, input.actorId);
     const [sameRequest] = await tx.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
     if (sameRequest) {
@@ -560,6 +580,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(active && activeIntent?.queuedChatRequestId ? { queuedChatRequestId: activeIntent.queuedChatRequestId } : {}),
       ...(active ? { canonicalIntentId: active.id } : {}),
       ...(modelCorrection ? { modelCorrection } : {}),
+      ...(restartWithoutSavedInput ? { restartWithoutSavedInput: true } : {}),
       ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };
     if (intent.initiatedBy === "restart_recovery" && input.restartCommentIds?.length) {
       intent.wakeCommentIds = input.restartCommentIds;
@@ -691,7 +712,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
     return { requestId: active?.id ?? id, accepted: true, stale: false, observedRunId: latest.id,
       chatActionId: intent.chatActionId,
       ...(!active && latest.status === "scheduled_retry" ? { scheduledRetryRunId: latest.id } : {}) };
-  }, { companyId: input.companyId });
+  }, { companyId: request.companyId });
 }
 
 async function taskHasUnadmittedChatInput(db: Db, input: { companyId: string; issueId: string; agentId: string; failedRunId: string }) {

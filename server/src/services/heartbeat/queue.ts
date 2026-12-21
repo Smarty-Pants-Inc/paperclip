@@ -59,7 +59,7 @@ import { notifyChatResponseAvailability } from "../chat-response-availability.js
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
-  retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
+  restartHasSavedInput, retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
@@ -4438,6 +4438,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
     let taskRetryKeepsSession = false;
+    let restartOnlyKeep = false;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
@@ -4459,9 +4460,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Fork: a restart's automatic Retry may keep the verified checkpoint. Other Retry policies
       // (including a person's own explicit reset) and the controller-only exemption stay as before.
       const source = { companyId: receipt.companyId, runId: retry.sourceRunId };
-      if (retry.initiatedBy === "restart_recovery") {
+      if (retry.initiatedBy === "restart_recovery" && retry.restartWithoutSavedInput) {
         const keep = await nativeSessionKeepForSourceRun(db, source);
         taskRetryKeepsSession = keep.kept;
+        restartOnlyKeep = keep.restartOnly === true;
         if (!keep.kept) enrichedContextSnapshot.forceFreshSession = true;
         if (keep.refusal) enrichedContextSnapshot.sessionKeepRefusal = keep.refusal;
       } else if (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, source)) {
@@ -5335,7 +5337,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 if (origin) enrichedContextSnapshot.originIdentityContextId = origin.identityContextId;
               }
               modelCorrection = retry.modelCorrection;
-              if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
+              if (retry.initiatedBy === "restart_recovery") {
+                restartCommentIds = retry.wakeCommentIds ?? [];
+                if (restartOnlyKeep && await restartHasSavedInput(tx, agent.companyId, issueId, pending.idempotencyKey)) {
+                  taskRetryKeepsSession = false;
+                  enrichedContextSnapshot.forceFreshSession = true;
+                }
+              }
               if (retry.boardMessageOrigin) {
                 const origin = await readTaskRetryBoardMessageOrigin(tx as unknown as Db, { companyId: agent.companyId,
                   issueId, agentId, sourceRunId: retry.sourceRunId, actorId: retry.actorId });
