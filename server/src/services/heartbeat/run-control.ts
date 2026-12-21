@@ -815,6 +815,8 @@ export type CancelRunOptions = {
     /** How long a native Stop waits for another controller's acknowledgement
      * (default 20 s). An agent stop records every run's intent with 0, then waits once. */
     nativeAckWaitMs?: number;
+    /** Record the native Stop without finishing this run; the sweep finishes it after its one shared wait. */
+    deferNativeAckFinish?: boolean;
     /** The caller starts the agent's next queued run itself, after all its Stops. */
     deferNextRunStart?: boolean;
     /** Takes a failure of the cleanup after this run's terminal commit, which
@@ -2371,6 +2373,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 throw error;
               }
             }
+            if (options.deferNativeAckFinish && run.runtimeMode === "native") {
+              throw conflict("Stop is recorded; the native session will stop before the sweep answers.",
+                { code: "native_stop_pending", runId: run.id });
+            }
             if (running) {
               await terminateHeartbeatRunProcess({
                 pid: running.child.pid,
@@ -2663,7 +2669,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           // cancelRun's terminal commit (made with that proof) is cleanup.
           // The second pass finishes the Stop the first recorded. A budget Stop may have committed
           // on the run in between; its intent must stay on the run until the run settles.
-          await cancelRunInternal(runId, reason, { errorCode, nativeAckWaitMs: 0, deferNextRunStart: true, finishRecordedStop: !firstPass,
+          await cancelRunInternal(runId, reason, { errorCode, nativeAckWaitMs: 0, deferNativeAckFinish: firstPass, deferNextRunStart: true, finishRecordedStop: !firstPass,
             onSettlementError: error => cleanup.push({ stage: "settlement", agentId, runId, error }) });
           promote.add(agentId);
           // A legacy execution another controller runs has no handle here and no receipt to wait for:

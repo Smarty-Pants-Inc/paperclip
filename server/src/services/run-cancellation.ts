@@ -101,10 +101,25 @@ export function isQueuedDependencyWait(run: Pick<Run, "status" | "errorCode" | "
     run.resultJson?.timeoutFired !== true;
 }
 
+function objectValue(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
 /** Preserve recorded stop intent when adapter completion replaces resultJson. */
 export function cancellationResultJson(run: Run, status: string, patch?: Run["resultJson"], errorCode?: string | null, error?: string | null): Run["resultJson"] {
   if (status !== "cancelled" && status !== "interrupted") return patch ?? run.resultJson;
-  const result = { ...run.resultJson, ...patch };
+  const result: Record<string, unknown> = { ...run.resultJson, ...patch };
+  // A budget Stop committed while this Stop was in flight is authoritative on the
+  // stored row, even when this writer read the run before the budget fence. Keep it
+  // and commit its delivery receipt with this terminal cancellation.
+  if (status === "cancelled") {
+    const intent = objectValue(objectValue(run.resultJson?.startupCancellation).budgetEnforcement);
+    if (typeof intent.scopeType === "string" && intent.scopeType.length > 0) {
+      const startup = objectValue(result.startupCancellation);
+      const deliveredAt = typeof intent.deliveredAt === "string" ? intent.deliveredAt : new Date().toISOString();
+      result.startupCancellation = { ...startup, budgetEnforcement: { ...intent, deliveredAt } };
+    }
+  }
   const previous = readRunCancellation(run.resultJson);
   let cancellation = previous?.expected ? previous : readRunCancellation(patch) ?? previous;
   const code = errorCode ?? run.errorCode;
