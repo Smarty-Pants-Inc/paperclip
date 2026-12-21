@@ -17181,8 +17181,15 @@ export function issueRoutes(
           hiddenAtRaw !== undefined);
 
       // One PATCH is one act: an update that also carries a comment spends one
-      // slot, recorded on the update. Writes to the agent's own work are free.
+      // slot, recorded on the update. Writes to the agent's own work are free,
+      // but handing a task to another agent or a person reaches them and counts.
       const crossIssueKind = isAgentWorkUpdate ? "update" : commentBody ? "comment" : null;
+      const handsTaskToSomeoneElse =
+        (normalizedAssigneeAgentId != null &&
+          normalizedAssigneeAgentId !== existing.assigneeAgentId &&
+          normalizedAssigneeAgentId !== req.actor.agentId) ||
+        (typeof req.body.assigneeUserId === "string" &&
+          req.body.assigneeUserId !== existing.assigneeUserId);
       if (
         crossIssueKind &&
         !(await assertCrossIssueInfluenceWithinRunCap(
@@ -17192,7 +17199,7 @@ export function issueRoutes(
           crossIssueKind,
           {
             withComment: crossIssueKind === "update" && Boolean(commentBody),
-            exemptOwnWork: true,
+            exemptOwnWork: !handsTaskToSomeoneElse,
           },
         ))
       )

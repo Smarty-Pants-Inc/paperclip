@@ -134,9 +134,12 @@ agent may make 20. `PAPERCLIP_CROSS_ISSUE_INFLUENCE_LIMIT` replaces the ordinary
 number and can only lower the low-trust one; an unset, `0` or invalid value
 keeps the defaults. A PATCH that changes fields and also carries a comment
 counts once, as an update with `withComment: true`. Comments, issue updates and
-recovery-action resolves on a task assigned to the acting agent, or on a task up
-to three parent links under the run's source issue, are not counted; interaction
-resolutions, chat deliveries and any write to a chat count wherever they land.
+recovery-action resolves on a task assigned to the acting agent, or on a task
+that nobody holds up to three parent links under the run's source issue, are
+not counted. A task under the source issue that another agent or a person holds
+is theirs and counts, and so does an update that hands the acting agent's own
+task to someone else, since both may wake them. Interaction resolutions, chat
+deliveries and any write to a chat count wherever they land.
 The server records each counted attempt with its source issue, target issue,
 run, count, and rollout mode, and fails closed with the cap in the error once
 enforcement is active. Writes to the run's own source issue are not counted.

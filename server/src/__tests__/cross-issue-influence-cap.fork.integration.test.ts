@@ -205,11 +205,11 @@ describe.skipIf(!support.supported)("cross-issue write cap: acts on others' work
     expect(notes.map((note) => note.body)).toEqual(["Raised: the release waits on this."]);
   }, 60_000);
 
-  it("writes to the agent's own task and under its source task spend no slot; a task it handed off still counts", async () => {
+  it("writes to the agent's own task and to unheld tasks under its source task spend no slot", async () => {
     const w = await world();
     const own = await w.addTask({ assigneeAgentId: w.ordinary.agentId });
-    const child = await w.addTask({ parentId: w.ordinary.sourceIssueId, assigneeAgentId: w.peerA.id });
-    const grandchild = await w.addTask({ parentId: child.id, assigneeAgentId: w.peerB.id });
+    const child = await w.addTask({ parentId: w.ordinary.sourceIssueId });
+    const grandchild = await w.addTask({ parentId: child.id });
 
     for (const target of [own, child, grandchild]) {
       const commented = await w.comment(w.ordinary, target.id, "Progress note.");
@@ -218,7 +218,7 @@ describe.skipIf(!support.supported)("cross-issue write cap: acts on others' work
       expect(updated.status, JSON.stringify(updated.body)).toBe(200);
     }
 
-    let rows = await w.capRows(w.ordinary.runId);
+    const rows = await w.capRows(w.ordinary.runId);
     expect(rows.observed).toEqual([]);
     expect(rows.rejected).toEqual([]);
     // The ordinary receipts stay.
@@ -227,21 +227,49 @@ describe.skipIf(!support.supported)("cross-issue write cap: acts on others' work
       expect(actions.filter((action) => action === "issue.comment_added")).toHaveLength(2);
       expect(actions).toContain("issue.updated");
     }
+  }, 60_000);
 
+  it("work another agent holds counts, under the source task too, and so does handing the agent's own task over", async () => {
+    process.env[LIMIT_ENV] = "4";
+    const w = await world();
     // A task the agent created, once assigned to another agent, is that agent's work.
     const handedOff = await w.addTask({ createdByAgentId: w.ordinary.agentId, assigneeAgentId: w.peerA.id });
+    // A child of the source task that a peer holds is the peer's work: a write there may wake the peer.
+    const peerChild = await w.addTask({ parentId: w.ordinary.sourceIssueId, assigneeAgentId: w.peerA.id });
+    const peerGrandchild = await w.addTask({ parentId: peerChild.id, assigneeAgentId: w.peerB.id });
+    // Handing the agent's own task to a peer reaches the peer.
+    const own = await w.addTask({ assigneeAgentId: w.ordinary.agentId });
+
     expect((await w.comment(w.ordinary, handedOff.id, "Over to you.")).status).toBe(201);
+    expect((await w.comment(w.ordinary, peerChild.id, "Status?")).status).toBe(201);
+    expect((await w.updateTask(w.ordinary, peerGrandchild.id, { priority: "high" })).status).toBe(200);
+    const handed = await w.updateTask(w.ordinary, own.id, { assigneeAgentId: w.peerB.id, comment: "Yours now." });
+    expect(handed.status, JSON.stringify(handed.body)).toBe(200);
+
+    let rows = await w.capRows(w.ordinary.runId);
+    const byCount = [...rows.observed].sort((a, b) => Number((a.details as any).count) - Number((b.details as any).count));
+    expect(byCount.map((row) => row.entityId)).toEqual([handedOff.id, peerChild.id, peerGrandchild.id, own.id]);
+    expect(byCount[3]!.details).toMatchObject({ kind: "update", withComment: true, count: 4, cap: 4 });
+
+    // The cap holds there: a fifth write to a peer's child is refused, and the child keeps no note of it.
+    const refused = await w.comment(w.ordinary, peerChild.id, "One more");
+    expectCapRefusal(refused, 4);
+    expect(refused.body.error).toContain("handing a task to someone else counts");
+    const notes = await w.db.select().from(issueComments).where(eq(issueComments.issueId, peerChild.id));
+    expect(notes.map((note) => note.body)).toEqual(["Status?"]);
+    const [stored] = await w.db.select().from(issues).where(eq(issues.id, own.id));
+    expect(stored!.assigneeAgentId).toBe(w.peerB.id);
     rows = await w.capRows(w.ordinary.runId);
-    expect(rows.observed.map((row) => row.entityId)).toEqual([handedOff.id]);
+    expect(rows.rejected.map((row) => row.entityId)).toEqual([peerChild.id]);
   }, 60_000);
 
   it("counts a comment four levels below the source and names the three-level exemption in the refusal", async () => {
     process.env[LIMIT_ENV] = "1";
     const w = await world();
-    const child = await w.addTask({ parentId: w.ordinary.sourceIssueId, assigneeAgentId: w.peerA.id });
-    const grandchild = await w.addTask({ parentId: child.id, assigneeAgentId: w.peerA.id });
-    const third = await w.addTask({ parentId: grandchild.id, assigneeAgentId: w.peerA.id });
-    const fourth = await w.addTask({ parentId: third.id, assigneeAgentId: w.peerA.id });
+    const child = await w.addTask({ parentId: w.ordinary.sourceIssueId });
+    const grandchild = await w.addTask({ parentId: child.id });
+    const third = await w.addTask({ parentId: grandchild.id });
+    const fourth = await w.addTask({ parentId: third.id });
 
     expect((await w.comment(w.ordinary, third.id, "Progress at level three.")).status).toBe(201);
     expect((await w.comment(w.ordinary, fourth.id, "Progress at level four.")).status).toBe(201);
