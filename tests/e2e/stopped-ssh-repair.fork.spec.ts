@@ -25,7 +25,7 @@ async function createTask(request: Parameters<typeof setup>[0], companyId: strin
     data: { title, description: `Task for ${title}`, ...extra },
   });
   expect(response.ok(), `create task ${title}: ${response.status()} ${await response.text()}`).toBe(true);
-  return await json<{ id: string; identifier: string }>(response);
+  return (await json(response)) as { id: string; identifier: string };
 }
 
 /** Seed the stopped SSH run and the board repair record `recordRepair` writes, without an SSH host or Runner. */
