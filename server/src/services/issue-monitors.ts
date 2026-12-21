@@ -1,5 +1,5 @@
 import { issueExecutionMonitorPolicySchema, PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
-import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, issues, statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { and, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { forbidden, unprocessable } from "../errors.js";
@@ -190,6 +190,27 @@ export function eligibleIssueMonitorWait(
   if ((monitor.timeoutAt && Date.parse(monitor.timeoutAt) <= now.getTime()) ||
       (monitor.maxAttempts != null && issue.monitorAttemptCount >= monitor.maxAttempts)) return null;
   return nextCheckAt;
+}
+
+// Fork: only the exact check restored from an export block waits on dependencies.
+// After admission the scheduler consumes monitorNextCheckAt, so claim compares
+// the wake's scheduled time against the same server assessment as settlement.
+export async function isRestoredMonitorCheck(db: Pick<Db, "select">, input: {
+  companyId: string; issueId: string; decisionId: string | null; agentId: string; nextCheckAt: string;
+  settlement?: { runId: string; status: string };
+}) {
+  if (!input.decisionId) return false;
+  const [restored] = await db.select({ id: statusDecisions.id }).from(statusDecisions)
+    .innerJoin(workAssessments, eq(workAssessments.id, statusDecisions.assessmentId))
+    .where(and(
+      eq(statusDecisions.id, input.decisionId), eq(statusDecisions.companyId, input.companyId), eq(statusDecisions.issueId, input.issueId),
+      eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.reasonCode, "scheduled_monitor_preserved"),
+      eq(statusDecisions.fromStatus, "blocked"),
+      input.settlement ? and(eq(statusDecisions.runId, input.settlement.runId), eq(statusDecisions.toStatus, input.settlement.status)) : undefined,
+      sql`${workAssessments.assessmentJson} #>> '{preservedMonitorWait,agentId}' = ${input.agentId}`,
+      sql`${workAssessments.assessmentJson} #>> '{preservedMonitorWait,nextCheckAt}' = ${input.nextCheckAt}`,
+    ));
+  return Boolean(restored);
 }
 
 export async function verifyIssueMonitorWake(

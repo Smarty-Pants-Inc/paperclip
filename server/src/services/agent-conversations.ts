@@ -1,4 +1,5 @@
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
+import { isRestoredMonitorCheck } from "./issue-monitors.js";
 import { unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { ownCardTakingUpSql, ownPendingCardHolds } from "./steered-wake-release.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
@@ -28,8 +29,6 @@ import {
   issueTreeHolds,
   issueThreadInteractions,
   issues,
-  statusDecisions,
-  workAssessments,
   type Db,
 } from "@paperclipai/db";
 
@@ -496,16 +495,10 @@ export async function settleConversationTurn(
     // next turn. Keep only this run's applied restoration and exact schedule.
     if (!pending && response && run.status === "succeeded" && issue.lastStatusDecisionId && issue.monitorNextCheckAt &&
         issue.assigneeAgentId === issue.conversationAgentId && !issue.assigneeUserId && issue.conversationState === "active") {
-      const [restored] = await tx.select({ id: statusDecisions.id }).from(statusDecisions)
-        .innerJoin(workAssessments, eq(workAssessments.id, statusDecisions.assessmentId))
-        .where(and(
-          eq(statusDecisions.id, issue.lastStatusDecisionId), eq(statusDecisions.companyId, issue.companyId),
-          eq(statusDecisions.issueId, issue.id), eq(statusDecisions.runId, run.id),
-          eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.reasonCode, "scheduled_monitor_preserved"),
-          eq(statusDecisions.fromStatus, "blocked"), eq(statusDecisions.toStatus, issue.status),
-          sql`${workAssessments.assessmentJson} #>> '{preservedMonitorWait,nextCheckAt}' = ${issue.monitorNextCheckAt.toISOString()}`,
-        ));
-      if (restored) return true;
+      if (await isRestoredMonitorCheck(tx, {
+        companyId: issue.companyId, issueId, decisionId: issue.lastStatusDecisionId, agentId: issue.conversationAgentId!,
+        nextCheckAt: issue.monitorNextCheckAt.toISOString(), settlement: { runId: run.id, status: issue.status },
+      })) return true;
     }
     const status = pending ? "in_progress" : "in_review";
     const conversationState = pending ? "active" : "waiting";
