@@ -67,6 +67,8 @@ type IssueQueueState = {
   queueRun: Pick<IssueQueueRun, "runtimeMode"> | null;
   /** The receipt already read for an interaction wake, reused by the queue builder. */
   response?: QueuedInteractionResponse | null;
+  /** Later held messages are display-only, not members of this wake's mutation revision. */
+  laterCommentIds?: string[];
 };
 
 const QUEUED_INTERRUPT_HANDOFF_WAIT = { reason: "interrupt_handoff", message: "Sending your messages." } as const;
@@ -204,7 +206,22 @@ async function findQueuedCommentWake(
         continue;
       }
       const messages = await pendingMessages({ wake, state: "deferred", queueRun: null });
-      if (messages) return messages;
+      if (messages) {
+        if (liveRun || messages === receipt) return messages;
+        // Preserve dispatch order, including the order within each wake. Never collect card receipts.
+        const seen = new Set(commentIds);
+        const laterCommentIds: string[] = [];
+        for (const later of rows.slice(rows.indexOf(wake) + 1)) {
+          if (later.status !== "deferred_issue_execution" || later.requestedByActorType !== "user" ||
+              queuedInteractionId(later.payload)) continue;
+          for (const id of queuedCommentIdsFromWakePayload(later.payload)) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+            laterCommentIds.push(id);
+          }
+        }
+        return { ...messages, laterCommentIds };
+      }
       continue;
     }
     if (!wake.runId) continue;
@@ -295,7 +312,7 @@ const unresolvedAnswerReservation = Symbol("unresolvedAnswerReservation");
 /** The receiving agent's adapter and runtime configuration, which carry its own chat delivery default. */
 async function readChatDeliveryAgent(executor: IssueQueueDb, companyId: string, agentId: string | null | undefined) {
   if (!agentId) return null;
-  const [agent] = await executor.select({ adapterType: agents.adapterType, runtimeConfig: agents.runtimeConfig }).from(agents)
+  const [agent] = await executor.select({ adapterType: agents.adapterType, runtimeConfig: agents.runtimeConfig, status: agents.status }).from(agents)
     .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).limit(1);
   return agent ?? null;
 }
@@ -778,6 +795,22 @@ export async function readBoardQueuedComments(input: {
     actorType: input.actor.actorType,
     actorId: input.actor.actorId,
   });
+  // The later wakes have their own revisions. Only the first wake can be
+  // edited or discarded using this snapshot's queue id.
+  const laterIds = queueState?.laterCommentIds;
+  if (input.actor.actorType === "user" && !input.issue.conversationAgentId && !activeRun &&
+      assignedAgent?.status === "paused" && laterIds?.length) {
+    const held = await input.executor.select().from(issueComments).where(and(
+      eq(issueComments.companyId, input.issue.companyId), eq(issueComments.issueId, input.issue.id),
+      eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt), inArray(issueComments.id, laterIds),
+    ));
+    const byId = new Map(held.map(comment => [comment.id, comment]));
+    for (const id of laterIds) {
+      const comment = byId.get(id);
+      if (comment) queue.entries.push({ comment: { ...comment, authorType: "user" }, position: queue.entries.length,
+        canEdit: false, canDiscard: false, heldForLaterWake: true });
+    }
+  }
   if (group) queue.revision = group.revision;
   if (queueState?.state === "deferred" && activeRun?.status === "running")
     await markAutomaticHolds(input.executor, input.issue, activeRun.id, wake, queue);
