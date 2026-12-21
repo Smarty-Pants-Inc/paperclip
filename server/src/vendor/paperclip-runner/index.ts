@@ -87,6 +87,8 @@ export type {
 } from "@paperclipai/paperclip-runner";
 export type DurablePrpControlPlane =
   import("@paperclipai/paperclip-runner").DurablePrpControlPlane;
+export type PrpAuthStage = import("@paperclipai/paperclip-runner").PrpAuthStage;
+export type PrpAuthProgress = import("@paperclipai/paperclip-runner").PrpAuthProgress;
 export type PaperclipSemanticDispatcher =
   import("@paperclipai/paperclip-runner").PaperclipSemanticDispatcher;
 

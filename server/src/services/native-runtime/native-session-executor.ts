@@ -34,6 +34,7 @@ import { sandboxProviderFailureLabel } from "../remote-workspace-transport.js";
 import { providerFailureFromError, providerStartupFailedStage, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
+import type { RunnerIngressSignInProgress } from "../../realtime/runner-prp-outbound.js";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
@@ -12801,6 +12802,30 @@ function runnerIngressConnectionFailure(error: unknown, depth = 0): boolean {
   return runnerIngressConnectionFailure(value.cause, depth + 1);
 }
 
+export function readRunnerIngressSignInProgress(error: unknown, depth = 0): RunnerIngressSignInProgress | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as { signInProgress?: unknown; cause?: unknown };
+  const candidate = value.signInProgress;
+  if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+    const raw = candidate as Record<string, unknown>;
+    const stage = raw.stage;
+    const outcome = raw.outcome;
+    const validStage = stage === null || stage === "endpoint_dialed" || stage === "auth_hello_received"
+      || stage === "challenge_sent" || stage === "auth_response_received" || stage === "welcome_sent";
+    const validOutcome = outcome === "deadline" || outcome === "rejected" || outcome === "unavailable" || outcome === "closed";
+    if (validStage && validOutcome) {
+      return {
+        stage: stage as RunnerIngressSignInProgress["stage"],
+        outcome,
+        ...(typeof raw.httpStatus === "number" && Number.isInteger(raw.httpStatus) && raw.httpStatus > 0 ? { httpStatus: raw.httpStatus } : {}),
+        ...(typeof raw.closeCode === "number" && Number.isInteger(raw.closeCode) ? { closeCode: raw.closeCode } : {}),
+        ...(typeof raw.attempts === "number" && Number.isInteger(raw.attempts) && raw.attempts >= 0 ? { attempts: raw.attempts } : {}),
+      };
+    }
+  }
+  return readRunnerIngressSignInProgress(value.cause, depth + 1);
+}
+
 const NATIVE_PROVIDER_PROCESS_CRASHED_ACTION =
   "The provider did not start on the saved conversation (it crashed, ended early or gave no answer in time), so no provider work began. Paperclip kept the conversation and did not replace it, and stopped the sandbox with its files kept, because the sandbox's machine can be the cause. Retry resumes the sandbox and the conversation; if it keeps failing to start in the same sandbox, a later run continues in a fresh provider conversation.";
 
@@ -15660,6 +15685,9 @@ async function executePaperclipNativeSessionAttempt(
           const leaseNow = new Date();
           confirmedLeaseDeadline = performance.now() + executionLeaseTtlMs;
           currentControllerProcessStamp();
+          const retainedRunnerIngressSignIn = readRunnerIngressSignInProgress({
+            signInProgress: record(coordinator.failureDetail).runnerIngressSignIn,
+          });
           const claimed = await tx
             .update(nativeRunFinalizations)
             .set({
@@ -15674,7 +15702,8 @@ async function executePaperclipNativeSessionAttempt(
               controllerProcessStartedAt: controller.processStartedAt,
               controllerGeneration: nextControllerGeneration,
               failureCode: null,
-              failureDetail: null,
+              failureDetail: retainedRunnerIngressSignIn
+                ? { runnerIngressSignIn: retainedRunnerIngressSignIn } : null,
               nextAttemptAt: null,
               updatedAt: leaseNow,
             })
@@ -18910,6 +18939,7 @@ async function executePaperclipNativeSessionAttempt(
       const sanitizedStderrTail = originalMessage.slice(-4_096);
       const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
       const pluginTaskError = readPluginTaskError(error);
+      const runnerIngressSignIn = readRunnerIngressSignInProgress(error);
       // Set inside the transaction only when the write below genuinely
       // transitions the run into "failed". Read after the transaction
       // commits, so a rolled-back write never reports a false failure.
@@ -18940,8 +18970,15 @@ async function executePaperclipNativeSessionAttempt(
         const preResultFailureOwner = and(failureCoordinatorOwner, isNull(nativeRunFinalizations.resultId));
         // Issue → coordinator → run. Lock only our pre-result coordinator;
         // a current accepted-result owner is diagnosed separately with NOWAIT.
-        const [failureCoordinator] = await tx.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
+        const [failureCoordinator] = await tx.select({
+          phase: nativeRunFinalizations.phase,
+          failureDetail: nativeRunFinalizations.failureDetail,
+        }).from(nativeRunFinalizations)
           .where(preResultFailureOwner).for("update");
+        const priorRunnerIngressSignIn = readRunnerIngressSignInProgress({
+          signInProgress: record(failureCoordinator?.failureDetail).runnerIngressSignIn,
+        });
+        const failureRunnerIngressSignIn = runnerIngressSignIn ?? priorRunnerIngressSignIn;
         const rejectStaleFailureOwner = (): never => {
           // The remote Runner stays with the next owner; end as a hand-over.
           if (input.runnerExecutionTarget?.kind === "remote") {
@@ -18995,6 +19032,23 @@ async function executePaperclipNativeSessionAttempt(
         const capExit = exitedRun && beforeCapTurn(exitedRun);
         const phase = capExit ? "terminal_failure" : plannedPhase;
         const nextAttemptAt = capExit ? null : plannedRetryAt;
+        const failureHistoryEntry = {
+          at: now.toISOString(),
+          disposition: phase,
+          reason: sourceFailureCode,
+          controllerBootId: controller.bootId,
+          controllerGeneration:
+            input.restartRecovery?.controllerGeneration ?? null,
+          providerAttempt: attempt,
+          stderrTail: sanitizedStderrTail,
+          providerSessionEstablished:
+            recoveryEvidence.providerSessionEstablished,
+          checkpointExists: recoveryEvidence.checkpointExists,
+          ...(startupFailureSignature ? { startupFailureSignature } : {}),
+          ...(runnerIngressSignIn ? { runnerIngressSignIn } : {}),
+        };
+        const stripRunnerIngressSignIn = runnerIngressSignIn
+          ? sql` - 'runnerIngressSignIn'` : sql``;
         const recoveryProjection = nativeSessionRecoveryProjection({
           phase, failureCode, recoveryMode: recoveryEvidence.recoveryMode,
           agentId: input.execution.binding.agentId, sessionKeptOnContinuation: crashSession !== null,
@@ -19025,10 +19079,11 @@ async function executePaperclipNativeSessionAttempt(
               costAccountingPending: true,
             } : {}),
             error: message,
-            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError')
+            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError'${stripRunnerIngressSignIn})
               || ${JSON.stringify({
                 ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
                 ...(pluginTaskError ? { pluginTaskError } : {}),
+                ...(runnerIngressSignIn ? { runnerIngressSignIn } : {}),
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
@@ -19107,6 +19162,7 @@ async function executePaperclipNativeSessionAttempt(
               ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
               ...(pluginTaskError ? { pluginTaskError } : {}),
               ...(error instanceof NativeRunnerIngressAcquisitionError ? { runnerIngressFailure: error.failure } : {}),
+              ...(failureRunnerIngressSignIn ? { runnerIngressSignIn: failureRunnerIngressSignIn } : {}),
               originalFailureCode:
                 error instanceof NativeProviderTerminalFailure
                   ? error.providerCode
@@ -19201,38 +19257,12 @@ async function executePaperclipNativeSessionAttempt(
               select coalesce(jsonb_agg(item order by ordinal), '[]'::jsonb)
               from jsonb_array_elements(
                 coalesce(${nativeRunFinalizations.recoveryHistory}, '[]'::jsonb)
-                || jsonb_build_array(${JSON.stringify({
-                  at: now.toISOString(),
-                  disposition: phase,
-                  reason: sourceFailureCode,
-                  controllerBootId: controller.bootId,
-                  controllerGeneration:
-                    input.restartRecovery?.controllerGeneration ?? null,
-                  providerAttempt: attempt,
-                  stderrTail: sanitizedStderrTail,
-                  providerSessionEstablished:
-                    recoveryEvidence.providerSessionEstablished,
-                  checkpointExists: recoveryEvidence.checkpointExists,
-                  ...(startupFailureSignature ? { startupFailureSignature } : {}),
-                })}::jsonb)
+                || jsonb_build_array(${JSON.stringify(failureHistoryEntry)}::jsonb)
               ) with ordinality as history(item, ordinal)
               where ordinal > greatest(
                 jsonb_array_length(
                   coalesce(${nativeRunFinalizations.recoveryHistory}, '[]'::jsonb)
-                  || jsonb_build_array(${JSON.stringify({
-                    at: now.toISOString(),
-                    disposition: phase,
-                    reason: sourceFailureCode,
-                    controllerBootId: controller.bootId,
-                    controllerGeneration:
-                      input.restartRecovery?.controllerGeneration ?? null,
-                    providerAttempt: attempt,
-                    stderrTail: sanitizedStderrTail,
-                    providerSessionEstablished:
-                      recoveryEvidence.providerSessionEstablished,
-                    checkpointExists: recoveryEvidence.checkpointExists,
-                    ...(startupFailureSignature ? { startupFailureSignature } : {}),
-                  })}::jsonb)
+                  || jsonb_build_array(${JSON.stringify(failureHistoryEntry)}::jsonb)
                 ) - 20,
                 0
               )
