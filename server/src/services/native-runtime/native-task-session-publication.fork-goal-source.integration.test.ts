@@ -159,6 +159,32 @@ describe("fresh native comment turn after a previous goal source", () => {
     expect(await offered()).toBe("next-provider-session");
   });
 
+  // A stub whose last goal is complete (an earlier conversation's, left after a model change started a fresh one)
+  // advances like an empty one, and keeps that goal on view.
+  it.each([["blocked", "turn.completed"], ["blocked", "turn.failed"], ["todo", "turn.completed"]] as const)(
+    "offers the next wake a %s comment turn (%s) over a stub whose goal is complete", async (status, end) => {
+      const { issueId, identity, session, offered, open, runner } = await seed(status);
+      const completedGoal = { objective: "Earlier goal", status: "complete", tokenBudget: null, tokensUsed: 10, elapsedSeconds: 5,
+        iterations: 1, lastReason: null, createdAt: null, updatedAt: null, completedAt: new Date(Date.now() - 60_000).toISOString(),
+        workingNow: false };
+      await db.update(agentTaskSessions).set({ goalJson: completedGoal }).where(eq(agentTaskSessions.taskKey, issueId));
+      const { runId, sessionId } = identity;
+      const terminal = end === "turn.failed"
+        ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed" as const, runTerminalState: "failed" as const }
+        : CONTROL_PLANE_CONFORMANCE_TERMINAL;
+      const { port, append } = await open();
+      await append(1, "turn.started", {});
+      await append(2, end, { status: end === "turn.failed" ? "failed" : "completed" });
+      await port.completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT, terminal, turnId: "turn" });
+      await port.checkpointSession({ backendKind: "mock", identity, sessionId, providerSessionId: "next-provider-session",
+        activeTurnId: null, pendingRuntimeRequests: [], goal: null, semanticResult: CONTROL_PLANE_CONFORMANCE_RESULT, terminal });
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run!.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published" });
+      expect(await session()).toMatchObject({ goalSourceId: `${runner}:${runId}`, lastRunId: runId, sessionParamsJson: { sessionId },
+        goalJson: expect.objectContaining({ objective: "Earlier goal", status: "complete" }) });
+      expect(await offered()).toBe("next-provider-session");
+    });
+
   it.each(["stale runner", "reassigned", "finished", "unlocked", "prior running", "saved goal", "goal update",
     "awaiting provider", "capability change", "done"].flatMap(kind => (["turn.completed", "turn.failed"] as const).map(end => [kind, end] as const)))(
     "does not advance the source for %s (%s)", async (kind, end) => {
@@ -173,7 +199,8 @@ describe("fresh native comment turn after a previous goal source", () => {
       if (kind === "finished") await db.update(heartbeatRuns).set({ status: "succeeded" }).where(run);
       if (kind === "unlocked") await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
       if (kind === "prior running") await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, priorRunId));
-      if (kind === "saved goal") await db.update(agentTaskSessions).set({ goalJson: { objective: "Kept", status: "complete" } })
+      // A goal still in progress (a complete one advances: see above).
+      if (kind === "saved goal") await db.update(agentTaskSessions).set({ goalJson: { objective: "Kept", status: "active" } })
         .where(eq(agentTaskSessions.taskKey, issueId));
       const before = await session();
       if (kind === "goal update") await project("session.goal.updated", 1, { goal: { objective: "New", status: "active" } });
