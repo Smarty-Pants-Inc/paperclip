@@ -139,7 +139,7 @@ describeDatabase("agent runtime synchronization hooks", () => {
     const [otherRun] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", runtimeMode: "native",
       nativeIssueId: otherIssue.id, resultJson: { retained: "other receipt" } }).returning();
     const change = async (tx: Db) => {
-      await issueService(db).update(f.run.nativeIssueId!, { assigneeAdapterOverrides: { adapterConfig: { model: "paperclip/gpt-6.2-sol" } } }, tx);
+      await issueService(db).update(f.run.nativeIssueId!, { assigneeAdapterOverrides: { adapterConfig: { model: "paperclip/gpt-5" } } }, tx);
       await requestHeldNativeConfigurationEnd(tx, { companyId, agentId, issueId: f.run.nativeIssueId! });
     };
     await expect(db.transaction(async tx => { await change(tx as unknown as Db); throw new Error("rollback chip change"); }))
