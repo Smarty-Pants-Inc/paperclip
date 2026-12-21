@@ -129,6 +129,52 @@ function sameSteeringSlot(comment: RunSavedComment, final: RunFinalOccurrence): 
     || comment.steeringSlot === final.steeringSlot;
 }
 
+type WholeLineSpan = { start: number; end: number };
+
+/**
+ * Allocates ONE whole-line span per final in a combined comment, leaving room
+ * for the others. A final whose text repeats on several lines may occupy only
+ * one of those spans, so another final can still use the remaining lines.
+ */
+function allocateWholeLineSpans(
+  candidates: readonly { key: string; required: boolean; spans: readonly WholeLineSpan[] }[],
+): Map<string, WholeLineSpan> {
+  const ordered = [...candidates].sort((a, b) =>
+    a.spans.length - b.spans.length || Number(b.required) - Number(a.required));
+  const requiredWeight = ordered.length + 1;
+  let best = new Map<string, WholeLineSpan>();
+  let bestScore = -1;
+  let visited = 0;
+  const visit = (index: number, taken: WholeLineSpan[], assigned: Map<string, WholeLineSpan>) => {
+    if (visited++ > 10_000) return;
+    if (index === ordered.length) {
+      let required = 0;
+      let open = 0;
+      for (const [key] of assigned) {
+        if (ordered.find(candidate => candidate.key === key)?.required) required += 1;
+        else open += 1;
+      }
+      const score = required * requiredWeight + open;
+      if (score > bestScore) {
+        bestScore = score;
+        best = new Map(assigned);
+      }
+      return;
+    }
+    const candidate = ordered[index]!;
+    for (const span of candidate.spans) {
+      if (taken.some(other => spansOverlap(span, other))) continue;
+      assigned.set(candidate.key, span);
+      visit(index + 1, [...taken, span], assigned);
+      assigned.delete(candidate.key);
+    }
+    // Leave this final unassigned if no span remains; another allocation may fit it.
+    visit(index + 1, taken, assigned);
+  };
+  visit(0, [], new Map());
+  return best;
+}
+
 /**
  * Pairs the comments and finals of ONE run, each at most once. A comment's
  * recorded identity is used first (a source event before a native item id);
@@ -193,28 +239,29 @@ export function matchRunAnswers(
     const scope = lineHeld.length > 1 ? "span" : "whole";
     // A comment already owns its recorded finals. It may only own another final
     // by text when that final occupies a separate whole-line span, not a line
-    // inside a final it already carries.
-    const occupied: Array<{ start: number; end: number }> = [];
+    // inside a final it already carries. Allocate one span per final so repeated
+    // lines leave room for each answer that shares them.
+    const candidates: { key: string; required: boolean; spans: readonly WholeLineSpan[] }[] = [];
     for (const key of ownedByComment.get(comment.id) ?? []) {
       const owned = finals.find(final => final.key === key);
       if (!owned) continue;
       const form = savedFormText(owned.text, companyPrefix);
       if (!holdsWholeLines(comment.body, form, companyPrefix, "span")) continue;
       const spans = wholeLineSpans(comment.body, form);
-      if (spans.length === 1) occupied.push(spans[0]!);
-      else if (spans.length > 1) occupied.push(...spans);
+      if (spans.length) candidates.push({ key: owned.key, required: true, spans });
     }
-    const held: RunFinalOccurrence[] = [];
+    const eligible: RunFinalOccurrence[] = [];
     for (const final of finals) {
       if (!open(final) || !sameSteeringSlot(comment, final)) continue;
       const form = savedFormText(final.text, companyPrefix);
       if (!holdsWholeLines(comment.body, form, companyPrefix, scope)) continue;
-      const span = wholeLineSpans(comment.body, form).find(candidate =>
-        !occupied.some(taken => spansOverlap(candidate, taken)));
-      if (!span) continue;
-      occupied.push(span);
-      held.push(final);
+      const spans = wholeLineSpans(comment.body, form);
+      if (!spans.length) continue;
+      eligible.push(final);
+      candidates.push({ key: final.key, required: false, spans });
     }
+    const assigned = allocateWholeLineSpans(candidates);
+    const held = eligible.filter(final => assigned.has(final.key));
     if (held.length) heldByComment.set(comment.id, held.map(final => final.key));
   }
   for (const final of finals) {
