@@ -22,7 +22,9 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const MAX_CONTROL_PLANE_STATE_BYTES = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
 const MAX_PI_SESSION_BYTES = 64 * 1024 * 1024;
+const MAX_PI_IDENTITY_BYTES = 64 * 1024;
 const PI_HEADER_SCAN_BYTES = 65_536;
+const PI_HISTORY_LAYOUT = "pi_history_v1";
 const PI_HEADER_ID_PATTERN = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const FAILOVER_BACKUP_SLOTS = ["current", "previous", "warm"] as const;
 const NON_PI_PROVIDER_HOMES = ["codex-home", "opencode", "acpx", "cursor-cloud"] as const;
@@ -43,6 +45,11 @@ export type NativeHarnessCustodyProofLocalPiFile = {
   headerId: string;
 };
 
+export type NativeHarnessCustodyProofHistorySeal = {
+  sealedEnd: number | string;
+  sha256: string;
+};
+
 export type NativeHarnessCustodyProofInput = {
   companyId: string;
   scopeDigest: string;
@@ -51,8 +58,18 @@ export type NativeHarnessCustodyProofInput = {
   manifestSha256: string;
   identity: NativeHarnessLocalCacheIdentity;
   manifest: Record<string, unknown>;
-  localPiFile: NativeHarnessCustodyProofLocalPiFile;
-};
+} & (
+  | {
+    layout?: "stock";
+    localPiFile: NativeHarnessCustodyProofLocalPiFile;
+  }
+  | {
+    layout: typeof PI_HISTORY_LAYOUT;
+    sessionId: string;
+    historySeal: NativeHarnessCustodyProofHistorySeal | null;
+    localPiFile?: undefined;
+  }
+);
 
 /**
  * The storage owner defines the real custody check: every trace byte in this local copy
@@ -239,6 +256,117 @@ async function readLocalPiFile(
   } catch {
     return null;
   }
+}
+
+type LocalPiSlot =
+  | { layout: "stock"; localPiFile: NativeHarnessCustodyProofLocalPiFile }
+  | {
+    layout: typeof PI_HISTORY_LAYOUT;
+    sessionId: string;
+    historySeal: NativeHarnessCustodyProofHistorySeal | null;
+  };
+
+type LocalPiIdentityRead =
+  | { kind: "absent" }
+  | { kind: "stock" }
+  | { kind: "invalid" }
+  | {
+    kind: typeof PI_HISTORY_LAYOUT;
+    sessionId: string;
+    historySeal: NativeHarnessCustodyProofHistorySeal | null;
+  };
+
+function parsePiHistorySeal(value: unknown): { ok: true; seal: NativeHarnessCustodyProofHistorySeal | null } | { ok: false } {
+  if (value === undefined || value === null) return { ok: true, seal: null };
+  if (typeof value !== "object" || Array.isArray(value)) return { ok: false };
+  const fields = value as Record<string, unknown>;
+  const { sealedEnd, sha256 } = fields;
+  const sealedEndValid = (typeof sealedEnd === "number" && Number.isFinite(sealedEnd))
+    || (typeof sealedEnd === "string" && sealedEnd.length > 0 && sealedEnd.length <= 256);
+  const sha256Valid = typeof sha256 === "string"
+    && (/^[a-f0-9]{64}$/.test(sha256) || /^sha256:[a-f0-9]{64}$/.test(sha256));
+  if (!sealedEndValid || !sha256Valid) return { ok: false };
+  return { ok: true, seal: { sealedEnd: sealedEnd as number | string, sha256 } };
+}
+
+async function readLocalPiIdentity(currentRoot: string, normalizedSessionId: string): Promise<LocalPiIdentityRead> {
+  try {
+    const relative = join("runner", "pi-sessions",
+      createHash("sha256").update(normalizedSessionId).digest("hex"), "identity.json");
+    const path = resolve(currentRoot, relative);
+    const realRoot = await realpath(currentRoot);
+    let stat;
+    try {
+      stat = await lstat(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { kind: "absent" };
+      return { kind: "invalid" };
+    }
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 || stat.size > MAX_PI_IDENTITY_BYTES) {
+      return { kind: "invalid" };
+    }
+    if (await realpath(path) !== resolve(realRoot, relative)) return { kind: "invalid" };
+    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const bytes = await handle.readFile();
+      const after = await handle.stat();
+      if (bytes.byteLength !== stat.size || after.size !== stat.size || bytes.byteLength > MAX_PI_IDENTITY_BYTES) {
+        return { kind: "invalid" };
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+      } catch {
+        return { kind: "invalid" };
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { kind: "invalid" };
+      const fields = parsed as Record<string, unknown>;
+      if (fields.layout === undefined || fields.layout === "stock") return { kind: "stock" };
+      if (fields.layout !== PI_HISTORY_LAYOUT) return { kind: "invalid" };
+      const sessionId = fields.sessionId ?? fields.normalizedSessionId ?? fields.providerSessionId;
+      if (typeof sessionId !== "string" || !sessionId || sessionId.length > 256) return { kind: "invalid" };
+      const seal = parsePiHistorySeal(fields.historySeal);
+      if (!seal.ok) return { kind: "invalid" };
+      return { kind: PI_HISTORY_LAYOUT, sessionId, historySeal: seal.seal };
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return { kind: "invalid" };
+  }
+}
+
+async function readLocalPiSlot(currentRoot: string, normalizedSessionId: string): Promise<LocalPiSlot | null> {
+  const identity = await readLocalPiIdentity(currentRoot, normalizedSessionId);
+  if (identity.kind === "invalid") return null;
+  if (identity.kind === PI_HISTORY_LAYOUT) {
+    return { layout: PI_HISTORY_LAYOUT, sessionId: identity.sessionId, historySeal: identity.historySeal };
+  }
+  const localPiFile = await readLocalPiFile(currentRoot, normalizedSessionId);
+  if (!localPiFile) return null;
+  return { layout: "stock", localPiFile };
+}
+
+function sameHistorySeal(
+  left: NativeHarnessCustodyProofHistorySeal | null,
+  right: NativeHarnessCustodyProofHistorySeal | null,
+): boolean {
+  if (left === null || right === null) return left === right;
+  return left.sealedEnd === right.sealedEnd && left.sha256 === right.sha256;
+}
+
+function sameLocalPiSlot(left: LocalPiSlot, right: LocalPiSlot): boolean {
+  if (left.layout !== right.layout) return false;
+  if (left.layout === "stock" && right.layout === "stock") {
+    return left.localPiFile.path === right.localPiFile.path
+      && left.localPiFile.bytes === right.localPiFile.bytes
+      && left.localPiFile.sha256 === right.localPiFile.sha256
+      && left.localPiFile.headerId === right.localPiFile.headerId;
+  }
+  if (left.layout === PI_HISTORY_LAYOUT && right.layout === PI_HISTORY_LAYOUT) {
+    return left.sessionId === right.sessionId && sameHistorySeal(left.historySeal, right.historySeal);
+  }
+  return false;
 }
 
 type FailoverSlot = { slot: typeof FAILOVER_BACKUP_SLOTS[number]; path: string; bytes: number };
@@ -486,8 +614,8 @@ export async function evictNativeHarnessLocalCache(
         Date.parse(String(localCurrent.manifest.completedAt)));
       if (!redundant.ok) return result(scopeDigest, root, redundant.reason);
     }
-    const localPiFile = await readLocalPiFile(currentRoot, local.identity.normalizedSessionId);
-    if (!localPiFile) return result(scopeDigest, root, "local_pi_file_invalid");
+    const localPiSlot = await readLocalPiSlot(currentRoot, local.identity.normalizedSessionId);
+    if (!localPiSlot) return result(scopeDigest, root, "local_pi_file_invalid");
 
     let verified = false;
     try {
@@ -507,21 +635,43 @@ export async function evictNativeHarnessLocalCache(
 
     const proof = input.custodyProof ?? refuseNativeHarnessCustodyProof;
     let sealed = false;
-    try {
-      sealed = await proof({
-        companyId,
-        scopeDigest,
-        root,
-        remoteBackupId: row.id,
-        manifestSha256: row.manifestSha256,
-        identity: local.identity,
-        manifest: localCurrent.manifest,
-        localPiFile,
-      }) === true;
-    } catch {
-      sealed = false;
+    if (localPiSlot.layout === PI_HISTORY_LAYOUT) {
+      try {
+        sealed = await proof({
+          companyId,
+          scopeDigest,
+          root,
+          remoteBackupId: row.id,
+          manifestSha256: row.manifestSha256,
+          identity: local.identity,
+          manifest: localCurrent.manifest,
+          layout: PI_HISTORY_LAYOUT,
+          sessionId: localPiSlot.sessionId,
+          historySeal: localPiSlot.historySeal,
+        }) === true;
+      } catch {
+        sealed = false;
+      }
+      if (localPiSlot.historySeal === null || !sealed) {
+        return result(scopeDigest, root, "pi_history_seal_required");
+      }
+    } else {
+      try {
+        sealed = await proof({
+          companyId,
+          scopeDigest,
+          root,
+          remoteBackupId: row.id,
+          manifestSha256: row.manifestSha256,
+          identity: local.identity,
+          manifest: localCurrent.manifest,
+          localPiFile: localPiSlot.localPiFile,
+        }) === true;
+      } catch {
+        sealed = false;
+      }
+      if (!sealed) return result(scopeDigest, root, "custody_not_sealed");
     }
-    if (!sealed) return result(scopeDigest, root, "custody_not_sealed");
 
     input.signal?.throwIfAborted();
     // Recheck owner, manifest, leases and the row under the same exclusive fence
@@ -543,12 +693,8 @@ export async function evictNativeHarnessLocalCache(
     if (!recheckedManifest || recheckedManifest.sha256 !== row.manifestSha256) {
       return result(scopeDigest, root, "local_manifest_changed");
     }
-    const recheckedLocalPiFile = await readLocalPiFile(currentRoot, local.identity.normalizedSessionId);
-    if (!recheckedLocalPiFile
-      || recheckedLocalPiFile.path !== localPiFile.path
-      || recheckedLocalPiFile.bytes !== localPiFile.bytes
-      || recheckedLocalPiFile.sha256 !== localPiFile.sha256
-      || recheckedLocalPiFile.headerId !== localPiFile.headerId) {
+    const recheckedLocalPiSlot = await readLocalPiSlot(currentRoot, local.identity.normalizedSessionId);
+    if (!recheckedLocalPiSlot || !sameLocalPiSlot(localPiSlot, recheckedLocalPiSlot)) {
       return result(scopeDigest, root, "local_pi_file_changed");
     }
     const recheckedWarm = await lstat(join(root, "failover-backups", "warm")).catch(missingPath);

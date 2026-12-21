@@ -349,7 +349,7 @@ describeEmbeddedPostgres("native harness local cache eviction", () => {
     const historySeal = { sealedEnd: 2, sha256: createHash("sha256").update("sealed history").digest("hex") };
     const f = await fixture({ layout: "pi_history_v1", historySeal });
     const result = await expectKept(f, null);
-    expect(result.reason).toBe("custody_not_sealed");
+    expect(result.reason).toBe("pi_history_seal_required");
   });
 
   it("refuses with the custody proof stub while history is unsealed", async () => {
