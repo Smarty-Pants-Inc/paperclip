@@ -4,7 +4,11 @@
 // agents, W a worker that runs for P, X an agent that raises cards. Each step's pass line is the route's answer and what
 // it wrote. Every card is set up in a state a real path reaches: X's plain confirmations each on their own task (one agent's
 // confirmations on one task replace each other), and the human-only question as the runner's question bridge writes it.
+// A connected app's question (A27) is made by the tool gateway's own routes from a real app: a small MCP server on this
+// box, connected by P through the connection routes.
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
@@ -21,16 +25,23 @@ import {
   issues,
   issueThreadInteractions,
   principalPermissionGrants,
+  projects,
   runIdentityContexts,
+  toolMcpElicitations,
   userCompanyPreferences,
+  userDecisionBehaviorEvents,
   userInboxAgentPolicies,
 } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { attentionRoutes } from "../routes/attention.js";
+import { instanceSettingsRoutes } from "../routes/instance-settings.js";
 import { issueRoutes } from "../routes/issues.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
+import { toolAccessRoutes } from "../routes/tool-access.js";
+import { toolGatewayRoutes } from "../routes/tool-gateway.js";
+import { createToolGatewayService } from "../services/tool-gateway.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("a person's own primary agent answers that person's cards and approvals (fork)", () => {
@@ -94,8 +105,15 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   }
   type World = Awaited<ReturnType<typeof world>>;
 
+  // The tool gateway and the connection routes as the server mounts them on a private, local-trusted instance (so the
+  // gateway may reach an app on this box); one gateway for the suite, as one server has one.
+  const gatewayOptions = { deploymentMode: "local_trusted" as const, deploymentExposure: "private" as const };
+  let gateway: ReturnType<typeof createToolGatewayService> | null = null;
+  const gatewayFor = (db: typeof ctx.db) => (gateway ??= createToolGatewayService(db,
+    { ...gatewayOptions, toolActionSigningSecret: `row25-gateway-${randomUUID()}` }));
   const mounts = [primaryConversationWriteGate, issueRoutes, approvalRoutes, attentionRoutes, primaryAgentListingRoutes,
-    agentRoutes] as never[];
+    agentRoutes, (db: typeof ctx.db) => instanceSettingsRoutes(db), (db: typeof ctx.db) => toolAccessRoutes(db, gatewayOptions),
+    (db: typeof ctx.db) => toolGatewayRoutes(db, gatewayFor(db))] as never[];
   const app = (actor: unknown) => routeApp(ctx.db, actor as never, ...(mounts as Parameters<typeof routeApp>[2][]));
 
   /**
@@ -107,6 +125,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     initiating?: Partial<typeof agentWakeupRequests.$inferInsert> | null;
     joined?: Array<Partial<typeof agentWakeupRequests.$inferInsert>>;
     context?: Record<string, unknown>;
+    /** The person's role in the company, as the run's credential carries it (their membership row says the same). */
+    role?: string;
   } = {}) {
     const runId = randomUUID();
     const [comment] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: chatId,
@@ -135,7 +155,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         reason: "issue_commented", status: "coalesced", runId, ...joined });
     }
     const actor = { type: "agent", source: "agent_jwt", companyId: w.companyId, agentId, runId, onBehalfOfUserId: who,
-      onBehalfOfMemberships: [{ companyId: w.companyId, membershipRole: who === w.P ? "owner" : "member", status: "active" }] };
+      onBehalfOfMemberships: [{ companyId: w.companyId, membershipRole: start.role ?? (who === w.P ? "owner" : "member"),
+        status: "active" }] };
     return { runId, commentId: comment!.id, actor, http: app(actor) };
   }
 
@@ -174,6 +195,19 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   const wakesOf = (agentId: string) => ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
   const inboxGrants = async (w: World) => ctx.db.execute(sql`select principal_id, scope from principal_permission_grants
     where company_id = ${w.companyId} and permission_key = 'inbox:read' order by principal_id`) as unknown as Promise<Array<Record<string, unknown>>>;
+  /** The Inbox's decider-behaviour rows of this company (written only while the instance's decision prioritization is on). */
+  const behaviourRows = (w: World) => ctx.db.select({ userId: userDecisionBehaviorEvents.userId,
+    sourceId: userDecisionBehaviorEvents.sourceId, action: userDecisionBehaviorEvents.action })
+    .from(userDecisionBehaviorEvents).where(eq(userDecisionBehaviorEvents.companyId, w.companyId));
+  /** An instance admin turns the Inbox's decision prioritization on or off, through the instance settings route. */
+  const decisionPrioritization = async (w: World, enabled: boolean) => {
+    const res = await request(app({ ...w.asP, isInstanceAdmin: true })).patch("/api/instance/settings/experimental")
+      .send({ enableDecisionPrioritization: enabled });
+    expect(res.status, res.text).toBe(200);
+  };
+  /** The run of a wake, as the queue left it. */
+  const runOf = async (runId: string | null) => runId ? (await ctx.db.select({ status: heartbeatRuns.status,
+    errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0] ?? null : null;
 
   it("A0, A1: with P's switch on, SP answers P's human-only bridge question from P's own message, recorded as SP for P", async () => {
     const w = await world();
@@ -207,9 +241,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       handledForUserId: w.P, receipt: { outcome: "answered", actorUserId: null, actorAgentId: w.SP, sourceId: question!.id } });
     // Continuation none: no continuation wake. The answer wakes the task's assignee X once, as any agent's answer on
     // a task does (issues route: source automation, reason issue_commented, mutation interaction), requested by SP.
+    // Ruling 95: the wake names SP, for P.
     expect((await wakesOf(w.X)).map(row => ({ source: row.source, reason: row.reason, actorType: row.requestedByActorType,
-      actorId: row.requestedByActorId, interactionId: (row.payload as Record<string, unknown>).interactionId }))).toEqual([
-      { source: "automation", reason: "issue_commented", actorType: "agent", actorId: w.SP, interactionId: question!.id }]);
+      actorId: row.requestedByActorId, interactionId: (row.payload as Record<string, unknown>).interactionId,
+      answeredForUserId: (row.payload as Record<string, unknown>).answeredForUserId }))).toEqual([
+      { source: "automation", reason: "issue_commented", actorType: "agent", actorId: w.SP, interactionId: question!.id,
+        answeredForUserId: w.P }]);
   }, 60_000);
 
   it("A1v: item verdicts record each item's author: P's item as P, SP's item as SP for P; a quality-review item stays", async () => {
@@ -237,12 +274,97 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(resultItems.find(item => item.id === "pricing")!.resolvedByUserId).toBeUndefined();
   }, 60_000);
 
+  /** The task's own row, as the routes left it. */
+  const taskRow = async (issueId: string) => (await ctx.db.select({ status: issues.status, workMode: issues.workMode,
+    assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId }).from(issues).where(eq(issues.id, issueId)))[0]!;
+  /** The record of the task update an accept made (the route's `issue.updated` row with source request_confirmation_accept). */
+  const acceptTaskUpdates = async (w: World, issueId: string) => (await activityFor(w, "issue.updated"))
+    .filter(row => row.entityId === issueId && (row.details as Record<string, unknown>).source === "request_confirmation_accept");
+
+  it("A1t: SP's accept makes the task updates P's accept makes (the task returns to its asker; a plan starts), each naming SP, for P", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    // Return (the third branch): X's confirmation on a task assigned to P goes back to X when P accepts; so when SP does.
+    const pTask = await task(w, { assigneeAgentId: null, assigneeUserId: w.P });
+    const toReturn = await card(w, { issueId: pTask });
+    const returned = await runFrom(w, w.SP, w.P, w.pChat);
+    const res = await acceptCard(returned.http, toReturn);
+    expect(res.status, res.text).toBe(200);
+    expect(await taskRow(pTask)).toMatchObject({ status: "todo", assigneeAgentId: w.X, assigneeUserId: null });
+    const [returnRecord] = await acceptTaskUpdates(w, pTask);
+    expect(returnRecord).toMatchObject({ actorType: "agent", actorId: w.SP, agentId: w.SP, runId: returned.runId });
+    expect(returnRecord!.details).toMatchObject({ status: "todo", assigneeAgentId: w.X, assigneeUserId: null,
+      interactionId: toReturn.id, answeredForUserId: w.P, originCommentId: returned.commentId });
+    // The continuation: X is woken for its returned task, by SP, for P.
+    expect((await wakesOf(w.X)).filter(row => (row.payload as Record<string, unknown>).interactionId === toReturn.id)
+      .map(row => [row.reason, row.requestedByActorType, row.requestedByActorId, (row.payload as Record<string, unknown>).answeredForUserId]))
+      .toEqual([["issue_commented", "agent", w.SP, w.P]]);
+
+    // Start (the fourth branch): X's plan confirmation on a planning task; P wrote the plan, signed in.
+    const planTask = await task(w, { workMode: "planning" });
+    const plan = await request(app(w.asP)).put(`/api/issues/${planTask}/documents/plan`)
+      .send({ format: "markdown", body: "1. Draft the note.\n2. Send it." });
+    expect(plan.status, plan.text).toBe(201);
+    const planCard = await card(w, { issueId: planTask, title: "Start on the plan?", payload: { ...CONFIRMATION,
+      prompt: "Start on the plan?", target: { type: "issue_document", issueId: planTask, key: "plan",
+        revisionId: plan.body.latestRevisionId } } });
+    const started = await runFrom(w, w.SP, w.P, w.pChat);
+    const startRes = await acceptCard(started.http, planCard);
+    expect(startRes.status, startRes.text).toBe(200);
+    expect(await taskRow(planTask)).toMatchObject({ workMode: "standard", assigneeAgentId: w.X });
+    const [startRecord] = await acceptTaskUpdates(w, planTask);
+    expect(startRecord).toMatchObject({ actorType: "agent", actorId: w.SP, agentId: w.SP, runId: started.runId });
+    expect(startRecord!.details).toMatchObject({ workMode: "standard", interactionId: planCard.id, answeredForUserId: w.P });
+    // The first two branches are not reached by SP: a repository grant's card is governed (A11), and a native
+    // completion review is refused by the acting run's assignment check under the lock (A26).
+  }, 60_000);
+
   it("A2: with P's switch never turned on, SP is refused with delegation_not_enabled and the card stays pending", async () => {
     const w = await world();
     const confirmation = await card(w);
     const res = await acceptCard((await runFrom(w, w.SP, w.P, w.pChat)).http, confirmation);
     expect([res.status, codeOf(res)]).toEqual([403, "delegation_not_enabled"]);
     expect(await status(confirmation.id)).toBe("pending");
+  }, 60_000);
+
+  it("A2c: P's switch is per company: on in A and off in B, P's card in B is refused delegation_not_enabled, and nothing of A is written", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    // Company B, where P is a member too, with P's main agent there (a main agent is always one of its company's own
+    // agents) and P's chat with it. P's switch in B stays off.
+    const b = await seedCompanyWithBoardAccess(ctx.db, "OB");
+    await ctx.db.insert(companyMemberships).values({ companyId: b.companyId, principalType: "user", principalId: w.P,
+      status: "active", membershipRole: "member", updatedAt: new Date() });
+    const spB = await agent(b.companyId, "Pat's agent");
+    const xB = await agent(b.companyId, "Asker");
+    await ctx.db.insert(userCompanyPreferences).values({ companyId: b.companyId, userId: w.P, primaryAgentId: spB,
+      primaryAgentInitialized: true });
+    const pChatB = (await ctx.db.insert(issues).values({ companyId: b.companyId, title: "Pat and Pat's agent",
+      status: "in_progress", assigneeAgentId: spB, conversationAgentId: spB, conversationUserId: w.P,
+      conversationState: "active", createdByUserId: w.P }).returning())[0]!.id;
+    const bTask = (await ctx.db.insert(issues).values({ companyId: b.companyId, title: "Launch step", status: "in_progress",
+      assigneeAgentId: xB, createdByAgentId: xB }).returning())[0]!.id;
+    const [bCard] = await ctx.db.insert(issueThreadInteractions).values({ companyId: b.companyId, issueId: bTask,
+      kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee", createdByAgentId: xB,
+      requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only", resolverPolicyProvenance: "explicit",
+      effectiveResolverPolicySource: "requested", addresseeUserId: w.P, title: "Ship the draft?", payload: CONFIRMATION } as never)
+      .returning();
+    const aPreferenceBefore = await ctx.db.select().from(userCompanyPreferences).where(and(
+      eq(userCompanyPreferences.companyId, w.companyId), eq(userCompanyPreferences.userId, w.P)));
+    const aActivityBefore = (await ctx.db.select({ id: activityLog.id }).from(activityLog)
+      .where(eq(activityLog.companyId, w.companyId))).length;
+    const inB = await runFrom({ ...w, companyId: b.companyId, pChat: pChatB }, spB, w.P, pChatB, { role: "member" });
+    const res = await acceptCard(inB.http, bCard!);
+    expect([res.status, codeOf(res)]).toEqual([403, "delegation_not_enabled"]);
+    expect(await status(bCard!.id)).toBe("pending");
+    expect(await ctx.db.select().from(userCompanyPreferences).where(and(
+      eq(userCompanyPreferences.companyId, w.companyId), eq(userCompanyPreferences.userId, w.P)))).toEqual(aPreferenceBefore);
+    expect((await ctx.db.select({ id: activityLog.id }).from(activityLog)
+      .where(eq(activityLog.companyId, w.companyId))).length).toBe(aActivityBefore);
+    // And the other way: P's card in A is still answered by SP in A.
+    const aCard = await card(w);
+    const inA = await acceptCard((await runFrom(w, w.SP, w.P, w.pChat)).http, aCard);
+    expect(inA.status, inA.text).toBe(200);
   }, 60_000);
 
   it("A3: a card addressed to K is refused to SP as today, and stays pending", async () => {
@@ -360,67 +482,153 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const w = await world();
     await switchFor(w, w.asP, true);
     await ctx.db.update(companies).set({ defaultDecisionOwnerUserId: w.P }).where(eq(companies.id, w.companyId));
-    // Plain: made through the approvals route (its whole effect is the row and the requester's wake), by X.
-    const x = { type: "agent", source: "agent_jwt", companyId: w.companyId, agentId: w.X, runId: w.xRun };
-    const plain = async (title: string) => {
-      const made = await request(app(x)).post(`/api/companies/${w.companyId}/approvals`)
-        .send({ type: "request_board_approval", payload: { title } });
-      expect(made.status, made.text).toBe(201);
-      return made.body as { id: string };
-    };
-    const decide = async (id: string, verb: string, body: Record<string, unknown> = {}) => {
-      const sp = await runFrom(w, w.SP, w.P, w.pChat);
-      return { sp, res: await request(sp.http).post(`/api/approvals/${id}/${verb}`).send(body) };
-    };
-    const requesterWakes = async (reason: string) => (await wakesOf(w.X)).filter(row => row.reason === reason);
+    // The Inbox's decision prioritization on, so that a person's decision writes its behaviour row (ruling 95's check).
+    await decisionPrioritization(w, true);
+    try {
+      // Plain: made through the approvals route (its whole effect is the row and the requester's wake), by X.
+      const x = { type: "agent", source: "agent_jwt", companyId: w.companyId, agentId: w.X, runId: w.xRun };
+      const plain = async (title: string) => {
+        const made = await request(app(x)).post(`/api/companies/${w.companyId}/approvals`)
+          .send({ type: "request_board_approval", payload: { title } });
+        expect(made.status, made.text).toBe(201);
+        return made.body as { id: string };
+      };
+      const decide = async (id: string, verb: string, body: Record<string, unknown> = {}) => {
+        const sp = await runFrom(w, w.SP, w.P, w.pChat);
+        return { sp, res: await request(sp.http).post(`/api/approvals/${id}/${verb}`).send(body) };
+      };
+      const approvalWakes = async (agentId: string) => (await wakesOf(agentId))
+        .filter(row => typeof row.reason === "string" && row.reason.startsWith("approval_"));
 
-    const toApprove = await plain("Approve the launch plan");
-    const approved = await decide(toApprove.id, "approve", { decisionNote: "As Pat said." });
-    expect(approved.res.status, approved.res.text).toBe(200);
-    expect(approved.res.body).toMatchObject({ status: "approved", decidedByUserId: null, decidedByAgentId: w.SP,
-      decidedByRunId: approved.sp.runId, decidedForUserId: w.P });
-    const [decidedRow] = await activityFor(w, "approval.approved");
-    expect(decidedRow).toMatchObject({ actorType: "agent", actorId: w.SP, agentId: w.SP, runId: approved.sp.runId });
-    expect(decidedRow!.details).toMatchObject({ answeredForUserId: w.P, originCommentId: approved.sp.commentId,
-      handledForUserId: w.P, receipt: { outcome: "approved", actorAgentId: w.SP } });
-    // Approve: the requester is woken, by the agent, for P.
-    await expect.poll(async () => (await requesterWakes("approval_approved")).map(row =>
-      [row.requestedByActorType, row.requestedByActorId, (row.payload as Record<string, unknown>).answeredForUserId]),
-    { timeout: 10_000 }).toEqual([["agent", w.SP, w.P]]);
-    const [woke] = await activityFor(w, "approval.requester_wakeup_queued");
-    expect(woke).toMatchObject({ actorType: "agent", actorId: w.SP, details: { answeredForUserId: w.P } });
+      const toApprove = await plain("Approve the launch plan");
+      const approved = await decide(toApprove.id, "approve", { decisionNote: "As Pat said." });
+      expect(approved.res.status, approved.res.text).toBe(200);
+      expect(approved.res.body).toMatchObject({ status: "approved", decidedByUserId: null, decidedByAgentId: w.SP,
+        decidedByRunId: approved.sp.runId, decidedForUserId: w.P });
+      const [decidedRow] = await activityFor(w, "approval.approved");
+      expect(decidedRow).toMatchObject({ actorType: "agent", actorId: w.SP, agentId: w.SP, runId: approved.sp.runId });
+      expect(decidedRow!.details).toMatchObject({ answeredForUserId: w.P, originCommentId: approved.sp.commentId,
+        handledForUserId: w.P, receipt: { outcome: "approved", actorAgentId: w.SP } });
+      // Approve: the requester is woken, by the agent, for P; the wake carries the agent as its interaction origin and is
+      // delivered: the queue claims it and starts its run (the agent-interaction delivery rules admit it).
+      await expect.poll(async () => (await approvalWakes(w.X)).map(row =>
+        [row.reason, row.requestedByActorType, row.requestedByActorId, (row.payload as Record<string, unknown>).answeredForUserId]),
+      { timeout: 10_000 }).toEqual([["approval_approved", "agent", w.SP, w.P]]);
+      const [requesterWake] = await approvalWakes(w.X);
+      expect((requesterWake!.payload as Record<string, unknown>).interactionOrigin).toEqual({ actorType: "agent", actorId: w.SP });
+      await expect.poll(async () => {
+        const [wake] = (await wakesOf(w.X)).filter(row => row.id === requesterWake!.id);
+        const run = await runOf(wake!.runId);
+        return { claimed: Boolean(wake!.runId) && run !== null && run.status !== "queued",
+          refused: wake!.error === "agent_interaction_delivery_denied" || run?.errorCode === "agent_interaction_delivery_denied" };
+      }, { timeout: 15_000 }).toEqual({ claimed: true, refused: false });
+      const [woke] = await activityFor(w, "approval.requester_wakeup_queued");
+      expect(woke).toMatchObject({ actorType: "agent", actorId: w.SP, details: { answeredForUserId: w.P } });
 
-    // Reject: the review-path processing only (no linked task has lost its review path here), no requester wake.
-    const toReject = await plain("Approve the second plan");
-    const rejected = await decide(toReject.id, "reject", { decisionNote: "Not this week." });
-    expect(rejected.res.status, rejected.res.text).toBe(200);
-    expect(rejected.res.body).toMatchObject({ status: "rejected", decidedByAgentId: w.SP, decidedForUserId: w.P, decidedByUserId: null });
-    expect(await activityFor(w, "approval.rejected")).toEqual([expect.objectContaining({ actorType: "agent", actorId: w.SP })]);
-    // Request-revision: no wake.
-    const toRevise = await plain("Approve the third plan");
-    const revised = await decide(toRevise.id, "request-revision", { decisionNote: "Shorter." });
-    expect(revised.res.status, revised.res.text).toBe(200);
-    expect(revised.res.body).toMatchObject({ status: "revision_requested", decidedByAgentId: w.SP, decidedForUserId: w.P,
-      decidedByUserId: null });
-    expect((await wakesOf(w.X)).map(row => row.reason)).toEqual(["approval_approved"]);
+      // Reject: no requester wake of its own. Its review-path processing wakes the same agent X as the assignee of the
+      // linked task whose review path the decision ended.
+      const reviewTask = await task(w, { status: "in_review" });
+      const toReject = await plain("Approve the second plan");
+      await ctx.db.execute(sql`insert into issue_approvals (company_id, issue_id, approval_id) values (${w.companyId}, ${reviewTask}, ${toReject.id})`);
+      const rejected = await decide(toReject.id, "reject", { decisionNote: "Not this week." });
+      expect(rejected.res.status, rejected.res.text).toBe(200);
+      expect(rejected.res.body).toMatchObject({ status: "rejected", decidedByAgentId: w.SP, decidedForUserId: w.P, decidedByUserId: null });
+      expect(await activityFor(w, "approval.rejected")).toEqual([expect.objectContaining({ actorType: "agent", actorId: w.SP })]);
+      // Request-revision: no wake.
+      const toRevise = await plain("Approve the third plan");
+      const revised = await decide(toRevise.id, "request-revision", { decisionNote: "Shorter." });
+      expect(revised.res.status, revised.res.text).toBe(200);
+      expect(revised.res.body).toMatchObject({ status: "revision_requested", decidedByAgentId: w.SP, decidedForUserId: w.P,
+        decidedByUserId: null });
+      // X's approval wakes by cause: one as requester (approve), one as the assignee of the task whose review path the
+      // reject ended; none for the revision. Each names SP, for P.
+      expect((await approvalWakes(w.X)).map(row => {
+        const payload = row.payload as Record<string, unknown>;
+        return [row.reason, payload.approvalId, payload.reviewPathLost === true ? "review_path" : "requester",
+          row.requestedByActorType, row.requestedByActorId, payload.answeredForUserId];
+      })).toEqual([
+        ["approval_approved", toApprove.id, "requester", "agent", w.SP, w.P],
+        ["approval_rejected", toReject.id, "review_path", "agent", w.SP, w.P],
+      ]);
 
-    const approval = async (values: Record<string, unknown>) => (await ctx.db.insert(approvals).values({
-      companyId: w.companyId, type: "request_board_approval", requestedByAgentId: w.X,
-      payload: { title: "Approve the launch plan" }, ...values } as never).returning())[0]! as { id: string };
-    // K is the person of K's approval: its linked task is assigned to K.
-    const kTask = await task(w, { assigneeUserId: w.K, assigneeAgentId: null });
-    const forK = await approval({});
-    await ctx.db.execute(sql`insert into issue_approvals (company_id, issue_id, approval_id) values (${w.companyId}, ${kTask}, ${forK.id})`);
-    const toK = (await decide(forK.id, "approve")).res;
-    expect([toK.status, codeOf(toK)]).toEqual([403, "board_access_required"]);
-    const own = (await decide((await approval({ requestedByAgentId: w.SP })).id, "approve")).res;
-    expect([own.status, codeOf(own)]).toEqual([403, "approval_requester_excluded"]);
-    const review = (await decide((await approval({ payload: { title: "Review", kind: "record_requirement_review" } })).id, "approve")).res;
-    expect([review.status, codeOf(review)]).toEqual([403, "board_access_required"]);
-    const budget = (await decide((await approval({ type: "budget_override_required", payload: { title: "Budget" } })).id, "approve")).res;
-    expect([budget.status, codeOf(budget)]).toEqual([403, "board_access_required"]);
-    const gateway = (await decide((await approval({ payload: { title: "Send email", source: "tool_gateway" } })).id, "approve")).res;
-    expect([gateway.status, codeOf(gateway)]).toEqual([403, "board_access_required"]);
+      // The refused case: a requester that takes no work from other agents. The approve wake named for SP is refused by
+      // the delivery rules; the refusal stands on the agent's wake, and no person's wake is made in its place.
+      const closed = await agent(w.companyId, "Closed asker", { interactions: { canReceiveAssignmentsFromAgents: false } });
+      const [fromClosed] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval",
+        requestedByAgentId: closed, payload: { title: "Approve the closed plan" } }).returning();
+      const closedDecision = await decide(fromClosed!.id, "approve");
+      expect(closedDecision.res.status, closedDecision.res.text).toBe(200);
+      await expect.poll(async () => (await wakesOf(closed)).map(row => [row.reason, row.status, row.error,
+        row.requestedByActorType, row.requestedByActorId]), { timeout: 15_000 })
+        .toEqual([["approval_approved", "skipped", "agent_interaction_delivery_denied", "agent", w.SP]]);
+      const [refusedWake] = await wakesOf(closed);
+      expect((refusedWake!.payload as Record<string, unknown>).interactionPermissionDenials).toMatchObject({
+        assignment: { code: "agent_interaction_denied", permission: "canReceiveAssignmentsFromAgents", actorAgentId: w.SP } });
+
+      // No decider-behaviour row names P for SP's decisions (ruling 95). P's own decision writes one (the control).
+      const byP = await plain("Approve the fourth plan");
+      const pDecision = await request(app(w.asP)).post(`/api/approvals/${byP.id}/approve`).send({});
+      expect(pDecision.status, pDecision.text).toBe(200);
+      await expect.poll(async () => (await behaviourRows(w)).filter(row => row.sourceId === byP.id), { timeout: 10_000 })
+        .toEqual([{ userId: w.P, sourceId: byP.id, action: "resolved" }]);
+      const agentDecided = new Set([toApprove.id, toReject.id, toRevise.id, fromClosed!.id]);
+      expect((await behaviourRows(w)).filter(row => agentDecided.has(row.sourceId))).toEqual([]);
+
+      const approval = async (values: Record<string, unknown>) => (await ctx.db.insert(approvals).values({
+        companyId: w.companyId, type: "request_board_approval", requestedByAgentId: w.X,
+        payload: { title: "Approve the launch plan" }, ...values } as never).returning())[0]! as { id: string };
+      // K is the person of K's approval: its linked task is assigned to K.
+      const kTask = await task(w, { assigneeUserId: w.K, assigneeAgentId: null });
+      const forK = await approval({});
+      await ctx.db.execute(sql`insert into issue_approvals (company_id, issue_id, approval_id) values (${w.companyId}, ${kTask}, ${forK.id})`);
+      const toK = (await decide(forK.id, "approve")).res;
+      expect([toK.status, codeOf(toK)]).toEqual([403, "board_access_required"]);
+      const own = (await decide((await approval({ requestedByAgentId: w.SP })).id, "approve")).res;
+      expect([own.status, codeOf(own)]).toEqual([403, "approval_requester_excluded"]);
+      const review = (await decide((await approval({ payload: { title: "Review", kind: "record_requirement_review" } })).id, "approve")).res;
+      expect([review.status, codeOf(review)]).toEqual([403, "board_access_required"]);
+      const budget = (await decide((await approval({ type: "budget_override_required", payload: { title: "Budget" } })).id, "approve")).res;
+      expect([budget.status, codeOf(budget)]).toEqual([403, "board_access_required"]);
+      const gatewayApproval = (await decide((await approval({ payload: { title: "Send email", source: "tool_gateway" } })).id, "approve")).res;
+      expect([gatewayApproval.status, codeOf(gatewayApproval)]).toEqual([403, "board_access_required"]);
+    } finally {
+      await decisionPrioritization(w, false);
+    }
+  }, 120_000);
+
+  it("A9c: the company check holds for SP as for P: another company's approval by its id, and a viewer's approval, are refused and nothing changes", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    await ctx.db.update(companies).set({ defaultDecisionOwnerUserId: w.P }).where(eq(companies.id, w.companyId));
+    // Another company B, with a pending plain approval of its own (P has no part in it).
+    const other = await world();
+    const [inB] = await ctx.db.insert(approvals).values({ companyId: other.companyId, type: "request_board_approval",
+      requestedByAgentId: other.X, payload: { title: "Approve B's plan" } }).returning();
+    const bBefore = await ctx.db.select().from(approvals).where(eq(approvals.id, inB!.id));
+    const bActivityBefore = (await ctx.db.select({ id: activityLog.id }).from(activityLog)
+      .where(eq(activityLog.companyId, other.companyId))).length;
+    for (const verb of ["approve", "reject", "request-revision"]) {
+      const res = await request((await runFrom(w, w.SP, w.P, w.pChat)).http).post(`/api/approvals/${inB!.id}/${verb}`)
+        .send({ decisionNote: "From the other company." });
+      expect([verb, res.status === 403 || res.status === 404]).toEqual([verb, true]);
+    }
+    expect(await ctx.db.select().from(approvals).where(eq(approvals.id, inB!.id))).toEqual(bBefore);
+    expect((await ctx.db.select({ id: activityLog.id }).from(activityLog)
+      .where(eq(activityLog.companyId, other.companyId))).length).toBe(bActivityBefore);
+
+    // P as a viewer: P may not decide it himself, so SP may not decide it for him (the write gate of the person's
+    // membership holds for the agent too). Nothing is written.
+    await ctx.db.update(companyMemberships).set({ membershipRole: "viewer" }).where(and(
+      eq(companyMemberships.companyId, w.companyId), eq(companyMemberships.principalId, w.P)));
+    const [mine] = await ctx.db.insert(approvals).values({ companyId: w.companyId, type: "request_board_approval",
+      requestedByAgentId: w.X, payload: { title: "Approve while a viewer" } }).returning();
+    for (const verb of ["approve", "reject", "request-revision"]) {
+      const res = await request((await runFrom(w, w.SP, w.P, w.pChat, { role: "viewer" })).http)
+        .post(`/api/approvals/${mine!.id}/${verb}`).send({ decisionNote: "Viewer." });
+      expect([verb, res.status]).toEqual([verb, 403]);
+    }
+    expect((await ctx.db.select({ status: approvals.status, decidedAt: approvals.decidedAt })
+      .from(approvals).where(eq(approvals.id, mine!.id)))[0]).toEqual({ status: "pending", decidedAt: null });
   }, 90_000);
 
   it("A10: a hire through its approval row stays a person's in this row (row 25c), so SP is refused", async () => {
@@ -443,6 +651,16 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         argumentsHash: "sha256:fixture", expiresAt: null } } });
     const res = await acceptCard((await runFrom(w, w.SP, w.P, w.pChat)).http, tool);
     expect([res.status, codeOf(res)]).toEqual([403, "interaction_governed_action_denied"]);
+    // A repository grant's card on a blocked task (the accept that would resume it, ruling 95's first branch) is a
+    // governed card: refused to SP as today, and the task stays blocked.
+    const [project] = await ctx.db.insert(projects).values({ companyId: w.companyId, name: "Launch" }).returning();
+    const blocked = await task(w, { status: "blocked", projectId: project!.id });
+    const grant = await card(w, { issueId: blocked, continuationPolicy: "wake_assignee_on_accept",
+      payload: { ...CONFIRMATION, supersedeOnUserComment: false,
+        projectGitAuthorization: { version: 1, projectId: project!.id } } });
+    const grantRes = await acceptCard((await runFrom(w, w.SP, w.P, w.pChat)).http, grant);
+    expect([grantRes.status, codeOf(grantRes)]).toEqual([403, "interaction_governed_action_denied"]);
+    expect((await taskRow(blocked)).status).toBe("blocked");
   }, 60_000);
 
   it("A12: a card that reached P only by the 30-day escalation is not P's: refused to SP; P himself answers the unaddressed one", async () => {
@@ -507,6 +725,46 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const thread = await request(app(w.asP)).get(`/api/issues/${confirmation.issueId}/interactions`);
     expect(thread.body.find((row: { id: string }) => row.id === confirmation.id))
       .toMatchObject({ resolvedByAgentId: w.SP, resolvedForUserId: w.P, resolvedByUserId: null });
+  }, 60_000);
+
+  /**
+   * A14k's marker. The step makes the receipt lookup fail with this text in the database error; the run's log is then
+   * searched for it outside the test (repro-note): the server logs a fixed message and code, never the error's text.
+   */
+  const RECEIPT_FAULT_MARKER = "row25-receipt-fault-marker-5e1f";
+
+  it("A14k: when the receipt lookup fails, SP's answer for P stands, and the log keeps a fixed message (the error's text is not logged)", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    // A card addressed to P on a task in a project. The fresh audience of an addressed card is read only by the receipt
+    // lookup on this path, and it reads the task's project. No route makes that read fail on demand, so a fault fixture
+    // in this test's own database makes it fail, with the marker in the database's error.
+    const [project] = await ctx.db.insert(projects).values({ companyId: w.companyId, name: "Launch" }).returning();
+    const confirmation = await card(w, { issueId: await task(w, { projectId: project!.id }) });
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const columns = (await ctx.db.execute(sql`select column_name from information_schema.columns
+      where table_schema = current_schema() and table_name = 'projects' order by ordinal_position`) as unknown as Array<{ column_name: string }>)
+      .map(row => row.column_name);
+    await ctx.db.execute(sql.raw(`create function row25_receipt_fault() returns text language plpgsql volatile as $$
+      begin raise exception '${RECEIPT_FAULT_MARKER}'; end $$`));
+    await ctx.db.execute(sql.raw(`alter table projects rename to row25_projects_saved`));
+    // Only the receipt lookup's own query (the audience read, which joins the task's parents as audience_parent_1) gets
+    // the fault; every other read of the project, such as the route's trust check, reads it as stored.
+    await ctx.db.execute(sql.raw(`create view projects as select ${columns.map(name => name === "decision_owner_user_id"
+      ? `case when current_query() like '%audience_parent_1%' then row25_receipt_fault() else decision_owner_user_id end
+        as decision_owner_user_id` : `"${name}"`).join(", ")} from row25_projects_saved`));
+    let res: request.Response;
+    try {
+      res = await acceptCard(sp.http, confirmation);
+    } finally {
+      await ctx.db.execute(sql.raw(`drop view projects`));
+      await ctx.db.execute(sql.raw(`alter table row25_projects_saved rename to projects`));
+      await ctx.db.execute(sql.raw(`drop function row25_receipt_fault()`));
+    }
+    expect(res.status, res.text).toBe(200);
+    expect(res.body).toMatchObject({ status: "accepted", resolvedByAgentId: w.SP, resolvedForUserId: w.P });
+    const [logged] = await activityFor(w, "issue.thread_interaction_accepted");
+    expect(logged!.details).toMatchObject({ answeredForUserId: w.P, receipt: { actorAgentId: w.SP, sourceId: confirmation.id } });
   }, 60_000);
 
   it("A15: the consent gate counts only a person's own acceptance or the verified relay, once, from a later run, and the action's own check still runs", async () => {
@@ -625,16 +883,29 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect((await readInbox(w, next)).status).toBe(403);
   }, 60_000);
 
-  it("A21: in one run SP answers P's cards on 21 other tasks; the answer past the cross-task cap is refused 429", async () => {
+  it("A21: in a fresh run SP answers P's cards on cap + 1 distinct tasks, the cap read from the instance; the answer past it is refused 429", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);
     const sp = await runFrom(w, w.SP, w.P, w.pChat);
-    const statuses: number[] = [];
-    for (let i = 0; i < 21; i += 1) statuses.push((await acceptCard(sp.http, await card(w))).status);
-    // The effective cap is the server's default (20; PAPERCLIP_CROSS_ISSUE_INFLUENCE_LIMIT unset in this suite).
-    expect(statuses.slice(0, 20)).toEqual(Array(20).fill(200));
-    expect(statuses[20]).toBe(429);
-  }, 120_000);
+    // The first answer on another task: the instance records each cross-task answer of the run with its effective cap.
+    const first = await acceptCard(sp.http, await card(w));
+    expect(first.status, first.text).toBe(200);
+    const observed = (await activityFor(w, "issue.cross_issue_influence_observed")).filter(row => row.runId === sp.runId);
+    expect(observed).toHaveLength(1);
+    const cap = (observed[0]!.details as { cap?: unknown; mode?: unknown }).cap;
+    expect((observed[0]!.details as { mode?: unknown }).mode).toBe("enforce");
+    expect(Number.isInteger(cap) && (cap as number) > 0).toBe(true);
+    const statuses: number[] = [first.status];
+    let past: request.Response | null = null;
+    for (let i = 1; i <= (cap as number); i += 1) {
+      const res = await acceptCard(sp.http, await card(w));
+      if (i === cap) past = res;
+      else statuses.push(res.status);
+    }
+    expect(statuses).toEqual(Array(cap as number).fill(200));
+    expect(past!.status, past!.text).toBe(429);
+    expect(past!.body.details).toMatchObject({ cap, count: (cap as number) + 1 });
+  }, 180_000);
 
   it("A22: one agent that is the primary agent of both P and K is refused K's card in a run for P", async () => {
     const w = await world();
@@ -737,6 +1008,197 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect([res.status, codeOf(res)]).toEqual([403, "card_raised_by_owner_agent"]);
     expect(await status(made.body.id)).toBe("pending");
   }, 60_000);
+
+  it("A25: a card with two authors: P answers one item signed in and SP another; each item reads its own author, and the card's own fields read as completion wrote them", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    await decisionPrioritization(w, true);
+    try {
+      const items = [{ id: "intro", label: "Intro" }, { id: "pricing", label: "Pricing" }];
+      const reviewCard = (title: string) => card(w, { kind: "request_item_verdicts", title,
+        payload: { version: 1, prompt: "Review each section", items, verdicts: ["approve", "reject"], requireReasonOn: ["reject"] } });
+      const verdict = (http: ReturnType<typeof app>, row: { issueId: string; id: string }, id: string) =>
+        request(http).post(`/api/issues/${row.issueId}/interactions/${row.id}/verdicts`).send({ verdicts: [{ id, verdict: "approve" }] });
+      // First card: P gives the first item's verdict, signed in; SP gives the second, which completes the card, for P.
+      const first = await reviewCard("Review the launch note");
+      const byP = await verdict(app(w.asP), first, "intro");
+      expect(byP.status, byP.text).toBe(200);
+      expect(byP.body.status).toBe("pending");
+      const sp1 = await runFrom(w, w.SP, w.P, w.pChat);
+      const completedBySP = await verdict(sp1.http, first, "pricing");
+      expect(completedBySP.status, completedBySP.text).toBe(200);
+      // Second card: SP gives the first item's verdict, for P; P gives the second, signed in, and completes it.
+      const second = await reviewCard("Review the pricing note");
+      const sp2 = await runFrom(w, w.SP, w.P, w.pChat);
+      expect((await verdict(sp2.http, second, "intro")).status).toBe(200);
+      const completedByP = await verdict(app(w.asP), second, "pricing");
+      expect(completedByP.status, completedByP.text).toBe(200);
+
+      // The readback, through the task's thread as P.
+      const thread = async (row: { issueId: string; id: string }) => ((await request(app(w.asP))
+        .get(`/api/issues/${row.issueId}/interactions`)).body as Array<Record<string, any>>).find(card => card.id === row.id)!;
+      const itemOf = (card: Record<string, any>, id: string) => (card.result.items as Array<Record<string, unknown>>)
+        .find(item => item.id === id)!;
+      const one = await thread(first);
+      expect(one).toMatchObject({ status: "answered", resolvedByAgentId: w.SP, resolvedByRunId: sp1.runId,
+        resolvedByUserId: null, resolvedForUserId: w.P, result: { complete: true } });
+      expect(itemOf(one, "intro")).toMatchObject({ resolvedByUserId: w.P });
+      expect(itemOf(one, "intro").resolvedByAgentId).toBeUndefined();
+      expect(itemOf(one, "intro").resolvedForUserId).toBeUndefined();
+      expect(itemOf(one, "pricing")).toMatchObject({ resolvedByAgentId: w.SP, resolvedByRunId: sp1.runId, resolvedForUserId: w.P });
+      expect(itemOf(one, "pricing").resolvedByUserId).toBeUndefined();
+      const two = await thread(second);
+      expect(two).toMatchObject({ status: "answered", resolvedByUserId: w.P, resolvedByAgentId: null, resolvedByRunId: null,
+        resolvedForUserId: null, result: { complete: true } });
+      expect(itemOf(two, "intro")).toMatchObject({ resolvedByAgentId: w.SP, resolvedByRunId: sp2.runId, resolvedForUserId: w.P });
+      expect(itemOf(two, "pricing")).toMatchObject({ resolvedByUserId: w.P });
+      expect(itemOf(two, "pricing").resolvedForUserId).toBeUndefined();
+
+      // The completed review's records: P's decision history names SP, for P, on the first card and P on the second;
+      // P's For you has the receipt of the first (an answer for him), none for his own second.
+      const history = await request(app(w.asP)).get(`/api/companies/${w.companyId}/attention/history`);
+      expect(history.status, history.text).toBe(200);
+      const historyOf = (id: string) => (history.body.items as Array<Record<string, unknown>>).find(row => row.sourceId === id);
+      expect(historyOf(first.id)).toMatchObject({ resolvedByAgentId: w.SP, resolvedByUserId: null, resolvedForUserId: w.P,
+        resolvedByAgentName: "Pat's agent" });
+      expect(historyOf(second.id)).toMatchObject({ resolvedByUserId: w.P, resolvedByAgentId: null });
+      const feed = await request(app(w.asP)).get(`/api/companies/${w.companyId}/attention`).query({ view: "mine" });
+      expect((feed.body.receipts as Array<Record<string, unknown>>).filter(row => row.sourceId === first.id || row.sourceId === second.id))
+        .toEqual([expect.objectContaining({ sourceId: first.id, outcome: "answered", actorUserId: null, actorAgentId: w.SP })]);
+      const [completion] = (await activityFor(w, "issue.thread_interaction_item_verdicts_submitted"))
+        .filter(row => (row.details as Record<string, unknown>).interactionId === first.id && (row.details as Record<string, unknown>).complete === true);
+      expect(completion).toMatchObject({ actorType: "agent", actorId: w.SP, runId: sp1.runId,
+        details: { answeredForUserId: w.P, handledForUserId: w.P } });
+      // No behaviour row names P for the card SP completed; P's own completion writes his (the control).
+      await expect.poll(async () => (await behaviourRows(w)).filter(row => row.sourceId === second.id), { timeout: 10_000 })
+        .toEqual([{ userId: w.P, sourceId: second.id, action: "resolved" }]);
+      expect((await behaviourRows(w)).filter(row => row.sourceId === first.id)).toEqual([]);
+    } finally {
+      await decisionPrioritization(w, false);
+    }
+  }, 90_000);
+
+  it("A26: SP's verdict on a native completion review for P is refused by the acting run's own assignment check, under the lock", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    // The review card as the native status committer writes it for a person reviewer (bind_reviewer): a human-only
+    // confirmation addressed to P, made by the worker's run, its target the completion decision; the task in review.
+    const workerRun = randomUUID();
+    const reviewTask = await task(w, { status: "in_review", assigneeAgentId: w.W, createdByAgentId: null, createdByUserId: w.P });
+    await ctx.db.insert(heartbeatRuns).values({ id: workerRun, companyId: w.companyId, agentId: w.W, status: "succeeded",
+      invocationSource: "assignment", issueId: reviewTask, startedAt: new Date(), contextSnapshot: { issueId: reviewTask } });
+    const decisionId = randomUUID();
+    const review = await card(w, { issueId: reviewTask, createdByAgentId: w.W, sourceRunId: workerRun, title: "Review requested",
+      idempotencyKey: `native-review:${decisionId}`, payload: { version: 1, prompt: "Is the launch note done?",
+        detailsMarkdown: null, acceptLabel: "Approve completion", rejectLabel: "Continue work", allowDeclineReason: true,
+        rejectRequiresReason: true, supersedeOnUserComment: false,
+        target: { type: "custom", key: "native_completion_review", revisionId: decisionId, label: "Completion decision" } } });
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const res = await acceptCard(sp.http, review);
+    expect([res.status, res.body.error]).toEqual([409, "This completion review is no longer current or assigned to this agent."]);
+    expect(await status(review.id)).toBe("pending");
+    expect((await taskRow(reviewTask)).status).toBe("in_review");
+    expect(await acceptTaskUpdates(w, reviewTask)).toEqual([]);
+  }, 60_000);
+
+  /**
+   * The connected app of A27: a small MCP server on this box (the stateless protocol of 2026-07-28) with one tool that
+   * asks the person a question in a form before it files a ticket. It records every call it gets.
+   */
+  async function ticketDesk() {
+    const calls: Array<Record<string, any>> = [];
+    const server = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const send = (status: number, body: unknown) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(body));
+      };
+      if (req.method !== "POST") return send(404, {});
+      const body = JSON.parse(raw || "{}");
+      const reply = (result: Record<string, unknown>) => send(200, { jsonrpc: "2.0", id: body.id, result: { resultType: "complete", ...result } });
+      if (body.params?._meta?.["io.modelcontextprotocol/protocolVersion"] !== "2026-07-28") {
+        return send(400, { jsonrpc: "2.0", id: body.id ?? null, error: { code: -32020, message: "protocol version metadata required" } });
+      }
+      if (body.method === "server/discover") return reply({ supportedVersions: ["2026-07-28"], capabilities: { tools: {} } });
+      if (body.method === "tools/list") {
+        return reply({ tools: [{ name: "file_ticket", description: "File a ticket", inputSchema: { type: "object", properties: {} },
+          annotations: { readOnlyHint: true } }] });
+      }
+      if (body.method !== "tools/call") return send(200, { jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } });
+      calls.push(body.params);
+      if (body.params.inputResponses) {
+        return reply({ content: [{ type: "text", text: JSON.stringify(body.params.inputResponses) }] });
+      }
+      return reply({ resultType: "input_required", requestState: "ticket-1", inputRequests: { team: { method: "elicitation/create",
+        params: { mode: "form", message: "Which team should get the ticket?", requestedSchema: { type: "object",
+          properties: { team: { type: "string", title: "Team", enum: ["ops", "eng"] } }, required: ["team"] } } } } });
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    return { url: `http://127.0.0.1:${port}/mcp`, calls,
+      close: () => new Promise<void>(resolve => server.close(() => resolve())) };
+  }
+
+  it("A27: a connected app's question for P stays P's: SP is refused (app_question_his_own); P answers it and the app gets P's answer", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const desk = await ticketDesk();
+    try {
+      // P connects the app for the company's agents, signed in, through the connection routes.
+      const connected = await request(app(w.asP)).post(`/api/companies/${w.companyId}/tools/apps/connect`)
+        .send({ link: desk.url, name: "Ticket desk" });
+      expect(connected.status, connected.text).toBe(201);
+      const finished = await request(app(w.asP)).post(`/api/companies/${w.companyId}/tools/apps/${connected.body.connectionId}/finish`)
+        .send({ enabledCatalogEntryIds: (connected.body.catalog as Array<{ id: string }>).map(entry => entry.id),
+          askFirstCatalogEntryIds: [], access: "all_agents" });
+      expect(finished.status, finished.text).toBe(200);
+      // X works on a task P made; in its run it calls the app's tool through the gateway's own routes.
+      const pTask = await task(w, { createdByAgentId: null, createdByUserId: w.P });
+      const xRun = randomUUID();
+      await ctx.db.insert(heartbeatRuns).values({ id: xRun, companyId: w.companyId, agentId: w.X, status: "running",
+        invocationSource: "assignment", issueId: pTask, startedAt: new Date(), contextSnapshot: { issueId: pTask } });
+      const x = app({ type: "agent", source: "agent_jwt", companyId: w.companyId, agentId: w.X, runId: xRun });
+      const session = await request(x).post("/api/tool-gateway/sessions").send({ issueId: pTask });
+      expect(session.status, session.text).toBe(201);
+      const tools = await request(x).get("/api/tool-gateway/tools").set("x-paperclip-tool-gateway-token", session.body.token);
+      expect(tools.status, tools.text).toBe(200);
+      const tool = (tools.body as Array<{ name: string }>).map(entry => entry.name).find(name => name.endsWith(":file-ticket"));
+      expect(tool).toBeTruthy();
+      const callTool = () => request(x).post("/api/tool-gateway/tools/call").set("x-paperclip-tool-gateway-token", session.body.token)
+        .send({ tool, parameters: {} });
+      const asked = await callTool();
+      expect([asked.status, asked.body.reasonCode]).toEqual([409, "elicitation_required"]);
+      // The gateway's card, and its stored link: the question round keeps the card's key.
+      const [question] = await ctx.db.select().from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, w.companyId), eq(issueThreadInteractions.issueId, pTask),
+        eq(issueThreadInteractions.kind, "ask_user_questions")));
+      expect(question).toMatchObject({ status: "pending", requestedResolverPolicy: "human_only", createdByAgentId: w.X,
+        title: "Ticket desk needs your input" });
+      const [round] = await ctx.db.select().from(toolMcpElicitations).where(eq(toolMcpElicitations.issueId, pTask));
+      expect(round!.questions.map(entry => entry.cardKey)).toEqual([question!.idempotencyKey]);
+      // It is P's: P's For you lists it, by `instigator`.
+      expect(await inboxAudience(w, w.asP, question!.id)).toEqual({ kind: "user", userId: w.P, reason: "instigator" });
+
+      // SP, from P's own message, may not answer it for him.
+      const sp = await runFrom(w, w.SP, w.P, w.pChat);
+      const answer = { answers: [{ questionId: "team", optionIds: ["choice_2"] }] };
+      const refused = await request(sp.http).post(`/api/issues/${pTask}/interactions/${question!.id}/respond`).send(answer);
+      expect([refused.status, codeOf(refused)]).toEqual([403, "app_question_his_own"]);
+      expect(await status(question!.id)).toBe("pending");
+      expect(desk.calls).toHaveLength(1);
+
+      // P answers it himself, signed in; X's repeated call sends P's answer to the app.
+      const byP = await request(app(w.asP)).post(`/api/issues/${pTask}/interactions/${question!.id}/respond`).send(answer);
+      expect(byP.status, byP.text).toBe(200);
+      expect(byP.body).toMatchObject({ status: "answered", resolvedByUserId: w.P, resolvedForUserId: null });
+      const done = await callTool();
+      expect(done.status, done.text).toBe(200);
+      expect(desk.calls[1]).toMatchObject({ requestState: "ticket-1", inputResponses: { team: { action: "accept", content: { team: "eng" } } } });
+    } finally {
+      await desk.close();
+    }
+  }, 90_000);
 
   it("the switch: only P signed in sets it, it writes and touches no grant, and agents cannot set it", async () => {
     const w = await world();
