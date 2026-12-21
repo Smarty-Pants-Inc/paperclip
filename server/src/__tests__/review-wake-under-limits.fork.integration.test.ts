@@ -13,6 +13,7 @@ import {
   companyMemberships,
   costEvents,
   createDb,
+  environmentLeases,
   heartbeatRuns,
   issues,
 } from "@paperclipai/db";
@@ -412,6 +413,67 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
     await liftBudget(f, second, 300);
     await finishLifecycle(f);
     await startProductWorkers();
+    await expectOneReview(f);
+  }, 60_000);
+
+  it("a budget-held review survives a pending-cleanup refusal, a second budget enforcement and a worker restart", async () => {
+    const f = await seed();
+    const first = await exhaustBudget(f);
+    await workerFinishes(f);
+    await waitFor("the budget-held review receipt", async () => {
+      const wakes = await reviewerWakes(f.reviewerId, f.issueId);
+      return wakes.length === 1 && wakes[0]!.payload?.executionWait?.deferredWake === "budget_hard_stop_review";
+    });
+    const [saved] = await reviewerWakes(f.reviewerId, f.issueId);
+    expect(saved).toMatchObject({
+      status: "deferred_issue_execution", reason: "budget.blocked", runId: null,
+      payload: { _paperclipWakeContext: { wakeReason: "execution_review_requested" },
+        executionWait: { deferredWake: "budget_hard_stop_review", trigger: "pause_lifted" } },
+    });
+
+    // The departing worker's run is over while its environment cleanup is still pending.
+    await db.update(heartbeatRuns).set({
+      status: "failed", finishedAt: new Date(), runtimeMode: "legacy",
+      runnerProfileJson: { adapterDispatch: { adapterType: "codex_local" } },
+    }).where(eq(heartbeatRuns.id, f.workerRunId));
+    const [lease] = await db.insert(environmentLeases).values({
+      companyId: f.companyId, heartbeatRunId: f.workerRunId, issueId: f.issueId,
+      status: "pending_cleanup", leasePolicy: "ephemeral", provider: "local", cleanupStatus: "failed",
+    }).returning();
+
+    await liftBudget(f, first);
+    await finishLifecycle(f);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await waitFor("the recovery refusal to keep the review waiting", async () => {
+      const [row] = await reviewerWakes(f.reviewerId, f.issueId);
+      return row?.payload?.executionWait?.reason === "execution_recovery";
+    });
+    expect(await reviewerRunsOnIssue(f.reviewerId, f.issueId)).toHaveLength(0);
+
+    const second = await exhaustBudget(f, 200);
+    const [ordinary] = await db.insert(agentWakeupRequests).values({
+      companyId: f.companyId, agentId: f.reviewerId, source: "assignment", status: "queued",
+    }).returning();
+    await deliverBudgetEnforcement(db, { cancelWorkForScope: heartbeat.cancelBudgetScopeWork }, f.companyId);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ordinary!.id)))
+      .toMatchObject([{ status: "cancelled" }]);
+    expect(await reviewerWakes(f.reviewerId, f.issueId)).toMatchObject([
+      { id: saved!.id, status: "deferred_issue_execution", runId: null },
+    ]);
+
+    // Worker restart while the second cap and the pending cleanup still hold.
+    await coordinator?.stop();
+    coordinator = undefined;
+    heartbeat = heartbeatService(db);
+    await startProductWorkers();
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(await reviewerRunsOnIssue(f.reviewerId, f.issueId)).toHaveLength(0);
+
+    await db.update(environmentLeases).set({
+      status: "released", cleanupStatus: "success", releasedAt: new Date(),
+    }).where(eq(environmentLeases.id, lease!.id));
+    await liftBudget(f, second, 300);
+    await finishLifecycle(f);
     await expectOneReview(f);
   }, 60_000);
 
