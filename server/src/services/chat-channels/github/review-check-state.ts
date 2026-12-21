@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, exists, isNotNull, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
-import { isUuidLike, type GitHubReviewEventContext } from "@paperclipai/shared";
+import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import { closedBeforeRun, closedInboundWakeQuery } from "./response-run-state.js";
 import { preparedStatement, preparedStatements } from "../../prepared-statements.js";
 
@@ -65,11 +66,11 @@ const reviewCheckSourceStatement = preparedStatement((db) =>
     .innerJoin(companies, eq(companies.id, chatEndpoints.companyId))
     .innerJoin(
       chatGitHubConfigurations,
-      eq(chatGitHubConfigurations.endpointId, chatEndpoints.id),
+      and(eq(chatGitHubConfigurations.companyId, sql.placeholder("companyId")), eq(chatGitHubConfigurations.endpointId, chatEndpoints.id)),
     )
     .innerJoin(
       chatEndpointResources,
-      eq(chatEndpointResources.endpointId, chatEndpoints.id),
+      and(eq(chatEndpointResources.companyId, sql.placeholder("companyId")), eq(chatEndpointResources.endpointId, chatEndpoints.id)),
     )
     .where(
       and(
@@ -81,9 +82,12 @@ const reviewCheckSourceStatement = preparedStatement((db) =>
     .prepare("github_review_check_source"),
 );
 
-const latestReviewStatement = preparedStatement((db) =>
+const headReviewStatement = preparedStatement((db) =>
   db
-    .select()
+    .select({
+      latest: chatGitHubReviews,
+      hasOwn: sql<boolean>`bool_or(${chatGitHubReviews.event}->>'deliveryId' = ${sql.placeholder("deliveryId")}) over ()`,
+    })
     .from(chatGitHubReviews)
     .where(
       and(
@@ -94,9 +98,9 @@ const latestReviewStatement = preparedStatement((db) =>
         eq(chatGitHubReviews.headSha, sql.placeholder("headSha")),
       ),
     )
-    .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id))
+    .orderBy(desc(githubReviewRequestOrder("chat_github_reviews")))
     .limit(1)
-    .prepare("github_review_check_latest_review"),
+    .prepare("github_review_check_head_review"),
 );
 
 const runByIdStatement = preparedStatement((db) =>
@@ -120,7 +124,11 @@ const deliveryCommentsStatement = preparedStatement((db) =>
     .from(chatDeliveries)
     .innerJoin(
       chatMessageLinks,
-      eq(chatMessageLinks.deliveryId, chatDeliveries.id),
+      and(
+        eq(chatMessageLinks.deliveryId, chatDeliveries.id),
+        // Keep delivery_id as the index probe, not every comment in the company.
+        sql`${chatMessageLinks.companyId} is not distinct from ${chatDeliveries.companyId}`,
+      ),
     )
     .where(
       and(
@@ -212,6 +220,41 @@ export async function publishedGitHubAssessmentForHead(
   return null;
 }
 
+// Automatic admission enqueues the check before task preparation inserts the
+// review. Order by that admission, not by which task transaction finished last.
+// Rows without a check action (including manual claims before enqueue) use
+// their own creation time. Projection repair must use the same total order.
+export function githubReviewRequestOrder(alias: "chat_github_reviews" | "newer") {
+  const row = sql.identifier(alias);
+  return sql`(coalesce((
+    select a.created_at from ${chatActions} a
+    where a.company_id = ${row}.company_id and a.endpoint_id = ${row}.endpoint_id
+      and a.provider_action_id = 'github-check:' || (${row}.event->>'deliveryId')
+      and a.kind = 'github_review_check'
+  ), ${row}.created_at), ${row}.created_at, ${row}.id)`;
+}
+
+/**
+ * Where a review stands among the reviews of its head, in the order above:
+ * whether it is the newest, and the check runs newer reviews have claimed.
+ */
+export async function githubReviewCheckStanding(db: Pick<Db, "select">, review: { companyId: string; id: string }) {
+  const newer = alias(chatGitHubReviews, "newer");
+  const rows = await db
+    .select({ checkId: newer.checkId })
+    .from(chatGitHubReviews)
+    .innerJoin(newer, and(
+      eq(newer.companyId, chatGitHubReviews.companyId),
+      eq(newer.endpointId, chatGitHubReviews.endpointId),
+      eq(newer.repositoryId, chatGitHubReviews.repositoryId),
+      eq(newer.pullNumber, chatGitHubReviews.pullNumber),
+      eq(newer.headSha, chatGitHubReviews.headSha),
+      sql`${githubReviewRequestOrder("newer")} > ${githubReviewRequestOrder("chat_github_reviews")}`,
+    ))
+    .where(and(eq(chatGitHubReviews.companyId, review.companyId), eq(chatGitHubReviews.id, review.id)));
+  return { newest: rows.length === 0, claimed: rows.flatMap(row => row.checkId ? [row.checkId] : []) };
+}
+
 export async function githubReviewCheckState(db: Db, action: typeof chatActions.$inferSelect) {
   const event = action.payload.event as GitHubReviewEventContext;
   const [source] = await reviewCheckSourceStatement(db).execute({
@@ -232,25 +275,49 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   ) {
     return { disposition: "connection_changed" as const };
   }
-  const [review] = await latestReviewStatement(db).execute({
+  const [delivery] = await deliveryStateStatement(db).execute({
+    companyId: action.companyId,
+    endpointId: action.endpointId,
+    deliveryId: event.deliveryId,
+  });
+  // Resolve the delivery and the head owner in one snapshot. The delivery_id
+  // column is a local receipt or run key, not the event's delivery identity.
+  const [head] = await headReviewStatement(db).execute({
     companyId: action.companyId,
     endpointId: action.endpointId,
     repositoryId: event.repositoryId,
     pullNumber: event.pullNumber,
     headSha: event.headSha,
+    deliveryId: event.deliveryId,
   });
+  const review = head?.latest.event.deliveryId === event.deliveryId ? head.latest : undefined;
+  if (!review && head?.hasOwn) return { disposition: "superseded" as const };
+  const admissionEnded =
+    !review &&
+    (delivery?.state === "filtered" || delivery?.state === "failed");
+  // A refusal has no review of its own. The head above is scoped to this
+  // action's company and endpoint. Protect any such owner, including one
+  // whose wake closed before a run, without looking up another wake.
+  if (!review && head && (!action.payload.admitted || admissionEnded)) {
+    return head.latest.assessment
+      ? { disposition: "assessment_owns_check" as const, reviewId: head.latest.id }
+      : { disposition: "superseded" as const };
+  }
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
-  const isDiscussionCorrection =
-    review && (review.event.event === "mention" || review.event.event === "comment");
-  if (isDiscussionCorrection) {
+  // An untyped, already processed delivery may only have a wake link.
+  // Preserve its discussion score and follow only that delivery's wake;
+  // never infer a run or an assessment from the head while admission is pending.
+  const wakeOnly = !review && !event.event && delivery?.state === "processed";
+  const correction = wakeOnly ? head?.latest : review;
+  if (correction && (correction.event.event === "mention" || correction.event.event === "comment")) {
     const published = await publishedGitHubAssessmentForHead(db, {
       companyId: action.companyId,
       endpointId: action.endpointId,
       repositoryId: event.repositoryId,
       pullNumber: event.pullNumber,
       headSha: event.headSha,
-      issueId: review.issueId,
-      excludeRunId: review.runId ?? undefined,
+      issueId: correction.issueId,
+      excludeRunId: correction.runId ?? undefined,
     });
     if (published) return { disposition: "assessment_owns_check" as const, reviewId: published.id };
   }
@@ -261,7 +328,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       }))[0]
     : undefined;
   let run = boundRun ? { id: boundRun.id, status: boundRun.status } : undefined;
-  if (review && !run) {
+  if (!run && (review || wakeOnly)) {
     // Read the delivery's few comments first. A join lets the planner walk
     // the agent's whole run history by creation time; a known comment list
     // uses the wake-comment index, and no comment means no run to find.
@@ -278,34 +345,13 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       });
     }
   }
-  // A bound run already supplies the state unless an older closed request might
-  // supersede this check. An unadmitted action without a review is always manual.
-  const needsDelivery = review ? !boundRun || boundRun.hasClosedWake : action.payload.admitted;
-  const delivery = needsDelivery
-    ? (await deliveryStateStatement(db).execute({
-        companyId: action.companyId,
-        endpointId: action.endpointId,
-        deliveryId: event.deliveryId,
-      }))[0]
-    : undefined;
-  // The newest review owns the head's single check. An older skipped delivery
-  // finishes its own action without publishing over that check, even when the
-  // newest review already has a run. Match the projection worker's tie-break.
-  const currentDelivery = review?.deliveryId === delivery?.id;
-  const skipped = review && delivery && (!run || !currentDelivery) && source.endpoint.assignedAgentId
+  // The newest review owns the head's single check. An older delivery whose
+  // wake was skipped finishes its own action without publishing over that
+  // check, even when the newest review already has a run.
+  const skipped = head && delivery && (!run || !review) && source.endpoint.assignedAgentId
     && await closedBeforeRun(db, { companyId: action.companyId, endpointId: action.endpointId,
-      issueId: review.issueId, deliveryId: delivery.id, agentId: source.endpoint.assignedAgentId });
-  if (skipped && !currentDelivery) return { disposition: "superseded" as const };
-  // A denied reopen has no inbound wake of its own. It cannot restart the
-  // completed check of the last admitted delivery on this same head.
-  if (action.payload.admitted === false && review && !currentDelivery && !run &&
-      isUuidLike(review.deliveryId) && source.endpoint.assignedAgentId &&
-      await closedBeforeRun(db, { companyId: action.companyId, endpointId: action.endpointId,
-        issueId: review.issueId, deliveryId: review.deliveryId, agentId: source.endpoint.assignedAgentId }))
-    return { disposition: "superseded" as const };
-  const admissionEnded =
-    !review &&
-    (delivery?.state === "filtered" || delivery?.state === "failed");
+      issueId: head.latest.issueId, deliveryId: delivery.id, agentId: source.endpoint.assignedAgentId });
+  if (skipped && !review) return { disposition: "superseded" as const };
   const terminal = Boolean(skipped) ||
     !!run &&
     [

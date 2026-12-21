@@ -57,10 +57,11 @@ const PCR_SETTLED = new Set(["pcr_pass", "pcr_non_pass", "pcr_not_landed"]);
  */
 export async function unresolvedGitHubReleasePcrWrites(
   db: Pick<Db, "select">,
-  scope: { endpointId: string; repositoryId: string; pullNumber: number; headSha?: string },
+  scope: Pick<ReleaseScope, "companyId" | "endpointId" | "repositoryId" | "pullNumber"> & { headSha?: string },
 ) {
   const edges = await db.select().from(chatGitHubReleaseEdges).where(and(
-    eq(chatGitHubReleaseEdges.endpointId, scope.endpointId), eq(chatGitHubReleaseEdges.repositoryId, scope.repositoryId),
+    eq(chatGitHubReleaseEdges.companyId, scope.companyId), eq(chatGitHubReleaseEdges.endpointId, scope.endpointId),
+    eq(chatGitHubReleaseEdges.repositoryId, scope.repositoryId),
     eq(chatGitHubReleaseEdges.pullNumber, scope.pullNumber), eq(chatGitHubReleaseEdges.source, "pcr"),
     scope.headSha ? eq(chatGitHubReleaseEdges.headSha, scope.headSha) : undefined));
   const byKey = new Map(edges.map(edge => [edge.sourceKey, edge]));
@@ -82,7 +83,8 @@ export async function acquireGitHubReleaseHeadClaim(
   scope: { companyId: string; endpointId: string; repositoryId: string; pullNumber: number; headSha: string },
 ): Promise<{ allowed: true } | { allowed: false; owner: number }> {
   const held = () => tx.select({ pullNumber: chatGitHubReleaseHeadClaims.pullNumber }).from(chatGitHubReleaseHeadClaims)
-    .where(and(eq(chatGitHubReleaseHeadClaims.endpointId, scope.endpointId),
+    .where(and(eq(chatGitHubReleaseHeadClaims.companyId, scope.companyId),
+      eq(chatGitHubReleaseHeadClaims.endpointId, scope.endpointId),
       eq(chatGitHubReleaseHeadClaims.repositoryId, scope.repositoryId),
       eq(chatGitHubReleaseHeadClaims.headSha, scope.headSha), isNull(chatGitHubReleaseHeadClaims.endedAt)))
     .limit(1).for("update");
@@ -96,10 +98,11 @@ export async function acquireGitHubReleaseHeadClaim(
 }
 
 /** The repository's release policy, or null when the step is `off` (or absent). */
-export async function githubRepositoryRelease(db: Writer, endpointId: string, repositoryId: string) {
+export async function githubRepositoryRelease(db: Writer, scope: Pick<ReleaseScope, "companyId" | "endpointId" | "repositoryId">) {
   const [config] = await db.select({ configuration: chatGitHubConfigurations.configuration })
-    .from(chatGitHubConfigurations).where(eq(chatGitHubConfigurations.endpointId, endpointId));
-  return githubReleasePolicy(config?.configuration, repositoryId);
+    .from(chatGitHubConfigurations).where(and(eq(chatGitHubConfigurations.companyId, scope.companyId),
+      eq(chatGitHubConfigurations.endpointId, scope.endpointId)));
+  return githubReleasePolicy(config?.configuration, scope.repositoryId);
 }
 
 export async function notifyGitHubReleases(tx: object, scope?: { companyId: string; endpointId: string }) {
@@ -155,7 +158,7 @@ export async function appendGitHubReleaseEdge(
 export function githubReleasePcrEdges(db: Db, scope: ReleaseScope, headSha: string, attemptKey: string) {
   let release: Awaited<ReturnType<typeof githubRepositoryRelease>> | undefined;
   let open = false;
-  const enabled = async () => (release ??= await githubRepositoryRelease(db, scope.endpointId, scope.repositoryId)) !== null;
+  const enabled = async () => (release ??= await githubRepositoryRelease(db, scope)) !== null;
   return {
     /**
      * In `release` mode the intent is committed only while this PR holds the
@@ -181,6 +184,22 @@ export function githubReleasePcrEdges(db: Db, scope: ReleaseScope, headSha: stri
         detail: { conclusion } }));
       open = false;
     },
+    /**
+     * An earlier attempt's write whose reply was lost, read back on GitHub as
+     * exactly what it sent: record its outcome without sending it again. It
+     * takes the attempt's one resolution key, the one the owner's resolution
+     * uses, so it is recorded once, and only while the attempt is unresolved.
+     */
+    async readBack(commit: <R>(write: (tx: Transaction) => Promise<R>) => Promise<R>, attempt: string,
+      conclusion: string | null) {
+      await commit(async tx => {
+        const writes = await unresolvedGitHubReleasePcrWrites(tx, { ...scope, headSha });
+        if (!writes.some(write => write.attemptKey === attempt)) return;
+        await appendGitHubReleaseEdge(tx, scope, { headSha, source: "pcr",
+          kind: conclusion === "success" ? "pcr_pass" : "pcr_non_pass", sourceKey: `${attempt}:resolved`,
+          detail: { conclusion, readBack: true } });
+      });
+    },
     /** A failed write: settled when the failure proves it did not land, otherwise unknown. */
     async unknown(commit: <R>(write: (tx: Transaction) => Promise<R>) => Promise<R>, error?: unknown) {
       if (!open) return;
@@ -203,7 +222,7 @@ export async function githubReleaseHeadGuard(
   db: Db,
   scope: { companyId: string; endpointId: string; repositoryId: string; pullNumber: number; headSha: string },
 ): Promise<{ allowed: true } | { allowed: false; owner: number }> {
-  if ((await githubRepositoryRelease(db, scope.endpointId, scope.repositoryId))?.mode !== "release") return { allowed: true };
+  if ((await githubRepositoryRelease(db, scope))?.mode !== "release") return { allowed: true };
   return db.transaction(tx => acquireGitHubReleaseHeadClaim(tx, scope));
 }
 
@@ -221,7 +240,7 @@ export async function stageGitHubReleaseDelivery(
   const repository = typeof body.repository?.full_name === "string" ? body.repository.full_name : null;
   const pullNumber = Number(body.pull_request?.number);
   if (!repositoryId || !repository || !Number.isSafeInteger(pullNumber) || pullNumber < 1) return;
-  if (!(await githubRepositoryRelease(tx, endpoint.id, repositoryId))) return;
+  if (!(await githubRepositoryRelease(tx, { companyId: endpoint.companyId, endpointId: endpoint.id, repositoryId }))) return;
   await stageGitHubReleaseWork(tx, { companyId: endpoint.companyId, endpointId: endpoint.id, repositoryId,
     repository, pullNumber }, `wh:${repositoryId}:${deliveryId}`);
 }

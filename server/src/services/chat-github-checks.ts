@@ -25,6 +25,7 @@ import {
 } from "./chat-github-client.js";
 import {
   githubReviewAllowsBoardMetadata,
+  githubReviewCheckAttempt,
   githubReviewCheckTarget,
   type GitHubReviewCheckRun,
   type GitHubReviewPullHead,
@@ -51,7 +52,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
     const [config] = await db
       .select()
       .from(chatGitHubConfigurations)
-      .where(eq(chatGitHubConfigurations.endpointId, endpoint.id));
+      .where(and(eq(chatGitHubConfigurations.companyId, endpoint.companyId), eq(chatGitHubConfigurations.endpointId, endpoint.id)));
     if (!config?.configuration.toolsEnabled) return;
     const policy = {
       ...config.configuration.defaults,
@@ -116,12 +117,15 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       },
       guardedFetch,
       async (lease) => {
+        const actionScope = and(eq(chatActions.companyId, action.companyId), eq(chatActions.id, id));
         const [fresh] = await db
           .select()
           .from(chatActions)
-          .where(eq(chatActions.id, id));
+          .where(actionScope);
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
+        // Kept through failed dispatches until a later write is confirmed.
+        let unconfirmed = fresh.result?.unconfirmedWrite;
         // A head claimed by another open PR refuses this PR's check writes.
         const guard = await githubReleaseHeadGuard(db, { companyId: action.companyId, endpointId: action.endpointId,
           repositoryId: event.repositoryId, pullNumber: event.pullNumber, headSha: event.headSha });
@@ -129,13 +133,14 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           await lease.commit(async tx => {
             await tx.update(chatActions).set({ status: "processed",
               result: { code: "head_owned_by_other_pr", owner: guard.owner }, updatedAt: new Date() })
-              .where(eq(chatActions.id, id));
+              .where(actionScope);
           });
           return;
         }
+        const releaseAttempt = `check:${id}:${fresh.updatedAt.getTime()}`;
         const releaseEdges = githubReleasePcrEdges(db, { companyId: action.companyId, endpointId: action.endpointId,
           repositoryId: event.repositoryId, repository: event.repository, pullNumber: event.pullNumber },
-          event.headSha, `check:${id}:${fresh.updatedAt.getTime()}`);
+          event.headSha, releaseAttempt);
         try {
           const currentState = await githubReviewCheckState(db, fresh);
           if (currentState.disposition !== "publish") {
@@ -145,7 +150,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 result: { code: currentState.disposition,
                   ...(currentState.disposition === "assessment_owns_check" ? { reviewId: currentState.reviewId } : {}) },
                 updatedAt: new Date(),
-              }).where(eq(chatActions.id, id));
+              }).where(actionScope);
             });
             return;
           }
@@ -198,7 +203,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   .set({ state: "superseded", updatedAt: new Date() })
                   .where(
                     and(
-                      eq(chatGitHubReviews.id, review.id),
+                      eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.id, review.id),
                       isNull(chatGitHubReviews.assessment),
                     ),
                   );
@@ -212,17 +217,19 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   result: { code: "stale_head" },
                   updatedAt: new Date(),
                 })
-                .where(eq(chatActions.id, id));
+                .where(actionScope);
             });
             return;
           }
           let postedCheckId = typeof fresh.result?.checkId === "string" ? fresh.result.checkId : undefined;
-          if (fresh.result?.state !== state) {
+          // Until task preparation commits, keep the queued deadline below
+          // without publishing for a different delivery or recording a check ID.
+          if ((review || state === "manual_required") && (fresh.result?.state !== state || !postedCheckId)) {
             const checks = await request<{ check_runs: GitHubReviewCheckRun[] }>(
               `/commits/${event.headSha}/check-runs?check_name=${encodeURIComponent(checkName)}&per_page=100`,
             );
             const allowBoardMetadata = githubReviewAllowsBoardMetadata(current, event.repositoryId);
-            const { check, externalId, nonPrivateDetailsUrl } = githubReviewCheckTarget({
+            const { check: listed, externalId, nonPrivateDetailsUrl, runs } = githubReviewCheckTarget({
               repositoryId: event.repositoryId,
               endpointId: action.endpointId,
               number: event.pullNumber,
@@ -239,34 +246,44 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 ? `${origin}/${encodeURIComponent(source.companyPrefix)}/${detailsPath}`
                 : null;
             }
-            // GitHub retains a completed check's conclusion when PATCHed back to
-            // queued/in_progress. A fresh attempt needs a new check run with the
-            // same stable name; otherwise a prior success still looks passing.
-            const updateCheck =
-              check &&
-              !(check.status === "completed" && status !== "completed");
-            await releaseEdges.intent(lease.commit);
-            const posted = await request<{ id: number; html_url: string }>(
-              updateCheck ? `/check-runs/${check.id}` : "/check-runs",
-              {
-                method: updateCheck ? "PATCH" : "POST",
-                body: {
-                  name: checkName,
-                  head_sha: event.headSha,
-                  external_id: externalId,
-                  ...(detailsUrl ? { details_url: detailsUrl } : {}),
-                  status,
-                  ...(status === "completed"
-                    ? { conclusion }
-                    : {}),
-                  output: {
-                    title,
-                    summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
-                  },
-                },
-              },
-            );
-            await releaseEdges.outcome(lease.commit, status === "completed" ? conclusion : null);
+            const output = {
+              title,
+              summary: `${title}. ${forkHead ? "Paperclip starts no work for a pull request whose head is in another repository, and a mention of the bot does not start one either." : state === "manual_required" ? "An authorized person can mention the bot to request a review of this head. Automatic review was not authorized by the bot configuration." : "This check follows the assigned Paperclip agent's task execution. Only a validated assessment can produce a passing score."}\n\nCommit: ${event.headSha}`,
+            };
+            const body = {
+              name: checkName,
+              head_sha: event.headSha,
+              external_id: externalId,
+              ...(detailsUrl ? { details_url: detailsUrl } : {}),
+              status,
+              ...(status === "completed" ? { conclusion } : {}),
+              output,
+            };
+            // This action writes only for the head's newest review, or for a refusal while no review exists.
+            const { check, write, receipt, landed } = githubReviewCheckAttempt(runs, listed, review, unconfirmed, body);
+            // An earlier attempt's write is read back, not sent again.
+            if (landed) await releaseEdges.readBack(lease.commit, landed.attempt, landed.conclusion);
+            let posted = receipt;
+            if (!posted) {
+              // Keep every write's binding, and its ledger attempt, even if the reply never arrives.
+              // A review claims the run before it PATCHes it, so an older review leaves that run alone.
+              const recorded = { ...write, attempt: releaseAttempt };
+              await lease.commit(async (tx) => {
+                if (review && check && review.checkId !== String(check.id))
+                  await tx.update(chatGitHubReviews).set({ checkId: String(check.id), updatedAt: new Date() })
+                    .where(and(eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.id, review.id),
+                      isNull(chatGitHubReviews.assessment)));
+                await tx.update(chatActions).set({ result: { ...fresh.result, unconfirmedWrite: recorded } })
+                  .where(actionScope);
+              });
+              unconfirmed = recorded;
+              await releaseEdges.intent(lease.commit);
+              posted = await request<{ id: number; html_url: string }>(
+                check ? `/check-runs/${check.id}` : "/check-runs",
+                { method: write.method, body },
+              );
+              await releaseEdges.outcome(lease.commit, status === "completed" ? conclusion : null);
+            }
             postedCheckId = String(posted.id);
             if (review)
               await lease.commit(async (tx) => {
@@ -285,7 +302,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   })
                   .where(
                     and(
-                      eq(chatGitHubReviews.id, review.id),
+                      eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.id, review.id),
                       isNull(chatGitHubReviews.assessment),
                     ),
                   );
@@ -297,7 +314,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 .set({ checkId: postedCheckId, updatedAt: new Date() })
                 .where(
                   and(
-                    eq(chatGitHubReviews.id, review.id),
+                    eq(chatGitHubReviews.companyId, action.companyId), eq(chatGitHubReviews.id, review.id),
                     isNull(chatGitHubReviews.checkId),
                     isNull(chatGitHubReviews.assessment),
                   ),
@@ -317,6 +334,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                   state,
                   checkName,
                   ...(postedCheckId ? { checkId: postedCheckId } : {}),
+                  ...(!review && state === "queued" ? { waitingForReview: true } : {}),
                   attempts: 0,
                   retryable: true,
                   unchangedPolls,
@@ -324,7 +342,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                 },
                 updatedAt: new Date(),
               })
-              .where(eq(chatActions.id, id));
+              .where(actionScope);
           });
         } catch (error) {
           // A check write that may have landed leaves its intent unresolved.
@@ -334,7 +352,7 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
             await lease.commit(async tx => {
               await tx.update(chatActions).set({ status: "processed",
                 result: { code: "head_owned_by_other_pr", owner: error.owner }, updatedAt: new Date() })
-                .where(eq(chatActions.id, id));
+                .where(actionScope);
             });
             return;
           }
@@ -351,10 +369,11 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
                     Date.now() + Math.min(300000, 1000 * 2 ** attempts),
                   ).toISOString(),
                   code: "check_publication_failed",
+                  ...(unconfirmed ? { unconfirmedWrite: unconfirmed } : {}),
                 },
                 updatedAt: new Date(),
               })
-              .where(eq(chatActions.id, id));
+              .where(actionScope);
           });
         }
       },
