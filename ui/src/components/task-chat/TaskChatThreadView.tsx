@@ -1,4 +1,5 @@
-import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useSharedRows } from "./stable-inputs";
 import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, TaskChatQuestionOrder, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { groupImageResources } from "./image-resources";
 import { groupFastReplies } from "./task-chat-adapter";
@@ -31,6 +32,7 @@ import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import type {
   TaskChatInteractionItem,
   TaskChatItem,
+  TaskChatMarkerItem,
   TaskChatTurnItem,
   TaskChatMessageItem,
   TaskChatRuntimeRequestDecision,
@@ -527,6 +529,88 @@ function renderItem(
   }
 }
 
+/** What a row draws besides its item. A row compares only the fields its kind reads (`rowRenderFields`). */
+type ThreadRowRender = Pick<TaskChatThreadViewProps, "onApprovalDecision" | "renderInteraction" | "renderBrief" | "renderMessageActions" |
+  "renderQueuedAction" | "onRuntimeRequestDecision" | "onTryAgainNoLiveExecutionPath" | "tryAgainNoLiveExecutionPathPending" | "onRetryFailedRun" |
+  "retryFailedRunId" | "attachments" | "onOpenSkill" | "onOpenBrowser" | "renderStoppedRunPause" | "companyId" | "renderTurn">;
+type ThreadRowProps = {
+  item: TaskChatItem;
+  render: ThreadRowRender;
+  questionId?: string;
+  endsQuestion?: string;
+  notice?: { content: ReactNode };
+  opening?: string;
+  retry?: TaskChatMarkerItem;
+  retryable: boolean;
+  welcome?: WelcomeAnimation;
+  historyVisible?: boolean;
+  pluginEmbedRunId?: string;
+  className?: string;
+  kindAttr?: string;
+};
+const ACTION_FIELDS: readonly (keyof ThreadRowRender)[] = ["onApprovalDecision", "renderMessageActions", "renderQueuedAction", "onRuntimeRequestDecision",
+  "onTryAgainNoLiveExecutionPath", "tryAgainNoLiveExecutionPathPending", "onRetryFailedRun", "retryFailedRunId", "attachments", "onOpenSkill", "onOpenBrowser",
+  "renderStoppedRunPause", "companyId"];
+const TURN_FIELDS = [...ACTION_FIELDS, "renderTurn"] as const;
+// A bubble without a run of its own reads only these (its turn's children and footer read the rest).
+const BUBBLE_FIELDS = ["renderMessageActions", "renderQueuedAction", "onTryAgainNoLiveExecutionPath", "tryAgainNoLiveExecutionPathPending", "attachments"] as const;
+const MARKER_FIELDS = ["onTryAgainNoLiveExecutionPath", "tryAgainNoLiveExecutionPathPending", "onRetryFailedRun", "retryFailedRunId"] as const;
+
+/** The render inputs `threadRowContent` and `renderItem` read for this item's kind. */
+function rowRenderFields(item: TaskChatItem): readonly (keyof ThreadRowRender)[] {
+  switch (item.kind) {
+    case "interaction": return ["renderInteraction"];
+    case "brief": return ["renderBrief"];
+    case "turn": return TURN_FIELDS;
+    case "message": return item.attachedTurn ? ACTION_FIELDS : BUBBLE_FIELDS;
+    case "marker": return MARKER_FIELDS;
+    case "status": return ["onApprovalDecision"];
+    case "protocol": return ["onRuntimeRequestDecision"];
+    case "record_activity": return ["companyId"];
+    case "skill_created": return ["onOpenSkill"];
+    case "browser": return ["onOpenBrowser"];
+    case "pending_question": case "task_handoff": case "decision_receipt": case "project_created": case "task_created": case "thinking":
+    case "tool": case "usage": case "activity_phase": case "plan_document": case "subagent_group": return [];
+    default: return ACTION_FIELDS;
+  }
+}
+
+function sameThreadRow(previous: ThreadRowProps, next: ThreadRowProps) {
+  const keys = Object.keys(next) as (keyof ThreadRowProps)[];
+  return keys.length === Object.keys(previous).length && keys.every(key => key === "render" || Object.is(previous[key], next[key])) &&
+    rowRenderFields(next.item).every(field => Object.is(previous.render[field], next.render[field]));
+}
+
+function threadRowContent({ item, render: r, notice, opening, retry, retryable, welcome, historyVisible = true, pluginEmbedRunId }: ThreadRowProps): ReactNode {
+  if (notice) return notice.content;
+  const renderedTurn = item.kind === "turn" ? r.renderTurn?.(item, opening) : undefined;
+  if (renderedTurn !== undefined) return renderedTurn;
+  const runId = retry?.retryable !== false ? retry?.runId : undefined;
+  const runRetry = !r.onTryAgainNoLiveExecutionPath && r.onRetryFailedRun && runId ? () => r.onRetryFailedRun!(runId) : undefined;
+  if (item.kind === "message" && welcome) return <TypewrittenWelcome item={item} historyVisible={historyVisible} onComplete={welcome.onComplete} />;
+  return renderItem(
+    item, r.onApprovalDecision, r.renderInteraction, r.renderBrief, r.renderMessageActions, r.renderQueuedAction, r.onRuntimeRequestDecision, "classic",
+    runRetry ?? r.onTryAgainNoLiveExecutionPath, runRetry ? r.retryFailedRunId === runId : r.tryAgainNoLiveExecutionPathPending,
+    retryable ? item.id : undefined, r.onRetryFailedRun, r.retryFailedRunId, r.attachments, r.onOpenSkill, r.onOpenBrowser,
+    false, r.renderStoppedRunPause, r.companyId, pluginEmbedRunId,
+  );
+}
+
+/** One history row and its answer-placement wrappers; it draws again only when `sameThreadRow` says its inputs changed. */
+const TaskChatThreadRow = memo(function TaskChatThreadRow(row: ThreadRowProps) {
+  const { item, questionId, endsQuestion } = row;
+  return (
+    <div data-conversation-typography="" data-thread-anchor={item.kind === "message" ? (item.renderKey ?? item.id) : item.id}
+      id={item.kind === "message" ? `comment-${item.id}` : undefined} className={row.className} data-thread-item-kind={row.kindAttr}>
+      <TaskChatAnswerFooterScope questionId={questionId}><TaskChatQuestionGroup questionId={questionId}>
+        {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
+        <TaskChatChronologicalItem item={item}>{threadRowContent(row)}</TaskChatChronologicalItem>
+        {endsQuestion ? <TaskChatAnswerSlot questionId={endsQuestion} /> : null}
+      </TaskChatQuestionGroup></TaskChatAnswerFooterScope>
+    </div>
+  );
+}, sameThreadRow);
+
 function isSystemLikeItem(item: TaskChatItem): boolean {
   return (
     item.kind === "marker" ||
@@ -626,7 +710,7 @@ export function TaskChatThreadView({
       return item.kind === "turn" ? decorated : { ...item, attachedTurn: decorated };
     });
   }, [compactedItems, retryMarkers, executionNotice]);
-  const { items: visibleItems, tailOpening, segmentOpening } = useMemo<{ items: TaskChatItem[]; tailOpening?: string; segmentOpening?: string }>(() => {
+  const { items: builtItems, tailOpening, segmentOpening } = useMemo<{ items: TaskChatItem[]; tailOpening?: string; segmentOpening?: string }>(() => {
     const visible = groupedItems.filter(item => !pinnedInputIds?.has(item.id));
     // At the receipt, the bubble is already below everything authored before
     // it. Freeze it there; later run items can then be placed after it. This
@@ -648,6 +732,7 @@ export function TaskChatThreadView({
     const grouped = groupFastReplies(openSegment ? visible.slice(0, -1) : visible, fastReplies.comments, fastReplies);
     return openSegment ? { items: [...grouped.items, last], segmentOpening: grouped.tailOpening } : grouped;
   }, [groupedItems, pinnedInputIds, inputHeardPoints, runOutputRuns, fastReplies]);
+  const visibleItems = useSharedRows(builtItems, item => `${item.kind}:${item.id}`);
   const tail = typeof renderTail === "function" ? renderTail(tailOpening) : renderTail;
   const pinnedItems = useMemo(() => groupedItems.filter(item => pinnedInputIds?.has(item.id)), [groupedItems, pinnedInputIds]);
   const pluginEmbedRunByItemId = useMemo(() => {
@@ -669,31 +754,13 @@ export function TaskChatThreadView({
             },
           )?.id
       : undefined;
-  // Streaming tail and header updates must not rebuild settled markdown/tool trees.
-  const history = useMemo(() => {
-    const renderVisibleItem = (item: TaskChatItem) => {
-      if (executionNotice?.itemId === item.id) return executionNotice.content;
-      const renderedTurn = item.kind === "turn" ? renderTurn?.(item, item === visibleItems.at(-1) ? segmentOpening : undefined) : undefined;
-      if (renderedTurn !== undefined) return renderedTurn;
-      const marker = item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined;
-      const runId = marker?.retryable !== false ? marker?.runId : undefined;
-      const runRetry = !onTryAgainNoLiveExecutionPath && onRetryFailedRun && runId
-        ? () => onRetryFailedRun(runId)
-        : undefined;
-      if (item.kind === "message" && onboardingWelcomeAnimation?.phase === "welcome"
-        && item.id === onboardingWelcomeAnimation.commentId) {
-        return <TypewrittenWelcome item={item} historyVisible={historyVisible} onComplete={onboardingWelcomeAnimation.onComplete} />;
-      }
-      return renderItem(
-        item, onApprovalDecision, renderInteraction, renderBrief, renderMessageActions,
-        renderQueuedAction, onRuntimeRequestDecision, "classic",
-        runRetry ?? onTryAgainNoLiveExecutionPath,
-        runRetry ? retryFailedRunId === runId : tryAgainNoLiveExecutionPathPending,
-        retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
-        false, renderStoppedRunPause, companyId,
-        pluginEmbedRunByItemId.get(item.id),
-      );
-    };
+  // Each row is a memoized component: a live event redraws only the rows whose item or inputs changed.
+  const rowRender = useMemo<ThreadRowRender>(() => ({
+    onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, onTryAgainNoLiveExecutionPath,
+    tryAgainNoLiveExecutionPathPending, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, renderStoppedRunPause, companyId, renderTurn,
+  }), [onApprovalDecision, renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, onRuntimeRequestDecision, onTryAgainNoLiveExecutionPath,
+    tryAgainNoLiveExecutionPathPending, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser, renderStoppedRunPause, companyId, renderTurn]);
+  const rows = useMemo(() => {
     const replayClass = (item: TaskChatItem) => replayMask
       ? (item.kind === "brief" ? ANALYTICS_WORK_CONTENT_CLASS : ANALYTICS_MASK_CLASS)
       : undefined;
@@ -713,77 +780,37 @@ export function TaskChatThreadView({
         questionGroupEnds.set(item.id, questionId);
       }
     });
-    const answerSlot = (item: TaskChatItem) => {
-      const id = questionGroupEnds.get(item.id);
-      return id ? <TaskChatAnswerSlot questionId={id} /> : null;
-    };
-    const renderedItems = streamlined
-      ? visibleItems.map((item) => ({ item, content: renderVisibleItem(item) }))
-          .filter((entry) => entry.content !== null)
-      : [];
-    return (
-      <>
-        {streamlined
-          ? renderedItems.map(({ item, content }, index) => (
-              <div
-                key={
-                  item.kind === "message" ? (item.renderKey ?? item.id) : item.id
-                }
-                data-conversation-typography=""
-                data-thread-anchor={
-                  item.kind === "message" ? (item.renderKey ?? item.id) : item.id
-                }
-                id={item.kind === "message" ? `comment-${item.id}` : undefined}
-                className={cn(
-                  taskChatItemSpacingClass(item, renderedItems[index - 1]?.item ?? null),
-                  item.kind === "turn" && "[&:has([data-testid=task-chat-runner-turn]:empty):not(:has([data-saved-answer-slot]:not(:empty)))]:mt-0",
-                  replayClass(item),
-                )}
-                data-thread-item-kind={
-                  item.kind === "message" ? item.author : item.kind
-                }
-              >
-                <TaskChatAnswerFooterScope questionId={questionByItemId.get(item.id)}><TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
-                  {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
-                  <TaskChatChronologicalItem item={item}>{content}</TaskChatChronologicalItem>
-                  {answerSlot(item)}
-                </TaskChatQuestionGroup></TaskChatAnswerFooterScope>
-              </div>
-            ))
-          : visibleItems.map((item, index) => (
-              <div
-                key={
-                  item.kind === "message" ? (item.renderKey ?? item.id) : item.id
-                }
-                data-conversation-typography=""
-                data-thread-anchor={
-                  item.kind === "message" ? (item.renderKey ?? item.id) : item.id
-                }
-                id={item.kind === "message" ? `comment-${item.id}` : undefined}
-                className={cn(
-                  followsFastReply(visibleItems[index - 1]) && "-mt-5",
-                  index > 0 &&
-                    item.kind === "interaction" &&
-                    item.interaction.status !== "pending" &&
-                    "-mt-3",
-                  replayClass(item),
-                )}
-              >
-                <TaskChatAnswerFooterScope questionId={questionByItemId.get(item.id)}><TaskChatQuestionGroup questionId={questionByItemId.get(item.id)}>
-                  {item.kind !== "message" || item.author !== "human" ? <TaskChatAnswerSlot atMs={taskChatAuthoredAt(item) ?? -Infinity} /> : null}
-                  <TaskChatChronologicalItem item={item}>{renderVisibleItem(item)}</TaskChatChronologicalItem>
-                  {answerSlot(item)}
-                </TaskChatQuestionGroup></TaskChatAnswerFooterScope>
-              </div>
-            ))}
-      </>
-    );
+    const rows: ThreadRowProps[] = [];
+    visibleItems.forEach((item, index) => {
+      const welcome = item.kind === "message" && onboardingWelcomeAnimation?.phase === "welcome"
+        && item.id === onboardingWelcomeAnimation.commentId ? onboardingWelcomeAnimation : undefined;
+      const row: ThreadRowProps = {
+        item, render: rowRender, questionId: questionByItemId.get(item.id), endsQuestion: questionGroupEnds.get(item.id),
+        notice: executionNotice?.itemId === item.id ? executionNotice : undefined,
+        opening: index === visibleItems.length - 1 ? segmentOpening : undefined,
+        retry: item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined, retryable: item.id === retryableMarkerId,
+        welcome, historyVisible: welcome ? historyVisible : undefined, pluginEmbedRunId: pluginEmbedRunByItemId.get(item.id),
+        className: streamlined ? undefined : cn(
+          followsFastReply(visibleItems[index - 1]) && "-mt-5",
+          index > 0 && item.kind === "interaction" && item.interaction.status !== "pending" && "-mt-3",
+          replayClass(item),
+        ),
+        kindAttr: undefined,
+      };
+      if (!streamlined || threadRowContent(row) !== null) rows.push(row);
+    });
+    if (streamlined) rows.forEach((row, index) => {
+      row.className = cn(
+        taskChatItemSpacingClass(row.item, rows[index - 1]?.item ?? null),
+        row.item.kind === "turn" && "[&:has([data-testid=task-chat-runner-turn]:empty):not(:has([data-saved-answer-slot]:not(:empty)))]:mt-0",
+        replayClass(row.item),
+      );
+      row.kindAttr = row.item.kind === "message" ? row.item.author : row.item.kind;
+    });
+    return rows;
   }, [
-    visibleItems, segmentOpening, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
-    renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, renderStoppedRunPause, executionNotice, onboardingWelcomeAnimation, historyVisible,
-    onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
-    retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
-    companyId, replayMask, pluginEmbedRunByItemId,
+    visibleItems, segmentOpening, retryMarkers, streamlined, answerQuestions, rowRender, executionNotice, onboardingWelcomeAnimation, historyVisible,
+    retryableMarkerId, replayMask, pluginEmbedRunByItemId,
   ]);
   const headerRef = useRef<HTMLDivElement>(null);
   const hasHeader = Boolean(header);
@@ -832,7 +859,7 @@ export function TaskChatThreadView({
         </div>
       ) : null}
       <TaskChatQuestionOrder items={visibleItems}>
-      {history}
+      {rows.map(row => <TaskChatThreadRow key={row.item.kind === "message" ? (row.item.renderKey ?? row.item.id) : row.item.id} {...row} />)}
       {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && !followsFastReply(visibleItems.at(-1)) && "mt-4", !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div></TaskChatQuestionGroup> : null}
       {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{executionNotice.content}</div> : null}
       {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-pinned-input="" data-thread-item-kind="human" className={cn(streamlined && taskChatItemSpacingClass(item, pinnedItems[index - 1] ?? visibleItems.at(-1) ?? null), replayMask && ANALYTICS_MASK_CLASS)}>
