@@ -340,6 +340,7 @@ import {
   validateToolContent,
   verifyToolArgumentsSignature,
 } from "./tool-content-guards.js";
+import { connectionKeepsResultText } from "./tool-access/activity/call-text-visibility.js";
 import { extendApprovedExecutionWaitDeadline } from "./approved-execution-wait.js";
 import { agentGrantPreference, agentGrantScope } from "./tool-access/connections/agent-grant.js";
 
@@ -11917,7 +11918,8 @@ export function createToolGatewayService(
     };
   }
   /** One scope per executed call: the native-provider branch notes the values it hands over inside `run`, and `mask` is the stored
-   *  result summary's mask (the run's registered values plus those). Used at every site that stores a result summary. */
+   *  result summary's mask (the run's registered values plus those). Used at every site that stores a result summary; each of those
+   *  sites also keeps no result text for a connection that holds another party's data (`keepNoText`, call-text-visibility.ts). */
   function handedOverScope() {
     const values: string[] = [];
     return {
@@ -12028,6 +12030,7 @@ export function createToolGatewayService(
       const result = connectedMcpExecution.result;
       resultValidation = await validateToolContent({
         maskSummary: await handed.mask(args.session), withholdShapeDigest: handed.handedAny(),
+        keepNoText: !(await connectionKeepsResultText(db, args.session.companyId, args.tool.connectionId)),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -12943,6 +12946,7 @@ export function createToolGatewayService(
             })();
       const resultValidation = await validateToolContent({
         maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
+        keepNoText: !(await connectionKeepsResultText(db, session.companyId, tool.connectionId)),
         value: result,
         direction: "result",
         sensitiveMode: "redact",
@@ -16293,6 +16297,8 @@ export function createToolGatewayService(
           // A value a native provider handed over (1Password) is registered for this run (when the session has one) before its result gets here,
           // and noted for this call either way: the stored summary masks it, whatever shape the result gives it (a bare text, not only a JSON member).
           maskSummary: await handed.mask(session), withholdShapeDigest: handed.handedAny(),
+          // A connection that holds another party's data keeps only the result's hash, size and outcome (call-text-visibility.ts).
+          keepNoText: !(await connectionKeepsResultText(db, session.companyId, tool.connectionId)),
           value: result,
           direction: "result",
           sensitiveMode: "redact",

@@ -106,6 +106,8 @@ import { secretService } from "../services/secrets.js";
 import { logger } from "../middleware/logger.js";
 import { getRunLogStore } from "../services/run-log-store.js";
 import { listCompanyProviderToolIcons } from "../services/tool-access/catalog/icons.js";
+import { readCallTextVisibility } from "../services/tool-access/activity/call-text-visibility.js";
+import { withholdRunDecisionText } from "../services/tool-access/activity/service.js";
 import { mcpAppToolCallSchema } from "@paperclipai/shared";
 import { RailwayError } from "../services/railway.js";
 import type { VercelConnectClient } from "../services/vercel-connect.js";
@@ -3477,7 +3479,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const result = await svc.getRunDecisionLookup(companyId, req.params.runId as string);
-    res.json({ ...result, decisions: await filterConnectionManagementRows(db, req, "connections:audit", result.decisions, row => ({ connectionId: row.invocation.connectionId, issueId: row.invocation.issueId })) });
+    const decisions = await filterConnectionManagementRows(db, req, "connections:audit", result.decisions, row => ({ connectionId: row.invocation.connectionId, issueId: row.invocation.issueId }));
+    // A reader that does not hold a call's connection gets its hash, size and outcome, not its text (call-text-visibility.ts).
+    const mayReadText = await readCallTextVisibility(db, { companyId, actor: req.actor, connectionIds: decisions.map(row => row.invocation.connectionId) });
+    res.json({ ...result, decisions: decisions.map(row => mayReadText(row.invocation) ? row : withholdRunDecisionText(row)) });
   });
 
   router.get("/companies/:companyId/tools/trust-rules", managementGuard("connections:profiles", "GET /companies/:companyId/tools/trust-rules", { personal: true }), async (req, res) => {
