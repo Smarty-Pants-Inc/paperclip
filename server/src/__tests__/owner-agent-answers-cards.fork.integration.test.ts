@@ -18,9 +18,11 @@ import {
   issueComments,
   issues,
   issueThreadInteractions,
+  principalPermissionGrants,
   userCompanyPreferences,
   userInboxAgentPolicies,
 } from "@paperclipai/db";
+import { agentRoutes } from "../routes/agents.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -89,7 +91,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   }
   type World = Awaited<ReturnType<typeof world>>;
 
-  const mounts = [primaryConversationWriteGate, issueRoutes, approvalRoutes, attentionRoutes, primaryAgentListingRoutes] as never[];
+  const mounts = [primaryConversationWriteGate, issueRoutes, approvalRoutes, attentionRoutes, primaryAgentListingRoutes,
+    agentRoutes] as never[];
   const app = (actor: unknown) => routeApp(ctx.db, actor as never, ...(mounts as Parameters<typeof routeApp>[2][]));
 
   /** A run of `agentId` started by `who`'s own message in their chat `chatId` (revision 4's origin A), unless `start` says otherwise. */
@@ -456,28 +459,35 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   it("A15: the consent gate counts only a person's own acceptance or the verified relay, once, and the action's own check still runs", async () => {
     const w = await world();
     await switchFor(w, w.asP, true);
-    // The consent gate's caller: changing another agent's instructions needs an accepted, displayed change.
-    const target = `agent-instructions:${w.X}`;
-    const change = { ...CONFIRMATION, target: { type: "custom", key: target, label: "X's instructions" },
-      detailsMarkdown: "```diff\n-old line\n+new line\n```" };
+    // SP may only suggest changes to X's profile: a change needs an accepted card that shows it (the consent gate).
+    const suggest = async () => ctx.db.insert(principalPermissionGrants).values({ companyId: w.companyId,
+      principalType: "agent", principalId: w.SP, permissionKey: "agents:suggest-changes", scope: null }).returning();
+    const [grant] = await suggest();
+    const change = { ...CONFIRMATION, target: { type: "custom", key: `agent:${w.X}:profile`, label: "Asker's title" },
+      detailsMarkdown: "```diff\n-title: Asker\n+title: Launch asker\n```" };
     const earlier = await runFrom(w, w.SP, w.P, w.pChat);
-    const agentAccepted = await card(w, { issueId: w.pChat, kind: "request_confirmation", createdByAgentId: w.SP,
-      sourceRunId: earlier.runId, addresseeUserId: w.P, payload: change, status: "accepted",
-      resolvedByAgentId: w.W, resolvedAt: new Date(), result: { version: 1, outcome: "accepted" } });
-    expect(agentAccepted.status).toBe("accepted");
-    const consent = async () => {
-      const { changeConsentGateService } = await import("../services/change-consent-gate.js");
-      const run = await runFrom(w, w.SP, w.P, w.pChat);
-      return changeConsentGateService(ctx.db).assertConsented({ companyId: w.companyId, actorAgentId: w.SP,
-        actorRunId: run.runId, targetKeys: [target] }).then(() => "consented", (error: { status?: number }) => `refused ${error.status}`);
-    };
-    expect(await consent()).toBe("refused 403");
-    // A fresh card, accepted by P himself signed in.
-    const fresh = await card(w, { issueId: w.pChat, kind: "request_confirmation", createdByAgentId: w.SP,
-      sourceRunId: earlier.runId, addresseeUserId: w.P, payload: change });
+    const shown = (values: Record<string, unknown>) => card(w, { issueId: w.pChat, kind: "request_confirmation",
+      createdByAgentId: w.SP, sourceRunId: earlier.runId, addresseeUserId: w.P, payload: change, title: "Retitle the asker?", ...values });
+    const retitle = async () => request((await runFrom(w, w.SP, w.P, w.pChat)).http).patch(`/api/agents/${w.X}`)
+      .send({ title: "Launch asker" });
+    // An agent accepted SP's card (where its policy let it): not consent.
+    await shown({ status: "accepted", resolvedByAgentId: w.W, resolvedAt: new Date(), result: { version: 1, outcome: "accepted" } });
+    const byAgentAcceptance = await retitle();
+    expect(byAgentAcceptance.status, byAgentAcceptance.text).toBe(403);
+    // A fresh card that P accepts himself, signed in: the change is made once, and refused the second time.
+    const fresh = await shown({});
     const byP = await accept(app(w.asP), w.pChat, fresh.id);
     expect(byP.status, byP.text).toBe(200);
-    expect(await consent()).toBe("consented");
+    const once = await retitle();
+    expect(once.status, once.text).toBe(200);
+    expect(once.body.title).toBe("Launch asker");
+    const again = await retitle();
+    expect(again.status).toBe(403);
+    // The action's own check still runs: without SP's suggest grant, P's fresh acceptance does not make the change.
+    await ctx.db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.id, grant!.id));
+    const third = await shown({});
+    expect((await accept(app(w.asP), w.pChat, third.id)).status).toBe(200);
+    expect((await retitle()).status).toBe(403);
   }, 60_000);
 
   it("A16: a card the asker marked own_click_required is refused to SP, and P answers it himself", async () => {
