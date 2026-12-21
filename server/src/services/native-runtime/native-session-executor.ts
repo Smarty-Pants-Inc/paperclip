@@ -539,6 +539,7 @@ import {
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
 import { readNativeRunnerRetirement, recordNativeRunnerRetirementStopped, rememberNativeRunnerIncarnation, stopRetiredRemoteRunner,
   supersedeNativeRunnerRetirement, type NativeRetiredRunner } from "./native-runner-retirement.js";
+// Fork: a warm continuation whose staged provider pack is missing uploads the server's admitted pack (stageProviderPackFromServer), as a cold start does.
 
 type ActiveNativeSession = {
   session: NativeSession;
