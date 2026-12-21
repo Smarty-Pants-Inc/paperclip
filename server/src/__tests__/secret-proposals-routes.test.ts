@@ -416,8 +416,13 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     it("removes the cached expiry when the company deletion owner commits", async () => {
       await create(); await start(); await settle(1);
       expect(coordinator!.nextWakeAt()).not.toBeNull();
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
-        .where(eq(heartbeatRuns.id, fixture.heartbeatRunId));
+      // Fork design difference (Ruling C, signed): company deletion refuses while saved run history exists, and the
+      // proposal's origin run is history. Remove that history (its activity
+      // row first, then the run, which cascades the proposal) so the deletion
+      // transaction runs; the coordinator still holds the cached deadline
+      // until the deletion owner notifies secretProposalExpiry.
+      await db.delete(activityLog).where(eq(activityLog.companyId, fixture.companyId)); // Fork design difference (Ruling C, signed)
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.heartbeatRunId)); // Fork design difference (Ruling C, signed)
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, fixture.issueId));
       // The deletion fixture has no live resources; its agent has already
       // finished termination before entering the company deletion transaction.
