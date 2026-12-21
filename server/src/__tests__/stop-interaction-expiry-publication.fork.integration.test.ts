@@ -1,4 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { initTelemetry, resetTelemetryForTests } from "../telemetry.js";
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +12,9 @@ import {
   agents,
   authUsers,
   companies,
+  companySecretProposals,
+  executionWorkspaces,
+  heartbeatRuns,
   issueComments,
   issueRelations,
   issues,
@@ -215,6 +222,99 @@ describe("stop interaction expiry publications", () => {
     expect(wakes).toHaveLength(1);
     expect(wakes[0]).toMatchObject({ reason: "issue_commented", status: "queued" });
     expect(wakes[0]!.payload).toMatchObject({ issueId: f.cId, commentId: comments[0]!.id });
+  });
+
+  it.each(["reopen", "assignment", "comment", "proposal"])("publishes %s activity only from the committed stop", async kind => {
+    const f = await seed();
+    const { db, companyId, wId, wAgentId } = f;
+    const patch: Record<string, unknown> = { status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect" } };
+    let expected: string[];
+    if (kind === "reopen") {
+      await db.update(issues).set({ status: "done" }).where(eq(issues.id, wId));
+      await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: wId, mode: "isolated", strategyType: "git_worktree",
+        name: "Archived", status: "archived", cleanupReason: "issue_terminal" });
+      expected = ["execution_workspace.source_issue_reopened"];
+    } else if (kind === "assignment") {
+      const previous = randomUUID();
+      await db.insert(authUsers).values({ id: previous, name: "Prior", email: `${previous}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+      await db.update(issues).set({ visibility: "private", privacyRootIssueId: wId, createdByUserId: f.userId,
+        responsibleUserId: previous, assigneeAgentId: null, status: "todo" }).where(eq(issues.id, wId));
+      patch.assigneeAgentId = wAgentId;
+      expected = ["issue_access_grant.created", "issue_access_grant.created"];
+    } else if (kind === "comment") {
+      await db.update(issueThreadInteractions).set({ kind: "request_confirmation",
+        payload: { version: 1, prompt: "Confirm?", supersedeOnUserComment: true } }).where(eq(issueThreadInteractions.id, f.interactionId));
+      Object.assign(patch, { comment: "Hold for inspection", commentSchemaBlocks: [] });
+      expected = ["issue.thread_interaction_expired"];
+    } else {
+      const proposalId = randomUUID(), expiresAt = new Date(Date.now() + HOUR), originRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: originRunId, companyId, issueId: wId, agentId: wAgentId, status: "succeeded" });
+      await db.update(issueThreadInteractions).set({ kind: "request_confirmation", payload: { version: 1, prompt: "Approve?",
+        secretProposal: { version: 1, proposalId, sourceSecretLabel: "Example", configPath: "env.EXAMPLE", targetAgentId: wAgentId,
+          targetAgentName: "Blocker", justification: "Example", expiresAt: expiresAt.toISOString() } } }).where(eq(issueThreadInteractions.id, f.interactionId));
+      await db.insert(companySecretProposals).values({ id: proposalId, companyId, kind: "secret", proposedByAgentId: wAgentId,
+        proposedName: "Example", proposedKey: "EXAMPLE", justification: "Example", expiresAt, originRunId, originIssueId: wId, interactionId: f.interactionId });
+      patch.status = "cancelled";
+      delete patch.unblockDescriptor;
+      expected = ["secret.proposal.expired", "issue.thread_interaction_expired"];
+    }
+    const observed: string[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
+      if (event.type === "activity.logged") observed.push(String(event.payload.action));
+    });
+    const stop = () => request(f.app).patch(`/api/issues/${wId}`).send(patch);
+    try {
+      await db.transaction(async tx => {
+        await tx.select().from(issues).where(eq(issues.id, f.cId)).for("update");
+        expect((await stop()).status).toBeGreaterThanOrEqual(400);
+      });
+      const rolledBack = observed.splice(0);
+      await stop().expect(200);
+      expect(observed.filter(event => expected.includes(event)).sort()).toEqual(expected.sort());
+      expect(rolledBack).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it("sends only the committed interaction resolution to a local telemetry collector", async () => {
+    const f = await seed();
+    const home = createIsolatedTestHome();
+    const events: string[] = [];
+    const collector = createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      for (const event of JSON.parse(body).events) events.push(event.name);
+      res.writeHead(200).end();
+    });
+    try {
+      collector.listen(0, "127.0.0.1");
+      await once(collector, "listening");
+      const address = collector.address();
+      if (!address || typeof address === "string") throw new Error("No local collector");
+      vi.stubEnv("PAPERCLIP_HOME", home.home);
+      vi.stubEnv("PAPERCLIP_TELEMETRY_ENDPOINT", `http://127.0.0.1:${address.port}/ingest`);
+      // Enable only the isolated client, pointed exclusively at the loopback listener.
+      for (const key of ["PAPERCLIP_TELEMETRY_DISABLED", "DO_NOT_TRACK", "CI", "CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "GITHUB_ACTIONS", "GITLAB_CI"]) vi.stubEnv(key, undefined);
+      const client = initTelemetry({ enabled: true }, { env: {} });
+      vi.unstubAllEnvs();
+      if (!client) throw new Error("No isolated telemetry client");
+      const cancel = () => request(f.app).patch(`/api/issues/${f.wId}`).send({ status: "cancelled" });
+      await f.db.transaction(async tx => {
+        await tx.select().from(issues).where(eq(issues.id, f.cId)).for("update");
+        expect((await cancel()).status).toBeGreaterThanOrEqual(400);
+      });
+      await client.flush();
+      expect(events.filter(name => name === "interaction.resolved")).toEqual([]);
+      await cancel().expect(200);
+      await client.flush();
+      expect(events.filter(name => name === "interaction.resolved")).toHaveLength(1);
+    } finally {
+      resetTelemetryForTests();
+      vi.unstubAllEnvs();
+      collector.close();
+      home.cleanup();
+    }
   });
 
   it("publishes nothing when every stop attempt rolls back", async () => {
