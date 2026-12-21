@@ -20,7 +20,8 @@ import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { initialSaveDispatch } from "./remote-workspace-initial-save.js";
 import { initialRecipe } from "./remote-workspace-initial-recipe.js";
-import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
+import { createSavedWorkspaceLoader, prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace, saveRemoteWorkspace } from "./remote-workspaces.js";
+import { createRemoteWorkspaceFiles } from "./remote-workspace-files.js";
 
 const exec = promisify(execFile);
 const git = async (cwd: string, ...args: string[]) => (await exec("git", args, { cwd, env: {
@@ -208,6 +209,32 @@ describe("fresh workspace restore from its sealed recipe", () => {
       eq(executionWorkspaceSnapshots.companyId, companyId), eq(executionWorkspaceSnapshots.id, saved.snapshotId)));
     expect(snapshot?.objectKey).toEqual(expect.any(String));
     expect(await countFiles(storageRoot)).toBeGreaterThan(0);
+  }, 180_000);
+
+  it("opens a recipe-only restore point through the saved-workspace loader and Files", async () => {
+    const { input, read, ready, storageRoot, companyId } = await readyToRun();
+    const saved = await saveRemoteWorkspace({ ...input, workspace: await read(), assertOwned: async () => {} });
+    expect(await countFiles(storageRoot)).toBe(0);
+    const workspace = await read();
+    const recipe = initialRecipe(workspace)!;
+    expect(recipe.publication).toMatchObject({ snapshotId: saved.snapshotId, restorePoint: "recipe" });
+    const nested = recipe.repositories.find(pin => pin.path !== ".")!;
+    const loadSavedWorkspace = createSavedWorkspaceLoader(db, input.storage);
+    const loaded = await loadSavedWorkspace({ companyId, workspaceId: input.workspace.id, snapshotId: saved.snapshotId });
+    try {
+      expect(await fs.readFile(path.join(loaded.root, "note"), "utf8")).toBe("main");
+      expect(await fs.readFile(path.join(loaded.root, nested.path, "note"), "utf8")).toBe("one");
+    } finally { await loaded.cleanup(); }
+    const files = await createRemoteWorkspaceFiles(db, { loadSavedWorkspace }).open({ companyId, workspaceId: input.workspace.id });
+    expect(files?.source.kind).toBe("saved");
+    try {
+      expect(await files!.read("note", { maxBytes: 1024 })).toEqual(Buffer.from("main"));
+      expect(await files!.read(`${nested.path}/note`, { maxBytes: 1024 })).toEqual(Buffer.from("one"));
+      const listed = await files!.list({ mode: "all", limit: 100, offset: 0, maxScannedEntries: 500, maxDepth: 5 });
+      expect(listed.entries.map(entry => entry.relativePath)).toEqual(expect.arrayContaining(["note", ".paperclip-repositories"]));
+      const nestedFiles = await files!.list({ relativePath: nested.path, mode: "all", limit: 100, offset: 0, maxScannedEntries: 500, maxDepth: 5 });
+      expect(nestedFiles.entries.map(entry => entry.relativePath)).toEqual(expect.arrayContaining([`${nested.path}/note`]));
+    } finally { await files!.close(); }
   }, 180_000);
 
   it("restores a new run from the recipe by re-cloning every pin", async () => {
