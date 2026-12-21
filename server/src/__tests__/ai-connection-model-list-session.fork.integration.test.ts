@@ -1,7 +1,8 @@
 // Integration test (real embedded Postgres, real configuration and session preparation; the provider is never
 // started). Two native Pi agents share one routed AI connection and each holds a saved task session. Editing only
 // the connection's stored model list must keep both saved sessions. Rotating the connection's credential, or
-// moving its grant, must still start them over.
+// moving its grant, must still start them over. A session saved before the model list left the fingerprint
+// (the previous composition, which hashed it) resumes once and is saved again under the new one.
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28,7 +29,8 @@ import { environmentService } from "../services/environments.js";
 import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/execution-configuration.js";
 import { prepareHeartbeatSession, resolveHeartbeatAdapterSession } from "../services/heartbeat/session-preparation.js";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
-import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
+import { managedAiHomeEnvironment, managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/managed-ai-runtime-env";
+import { attachPaperclipSessionMetadataToSessionParams, buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { removeNativeHarnessBackup } from "../services/native-runtime/native-harness-backup-cleanup.js";
@@ -459,5 +461,68 @@ describePostgres("an AI connection's stored model list and saved Pi sessions", (
     const next = await prepareRun(f, agent!, nextBinding);
     expect(next.session.resetTaskSession).toBe(true);
     expect(next.session.sessionResetReason).not.toBeNull();
+  }, 180_000);
+
+  /** The previous composition (fix-line 4733e2b8), frozen: it hashed managedAiRouting with its models list. */
+  function previousFingerprintConfig(config: Record<string, unknown>, managedHome: string | undefined): Record<string, unknown> {
+    if (!managedHome) return config;
+    const env = { ...(config.env as Record<string, unknown> | undefined) };
+    const stable = managedAiHomeEnvironment("<managed-ai-home>");
+    for (const [key, value] of Object.entries(managedAiHomeEnvironment(managedHome))) {
+      if (env[key] === value) env[key] = stable[key];
+    }
+    if (env.GEMINI_HOME === path.join(managedHome, "provider")) env.GEMINI_HOME = path.join("<managed-ai-home>", "provider");
+    const managed = config.managedAiConnection as Record<string, unknown> | undefined;
+    if (managed?.sessionIdentity) {
+      for (const key of [
+        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+        "OPENAI_API_KEY", "CODEX_API_KEY", "OPENROUTER_API_KEY", "XAI_API_KEY",
+        "GROK_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+        "OPENCODE_AUTH_JSON", "OPENCODE_CONFIG_CONTENT",
+      ]) {
+        if (env[key]) env[key] = "<managed-ai-credential>";
+      }
+    }
+    return {
+      ...config,
+      env,
+      ...(managed?.sessionIdentity ? { managedAiConnection: { ...managed, identity: managed.sessionIdentity } } : {}),
+    };
+  }
+
+  it("upgrade: a session saved under the previous fingerprint (model list hashed) resumes once, then is saved under the new one", async () => {
+    const f = await seed();
+    const [agent] = f.agents;
+    await saveKeptSessions(f, [agent!]);
+    const current = await prepareRun(f, agent!);
+    const input = current.session.sessionConfigMetadataInput;
+    const routing = input.effectiveAdapterConfig.managedAiRouting as Record<string, unknown> | undefined;
+    expect(routing?.models, "the run's routing carries the stored model list").toEqual(baseRouting.models);
+
+    // The compatibility candidate hashes exactly what the previous composition hashed.
+    expect(managedAiSessionFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome, { retainRoutingModels: true }))
+      .toEqual(previousFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome));
+    const previous = await buildEffectiveRunSessionConfigMetadata({ ...input, retainManagedAiRoutingModels: true });
+    expect(previous.fingerprint).not.toBe(current.session.sessionConfigMetadata.fingerprint);
+
+    // Save the task session as the previous build did.
+    const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agent!.agentId));
+    await db.update(agentTaskSessions).set({
+      sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
+        row!.sessionParamsJson as Record<string, unknown>, current.session.configuredModel, previous),
+    }).where(eq(agentTaskSessions.id, row!.id));
+
+    const upgraded = await prepareRun(f, agent!);
+    expect(upgraded.session.resetTaskSession, String(upgraded.session.sessionResetReason)).toBe(false);
+    expect(upgraded.session.taskResumeSessionId).toBe(agent!.sessionId);
+
+    const [resaved] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agent!.agentId));
+    const savedParams = resaved!.sessionParamsJson as Record<string, unknown>;
+    expect(Object.values(savedParams)).toContain(upgraded.session.sessionConfigMetadata.fingerprint);
+    expect(Object.values(savedParams)).not.toContain(previous.fingerprint);
+
+    const after = await prepareRun(f, agent!);
+    expect(after.session.resetTaskSession).toBe(false);
+    expect(after.session.taskResumeSessionId).toBe(agent!.sessionId);
   }, 180_000);
 });

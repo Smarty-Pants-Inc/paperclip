@@ -13,14 +13,19 @@ export function managedAiHomeEnvironment(home: string): Record<string, string> {
   };
 }
 
-/** Only the server-created credential home is volatile; retain all other config. */
+/**
+ * Only the server-created credential home is volatile; retain all other config.
+ * The routing's catalog-only `models` list is left out; `retainRoutingModels` hashes it
+ * as sessions saved before that exclusion did.
+ */
 export function managedAiSessionFingerprintConfig(
   config: Record<string, unknown>,
   managedHome: string | undefined,
+  options: { retainRoutingModels?: boolean } = {},
 ): Record<string, unknown> {
   const routing = config.managedAiRouting;
   let fingerprintRouting: Record<string, unknown> | undefined;
-  if (routing && typeof routing === "object" && !Array.isArray(routing)) {
+  if (!options.retainRoutingModels && routing && typeof routing === "object" && !Array.isArray(routing)) {
     const { models: _models, ...withoutModels } = routing as Record<string, unknown>;
     fingerprintRouting = withoutModels;
   }

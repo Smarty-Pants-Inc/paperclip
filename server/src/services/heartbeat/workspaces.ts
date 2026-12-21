@@ -2946,6 +2946,8 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   retainPiModel?: boolean;
   retainPiEnvironmentLifecycle?: boolean;
   retainEnvironmentConfigKeys?: readonly string[];
+  /** Hash managedAiRouting.models as sessions saved before the model list left the fingerprint did. */
+  retainManagedAiRoutingModels?: boolean;
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
   /** Compatibility candidate only: the saved session's skill versions by key (smarty-dev#25608). */
   previousSkillVersions?: Readonly<Record<string, string>>;
@@ -2956,7 +2958,8 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     pathKind: "absolute", readPolicy: "root_bound", readable: input.managedInstructions.contentHash !== null,
     ...(input.managedInstructions.contentHash !== null ? { contentHash: input.managedInstructions.contentHash } : {}),
   } : await resolveInstructionsConfigFingerprintMetadata(input.effectiveAdapterConfig);
-  const effectiveAdapterConfig = { ...managedAiSessionFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome) };
+  const effectiveAdapterConfig = { ...managedAiSessionFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome,
+    { retainRoutingModels: input.retainManagedAiRoutingModels === true }) };
   // Migration 0443 cleared the stored per_turn creation default from native
   // agents. Fingerprint an unset lifecycle as that stored value so clearing it
   // keeps saved task sessions and their provider history. An explicit change
