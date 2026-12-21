@@ -18,7 +18,7 @@ import {
 } from "@/lib/issue-chat-bootstrap";
 import { isColdIssueChat } from "@/lib/issueDetailCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
-import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
+import { useUnverifiedSession } from "@/hooks/useUnverifiedSession";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
@@ -87,7 +87,9 @@ export function AgentChat() {
     refetchOnWindowFocus: false,
   });
   const session = useQuery(accountSessionQueryOptions);
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(client);
+  // The direct agent chat holds on any unverified state, an outage included: build 14
+  // never painted a saved agent chat there, and its saved detail record arrived later.
+  const holdSavedPaint = useUnverifiedSession(client);
   const userId =
     session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const rawEarlyPayload =
