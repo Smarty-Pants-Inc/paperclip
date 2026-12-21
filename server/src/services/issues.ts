@@ -6056,14 +6056,19 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
+  const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
   const scheduledMonitorNow = Date.now();
   for (const node of evidenceNodes.values()) {
-    if (blockerHasLiveScheduledReviewMonitor(node, scheduledMonitorNow)) {
+    const assignee = node.assigneeAgentId ? agentsById.get(node.assigneeAgentId) : undefined;
+    if (
+      blockerHasLiveScheduledReviewMonitor(node, scheduledMonitorNow) &&
+      assignee &&
+      assignee.companyId === companyId &&
+      BLOCKER_ATTENTION_INVOKABLE_AGENT_STATUSES.has(assignee.status)
+    ) {
       explicitWaitingIssueIds.add(node.id);
     }
   }
-
-  const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
 
   type PathClassification = {
     covered: boolean;
