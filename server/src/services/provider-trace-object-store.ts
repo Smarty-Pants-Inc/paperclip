@@ -10,6 +10,7 @@ import {
 } from "./object-byte-journal.js";
 import { deriveLocalEncryptedInstanceSecret } from "../secrets/local-encrypted-provider.js";
 import type { StorageProvider } from "../storage/types.js";
+// Fork: raw provider traces are hidden and kept, never deleted; hide releases the capture owner and says "hidden; kept".
 
 const CHUNK_BYTES = 1024 * 1024;
 const MAX_CAPTURE_BYTES = 192 * CHUNK_BYTES;
@@ -296,6 +297,6 @@ export function createProviderTraceObjectStore(
     }
     return true;
   }
-  return { open, finish, read, readChunks, remove, settled, stopRun };
+  return { open, finish, read, readChunks, remove, settled, stop, stopRun };
 }
 export type ProviderTraceObjectStore = ReturnType<typeof createProviderTraceObjectStore>;

@@ -27,7 +27,6 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
-  Trash2,
 } from "lucide-react";
 import { heartbeatsApi, type ProviderTraceInspection } from "@/api/heartbeats";
 import { accessApi } from "@/api/access";
@@ -59,6 +58,7 @@ import {
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 import { useCopyAction } from "@/lib/use-copy-action";
+// Fork: raw provider traces are hidden and kept, never deleted; hide releases the capture owner and says "hidden; kept".
 
 type TraceEntry = Record<string, unknown>;
 type InspectorView = "overview" | "pipeline" | "trace";
@@ -157,7 +157,7 @@ function traceBadgeLabel(status: string, expiresAt: string | Date) {
   if (status === "capturing") return "Raw trace enabled";
   if (status === "incomplete") return "Incomplete";
   if (status === "truncated") return "Truncated";
-  if (status === "deleted") return "Deleted";
+  if (status === "deleted") return "Hidden; kept";
   if (status === "expired") return "Expired";
   const remainingMs = new Date(expiresAt).getTime() - Date.now();
   if (!Number.isFinite(remainingMs) || remainingMs <= 0) return "Expired";
@@ -939,7 +939,7 @@ export function RunnerInspector({
     if (currentAccess?.runId !== runId || currentAccess.allowed !== true) {
       return;
     }
-    if (!window.confirm("Delete this raw trace immediately? This cannot be undone.")) return;
+    if (!window.confirm("Hide this raw trace? It will be hidden; kept under the trace rules.")) return;
     rawTraceAccessEpochRef.current += 1;
     const deletionAccess: RawTraceAccess = {
       ...currentAccess,
@@ -1069,7 +1069,7 @@ export function RunnerInspector({
             />
           ) : null}
           {actionError !== null && actionError !== undefined ? (
-            <QueryErrorState className="m-4" error={actionError} action="delete the raw trace" />
+            <QueryErrorState className="m-4" error={actionError} action="hide the raw trace" />
           ) : null}
           {!loading && !loadError && canInspectRaw === false ? (
             <div className="m-4 rounded-md border border-border bg-muted/20 p-4">
@@ -1234,7 +1234,7 @@ export function RunnerInspector({
           {canInspectRaw === true && inspection?.trace?.runId === runId ? (
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border p-3">
               <p className="text-xs text-muted-foreground">{inspection.trace.frameCount} frames · {formatBytes(inspection.trace.byteCount)} · expires {new Date(inspection.trace.expiresAt).toLocaleString()}</p>
-              <div className="flex gap-2"><Button size="sm" variant="outline" onClick={() => void downloadTrace()}><Download className="mr-1.5 h-4 w-4" />Download exact trace</Button><Button size="sm" variant="destructive" onClick={() => void deleteTrace()}><Trash2 className="mr-1.5 h-4 w-4" />Delete trace</Button></div>
+              <div className="flex gap-2"><Button size="sm" variant="outline" onClick={() => void downloadTrace()}><Download className="mr-1.5 h-4 w-4" />Download exact trace</Button><Button size="sm" variant="outline" onClick={() => void deleteTrace()}><EyeOff className="mr-1.5 h-4 w-4" />Hide trace</Button></div>
             </div>
           ) : null}
         </div>
