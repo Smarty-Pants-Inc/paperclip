@@ -1,6 +1,7 @@
 import { readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { DEFERRED_WAKE_CONTEXT_KEY } from "../../../lib/queued-comment-context.js";
-import { enrichPromotedWakeContext, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
+// Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+import { enrichPromotedWakeContext, isPersonCommentWake, wakeMustNotJoinActiveRun, withMergedWakeReasons } from "../domain/context.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../domain/policy.js";
 import {
   decideQueuedCommentAction,
@@ -56,6 +57,18 @@ const UNSUCCESSFUL_HEARTBEAT_RUN_TERMINAL_STATUSES = new Set([
 ]);
 const STRANDED_ISSUE_RECOVERY_ORIGIN_KIND = "stranded_issue_recovery";
 const INTERRUPTED_PREPARATION_RETRY_REASON = "interrupted_preparation";
+// Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+const PERSON_COMMENT_WAKE_REASONS = new Set([
+  "issue_commented",
+  "issue_reopened_via_comment",
+  "issue_comment_mentioned",
+]);
+
+function isPersonCommentRun(run: Pick<RunSnapshot, "contextSnapshot">): boolean {
+  const wakeReason = readNonEmptyString(run.contextSnapshot.wakeReason);
+  return (wakeReason !== null && PERSON_COMMENT_WAKE_REASONS.has(wakeReason))
+    || readNonEmptyString(run.contextSnapshot.source)?.startsWith("issue.comment") === true;
+}
 
 function isExecutionReviewParticipantRecoveryRun(run: Pick<RunSnapshot, "contextSnapshot">): boolean {
   return readNonEmptyString(run.contextSnapshot.retryReason) === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON;
@@ -159,10 +172,17 @@ async function runReleaseDrain(
   const processedWakeIds = new Set<string>();
   const preservedWakeIds: string[] = [];
 
+  // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+  const finishingPersonRunStartedAt = isPersonCommentRun(run)
+    ? run.startedAt ?? run.createdAt ?? null
+    : null;
+
   while (true) {
     const candidate = await ports.transaction.findNextDeferredWake({
       companyId: run.companyId, issueId: issue.id,
       ...(preservedWakeIds.length ? { excludedWakeIds: preservedWakeIds } : {}),
+      // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+      ...(finishingPersonRunStartedAt ? { finishingPersonRunStartedAt } : {}),
     });
     if (!candidate) break;
     if (processedWakeIds.has(candidate.id)) {
@@ -1052,6 +1072,14 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       if (run) return { kind: "coalesced", run };
     }
 
+    // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+    const incomingPersonComment = isPersonCommentWake({
+      requestedByActorType: input.requestedByActorType,
+      requestedByActorId: input.requestedByActorId,
+      wakeCommentId: input.wakeCommentId,
+      contextSnapshot: input.contextSnapshot,
+      payload: input.payload,
+    });
     const existingDeferred =
       (interactionReceipt || input.allowRunCoalescing === false)
         ? null
@@ -1060,6 +1088,8 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             agentId: input.agentId,
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
+            // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+            personComment: incomingPersonComment,
             ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
                   durableActor: {
