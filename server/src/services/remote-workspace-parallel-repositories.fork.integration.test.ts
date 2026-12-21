@@ -6,15 +6,17 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agents, closeCheckpointDb, companies, createDb, environmentLeases, environments, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, closeCheckpointDb, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
+import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { initialRecipe } from "./remote-workspace-initial-recipe.js";
 import { joinInitialSave } from "./remote-workspace-initial-save.js";
 import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWorkspace } from "./remote-workspaces.js";
@@ -364,7 +366,7 @@ describe("parallel remote workspace repository preparation", () => {
       projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
       source: { kind: "empty" as const, repositories } });
     const workspaceInput = { db, storage, runId, target, workspace, lease, deferInitialSave: true };
-    return { input: workspaceInput, target, fixtureDir, gate, repositories, companyId, issueId, agentId, environmentId };
+    return { input: workspaceInput, target, fixtureDir, gate, repositories, companyId, issueId, agentId, environmentId, storage };
   }
 
   async function settleInitialStaging(ready: Awaited<ReturnType<typeof prepareRemoteWorkspace>>, runId: string) {
@@ -492,5 +494,62 @@ describe("parallel remote workspace repository preparation", () => {
       const entries = await fs.readdir(repositoriesDir).catch(() => []);
       expect(entries.filter(entry => entry.includes(".preparing-"))).toEqual([]);
     }
+  }, 120_000);
+
+  it("prepares recovery repositories one at a time in source order", async () => {
+    const fixture = await fresh({ urls: source.urls.slice(0, 3) });
+    const first = prepareRemoteWorkspace(fixture.input);
+    const firstStarted = await fixture.gate.waitForStarts(3);
+    expect(firstStarted).toHaveLength(3);
+    for (const starter of firstStarted) {
+      fixture.gate.release(starter);
+      await fixture.gate.waitForEnd(starter.pid);
+    }
+    const initial = await first;
+    await settleInitialStaging(initial, fixture.input.runId);
+    const readWorkspace = async () => (await db.select().from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, fixture.input.workspace.id)))[0]!;
+    const abandonedWorkspace = await readWorkspace();
+    const authority = readRemoteWorkspaceAuthority(abandonedWorkspace.metadata)!;
+    expect(authority.snapshotId).toBeNull();
+    expect(authority.location).toBeTruthy();
+    expect(initialRecipe(abandonedWorkspace)?.sealedAt).toEqual(expect.any(String));
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, fixture.input.runId));
+    await db.transaction(async tx => {
+      await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: fixture.companyId, workspaceId: fixture.input.workspace.id,
+        runId: fixture.input.runId, epoch: authority.epoch, snapshotId: null, location: authority.location! });
+    });
+    await fs.writeFile(path.join(fixture.fixtureDir, "events.log"), "");
+    fixture.gate.events.length = 0;
+
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: fixture.companyId, agentId: fixture.agentId,
+      nativeIssueId: fixture.issueId, runtimeMode: "native", status: "running" });
+    const [leaseRow] = await db.insert(environmentLeases).values({ companyId: fixture.companyId,
+      environmentId: fixture.environmentId, heartbeatRunId: runId, issueId: fixture.issueId,
+      provider: "boat", providerLeaseId: `test-${runId}`, status: "active" }).returning();
+    const lease = leaseRow! as EnvironmentLease;
+    const target = sandbox(await fs.mkdtemp(path.join(directory, "recovery-")), lease,
+      fixture.fixtureDir, binDir, fixture.gate.socketPath);
+    const workspace = await reserveRemoteWorkspace({ db, storage: fixture.storage, companyId: fixture.companyId,
+      issueId: fixture.issueId, agentId: fixture.agentId, runId, environmentId: fixture.environmentId,
+      projectId: null, projectWorkspaceId: null, existingWorkspaceId: fixture.input.workspace.id, source: authority.source });
+    const preparation = prepareRemoteWorkspace({ db, storage: fixture.storage, runId, target, workspace, lease });
+    const expectedOrder = ["one", "two", "three"];
+    for (let index = 0; index < expectedOrder.length; index += 1) {
+      const starts = await fixture.gate.waitForStarts(index + 1);
+      const starter = starts[index]!;
+      expect(starter.name).toBe(expectedOrder[index]);
+      fixture.gate.release(starter);
+      await fixture.gate.waitForEnd(starter.pid);
+    }
+    const ready = await preparation;
+    const events = await readEvents(fixture.fixtureDir);
+    expect(events.filter(event => event.event === "start").map(event => event.name)).toEqual(expectedOrder);
+    expect(events.filter(event => event.event === "end")).toHaveLength(3);
+    expect(maxConcurrent(events)).toBe(1);
+    expect(initialRecipe(ready.workspace)!.repositories.map(repo => repo.commit))
+      .toEqual(expectedOrder.map(name => source.heads[name]));
   }, 120_000);
 });
