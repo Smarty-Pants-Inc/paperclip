@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { WebSocketServer } from "ws";
-import { agentTaskSessions, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { agentTaskSessions, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import { DurablePrpControlPlane, type DurablePrpCheckpoint, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -19,6 +19,8 @@ import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../f
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { retireSandboxRunnerPortHolders } from "./sandbox-runner-port-holders.js";
+import { verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
+import { NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { runRemoteProviderVerification } from "./remote-provider-pack.js";
 
 type Task = Awaited<ReturnType<ReturnType<typeof piConversationFixture>>>;
@@ -149,6 +151,49 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(continued!.status, continued!.error ?? "continued").toBe("succeeded");
     expect(continued!.nativeSessionId).toBe(t.first.nativeSessionId);
   }, 60_000);
+  realProcessIt("Reset between a recovery decision and delivery invalidates the pending continuation", async () => {
+    const t = await open(undefined, true);
+    const id = await neverAttached(t);
+    const decision = await ensureFreshContinuation(t.db, { companyId: t.companyId, runId: id, trigger: "recovery_refused",
+      now: new Date(Date.now() + 20 * 60_000) });
+    expect(decision).toMatchObject({ kind: "continued", delivery: "recorded" });
+    expect((await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }))?.clearedTaskSessions).toBe(1);
+    await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+    expect(await t.drain()).toHaveLength(2);
+    expect(await t.opens()).toEqual(["thread/start:-"]);
+    expect(await t.holds()).toMatchObject([{ evidence: { continuationDelivery: "invalidated" } }]);
+  }, 60_000);
+
+  realProcessIt("the kept provider thread survives an idle close and a failed attachment", async () => {
+    const t = await open("chat", true, true);
+    expect(t.closed).toEqual([t.first.id]);
+    const id = await neverAttached(t);
+    const runs = await next(t, id, "comment");
+    expect(runs[2]?.status, runs[2]?.error ?? "continued").toBe("succeeded");
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
+  }, 60_000);
+
+  realProcessIt("after the retried turn reaches its tool cap, its successor resumes the new writer", async () => {
+    const t = await open(undefined, true);
+    const id = await neverAttached(t);
+    await writeFile(t.mode, "cap");
+    const [, , retried, scheduled] = await next(t, id, "system");
+    expect(retried?.contextSnapshot?.preTurnRetrySession).toMatchObject({ lastRunId: t.first.id });
+    const [result] = await t.db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, retried!.id));
+    expect(await verifiedTurnSignalSequence(t.db, retried!, result!.turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE)).not.toBeNull();
+    expect(scheduled).toMatchObject({ status: "scheduled_retry", retryOfRunId: retried!.id, scheduledRetryReason: "pi_tool_call_limit_reached" });
+    const [writer] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId));
+    expect(writer?.lastRunId).toBe(retried!.id);
+    await writeFile(t.mode, "ok");
+    await t.heartbeat.promoteDueScheduledRetries(scheduled!.scheduledRetryAt!);
+    const continued = (await t.drain()).find(run => run.id === scheduled!.id);
+    expect(continued?.status, continued?.error ?? "continued").toBe("succeeded");
+    expect(continued?.contextSnapshot).not.toHaveProperty("preTurnRetrySession");
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+    expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\nturn\n");
+  }, 60_000);
+
   realProcessIt("a failed attach cannot erase a provider turn, result, or outstanding request", async () => {
     const t = await open("chat");
     const id = await neverAttached(t);
