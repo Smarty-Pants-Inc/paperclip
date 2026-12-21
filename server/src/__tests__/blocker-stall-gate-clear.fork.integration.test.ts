@@ -275,6 +275,65 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { for (const unsubscribe of stop) unsubscribe(); }
   });
 
+  it("keeps the backoff after a broken manager chain skips a waiter, and wakes it once fixed", async () => {
+    const f = await baseFixture("todo");
+    const managerId = randomUUID();
+    await db.insert(agents).values({ id: managerId, companyId: f.companyId, name: "Manager", status: "terminated", role: "manager",
+      adapterType: "process", adapterConfig: { command: "true" } });
+    await db.update(agents).set({ reportsTo: managerId }).where(eq(agents.id, f.agentId));
+    const pausedAgentId = randomUUID(), pausedWaiterId = randomUUID();
+    await db.insert(agents).values({ id: pausedAgentId, companyId: f.companyId, name: "Paused", status: "paused", role: "engineer",
+      adapterType: "process", adapterConfig: { command: "true" } });
+    await db.insert(issues).values({ id: pausedWaiterId, companyId: f.companyId, title: "Paused waiter", status: "blocked",
+      assigneeAgentId: pausedAgentId, responsibleUserId: f.userId });
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: f.blockerId, relatedIssueId: pausedWaiterId, type: "blocks" });
+
+    heartbeat = heartbeatService(db);
+    const recoverySvc = recoveryService(db, { enqueueWakeup: heartbeat.wakeup });
+    const skips = () => db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.agentId, f.agentId),
+      eq(agentWakeupRequests.reason, "agent.not_invokable"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${f.waiterId}`));
+
+    // The real company recovery sweep reaches the broken manager chain and records one refusal.
+    const initial = await recoverySvc.reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect(await skips()).toMatchObject([{ status: "skipped", runId: null,
+      payload: { executionWait: { reason: "manager_terminated", status: "idle" } } }]);
+    expect(await stalledWakes(f.companyId, f.waiterId)).toEqual([]);
+    expect(await stalledWakes(f.companyId, pausedWaiterId)).toEqual([]);
+
+    // Release the gate twice while the manager chain is still broken. Each
+    // release keeps the refusal's backoff instead of skipping the waiter again.
+    const target = { gate: { agentId: f.agentId }, waiterId: f.waiterId, blockerId: f.blockerId };
+    for (const release of [1, 2]) {
+      const result = await recoverySvc.reconcileActiveRecoveryActions({ companyId: f.companyId, stallTarget: target });
+      expect(await skips(), `release ${release}`).toHaveLength(1);
+      expect(result.blockerStallWakeFailures, `release ${release}`).toBe(0);
+      expect(result.blockerStallWakes, `release ${release}`).toBe(0);
+    }
+    expect(initial.blockerStallWakeFailures).toBe(0);
+    expect(initial.blockerStallRetryAt).toBeGreaterThan(Date.now() + 8 * 60_000);
+    expect(await stalledWakes(f.companyId, f.waiterId)).toEqual([]);
+
+    // Control: a paused agent is never woken, even when its own gate releases.
+    const paused = await recoverySvc.reconcileActiveRecoveryActions({ companyId: f.companyId,
+      stallTarget: { gate: { agentId: pausedAgentId }, waiterId: pausedWaiterId, blockerId: f.blockerId } });
+    expect(paused.blockerStallWakes).toBe(0);
+    expect(await stalledWakes(f.companyId, pausedWaiterId)).toEqual([]);
+
+    // Control: fixing the manager chain lets the next release wake the waiter once.
+    await db.update(agents).set({ reportsTo: null }).where(eq(agents.id, f.agentId));
+    const fixed = await recoverySvc.reconcileActiveRecoveryActions({ companyId: f.companyId, stallTarget: target });
+    expect(fixed.blockerStallWakes).toBe(1);
+    await vi.waitFor(async () => expect(await stalledWakes(f.companyId, f.waiterId)).toHaveLength(1), { timeout: 5_000, interval: 100 });
+    expect(await stalledWakes(f.companyId, f.waiterId)).toMatchObject([{ agentId: f.agentId, reason: "issue_blocker_stalled" }]);
+    await recoverySvc.reconcileActiveRecoveryActions({ companyId: f.companyId, stallTarget: target });
+    expect(await stalledWakes(f.companyId, f.waiterId)).toHaveLength(1);
+    await heartbeat.drainActiveRunExecutions();
+    expect(errors).toEqual([]);
+  }, 60_000);
+
   it("does not sweep unrelated waiters when one agent becomes eligible", async () => {
     const { coordinator: work } = await startWorker();
     const { companyId, agentId, waiterId, blockerId, userId } = await baseFixture();
