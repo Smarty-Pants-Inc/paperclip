@@ -75,10 +75,6 @@ function historicalQuestionExpr(alias: string): string {
       and historical_comment.source_trust is null
       and coalesce(historical_comment.presentation ->> 'kind', '') <> 'system_notice'
       and (historical_comment.author_type = 'user' or historical_comment.author_type is null)
-      and (
-        nullif(trim(${a}.addressee_user_id), '') is null
-        or historical_comment.author_user_id = ${a}.addressee_user_id
-      )
   )))`;
 }
 

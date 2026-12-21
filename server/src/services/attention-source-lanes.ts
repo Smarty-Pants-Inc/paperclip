@@ -44,7 +44,12 @@ import {
   filterSuspectReviews,
 } from "./attention-summary-enrichment.js";
 import { budgetService } from "./budgets.js";
-import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
+import {
+  activeIssueInteractionCondition,
+  deferrableInteractionCondition,
+  deferredInteractionCondition,
+  ordinaryQuestionCondition,
+} from "./issue-question-context.js";
 import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-review-attention-queries.js";
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
@@ -101,6 +106,41 @@ function changeHashExpr(
   const dismissedIds = extractDismissedUuidIds(dismissals, keyPrefix);
   if (dismissedIds.length === 0) return sql<string>`''`;
   return sql<string>`case when ${inArray(idColumn, dismissedIds)} then ${hashSql} else '' end`;
+}
+
+/**
+ * Attention-feed variant of activeIssueInteractionCondition. A pending
+ * ordinary question addressed to a person stays in the attention feed after
+ * someone else comments; only that addressee's own later comment makes it
+ * historical for the feed. Closed-issue sweeps, participation and unread rules
+ * keep using the shared predicate unchanged.
+ */
+export function activeAttentionIssueInteractionCondition() {
+  return sql<boolean>`(
+    coalesce(${activeIssueInteractionCondition()}, false)
+    or (
+      ${ordinaryQuestionCondition()}
+      and nullif(trim(${issueThreadInteractions.addresseeUserId}), '') is not null
+      and not (${deferredInteractionCondition()})
+      and not exists (
+        select 1 from issue_comments attention_historical_comment
+        where attention_historical_comment.company_id = ${issueThreadInteractions.companyId}
+          and attention_historical_comment.issue_id = ${issueThreadInteractions.issueId}
+          and attention_historical_comment.created_at > ${issueThreadInteractions.createdAt}
+          and attention_historical_comment.deleted_at is null
+          and attention_historical_comment.author_user_id is not null
+          and attention_historical_comment.author_agent_id is null
+          and attention_historical_comment.created_by_run_id is null
+          and attention_historical_comment.derived_author_agent_id is null
+          and attention_historical_comment.derived_created_by_run_id is null
+          and attention_historical_comment.derived_author_source is null
+          and attention_historical_comment.source_trust is null
+          and coalesce(attention_historical_comment.presentation ->> 'kind', '') <> 'system_notice'
+          and (attention_historical_comment.author_type = 'user' or attention_historical_comment.author_type is null)
+          and attention_historical_comment.author_user_id = ${issueThreadInteractions.addresseeUserId}
+      )
+    )
+  )`;
 }
 
 export type AttentionSourceLaneOptions = {
@@ -214,7 +254,7 @@ export async function loadInteractionLane(
         effectiveResolverPolicySource: issueThreadInteractions.effectiveResolverPolicySource,
         createdAt: issueThreadInteractions.createdAt,
         updatedAt: issueThreadInteractions.updatedAt,
-        active: sql<boolean>`coalesce(${activeIssueInteractionCondition()}, false)`,
+        active: sql<boolean>`coalesce(${activeAttentionIssueInteractionCondition()}, false)`,
         required: sql<boolean>`coalesce(not (${deferrableInteractionCondition()}), true)`,
         isDashboardIssue: sql<boolean>`exists (select 1 from ${issues} dashboard_issue where dashboard_issue.id = ${issueThreadInteractions.issueId} and dashboard_issue.origin_kind = ${RESPONSIBILITY_DASHBOARD_ORIGIN_KIND})`,
       })
@@ -224,7 +264,7 @@ export async function loadInteractionLane(
         sql`${issueThreadInteractions.status} = 'pending'`,
         questionIssueIds ? inUuidArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,
         questionIssueIds ? eq(issueThreadInteractions.kind, "ask_user_questions") : undefined,
-        questionIssueIds ? activeIssueInteractionCondition() : undefined,
+        questionIssueIds ? activeAttentionIssueInteractionCondition() : undefined,
       ))
       .orderBy(desc(issueThreadInteractions.updatedAt), desc(issueThreadInteractions.id)),
   );

@@ -127,8 +127,8 @@ describeAttentionEmbeddedPostgres("attention feed: historical question control",
       .get(`/api/companies/${companyId}/attention?view=all&all=true`)
       .expect(200);
     const questionIds = feed.body.items
-      .filter((item) => item.sourceKind === "issue_thread_interaction")
-      .map((item) => item.subject.id);
+      .filter((item: { sourceKind: string; subject: { id: string } }) => item.sourceKind === "issue_thread_interaction")
+      .map((item: { sourceKind: string; subject: { id: string } }) => item.subject.id);
     expect(questionIds).not.toContain(unaddressedQuestionId);
     expect(questionIds).not.toContain(olderQuestionId);
   });

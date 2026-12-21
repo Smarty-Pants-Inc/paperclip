@@ -76,8 +76,8 @@ describeAttentionEmbeddedPostgres("attention feed: pending addressed question af
       .get(`/api/companies/${companyId}/attention`)
       .expect(200);
     expect(before.body.items
-      .filter((item) => item.sourceKind === "issue_thread_interaction")
-      .map((item) => item.subject.id)).toContain(questionId);
+      .filter((item: { sourceKind: string; subject: { id: string } }) => item.sourceKind === "issue_thread_interaction")
+      .map((item: { sourceKind: string; subject: { id: string } }) => item.subject.id)).toContain(questionId);
 
     await db.insert(issueComments).values({
       companyId,
@@ -92,8 +92,8 @@ describeAttentionEmbeddedPostgres("attention feed: pending addressed question af
       .get(`/api/companies/${companyId}/attention`)
       .expect(200);
     const remainingQuestionIds = after.body.items
-      .filter((item) => item.sourceKind === "issue_thread_interaction")
-      .map((item) => item.subject.id);
+      .filter((item: { sourceKind: string; subject: { id: string } }) => item.sourceKind === "issue_thread_interaction")
+      .map((item: { sourceKind: string; subject: { id: string } }) => item.subject.id);
     expect(remainingQuestionIds).toEqual([questionId]);
   });
 });
