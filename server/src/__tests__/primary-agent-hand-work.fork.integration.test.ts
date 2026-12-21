@@ -16,8 +16,9 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
   const oldPrivacy = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
   const oldSplit = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
   let companyId: string, foreignCompanyId: string;
-  let personP: string, personQ: string, personInactive: string, foreignPerson: string;
-  let mainAgentM: string, ordinaryAgentH: string, ownerAgentK: string, inactiveAgentH: string, foreignAgent: string;
+  let personP: string, personQ: string, personR: string, personInactive: string, foreignPerson: string;
+  let mainAgentM: string, secondMainAgentM2: string, ordinaryAgentH: string, ownerAgentK: string, otherAgentR: string, inactiveAgentH: string, foreignAgent: string;
+  const HANDOVER_WAIT_KEY = "primary-agent-handover";
   const runIds = new Map<string, string>();
 
   beforeAll(async () => {
@@ -31,11 +32,14 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
     foreignCompanyId = randomUUID();
     personP = randomUUID();
     personQ = randomUUID();
+    personR = randomUUID();
     personInactive = randomUUID();
     foreignPerson = randomUUID();
     mainAgentM = randomUUID();
+    secondMainAgentM2 = randomUUID();
     ordinaryAgentH = randomUUID();
     ownerAgentK = randomUUID();
+    otherAgentR = randomUUID();
     inactiveAgentH = randomUUID();
     foreignAgent = randomUUID();
     const now = new Date();
@@ -46,18 +50,20 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
     await db.insert(authUsers).values([
       { id: personP, name: "Person P", email: `${personP}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now },
       { id: personQ, name: "Person Q", email: `${personQ}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now },
+      { id: personR, name: "Person R", email: `${personR}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now },
       { id: personInactive, name: "Inactive person", email: `${personInactive}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now },
       { id: foreignPerson, name: "Foreign person", email: `${foreignPerson}@example.invalid`, emailVerified: true, createdAt: now, updatedAt: now },
     ]);
     await db.insert(companyMemberships).values([
       { companyId, principalType: "user", principalId: personP, status: "active", membershipRole: "member" },
       { companyId, principalType: "user", principalId: personQ, status: "active", membershipRole: "member" },
+      { companyId, principalType: "user", principalId: personR, status: "active", membershipRole: "member" },
       { companyId, principalType: "user", principalId: personInactive, status: "archived", membershipRole: "member" },
       { companyId: foreignCompanyId, principalType: "user", principalId: foreignPerson, status: "active", membershipRole: "member" },
     ]);
     const memberGrants = ["agents:configure", "tasks:assign", "agents:create", "skills:create"];
     await db.insert(principalPermissionGrants).values([
-      ...[personP, personQ, personInactive].flatMap((userId) => memberGrants.map((permissionKey) => ({
+      ...[personP, personQ, personR, personInactive].flatMap((userId) => memberGrants.map((permissionKey) => ({
         companyId, principalType: "user", principalId: userId, permissionKey,
       }))),
       ...["agents:configure", "tasks:assign"].flatMap((permissionKey) => ({
@@ -67,24 +73,32 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
     await db.insert(agents).values([
       { id: mainAgentM, companyId, name: "Q main agent", createdByUserId: personQ, adapterType: "paperclip_runner",
         adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } }, status: "idle" },
+      { id: secondMainAgentM2, companyId, name: "R main agent", createdByUserId: personR, adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } }, status: "idle" },
       { id: ordinaryAgentH, companyId, name: "P ordinary agent", createdByUserId: personP, adapterType: "paperclip_runner",
         adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false } }, status: "idle" },
       { id: ownerAgentK, companyId, name: "Q ordinary agent", createdByUserId: personQ, adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false } }, status: "idle" },
+      { id: otherAgentR, companyId, name: "R ordinary agent", createdByUserId: personR, adapterType: "paperclip_runner",
         adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false } }, status: "idle" },
       { id: inactiveAgentH, companyId, name: "Inactive person's agent", createdByUserId: personInactive, adapterType: "paperclip_runner",
         adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false } }, status: "idle" },
       { id: foreignAgent, companyId: foreignCompanyId, name: "Foreign agent", createdByUserId: foreignPerson, adapterType: "paperclip_runner",
         adapterConfig: { provider: "codex" }, runtimeConfig: { heartbeat: { enabled: false } }, status: "idle" },
     ]);
-    await db.insert(userCompanyPreferences).values({ companyId, userId: personQ, primaryAgentId: mainAgentM, primaryAgentInitialized: true });
+    await db.insert(userCompanyPreferences).values([
+      { companyId, userId: personQ, primaryAgentId: mainAgentM, primaryAgentInitialized: true },
+      { companyId, userId: personR, primaryAgentId: secondMainAgentM2, primaryAgentInitialized: true },
+    ]);
     await db.insert(companyMemberships).values([
       { companyId, principalType: "agent", principalId: ordinaryAgentH, status: "active", membershipRole: "member" },
       { companyId, principalType: "agent", principalId: ownerAgentK, status: "active", membershipRole: "member" },
+      { companyId, principalType: "agent", principalId: otherAgentR, status: "active", membershipRole: "member" },
       { companyId, principalType: "agent", principalId: inactiveAgentH, status: "active", membershipRole: "member" },
       { companyId: foreignCompanyId, principalType: "agent", principalId: foreignAgent, status: "active", membershipRole: "member" },
     ]);
     await db.insert(principalPermissionGrants).values([
-      ...[ordinaryAgentH, ownerAgentK, inactiveAgentH].flatMap((agentId) => ["agents:configure", "tasks:assign"].map((permissionKey) => ({
+      ...[ordinaryAgentH, ownerAgentK, otherAgentR, inactiveAgentH].flatMap((agentId) => ["agents:configure", "tasks:assign"].map((permissionKey) => ({
         companyId, principalType: "agent", principalId: agentId, permissionKey,
       }))),
     ]);
@@ -96,6 +110,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
     for (const [agentId, actorCompanyId, person] of [
       [ordinaryAgentH, companyId, personP],
       [ownerAgentK, companyId, personQ],
+      [otherAgentR, companyId, personR],
       [inactiveAgentH, companyId, personInactive],
       [foreignAgent, foreignCompanyId, foreignPerson],
     ] as const) {
@@ -146,6 +161,10 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
     return agentCall(ownerAgentK, companyId, personQ, method, path, body);
   }
 
+  async function callOtherR(method: string, path: string, body?: object) {
+    return agentCall(otherAgentR, companyId, personR, method, path, body);
+  }
+
   async function humanCall(userId: string, method: string, path: string, body?: object) {
     const cookie = await server.humanSession(userId);
     return fetch(`${server.apiUrl}/api${path}`, {
@@ -160,12 +179,12 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
     return text ? JSON.parse(text) as Record<string, unknown> : {};
   }
 
-  async function wakesFor(issueId: string) {
+  async function wakesFor(issueId: string, agentId = mainAgentM) {
     const rows = await server.db.select({
       status: agentWakeupRequests.status, reason: agentWakeupRequests.reason, source: agentWakeupRequests.source,
       runId: agentWakeupRequests.runId, payload: agentWakeupRequests.payload,
     }).from(agentWakeupRequests).where(and(
-      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, mainAgentM)));
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId)));
     return rows.filter((row) => (row.payload as { issueId?: string } | null)?.issueId === issueId)
       .map((row) => ({ status: row.status, reason: row.reason, source: row.source, runId: row.runId }));
   }
@@ -183,14 +202,31 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
     expect(run, label).toEqual([{ id: wake!.runId, agentId: mainAgentM, contextSnapshot: expect.objectContaining({ issueId }) }]);
   }
 
-  async function expectNoWakeFor(issueId: string, label: string) {
+  async function expectNoWakeFor(issueId: string, label: string, agentIds: string[] = [mainAgentM]) {
     // The route queues wakeups without awaiting them; give a stray base wake time to land.
     await new Promise((resolve) => setTimeout(resolve, 1_500));
-    expect(await wakesFor(issueId), label).toEqual([]);
-    const runs = await server.db.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
-      .from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, mainAgentM)));
-    expect(runs.filter((row) => (row.contextSnapshot as { issueId?: string } | null)?.issueId === issueId), label).toEqual([]);
+    for (const agentId of agentIds) {
+      expect(await wakesFor(issueId, agentId), label).toEqual([]);
+      const runs = await server.db.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
+        .from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+      expect(runs.filter((row) => (row.contextSnapshot as { issueId?: string } | null)?.issueId === issueId), label).toEqual([]);
+    }
+  }
+
+  async function expectWaitingHandover(issueId: string, assigneeAgentId: string) {
+    const rows = await server.db.select({ assignee: issues.assigneeAgentId, status: issues.status, kvLabels: issues.kvLabels })
+      .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    expect(rows).toEqual([{
+      assignee: assigneeAgentId, status: "backlog",
+      kvLabels: expect.objectContaining({ [HANDOVER_WAIT_KEY]: "waiting" }),
+    }]);
+  }
+
+  async function expectHandoverMarkerCleared(issueId: string) {
+    const [row] = await server.db.select({ kvLabels: issues.kvLabels }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    expect((row?.kvLabels as Record<string, string> | undefined)?.[HANDOVER_WAIT_KEY], "hand-over marker cleared").toBeUndefined();
   }
 
   async function expectPrimaryAgentVisibleToQ(issueId: string) {
@@ -357,6 +393,89 @@ describe.skipIf(!recoveryPostgresSupport.supported)("handing one-time work to an
     await expectSingleWakeFor(kIssue.id as string, {
       status: "queued", reason: "issue_assigned", source: "assignment", runId: expect.any(String),
     }, "Q's own agent assigns to M");
+  });
+
+  it("refuses an agent moving its own waiting hand-over out of backlog to todo, in_progress or blocked", async () => {
+    const created = await callH("POST", `/companies/${companyId}/issues`, {
+      title: `H leaves waiting ${randomUUID()}`, assigneeAgentId: mainAgentM, status: "todo",
+    });
+    expect(created.status, JSON.stringify(await created.clone().json())).toBe(201);
+    const issue = await bodyOf(created);
+    expect(issue).toMatchObject({ assigneeAgentId: mainAgentM, status: "backlog" });
+
+    for (const update of [
+      { status: "todo" },
+      { status: "in_progress" },
+      { status: "blocked", unblockDescriptor: { owner: { agentId: ordinaryAgentH }, action: "waiting" } },
+    ]) {
+      const moved = await callH("PATCH", `/issues/${issue.id as string}`, update);
+      expect(moved.status, JSON.stringify(await moved.clone().json())).toBe(403);
+    }
+    await expectWaitingHandover(issue.id as string, mainAgentM);
+    await expectNoWakeFor(issue.id as string, "H moving its own waiting hand-over out of backlog wakes nobody");
+  });
+
+  it("refuses another person or an agent acting for another member moving a waiting hand-over out of backlog", async () => {
+    const created = await callH("POST", `/companies/${companyId}/issues`, {
+      title: `Others leave waiting ${randomUUID()}`, assigneeAgentId: mainAgentM, status: "todo",
+    });
+    expect(created.status, JSON.stringify(await created.clone().json())).toBe(201);
+    const issue = await bodyOf(created);
+    expect(issue).toMatchObject({ assigneeAgentId: mainAgentM, status: "backlog" });
+
+    const byPersonP = await humanCall(personP, "PATCH", `/issues/${issue.id as string}`, { status: "todo" });
+    expect(byPersonP.status, JSON.stringify(await byPersonP.clone().json())).toBe(403);
+    const byOtherAgentR = await callOtherR("PATCH", `/issues/${issue.id as string}`, { status: "in_progress" });
+    expect(byOtherAgentR.status, JSON.stringify(await byOtherAgentR.clone().json())).toBe(403);
+    await expectWaitingHandover(issue.id as string, mainAgentM);
+    await expectNoWakeFor(issue.id as string, "another person or member's agent must not take a waiting hand-over out of backlog");
+  });
+
+  it("does not wake anyone when H re-assigns the waiting task to the same main agent or a second main agent", async () => {
+    const created = await callH("POST", `/companies/${companyId}/issues`, {
+      title: `H reassigns waiting ${randomUUID()}`, assigneeAgentId: mainAgentM, status: "todo",
+    });
+    expect(created.status, JSON.stringify(await created.clone().json())).toBe(201);
+    const issue = await bodyOf(created);
+
+    const same = await callH("PATCH", `/issues/${issue.id as string}`, { assigneeAgentId: mainAgentM });
+    expect(same.status, JSON.stringify(await same.clone().json())).toBe(200);
+    expect(await bodyOf(same)).toMatchObject({ id: issue.id, assigneeAgentId: mainAgentM, status: "backlog" });
+    await expectNoWakeFor(issue.id as string, "reassigning the waiting task to the same main agent wakes nobody", [mainAgentM, secondMainAgentM2]);
+
+    const second = await callH("PATCH", `/issues/${issue.id as string}`, { assigneeAgentId: secondMainAgentM2 });
+    expect(second.status, JSON.stringify(await second.clone().json())).toBe(200);
+    expect(await bodyOf(second)).toMatchObject({ id: issue.id, assigneeAgentId: secondMainAgentM2, status: "backlog" });
+    await expectNoWakeFor(issue.id as string, "reassigning the waiting task to a second main agent wakes nobody", [mainAgentM, secondMainAgentM2]);
+
+    const moved = await callH("PATCH", `/issues/${issue.id as string}`, { status: "todo" });
+    expect(moved.status, JSON.stringify(await moved.clone().json())).toBe(403);
+    await expectWaitingHandover(issue.id as string, secondMainAgentM2);
+    await expectNoWakeFor(issue.id as string, "the second main agent wake stays held after reassignment", [mainAgentM, secondMainAgentM2]);
+  });
+
+  it("lets H withdraw its hand-over by assigning the waiting task back to itself or to no one, without waking the main agent", async () => {
+    const bySelf = await callH("POST", `/companies/${companyId}/issues`, {
+      title: `H withdraws to self ${randomUUID()}`, assigneeAgentId: mainAgentM, status: "todo",
+    });
+    expect(bySelf.status, JSON.stringify(await bySelf.clone().json())).toBe(201);
+    const selfIssue = await bodyOf(bySelf);
+    const returned = await callH("PATCH", `/issues/${selfIssue.id as string}`, { assigneeAgentId: ordinaryAgentH });
+    expect(returned.status, JSON.stringify(await returned.clone().json())).toBe(200);
+    expect(await bodyOf(returned)).toMatchObject({ id: selfIssue.id, assigneeAgentId: ordinaryAgentH, status: "backlog" });
+    await expectHandoverMarkerCleared(selfIssue.id as string);
+    await expectNoWakeFor(selfIssue.id as string, "H withdrawing its hand-over to itself wakes M");
+
+    const byNobody = await callH("POST", `/companies/${companyId}/issues`, {
+      title: `H withdraws to nobody ${randomUUID()}`, assigneeAgentId: mainAgentM, status: "todo",
+    });
+    expect(byNobody.status, JSON.stringify(await byNobody.clone().json())).toBe(201);
+    const nobodyIssue = await bodyOf(byNobody);
+    const unassigned = await callH("PATCH", `/issues/${nobodyIssue.id as string}`, { assigneeAgentId: null });
+    expect(unassigned.status, JSON.stringify(await unassigned.clone().json())).toBe(200);
+    expect(await bodyOf(unassigned)).toMatchObject({ id: nobodyIssue.id, assigneeAgentId: null, status: "backlog" });
+    await expectHandoverMarkerCleared(nobodyIssue.id as string);
+    await expectNoWakeFor(nobodyIssue.id as string, "H withdrawing its hand-over to nobody wakes M");
   });
 
   it("keeps changing, pausing, commenting on and recurring work on a main agent owner-only for an ordinary agent", async () => {
