@@ -486,6 +486,7 @@ import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertNewPrivateRootAllowed } from "../services/new-private-root.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import {
@@ -16524,6 +16525,7 @@ export function issueRoutes(
           return;
         }
       }
+      if (req.body.visibility === "private" && existing.visibility !== "private") assertNewPrivateRootAllowed("task");
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
       if (req.body.visibility !== undefined

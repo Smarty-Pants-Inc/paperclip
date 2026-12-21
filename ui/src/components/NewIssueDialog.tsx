@@ -3,6 +3,7 @@ import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { mentionPoolIndexQuery } from "@/lib/mention-pool-query";
 import { usePrimaryAgentPresentation } from "./primary-agent/PrimaryAgentPresentation";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useState, useEffect, useRef, useCallback, useMemo, type CSSProperties } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
@@ -457,6 +458,7 @@ export function NewIssueDialog() {
 
 function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) {
   const { visible: workspaceIsolationControlsVisible } = useWorkspaceIsolationControls();
+  const privateControls = !useHiddenSettings().hidden.has("tasks.privacy");
   const { newIssueOpen, newIssueDefaults: sharedDefaults, closeNewIssue, openNewIssue } = useDialog();
   const newIssueDefaults = useMemo(() => ignoreDefaults ? {} as typeof sharedDefaults : sharedDefaults, [ignoreDefaults, sharedDefaults]);
   const readOwner = useDraftOwnerReader();
@@ -617,7 +619,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
   const inheritedPrivacyReason = privacyParent?.visibility === "private"
     ? `Subtask of private task ${privacyParent.title || newIssueDefaults.parentTitle || parentIssueLabel}`
     : inheritedPrivateProject ? `In private project ${inheritedPrivateProject.name}` : undefined;
-  const effectivePrivate = isPrivate || inheritsPrivateAccess
+  const effectivePrivate = (isPrivate && privateControls) || inheritsPrivateAccess
     || orderedProjects.some(project => project.id === projectId && project.visibility === "private");
 
   const selectedAssignee = useMemo(() => parseAssigneeValue(assigneeValue), [assigneeValue]);
@@ -1618,7 +1620,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                   options: capabilitiesError ? [] : sandboxSizes, value: sandboxSize, onChange: setSandboxSize, refused: Boolean(sandboxSizeRefusal),
                   unavailableReason: capabilitiesError ? describeError(capabilitiesError).body : undefined,
                 } : undefined,
-                privacy: parentPrivacyUnresolved ? undefined : {
+                privacy: parentPrivacyUnresolved || (!privateControls && !inheritedPrivacyReason) ? undefined : {
                   private: effectivePrivate,
                   inherited: inheritedPrivacyReason,
                   onChange: (checked) => {
