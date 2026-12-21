@@ -1643,6 +1643,7 @@ export const PLUGIN_CAPABILITIES = [
   "activity.log.write",
   "metrics.write",
   "telemetry.track",
+  "telemetry.events.subscribe",
   "database.namespace.migrate",
   "database.namespace.write",
   "external.objects.detect",
@@ -1662,6 +1663,7 @@ export const PLUGIN_CAPABILITIES = [
   "secrets.read-ref",
   "environment.drivers.register",
   "local.folders",
+  "plugin.availability.notify",
   // Agent Tools
   "agent.tools.register",
   // Connectors
@@ -1743,6 +1745,8 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "companyMembersHeaderAction",
   "sidebarFooterAction",
   "sidebarAccountMenuAction",
+  "sidebarAccountMenuHeaderMeta",
+  "chatSetupMethod",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",

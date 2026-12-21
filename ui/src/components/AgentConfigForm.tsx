@@ -127,7 +127,7 @@ import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
-import { buildAgentUpdatePatch, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
+import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
 import { resolveForcedKubernetesEnvironment } from "../lib/forced-kubernetes-environment";
 import { codexReasoningEffortOptions } from "../lib/codex-reasoning-effort";
@@ -793,7 +793,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const adapterType = isCreate
     ? props.values.adapterType
     : overlay.adapterType ?? props.agent.adapterType;
-  const effectiveConfig = isCreate ? props.values.adapterSchemaValues ?? {} : { ...config, ...overlay.adapterConfig };
+  const effectiveConfig = isCreate
+    ? props.values.adapterSchemaValues ?? {}
+    : buildEffectiveAdapterConfig(config, overlay);
   const harnessType = agentHarnessType(adapterType, effectiveConfig);
   const isCodexHarness = harnessType === "codex_local";
   const runnerProfile = paperclipRunnerProfileForHarness(adapterType === "paperclip_runner" && effectiveConfig.provider === "pi_rpc" ? "pi_rpc" : harnessType);
@@ -1431,12 +1433,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       }
       return omitUndefinedEntries(next);
     }
-    const base = config as Record<string, unknown>;
-    const next = { ...base, ...overlay.adapterConfig };
-    if (adapterConfigPatch) {
-      Object.assign(next, adapterConfigPatch);
-    }
-    return omitUndefinedEntries(next);
+    return buildEffectiveAdapterConfig(config, overlay, adapterConfigPatch);
   }
 
   const testEnvironment = useMutation({
@@ -1800,6 +1797,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           ? eff("adapterConfig", "variant", String(config.variant ?? ""))
           : eff("adapterConfig", thinkingEffortKey, String(config[thinkingEffortKey] ?? ""));
   const showThinkingEffort = !(harnessType === "pi_local" && fieldsAdapterType === "paperclip_runner")
+    && !(harnessType === "opencode_local" && fieldsAdapterType === "paperclip_runner" && !currentThinkingEffort)
     && adapterType !== "gemini_local"
     && harnessType !== "cursor_cloud"
     && (adapterType !== "paperclip_runner" || isRunnerHarness);
@@ -2303,6 +2301,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                           model: nextManaged.resolvedModel,
                           effort: "",
                           modelReasoningEffort: "",
+                          reasoningEffort: "",
                           variant: "",
                           mode: "",
                         },
@@ -2408,6 +2407,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                           model: resolvedTransitionModel,
                           effort: dedicatedAcpx ? undefined : "",
                           modelReasoningEffort: dedicatedAcpx ? undefined : "",
+                          reasoningEffort: dedicatedAcpx ? undefined : "",
                           variant: dedicatedAcpx ? undefined : "",
                           mode: dedicatedAcpx ? undefined : "",
                           ...(external
