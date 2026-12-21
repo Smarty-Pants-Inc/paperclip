@@ -8,19 +8,29 @@ import { CONNECTION_OAUTH_TOKEN_CONFIG_PATHS, secretService } from "./secrets.js
 
 export { connectionCredentialConfigPath } from "@paperclipai/shared";
 
+/** The config paths at which a connection keeps its sign-in tokens. */
+export function isConnectionOAuthTokenPath(configPath: string) {
+  return (CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(configPath);
+}
+
 type CredentialDb = Parameters<typeof secretService>[0];
 type SecretActor = Parameters<ReturnType<typeof secretService>["create"]>[2];
 type ConsumerContext = NonNullable<Parameters<ReturnType<typeof secretService>["resolveUserSecretValue"]>[2]>;
 
-/** These consumers reference secrets directly, without connection bindings. */
-export async function connectionSecretsUsedByOtherConsumers(db: CredentialDb, secretIds: string[]) {
+/**
+ * These consumers reference secrets directly, without connection bindings.
+ * Only this company's rows count: a row of another company that names one of
+ * these ids is not a holder of this company's secret.
+ */
+export async function connectionSecretsUsedByOtherConsumers(db: Pick<CredentialDb, "select">, companyId: string, secretIds: string[]) {
   if (!secretIds.length) return new Set<string>();
   const profiles = await db.select({ secretId: managedAgentProfiles.apiKeySecretId }).from(managedAgentProfiles)
-    .where(inArray(managedAgentProfiles.apiKeySecretId, secretIds));
+    .where(and(eq(managedAgentProfiles.companyId, companyId), inArray(managedAgentProfiles.apiKeySecretId, secretIds)));
   const triggers = await db.select({ secretId: routineTriggers.secretId }).from(routineTriggers)
-    .where(inArray(routineTriggers.secretId, secretIds));
+    .where(and(eq(routineTriggers.companyId, companyId), inArray(routineTriggers.secretId, secretIds)));
   const proposals = await db.select({ secretId: companySecretProposals.secretId, createdSecretId: companySecretProposals.createdSecretId })
-    .from(companySecretProposals).where(or(inArray(companySecretProposals.secretId, secretIds), inArray(companySecretProposals.createdSecretId, secretIds)));
+    .from(companySecretProposals).where(and(eq(companySecretProposals.companyId, companyId),
+      or(inArray(companySecretProposals.secretId, secretIds), inArray(companySecretProposals.createdSecretId, secretIds))));
   return new Set([...profiles, ...triggers, ...proposals, ...proposals.map((row) => ({ secretId: row.createdSecretId }))]
     .flatMap((row) => row.secretId ? [row.secretId] : []));
 }
@@ -32,6 +42,20 @@ export function connectionGrantCredentialRef(
   return grant.credentialSecretRefs.find((candidate) =>
     candidate.configPath === ref.name || candidate.configPath === connectionCredentialConfigPath(ref),
   );
+}
+
+/**
+ * Whether a company secret a connection's own setup, reconnect or sign-in just
+ * wrote is the connection's own, the one test removal trusts: this write
+ * created it, or it rotated in place a secret a ref already marked as the
+ * connection's own. A secret an existing unmarked ref named stays unmarked.
+ */
+export function madeByConnectionWrite(
+  created: boolean,
+  existingRef: Pick<ToolCredentialSecretRef, "secretId" | "madeByConnection"> | null | undefined,
+  secretId: string,
+) {
+  return created || (existingRef?.madeByConnection === true && existingRef.secretId === secretId);
 }
 
 /** Create/replace invocation credentials in the selected identity's vault. */
@@ -80,7 +104,13 @@ export async function writeConnectionCredential(
     description: `Credential for ${input.connectionName} (${input.configPath}).`,
   };
   if (!input.ownerUserId) {
-    return { secret: await vault.create(input.companyId, { ...metadata, value: input.value }, input.actor), created: true, definitionId: null };
+    // A company sign-in token is the connection's alone from the start: its
+    // system purpose keeps it from being bound or read without a binding, with
+    // no ref needed, so no later write of the connection's refs can free it.
+    const secret = isConnectionOAuthTokenPath(input.configPath)
+      ? await vault.createSystemSecret(input.companyId, { ...metadata, value: input.value }, "connection_oauth", input.actor ?? undefined)
+      : await vault.create(input.companyId, { ...metadata, value: input.value }, input.actor);
+    return { secret, created: true, definitionId: null };
   }
   let definition = input.definitionKey ? (await db.select().from(userSecretDefinitions).where(and(
     eq(userSecretDefinitions.companyId, input.companyId), eq(userSecretDefinitions.key, input.definitionKey),
@@ -193,7 +223,7 @@ export async function readConnectionGrantCredentialStates(db: Pick<Db, "select">
     const paths = new Set<string>();
     for (const ref of input.grant.credentialSecretRefs) {
       checkBudget();
-      if (!(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(ref.configPath)) continue;
+      if (!isConnectionOAuthTokenPath(ref.configPath)) continue;
       if (paths.has(ref.configPath)) return;
       paths.add(ref.configPath);
       requests.push({ input, ref });

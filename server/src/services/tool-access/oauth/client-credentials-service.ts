@@ -16,7 +16,7 @@ import type {
   ToolCredentialSecretRef,
 } from "@paperclipai/shared";
 import { badRequest, conflict, HttpError, unprocessable } from "../../../errors.js";
-import { writeConnectionCredential } from "../../connection-credentials.js";
+import { madeByConnectionWrite, writeConnectionCredential } from "../../connection-credentials.js";
 import { emitConnectionCreated, emitConnectionUpdated } from "../../connector-telemetry.js";
 import { notifyToolConnectionHealth } from "../../tool-connection-health-notifications.js";
 import type { secretService } from "../../secrets.js";
@@ -393,7 +393,7 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
     actor: ActorInfo | undefined,
     existingRef?: ToolCredentialSecretRef,
   ): Promise<ToolCredentialSecretRef> {
-    const { secret } = await db.transaction((tx) => writeConnectionCredential(tx, {
+    const { secret, created } = await db.transaction((tx) => writeConnectionCredential(tx, {
       companyId: connection.companyId,
       connectionName: connection.name,
       configPath,
@@ -402,7 +402,8 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       existingRef,
       actor: actorForSecret(actor),
     }));
-    return { secretId: secret.id, versionSelector: "latest", configPath, required: false, label };
+    return { secretId: secret.id, versionSelector: "latest", configPath, required: false, label,
+      ...(madeByConnectionWrite(created, existingRef, secret.id) ? { madeByConnection: true as const } : {}) };
   }
 
   type ConnectionPatch = Partial<typeof toolConnections.$inferInsert>;
@@ -440,13 +441,14 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       const written: Record<string, ToolCredentialSecretRef> = {};
       for (const credential of credentials) {
         const existing = locked.credentialSecretRefs.find((ref) => ref.configPath === credential.configPath);
-        const { secret } = await writeConnectionCredential(tx, {
+        const { secret, created } = await writeConnectionCredential(tx, {
           companyId: locked.companyId, connectionName: locked.name, configPath: credential.configPath,
           label: credential.label, value: credential.value, existingRef: existing, actor: actorForSecret(actor),
         });
         written[credential.configPath] = {
           secretId: secret.id, versionSelector: "latest", configPath: credential.configPath,
           required: credential.required ?? false, label: credential.label,
+          ...(madeByConnectionWrite(created, existing, secret.id) ? { madeByConnection: true as const } : {}),
         };
       }
       const resolved = typeof patch === "function" ? patch(written) : patch;
@@ -754,12 +756,13 @@ export function createClientCredentialsService(db: Db, deps: Dependencies) {
       const lockedSettings = locked ? clientCredentialsSettings(locked) : null;
       if (!locked || lockedSettings?.pendingKey?.keyId !== promoted.keyId) throw rotationChangedError();
       const current = locked.credentialSecretRefs.find((ref) => ref.configPath === CLIENT_PRIVATE_KEY_PATH);
-      const { secret } = await writeConnectionCredential(tx, {
+      const { secret, created } = await writeConnectionCredential(tx, {
         companyId, connectionName: locked.name, configPath: CLIENT_PRIVATE_KEY_PATH, label: "Machine sign-in key",
         value: pendingValue, existingRef: current, actor: actorForSecret(actor),
       });
       const keyRef: ToolCredentialSecretRef = {
         secretId: secret.id, versionSelector: "latest", configPath: CLIENT_PRIVATE_KEY_PATH, required: false, label: "Machine sign-in key",
+        ...(madeByConnectionWrite(created, current, secret.id) ? { madeByConnection: true as const } : {}),
       };
       const lockedOauth = oauthConfig(locked);
       const nextConfig = {

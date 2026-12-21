@@ -8,7 +8,7 @@ function pluginDeclaredRisk(descriptor: { annotations?: Record<string, unknown> 
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { createToolRuntimeSlots } from "../runtime/slots.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
-import { connectionMethodForConnection } from "../connection-methods.js";
+import { connectionMethodForConnection, projectedConnectionHeaders } from "../connection-methods.js";
 import { stableHash, descriptorHash } from "../../tool-catalog-hash.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
@@ -57,11 +57,12 @@ type PublicationDependencies = {
   assertConnectorConnectionSetupEnabled: ConnectionSetupPolicy["assertConnectorConnectionSetupEnabled"];
   updateConnectionHealth: ConnectionHealth["updateConnectionHealth"];
   vaultGrantForConnection: ConnectionCredentialAccess["vaultGrantForConnection"];
+  resolveCredentialHeadersHeldByGrant: ConnectionCredentialAccess["resolveCredentialHeadersHeldByGrant"];
   ensureRuntimeSlot: ReturnType<typeof createToolRuntimeSlots>["ensureRuntimeSlot"];
   enableCatalogEntriesByDefault: CatalogDefaultAccess["enableCatalogEntriesByDefault"];
 };
 
-export function createToolCatalogPublication(db: Db, { now, audit, getConnectionRow, discoverTools, discoverSkills, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, ensureRuntimeSlot, enableCatalogEntriesByDefault }: PublicationDependencies) {
+export function createToolCatalogPublication(db: Db, { now, audit, getConnectionRow, discoverTools, discoverSkills, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, resolveCredentialHeadersHeldByGrant, ensureRuntimeSlot, enableCatalogEntriesByDefault }: PublicationDependencies) {
   /**
    * MCP Skills: list the skills a server publishes and reconcile them. A
    * skill problem never fails the tool catalog refresh it rides on.
@@ -101,7 +102,12 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     try {
       descriptors = await discoverTools(
         connection,
-        refreshOptions.credentialHeaders,
+        refreshOptions.credentialHeaders ?? (restConnectorFor(connection)
+          ? await resolveCredentialHeadersHeldByGrant(connection, actor)
+          : connection.transport === "mcp_remote"
+            ? await resolveCredentialHeadersHeldByGrant(connection, actor)
+              .then((headers) => headers && { ...projectedConnectionHeaders(connection), ...headers })
+            : undefined),
         actor,
         unavailableServices,
       );

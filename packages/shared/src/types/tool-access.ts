@@ -105,6 +105,13 @@ export interface ToolCredentialSecretRef {
   projectionAllowlistKey?: string | null;
   keyScope?: string;
   expiresAt?: string;
+  /**
+   * Set by the server, never by a request, when this connection's own setup or
+   * reconnect wrote the secret for it. A reconnect rotates a company secret in
+   * place only when its ref carries this mark; any other secret is left alone
+   * and the connection gets a new one.
+   */
+  madeByConnection?: true;
 }
 
 export interface ToolRedactedValueSummary {
