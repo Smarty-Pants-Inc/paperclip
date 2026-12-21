@@ -26,6 +26,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
+import { approvalForPerson } from "./helpers/approval-for-person.fork.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("an agent decides approvals as the granting person (fork)", () => {
@@ -177,7 +178,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
 
   it("RED: a person grants approvals:decide through the route and the agent approves as that person", async () => {
     const f = await seed();
-    const approval = await pendingApproval(f.companyId, { userId: f.personId });
+    const approval = await approvalForPerson(ctx.db, f.companyId, f.personId);
 
     const granted = await personBrowser(f.personId)
       .patch(`/api/agents/${f.agent.id}/permission-grants`)
@@ -221,7 +222,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
 
   it("RED: a person grants approvals:decide through the route and the agent rejects as that person", async () => {
     const f = await seed();
-    const approval = await pendingApproval(f.companyId, { userId: f.personId });
+    const approval = await approvalForPerson(ctx.db, f.companyId, f.personId);
 
     const granted = await personBrowser(f.personId)
       .patch(`/api/agents/${f.agent.id}/permission-grants`)
@@ -256,7 +257,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
 
   it("control: without the grant the agent is refused for approve and reject", async () => {
     const f = await seed();
-    const approval = await pendingApproval(f.companyId, { userId: f.personId });
+    const approval = await approvalForPerson(ctx.db, f.companyId, f.personId);
     const token = await agentKey(f.companyId, f.agent.id, f.personId);
 
     const approve = await request(app).post(`/api/approvals/${approval.id}/approve`).set(authHeaders(token)).send({});
@@ -431,7 +432,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     // even though the granting person is an owner.
     const viewerId = await addPerson(f.companyId, "Viewer V", "viewer");
     const viewerToken = await agentKey(f.companyId, f.agent.id, viewerId);
-    const viewerApproval = await pendingApproval(f.companyId, { userId: f.personId });
+    const viewerApproval = await approvalForPerson(ctx.db, f.companyId, f.personId);
     const viewerDecision = await request(app)
       .post(`/api/approvals/${viewerApproval.id}/approve`)
       .set(authHeaders(viewerToken))
@@ -454,7 +455,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
         resumeRequiresNormalModel: true,
       },
     });
-    const statusOnlyApproval = await pendingApproval(f.companyId, { userId: f.personId });
+    const statusOnlyApproval = await approvalForPerson(ctx.db, f.companyId, f.personId);
     const statusOnlyDecision = await request(app)
       .post(`/api/approvals/${statusOnlyApproval.id}/approve`)
       .set(authHeaders(statusOnlyToken, runId))
@@ -470,7 +471,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
 
   it("RED: blocker 4 validates the grant inside the transaction that writes the decision", async () => {
     const f = await seed();
-    const approval = await pendingApproval(f.companyId, { userId: f.personId });
+    const approval = await approvalForPerson(ctx.db, f.companyId, f.personId);
     await insertGrant(f.companyId, f.agent.id, f.personId);
     const token = await agentKey(f.companyId, f.agent.id, f.personId);
 
@@ -528,7 +529,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
 
   it("RED: a grant revocation starting after revalidation waits on the decision transaction's grant lock", async () => {
     const f = await seed();
-    const approval = await pendingApproval(f.companyId, { userId: f.personId });
+    const approval = await approvalForPerson(ctx.db, f.companyId, f.personId);
     await insertGrant(f.companyId, f.agent.id, f.personId);
     const token = await agentKey(f.companyId, f.agent.id, f.personId);
     const suffix = randomUUID().replaceAll("-", "");
@@ -617,7 +618,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
   it("RED: blocker 5 writes an agent decision and its activity row atomically", async () => {
     for (const [action, status] of [["approve", "approved"], ["reject", "rejected"]] as const) {
       const f = await seed();
-      const approval = await pendingApproval(f.companyId, { userId: f.personId });
+      const approval = await approvalForPerson(ctx.db, f.companyId, f.personId);
       await insertGrant(f.companyId, f.agent.id, f.personId);
       const token = await agentKey(f.companyId, f.agent.id, f.personId);
       const suffix = randomUUID().replaceAll("-", "");
@@ -679,8 +680,8 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     const f = await seed();
     await insertGrant(f.companyId, f.agent.id, f.personId);
     const token = await agentKey(f.companyId, f.agent.id, f.personId);
-    const approveApproval = await pendingApproval(f.companyId, { userId: f.personId });
-    const rejectApproval = await pendingApproval(f.companyId, { userId: f.personId });
+    const approveApproval = await approvalForPerson(ctx.db, f.companyId, f.personId);
+    const rejectApproval = await approvalForPerson(ctx.db, f.companyId, f.personId);
 
     const approved = await request(app)
       .post(`/api/approvals/${approveApproval.id}/approve`)

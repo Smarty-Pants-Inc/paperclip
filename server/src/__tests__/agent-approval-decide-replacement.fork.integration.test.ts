@@ -22,8 +22,10 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { createPluginEventBus } from "../services/plugin-event-bus.js";
+import { agentPermissionGrantActor } from "../services/agent-grant-actor.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
+import { approvalForPerson } from "./helpers/approval-for-person.fork.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("approvals:decide across a plugin's permission replacement (fork)", () => {
@@ -115,17 +117,32 @@ describeEmbeddedPostgres("approvals:decide across a plugin's permission replacem
         eq(principalPermissionGrants.principalId, mainId),
       )).orderBy(principalPermissionGrants.permissionKey))
         .map(({ permissionKey, grantedByUserId, scope }) => ({ permissionKey, grantedByUserId, scope })),
+      /** The agent decides an approval one of the person's workers asked for: the person is its recipient. */
       decide: async () => {
-        const [approval] = await ctx.db.insert(approvals).values({
-          companyId, type: "request_board_approval", status: "pending", requestedByUserId: ownerId,
-          requestedByAgentId: null, payload: { title: "Release the banner" },
-        }).returning();
-        const res = await request(app).post(`/api/approvals/${approval!.id}/approve`)
+        const approval = await approvalForPerson(ctx.db, companyId, ownerId);
+        const res = await request(app).post(`/api/approvals/${approval.id}/approve`)
           .set("Authorization", `Bearer ${token}`).send({ decisionNote: "Decided by my main agent" });
-        const [stored] = await ctx.db.select().from(approvals).where(eq(approvals.id, approval!.id));
-        return { httpStatus: res.status, status: stored!.status, decidedByUserId: stored!.decidedByUserId };
+        return { httpStatus: res.status, ...await stored(companyId, approval.id) };
+      },
+      /** The person files a request through the real route; then the agent, or the person, decides it. */
+      decideOwnRequest: async (action: "approve" | "reject", by: "agent" | "person") => {
+        const created = await browser.post(`/api/companies/${companyId}/approvals`)
+          .send({ type: "request_board_approval", payload: { title: "My own request" } });
+        expect(created.status, created.text).toBe(201);
+        const approvalId = created.body.id as string;
+        const path = `/api/approvals/${approvalId}/${action}`;
+        const res = by === "person"
+          ? await browser.post(path).send({})
+          : await request(app).post(path).set("Authorization", `Bearer ${token}`).send({});
+        return { httpStatus: res.status, ...await stored(companyId, approvalId) };
       },
     };
+  }
+
+  async function stored(companyId: string, approvalId: string) {
+    const [row] = await ctx.db.select().from(approvals)
+      .where(and(eq(approvals.companyId, companyId), eq(approvals.id, approvalId)));
+    return { status: row!.status, decidedByUserId: row!.decidedByUserId };
   }
 
   async function withPlugin<T>(use: (services: ReturnType<typeof buildHostServices>) => Promise<T>) {
@@ -183,6 +200,42 @@ describeEmbeddedPostgres("approvals:decide across a plugin's permission replacem
       await expect(replace(["approvals:decide"])).rejects.toThrow(/approvals:decide/);
       expect((await f.grants()).map((grant) => grant.permissionKey)).toEqual(["tasks:assign"]);
       expect(await f.decide()).toEqual({ httpStatus: 403, status: "pending", decidedByUserId: null });
+    });
+  });
+
+  it("RED: the agent never decides its person's own request, before or after a replacement, and the person still can", async () => {
+    const f = await seed();
+    await f.delegate(true);
+    const refused = { httpStatus: 403, status: "pending", decidedByUserId: null };
+    expect(await f.decideOwnRequest("approve", "agent")).toEqual(refused);
+    expect(await f.decideOwnRequest("reject", "agent")).toEqual(refused);
+
+    await withPlugin(async (services) => {
+      await services.authorization.setGrants({
+        companyId: f.companyId, principalType: "agent", principalId: f.mainId, grants: [{ permissionKey: "tasks:assign" }],
+      } as never);
+      expect(await f.decideOwnRequest("approve", "agent")).toEqual(refused);
+      expect(await f.decideOwnRequest("reject", "agent")).toEqual(refused);
+    });
+
+    expect(await f.decideOwnRequest("approve", "person")).toEqual({ httpStatus: 200, status: "approved", decidedByUserId: f.ownerId });
+  });
+
+  it("RED: a grant check under another company never locks this company's agent row", async () => {
+    const f = await seed();
+    const other = await seed();
+    await f.delegate(true);
+    const free = () => ctx.db.transaction(async (probe) =>
+      (await probe.select({ id: agents.id }).from(agents).where(eq(agents.id, f.mainId)).for("update", { skipLocked: true })).length === 1);
+
+    await ctx.db.transaction(async (tx) => {
+      expect(await agentPermissionGrantActor(tx as never, { companyId: other.companyId, agentId: f.mainId },
+        "approvals:decide", { lockGrant: true })).toBeNull();
+      expect(await free(), "the row stays free for another connection").toBe(true);
+      // Control: the agent's own company does hold it.
+      expect(await agentPermissionGrantActor(tx as never, { companyId: f.companyId, agentId: f.mainId },
+        "approvals:decide", { lockGrant: true })).toMatchObject({ userId: f.ownerId });
+      expect(await free(), "the row is held for the decision").toBe(false);
     });
   });
 });
