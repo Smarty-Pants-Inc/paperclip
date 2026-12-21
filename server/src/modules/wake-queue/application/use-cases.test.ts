@@ -1135,6 +1135,8 @@ describe("admitWakeBehindIssueExecution", () => {
         agentId: "wake-agent",
         issueId: "issue-1",
         chatConversationId: null,
+        // Fork design difference (Ruling C, signed): wake candidates carry personComment.
+        personComment: false,
         durableActor: { type: "user", id: "other-user" },
       },
     );

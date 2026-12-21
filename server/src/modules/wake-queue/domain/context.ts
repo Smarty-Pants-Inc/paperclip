@@ -63,6 +63,36 @@ function mergeWakeCommentIds(...values: Array<unknown>): string[] {
     append(value);
   }
   return merged;
+// Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+}
+
+/**
+ * A person's plain task comment: a user-authored wake that carries a comment
+ * id and is not a resolved card/interaction continuation. This is the kind
+ * that must keep its own deferred wake and dispatch ahead of system follow-ups.
+ */
+export function isPersonCommentWake(input: {
+  requestedByActorType: string | null | undefined;
+  requestedByActorId: string | null | undefined;
+  wakeCommentId?: string | null;
+  contextSnapshot?: Record<string, unknown> | null;
+  payload?: Record<string, unknown> | null;
+}): boolean {
+  if (input.requestedByActorType !== "user" || !readNonEmptyString(input.requestedByActorId)) return false;
+  const payload = parseObject(input.payload);
+  if (readNonEmptyString(payload.mutation) === "interaction" || readNonEmptyString(payload.interactionId)) return false;
+  const context = parseObject(input.contextSnapshot);
+  if (readNonEmptyString(context.interactionId)) return false;
+  const commentIds = Array.isArray(context[WAKE_COMMENT_IDS_KEY])
+    ? context[WAKE_COMMENT_IDS_KEY].filter((id): id is string => Boolean(readNonEmptyString(id)))
+    : [];
+  if (commentIds.length > 0) return true;
+  return Boolean(
+    readNonEmptyString(context.wakeCommentId) ??
+    readNonEmptyString(context.commentId) ??
+    readNonEmptyString(payload.commentId) ??
+    readNonEmptyString(input.wakeCommentId),
+  );
 }
 
 export function hasInteractionContinuationWakeContext(contextSnapshot: Record<string, unknown>): boolean {

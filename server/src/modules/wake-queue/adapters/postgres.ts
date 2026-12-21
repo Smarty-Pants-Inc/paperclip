@@ -11,7 +11,8 @@ import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
-import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
+// Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+import { personCommentWakeSql, preserveWakeDispatchSlot, wakeDispatchOrder, wakeReleaseDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
@@ -166,6 +167,9 @@ function toRunSnapshot(row: ReleaseRun): RunSnapshot {
     errorCode: row.errorCode,
     responsibleUserId: row.responsibleUserId,
     contextSnapshot: parseObject(row.contextSnapshot),
+    // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+    startedAt: row.startedAt,
+    createdAt: row.createdAt,
     configurationIncompletePayload: Object.keys(configurationIncompletePayload).length > 0 ? configurationIncompletePayload : null,
     operatorStopped: isOperatorStoppedRunRow(row),
     retryableBeforeProviderWork: isRetryableBeforeProviderWorkRunRow(row),
@@ -365,7 +369,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         paused: !invokability.invokable && invokability.reason === "paused" };
     },
 
-    async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+    // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+    async findNextDeferredWake({ companyId, issueId, excludedWakeIds, finishingPersonRunStartedAt }) {
       while (true) {
         const row = await tx
           .select()
@@ -385,7 +390,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
             ),
           )
-          .orderBy(...wakeDispatchOrder)
+          // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+          .orderBy(...wakeReleaseDispatchOrder(finishingPersonRunStartedAt))
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
@@ -1495,7 +1501,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
     },
 
     async findExistingDeferredWake(
-      { companyId, agentId, issueId, chatConversationId, durableActor },
+      // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+      { companyId, agentId, issueId, chatConversationId, durableActor, personComment },
     ) {
       assertAdmissionCompany(admittedCompanyId, companyId);
       const row = await tx
@@ -1546,6 +1553,12 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
                       ),
                 ]
               : []),
+            // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+            ...(personComment === true
+              ? [personCommentWakeSql]
+              : personComment === false
+                ? [sql`not (${personCommentWakeSql})`]
+                : []),
           ),
         )
         .orderBy(...wakeDispatchOrder)

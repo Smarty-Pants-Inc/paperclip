@@ -1,5 +1,6 @@
 import { agentWakeupRequests } from "@paperclipai/db";
 import { asc, sql } from "drizzle-orm";
+import { DEFERRED_WAKE_CONTEXT_KEY } from "../../lib/queued-comment-context.js";
 
 // This server-authored key moves dispatch slots, not receipt identities or
 // chronology. Stop and reset boundaries continue to use the original times.
@@ -17,6 +18,48 @@ const dispatchId = sql`case when ${validSlot} then (${slotId})::uuid else ${agen
 const dispatchTuple = sql`(${dispatchAt}, ${dispatchId})`;
 
 export const wakeDispatchOrder = [asc(dispatchAt), asc(dispatchId)] as const;
+
+/** SQL predicate: the deferred wake carries a person's plain task comment. */
+export const personCommentWakeSql = sql<boolean>`coalesce((
+  ${agentWakeupRequests.requestedByActorType} = 'user'
+  and nullif(btrim(${agentWakeupRequests.requestedByActorId}), '') is not null
+  and coalesce(${agentWakeupRequests.payload} ->> 'mutation', '') <> 'interaction'
+  and nullif(btrim(${agentWakeupRequests.payload} ->> 'interactionId'), '') is null
+  and nullif(btrim(${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> 'interactionId'), '') is null
+  and (
+    (coalesce(jsonb_typeof(${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text -> 'wakeCommentIds') = 'array', false)
+      and coalesce(jsonb_array_length(${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text -> 'wakeCommentIds'), 0) > 0)
+    or (coalesce(jsonb_typeof(${agentWakeupRequests.payload} -> 'wakeCommentIds') = 'array', false)
+      and coalesce(jsonb_array_length(${agentWakeupRequests.payload} -> 'wakeCommentIds'), 0) > 0)
+    or nullif(btrim(coalesce(
+      ${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> 'wakeCommentId',
+      ${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> 'commentId',
+      ${agentWakeupRequests.payload} ->> 'wakeCommentId',
+      ${agentWakeupRequests.payload} ->> 'commentId'
+    )), '') is not null
+  )
+), false)`;
+
+const systemWakeSql = sql<boolean>`coalesce(${agentWakeupRequests.requestedByActorType} = 'system', false)`;
+
+/**
+ * Release-drain order: a person's plain comment wake dispatches before an
+ * unstarted system follow-up. Once a person-comment run that already waited
+ * out a system follow-up finishes, that older system wake goes first so
+ * continuous comments cannot starve it. Within each group the dispatch slot
+ * and arrival order stay unchanged.
+ */
+export function wakeReleaseDispatchOrder(finishingPersonRunStartedAt?: Date | null) {
+  const bypassedSystem = finishingPersonRunStartedAt
+    ? sql<boolean>`(${systemWakeSql} and ${agentWakeupRequests.requestedAt} < ${finishingPersonRunStartedAt.toISOString()}::timestamptz)`
+    : sql<boolean>`false`;
+  const tier = sql<number>`case
+    when ${bypassedSystem} then 0
+    when ${systemWakeSql} then 2
+    else 1
+  end`;
+  return [asc(tier), asc(dispatchAt), asc(dispatchId)] as const;
+}
 
 // Read and persist the slot as JSON text; JS Date would lose sub-millisecond precision.
 export const wakeDispatchSlot = sql<string>`jsonb_build_array(${dispatchAt}, ${dispatchId})::text`;
