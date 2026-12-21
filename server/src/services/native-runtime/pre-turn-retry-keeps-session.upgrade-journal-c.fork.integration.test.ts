@@ -12,7 +12,10 @@ import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
-import { agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { createAgentLifecycle, configureAgentLifecycle } from "../agent-lifecycle.js";
+import { createLifecycleDriver } from "../agent-lifecycle-driver.js";
+import { createPluginWorkerManager } from "../plugin-worker-manager.js";
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import { DurablePrpControlPlane, type DurablePrpCheckpoint, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -45,6 +48,9 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     ["resume", "task Retry"], ["replaced", "handed-back task Retry"], ["replaced", "task message"],
     ["resume", "task message"], ["replaced", "task reassigned"], ["replaced", "task unowned"],
     ["replaced", "HTTP owner"], ["replaced", "HTTP reassigned"],
+    ["replaced", "HTTP owner in progress"], ["replaced", "HTTP reassigned in progress"],
+    ["replaced", "HTTP discard latest"], ["replaced", "HTTP discard both"], ["replaced", "HTTP non-member"],
+    ["replaced", "HTTP suspended before resume"],
   ] as ReadonlyArray<readonly [string, string]>)("upgrade with a saved comment from the previous writer: %s via %s", async (mode, carrier) => {
     const resolvedWait = carrier.endsWith("wait");
     const http = carrier.startsWith("HTTP");
@@ -82,8 +88,10 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       const boardRequest = (person: string) => {
         const app = express();
         app.use(express.json());
-        app.use((req, _res, next) => {
-          req.actor = { type: "board", source: "session", userId: person, companyIds: [companyId] };
+        app.use(async (req, _res, next) => {
+          const memberships = await db.select({ companyId: companyMemberships.companyId }).from(companyMemberships).where(and(
+            eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, person), eq(companyMemberships.status, "active")));
+          req.actor = { type: "board", source: "session", userId: person, companyIds: memberships.map(row => row.companyId) };
           next();
         });
         app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(t.root, "http-storage")))));
@@ -96,7 +104,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
         const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
         expect(task?.status).toBe(status);
       };
-      const post = async (person: string, body: string, reason: string) => {
+      const postReply = async (person: string, body: string, reason: string) => {
         const response = await boardRequest(person).post(`/api/issues/${issueId}/comments`).send({ body, clientRequestId: randomUUID() });
         expect(response.status, response.body.error).toBe(201);
         await waitForCondition("comment route committed its deferred receipt", async () => {
@@ -106,6 +114,10 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
           expect(receipt).toMatchObject({ reason, requestedByActorId: person });
           return true;
         });
+        return String(response.body.id);
+      };
+      const post = async (person: string, body: string, reason: string) => {
+        await postReply(person, body, reason);
         return t.drain();
       };
       const sent = await send(t.owner, "Check May too.");
@@ -123,8 +135,71 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
         const [held] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, old!.id));
         expect(held?.outcome).toBe("blocked");
         expect(held?.nextAction).toMatch(/responsible/i);
+        if (carrier === "HTTP non-member") {
+          const outsider = randomUUID();
+          await db.insert(authUsers).values({ id: outsider, name: "Other", email: `${outsider}@example.test`,
+            createdAt: new Date(), updatedAt: new Date() });
+          const response = await boardRequest(outsider).post(`/api/issues/${issueId}/comments`).send({ body: "Not my task." });
+          expect([403, 404]).toContain(response.status);
+          expect(await t.drain()).toHaveLength(2);
+          expect(await t.opens()).toEqual(["thread/start:-"]);
+          expect(await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorUserId, outsider)))).toHaveLength(0);
+          return;
+        }
+        const suspended = carrier === "HTTP suspended before resume";
+        if (carrier.startsWith("HTTP discard") || suspended) {
+          const lifecycle = createAgentLifecycle(db);
+          const manager = createPluginWorkerManager();
+          const work = configureAgentLifecycle(db, createLifecycleDriver(db, manager));
+          try {
+            await lifecycle.pauseAgent(agentId);
+            await work.process(agentId);
+            const state = async () => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!.lifecycleState;
+            expect(await state()).toBe("paused");
+            const firstReply = await postReply(t.owner, "Check June too.", "issue_reopened_via_comment");
+            await moveStatus(t.owner, "in_progress");
+            const secondReply = await postReply(t.owner, "Check July too.", "issue_commented");
+            const discard = async (commentId: string) => {
+              // Cancel this comment, not the first visible queue (the earlier saved input).
+              const removed = await boardRequest(t.owner).delete(`/api/issues/${issueId}/comments/${commentId}?mode=cancel`);
+              expect(removed.status, removed.body.error).toBe(200);
+              const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, agentId),
+                sql`${agentWakeupRequests.payload}->>'commentId' = ${commentId}`));
+              expect(wake).toMatchObject({ status: "cancelled", runId: null });
+            };
+            if (suspended) {
+              await db.update(companyMemberships).set({ status: "suspended" }).where(and(eq(companyMemberships.companyId, companyId),
+                eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, t.owner)));
+            } else {
+              await discard(secondReply);
+              if (carrier === "HTTP discard both") await discard(firstReply);
+            }
+            await lifecycle.resumeAgent(agentId);
+            await work.process(agentId);
+            expect(await state()).toBe("ready");
+            await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+            const runs = await t.drain();
+            const [originalWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting.id));
+            if (carrier === "HTTP discard both" || suspended) {
+              expect(runs).toHaveLength(2);
+              expect(originalWake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+              expect(await t.opens()).toEqual(["thread/start:-"]);
+            } else {
+              expect(runs[2]?.status).toBe("succeeded");
+              expect(originalWake?.runId).toBe(runs[2]?.id);
+              expect((await t.opens())[1]).toBe("thread/start:-");
+              const inputs = runs.slice(2).flatMap(row => row.contextSnapshot?.wakeCommentIds ?? []);
+              expect(inputs.filter(id => id === firstReply)).toHaveLength(1);
+              expect(inputs).not.toContain(secondReply);
+            }
+          } finally {
+            await work.stop();
+            await manager.stopAll();
+          }
+          return;
+        }
         let person = t.owner;
-        if (carrier !== "task message" && carrier !== "HTTP owner") {
+        if (carrier !== "task message" && !carrier.startsWith("HTTP owner")) {
           person = randomUUID();
           await db.insert(authUsers).values({ id: person, name: "Next", email: `${person}@example.test`,
             createdAt: new Date(), updatedAt: new Date() });
@@ -132,8 +207,9 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
             membershipRole: "operator", status: "active" });
           await db.update(issues).set({ responsibleUserId: carrier === "task unowned" ? null : person }).where(eq(issues.id, issueId));
           // A board user moves the handed-back task blocked -> in_progress before anyone replies.
-          if (http) await moveStatus(t.owner, "in_progress");
-          expect(await (http ? post(t.owner, "From the previous person.", "issue_commented") :
+          if (carrier === "HTTP reassigned in progress") await moveStatus(t.owner, "in_progress");
+          expect(await (http ? post(t.owner, "From the previous person.",
+            carrier === "HTTP reassigned" ? "issue_reopened_via_comment" : "issue_commented") :
             send(t.owner, "From the previous person."))).toHaveLength(2);
           if (http) {
             const [heldAfterOutsider] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, old!.id));
@@ -141,10 +217,11 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
           }
           expect(await t.opens()).toEqual(["thread/start:-"]);
           if (carrier === "task unowned") return;
-        } else if (carrier === "HTTP owner") {
+        } else if (carrier === "HTTP owner in progress") {
           await moveStatus(t.owner, "in_progress");
         }
-        const released = http ? await post(person, "Continue on a new thread.", "issue_commented") : await send(person, "Continue on a new thread.");
+        const released = http ? await post(person, "Continue on a new thread.",
+          carrier === "HTTP owner" ? "issue_reopened_via_comment" : "issue_commented") : await send(person, "Continue on a new thread.");
         expect(released[2]?.status).toBe("succeeded");
         expect(released[2]?.nativeSessionId).not.toBe(t.first.nativeSessionId);
         expect((await t.opens())[1]).toBe("thread/start:-");
