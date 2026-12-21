@@ -84,6 +84,12 @@ function buildIndex(manifestBytes: Buffer, archiveBytes: number, maxEntries: num
   let offset = ARCHIVE_MAGIC.length + 4 + manifestBytes.length;
   for (const raw of manifest.entries as Array<Record<string, unknown>>) {
     const relative = raw?.path;
+    if (raw?.type === "reclone") {
+      if (!(relative === "." || (typeof relative === "string" && !unsafePath(relative)))
+        || typeof raw.repoUrl !== "string" || raw.repoUrl.length > 2048
+        || typeof raw.commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw.commit)) invalid("invalid_reclone");
+      continue;
+    }
     if (unsafePath(relative) || entries.has(relative as string)) invalid("invalid_entry");
     const entryPath = relative as string, parent = entryPath.includes("/") ? entryPath.slice(0, entryPath.lastIndexOf("/")) : "";
     if (parent && entries.get(parent)?.type !== "directory") invalid("invalid_parent");

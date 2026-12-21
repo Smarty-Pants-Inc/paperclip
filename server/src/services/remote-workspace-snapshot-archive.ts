@@ -26,6 +26,7 @@ export async function workspaceArchive(input: {
   targetDir?: string;
   expectedManifestDigest?: string;
   exclude?: string[];
+  reclone?: Array<{ path: string; repoUrl: string; commit: string; branch?: string | null }>;
   requireNoGit?: boolean;
   gitSourceRoots?: string[];
   signal?: AbortSignal;
@@ -55,7 +56,7 @@ export async function workspaceArchive(input: {
   const schema = "paperclip.remote-workspace-archive.v1" as const;
   const magic = Buffer.from("PCWS1\n");
   const singlePass = input.singlePass === true || input.kind === "check";
-  type Entry = { path: string; type: "directory" | "file" | "symlink"; mode?: number; size?: number; sha256?: string; target?: string };
+  type Entry = { path: string; type: "directory" | "file" | "symlink" | "reclone"; mode?: number; size?: number; sha256?: string; target?: string; repoUrl?: string; commit?: string };
   const fail = (reason: string): never => { throw new Error(`remote_workspace_archive_${reason}`); };
   // Never attach raw source paths, stat values, or Git contents to a refusal. The
   // one path a refusal may name is a Git repository's path inside the workspace,
@@ -523,6 +524,7 @@ export async function workspaceArchive(input: {
   }
   const excluded = (next: string) => input.exclude?.some(item => next === item || next.startsWith(`${item}/`))
     || next === ".paperclip-runtime" || next.startsWith(".paperclip-runtime/");
+  let skipCapturePath: ((next: string) => boolean) | null = null;
   const walk = async (root: string, skipGit = false, statOnly = false) => {
     const entries: Entry[] = [];
     // One bound for the whole walk, including nested directories. Reserve each
@@ -562,6 +564,7 @@ export async function workspaceArchive(input: {
         if (excluded(next)) {
           excludedPaths.add(next); continue;
         }
+        if (skipCapturePath?.(next)) continue;
         const source = path.join(root, next);
         const stat = await fs.lstat(source);
         if (skipGit && name === ".git") { if (stat.isSymbolicLink()) fail("unsafe_git_link"); directories.push(relative); continue; }
@@ -669,6 +672,115 @@ export async function workspaceArchive(input: {
     let archiveCreated = false, completed = false;
     try {
       const tree = path.join(scratch, "tree"); await fs.mkdir(tree, { mode: 0o700 });
+      // Only a repository whose sealed pin, origin, branch, refs and worktree all
+      // still prove it is the untouched checkout may be left out of the archive
+      // and rebuilt from Git on restore. Any doubt keeps the whole capture.
+      const sameRepositoryUrl = (left: string, right: string) => {
+        const identity = (value: string) => value.trim().replace(/\.git\/?$/iu, "").replace(/\/+$/u, "");
+        return identity(left) === identity(right);
+      };
+      const validDescriptors: Array<{ path: string; repoUrl: string; commit: string; branch: string | null }> = [];
+      const seenDescriptorPaths = new Set<string>();
+      for (const raw of input.reclone ?? []) {
+        if (!raw || typeof raw !== "object") continue;
+        const value = raw as { path?: unknown; repoUrl?: unknown; commit?: unknown; branch?: unknown };
+        const candidatePath = value.path === "." ? "." : (typeof value.path === "string" && safeRelative(value.path) ? value.path : null);
+        if (candidatePath === null || seenDescriptorPaths.has(candidatePath)
+          || typeof value.commit !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(value.commit)
+          || typeof value.repoUrl !== "string" || value.repoUrl.length > 2048
+          || !(value.branch === undefined || value.branch === null || typeof value.branch === "string")) continue;
+        let portable = false;
+        try { portable = portableRemoteUrl(value.repoUrl); } catch { portable = false; }
+        if (!portable) continue;
+        seenDescriptorPaths.add(candidatePath);
+        validDescriptors.push({ path: candidatePath, repoUrl: value.repoUrl, commit: value.commit, branch: value.branch ?? null });
+      }
+      const configuredNestedPaths = validDescriptors.map(item => item.path).filter(itemPath => itemPath !== ".");
+      const managedIgnored = async (candidatePath: string, ignored: string) => {
+        const relative = ignored.replace(/\/+$/u, "");
+        if (!relative) return false;
+        if (relative === ".paperclip-runtime" || relative.startsWith(".paperclip-runtime/")) return true;
+        if (candidatePath !== ".") return false;
+        const checkContainer = async (container: string): Promise<boolean> => {
+          if (configuredNestedPaths.includes(container)) return true;
+          if (!configuredNestedPaths.some(item => item.startsWith(`${container}/`))) return false;
+          let names: string[];
+          try { names = await fs.readdir(path.join(root, container)); } catch { return false; }
+          for (const name of names) {
+            const child = `${container}/${name}`;
+            if (configuredNestedPaths.includes(child)) continue;
+            if (configuredNestedPaths.some(item => item.startsWith(`${child}/`))) {
+              if (!await checkContainer(child)) return false;
+            } else return false;
+          }
+          return true;
+        };
+        return checkContainer(relative);
+      };
+      const checkPristine = async (descriptor: { path: string; repoUrl: string; commit: string; branch: string | null }): Promise<string | null> => {
+        const repo = descriptor.path === "." ? root : path.join(root, descriptor.path);
+        try {
+          const stat = await fs.lstat(repo);
+          if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.realpath(repo) !== repo) return null;
+          await assertRepositoryRoot(repo);
+          const head = (await git(repo, ["rev-parse", "--verify", "HEAD^{commit}"])).trim();
+          if (head !== descriptor.commit) return null;
+          const origin = (await git(repo, ["config", "--no-includes", "--get", "remote.origin.url"])).trim();
+          if (!sameRepositoryUrl(origin, descriptor.repoUrl)) return null;
+          const branchValue = await git(repo, ["symbolic-ref", "--short", "-q", "HEAD"]).catch((error: { code?: number }) => {
+            if (error?.code === 1) return null; throw error;
+          });
+          const branch = branchValue === null ? null : branchValue.trim();
+          if (branch !== descriptor.branch) return null;
+          await assertGitOperationComplete(repo);
+          const refsOut = await git(repo, ["for-each-ref", "--format=%(objectname) %(refname)"]);
+          for (const row of refsOut.split("\n").filter(Boolean)) {
+            const split = row.indexOf(" ");
+            if (split < 1) return null;
+            const object = row.slice(0, split), ref = row.slice(split + 1);
+            if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(object)) return null;
+            if (object === descriptor.commit) continue;
+            if (ref.startsWith("refs/remotes/origin/")) {
+              const descendant = await git(repo, ["merge-base", "--is-ancestor", descriptor.commit, object])
+                .then(() => true, (error: { code?: number }) => { if (error?.code === 1) return false; throw error; });
+              if (descendant) return null;
+              continue;
+            }
+            // A local branch, tag or other ref may only be the pinned commit the
+            // checkout was provisioned at; a new local ref or commit is work to keep.
+            return null;
+          }
+          const status = await git(repo, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"]);
+          for (const record of status.split("\0").filter(Boolean)) {
+            if (record.length < 4 || record[2] !== " ") return null;
+            const code = record.slice(0, 2), relative = record.slice(3);
+            if (code === "!!" && await managedIgnored(descriptor.path, relative)) continue;
+            return null;
+          }
+          return JSON.stringify([head, origin, branch, refsOut, status]);
+        } catch { return null; }
+      };
+      const pristine: Array<{ descriptor: { path: string; repoUrl: string; commit: string; branch: string | null }; signature: string }> = [];
+      for (const descriptor of validDescriptors) {
+        const signature = await checkPristine(descriptor);
+        if (signature !== null) pristine.push({ descriptor, signature });
+      }
+      const pristinePaths = new Set(pristine.map(item => item.descriptor.path));
+      const primaryPristine = pristinePaths.has(".");
+      const nonPristineNested = configuredNestedPaths.filter(itemPath => !pristinePaths.has(itemPath));
+      skipCapturePath = (next: string) => {
+        if (primaryPristine) {
+          if (!nonPristineNested.some(item => item === next || item.startsWith(`${next}/`) || next.startsWith(`${item}/`))) return true;
+          for (const item of pristinePaths) {
+            if (item !== "." && (next === item || next.startsWith(`${item}/`))) return true;
+          }
+          return false;
+        }
+        for (const item of pristinePaths) {
+          if (item !== "." && (next === item || next.startsWith(`${item}/`))) return true;
+        }
+        return false;
+      };
       const before = await walk(root, true, true);
       const repositories = repositoryOrder = [...new Set(directories)];
       const gitSignatures = new Map<string, string>();
@@ -776,7 +888,9 @@ export async function workspaceArchive(input: {
         }
       }
       const originals = new Map(before.map(entry => [entry.path, entry]));
-      const entries = [...before, ...(await walk(tree, false, true)).filter(entry => !originals.has(entry.path))]
+      const entries = [...before, ...(await walk(tree, false, true)).filter(entry => !originals.has(entry.path)),
+        ...pristine.map(item => ({ path: item.descriptor.path, type: "reclone" as const,
+          repoUrl: item.descriptor.repoUrl, commit: item.descriptor.commit }))]
         .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
       const manifest = { schema, exclusionPolicy: "paperclip.remote-workspace-exclusions.v1", excluded: [...excludedPaths].sort(), entries };
       let body = Buffer.from(JSON.stringify(manifest));
@@ -862,6 +976,10 @@ export async function workspaceArchive(input: {
       for (const relative of singlePass ? [] : repositories) {
         if (await signature(path.join(root, relative)) !== gitSignatures.get(relative)) failChanged("git_recheck", "signature", relative);
       }
+      for (const item of pristine) {
+        const current = await checkPristine(item.descriptor);
+        if (current === null || current !== item.signature) failChanged("git_recheck", "signature", item.descriptor.path === "." ? "." : item.descriptor.path);
+      }
       if (input.manifestPath) await fs.writeFile(input.manifestPath, body, { flag: "wx", mode: 0o600 });
       const content = await hashFile(input.archivePath);
       completed = true;
@@ -892,8 +1010,16 @@ export async function workspaceArchive(input: {
     const kinds = new Map<string, string>(); let bodySize = 0;
     for (const entry of manifest.entries) {
       check();
-      if (!entry || !safeRelative(entry.path) || kinds.has(entry.path)) fail("invalid_entry");
+      const reclone = entry?.type === "reclone";
+      if (!entry || !(reclone ? entry.path === "." || safeRelative(entry.path) : safeRelative(entry.path)) || kinds.has(entry.path)) fail("invalid_entry");
       const parent = path.posix.dirname(entry.path);
+      if (reclone) {
+        if (typeof entry.repoUrl !== "string" || entry.repoUrl.length > 2048 || !portableRemoteUrl(entry.repoUrl)
+          || typeof entry.commit !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(entry.commit)) fail("invalid_reclone");
+        if (parent !== "." && kinds.has(parent) && kinds.get(parent) !== "directory") fail("invalid_parent");
+        kinds.set(entry.path, entry.type);
+        continue;
+      }
       if (parent !== "." && kinds.get(parent) !== "directory") fail("invalid_parent");
       if (entry.type === "file") {
         if (!Number.isSafeInteger(entry.size) || entry.size! < 0 || !/^[a-f0-9]{64}$/.test(entry.sha256 ?? "")) fail("invalid_file");
@@ -922,6 +1048,7 @@ export async function workspaceArchive(input: {
     const buffer = Buffer.alloc(1024 * 1024);
     for (const entry of ordered) {
       check(); const target = path.join(staging, entry.path);
+      if (entry.type === "reclone") continue;
       if (entry.type === "directory") { await fs.mkdir(target, { mode: 0o700 }); stagedDirectories.push(target); }
       else if (entry.type === "symlink") await fs.symlink(entry.target!, target);
       else {
@@ -1064,7 +1191,7 @@ export function remoteWorkspaceGitSettingRefusal(value: unknown): string | null 
   return (value.cause instanceof Error ? allowed(value.cause.message) : null) ?? message;
 }
 
-export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePath: string; manifestPath?: string; exclude?: string[]; requireNoGit?: boolean; gitSourceRoots?: string[]; signal?: AbortSignal; singlePass?: boolean }) {
+export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePath: string; manifestPath?: string; exclude?: string[]; reclone?: Array<{ path: string; repoUrl: string; commit: string; branch?: string | null }>; requireNoGit?: boolean; gitSourceRoots?: string[]; signal?: AbortSignal; singlePass?: boolean }) {
   return runArchiveWorker({ ...input, kind: "capture" });
 }
 
@@ -1088,7 +1215,31 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
     if (manifest.schema !== "paperclip.remote-workspace-archive.v1" || !Array.isArray(manifest.entries)) {
       throw new Error("remote_workspace_archive_manifest_mismatch");
     }
-    return new Set(manifest.entries.filter(entry => entry.type === "directory").map(entry => entry.path));
+    return new Set(manifest.entries.filter(entry => entry.type === "directory" || entry.type === "reclone").map(entry => entry.path));
+  } finally { await archive.close(); }
+}
+
+export async function readRemoteWorkspaceArchiveManifest(archivePath: string, expectedManifestDigest: string) {
+  const fs = await import("node:fs/promises");
+  const crypto = await import("node:crypto");
+  const archive = await fs.open(archivePath, "r");
+  try {
+    const header = Buffer.alloc(10);
+    if ((await archive.read(header, 0, 10, 0)).bytesRead !== 10 || header.subarray(0, 6).toString() !== "PCWS1\n") {
+      throw new Error("remote_workspace_archive_invalid_header");
+    }
+    const size = header.readUInt32BE(6);
+    if (size > 64 * 1024 * 1024) throw new Error("remote_workspace_archive_manifest_too_large");
+    const bytes = Buffer.alloc(size);
+    if ((await archive.read(bytes, 0, size, 10)).bytesRead !== size) throw new Error("remote_workspace_archive_truncated");
+    if (crypto.createHash("sha256").update(bytes).digest("hex") !== expectedManifestDigest) {
+      throw new Error("remote_workspace_archive_manifest_mismatch");
+    }
+    const manifest = JSON.parse(bytes.toString()) as { schema: string; entries: Array<{ type: string; path: string; repoUrl?: string; commit?: string }> };
+    if (manifest.schema !== "paperclip.remote-workspace-archive.v1" || !Array.isArray(manifest.entries)) {
+      throw new Error("remote_workspace_archive_manifest_mismatch");
+    }
+    return manifest;
   } finally { await archive.close(); }
 }
 
@@ -1217,5 +1368,5 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
 export function remoteWorkspaceArchiveScript(): string {
   // tsx's function-name preservation helper may appear in Function#toString.
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, fourth] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\nlet reclone;\nif (kind === 'capture' && fourth) { try { const decoded = JSON.parse(Buffer.from(fourth, 'base64').toString('utf8')); if (Array.isArray(decoded)) reclone = decoded; } catch {} }\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,...(reclone ? {reclone} : {})} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:fourth,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
 }

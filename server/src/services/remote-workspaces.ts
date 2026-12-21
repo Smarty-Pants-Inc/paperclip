@@ -46,7 +46,7 @@ import {
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
+import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories, readRemoteWorkspaceArchiveManifest } from "./remote-workspace-snapshot-archive.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
 import { attachPreservedWorkspaceSnapshots } from "./workspace-recovery-snapshot.js";
 import { attachPreservedRemoteWorkspaceSnapshots, retainRemoteRecoveryAttachments, retiredRecoveryAttachments } from "./remote-workspace-recovery-attachments.js";
@@ -620,6 +620,7 @@ export async function prepareRemoteWorkspace(input: {
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
   let restoredExport: Awaited<ReturnType<typeof restoreRemoteWorkspaceDirectory>> | null = null;
+  const restoredReclonePins = new Map<string, { repoUrl: string; commit: string; branch: string | null }>();
   // This call made the standard folder (no repositories), so its first version is known without a capture.
   let createdStandardFolder = false;
   // Where the restore spent its time and the storage requests it sent.
@@ -667,6 +668,17 @@ export async function prepareRemoteWorkspace(input: {
             throw downloadResult.reason;
           }
           const replaceRetiredRoot = retiredResult.value;
+          const restoreRecipe = initialRecipe(input.workspace);
+          const manifest = await readRemoteWorkspaceArchiveManifest(archivePath, snapshot.manifestDigest);
+          const pinsByPath = new Map((restoreRecipe?.sealedAt ? restoreRecipe.repositories : []).map(pin => [pin.path, pin]));
+          for (const entry of manifest.entries) {
+            if (entry.type !== "reclone") continue;
+            const pin = pinsByPath.get(entry.path);
+            if (!pin || pin.commit !== entry.commit || pin.repoUrl !== entry.repoUrl) {
+              throw new Error("remote_workspace_restore_failed: stage=reclone reason=invalid_pin");
+            }
+            restoredReclonePins.set(entry.path, { repoUrl: pin.repoUrl, commit: pin.commit, branch: pin.branch });
+          }
           step = "sandbox_restore";
           restoredExport = await measureRunPhase("workspace.snapshot.sandbox_restore", () => restoreRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, archivePath, manifestDigest: snapshot.manifestDigest,
             restorationIdentity: preparationIdentity, restorationEpoch: initial.epoch, allowEmptyRoot: migration !== null,
@@ -731,6 +743,15 @@ export async function prepareRemoteWorkspace(input: {
       }
     }
   }
+  const primaryReclone = restoredReclonePins.get(".");
+  if (primaryReclone) {
+    await measureRunPhase("workspace.remote.repositories", async () => {
+      const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
+      await prepareRemoteRepository({ target, remoteCwd: remoteRoot, repoUrl: primaryReclone.repoUrl,
+        ref: primaryReclone.commit, pinnedCommit: primaryReclone.commit, restoreBranch: primaryReclone.branch,
+        mergeIntoExistingRoot: true, workspaceExcludes: true, resolveGitAuth });
+    });
+  }
   const sourceRepositories = checkout.repositories ?? [];
   const additions: NonNullable<RemoteWorkspaceSource["repositories"]> = [];
   if (sourceRepositories.length) {
@@ -748,10 +769,13 @@ export async function prepareRemoteWorkspace(input: {
           additions.push(repository);
           continue;
         }
+        const restoredPin = restoredReclonePins.get(repository.relativePath);
         await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
-          repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
-          restoreBranch: pin?.branch,
-          savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
+          repoUrl: restoredPin?.repoUrl ?? repository.repoUrl,
+          ref: restoredPin ? restoredPin.commit : repository.ref,
+          pinnedCommit: restoredPin?.commit ?? repository.pinnedCommit,
+          restoreBranch: restoredPin ? restoredPin.branch : pin?.branch,
+          savedArchive: restoredPin ? false : isSavedWorkspaceRepository(input.workspace, initial, repository),
           resolveGitAuth }).catch(error => {
             if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
             throw error;
@@ -1260,10 +1284,15 @@ export async function saveRemoteWorkspace(input: {
         archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
     };
     const reusable = readSaveWork(operation.metadata)?.unknown === false;
+    const sealedRecipe = initialRecipe(input.workspace);
+    const recloneCandidates = sealedRecipe?.sealedAt
+      ? sealedRecipe.repositories.map(pin => ({ path: pin.path, repoUrl: pin.repoUrl, commit: pin.commit, branch: pin.branch }))
+      : undefined;
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
+      operationId: operation.id, timing, ...(recloneCandidates?.length ? { reclone: recloneCandidates } : {}),
+      ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     await input.assertOwned();
     const uploadStarted = performance.now();
     if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
