@@ -2,20 +2,24 @@
 // board approval AS that person. Real routes and a real database: PATCH /api/agents/:id/permission-grants
 // stores the grant, POST /api/approvals/:id/approve and /reject decide it, and the stored decision and
 // activity row name the person and the agent. The controls hold on the base and after the fix.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   activityLog,
+  agentApiKeys,
   agents,
   approvals,
   authUsers,
+  companies,
   companyMemberships,
+  heartbeatRuns,
   principalPermissionGrants,
   userCompanyPreferences,
 } from "@paperclipai/db";
+import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
 import { approvalRoutes } from "../routes/approvals.js";
@@ -25,7 +29,7 @@ import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgr
 describeEmbeddedPostgres("an agent decides approvals as the granting person (fork)", () => {
   const ctx = useEmbeddedPostgres("agent-approval-decide-");
 
-  async function addPerson(companyId: string, name: string, role: "owner" | "member" = "member") {
+  async function addPerson(companyId: string, name: string, role: "owner" | "member" | "viewer" = "member") {
     const userId = `user-${randomUUID()}`;
     await ctx.db.insert(authUsers).values({
       id: userId, name, email: `${userId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date(),
@@ -86,13 +90,44 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     return app;
   }
 
-  async function pendingApproval(companyId: string, requestedBy: { userId?: string | null; agentId?: string | null } = {}) {
+  async function pendingApproval(
+    companyId: string,
+    requestedBy: { userId?: string | null; agentId?: string | null } = {},
+    overrides: Partial<typeof approvals.$inferInsert> = {},
+  ) {
     const [approval] = await ctx.db.insert(approvals).values({
       companyId, type: "request_board_approval", status: "pending",
       requestedByUserId: requestedBy.userId ?? null, requestedByAgentId: requestedBy.agentId ?? null,
       payload: { title: "Release the banner" }, decisionNote: null, decidedByUserId: null, decidedAt: null,
+      ...overrides,
     }).returning();
     return approval!;
+  }
+
+  function realAgentApp() {
+    const app = express();
+    app.use(express.json());
+    app.use(actorMiddleware(ctx.db, { deploymentMode: "authenticated", resolveSession: async () => null }));
+    app.use("/api", agentPermissionGrantRoutes(ctx.db));
+    app.use("/api", approvalRoutes(ctx.db));
+    app.use(errorHandler);
+    return app;
+  }
+
+  async function agentKey(companyId: string, agentId: string, responsibleUserId: string) {
+    const token = `pcp_${randomUUID()}`;
+    await ctx.db.insert(agentApiKeys).values({
+      companyId, agentId, responsibleUserId, name: `Test key for ${agentId}`,
+      keyHash: createHash("sha256").update(token).digest("hex"),
+    });
+    return token;
+  }
+
+  function authHeaders(token: string, runId?: string) {
+    return {
+      Authorization: `Bearer ${token}`,
+      ...(runId ? { "X-Paperclip-Run-Id": runId } : {}),
+    };
   }
 
   const insertGrant = (companyId: string, agentId: string, grantedByUserId: string | null) =>
@@ -284,5 +319,259 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
       details: expect.objectContaining({ type: "request_board_approval" }),
     });
     expect(activity[0]!.details).not.toHaveProperty("decidedByAgentId");
+  });
+
+  it("RED: blocker 1 refuses a delegated decision on another person's approval", async () => {
+    const f = await seed();
+    const otherPersonId = await addPerson(f.companyId, "Person Q", "member");
+    const otherAgent = await addAgent(f.companyId, otherPersonId, "Person Q's worker agent");
+    const approval = await pendingApproval(f.companyId, { userId: otherPersonId, agentId: otherAgent.id });
+    await insertGrant(f.companyId, f.agent.id, f.personId);
+    const token = await agentKey(f.companyId, f.agent.id, f.personId);
+    const app = realAgentApp();
+
+    const approve = await request(app)
+      .post(`/api/approvals/${approval.id}/approve`)
+      .set(authHeaders(token))
+      .send({ decisionNote: "Another person's approval" });
+    const reject = await request(app)
+      .post(`/api/approvals/${approval.id}/reject`)
+      .set(authHeaders(token))
+      .send({ decisionNote: "Another person's rejection" });
+
+    expect(approve.status, approve.text).toBe(403);
+    expect(reject.status, reject.text).toBe(403);
+    expect(await storedApproval(approval.id)).toMatchObject({
+      status: "pending", decidedByUserId: null, decidedAt: null, decisionNote: null,
+    });
+    expect(await decisionActivity(approval.id, "approval.approved")).toEqual([]);
+    expect(await decisionActivity(approval.id, "approval.rejected")).toEqual([]);
+  });
+
+  it("RED: blocker 2 refuses a delegated decision by the agent that submitted the approval", async () => {
+    const f = await seed();
+    const otherAgent = await addAgent(f.companyId, f.personId, "Sibling worker agent");
+    const token = await agentKey(f.companyId, f.agent.id, f.personId);
+    const app = realAgentApp();
+
+    const created = await request(app)
+      .post(`/api/companies/${f.companyId}/approvals`)
+      .set(authHeaders(token))
+      .send({
+        type: "request_board_approval",
+        requestedByAgentId: otherAgent.id,
+        payload: { title: "Requested by the deciding agent" },
+      });
+    expect(created.status, created.text).toBe(201);
+    const approvalId = created.body.id as string;
+    const [createdActivity] = await ctx.db.select().from(activityLog).where(and(
+      eq(activityLog.entityType, "approval"), eq(activityLog.entityId, approvalId), eq(activityLog.action, "approval.created"),
+    ));
+    expect(createdActivity).toMatchObject({ actorType: "agent", actorId: f.agent.id, agentId: f.agent.id });
+
+    await insertGrant(f.companyId, f.agent.id, f.personId);
+    const decided = await request(app)
+      .post(`/api/approvals/${approvalId}/approve`)
+      .set(authHeaders(token))
+      .send({ decisionNote: "Self-approval through a forged requester" });
+
+    expect(decided.status, decided.text).toBe(403);
+    expect(await storedApproval(approvalId)).toMatchObject({
+      status: "pending", decidedByUserId: null, decidedAt: null,
+    });
+    expect(await decisionActivity(approvalId, "approval.approved")).toEqual([]);
+  });
+
+  it("RED: blocker 3 applies the original agent's write restrictions and status-only guard before the swap", async () => {
+    const f = await seed();
+    await insertGrant(f.companyId, f.agent.id, f.personId);
+    const app = realAgentApp();
+
+    // The key's responsible user is a viewer: the original agent actor cannot write,
+    // even though the granting person is an owner.
+    const viewerId = await addPerson(f.companyId, "Viewer V", "viewer");
+    const viewerToken = await agentKey(f.companyId, f.agent.id, viewerId);
+    const viewerApproval = await pendingApproval(f.companyId, { userId: f.personId });
+    const viewerDecision = await request(app)
+      .post(`/api/approvals/${viewerApproval.id}/approve`)
+      .set(authHeaders(viewerToken))
+      .send({ decisionNote: "Viewer key decision" });
+
+    expect.soft(viewerDecision.status, viewerDecision.text).toBe(403);
+    expect.soft(await storedApproval(viewerApproval.id)).toMatchObject({
+      status: "pending", decidedByUserId: null, decidedAt: null,
+    });
+
+    // A status-only recovery run cannot decide through the grant either.
+    const statusOnlyToken = await agentKey(f.companyId, f.agent.id, f.personId);
+    const runId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({
+      id: runId, companyId: f.companyId, agentId: f.agent.id, status: "running",
+      contextSnapshot: {
+        recoveryIntent: "status_only",
+        allowDeliverableWork: false,
+        allowDocumentUpdates: false,
+        resumeRequiresNormalModel: true,
+      },
+    });
+    const statusOnlyApproval = await pendingApproval(f.companyId, { userId: f.personId });
+    const statusOnlyDecision = await request(app)
+      .post(`/api/approvals/${statusOnlyApproval.id}/approve`)
+      .set(authHeaders(statusOnlyToken, runId))
+      .send({ decisionNote: "Status-only decision" });
+
+    expect.soft(statusOnlyDecision.status, statusOnlyDecision.text).toBe(403);
+    expect.soft(await storedApproval(statusOnlyApproval.id)).toMatchObject({
+      status: "pending", decidedByUserId: null, decidedAt: null,
+    });
+    expect(await decisionActivity(viewerApproval.id, "approval.approved")).toEqual([]);
+    expect(await decisionActivity(statusOnlyApproval.id, "approval.approved")).toEqual([]);
+  });
+
+  it("RED: blocker 4 validates the grant inside the transaction that writes the decision", async () => {
+    const f = await seed();
+    const approval = await pendingApproval(f.companyId, { userId: f.personId });
+    await insertGrant(f.companyId, f.agent.id, f.personId);
+    const token = await agentKey(f.companyId, f.agent.id, f.personId);
+
+    let locked!: () => void;
+    let release!: () => void;
+    const lockedPromise = new Promise<void>((resolve) => { locked = resolve; });
+    const releasePromise = new Promise<void>((resolve) => { release = resolve; });
+    const holder = ctx.db.transaction(async (tx) => {
+      await tx.select({ id: approvals.id }).from(approvals).where(eq(approvals.id, approval.id)).for("update");
+      locked();
+      await releasePromise;
+      await tx.delete(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.companyId, f.companyId),
+        eq(principalPermissionGrants.principalType, "agent"),
+        eq(principalPermissionGrants.principalId, f.agent.id),
+        eq(principalPermissionGrants.permissionKey, "approvals:decide"),
+      ));
+    });
+
+    try {
+      await lockedPromise;
+      const decisionPromise = request(realAgentApp())
+        .post(`/api/approvals/${approval.id}/approve`)
+        .set(authHeaders(token))
+        .send({ decisionNote: "Raced approval" })
+        .then((res) => res);
+      const deadline = Date.now() + 10_000;
+      let blocked = false;
+      while (Date.now() < deadline) {
+        const rows = await ctx.db.execute(sql`
+          select pid from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'
+        `);
+        if (rows.length > 0) {
+          blocked = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      expect(blocked, "the decision waited on the approval row lock").toBe(true);
+      release();
+      const decision = await decisionPromise;
+      await holder;
+
+      expect(decision.status, decision.text).toBe(403);
+      expect(await storedApproval(approval.id)).toMatchObject({
+        status: "pending", decidedByUserId: null, decidedAt: null,
+      });
+      expect(await decisionActivity(approval.id, "approval.approved")).toEqual([]);
+    } finally {
+      release();
+      await holder.catch(() => {});
+    }
+  });
+
+  it("RED: blocker 5 writes an agent decision and its activity row atomically", async () => {
+    for (const [action, status] of [["approve", "approved"], ["reject", "rejected"]] as const) {
+      const f = await seed();
+      const approval = await pendingApproval(f.companyId, { userId: f.personId });
+      await insertGrant(f.companyId, f.agent.id, f.personId);
+      const token = await agentKey(f.companyId, f.agent.id, f.personId);
+      const suffix = randomUUID().replaceAll("-", "");
+      const functionName = `fail_decision_activity_${suffix}`;
+      const triggerName = `fail_decision_activity_${suffix}`;
+      await ctx.db.execute(sql.raw(`create function ${functionName}() returns trigger language plpgsql as $$
+        begin
+          if new.entity_type = 'approval' and new.action = 'approval.${status}' and new.entity_id = '${approval.id}' then
+            raise exception 'injected approval activity failure';
+          end if;
+          return new;
+        end $$`));
+      await ctx.db.execute(sql.raw(
+        `create trigger ${triggerName} before insert on activity_log for each row execute function ${functionName}()`,
+      ));
+      try {
+        const decision = await request(realAgentApp())
+          .post(`/api/approvals/${approval.id}/${action}`)
+          .set(authHeaders(token))
+          .send({ decisionNote: "Atomic decision" });
+
+        expect(decision.status, decision.text).toBeGreaterThanOrEqual(400);
+        expect(await storedApproval(approval.id)).toMatchObject({
+          status: "pending", decidedByUserId: null, decidedAt: null, decisionNote: null,
+        });
+        expect(await decisionActivity(approval.id, `approval.${status}`)).toEqual([]);
+      } finally {
+        await ctx.db.execute(sql.raw(`drop trigger if exists ${triggerName} on activity_log`));
+        await ctx.db.execute(sql.raw(`drop function if exists ${functionName}()`));
+      }
+    }
+  });
+
+  it("RED: blocker 6 refuses a delegated budget-override decision with a clear reason", async () => {
+    const f = await seed();
+    await ctx.db.update(companies).set({ budgetOwnerUserId: f.personId }).where(eq(companies.id, f.companyId));
+    const approval = await pendingApproval(f.companyId, {}, {
+      type: "budget_override_required",
+      payload: { title: "Override the budget hard stop" },
+    });
+    await insertGrant(f.companyId, f.agent.id, f.personId);
+    const token = await agentKey(f.companyId, f.agent.id, f.personId);
+
+    const decision = await request(realAgentApp())
+      .post(`/api/approvals/${approval.id}/approve`)
+      .set(authHeaders(token))
+      .send({ decisionNote: "Delegated override" });
+
+    expect(decision.status, decision.text).toBe(403);
+    expect(decision.body.error).toMatch(/budget override/i);
+    expect(decision.body.error).toMatch(/budget owner|person/i);
+    expect(await storedApproval(approval.id)).toMatchObject({
+      status: "pending", decidedByUserId: null, decidedAt: null,
+    });
+    expect(await decisionActivity(approval.id, "approval.approved")).toEqual([]);
+  });
+
+  it("control: a real agent key approves and rejects approvals addressed to its granting person", async () => {
+    const f = await seed();
+    await insertGrant(f.companyId, f.agent.id, f.personId);
+    const token = await agentKey(f.companyId, f.agent.id, f.personId);
+    const app = realAgentApp();
+    const approveApproval = await pendingApproval(f.companyId, { userId: f.personId });
+    const rejectApproval = await pendingApproval(f.companyId, { userId: f.personId });
+
+    const approved = await request(app)
+      .post(`/api/approvals/${approveApproval.id}/approve`)
+      .set(authHeaders(token))
+      .send({ decisionNote: "Approved by the granting person's agent" });
+    expect(approved.status, approved.text).toBe(200);
+    expect(approved.body).toMatchObject({
+      id: approveApproval.id, status: "approved", decidedByUserId: f.personId,
+    });
+    const rejected = await request(app)
+      .post(`/api/approvals/${rejectApproval.id}/reject`)
+      .set(authHeaders(token))
+      .send({ decisionNote: "Rejected by the granting person's agent" });
+    expect(rejected.status, rejected.text).toBe(200);
+    expect(rejected.body).toMatchObject({
+      id: rejectApproval.id, status: "rejected", decidedByUserId: f.personId,
+    });
+    expect(await decisionActivity(approveApproval.id, "approval.approved")).toHaveLength(1);
+    expect(await decisionActivity(rejectApproval.id, "approval.rejected")).toHaveLength(1);
   });
 });
