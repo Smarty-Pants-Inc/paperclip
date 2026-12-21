@@ -138,8 +138,9 @@ describeEmbeddedPostgres("native GitHub launchers and lazy bridge for run grants
 
   async function sharedApp(db: ReturnType<typeof createDb>, input: { companyId: string; agentId: string },
     repositories: string, createdAt: Date) {
-    // The fixture's grant() takes a seed()-shaped input; only companyId and agentId are read, so the run and task ids are fresh.
-    const selected = await credentials.grant({ ...input, runId: randomUUID(), issueId: randomUUID() }, "App", true);
+    // The fixture's grant() takes a seed()-shaped input (UUID-typed ids); it reads only companyId and agentId, so the run and task ids are fresh.
+    const seeded = { ...input, runId: randomUUID(), issueId: randomUUID() } as Parameters<typeof credentials.grant>[0];
+    const selected = await credentials.grant(seeded, "App", true);
     vault.installations.set(selected.connectionId, {
       account: { login: repositories.trim().split("/")[0]! }, repository_selection: "all",
     });
