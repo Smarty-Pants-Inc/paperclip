@@ -2625,6 +2625,13 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: ["primary-agent", companyId] });
   }
 
+  // The operator's mark of principal agents decides which other people's main agents the list returns. A signed-in
+  // page's live event carries the action and no details, so it cannot tell which key changed: an open sidebar
+  // refetches its list on every experimental settings update, which is rare.
+  if (action === "instance.settings.experimental_updated") {
+    queryClient.invalidateQueries({ queryKey: ["primary-agent", companyId] });
+  }
+
   if (action?.startsWith("resource_membership.") || action?.startsWith("primary_agent.")) {
     const targetUserId = readString(details?.userId);
     if (!targetUserId || targetUserId === currentActor.userId) {
