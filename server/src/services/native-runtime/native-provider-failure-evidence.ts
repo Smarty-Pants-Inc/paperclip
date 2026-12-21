@@ -1,12 +1,50 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
-import { parseNativeExecutionInput, validatePrpEvent, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { parseNativeExecutionInput, validatePrpEvent, type PrpEvent, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
-import { createNativeProviderFailureObservation, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
+import { createNativeProviderFailureObservation, isPiPolicyRefusal, nativeProviderUsageLimitFromEvent } from "./native-provider-failure.js";
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown> : {};
+}
+
+function boundTurnEvent(row: typeof heartbeatRunEvents.$inferSelect, run: typeof heartbeatRuns.$inferSelect, turnId: string) {
+  const parsed = validatePrpEvent(record(row.payload).prpEvent);
+  if (!parsed.ok || parsed.event.runId !== run.id || parsed.event.normalizedSessionId !== run.nativeSessionId ||
+      parsed.event.sourceKind !== "runner" || parsed.event.sourceInstanceId !== run.runnerInstanceId ||
+      parsed.event.sourceEventId !== row.sourceEventId || parsed.event.sourceSeq !== row.sourceSeq ||
+      parsed.event.eventType !== row.eventType || parsed.event.turnId !== turnId ||
+      row.sourcePayloadSha256 !== nativeSha256(parsed.event)) return null;
+  return parsed.event;
+}
+
+/** Pi omits an all-zero usage report. A first-call refusal can have just the start,
+ * or the start and one complete, zero-output reading. A later unmetered refusal
+ * can leave the previous call's reading in place, so also check for work. */
+async function refusedBeforeWork(db: Db, run: typeof heartbeatRuns.$inferSelect, failure: PrpEvent) {
+  const { turnId, sourceInstanceId, sourceSeq } = failure;
+  if (!turnId) return false;
+  const e = heartbeatRunEvents;
+  const [start, reading, more] = await db.select().from(e).where(and(
+    eq(e.companyId, run.companyId), eq(e.runId, run.id), eq(e.sourceInstanceId, sourceInstanceId), lt(e.sourceSeq, sourceSeq),
+    sql`${e.payload}->'prpEvent'->>'turnId' = ${turnId}`,
+    or(inArray(e.eventType, ["turn.started", "usage.reported", "tool.execution.started", "tool.execution.progressed",
+      "tool.execution.completed", "semantic_tool.input", "context.compacted"]),
+      and(inArray(e.eventType, ["item.delta", "item.completed"]),
+        sql`${e.payload}#>>'{prpEvent,payload,kind}' in ('usage', 'agentMessage', 'reasoning', 'commandExecution', 'builtinToolCall', 'dynamicToolCall', 'mcpToolCall')`)),
+  )).orderBy(asc(e.sourceSeq)).limit(3);
+  if (more || !start || boundTurnEvent(start, run, turnId)?.eventType !== "turn.started") return false;
+  if (!reading) return true;
+  const event = boundTurnEvent(reading, run, turnId);
+  if (!event) return false;
+  // Runnerd reports usage directly; the live facade delivers it as a usage item.
+  const report = event.eventType === "usage.reported";
+  if (!report && (event.eventType !== "item.completed" || event.payload.kind !== "usage")) return false;
+  const usage = report ? event.payload : record(event.payload.usage);
+  if ((report ? usage.runDeltaAvailable : usage.runDeltaComplete) !== true) return false;
+  const delta = record(usage.runDelta);
+  return delta.requests === 1 && delta.outputTokens === 0;
 }
 
 async function observePersistedNativeTurnFailure(
@@ -31,15 +69,11 @@ async function observePersistedNativeTurnFailure(
     sql`${heartbeatRunEvents.payload}->'prpEvent'->>'turnId' = ${turnId}`,
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
   if (!row) return null;
-  const parsed = validatePrpEvent(record(row.payload).prpEvent);
-  if (!parsed.ok || parsed.event.runId !== run.id || parsed.event.normalizedSessionId !== run.nativeSessionId ||
-      parsed.event.sourceKind !== "runner" || parsed.event.sourceInstanceId !== run.runnerInstanceId ||
-      parsed.event.sourceEventId !== row.sourceEventId || parsed.event.sourceSeq !== row.sourceSeq ||
-      parsed.event.eventType !== row.eventType || parsed.event.turnId !== turnId ||
-      row.sourcePayloadSha256 !== nativeSha256(parsed.event)) return null;
+  const event = boundTurnEvent(row, run, turnId);
+  if (!event) return null;
   const observed = createNativeProviderFailureObservation(execution.provider);
-  observed.observe(parsed.event);
-  return observed;
+  observed.observe(event);
+  return { ...observed, event };
 }
 
 /** Re-derive authority from immutable run-bound evidence, including after restart. */
@@ -57,12 +91,15 @@ export async function readPersistedNativeProviderFailure(
 export async function readPersistedNativeFailureEvidence(
   ...args: Parameters<typeof observePersistedNativeTurnFailure>
 ) {
-  const [, , turnId, terminal] = args;
+  const [db, run, turnId, terminal] = args;
   const observed = await observePersistedNativeTurnFailure(...args);
+  const providerExplanation = observed?.providerFailureForTerminal(turnId, terminal) ?? null;
   return {
     providerFailure: observed?.forTerminal(turnId, terminal) ?? null,
     turnFailure: observed?.unclassifiedTurnFailure(turnId, terminal) ?? null,
-    providerExplanation: observed?.providerFailureForTerminal(turnId, terminal) ?? null,
+    providerExplanation,
+    initialPiRefusal: !!observed && run.driverKind === "pi_rpc" && isPiPolicyRefusal(providerExplanation)
+      && await refusedBeforeWork(db, run, observed.event),
   };
 }
 
