@@ -30,9 +30,10 @@ const line = (value: unknown) => JSON.stringify(value);
 let embedder: Embedder;
 beforeAll(async () => {
   const cacheDir = process.env.PAPERCLIP_TRACE_SEARCH_MODEL_CACHE || undefined;
-  // CI restores the pinned model cache from master scope; with CI set, a missing
-  // file fails the test instead of falling back to a Hugging Face download.
-  embedder = createLocalEmbedder({ threads: 2, cacheDir, localFilesOnly: Boolean(process.env.CI) });
+  // A CI job that restores the pinned model cache sets PAPERCLIP_TRACE_SEARCH_MODEL_CACHE,
+  // and there a missing file fails the test instead of falling back to a Hugging Face
+  // download. A caller that provisions no cache (upstream's pr-trusted.yml) downloads as before.
+  embedder = createLocalEmbedder({ threads: 2, cacheDir, localFilesOnly: Boolean(process.env.CI && cacheDir) });
   await embedder.countTokens("warm up");
 }, 300_000);
 
