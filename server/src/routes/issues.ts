@@ -19161,6 +19161,47 @@ export function issueRoutes(
           issue.assigneeAgentId &&
           !(await assigneeWakeHeldByWorkspace(issue.assigneeAgentId))
         ) {
+          // An explicit Unblock is the only place skipped peer comments from
+          // this Block rejoin the task's wake inputs. Person comments keep
+          // their own handling, and marking the skipped receipts keeps a later
+          // Block from carrying the same comment again.
+          const carriedBlockedCommentIds =
+            statusChangedFromBlockedToTodo && !reopened && req.body.status !== undefined
+              ? await (async () => {
+                  const rows = await db
+                    .select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+                    .from(agentWakeupRequests)
+                    .where(and(
+                      eq(agentWakeupRequests.companyId, issue.companyId),
+                      eq(agentWakeupRequests.agentId, issue.assigneeAgentId!),
+                      eq(agentWakeupRequests.status, "skipped"),
+                      inArray(agentWakeupRequests.reason, ["issue_blocked", "issue_dependencies_blocked"]),
+                      sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                      sql`${agentWakeupRequests.requestedByActorType} = 'agent'`,
+                      sql`coalesce(${agentWakeupRequests.payload}->>'carriedOnUnblock', 'false') <> 'true'`,
+                      sql`nullif(btrim(${agentWakeupRequests.payload}->>'commentId'), '') is not null`,
+                    ))
+                    .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
+                  const commentIds: string[] = [];
+                  const seen = new Set<string>();
+                  const claimedRowIds: string[] = [];
+                  for (const row of rows) {
+                    const commentId = (row.payload as Record<string, unknown> | null)?.commentId;
+                    if (typeof commentId !== "string" || !commentId) continue;
+                    claimedRowIds.push(row.id);
+                    if (seen.has(commentId)) continue;
+                    seen.add(commentId);
+                    commentIds.push(commentId);
+                  }
+                  if (claimedRowIds.length > 0) {
+                    await db
+                      .update(agentWakeupRequests)
+                      .set({ payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || '{"carriedOnUnblock": true}'::jsonb` })
+                      .where(inArray(agentWakeupRequests.id, claimedRowIds));
+                  }
+                  return commentIds;
+                })()
+              : [];
           addWakeup(issue.assigneeAgentId, {
             source: "automation",
             triggerDetail: "system",
@@ -19178,6 +19219,9 @@ export function issueRoutes(
             contextSnapshot: {
               issueId: issue.id,
               source: "issue.status_change",
+              ...(carriedBlockedCommentIds.length > 0
+                ? { wakeCommentIds: carriedBlockedCommentIds }
+                : {}),
               ...(resumeRequested === true
                 ? { resumeIntent: true, followUpRequested: true }
                 : {}),
