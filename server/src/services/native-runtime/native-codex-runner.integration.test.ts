@@ -5,7 +5,7 @@ import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import {
@@ -272,6 +272,19 @@ describeEmbeddedPostgres("native Codex server vertical slice", () => {
       "run.result.proposed",
       "run.terminal",
     ]));
+    // A pre-dispatch admission whose turn was accepted stays in the run history after the runner returns.
+    const admissionRows = await db
+      .select()
+      .from(heartbeatRunEvents)
+      .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.dispatch.admitted")));
+    expect(admissionRows).toHaveLength(1);
+    expect(admissionRows[0]!.sourceEventId).toBeNull();
+    const acceptedRows = await db
+      .select()
+      .from(heartbeatRunEvents)
+      .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.accepted")));
+    expect(acceptedRows).toHaveLength(1);
+    expect(acceptedRows[0]!.sourceEventId).not.toBeNull();
 
     const resumedRunId = randomUUID();
     const [resumedRun] = await db.insert(heartbeatRuns).values({
@@ -344,5 +357,37 @@ describeEmbeddedPostgres("native Codex server vertical slice", () => {
     );
     expect(providerCalls.match(/^thread\/start$/gm)).toHaveLength(1);
     expect(providerCalls.match(/^thread\/resume$/gm)).toHaveLength(1);
+  }, 60_000);
+
+  it("abandons a pre-dispatch admission when the provider never accepts the turn", async () => {
+    if (!temporary || !runtimeRoot) throw new Error("Vertical-slice fixture was not initialized");
+    const db = createDb(temporary.connectionString);
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Native Codex unaccepted admission", issuePrefix: "NCU",
+      requireBoardApprovalForNewAgents: false });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Native Codex failing", role: "engineer", status: "active",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "codex" }, runtimeConfig: {}, permissions: {} });
+    await db.insert(issues).values({ id: issueId, companyId, identifier: "NCU-1", title: "Never accept the turn",
+      description: "The provider exits before accepting the turn.", status: "in_progress", priority: "medium",
+      workMode: "standard", assigneeAgentId: agentId });
+    const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running",
+      invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId } }).returning();
+    if (!run) throw new Error("Failed to seed native run");
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    const native = await prepareNativeHeartbeatRun({ db, run,
+      issue: { id: issueId, title: "Never accept the turn", description: "The provider exits before accepting the turn.", reviewPolicy: null },
+      environmentLeaseId: "lease-native-codex-unaccepted-admission" });
+    await expect(executeNativeCodexRunner({
+      db, companyId, issueId, runId, agentId,
+      runnerInstanceId: native.runnerInstanceId, environmentLeaseId: native.environmentLeaseId,
+      normalizedSessionId: native.normalizedSessionId, turnId: native.turnId, itemId: native.itemId,
+      cwd: tmpdir(), prompt: "Fail before acceptance.", model: "test-model", resumeProviderSessionId: null,
+      completionContract: native.completionContract, timeoutMs: 30_000, environment: {}, runnerBinary, runtimeRoot,
+      providerLaunch: { command: process.execPath, args: ["-e", "process.exit(1)"], providerVersion: "failing-provider" },
+      onLog: async () => undefined, onSpawn: async () => undefined,
+    })).rejects.toThrow();
+    const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    expect(events.filter((event) => event.eventType === "turn.dispatch.admitted")).toEqual([]);
+    expect(events.filter((event) => event.eventType === "turn.accepted" && event.sourceEventId !== null)).toEqual([]);
   }, 60_000);
 });

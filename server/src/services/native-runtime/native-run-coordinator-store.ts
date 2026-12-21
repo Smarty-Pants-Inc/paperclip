@@ -7,7 +7,7 @@ import { isSafeNativeChatProgressEventType } from "../safe-native-chat-progress.
 import { notifyChatNativeProgress } from "../chat-native-progress-notifications.js";
 import { createHash } from "node:crypto";
 
-import { and, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { runActivityTouch } from "../run-activity-clock.js";
 import { readNativeEventEvidenceOutcome } from "./evidence-classifier.js";
 

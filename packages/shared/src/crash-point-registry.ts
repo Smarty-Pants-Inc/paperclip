@@ -54,6 +54,12 @@ export const CRASH_POINTS = {
     invariants: ["I2", "I7"],
     prerequisite: "an OpenCode agent on a sandbox environment, in a run that starts a new provider session (not a continuation that carries saved launch artifacts)",
   },
+  "native.turn_dispatch.after_admission_before_provider_start": {
+    description: "The run's pre-dispatch turn admission marker is persistent; the provider has not received turn.start. A crash here must not count sealed first-turn queued input as delivered, and the deferred wake must still hold the message.",
+    environments: ["local", "daytona"],
+    kinds: ["native_executor_claim"],
+    invariants: ["I2", "I5", "I7"],
+  },
   "native.process_start.after_requested_before_spawn": {
     description: "native.process_start_requested is in the run log; runnerd has not been spawned. No provider work started, so a resumed attempt must not be charged.",
     environments: ["local", "daytona"],

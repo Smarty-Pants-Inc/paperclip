@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { readNativeEventEvidenceOutcome } from "./native-runtime/evidence-classifier.js";
@@ -6,7 +7,7 @@ import { isNativeResponseEvidence, notifyNativeResponsePresentation } from "./na
 import { isSafeNativeChatProgressEventType } from "./safe-native-chat-progress.js";
 import { chatNativeProgressCommitNotification, notifyChatNativeProgress, publishChatNativeProgressSettled } from "./chat-native-progress-notifications.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
-import { and, eq, getTableColumns, is, sql, type SQL } from "drizzle-orm";
+import { and, eq, getTableColumns, is, isNotNull, sql, type SQL } from "drizzle-orm";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId } from "@paperclipai/db";
@@ -104,6 +105,72 @@ export interface AppendHeartbeatRunEventResult {
   row: typeof heartbeatRunEvents.$inferSelect;
   disposition: "committed" | "duplicate";
   highestContiguousSourceSeq: number;
+}
+
+export const NATIVE_TURN_DISPATCH_ADMISSION_KEY = "paperclipTurnDispatchAdmission";
+/**
+ * The pre-dispatch admission marker is its own event, never `turn.accepted`:
+ * canonical provider events stay append-only, and first-turn queued input is
+ * delivered only once the provider's own acceptance event is persisted.
+ */
+export const NATIVE_TURN_DISPATCH_ADMISSION_EVENT_TYPE = "turn.dispatch.admitted";
+
+/** Persist a turn's admission before its prompt is released to the provider. */
+export async function insertNativeTurnDispatchAdmission(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string; turnId: string },
+): Promise<{ admissionId: string; rowId: number; createdAt: Date }> {
+  const admissionId = randomUUID();
+  const admittedAt = new Date();
+  const persisted = await appendHeartbeatRunEvent(db, {
+    companyId: input.companyId,
+    runId: input.runId,
+    agentId: input.agentId,
+    eventType: NATIVE_TURN_DISPATCH_ADMISSION_EVENT_TYPE,
+    stream: "system",
+    level: "info",
+    payload: {
+      [NATIVE_TURN_DISPATCH_ADMISSION_KEY]: {
+        version: 1,
+        admissionId,
+        runId: input.runId,
+        turnId: input.turnId,
+        admittedAt: admittedAt.toISOString(),
+      },
+    },
+  });
+  return { admissionId, rowId: Number(persisted.row.id), createdAt: persisted.row.createdAt };
+}
+
+/** Whether the provider's canonical acceptance event is durably persisted for this turn. */
+export async function nativeTurnDispatchAccepted(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string; turnId: string },
+): Promise<boolean> {
+  const [accepted] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, input.companyId),
+    eq(heartbeatRunEvents.runId, input.runId),
+    eq(heartbeatRunEvents.agentId, input.agentId),
+    eq(heartbeatRunEvents.eventType, "turn.accepted"),
+    isNotNull(heartbeatRunEvents.sourceEventId),
+    sql`${heartbeatRunEvents.payload} -> 'prpEvent' ->> 'turnId' = ${input.turnId}`,
+  )).limit(1);
+  return accepted !== undefined;
+}
+
+/** Remove an admission marker that never reached provider acceptance. */
+export async function abandonNativeTurnDispatchAdmission(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string; admissionId: string },
+): Promise<void> {
+  await db.delete(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, input.companyId),
+    eq(heartbeatRunEvents.runId, input.runId),
+    eq(heartbeatRunEvents.agentId, input.agentId),
+    eq(heartbeatRunEvents.eventType, NATIVE_TURN_DISPATCH_ADMISSION_EVENT_TYPE),
+    sql`${heartbeatRunEvents.sourceEventId} is null`,
+    sql`${heartbeatRunEvents.payload} -> ${NATIVE_TURN_DISPATCH_ADMISSION_KEY} ->> 'admissionId' = ${input.admissionId}`,
+  ));
 }
 
 export class HeartbeatRunEventConflictError extends Error {
@@ -226,8 +293,8 @@ async function appendRunEvent(
     return { row: decodeRunEventRow(appended), disposition: "committed", highestContiguousSourceSeq: 0 };
   }
   const progressOnly = wakes.progress && !wakes.recovery && !wakes.reassessment && !wakes.response && !wakes.retention;
-  if (input.nativeSource && !input.runUpdate && !input.retryExhaustion && (progressOnly || !Object.values(wakes).some(Boolean))
-    && !is(db, PgTransaction)) {
+  if (input.nativeSource && !input.runUpdate && !input.retryExhaustion
+    && (progressOnly || !Object.values(wakes).some(Boolean)) && !is(db, PgTransaction)) {
     input.assertWritable?.();
     const receipts = await appendNewNativeSourceEvents(db, [input as NativeSourceEventInput], progressOnly);
     if (receipts) {
@@ -583,6 +650,7 @@ async function appendNativeSourceEvent(
   }
   if (run.xid) primeDatabaseWorkTransactionId(tx, run.xid);
   const knownNew = run.probe_current === true && run.replay_found === false;
+  const sourceHash = nativeSha256(source.canonicalPayload);
   // The stored cursor says the run holds every event of this source up to it.
   // A writer that keeps no cursor can store events past it, so every event
   // finds where the source's stored run of consecutive events ends, starting
@@ -590,7 +658,6 @@ async function appendNativeSourceEvent(
   const storedCursor = run.source_cursor === null || run.source_cursor === undefined ? null : Number(run.source_cursor);
   if (wakes.recovery) await notifyLiveRunRecovery(tx, input);
 
-  const sourceHash = nativeSha256(source.canonicalPayload);
   const native = run.runtime_mode === "native";
   const reassessment = wakes.reassessment && native, progress = wakes.progress && native && run.issue_id;
   const response = wakes.response && native;
