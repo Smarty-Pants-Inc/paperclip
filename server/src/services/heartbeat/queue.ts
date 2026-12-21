@@ -2363,6 +2363,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
         ? await db
             .transaction(async (tx) => {
+              // Global row-lock order: take the issue row before the run lock.
+              if (issueId) await tx.select({ id: issues.id }).from(issues)
+                .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
+                .for("update");
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
               if (issueClaim.blocked) return { kind: "stale" as const, run: null };
               const wake = await tx
@@ -2905,8 +2909,29 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   async function releaseRunClaimedJustBeforeSuppression(runId: string, owned?: HeartbeatRun, ownerBootId?: string) {
     const now = new Date();
     return db.transaction(async (tx) => {
+      // Global row-lock order: take the bound issue row first, then the coordinator
+      // and the run. The binding read below is lock-free; the issue lock is the
+      // first row lock in this transaction.
+      const issueBinding = owned
+        ? {
+            companyId: owned.companyId,
+            issueId: readNonEmptyString(parseObject(owned.contextSnapshot).issueId),
+          }
+        : await tx.select({ companyId: heartbeatRuns.companyId, contextSnapshot: heartbeatRuns.contextSnapshot })
+            .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1)
+            .then((rows) => rows[0]
+              ? {
+                  companyId: rows[0].companyId,
+                  issueId: readNonEmptyString(parseObject(rows[0].contextSnapshot).issueId),
+                }
+              : null);
+      if (issueBinding?.issueId && isUuidLike(issueBinding.issueId)) {
+        await tx.select({ id: issues.id }).from(issues)
+          .where(and(eq(issues.id, issueBinding.issueId), eq(issues.companyId, issueBinding.companyId)))
+          .for("update");
+      }
       // With no claim to name, the run must still belong to this boot: its legacy controller, or a native run's
-      // coordinator. The coordinator is locked first (coordinator, then run) and both are named in the release.
+      // coordinator. The coordinator is locked next (coordinator, then run) and both are named in the release.
       if (ownerBootId) await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
         eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.controllerBootId, ownerBootId))).for("share");
       const bootOwned = ownerBootId ? or(

@@ -1888,6 +1888,10 @@ export async function listAuthorizedChatAttachments(input: {
   limit: number;
 }): Promise<ListedChatAttachmentPage> {
   return input.db.transaction(async (tx) => {
+    // Global row-lock order: take the issue row before the run row.
+    await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.id, input.binding.issueId), eq(issues.companyId, input.binding.companyId)))
+      .for("update");
     const [current] = await tx
       .select({ run: heartbeatRuns, actorStatus: agents.status })
       .from(heartbeatRuns)
