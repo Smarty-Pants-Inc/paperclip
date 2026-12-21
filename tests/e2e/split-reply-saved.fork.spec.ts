@@ -267,6 +267,7 @@ test("a saved answer whose comment wording changed is paired with its final by r
     await expect(scroller).toBeVisible({ timeout: 45_000 });
     const savedReply = scroller.getByText(savedBody, { exact: false });
     await expect(savedReply).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }), "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
     await expect(scroller.getByText(finalText, { exact: false })).toHaveCount(0);
     const firstPart = scroller.getByText(first, { exact: false });
     await expect(firstPart).toBeVisible({ timeout: 10_000 });
@@ -485,6 +486,7 @@ test("a deleted combined reply holding both answers stays gone after reload and 
     await page.reload();
     await expect(scroller).toBeVisible({ timeout: 45_000 });
     await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }), "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
     await screenshot(page, "deleted-combined-reply");
     await expect(scroller.getByText(first, { exact: false }),
       "the deleted combined reply's earlier answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
