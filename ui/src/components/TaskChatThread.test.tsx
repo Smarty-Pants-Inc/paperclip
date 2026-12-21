@@ -3047,6 +3047,51 @@ describe("TaskChatThread runtime transcript selection", () => {
     ).toBeNull();
   });
 
+
+it("reads a native run that ended by asking the person as waiting for their answer", () => {
+  const runId = "native-asked-turn";
+  const askedAt = "2026-08-25T18:00:02.000Z";
+  nativeTranscriptState.transcriptByRun.set(runId, [
+    { kind: "assistant", ts: "2026-08-25T18:00:01.000Z", text: "I need to know the release window first.", channel: "progress" },
+    { kind: "system", ts: askedAt, text: "", steeringEvent: { kind: "end", turnId: "turn-1", turnOutcome: "waiting_for_answer" } as never },
+    { kind: "run_terminal", ts: askedAt, turnState: "completed", runState: "succeeded", disposition: "yielded", stopReason: "completed" },
+  ]);
+  const question = {
+    id: "ask-release-window", companyId: "company-1", issueId: "issue-1", kind: "ask_user_questions",
+    status: "pending", sourceRunId: runId, title: "Choose a release window", prompt: null,
+    payload: { version: 1, questions: [{ id: "window", prompt: "Which window?", options: [], selectionMode: "single", required: true }] },
+    addresseeAgentId: null, addresseeUserId: null, dismissedAt: null,
+    createdAt: new Date(askedAt), updatedAt: new Date(askedAt),
+  } as unknown as IssueThreadInteraction;
+
+  renderThread({
+    comments: [],
+    onAdd: async () => {},
+    interactions: [question],
+    linkedRuns: [{
+      runId,
+      runtimeMode: "native",
+      status: "cancelled",
+      agentId: "agent-1",
+      agentName: "Runner",
+      adapterType: "paperclip_runner",
+      createdAt: "2026-08-25T18:00:00.000Z",
+      startedAt: "2026-08-25T18:00:00.000Z",
+      finishedAt: askedAt,
+      resultJson: {
+        stopReason: "completed",
+        prpRunTerminalState: "succeeded",
+        terminal: { runTerminalState: "succeeded", turnTerminalState: "completed" },
+      },
+    }],
+  });
+
+  expect(container.textContent).toContain("I need to know the release window first.");
+  expect(container.textContent).toContain("Waiting for your answer");
+  expect(container.textContent).not.toContain("Run cancelled");
+  expect(container.textContent).not.toContain("Couldn't finish");
+});
+
   it.each([
     ["failed", "Run failed"],
     ["timed_out", "Run timed out"],
