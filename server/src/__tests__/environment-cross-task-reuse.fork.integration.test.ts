@@ -116,7 +116,11 @@ describe("a retained reusable sandbox is reused across tasks of the same agent",
     return { issueId, workspaceId, runId, branchName };
   }
 
-  function acquire(fixture: Awaited<ReturnType<typeof seedEnvironment>>, task: Awaited<ReturnType<typeof seedTask>>) {
+  function acquire(
+    fixture: Awaited<ReturnType<typeof seedEnvironment>>,
+    task: Awaited<ReturnType<typeof seedTask>>,
+    extra?: { runnerTaskResumeSessionId?: string | null },
+  ) {
     return environmentRuntimeService(db, { pluginWorkerManager: manager }).acquireRunLease({
       companyId: fixture.companyId,
       agentId: fixture.agentId,
@@ -125,6 +129,7 @@ describe("a retained reusable sandbox is reused across tasks of the same agent",
       adapterType: "paperclip_runner",
       heartbeatRunId: task.runId,
       persistedExecutionWorkspace: { id: task.workspaceId, mode: "isolated_workspace" },
+      ...extra,
     });
   }
 
@@ -192,6 +197,90 @@ describe("a retained reusable sandbox is reused across tasks of the same agent",
       .where(eq(executionWorkspaces.id, taskOne.workspaceId));
     expect(taskOneWorkspace?.branchName).toBe(taskOne.branchName);
     expect(taskOneWorkspace?.status).toBe("active");
+  }, 60_000);
+
+  it("GREEN: two concurrent new tasks never claim the same retained box", async () => {
+    const fixture = await seedEnvironment("concurrent");
+    const first = await seedTask(fixture, "first");
+    const acquired = await acquire(fixture, first);
+    const boxPath = join(fixture.environmentRoot, acquired.lease.providerLeaseId!);
+    const firstWorktree = join(boxPath, "worktrees", "task-first");
+    await mkdir(firstWorktree, { recursive: true });
+    await writeFile(join(firstWorktree, "owned.ts"), "// concurrent task one\n");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, first.runId));
+    await settleRetained(fixture, first, acquired.lease.id);
+
+    const taskA = await seedTask(fixture, "alpha");
+    const taskB = await seedTask(fixture, "beta");
+    const results = await Promise.all([acquire(fixture, taskA), acquire(fixture, taskB)]);
+    const providerIds = results.map(result => result.lease.providerLeaseId);
+    expect(new Set(providerIds).size).toBe(2);
+    expect(providerIds).toContain(acquired.lease.providerLeaseId);
+    expect(results.map(result => result.lease.executionWorkspaceId).sort())
+      .toEqual([taskA.workspaceId, taskB.workspaceId].sort());
+    // Exactly one acquired by resuming the old box; the other started fresh.
+    const outcomes = results.map(result => (result.lease.metadata?.sandboxLeaseAcquisition as { outcome: string }).outcome).sort();
+    expect(outcomes).toEqual(["created", "resumed"]);
+    expect(await readFile(join(firstWorktree, "owned.ts"), "utf8")).toBe("// concurrent task one\n");
+  }, 60_000);
+
+  it("CONTROL: a restore workspace still gets its own box", async () => {
+    const fixture = await seedEnvironment("restore");
+    const first = await seedTask(fixture, "origin");
+    const acquired = await acquire(fixture, first);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, first.runId));
+    await settleRetained(fixture, first, acquired.lease.id);
+
+    const restored = await seedTask(fixture, "restore");
+    const restoredRun = randomUUID();
+    const restoreWorkspace = randomUUID();
+    const restoreIssue = randomUUID();
+    await db.insert(issues).values({
+      id: restoreIssue, companyId: fixture.companyId, projectId: fixture.projectId,
+      identifier: "REUSE-restore-2", title: "Restore task", status: "in_progress",
+      assigneeAgentId: fixture.agentId,
+    });
+    await db.insert(executionWorkspaces).values({
+      id: restoreWorkspace, companyId: fixture.companyId, projectId: fixture.projectId,
+      sourceIssueId: restoreIssue, mode: "isolated_workspace", strategyType: "git_worktree",
+      name: "Restore worktree", status: "active", providerType: "cloud_sandbox",
+      providerRef: "directory-lease", branchName: "task-restore", baseRef: "main",
+      cwd: join(fixture.environmentRoot, "worktrees", "task-restore"),
+      metadata: { remoteWorkspace: {
+        schema: "paperclip.remote-workspace.v1", epoch: 2, snapshotId: randomUUID(),
+        source: { kind: "empty" }, location: {
+          environmentId: fixture.environment.id, leaseId: randomUUID(),
+          providerLeaseId: acquired.lease.providerLeaseId, remoteCwd: "/tmp/restored",
+        },
+        writerRunId: restoredRun, dirty: false,
+      } },
+    });
+    await db.insert(heartbeatRuns).values({
+      id: restoredRun, companyId: fixture.companyId, agentId: fixture.agentId, status: "running",
+      runtimeMode: "native", nativeIssueId: restoreIssue, invocationSource: "assignment",
+      contextSnapshot: { issueId: restoreIssue, executionWorkspaceId: restoreWorkspace },
+    }).returning();
+    const restoreTask = { issueId: restoreIssue, workspaceId: restoreWorkspace, runId: restoredRun, branchName: "task-restore" };
+    const result = await acquire(fixture, restoreTask);
+    expect(result.lease.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "created" });
+    expect(result.lease.providerLeaseId).not.toBe(acquired.lease.providerLeaseId);
+    void restored;
+  }, 60_000);
+
+  it("CONTROL: a kept-conversation resume does not reuse another task's box", async () => {
+    const fixture = await seedEnvironment("conversation");
+    const first = await seedTask(fixture, "conversation-one");
+    const acquired = await acquire(fixture, first);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, first.runId));
+    await settleRetained(fixture, first, acquired.lease.id);
+
+    const resumed = await seedTask(fixture, "conversation-two");
+    const result = await acquire(fixture, resumed, { runnerTaskResumeSessionId: randomUUID() });
+    expect(result.lease.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "created" });
+    expect(result.lease.providerLeaseId).not.toBe(acquired.lease.providerLeaseId);
   }, 60_000);
 
   it("CONTROL: a retained box whose recorded run is still running is not taken", async () => {
