@@ -1,4 +1,5 @@
 import { textAsUuid } from "../database-id-filter.js";
+import { failedToolCallDecision } from "./tool-call-refusals.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
 import { assertCredentialDestination } from "./connection-credential-destination.js";
@@ -3476,8 +3477,11 @@ export function createToolGatewayService(
       "pending" | "success" | "failure" | "denied" | "timeout" | "cancelled";
     toolName: string;
     policyDecision?:
-      "allow" | "deny" | "require_approval" | "defer_runtime" | null;
+      "allow" | "deny" | "require_approval" | "rate_limited" | "defer_runtime" | null;
     reasonCode?: string | null;
+    matchedPolicyIds?: string[] | null;
+    /** The named gateway the call came through, in the row's own column (the audit's gateway scope reads it). */
+    gatewayId?: string | null;
     argumentsSummary?: ReturnType<typeof summarizeToolValue> | null;
     resultSummary?: ReturnType<typeof summarizeToolValue> | null;
     detectorMetadata?: PromptInjectionDetectorMetadata;
@@ -3503,13 +3507,14 @@ export function createToolGatewayService(
       agentId: input.session.agentId,
       issueId: input.session.issueId,
       runId: input.session.runId,
+      gatewayId: input.gatewayId ?? null,
       applicationId: input.tool?.applicationId ?? null,
       connectionId: input.tool?.connectionId ?? null,
       catalogEntryId: input.tool?.catalogEntryId ?? null,
       toolName: input.toolName,
       decision: input.policyDecision ?? null,
       reasonCode: input.reasonCode ?? null,
-      matchedPolicyIds: [],
+      matchedPolicyIds: input.matchedPolicyIds ?? [],
       requestHash: input.argumentsSummary?.sha256 ?? null,
       requestSummary: input.argumentsSummary ?? null,
       resultHash: input.resultSummary?.sha256 ?? null,
@@ -12115,7 +12120,7 @@ export function createToolGatewayService(
         eventType: "call_failed",
         outcome: status === 504 ? "timeout" : "failure",
         toolName: args.tool.name,
-        policyDecision: status === 504 ? "defer_runtime" : "deny",
+        policyDecision: failedToolCallDecision(reasonCode, status === 504),
         reasonCode,
         ...failedCallEventError(err, reasonCode),
         argumentsSummary: args.argumentsSummary,
@@ -12145,7 +12150,7 @@ export function createToolGatewayService(
         details: {
           source: "test",
           invocationId: args.invocationId,
-          decision: status === 504 ? "defer_runtime" : "deny",
+          decision: failedToolCallDecision(reasonCode, status === 504),
           reasonCode,
           tool: args.tool.name,
           ...toolAuditMetadata(args.tool),
@@ -13080,7 +13085,7 @@ export function createToolGatewayService(
         eventType: "call_failed",
         outcome: "failure",
         toolName: tool.name,
-        policyDecision: "deny",
+        policyDecision: failedToolCallDecision(reasonCode, false),
         reasonCode,
         ...failedCallEventError(error, reasonCode),
         argumentsSummary,
@@ -14716,6 +14721,21 @@ export function createToolGatewayService(
         // recordInvocation inserted this row already terminal (denied or
         // rate_limited), so this is its only completion boundary.
         void emitConnectionInvoked(db, invocationId);
+        await writeToolCallEvent({
+          invocationId,
+          session,
+          eventType: "call_denied",
+          outcome: "denied",
+          toolName: tool.name,
+          policyDecision: accessDecision.decision,
+          reasonCode: accessDecision.reasonCode,
+          matchedPolicyIds: accessDecision.matchedPolicyIds,
+          gatewayId: session.gatewayId ?? null,
+          errorMessage: accessDecision.explanation,
+          argumentsSummary: argumentValidation.summary,
+          metadata: { source: "test" },
+          tool,
+        });
         await writeAudit({
           session,
           companyId: input.companyId,
@@ -16195,6 +16215,22 @@ export function createToolGatewayService(
           // recordInvocation inserted this row already terminal (denied or
           // rate_limited), so this is its only completion boundary.
           void emitConnectionInvoked(db, invocationId);
+          // The call's line in the audit (the policy's decision row is not a call).
+          await writeToolCallEvent({
+            invocationId,
+            session,
+            eventType: "call_denied",
+            outcome: "denied",
+            toolName: tool.name,
+            policyDecision: accessDecision.decision,
+            reasonCode: accessDecision.reasonCode,
+            matchedPolicyIds: accessDecision.matchedPolicyIds,
+            gatewayId: session.gatewayId ?? null,
+            errorMessage: accessDecision.explanation,
+            argumentsSummary: effectiveArgumentsSummary,
+            metadata: virtualToolName ? { virtualToolName, targetToolName: tool.name } : null,
+            tool,
+          });
           await writeAudit({
             session,
             companyId: session.companyId,
@@ -16553,7 +16589,7 @@ export function createToolGatewayService(
           eventType: status === 504 ? "call_failed" : "call_failed",
           outcome: status === 504 ? "timeout" : "failure",
           toolName: tool.name,
-          policyDecision: isDeferred ? "defer_runtime" : "deny",
+          policyDecision: failedToolCallDecision(reasonCode, isDeferred),
           reasonCode,
           ...failedCallEventError(normalizedError, reasonCode),
           argumentsSummary: effectiveArgumentsSummary,
@@ -16581,7 +16617,7 @@ export function createToolGatewayService(
             : "tool_gateway.call_failed",
           details: {
             invocationId,
-            decision: isDeferred ? "defer_runtime" : "deny",
+            decision: failedToolCallDecision(reasonCode, isDeferred),
             reasonCode,
             tool: tool.name,
             virtualToolName,
@@ -16712,6 +16748,20 @@ export function createToolGatewayService(
         // recordInvocation inserted this row already terminal (denied or
         // rate_limited), so this is its only completion boundary.
         void emitConnectionInvoked(db, invocationId);
+        await writeToolCallEvent({
+          invocationId,
+          session: sessionLike,
+          eventType: "call_denied",
+          outcome: "denied",
+          toolName: tool.name,
+          policyDecision: accessDecision.decision,
+          reasonCode: accessDecision.reasonCode,
+          matchedPolicyIds: accessDecision.matchedPolicyIds,
+          gatewayId: sessionLike.gatewayId ?? null,
+          errorMessage: accessDecision.explanation,
+          argumentsSummary: argumentValidation.summary,
+          tool,
+        });
         await writeAudit({
           session: sessionLike,
           companyId: input.runContext.companyId,
@@ -16859,7 +16909,7 @@ export function createToolGatewayService(
           eventType: "call_failed",
           outcome: status === 504 ? "timeout" : "failure",
           toolName: tool.name,
-          policyDecision: status === 504 ? "defer_runtime" : "deny",
+          policyDecision: failedToolCallDecision(reasonCode, status === 504),
           reasonCode,
           ...failedCallEventError(err, reasonCode),
           argumentsSummary: argumentValidation.summary,
@@ -16878,7 +16928,7 @@ export function createToolGatewayService(
           action: "tool_gateway.call_failed",
           details: {
             invocationId,
-            decision: "deny",
+            decision: failedToolCallDecision(reasonCode, status === 504),
             reasonCode,
             tool: input.tool,
             ...toolAuditMetadata(tool),
