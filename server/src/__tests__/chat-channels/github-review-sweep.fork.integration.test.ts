@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatGitHubReviews, chatMessageLinks, heartbeatRuns, issues } from "@paperclipai/db";
 import type { ChatChannelService } from "../../services/chat-channels.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { idleChatHistoryChecks } from "../../services/chat-channels/idle-history-proof.js";
 import { DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS, recordDeferredChatWakeDecline } from "../../services/durable-chat-wakeup.js";
+import { HttpError } from "../../errors.js";
 import { type TestDb, FakeChatSdkRuntime, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -404,6 +405,91 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       // The ended wake stays as it was.
       expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt!.id)))[0])
         .toMatchObject({ status: "skipped", runId: null });
+    });
+  });
+
+  describe("a review keyed by its run, and a wake that ended before its receipt", () => {
+    /** A second run began the review of the same head: its row is keyed by that run, not by a delivery. */
+    async function linkedRetry(f: { companyId: string; endpoint: { id: string } }, first: typeof chatGitHubReviews.$inferSelect) {
+      const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: endpoint!.assignedAgentId,
+        status: "failed", contextSnapshot: { issueId: first.issueId }, startedAt: new Date(), finishedAt: new Date() }).returning();
+      const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...copy } = first;
+      const [retry] = await db.insert(chatGitHubReviews).values({ ...copy, deliveryId: `run:${run!.id}:${first.headSha}`,
+        runId: run!.id, state: "error" }).returning();
+      return retry!;
+    }
+
+    it("sweeps past a linked retry row and starts the head's review again once both runs ended", async () => {
+      const f = await fixture();
+      const head = "ab".repeat(20);
+      const value = pull(95, head);
+      f.setOpen([value]);
+      await f.deliver("synchronize", value);
+      await expect.poll(async () => (await f.reviewsOf(95, head)).length, { timeout: 10_000 }).toBe(1);
+      const [first] = await f.reviewsOf(95, head);
+      await f.endRunsOf(first!.issueId);
+      const retry = await linkedRetry(f, first!);
+      expect(retry.event).toMatchObject({ deliveryId: first!.event.deliveryId });
+      // The pass reads both rows, ends with no error and starts the head's review again.
+      expect(await f.sweep(Date.now())).toEqual({ started: 1 });
+      expect((await f.sweepLines()).map(row => row.payload.reason)).toEqual(["run_ended"]);
+      await expect.poll(async () => (await f.reviewsOf(95, head)).length, { timeout: 10_000 }).toBe(3);
+    });
+
+    it("accepts a reopened delivery when the sweep's review has a linked retry row and both runs ended", async () => {
+      const f = await fixture();
+      const head = "cd".repeat(20);
+      const value = pull(96, head);
+      f.setOpen([value]);
+      const t0 = Date.now();
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 1 });
+      await expect.poll(async () => (await f.reviewsOf(96, head)).length, { timeout: 10_000 }).toBe(1);
+      const [first] = await f.reviewsOf(96, head);
+      await f.endRunsOf(first!.issueId);
+      await linkedRetry(f, first!);
+      await f.deliver("reopened", value);
+      await expect.poll(async () => (await f.reviewsOf(96, head)).length, { timeout: 10_000 }).toBe(3);
+      expect(await inProgressSkips(f.endpoint.id)).toHaveLength(0);
+      expect((await f.checkActionsOf(head)).map(row => (row.payload.event as { event: string }).event).sort())
+        .toEqual(["reopened", "synchronize"]);
+    });
+
+    it("lets a reopened delivery start a new review once the sweep's wake failed before it had a receipt", async () => {
+      const f = await fixture();
+      const head = "ef".repeat(20);
+      const value = pull(97, head);
+      f.setOpen([value]);
+      const t0 = Date.now();
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      // After the review's task is made, the work start finds the request's authority changed.
+      const runtime = (f.service.runtime as unknown as FakeChatSdkRuntime).get(f.endpoint.id)!;
+      const thread = runtime.thread.bind(runtime);
+      const refused = vi.spyOn(runtime, "thread").mockImplementation(id => ({ ...thread(id), subscribe: async () => {
+        throw new HttpError(409, "Chat action authorization changed", { code: "chat_action_authorization_changed" });
+      } }) as ReturnType<typeof thread>);
+      const wakeOf = async () => {
+        const [review] = await f.reviewsOf(97, head);
+        if (!review) return undefined;
+        const [wake] = await db.select().from(chatActions).where(and(eq(chatActions.deliveryId, review.deliveryId),
+          eq(chatActions.kind, "inbound_wakeup")));
+        return wake;
+      };
+      try {
+        expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 1 });
+        // The delivery ends failed and its wake, made with the review's task, fails before it has a receipt.
+        await expect.poll(async () => (await wakeOf())?.status, { timeout: 10_000 }).toBe("failed");
+      } finally { refused.mockRestore(); }
+      const wake = await wakeOf();
+      expect(wake!.result).toMatchObject({ code: "inbound_wakeup_delivery_rejected" });
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id))).toHaveLength(0);
+
+      await f.deliver("reopened", value);
+      await expect.poll(async () => (await f.reviewsOf(97, head)).length, { timeout: 10_000 }).toBe(2);
+      expect(await inProgressSkips(f.endpoint.id)).toHaveLength(0);
+      expect((await f.checkActionsOf(head)).map(row => (row.payload.event as { event: string }).event).sort())
+        .toEqual(["reopened", "synchronize"]);
     });
   });
 

@@ -10,7 +10,7 @@ import {
   heartbeatRuns,
   type Db,
 } from "@paperclipai/db";
-import type { GitHubReviewEventContext } from "@paperclipai/shared";
+import { isUuidLike, type GitHubReviewEventContext } from "@paperclipai/shared";
 import { HttpError } from "../../../errors.js";
 import { githubBotRepositoryClient } from "../../chat-github-client.js";
 import { githubAutomaticAdmission, githubAutomaticReviewEvent, githubPreviousAssessment } from "../../chat-github-events.js";
@@ -116,28 +116,36 @@ const attemptIds = (prefix: string) => Array.from({ length: GITHUB_REVIEW_SWEEP_
 export const githubReviewSweepDelivery = (deliveryId: string) => deliveryId.startsWith(SWEEP_DELIVERY_PREFIX);
 
 /**
- * Every wake receipt of a review's delivery has ended and none has a run: the
- * request can no longer start one. A receipt waits while it is queued, deferred
- * or claimed; every other status (skipped for any reason, silent or not,
- * cancelled, failed, completed or coalesced) is an end, and only a run it names
- * keeps the request going. With no receipt yet, it has not ended.
+ * Every wake of an inbound delivery has ended and none has a run: the request
+ * can no longer start one. A wake with a receipt waits while the receipt is
+ * queued, deferred or claimed; every other receipt status (skipped for any
+ * reason, silent or not, cancelled, failed, completed or coalesced) is an end,
+ * and only a run it names keeps the request going. A wake with no receipt ends
+ * when its action failed before one was made (its delivery rejected, its work
+ * refused or its receipt in conflict); while it is preparing, issued or
+ * processing it has not ended. With no wake yet, the request has not ended.
+ * The id is an inbound delivery's; callers check that first.
  */
-async function receiptEndedWithoutRun(db: DbOrTransaction, endpoint: EndpointRow, deliveryId: string) {
-  const receipts = await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
-    .from(chatActions).innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId),
+async function wakeEndedWithoutRun(db: DbOrTransaction, endpoint: EndpointRow, deliveryId: string) {
+  const wakes = await db.select({ action: chatActions.status, receiptId: agentWakeupRequests.id,
+    receipt: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+    .from(chatActions).leftJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId),
       eq(agentWakeupRequests.id, chatActions.id)))
     .where(and(eq(chatActions.companyId, endpoint.companyId), eq(chatActions.endpointId, endpoint.id),
       eq(chatActions.deliveryId, deliveryId), eq(chatActions.kind, "inbound_wakeup")));
-  return receipts.length > 0 && receipts.every(receipt => !receipt.runId &&
-    !(PENDING_WAKE_STATUSES as readonly string[]).includes(receipt.status));
+  return wakes.length > 0 && wakes.every(wake => wake.receiptId
+    ? !wake.runId && !(PENDING_WAKE_STATUSES as readonly string[]).includes(wake.receipt!)
+    : wake.action === "failed");
 }
 
 /**
  * A request still owns its head: it has no assessment, and its review is
  * still to run, running or waited on; or it was made less than the grace
  * period ago and its delivery has not yet made a review nor ended without one.
- * A review whose delivery's receipts all ended with no run can no longer start
- * one, so it holds the head only while its task has other work live or waiting.
+ * A review keyed by its inbound delivery's id whose wakes all ended with no run
+ * can no longer start one, so it holds the head only while its task has other
+ * work live or waiting. A review keyed by a run (a retry or manual row,
+ * run:<run>:<head>) has no inbound wake: its run decides, as for any review.
  */
 async function reviewRequestLive(db: DbOrTransaction, endpoint: EndpointRow,
   request: { payload: Record<string, unknown>; fresh: boolean }) {
@@ -149,7 +157,8 @@ async function reviewRequestLive(db: DbOrTransaction, endpoint: EndpointRow,
   if (reviews.some(review => review.assessment)) return false;
   const latest = reviews.at(-1);
   if (latest) {
-    if (await receiptEndedWithoutRun(db, endpoint, latest.deliveryId)) return taskBusy(db, endpoint.companyId, latest.issueId);
+    if (isUuidLike(latest.deliveryId) && await wakeEndedWithoutRun(db, endpoint, latest.deliveryId))
+      return taskBusy(db, endpoint.companyId, latest.issueId);
     return !await reviewRunEnded(db, latest) || await taskBusy(db, endpoint.companyId, latest.issueId);
   }
   const [delivery] = await db.select({ state: chatDeliveries.state }).from(chatDeliveries).where(and(
