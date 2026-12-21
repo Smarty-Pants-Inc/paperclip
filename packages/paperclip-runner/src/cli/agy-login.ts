@@ -58,9 +58,15 @@ async function sessionBusPresent(path: string | undefined) {
 }
 
 async function runAgyLogin(agy: InstalledAgy, action: string) {
-  await agyVersion(agy);
+  if (action !== "status" && action !== "credits-off") throw new Error("Invalid account action");
+  // Credits must be off before any agy launch, the version check included. The credits-off action writes both
+  // preferences first. With credits on, the answer launches nothing and says so, so the board offers that action.
   if (action === "credits-off") await turnCreditsOff(agy.home);
-  else if (action !== "status") throw new Error("Invalid account action");
+  if (!await assertAgyCreditsOff(agy.home).then(() => true, () => false)) {
+    process.stdout.write(JSON.stringify({ signedIn: null, creditsOff: false, reason: "credits_on" }) + "\n");
+    return;
+  }
+  await agyVersion(agy);
   let signedIn: boolean | null = null;
   // Why the sign-in is unknown: the host user's session bus (the check is not run), or a check without a definite answer.
   let reason: "session_bus" | "status_unanswered" = "session_bus";

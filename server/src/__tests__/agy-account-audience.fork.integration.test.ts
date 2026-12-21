@@ -176,8 +176,9 @@ it.runIf(supportsSsh)("shows the account, its command, status and preference wri
   const listed = await owner.get(`${base}/agy`).expect(200);
   expect(listed.body).toEqual([{ connectionId, agentId, agentName: "Agent 0", osUser: assignment.agyOsUser,
     environmentName: "Assigned host", account: "account@example.test", terminalCommand: signInCommand, needsDirectAccess: false }]);
-  await owner.get(`${base}/${connectionId}/agy/status`).expect(200, { signedIn: false, creditsOff: false });
+  await owner.get(`${base}/${connectionId}/agy/status`).expect(200, { signedIn: null, creditsOff: false, reason: "credits_on" });
   await owner.post(`${base}/${connectionId}/agy/credits-off`).send({}).expect(200, { signedIn: false, creditsOff: true });
+  await owner.get(`${base}/${connectionId}/agy/status`).expect(200, { signedIn: false, creditsOff: true });
   expect(JSON.parse(await readFile(shared, "utf8"))).toEqual({ userSettings: { useAiCredits: false, theme: "dark" }, unrelated: true });
 });
 
@@ -186,5 +187,5 @@ it.runIf(supportsSsh)("keeps the account visible when the grant audience include
   const listed = await owner.get(`${base}/agy`).expect(200);
   expect(listed.body).toEqual([{ connectionId, agentId, agentName: "Agent 0", osUser: assignment.agyOsUser,
     environmentName: "Assigned host", account: "account@example.test", terminalCommand: signInCommand, needsDirectAccess: false }]);
-  await owner.get(`${base}/${connectionId}/agy/status`).expect(200, { signedIn: false, creditsOff: false });
+  await owner.get(`${base}/${connectionId}/agy/status`).expect(200, { signedIn: null, creditsOff: false, reason: "credits_on" });
 });

@@ -119,6 +119,7 @@ export async function agyVersion(agy: InstalledAgy, signal?: AbortSignal): Promi
 
 export async function runAgyAccountCommand(osUser: string, home: string, command: "status" | "usage", signal?: AbortSignal, agyPath?: string): Promise<string> {
   const agy = await installedAgy(osUser, home, agyPath);
+  await assertAgyCreditsOff(agy.home);
   await agyVersion(agy, signal);
   return accountCommand(agy, command, signal);
 }
@@ -126,12 +127,14 @@ export async function runAgyAccountCommand(osUser: string, home: string, command
 export async function checkAgySignIn(agy: InstalledAgy, signal?: AbortSignal, command?: VerifiedAcpxCommandLease): Promise<string> {
   await assertAgyCreditsOff(agy.home, command);
   const version = await agyVersion(agy, signal);
-  await accountCommand(agy, "status", signal);
+  await accountCommand(agy, "status", signal, command);
   return version;
 }
 
 /** Never capture login output or stderr. All commands use the same descriptor check as ACP. */
-export async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "version", signal?: AbortSignal): Promise<string> {
+export async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "version", signal?: AbortSignal, acpLease?: VerifiedAcpxCommandLease): Promise<string> {
+  // Status and usage launches are never allowed before the credits check.
+  if (command !== "version") await assertAgyCreditsOff(agy.home, acpLease);
   const args = command === "version" ? ["--version"] : command === "status" ? ["login", "--status"] : ["usage", "--json"];
   const { home } = agy;
   const lease = await openInstalledNativeCommand(agy.path, agy.sha256, agy.size, args);
