@@ -163,7 +163,7 @@ const FILE_PART_ATTEMPTS = 3;
  * part's size does not change the memory it holds while it is sent (see
  * `FilePartBody`). The server's owner can set
  * PAPERCLIP_STORAGE_S3_FILE_PART_MIB, a whole number of MiB from 5 (S3's
- * smallest part) to 5120 (its largest), for example 8 to send parts as before.
+ * smallest part) to 5120 (its largest), for example 8 for the former size.
  */
 export const FILE_PART_MIB_DEFAULT = 128;
 
@@ -330,7 +330,8 @@ class FilePartBody extends Readable {
   async #sendTo(request: OutgoingMessage) {
     for (let sent = 0; sent < this.#length;) {
       const block = await this.#nextBlock();
-      if (!block) return;
+      // A part settled during that wait has already given its blocks back.
+      if (!block || this.#stopped) return;
       const count = Math.min(FILE_BLOCK_BYTES, this.#length - sent);
       block.reading = true;
       const reading = readFileRange(this.#handle, block.bytes, this.#start + sent, count);
