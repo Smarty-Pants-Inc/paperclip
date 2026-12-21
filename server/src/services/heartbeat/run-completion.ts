@@ -76,7 +76,7 @@ import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAG
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType, shouldResetTaskSessionForWake } from "./run-state.js";
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
-import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED, SelectedCheckpointRefused } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
@@ -331,6 +331,8 @@ function findWorkspaceValidationFailure(error: unknown) {
 }
 
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
+  // Fork: an explicit checkpoint choice must not turn a preflight refusal into a new conversation.
+  if (error instanceof SelectedCheckpointRefused) return NATIVE_CHECKPOINT_RESUME_REFUSED;
   if (error instanceof NativeProviderStateIncompatibleError) return error.code;
   if (findProjectAccessDeniedError(error)) return PROJECT_ACCESS_DENIED;
   if (findSecretProviderAccessDenied(error)) return "permission_denied";
@@ -2300,7 +2302,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             // Native recovery owns the original heartbeat run through
             // exhaustion. A terminal coordinator must not spawn a generic
             // retryOfRunId chain for the same provider work.
-            suppressImmediateRecovery: retirementDecided || nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator
+            suppressImmediateRecovery: failureErrorCode === NATIVE_CHECKPOINT_RESUME_REFUSED || retirementDecided || nativeTerminalFailureCode !== null || settledStagedAttachmentCoordinator
               || storageWait?.outcome === "scheduled"
               || storageWait?.outcome === "retry_exhausted" || runnerRevisionWait?.outcome === "scheduled"
               || runnerRevisionWait?.outcome === "retry_exhausted" || workspaceStorageWait?.outcome === "scheduled"
@@ -2359,7 +2361,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // run's own wake asked for a fresh session.
           // A refused crash resume never opened a turn. Re-publishing the pointer
           // from preparation would undo a concurrent Reset Sessions or a new writer.
-          const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
+          const sessionUntouched = nonRetryablePreflightCode === NATIVE_CHECKPOINT_RESUME_REFUSED || (livenessRun.contextSnapshot?.requireSameSession === true &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
@@ -2910,7 +2912,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         broadcastSetupRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
       }
       await releaseIssueExecutionAndPromote(livenessRun, {
-        suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
+        suppressImmediateRecovery: setupFailureErrorCode === NATIVE_CHECKPOINT_RESUME_REFUSED || storageWaitScheduled || nativePreDispatchRetryScheduled ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,
           ) !== null ||

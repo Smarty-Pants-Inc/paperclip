@@ -41,6 +41,8 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
+import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
+import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
@@ -214,8 +216,8 @@ export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, 
   return Boolean(run && UNFINISHED_STATUSES.includes(run.status) && await nativeSessionUntouchedByRun(db, run));
 }
 
-export type NativeSessionKeepRefusal = { code: string; detail?: string };
-export type NativeSessionKeepDecision = { kept: boolean; refusal?: NativeSessionKeepRefusal };
+// Fork: repairing a workspace after a restart need not discard the task's saved native session.
+type NativeSessionKeepDecision = { kept: boolean; refusal?: { code: string } };
 
 const RETAINED_BINDING_MISSING = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
 const nonEmptyString = (value: unknown): string | null =>
@@ -231,45 +233,38 @@ const nonEmptyString = (value: unknown): string | null =>
  * checkpoint that cannot be accepted names its refusal instead of silently
  * starting fresh.
  */
-export async function nativeSessionKeepDecision(tx: Pick<Db, "select">,
-  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "issueId" | "nativeIssueId" | "runtimeMode"
-    | "status" | "errorCode" | "error" | "contextSnapshot" | "resultJson" | "runnerProfileJson">): Promise<NativeSessionKeepDecision> {
+async function nativeSessionKeepDecision(tx: Pick<Db, "select">,
+  run: typeof heartbeatRuns.$inferSelect): Promise<NativeSessionKeepDecision> {
   if (await nativeSessionUntouchedByRun(tx, run)) return { kept: true };
   if (run.runtimeMode !== "native" || !UNFINISHED_STATUSES.includes(run.status)) return { kept: false };
   const context = object(run.contextSnapshot);
   const issueId = nonEmptyString(run.nativeIssueId) ?? nonEmptyString(run.issueId) ?? nonEmptyString(context.issueId);
-  if (!issueId) return { kept: false };
-  const [agent] = await tx.select({ adapterType: agents.adapterType }).from(agents).where(and(
-    eq(agents.companyId, run.companyId), eq(agents.id, run.agentId))).limit(1);
-  if (agent?.adapterType !== "paperclip_runner") return { kept: false };
-  const [saved] = await tx.select({ params: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions).where(and(
+  if (!issueId || !RESTART_CLASS_FAILURE_CODES.some(code => code === run.errorCode)) return { kept: false };
+  const [saved] = await tx.select({ params: agentTaskSessions.sessionParamsJson, lastRunId: agentTaskSessions.lastRunId })
+    .from(agentTaskSessions).innerJoin(agents, and(eq(agents.companyId, agentTaskSessions.companyId),
+      eq(agents.id, agentTaskSessions.agentId), eq(agents.adapterType, agentTaskSessions.adapterType))).where(and(
     eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
     eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, issueId))).limit(1);
   const pointerSessionId = nonEmptyString(object(saved?.params).sessionId);
   if (!saved || !pointerSessionId) return { kept: false };
   let checkpoint = object(object(run.runnerProfileJson).sessionCheckpoint);
-  if (Object.keys(checkpoint).length === 0) {
+  if (Object.keys(checkpoint).length === 0 && saved.lastRunId && saved.lastRunId !== run.id) {
     const [prior] = await tx.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
-      or(eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.issueId, issueId),
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
-      sql`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->>'sessionId',
-        ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'->'identity'->>'sessionId') = ${pointerSessionId}`,
-      inArray(heartbeatRuns.status, ["succeeded", ...UNFINISHED_STATUSES]),
-    )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      eq(heartbeatRuns.id, saved.lastRunId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.nativeSessionId, pointerSessionId), inArray(heartbeatRuns.status, ["succeeded", ...UNFINISHED_STATUSES]),
+    )).limit(1);
     checkpoint = object(object(prior?.profile).sessionCheckpoint);
   }
-  if (Object.keys(checkpoint).length === 0) return { kept: false };
+  // The outer id is the provider's. Only identity.sessionId names the normalized conversation.
   const identity = object(checkpoint.identity);
-  const checkpointSessionId = nonEmptyString(checkpoint.sessionId) ?? nonEmptyString(identity.sessionId);
-  if (checkpointSessionId !== pointerSessionId
-    || (identity.sessionId !== undefined && nonEmptyString(identity.sessionId) !== pointerSessionId)
-    || (identity.issueId !== undefined && nonEmptyString(identity.issueId) !== issueId)) {
-    return { kept: false, refusal: { code: "native_session_checkpoint_mismatch",
-      detail: `saved checkpoint session ${checkpointSessionId ?? "missing"} does not match the task session ${pointerSessionId}` } };
+  if (!saved.lastRunId || !nonEmptyString(checkpoint.sessionId) || identity.sessionId !== pointerSessionId
+    || identity.companyId !== run.companyId || identity.agentId !== run.agentId || identity.issueId !== issueId
+    || identity.runId !== saved.lastRunId || (run.nativeSessionId && run.nativeSessionId !== pointerSessionId)) {
+    return { kept: false, refusal: { code: "native_session_checkpoint_mismatch" } };
   }
   if (SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? ""))
-    return { kept: false, refusal: { code: "native_session_cannot_continue", detail: run.errorCode! } };
+    return { kept: false, refusal: { code: "native_session_cannot_continue" } };
   if (object(run.resultJson).nativeExactResumeRefusal !== undefined)
     return { kept: false, refusal: { code: "native_session_exact_resume_refused" } };
   if (currentRunFailureText(run)?.trim() === RETAINED_BINDING_MISSING)
@@ -285,7 +280,7 @@ export async function nativeSessionKeepForSourceRun(db: Pick<Db, "select">, inpu
 }
 
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
-  sessionKept: boolean }) {
+  sessionKept: boolean; restart: boolean }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
   const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
@@ -300,13 +295,14 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
   if (!head) return;
   const payload = object(head.payload);
-  const ownerUserId = await resolveTaskOwnerUserId(tx, input.companyId, input.issueId);
+  const ownerUserId = input.restart ? await resolveTaskOwnerUserId(tx, input.companyId, input.issueId) : null;
   const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(input.sessionKept ? {} : { forceFreshSession: true }),
     previousRunId: input.sourceRunId,
     ...(ownerUserId ? { responsibleUserId: ownerUserId } : {}),
-    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
+    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId, wakeId: head.id } };
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
+  return head.id;
 }
 
 export async function bindSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; wakeId: string;
@@ -503,6 +499,34 @@ async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSele
     if (error instanceof Error && error.message === "remote_workspace_authority_changed") return null;
     throw error;
   }
+}
+
+/** Why a continuation waits for a failed native writer's files (`failedWriterFilesWait`). */
+export const FAILED_WRITER_SAVE_PENDING = "failed_writer_save_pending" as const;
+
+/**
+ * Ours (fork). A failed native writer that still holds its task's dirty epoch has files on that workspace only.
+ * Abandoning the epoch would hand the workspace on at its last save without them, so the continuation never does
+ * that before their save. It writes nothing itself: with no save recorded it tells the durable preservation work
+ * and waits, and past this fallback's bound a save still not recorded goes to a person, with the files held. A
+ * recorded save is waited for until its capture settles (complete, or exhausted by its own window), whatever this
+ * fallback's bound. `null`: nothing of the run's files is pending here, or they are another owner's.
+ */
+async function failedWriterFilesWait(tx: Db, input: { run: typeof heartbeatRuns.$inferSelect; now: Date; recheck: Date; step: number; waitBounded: boolean;
+  progressAt: number; savedWorkSignature: string }): Promise<FreshContinuationResult | null> {
+  const { run, now, recheck, progressAt, savedWorkSignature } = input;
+  const waiting = (reason: string, retryAt: Date): FreshContinuationResult => ({ kind: "exact_recovery_pending", reason,
+    progressAt, savedWorkSignature, retryAt: new Date(Math.max(now.getTime() + 1_000, Math.min(retryAt.getTime(), now.getTime() + input.step))) });
+  const save = await failedWriterWorkspaceSave(tx, run);
+  if (save === "none") return null;
+  if (save === "owed") {
+    // A result's files stay with their finalizer, and a run that may have done provider work with its own recovery.
+    if (!await failedWriterSaveIsSystems(tx, run)) return null;
+    await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+    return input.waitBounded ? { kind: "person_owned", reason: FAILED_WRITER_SAVE_PENDING } : waiting(FAILED_WRITER_SAVE_PENDING, recheck);
+  }
+  const capture = await pendingFailedWriterCapture(tx, run);
+  return capture ? waiting("saved_work_recovery_running", new Date(Math.max(recheck.getTime(), capture.nextAttemptAt ?? 0))) : null;
 }
 
 /**
@@ -810,6 +834,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Exact recovery that is still under way keeps its chance, for a bounded
   // number of checks; each owner below also bounds itself.
   const recheck = new Date(now.getTime() + EXACT_RECOVERY_RECHECK_MS);
+  const filesWait = await failedWriterFilesWait(tx, { run, now, recheck, step, waitBounded, progressAt, savedWorkSignature });
+  if (filesWait) return filesWait;
   const waits: Array<FreshContinuationResult | null> = [];
   if (adapterExecutionControls.has(run.id)) waits.push(pending("execution_settling", recheck));
   if (coordinator?.leaseOwner || (coordinator?.resultId && coordinator.phase !== "committed")
@@ -1007,7 +1033,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
           ? `The previous workspace of run ${run.id} could not be reused (${workspaceProviderFailure.reason}), so the continuation starts in a new isolated workspace.`
           : `The previous writer of run ${run.id} is not proven stopped, so the continuation starts in a new isolated workspace; no unverified files are applied.`
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
+  // Fork: bind the recovery identity to this exact receipt, not later comments on the task.
+  const restart = run.runtimeMode === "native" && RESTART_CLASS_FAILURE_CODES.some(code => code === run.errorCode);
+  const savedWakeId = delivery === "saved_input" ? await markSavedInputContinuation(tx, {
+    companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id, sessionKept, restart,
+  }) : null;
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
+    ...(restart && savedWakeId ? { savedWakeId } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     ...(sessionKeepRefusal ? { sessionKeepRefusal } : {}),
@@ -1038,8 +1070,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
-  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId,
-    sourceRunId: run.id, sessionKept });
   if (delivery === "saved_input") {
     // The recovery hold these saved wakes waited on is settled here. The wait
     // stays as it was; it is marked due now, so the person's input resumes at

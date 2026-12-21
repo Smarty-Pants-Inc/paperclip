@@ -19,6 +19,7 @@ import { isBrowserUseConnection } from "../browser-use-client.js";
 import { restConnectorFor } from "../connectors/rest-registry.js";
 import { nativeProviderCatalogFor } from "../native-provider-catalogs.js";
 import { explicitOperatorRunIdentity } from "../run-identity.js";
+import { companyResponsibleUser, restartContinuationOwner } from "./task-owner.js";
 import {
   type DurableChatWakeupRequest,
 } from "../durable-chat-wakeup.js";
@@ -49,11 +50,9 @@ import {
   chatDeliveries,
   chatEndpoints,
   chatMessageLinks,
-  companyMemberships,
   companySkillTestRuns,
   companySkillVersions,
   companySkills as companySkillsTable,
-  companies,
   documentAnnotationComments,
   documentAnnotationThreads,
   heartbeatRuns,
@@ -3487,49 +3486,6 @@ export function createHeartbeatRunPreparation(db: Db) {
     return { ...routine, env: routine.env ?? null };
   }
 
-  async function resolveCompanyDefaultResponsibleUserId(companyId: string, reader: Pick<Db, "select"> = db) {
-    const company = await reader
-      .select({ defaultResponsibleUserId: companies.defaultResponsibleUserId })
-      .from(companies)
-      .where(eq(companies.id, companyId))
-      .then((rows) => rows[0] ?? null);
-    const explicitDefault = readNonEmptyString(
-      company?.defaultResponsibleUserId,
-    );
-    if (explicitDefault) return explicitDefault;
-
-    const owner = await reader
-      .select({ userId: companyMemberships.principalId })
-      .from(companyMemberships)
-      .where(
-        and(
-          eq(companyMemberships.companyId, companyId),
-          eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.status, "active"),
-          eq(companyMemberships.membershipRole, "owner"),
-        ),
-      )
-      .orderBy(asc(companyMemberships.createdAt), asc(companyMemberships.id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-    if (owner?.userId) return owner.userId;
-
-    const firstUser = await reader
-      .select({ userId: companyMemberships.principalId })
-      .from(companyMemberships)
-      .where(
-        and(
-          eq(companyMemberships.companyId, companyId),
-          eq(companyMemberships.principalType, "user"),
-          eq(companyMemberships.status, "active"),
-        ),
-      )
-      .orderBy(asc(companyMemberships.createdAt), asc(companyMemberships.id))
-      .limit(1)
-      .then((rows) => rows[0] ?? null);
-    return firstUser?.userId ?? null;
-  }
-
   async function resolveParentIssueResponsibleUserId(
     companyId: string,
     parentId: string | null | undefined,
@@ -3598,7 +3554,11 @@ export function createHeartbeatRunPreparation(db: Db) {
       : readNonEmptyString(input.contextSnapshot.wakeCommentId)
         ? [String(input.contextSnapshot.wakeCommentId)]
         : [];
-    if (contextResponsibleUserId) return contextResponsibleUserId;
+    // Fork: a recorded restart carries already-saved input; it is not a new instruction from its author.
+    if (input.issueContext && (input.contextSnapshot.savedInputFreshContinuation || input.contextSnapshot.source === "execution.reconciled")) {
+      const owner = await restartContinuationOwner(input.reader ?? db, input.companyId, input.issueContext.id, input.contextSnapshot);
+      if (owner) return owner;
+    }
     if (
       input.issueContext &&
       messageIds.length &&
@@ -3640,6 +3600,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         );
       if (origin?.responsibleUserId) return origin.responsibleUserId;
     }
+    if (contextResponsibleUserId) return contextResponsibleUserId;
     if (input.existingRunResponsibleUserId)
       return input.existingRunResponsibleUserId;
     const routineEnvContext =
@@ -3658,7 +3619,7 @@ export function createHeartbeatRunPreparation(db: Db) {
     if (parentResponsibleUserId) return parentResponsibleUserId;
     if (!input.issueContext && requestedUserId) return requestedUserId;
     input.contextSnapshot.executionIdentityCause = "company_default";
-    return resolveCompanyDefaultResponsibleUserId(input.companyId, input.reader);
+    return companyResponsibleUser(input.reader ?? db, input.companyId);
   }
 
   async function resolveResponsibleUserIdForRun(input: {

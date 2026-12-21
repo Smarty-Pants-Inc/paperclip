@@ -117,8 +117,6 @@ async function chainUsedAutomaticRetry(db: Db, run: { companyId: string; id: str
 const RESTART_CLAIM_DISPOSITIONS = ["reattach_remote_runner", "reattach_existing_runner", "resume_dead_runner",
   "bootstrap_incomplete"];
 
-export { resolveTaskOwnerUserId };
-
 async function lostControllerToRestart(db: Db, run: { companyId: string; id: string }) {
   const [evidence] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
@@ -233,7 +231,7 @@ type Outcome ={ requested: true; requestId: string } | { requested: false; reaso
  * keeps the visible Retry. A system wake continues this way only when the
  * controller journal proved that no turn was ever issued, or when it carried
  * owed work (an automatic retry, a system assignment, or a chat message still
- * on the task) whose Runner is proven gone, under the run's responsible user. Admission keeps every gate, including stop proof and
+ * on the task) whose Runner is proven gone, under the task owner. Admission keeps every gate, including stop proof and
  * saved-work recovery before the next turn.
  */
 export async function requestRestartInterruptedTurnRetry(db: Db, claim: NativeRestartRecoveryClaim): Promise<Outcome> {
@@ -264,6 +262,7 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
   let actorId = userActorId;
   let restartCommentIds: string[] | undefined;
   if (!userActorId) {
+    // Fork: only recover system wakes for the task owner. A person's own request keeps its actor.
     // System wakes keep their policy (only a new user turn continues them),
     // except when the controller journal positively proves that no turn was
     // ever issued: nothing the run did can be repeated, so the Retry runs once

@@ -1904,6 +1904,7 @@ export function createHeartbeatRunState(db: Db) {
         id: heartbeatRuns.id,
         contextSnapshot: heartbeatRuns.contextSnapshot,
         resultJson: heartbeatRuns.resultJson,
+        nativeSessionId: heartbeatRuns.nativeSessionId,
         sessionIdBefore: heartbeatRuns.sessionIdBefore,
         sessionIdAfter: heartbeatRuns.sessionIdAfter,
       })
@@ -1921,6 +1922,13 @@ export function createHeartbeatRunState(db: Db) {
 
     const resumeContext = parseObject(resumeRun.contextSnapshot);
     const resumeTaskKey = deriveTaskKey(resumeContext, null) ?? taskKey;
+    // Fork: a Runner display id can be shared across provider threads. Never copy the newer
+    // pointer's params (including its workspace) just because the two labels compare equal.
+    if (agent.adapterType === "paperclip_runner" && resumeRun.nativeSessionId) {
+      return { resumeFromRunId, taskKey: resumeTaskKey, issueId: readNonEmptyString(resumeContext.issueId),
+        taskId: readNonEmptyString(resumeContext.taskId) ?? readNonEmptyString(resumeContext.issueId),
+        sessionParams: { sessionId: resumeRun.nativeSessionId }, sessionDisplayId: resumeRun.sessionIdAfter ?? resumeRun.nativeSessionId };
+    }
     const resumeTaskSession = resumeTaskKey
       ? await getTaskSession(
           agent.companyId,

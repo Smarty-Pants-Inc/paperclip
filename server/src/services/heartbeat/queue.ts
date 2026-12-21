@@ -20,7 +20,7 @@ import {
   reattachHoldScope as configuredReattachHoldScope,
   type ReattachHoldScope,
 } from "./run-admission.js";
-import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
+import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
@@ -4455,18 +4455,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           opts.requestedByActorType !== "user" || retry.actorId !== opts.requestedByActorId) return null;
       taskRetryActorId = retry.actorId;
       personRetryQuestionSource = { sourceRunId: retry.sourceRunId, userId: retry.actorId, automatic: Boolean(retry.initiatedBy) };
-      // The retry acts for its receipt's actor (the task owner for an automatic retry), never the newest commenter.
-      enrichedContextSnapshot.responsibleUserId = retry.actorId;
-      // An automatic Retry resumes the task's kept conversation when the run ran nothing in it (controller-lease
-      // failure before any provider turn) or when the task's saved pointer and checkpoint accept that session.
-      // Fresh workspace isolation is not a fresh session. A person's own Retry (no initiatedBy) starts fresh.
-      const keep = retry.initiatedBy
-        ? await nativeSessionKeepForSourceRun(db, { companyId: receipt.companyId, runId: retry.sourceRunId })
-        : { kept: false as const };
-      taskRetryKeepsSession = keep.kept;
-      if (!retry.initiatedBy || !keep.kept) enrichedContextSnapshot.forceFreshSession = true;
-      else delete enrichedContextSnapshot.forceFreshSession;
-      if ("refusal" in keep && keep.refusal) enrichedContextSnapshot.sessionKeepRefusal = keep.refusal;
+      // Fork: a restart's automatic Retry may keep the verified checkpoint. Other Retry policies
+      // (including a person's own explicit reset) and the controller-only exemption stay as before.
+      const source = { companyId: receipt.companyId, runId: retry.sourceRunId };
+      if (retry.initiatedBy === "restart_recovery") {
+        const keep = await nativeSessionKeepForSourceRun(db, source);
+        taskRetryKeepsSession = keep.kept;
+        if (!keep.kept) enrichedContextSnapshot.forceFreshSession = true;
+        if (keep.refusal) enrichedContextSnapshot.sessionKeepRefusal = keep.refusal;
+      } else if (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, source)) {
+        enrichedContextSnapshot.forceFreshSession = true;
+      }
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
       if (retry.boardMessageOrigin) enrichedContextSnapshot.boardMessageRetry = true;
@@ -4744,7 +4743,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       skipReason: string,
       patch: Partial<typeof agentWakeupRequests.$inferInsert> = {},
       waitCondition?: Record<string, unknown>,
-    ): Promise<{ created: boolean; waitSaved?: boolean }> => {
+    ): Promise<{ created: boolean; waitSaved?: boolean; requestId?: string }> => {
       opts.onSkip?.(skipReason);
       if (executionWaitRequestId) {
         const waitSaved = await writeDeferredExecutionWait(db, { companyId: agent.companyId, requestId: executionWaitRequestId }, {
@@ -4782,16 +4781,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         });
       }
       if (durableRequest) {
-        await db.transaction(async tx => {
+        const [inserted] = await db.transaction(async tx => {
           await notifyChatInboundWakeNotices(tx, {
             companyId: durableRequest.companyId, issueId: durableRequest.issueId,
           });
-          await tx.insert(agentWakeupRequests).values(request);
+          return tx.insert(agentWakeupRequests).values(request).returning({ id: agentWakeupRequests.id });
         });
-      } else {
-        await db.insert(agentWakeupRequests).values(request);
+        return { created: true, requestId: inserted!.id };
       }
-      return { created: true };
+      const [inserted] = await db.insert(agentWakeupRequests).values(request).returning({ id: agentWakeupRequests.id });
+      return { created: true, requestId: inserted!.id };
     };
     const writeSkippedHeartbeatRequest = async (
       skipReason: string,
@@ -4855,7 +4854,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       schedulingSuppression,
       worktreeExecutionCutoff,
       company,
-      explicitResumeSession,
+      requestedResume,
       prefetchedResolvedIssue,
       prefetchedExperimentalSettings,
       invokability,
@@ -4900,6 +4899,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
 
+    // Fork: an explicit pick is not permission to copy another task's session fields into this wake.
+    const explicitResumeSession = agent.adapterType === "paperclip_runner" && issueId && requestedResume &&
+      (requestedResume.issueId !== issueId || requestedResume.taskKey !== issueId) ? null : requestedResume;
+    if (requestedResume && !explicitResumeSession) enrichedContextSnapshot.resumeTaskMismatch = true;
     if (explicitResumeSession) {
       enrichedContextSnapshot.resumeFromRunId =
         explicitResumeSession.resumeFromRunId;
@@ -5093,7 +5096,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const wait = await writeSkippedRequest("budget.blocked", { error: budgetBlock.reason }, {
         scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId,
       });
-      const details = { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId };
+      const details = { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId,
+        ...(wait.requestId ? { requestId: wait.requestId } : {}) };
       throw wait.waitSaved ? new PersistedExecutionWaitRefusal(budgetBlock.reason, details)
         : conflict(budgetBlock.reason, details);
     }
@@ -5106,14 +5110,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         throw await saveDeferredMessage("agent.not_invokable", invokability.message,
           { status: agent.status, reason: invokability.reason });
       let waitSaved = false;
+      let refusalRequestId: string | undefined;
       if (opts.requestedByActorType !== "user" || executionWaitRequestId) {
         const wait = await writeSkippedRequest("agent.not_invokable", {
           error: invokability.message,
         }, { status: agent.status, reason: invokability.reason });
         waitSaved = wait.waitSaved === true;
+        refusalRequestId = wait.requestId;
       }
       const details = { status: agent.status, reason: invokability.reason,
-        invalidOrgChain: invokability.invalidOrgChain, ...invokability.details };
+        invalidOrgChain: invokability.invalidOrgChain, ...invokability.details,
+        ...(refusalRequestId ? { requestId: refusalRequestId } : {}) };
       throw waitSaved ? new PersistedExecutionWaitRefusal(invokability.message, details)
         : conflict(invokability.message, details);
     }

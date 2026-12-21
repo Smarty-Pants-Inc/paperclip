@@ -3,6 +3,7 @@ import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import {
   appendBoundedRecoveryHistory,
   persistedWarmLifecyclePolicy,
+  providerNeedsRestartOwner,
   PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
   predecessorWarmOwner,
   predecessorWarmOwnerRetryAt,
@@ -313,9 +314,10 @@ export async function claimNativeSessionResumptions(input: {
       const persistedInput = profile.nativeExecutionInput;
       const checkpoint = profile.sessionCheckpoint;
       const failureDetail = record(row.coordinator.failureDetail);
-      // Enforce persisted restart-only routing under the row lock: runs deferred for a live
-      // predecessor warm owner belong exclusively to claimNativeRestartRecoveries.
-      if (failureDetail.restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING) {
+      // The timer can race the reaper after it clears the Runner PID. Leave a
+      // surviving provider or deferred predecessor exclusively to restart recovery.
+      if (failureDetail.restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING
+        || await providerNeedsRestartOwner(run, coordinator.controllerHostHash, failureDetail)) {
         restartOnlyRouted = true;
         return false;
       }

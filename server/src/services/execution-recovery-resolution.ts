@@ -56,7 +56,6 @@ import {
   continueHeldExecutions,
   freshContinuationKeepsSession,
   freshContinuationCheckDue,
-  nativeSessionKeepForSourceRun,
   recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds,
 } from "./fresh-continuation-fallback.js";
@@ -73,7 +72,6 @@ import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { evaluatePluginRpcRecoveryBackoff } from "./recovery/plugin-rpc-recovery-backoff.js";
-import { resolveTaskOwnerUserId } from "./heartbeat/task-owner.js";
 export {
   PLUGIN_RPC_RECOVERY_BACKOFF_BASE_MS,
   PLUGIN_RPC_RECOVERY_BACKOFF_MAX_MS,
@@ -786,24 +784,8 @@ export async function deliverReconciledExecutions(
         releasePace = pace?.release ?? null;
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { releasePace?.(); await deferRefusedContinuation(action); continue; }
-        // A kept conversation survives the workspace repair: the continuation
-        // starts in a fresh isolated workspace, not a fresh provider session.
-        // Only a saved point that cannot be accepted starts fresh, and then the
-        // task names the refusal reason.
-        const keep = freshContinuationKeepsSession(action.evidence)
-          ? { kept: true as const }
-          : action.evidence.freshContinuation
-            ? { kept: false as const }
-            : await nativeSessionKeepForSourceRun(db, { companyId: action.companyId, runId: decision.runId });
-        const keepRefusal = "refusal" in keep && keep.refusal
-          ? keep.refusal
-          : (action.evidence.freshContinuation as { sessionKeepRefusal?: { code?: string } } | undefined)?.sessionKeepRefusal;
-        if (keepRefusal?.code) {
-          await db.update(issueRecoveryActions).set({
-            nextAction: sql`case when coalesce(${issueRecoveryActions.nextAction}, '') like ${`%${keepRefusal.code}%`} then ${issueRecoveryActions.nextAction} else concat(coalesce(${issueRecoveryActions.nextAction}, ''), ${` (${keepRefusal.code})`}) end`,
-          }).where(and(eq(issueRecoveryActions.companyId, action.companyId), eq(issueRecoveryActions.id, action.id)));
-        }
-        const taskOwnerUserId = await resolveTaskOwnerUserId(db, action.companyId, task.id);
+        // Fork: use the decision recorded under the task lock, including why a checkpoint was refused.
+        const keepRefusal = parseObject(action.evidence.freshContinuation).sessionKeepRefusal;
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -818,9 +800,8 @@ export async function deliverReconciledExecutions(
             recoveryActionId: action.id,
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
-            ...(taskOwnerUserId ? { responsibleUserId: taskOwnerUserId } : {}),
-            ...(keep.kept ? {} : { forceFreshSession: true }),
-            ...(keepRefusal?.code ? { sessionKeepRefusal: keepRefusal } : {}),
+            ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
+            ...(keepRefusal ? { sessionKeepRefusal: keepRefusal } : {}),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"

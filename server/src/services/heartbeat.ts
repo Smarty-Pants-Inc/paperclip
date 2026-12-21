@@ -2681,15 +2681,13 @@ export function heartbeatService(
                   : await executionWorkspacesSvc.releaseAncestorWorkspaceBindingAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
                 const reconciledProjectWorkspace = run.processLossRetryCount > 0 ? false
                   : await executionWorkspacesSvc.reconcileStaleProjectWorkspaceAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
-                if (changed) {
+                // Fork: refetch the task after either kind of move, but only a deliberate selection
+                // resets a Runner conversation. Ordinary config and native workspace checks still run.
+                if (changed || ((released || reconciledProjectWorkspace) && agent.adapterType !== "paperclip_runner")) {
                   delete context.resumeSessionParams;
                   delete context.resumeSessionDisplayId;
                   context.workspaceSelectionChanged = true;
                 } else if (released || reconciledProjectWorkspace) {
-                  // An automatic binding repair moves the workspace, not the conversation:
-                  // the kept native session resumes in the new workspace.
-                  delete context.resumeSessionParams;
-                  delete context.resumeSessionDisplayId;
                   context.workspaceBindingReconciled = true;
                 }
               }
@@ -2711,7 +2709,7 @@ export function heartbeatService(
             taskKey
               ? getTaskSession(agent.companyId, agent.id, agent.adapterType, taskKey)
               : Promise.resolve(null),
-          shouldRefetchIssueContext: () => Boolean(issueId && context.workspaceSelectionChanged === true),
+          shouldRefetchIssueContext: () => Boolean(issueId && (context.workspaceSelectionChanged === true || context.workspaceBindingReconciled === true)),
         });
       // A verified human answer on a task with open blockers is a bounded turn
       // without checkout. A blocked task keeps that turn even if its last
@@ -4396,6 +4394,7 @@ export function heartbeatService(
             persistedNativeExecutionInput,
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
+            selectedRunId: preparedSession.selectedRunId,
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,

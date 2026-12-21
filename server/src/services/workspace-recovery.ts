@@ -500,7 +500,9 @@ export async function recoverRetainedWorkspace(input: Source & { db: Db; environ
               const settled = await input.environmentRuntime.retryPendingSandboxTeardown({ environment: environment as unknown as Environment,
                 lease: cleanupLease as EnvironmentLease }).then(receipt => settleStopOnlyCleanup(db, cleanupLease, { attemptId: ownership.token, receipt }), () => null);
               if (!settled || !hasRemoteTerminationReceipt(settled))
-                await restoreSandboxStopAfterFailedRestart(db, cleanupLease, { attemptId: ownership.token });
+                // Fork: with no prior stop receipt left to restore, settle the stop-only cleanup so the next sweep stops the box at once.
+                await restoreSandboxStopAfterFailedRestart(db, cleanupLease, { attemptId: ownership.token })
+                  ?? await settleStopOnlyCleanup(db, cleanupLease, { attemptId: ownership.token });
             } catch { /* The persisted stop-only obligation remains authoritative. */ }
           }
         }

@@ -1,6 +1,6 @@
 import { and, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
 import {
-  type Db, companySecrets, companySkillSources, companySkills, connectionGrantMembers, connectionGrants, heartbeatRuns, issues, personReadTrackedRuns, personScopedReads, personalCredentialHolders, runIdentityContexts, toolConnectionAppSnapshots,
+  type Db, companySecrets, companySkillSources, companySkills, connectionGrantMembers, connectionGrants, heartbeatRuns, issueComments, issues, personReadTrackedRuns, personScopedReads, personalCredentialHolders, runIdentityContexts, toolConnectionAppSnapshots,
   taskContentWithdrawals, toolConnectionAppSyncs, toolConnections,
 } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -386,10 +386,10 @@ export async function nativeSessionLineage(db: Db, input: { companyId: string; a
 
 /**
  * Record, now, that content of these tasks was withdrawn (task_content_withdrawals), as the database triggers do for a deleted or edited row,
- * for a withdrawal no trigger sees: a data deletion that removes a run's copies (its results, the handoffs that carried them). A task that no
+ * for withdrawals no trigger sees: deletion of a run's copies, or an overview losing its public channel path. A task that no
  * longer exists is skipped.
  */
-export async function recordTaskContentWithdrawn(db: Db, input: { companyId: string; issueIds: readonly (string | null)[] }) {
+export async function recordTaskContentWithdrawn(db: Pick<Db, "execute">, input: { companyId: string; issueIds: readonly (string | null)[] }) {
   const ids = [...new Set(input.issueIds)].filter((id): id is string => typeof id === "string" && isUuidLike(id));
   if (ids.length === 0 || !isUuidLike(input.companyId)) return;
   await db.execute(sql`insert into task_content_withdrawals as withdrawn (company_id, issue_id, last_withdrawn_at)
@@ -503,6 +503,9 @@ export function readsAreCounted(adapterType: string): boolean {
  *   from its first claim, no read through its person's own permissions, no other task's content in its prompt; counted
  *   only for the Runner), the row's last run among them; and neither anyone it was for nor this person ever held a
  *   personal credential in the company; and never on a portable plug-in task.
+ * - The one exception to the personal-credential condition: this person's own comment was steered into the conversation and
+ *   accepted, and every turn after it acted for them alone (steeredInAndAloneSince). Only their own credential history is
+ *   then set aside; every other condition above still holds, for everyone else the conversation was for too.
  */
 export async function managedAiTaskSessionCompatible(db: Db, input: {
   companyId: string;
@@ -543,8 +546,61 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
   // Nothing the session may hold was withdrawn from its task since it began: withdrawn content never reaches another person.
   if (await lineageContentWithdrawn(db, input.companyId, lineage.runs)) return { compatible: false, sharedGrantMigration: false };
   const held = await peopleWhoEverHeldPersonalCredentials(db, input.companyId, [...record.persons, ...lineage.persons, input.responsibleUserId]);
-  const allowed = held.size === 0;
+  const person = input.responsibleUserId;
+  const allowed = held.size === 0 || ([...held].every(holder => holder === person) && record.persons.includes(person)
+    && await steeredInAndAloneSince(db, { companyId: input.companyId, person, lineage }));
   return { compatible: allowed, sharedGrantMigration: allowed };
+}
+
+/**
+ * Whether `person` joined this native session through their own accepted Steer and it acted for them alone ever since, read
+ * from the server's records only:
+ * - an accepted Steer (run_identity_contexts) for them, of a comment they wrote themselves on that run's task (issue_comments:
+ *   a person's own comment, never an agent's or a run's, which a Steer attributes to the run's person instead); the first
+ *   such Steer counts;
+ * - every identity of that run after the Steer (by revision, accepted or not) is theirs: no one steered in after them;
+ * - every other run of the session that had not finished before the Steer was accepted (a later turn, or one running beside
+ *   it) acted as them alone and was for them alone: no later turn was launched for, or steered by, anyone else.
+ * What the conversation held at their Steer was in front of the turn that acted for them from then on, so continuing it gives
+ * them nothing that turn did not have. Anything missing (no acceptance time, a comment no longer there) answers false.
+ */
+async function steeredInAndAloneSince(db: Db, input: { companyId: string; person: string; lineage: { runIds: Set<string>; runs: LineageRun[] } })
+  : Promise<boolean> {
+  const ids = [...input.lineage.runIds];
+  if (ids.length === 0) return false;
+  const contexts = await db.select({ runId: runIdentityContexts.runId, revision: runIdentityContexts.revision,
+    userId: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause, status: runIdentityContexts.status,
+    messageId: runIdentityContexts.messageId, correlationId: runIdentityContexts.correlationId, acceptedAt: runIdentityContexts.acceptedAt })
+    .from(runIdentityContexts).where(and(eq(runIdentityContexts.companyId, input.companyId), inArray(runIdentityContexts.runId, ids)));
+  const steers = contexts.filter(context => context.cause === "steering" && context.status === "accepted" && context.userId === input.person
+    && context.acceptedAt instanceof Date && typeof context.messageId === "string" && context.correlationId === `message:${context.messageId}`);
+  if (steers.length === 0) return false;
+  const comments = await db.select({ id: issueComments.id, issueId: issueComments.issueId, authorType: issueComments.authorType,
+    authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId, derivedAuthorAgentId: issueComments.derivedAuthorAgentId,
+    createdByRunId: issueComments.createdByRunId, origin: issueComments.origin }).from(issueComments)
+    .where(and(eq(issueComments.companyId, input.companyId), inArray(issueComments.id, steers.map(steer => steer.messageId!))));
+  const runs = new Map(input.lineage.runs.map(run => [run.id, run]));
+  const own = steers.filter(steer => {
+    const comment = comments.find(row => row.id === steer.messageId);
+    const run = runs.get(steer.runId);
+    return Boolean(comment && run && run.taskId && comment.issueId === run.taskId && (comment.authorType ?? "user") === "user"
+      && comment.authorUserId === input.person && !comment.authorAgentId && !comment.derivedAuthorAgentId && !comment.createdByRunId
+      && comment.origin === "comment");
+  }).sort((a, b) => runs.get(a.runId)!.createdAt.getTime() - runs.get(b.runId)!.createdAt.getTime() || a.revision - b.revision);
+  const first = own[0];
+  if (!first) return false;
+  if (contexts.some(context => context.runId === first.runId && context.revision > first.revision && context.userId !== input.person)) return false;
+  const steeredAt = first.acceptedAt!.getTime();
+  const steeredRun = runs.get(first.runId)!;
+  const finished = new Map((await db.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), inArray(heartbeatRuns.id, ids)))).map(row => [row.id, row.finishedAt]));
+  return input.lineage.runs.every(run => {
+    if (run.id === first.runId) return true;
+    const finishedAt = finished.get(run.id);
+    const before = run.createdAt.getTime() < steeredRun.createdAt.getTime() && finishedAt instanceof Date && finishedAt.getTime() <= steeredAt;
+    return before || (run.persons.length > 0 && run.persons.every(other => other === input.person)
+      && run.actors.every(actor => actor === input.person));
+  });
 }
 
 /**
