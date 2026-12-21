@@ -2024,6 +2024,64 @@
         "stateRevision": {
           "minimum": 0,
           "type": "integer"
+        },
+        "task": {
+          "additionalProperties": false,
+          "description": "Present when the committed reassignment wake was deferred because the assignee is temporarily unavailable.",
+          "properties": {
+            "assigneeActorId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "identifier": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "identifier",
+            "status",
+            "assigneeActorId"
+          ],
+          "type": "object"
+        },
+        "wake": {
+          "additionalProperties": false,
+          "description": "Present when the committed assignment could not start its wake yet. deferred means a Resume re-admits it; needs_intervention means a person must first clear the named reason.",
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "reason": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "deferred",
+                "needs_intervention"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "reason",
+            "message"
+          ],
+          "type": "object"
         }
       },
       "required": [
@@ -4351,6 +4409,30 @@
         "stateRevision": {
           "minimum": 0,
           "type": "integer"
+        },
+        "wake": {
+          "additionalProperties": false,
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "reason": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "deferred",
+                "needs_intervention"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "reason",
+            "message"
+          ],
+          "type": "object"
         }
       },
       "required": [
