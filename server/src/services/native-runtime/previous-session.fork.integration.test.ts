@@ -3,7 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { activityLog, agents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "../../__tests__/helpers/native-restart.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
@@ -38,6 +38,8 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
       const root = join(runtimeRoot, randomUUID());
       const dir = join(root, "runner", "pi-sessions", sha(normalizedSessionId));
       await mkdir(dir, { recursive: true });
+      // Force more than one storage block. Unrelated members must not be projected.
+      await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify({ state: "private".repeat(40_000) }));
       await writeFile(join(root, "manifest.json"), JSON.stringify({ schema: "paperclip.native-harness-backup.v1",
         normalizedSessionId, runnerInstanceId: native.runnerInstanceId, providerKind: "pi_rpc", driverKind: "pi_rpc",
         providerSessionIdentity: { providerSessionId } }));
@@ -48,8 +50,8 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
         message("assistant", "The east pier is complete."),
       ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
       await persistNativeHarnessBackup({ db, storage, root, owner, scopeDigest: sha(randomUUID()) });
-      // The local working file is not the sealed copy.
-      await writeFile(join(dir, "session.jsonl"), "unsealed");
+      // The local working directory is not the sealed copy.
+      await writeFile(join(dir, "unsealed-note"), "unsealed");
     }
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: earlier }).where(eq(heartbeatRuns.id, runId));
     const caller = options.other === "agent" ? randomUUID() : agentId;
@@ -85,7 +87,7 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
       });
       return prepared.getFreshSessionHandoff!();
     }
-    return { db, read, firstInput, authority, runId, companyId, current: run!.id };
+    return { db, read, firstInput, authority, runId, companyId, issueId, agentId, normalizedSessionId, providerSessionId, current: run!.id };
   }
 
   it("names the previous conversation and directs the first turn to read it", async () => {
@@ -95,6 +97,32 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
     expect(input).toMatch(/read .*previous session.*read_previous_session.*pick up where you left off/i);
     expect(t.authority.definitions()).toContainEqual(expect.objectContaining({ name: tool }));
     expect(await t.read()).toMatchObject({ code: "no_backup" });
+  });
+
+  it("follows a receipt-only turn, but not an unwitnessed selection or a different conversation", async () => {
+    const t = await task({ backup: true });
+    const { companyId, issueId, agentId } = t;
+    const common = { agentId, issueId, companyId, runtimeMode: "native", scopeKind: "issue" as const, nativeIssueId: issueId,
+      status: "succeeded", contextSnapshot: { issueId, conversationSessionGeneration: 0 } };
+    const [old, resumed, empty] = await t.db.insert(heartbeatRuns).values([
+      { ...common, nativeSessionId: randomUUID(), sessionIdAfter: randomUUID(), createdAt: new Date(Date.now() - 120_000) },
+      { ...common, nativeSessionId: t.normalizedSessionId, createdAt: new Date(Date.now() - 30_000) },
+      { ...common, nativeSessionId: randomUUID(), createdAt: new Date(Date.now() - 15_000) },
+    ]).returning();
+    await t.db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: resumed!.id, seq: 1, eventType: "session.resumed",
+      payload: { prpEvent: { payload: { providerSessionId: t.providerSessionId } } } });
+    const input = await t.firstInput();
+    expect(input).toContain(t.runId);
+    expect(input).toContain(resumed!.id);
+    for (const id of [t.current, old!.id, empty!.id]) expect(input).not.toContain(id);
+    expect(await t.read({ limit: 1 })).toMatchObject({ entries: [{ text: "Check the bridge." }] });
+  });
+
+  it("does not announce a previous session from a native selection alone", async () => {
+    const t = await task();
+    await t.db.update(heartbeatRuns).set({ runnerProfileJson: {} }).where(eq(heartbeatRuns.id, t.runId));
+    expect(await t.firstInput()).not.toContain(tool);
+    expect(await t.read()).toMatchObject({ code: "no_previous_session" });
   });
 
   it.each(["generation", "agent", "task"] as const)("no prior conversation across a different %s", async other => {
@@ -121,6 +149,13 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
   it("does not expose the personal history behind a responsible person change", async () => {
     const t = await task({ backup: true, other: "person" });
     expect(await t.read()).toMatchObject({ code: "not_yours" });
+  });
+
+  it("refuses a valid backup from a different provider conversation", async () => {
+    const t = await task({ backup: true });
+    await t.db.update(heartbeatRuns).set({ runnerProfileJson: { sessionCheckpoint: { providerSessionId: randomUUID() } } })
+      .where(eq(heartbeatRuns.id, t.runId));
+    expect(await t.read()).toEqual({ outcome: "failed", code: "verify_failed" });
   });
 
   it("refuses a mismatched stored digest without reading the local file", async () => {
