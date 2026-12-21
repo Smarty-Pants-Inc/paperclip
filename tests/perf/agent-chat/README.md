@@ -103,3 +103,63 @@ counts SQL calls and captures the actual interaction query plans.
 in `_test`. `PAPERCLIP_COORDINATOR_HANDOFF_TEST_DATABASE_URL` provides the same
 option for the canonical handoff service tests. These paths retain synthetic
 fixtures when an external test database is used.
+
+## Open timer
+
+`open-timer.mjs` times opening the standing chat on two or more production UI
+builds behind one disposable loopback server. It is opt-in and asserts nothing;
+it writes one JSON line per open and a paired summary on stderr.
+
+1. Build each revision's UI from a clean checkout of that commit, into its own
+   directory: `git checkout <sha> && (cd ui && PAPERCLIP_BUILD_COMMIT=<sha> npx vite build --outDir /abs/dist-<sha>)`.
+   Each build's identity is the `/assets/index-*.js` entry named in its
+   `index.html`.
+2. Start a disposable loopback server from `server/` with `server/ui-dist` a
+   symlink to one of the builds. The server reads `index.html` per request and
+   `/assets/` names are hashed, so the timer switches builds by moving the link,
+   without a restart. The page's `paperclip-build-commit` meta tag names the
+   server's commit, not the UI build, so it does not identify the UI.
+3. Seed the chat with this folder's fixture (the first spec run writes
+   `test-results/agent-chat/fixture-600.json`), and save a board session's
+   cookies in a Netscape cookie jar (for example `curl -c`).
+4. Run, with the base build first:
+
+```sh
+PAPERCLIP_OPEN_TIMER_ORIGIN=http://127.0.0.1:3221 \
+PAPERCLIP_OPEN_TIMER_DATABASE_URL=postgres://paperclip:paperclip@127.0.0.1:55503/fast_chat_preview_test \
+PAPERCLIP_OPEN_TIMER_FIXTURE=test-results/agent-chat/fixture-600.json \
+PAPERCLIP_OPEN_TIMER_CHAT_PATH=/<company prefix>/chats/<agent url key> \
+PAPERCLIP_OPEN_TIMER_COOKIE_JAR=/tmp/board.jar \
+PAPERCLIP_OPEN_TIMER_UI_DIST_LINK=server/ui-dist \
+PAPERCLIP_OPEN_TIMER_VARIANTS=base=/abs/dist-<base sha>,head=/abs/dist-<head sha> \
+PAPERCLIP_OPEN_TIMER_ROUNDS=5 PAPERCLIP_OPEN_TIMER_ITALIC=0 \
+PAPERCLIP_OPEN_TIMER_PHONE=1 PAPERCLIP_OPEN_TIMER_CPU=4 PAPERCLIP_OPEN_TIMER_LATENCY_MS=90 \
+PAPERCLIP_OPEN_TIMER_DOWN_BPS=1125000 PAPERCLIP_OPEN_TIMER_UP_BPS=187500 \
+PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results/agent-chat/open-timer \
+  node tests/perf/agent-chat/open-timer.mjs > test-results/agent-chat/open-timer.jsonl
+```
+
+- **Fixture text.** Before each open the timer adds one agent row to the chat.
+  `PAPERCLIP_OPEN_TIMER_ITALIC=1` (the default) gives that row an italic span,
+  so every open draws italic on its first screen; `0` gives it none.
+- **Kinds of open** (`PAPERCLIP_OPEN_TIMER_KINDS`, default all three):
+  `afterbuild` is a new browser profile with no cache or storage; `nostore`
+  keeps the build's own profile and its HTTP cache but clears site storage and
+  the service worker; `saved` keeps everything. Each build gets its own kept
+  profile, primed by one open before the first round. One browser runs at a
+  time, and the build order rotates each round.
+- **Clocks**, from navigation start: `seen` (the previous visit's newest row
+  painted in view), `fresh` (the new row painted in view and the live socket
+  open) and `ready` (`fresh` and an editable composer). A row under the loading
+  shell or kept hidden while the thread settles does not count as painted.
+- **Per open** it records the served entry script (`servedEntry`, and
+  `artifactOk` when it matches the variant's build), every request of the page
+  and of the service worker with its timing, bytes and source (with
+  `PAPERCLIP_OPEN_TIMER_REQUEST_LOG`), the font files, failed requests, HTTP
+  errors, requests with no recorded end, and the face Chrome drew the new row's
+  italic run with (`italicPlatform`, read after the open, not at first paint).
+- The paired summary gives, per kind, each later variant's `ready` minus the
+  base's, per round, with the median and the count of faster rounds.
+
+Stop builds and other suites while timing, and keep the server and Chrome on
+separate CPUs where you can (`PAPERCLIP_OPEN_TIMER_CHROME_CPUS`).
