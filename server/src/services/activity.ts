@@ -550,7 +550,7 @@ export function activityService(db: Db) {
       const rawFailureCause = _resultBundle?.failureCause ?? null;
       return {
         ...publicRun,
-        ...(_ctxBundle?.runModel ? { runModel: _ctxBundle.runModel } : {}),
+        ...(_ctxBundle?.admittedModel ? { admittedModel: _ctxBundle.admittedModel } : {}),
         wakeCommentIds: _ctxBundle?.wakeCommentIds ?? null,
         firstTurnCommentIds: _ctxBundle?.firstTurnCommentIds ?? null,
         queuedCommentSourceWakeIds: _ctxBundle?.queuedCommentSourceWakeIds ?? null,

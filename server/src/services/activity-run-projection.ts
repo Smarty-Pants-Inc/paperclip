@@ -21,7 +21,7 @@ export type ActivityRunResultBundle = {
 };
 
 export type ActivityRunContextBundle = {
-  runModel: import("@paperclipai/shared").IssueRunModel | null;
+  admittedModel: import("@paperclipai/shared").IssueRunModel | null;
   wakeCommentIds: string[] | null;
   firstTurnCommentIds: string[] | null;
   queuedCommentSourceWakeIds: string[] | null;
@@ -241,7 +241,7 @@ const summarizedContextBundle = sql<ActivityRunContextBundle | null>`
         'contextCommentId', c."commentId",
         'contextIssueId', c."issueId" #>> '{}',
         'taskRetryRequestId', c."taskRetryRequestId",
-        'runModel', case when jsonb_typeof(c."aiSelection" -> 'model') = 'string'
+        'admittedModel', case when jsonb_typeof(c."aiSelection" -> 'model') = 'string'
           and c."aiSelection" ->> 'source' in ('agent_default', 'person_pick', 'pool')
           then jsonb_build_object(
             'model', c."aiSelection" ->> 'model',

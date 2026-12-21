@@ -136,6 +136,18 @@ The response also includes:
 - `channelPath`: normalized channel path (`string | null`) on full detail, `view=core`, and `view=chat-bootstrap` responses when `channelId` is present and readable under the caller's headless scopes and channel access (`null` otherwise)
 - headless coordination fields stored on the issue (`channelId`, `createdByProfile`, `kvLabels`, `schemaBlocks`, `resultSchemaRef`, `claimEpoch`, `claimHolderAgentId`, `claimHolderUserId`, `claimHolderProfile`, `claimLeasedAt`, `claimLeaseExpiresAt`, `claimAttemptCount`); `claimTokenHash` is internal lease verification material and is omitted from all serialized issue responses
 
+## Pi model choices
+
+`GET /api/issues/{id}/pi-selection-rows?agentId={assigneeId}`
+
+The chat owner or person responsible for a task can list models for its current
+Pi agent. The optional agent ID guards against a stale assignee. The first row
+is the agent default, with an unavailable reason if it cannot be selected.
+Other rows are grouped by family. A choice carries the row's shared
+`aiConnection` with its `adapterConfig.model` and `adapterConfig.piRpcThinkingLevel`
+in the task's `assigneeAdapterOverrides`. Using the agent default clears all three.
+Availability is checked again on use. A list read never changes the saved choice.
+
 ## Create Issue
 
 ```

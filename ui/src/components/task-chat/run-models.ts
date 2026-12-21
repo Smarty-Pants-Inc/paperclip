@@ -3,13 +3,13 @@ import type { IssueRunModel } from "@paperclipai/shared";
 import type { TaskChatItem } from "./task-chat-model";
 import { EFFORT_LABELS, piModelName } from "./composer-run-settings";
 
-type Runs = ReadonlyMap<string, { agentId: string; runModel?: IssueRunModel }>;
+type Runs = ReadonlyMap<string, { agentId: string; admittedModel?: IssueRunModel }>;
 
 export const RunModelContext = createContext<ReadonlyMap<string, string>>(new Map());
 
 export function runModelFooters(runs: Runs) {
   const models = new Map<string, string>();
-  for (const [id, { runModel: choice }] of runs) {
+  for (const [id, { admittedModel: choice }] of runs) {
     if (!choice?.model || choice.source === "agent_default") continue;
     const name = piModelName(choice.model);
     if (!choice.defaultModel || name !== piModelName(choice.defaultModel)) models.set(id, name);
@@ -31,8 +31,8 @@ export function withModelSwitches(items: TaskChatItem[], runs: Runs): TaskChatIt
     if (id && !seen.has(id)) {
       seen.add(id);
       const run = runs.get(id);
-      const choice = run?.runModel;
-      const last = previous?.runModel;
+      const choice = run?.admittedModel;
+      const last = previous?.admittedModel;
       if (choice?.nativeSessionId && choice.nativeSessionId === last?.nativeSessionId
         && run?.agentId === previous?.agentId && choice.model && last.model
         && piModelName(choice.model) !== piModelName(last.model)) {
