@@ -1,3 +1,4 @@
+import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { DashboardListRow } from "../components/DashboardListRow";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -163,6 +164,13 @@ export function derivePausedAgentBanner(agents: Agent[] | undefined): PausedAgen
 }
 
 export function Dashboard() {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  if (holdSavedPaint) return <div role="status" className="p-6 text-sm text-muted-foreground">Loading dashboard…</div>;
+  return <DashboardContent />;
+}
+
+function DashboardContent() {
   const designSandbox = useDesignSandbox();
   const { selectedCompanyId, companies } = useCompany();
   const { openOnboarding } = useDialogActions();

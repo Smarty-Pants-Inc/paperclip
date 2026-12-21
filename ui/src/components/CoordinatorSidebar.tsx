@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { Inbox, Boxes, CircleCheck, Compass, Database, Folder, History, LayoutDashboard, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Unplug, type LucideIcon } from "lucide-react";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
@@ -171,6 +172,10 @@ function RecentNavigationList({
 /** The navigation is a view of the existing records; it never creates a chat
  * or task just because someone visits or switches agents. */
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
+  const queryClient = useQueryClient();
+  // Fork: while restored content is held, only the page links show: no saved agent, chat, task or
+  // project name reaches the rows below.
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const pinnedNavigation = usePinnedNavigation(userId);
   const pinnedTaskIds = useMemo(() => {
@@ -226,7 +231,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   useRecentTaskOpenWarmup({
     companyId,
     userId,
-    tasks: session.isSuccess ? recentTasks : NO_RECENT_TASKS,
+    tasks: session.isSuccess && !holdSavedPaint ? recentTasks : NO_RECENT_TASKS,
     navigationKey: recentWarmupNavigationKey,
   });
   const { openNewIssue } = useDialogActions();
@@ -234,9 +239,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const chatChromeReady = useChatInitialLoadSettled();
   const attentionCount = useCoordinatorAttentionCount(companyId);
   const { data: projects } = useQuery({ ...companyProjectsQuery(companyId!), enabled: !!companyId && chatChromeReady });
-  const agentList = agents.data ?? NO_AGENTS;
-  const chatList = chats.data ?? NO_CHATS;
-  const projectList = projects ?? NO_PROJECTS;
+  const agentList = (holdSavedPaint ? undefined : agents.data) ?? NO_AGENTS;
+  const chatList = (holdSavedPaint ? undefined : chats.data) ?? NO_CHATS;
+  const projectList = (holdSavedPaint ? undefined : projects) ?? NO_PROJECTS;
+  const pinnedTasksShown = holdSavedPaint ? NO_RECENT_TASKS : pinnedTasks;
   // The chat list already treats the open conversation as read.
   const unreadChatAgentIds = useMemo(() => new Set(chatList.flatMap(chat =>
     chat.isUnreadForMe && chat.conversationAgentId ? [chat.conversationAgentId] : [])), [chatList]);
@@ -250,8 +256,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     return ids;
   }, [ownPrimaryAgentId, otherPrimaryAgents]);
   const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
-    pinnedTasks, session.isSuccess ? projectList : undefined, primaryAgentIdsShown, unreadChatAgentIds),
-    [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess, primaryAgentIdsShown, unreadChatAgentIds]);
+    pinnedTasksShown, session.isSuccess ? projectList : undefined, primaryAgentIdsShown, unreadChatAgentIds),
+    [pinnedNavigation.pins, agentList, destinations, pinnedTasksShown, projectList, session.isSuccess, primaryAgentIdsShown, unreadChatAgentIds]);
   const pinnedKeys = useMemo(() => new Set(orderedPins.map(item => item.key)), [orderedPins]);
   // Only project IDs and activity timestamps are kept in memory. Labels and task lists
   // always come from the authorized API, scoped to the current person/company.
@@ -263,20 +269,21 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     if (!project) return;
     setProjectVisits(previous => recordProjectRecentVisit(previous, scope, project));
   }, [location.pathname, projectList, scope]);
+  const recentTasksShown = holdSavedPaint ? NO_RECENT_TASKS : recentTasks;
   const recents = useMemo(() => buildCoordinatorRecents({
     agents: agentList,
     chats: chatList,
-    recentTasks,
+    recentTasks: recentTasksShown,
     projects: projectList,
     projectVisits,
     scope,
     pinnedKeys,
     excludeAgentIds: primaryAgentIdsShown,
-  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope, pinnedKeys, primaryAgentIdsShown]);
+  }), [agentList, chatList, recentTasksShown, projectList, projectVisits, scope, pinnedKeys, primaryAgentIdsShown]);
   // Primary rows, pins and Recents are disjoint. A colleague's row never opens the viewer's chat.
   // Count that chat and any hidden behind a collapsed section in one link to the viewer's list.
   const ownRowId = smartiesOpen ? primaryPresentation?.primaryAgent?.id : undefined;
-  const recentsVisible = session.isSuccess && recentTasksSettled && recentsOpen;
+  const recentsVisible = !holdSavedPaint && session.isSuccess && recentTasksSettled && recentsOpen;
   const unreadWithoutMark = useMemo(() => {
     const marked = new Set<string>();
     if (ownRowId) marked.add(ownRowId);
@@ -344,7 +351,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       </div>
       </SidebarSection>
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
-      {session.isSuccess && recentTasksSettled && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
+      {!holdSavedPaint && session.isSuccess && recentTasksSettled && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
         <RecentNavigationList hasMore={hasMoreRecentTasks} onLoadMore={loadMoreRecentTasks}>
         {recents.map(item => item.kind === "task"
           ? <RecentTaskPinRow key={`${scope}:${item.id}`} task={item.task} pins={pinnedNavigation} />

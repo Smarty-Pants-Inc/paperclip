@@ -1,3 +1,4 @@
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { isWaitingToStart } from "../lib/agent-queue-wait";
@@ -285,6 +286,13 @@ function SidebarAgentItem({
 }
 
 export function SidebarAgents({ streamlined = false }: { streamlined?: boolean } = {}) {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  if (holdSavedPaint) return null;
+  return <SidebarAgentsContent streamlined={streamlined} />;
+}
+
+function SidebarAgentsContent({ streamlined = false }: { streamlined?: boolean } = {}) {
   const [open, setOpen] = useState(true);
   const [pendingAgentIds, setPendingAgentIds] = useState<Set<string>>(() => new Set());
   const [liveLingerVersion, setLiveLingerVersion] = useState(0);

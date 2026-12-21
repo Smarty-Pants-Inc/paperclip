@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import type { Project } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -71,6 +72,13 @@ function sortProjects(projects: Project[], sortField: ProjectSortField, sortDir:
 }
 
 export function Projects() {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  if (holdSavedPaint) return <PageSkeleton variant="inbox" />;
+  return <ProjectsContent />;
+}
+
+function ProjectsContent() {
   const { selectedCompanyId } = useCompany();
   const workspace = useCoordinatorWorkspaceEnabled();
   const pins = usePinnedNavigation(workspace.enabled && workspace.loaded ? workspace.userId : null);

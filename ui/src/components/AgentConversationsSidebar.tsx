@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { AgentConversationSidebar } from "./AgentConversationSidebar";
 import { queryViewKind } from "./QueryView";
@@ -22,7 +23,20 @@ const CONVERSATION_HOVER_PREFETCH_DWELL_MS = 120;
 const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
 
 /** Account- and company-scoped data for the secondary chat navigation. */
-export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false, detailed = false }: { compact?: boolean; mobileSwitcher?: boolean; detailed?: boolean } = {}) {
+export function AgentConversationsSidebar(props: { compact?: boolean; mobileSwitcher?: boolean; detailed?: boolean } = {}) {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  if (holdSavedPaint) {
+    return (
+      <aside aria-label="Chat contacts" className="flex h-full min-h-0 flex-col border-r border-border bg-background">
+        <p role="status" className="p-4 text-xs text-muted-foreground">Loading chats…</p>
+      </aside>
+    );
+  }
+  return <AgentConversationsSidebarContent {...props} />;
+}
+
+function AgentConversationsSidebarContent({ compact = false, mobileSwitcher = false, detailed = false }: { compact?: boolean; mobileSwitcher?: boolean; detailed?: boolean } = {}) {
   const queryClient = useQueryClient();
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const chatChromeReady = useChatInitialLoadSettled();

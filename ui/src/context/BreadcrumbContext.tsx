@@ -1,4 +1,7 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode, type MouseEventHandler } from "react";
+import { createContext, useCallback, useContext, useEffect, useState, useSyncExternalStore, type ReactNode, type MouseEventHandler } from "react";
+import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint, useUnverifiedSession } from "../hooks/useUnverifiedSession";
+import { queryKeys } from "../lib/queryKeys";
 
 export interface Breadcrumb {
   label: string;
@@ -50,6 +53,23 @@ interface BreadcrumbProviderProps {
 }
 
 const BreadcrumbContext = createContext<BreadcrumbContextValue | null>(null);
+const EMPTY_BREADCRUMBS: Breadcrumb[] = [];
+
+/** True only when the cached auth session names a signed-in person. */
+function useCachedSessionHasUser(client: QueryClient | null | undefined): boolean {
+  const subscribe = useCallback((listener: () => void) => {
+    if (!client) return () => {};
+    return client.getQueryCache().subscribe(listener);
+  }, [client]);
+  return useSyncExternalStore(
+    subscribe,
+    () => {
+      const state = client?.getQueryState<{ user?: { id?: string }; session?: { userId?: string } } | null>(queryKeys.auth.session);
+      return Boolean(state?.data?.user?.id ?? state?.data?.session?.userId);
+    },
+    () => false,
+  );
+}
 
 function breadcrumbsEqual(left: Breadcrumb[], right: Breadcrumb[]) {
   if (left === right) return true;
@@ -85,6 +105,11 @@ export function buildDocumentTitle(breadcrumbs: Breadcrumb[], companyName?: stri
 }
 
 export function BreadcrumbProvider({ children, companyName }: BreadcrumbProviderProps) {
+  const client = useContext(QueryClientContext);
+  const sessionUnverified = useUnverifiedSession(client);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(client);
+  const sessionHasUser = useCachedSessionHasUser(client);
+  const [wasUnverified, setWasUnverified] = useState(false);
   const [breadcrumbs, setBreadcrumbsState] = useState<Breadcrumb[]>([]);
   const [breadcrumbToolbar, setBreadcrumbToolbarState] = useState<ReactNode | null>(null);
   const [breadcrumbPanelControl, setBreadcrumbPanelControlState] =
@@ -108,13 +133,29 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
   }, []);
 
   useEffect(() => {
-    document.title = buildDocumentTitle(breadcrumbs, companyName);
-  }, [breadcrumbs, companyName]);
+    if (sessionUnverified) setWasUnverified(true);
+  }, [sessionUnverified]);
+  // Fork: a restored saved session hides every page crumb and the organization name until the live
+  // identity read verifies it; in a declared outage they show as before. If that read signs the person out
+  // instead, keep the crumbs hidden and drop them so the sign-in page title
+  // never inherits the previous page's saved text.
+  const signedOutAfterRestore = wasUnverified && !sessionHasUser;
+  const hideSavedChrome = holdSavedPaint || signedOutAfterRestore;
+  const visibleBreadcrumbs = hideSavedChrome ? EMPTY_BREADCRUMBS : breadcrumbs;
+  const visibleCompanyName = hideSavedChrome ? null : companyName;
+
+  useEffect(() => {
+    document.title = buildDocumentTitle(visibleBreadcrumbs, visibleCompanyName);
+  }, [visibleBreadcrumbs, visibleCompanyName]);
+
+  useEffect(() => {
+    if (signedOutAfterRestore && breadcrumbs.length > 0) setBreadcrumbsState([]);
+  }, [signedOutAfterRestore, breadcrumbs.length]);
 
   return (
     <BreadcrumbContext.Provider
       value={{
-        breadcrumbs,
+        breadcrumbs: visibleBreadcrumbs,
         setBreadcrumbs,
         breadcrumbToolbar,
         setBreadcrumbToolbar,

@@ -1,3 +1,4 @@
+import { useHoldUnverifiedSavedPaint } from "../hooks/useUnverifiedSession";
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
 import { usePageContentReady } from "../hooks/usePageContentReady";
@@ -282,6 +283,13 @@ function ProjectPluginOperationsList({ projectId, companyId, pluginKey, issuesQu
 const PROJECT_ISSUES_PAGE_LIMIT = 500;
 
 export function ProjectDetail() {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  if (holdSavedPaint) return <div role="status" className="p-6 text-sm text-muted-foreground">Loading project…</div>;
+  return <ProjectDetailContent />;
+}
+
+function ProjectDetailContent() {
   const { companyPrefix, projectId, filter } = useParams<{
     companyPrefix?: string;
     projectId: string;

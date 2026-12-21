@@ -1,6 +1,7 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { lazy, Suspense, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import {
   Check,
   ChevronsUpDown,
@@ -131,6 +132,8 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = 
     queryKey: queryKeys.auth.session,
     queryFn: () => authApi.getSession(),
   });
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
   const currentUserId = session?.user?.id ?? session?.session?.userId ?? null;
   const { orderedCompanies, persistOrder } = useCompanyOrder({
     companies: sidebarCompanies,
@@ -166,6 +169,10 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = 
     if (shouldLeaveCurrentRoute) {
       navigate(`/${company.issuePrefix}${homePath}`);
     }
+  }
+
+  if (holdSavedPaint) {
+    return <div className="h-9 min-w-0 flex-1" aria-hidden="true" />;
   }
 
   return (

@@ -9,14 +9,14 @@ import {
 import { useConnectivity } from "@/lib/connectivity";
 
 /** Reactive read of the persisted-session verification gate. */
-export function useUnverifiedSession(client: QueryClient): boolean {
+export function useUnverifiedSession(client: QueryClient | null | undefined): boolean {
   const subscribe = useCallback(
-    (listener: () => void) => subscribeCachedSession(client, listener),
+    (listener: () => void) => client ? subscribeCachedSession(client, listener) : () => {},
     [client],
   );
   return useSyncExternalStore(
     subscribe,
-    () => hasUnverifiedSession(client),
+    () => client ? hasUnverifiedSession(client) : false,
     () => false,
   );
 }
@@ -30,21 +30,21 @@ export function useUnverifiedSession(client: QueryClient): boolean {
  * Once released in an outage, the release lasts until the session is verified, so
  * recovering from the outage does not hide the page again and lose its local state.
  */
-export function useHoldUnverifiedSavedPaint(client: QueryClient): boolean {
+export function useHoldUnverifiedSavedPaint(client: QueryClient | null | undefined): boolean {
   const sessionUnverified = useUnverifiedSession(client);
   const { status } = useConnectivity();
   const subscribe = useCallback(
-    (listener: () => void) => subscribeCachedSession(client, listener),
+    (listener: () => void) => client ? subscribeCachedSession(client, listener) : () => {},
     [client],
   );
   const releasedInOutage = useSyncExternalStore(
     subscribe,
-    () => hasOutageReleasedSession(client),
+    () => client ? hasOutageReleasedSession(client) : false,
     () => false,
   );
   const inOutage = sessionUnverified && status !== "online";
   useEffect(() => {
-    if (inOutage) releaseCachedSessionForOutage(client);
+    if (inOutage && client) releaseCachedSessionForOutage(client);
   }, [client, inOutage]);
   return sessionUnverified && status === "online" && !releasedInOutage;
 }

@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { ChevronDown, ChevronRight, Eye } from "lucide-react";
 import type { Agent } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
@@ -149,7 +150,18 @@ export function useAgentNameFixed(
  * conversation the viewer may read. A person with no main agent gets no bold row:
  * none is invented.
  */
-export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds, open: openProp, onOpenChange }: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
+export function SidebarPrimaryAgents(props: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
+  const queryClient = useQueryClient();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  // Fork: held restored names show the section's own loading rows, so the links below do not jump
+  // when the rows arrive.
+  if (holdSavedPaint) return <SidebarSection label="Smarties" collapsible={{ open: props.open ?? true, onOpenChange: props.onOpenChange ?? (() => {}) }}>
+    <div className="mx-4 flex h-8 items-center gap-2.5" role="status" aria-label="Loading Smarties"><Skeleton className="size-4 rounded-full" /><Skeleton className="h-3 w-24" /></div>
+  </SidebarSection>;
+  return <SidebarPrimaryAgentsContent {...props} />;
+}
+
+function SidebarPrimaryAgentsContent({ companyId, userId, agents, unreadAgentIds, open: openProp, onOpenChange }: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
   const [openState, setOpenState] = useState(true);
   const open = openProp ?? openState;
   const setOpen = onOpenChange ?? setOpenState;
