@@ -25,7 +25,7 @@ const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" }
 /** Account- and company-scoped data for the secondary chat navigation. */
 export function AgentConversationsSidebar(props: { compact?: boolean; mobileSwitcher?: boolean; detailed?: boolean } = {}) {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "chat-contacts");
   if (holdSavedPaint) {
     return (
       <aside aria-label="Chat contacts" className="flex h-full min-h-0 flex-col border-r border-border bg-background">

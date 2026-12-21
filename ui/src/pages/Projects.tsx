@@ -73,7 +73,7 @@ function sortProjects(projects: Project[], sortField: ProjectSortField, sortDir:
 
 export function Projects() {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "projects");
   if (holdSavedPaint) return <PageSkeleton variant="inbox" />;
   return <ProjectsContent />;
 }

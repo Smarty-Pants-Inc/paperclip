@@ -96,7 +96,7 @@ function findScrollContainer(element: HTMLElement | null): HTMLElement | null {
 
 export function WhatNeedsMe() {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "what-needs-me");
   if (holdSavedPaint) return <PageSkeleton variant="inbox" />;
   return <WhatNeedsMeContent />;
 }

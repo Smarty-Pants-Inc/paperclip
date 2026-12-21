@@ -42,7 +42,7 @@ const STAR_ROW_REVEAL =
  */
 export function SidebarStarredProjects() {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar-starred-projects");
   if (holdSavedPaint) return null;
   return <SidebarStarredProjectsContent />;
 }

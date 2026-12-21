@@ -165,7 +165,7 @@ export function derivePausedAgentBanner(agents: Agent[] | undefined): PausedAgen
 
 export function Dashboard() {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "dashboard");
   if (holdSavedPaint) return <div role="status" className="p-6 text-sm text-muted-foreground">Loading dashboard…</div>;
   return <DashboardContent />;
 }

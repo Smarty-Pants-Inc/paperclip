@@ -207,7 +207,7 @@ export type AgentsView = "list" | "org";
 
 export function Agents({ initialView = "list" }: { initialView?: AgentsView } = {}) {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "agents");
   if (holdSavedPaint) return <PageSkeleton variant="inbox" />;
   return <AgentsContent initialView={initialView} />;
 }

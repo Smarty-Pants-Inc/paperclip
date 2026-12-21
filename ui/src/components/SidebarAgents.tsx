@@ -287,7 +287,7 @@ function SidebarAgentItem({
 
 export function SidebarAgents({ streamlined = false }: { streamlined?: boolean } = {}) {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar-agents");
   if (holdSavedPaint) return null;
   return <SidebarAgentsContent streamlined={streamlined} />;
 }

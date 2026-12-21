@@ -858,7 +858,7 @@ export interface InboxSurfaceProps {
 
 export function Inbox(props: InboxSurfaceProps = {}) {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, useLocation().pathname);
   if (holdSavedPaint) return <PageSkeleton variant="inbox" />;
   return <InboxContent {...props} />;
 }

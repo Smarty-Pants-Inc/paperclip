@@ -83,7 +83,7 @@ export function SidebarRecentTasks({
   liveIssueIds: ReadonlySet<string>;
 }) {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar-recent-tasks");
   if (holdSavedPaint) return null;
   return <SidebarRecentTasksContent companyId={companyId} liveIssueIds={liveIssueIds} />;
 }

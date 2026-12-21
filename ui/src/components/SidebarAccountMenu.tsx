@@ -164,7 +164,7 @@ export function SidebarAccountMenu({
     queryFn: () => authApi.getSession(),
   });
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "account-menu");
 
   const signOutMutation = useSignOut({ onSignedOut: closeNavigationChrome });
 

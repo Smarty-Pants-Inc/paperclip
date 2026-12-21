@@ -108,7 +108,7 @@ export function buildIssuesSearchUrl(currentHref: string, search: string): strin
  */
 export function Issues() {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, useLocation().pathname);
   if (holdSavedPaint) return <div role="status" className="p-6 text-sm text-muted-foreground">Loading tasks…</div>;
   return <IssuesContent />;
 }

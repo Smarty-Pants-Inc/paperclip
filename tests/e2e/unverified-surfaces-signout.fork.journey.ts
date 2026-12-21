@@ -2,7 +2,6 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -122,15 +121,7 @@ async function seedSurfaceFixture(browser: Browser, origin: string, config: stri
   });
   expect(primary.ok(), `set primary agent: ${primary.status()}`).toBe(true);
   const chat = await post(page.request, `${scope}/chats/${agent.id}`, {});
-  const comment = await post(page.request, `issues/${chat.id}/comments`, { body: chatPreview, clientRequestId: randomUUID() });
-  const parsedConfig = JSON.parse(await (await import("node:fs/promises")).readFile(config, "utf8"));
-  const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
-  const db = postgres(parsedConfig.database.connectionString, { max: 1 });
-  try {
-    await db`UPDATE issue_comments SET author_type = 'agent', author_user_id = NULL, author_agent_id = ${agent.id} WHERE id = ${comment.id}`;
-  } finally {
-    await db.end();
-  }
+  await post(page.request, `issues/${chat.id}/comments`, { body: chatPreview, clientRequestId: randomUUID() });
   const task = await post(page.request, `${scope}/issues`, {
     title: taskTitle, description: "Surface fixture", status: "todo", priority: "medium", assigneeUserId: userId,
   });

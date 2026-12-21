@@ -152,7 +152,7 @@ export function useAgentNameFixed(
  */
 export function SidebarPrimaryAgents(props: { companyId: string | null; userId: string | null; agents: readonly Agent[]; unreadAgentIds?: ReadonlySet<string>; open?: boolean; onOpenChange?: (open: boolean) => void }) {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar-primary-agents");
   // Fork: held restored names show the section's own loading rows, so the links below do not jump
   // when the rows arrive.
   if (holdSavedPaint) return <SidebarSection label="Smarties" collapsible={{ open: props.open ?? true, onOpenChange: props.onOpenChange ?? (() => {}) }}>

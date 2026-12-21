@@ -175,7 +175,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const queryClient = useQueryClient();
   // Fork: while restored content is held, only the page links show: no saved agent, chat, task or
   // project name reaches the rows below.
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar");
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const pinnedNavigation = usePinnedNavigation(userId);
   const pinnedTaskIds = useMemo(() => {

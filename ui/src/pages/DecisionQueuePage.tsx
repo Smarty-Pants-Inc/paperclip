@@ -67,7 +67,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popove
  */
 export function DecisionQueuePage() {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "decision-queue");
   if (holdSavedPaint) return <div role="status" className="p-6 text-sm text-muted-foreground">Loading decisions…</div>;
   return <DecisionQueuePageContent />;
 }

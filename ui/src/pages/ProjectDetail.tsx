@@ -284,7 +284,8 @@ const PROJECT_ISSUES_PAGE_LIMIT = 500;
 
 export function ProjectDetail() {
   const queryClient = useQueryClient();
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const { projectId } = useParams<{ projectId: string }>();
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, projectId);
   if (holdSavedPaint) return <div role="status" className="p-6 text-sm text-muted-foreground">Loading project…</div>;
   return <ProjectDetailContent />;
 }

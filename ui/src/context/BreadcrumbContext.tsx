@@ -107,7 +107,6 @@ export function buildDocumentTitle(breadcrumbs: Breadcrumb[], companyName?: stri
 export function BreadcrumbProvider({ children, companyName }: BreadcrumbProviderProps) {
   const client = useContext(QueryClientContext);
   const sessionUnverified = useUnverifiedSession(client);
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(client);
   const sessionHasUser = useCachedSessionHasUser(client);
   const [wasUnverified, setWasUnverified] = useState(false);
   const [breadcrumbs, setBreadcrumbsState] = useState<Breadcrumb[]>([]);
@@ -140,6 +139,8 @@ export function BreadcrumbProvider({ children, companyName }: BreadcrumbProvider
   // instead, keep the crumbs hidden and drop them so the sign-in page title
   // never inherits the previous page's saved text.
   const signedOutAfterRestore = wasUnverified && !sessionHasUser;
+  // The crumbs shown in an outage stay shown on recovery; crumbs set after it wait like any page.
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(client, [companyName ?? "", ...breadcrumbs.map(crumb => crumb.label)].join("\u0000"));
   const hideSavedChrome = holdSavedPaint || signedOutAfterRestore;
   const visibleBreadcrumbs = hideSavedChrome ? EMPTY_BREADCRUMBS : breadcrumbs;
   const visibleCompanyName = hideSavedChrome ? null : companyName;
