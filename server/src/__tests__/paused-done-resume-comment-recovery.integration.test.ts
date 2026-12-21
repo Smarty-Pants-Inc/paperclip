@@ -16,6 +16,7 @@ import {
   issueRecoveryActions,
   issues,
 } from "@paperclipai/db";
+import type { AgentLifecycleState } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -54,7 +55,7 @@ describe.skipIf(!support.supported)("a resumed done task of a paused agent", () 
 
   async function seedAgent(companyId: string, opts: {
     status: string;
-    lifecycleState?: string;
+    lifecycleState?: AgentLifecycleState;
     lifecycleHolds?: string[];
     reportsTo?: string | null;
     name?: string;
