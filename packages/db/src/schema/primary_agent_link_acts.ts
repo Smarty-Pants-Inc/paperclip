@@ -4,7 +4,7 @@ import { companies } from "./companies.js";
 import { primaryAgentLinks } from "./primary_agent_links.js";
 
 export type PrimaryAgentLinkActDirection = "outbound" | "inbound";
-export type PrimaryAgentLinkActRowState = "in_progress" | "settled" | "outcome_unknown";
+export type PrimaryAgentLinkActRowState = "in_progress" | "settled" | "outcome_unknown" | "not_executed";
 
 /**
  * The receipt of one act over a primary agent link, on each server: one row per link, direction and act id. The act's
@@ -37,6 +37,9 @@ export const primaryAgentLinkActs = pgTable("primary_agent_link_acts", {
   localGeneration: integer("local_generation").notNull(),
   peerGeneration: integer("peer_generation"),
   attempts: integer("attempts").notNull().default(0),
+  /** Outbound only: status queries asked since the last unanswered attempt, and when the next one is due. */
+  statusQueries: integer("status_queries").notNull().default(0),
+  nextStatusAt: timestamp("next_status_at", { withTimezone: true }),
   lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
   settledAt: timestamp("settled_at", { withTimezone: true }),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
@@ -47,5 +50,5 @@ export const primaryAgentLinkActs = pgTable("primary_agent_link_acts", {
   companyLinkCreatedIdx: index("primary_agent_link_acts_company_link_created_idx").on(table.companyId, table.linkId, table.createdAt),
   expiresIdx: index("primary_agent_link_acts_expires_idx").on(table.expiresAt),
   directionCheck: check("primary_agent_link_acts_direction_check", sql`${table.direction} in ('outbound', 'inbound')`),
-  stateCheck: check("primary_agent_link_acts_state_check", sql`${table.state} in ('in_progress', 'settled', 'outcome_unknown')`),
+  stateCheck: check("primary_agent_link_acts_state_check", sql`${table.state} in ('in_progress', 'settled', 'outcome_unknown', 'not_executed')`),
 }));

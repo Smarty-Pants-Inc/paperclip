@@ -5,6 +5,16 @@ import { companies } from "./companies.js";
 import { issues } from "./issues.js";
 
 export type PrimaryAgentLinkEndedReason = "membership_ended" | "primary_agent_replaced";
+/** One key of the other company that a half trusts for acts: its id, its public key's thumbprint, and how it came to be trusted. */
+export type PrimaryAgentLinkTrustedKey = {
+  kid: string;
+  /** RFC 7638 SHA-256 thumbprint of the public key: a key id that later names another key is not trusted. */
+  thumbprint: string;
+  via: "make" | "reissue" | "first_pairing" | "succession";
+  /** For a succession: the trusted key whose signed statement named this one. */
+  vouchedBy: string | null;
+  at: string;
+};
 export type PrimaryAgentLinkPeerRefusal = "stopped" | "paused";
 
 /**
@@ -68,12 +78,16 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   assertionRefusalCount: integer("assertion_refusal_count").notNull().default(0),
   threadIssueId: uuid("thread_issue_id").references(() => issues.id, { onDelete: "set null" }),
   /**
-   * The other company's link key ids this half trusts for acts: those read at the make and at a re-issue, and those
-   * a statement signed by a key already trusted introduced. Null until the first trust decision is recorded. Elapsed
-   * time alone never adds a key.
+   * The other company's link keys this half trusts for acts: those read at the make, a remake and a re-issue (or, when
+   * they could not be read, the key of the first statement verified after it), and those a statement signed by a key
+   * already trusted named by thumbprint. Null until the first trust decision is recorded. Elapsed time never adds one.
    */
-  trustedKeyIds: jsonb("trusted_key_ids").$type<string[]>(),
+  trustedKeys: jsonb("trusted_keys").$type<PrimaryAgentLinkTrustedKey[]>(),
   trustRecordedAt: timestamp("trust_recorded_at", { withTimezone: true }),
+  /** Set when an act came signed with a key that has no trusted path: acts wait for an instance admin's re-issue. */
+  actsReissueNeededAt: timestamp("acts_reissue_needed_at", { withTimezone: true }),
+  /** The exchange kinds the other server listed in its last confirming answer to this half's `hello`. */
+  peerKinds: jsonb("peer_kinds").$type<string[]>(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
@@ -123,6 +137,14 @@ export const primaryAgentLinkAuditEvents = pgTable("primary_agent_link_audit_eve
   taskId: uuid("task_id"),
   /** On the receiving server: who the act came from, built only from this half's own stored fields. */
   originLabel: text("origin_label"),
+  /** For an act: the hash of its request, the attempt (`run` or `status`) and when it settled; kept for the audit's life. */
+  requestSha256: text("request_sha256"),
+  attempt: text("attempt"),
+  settledAt: timestamp("settled_at", { withTimezone: true }),
+  /** On the sending server: the person's chat message that started the run that sent the act. */
+  originCommentId: uuid("origin_comment_id"),
+  /** On the receiving server: the name the other server gave itself, at most 80 characters, kept only as its claim. */
+  peerClaimedName: text("peer_claimed_name"),
   /** The two generations the event was decided on: this half's and the other half's. */
   localGeneration: integer("local_generation"),
   peerGeneration: integer("peer_generation"),

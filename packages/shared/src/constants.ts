@@ -434,6 +434,9 @@ export const RESPONSIBILITY_DASHBOARD_ORIGIN_KIND = "responsibility_dashboard";
 export const ONBOARDING_CHAT_ORIGIN_KIND = "onboarding_chat";
 export const ONBOARDING_WELCOME_CHOICE_KEY_PREFIX = "onboarding-welcome-choice:";
 
+/** The private thread of one person's primary agent link half: its origin id is the half's id. */
+export const PRIMARY_AGENT_LINK_ORIGIN_KIND = "primary_agent_link" as const;
+
 export const ISSUE_ORIGIN_KINDS = [
   "manual",
   "routine_execution",

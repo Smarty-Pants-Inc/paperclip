@@ -1,7 +1,7 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { isIP } from "node:net";
 import { and, eq, inArray, isNull, lt, sql } from "drizzle-orm";
-import { primaryAgentLinkSeenStatements, primaryAgentLinkSigningKeys, primaryAgentLinks, type Db } from "@paperclipai/db";
+import { primaryAgentLinkSeenStatements, primaryAgentLinkSigningKeys, primaryAgentLinks, type Db, type PrimaryAgentLinkTrustedKey } from "@paperclipai/db";
 import {
   PRIMARY_AGENT_LINK_ASSERTION_HEADER,
   PRIMARY_AGENT_LINK_ASSERTION_LIFETIME_SECONDS,
@@ -128,12 +128,22 @@ function linkKeys(db: Db) {
   return workloadIdentityService(db, { purpose: "primary_agent_link" });
 }
 
-/** The key ids a company publishes for links that sign now or will next (its active key and a planned next one). */
-async function publishedLinkKeyIds(db: Db, companyId: string): Promise<string[]> {
-  const rows = await db.select({ keyId: primaryAgentLinkSigningKeys.keyId }).from(primaryAgentLinkSigningKeys).where(and(
-    eq(primaryAgentLinkSigningKeys.companyId, companyId), inArray(primaryAgentLinkSigningKeys.status, ["active", "next"]),
-  )).limit(4);
-  return rows.map((row) => row.keyId);
+/** RFC 7638 SHA-256 thumbprint of an EC public key: what a trusted key signs for when it vouches for the next one. */
+export function primaryAgentLinkKeyThumbprint(jwk: { crv?: unknown; kty?: unknown; x?: unknown; y?: unknown }): string | null {
+  if (jwk.kty !== "EC" || jwk.crv !== "P-256" || typeof jwk.x !== "string" || typeof jwk.y !== "string") return null;
+  return createHash("sha256").update(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y })).digest("base64url");
+}
+
+/** The keys a company publishes for links that sign now or will next (its active key and a planned next one). */
+async function publishedLinkKeys(db: Db, companyId: string): Promise<Array<{ kid: string; thumbprint: string }>> {
+  const rows = await db.select({ keyId: primaryAgentLinkSigningKeys.keyId, publicJwk: primaryAgentLinkSigningKeys.publicJwk })
+    .from(primaryAgentLinkSigningKeys).where(and(
+      eq(primaryAgentLinkSigningKeys.companyId, companyId), inArray(primaryAgentLinkSigningKeys.status, ["active", "next"]),
+    )).limit(4);
+  return rows.flatMap((row) => {
+    const thumbprint = primaryAgentLinkKeyThumbprint(row.publicJwk as PublicJwk);
+    return thumbprint ? [{ kid: row.keyId, thumbprint }] : [];
+  });
 }
 
 /**
@@ -152,7 +162,7 @@ export async function signPrimaryAgentLinkAssertion(
     throw new PrimaryAgentLinkTrustError("needs_reissue", "This server's address changed since the link was made.");
   }
   const issuedAt = Math.floor((input.now ?? new Date()).getTime() / 1000);
-  const published = await publishedLinkKeyIds(db, input.link.companyId);
+  const published = await publishedLinkKeys(db, input.link.companyId);
   const claims: PrimaryAgentLinkAssertionClaims = {
     iss: issuer,
     sub: `${PRIMARY_AGENT_LINK_SUBJECT_PREFIX}${input.link.userId}`,
@@ -165,8 +175,8 @@ export async function signPrimaryAgentLinkAssertion(
     nbf: issuedAt,
     exp: issuedAt + PRIMARY_AGENT_LINK_ASSERTION_LIFETIME_SECONDS,
     jti: randomUUID(),
-    // The keys this company publishes now, so a receiver that trusts the signing key also learns a planned next one.
-    ...(published.length > 0 ? { link_kids: published } : {}),
+    // The keys this company publishes now, by thumbprint: the signing key vouches for a planned next one.
+    ...(published.length > 0 ? { link_keys: published } : {}),
   };
   const signed = await linkKeys(db).signCompanyStatement({
     companyId: input.link.companyId,
@@ -314,10 +324,11 @@ function readStatement(db: Db, assertion: string): UnverifiedStatement {
   if (!own || claims.aud !== `${own}${PRIMARY_AGENT_LINK_EXCHANGE_PATH}`) throw invalid("The statement is for another server.");
   if (!claims.sub.startsWith(PRIMARY_AGENT_LINK_SUBJECT_PREFIX)) throw invalid("The statement does not name a person.");
   if (!UUID.test(claims.to_company)) throw new PrimaryAgentLinkTrustError("no_link", "No link matches.");
-  const introduced = (claims as { link_kids?: unknown }).link_kids;
-  if (introduced !== undefined && (!Array.isArray(introduced) || introduced.length > 4
-    || introduced.some((kid) => typeof kid !== "string" || kid.length === 0 || kid.length > 200))) {
-    throw invalid("The statement's published key ids are malformed.");
+  const introduced = (claims as { link_keys?: unknown }).link_keys;
+  if (introduced !== undefined && (!Array.isArray(introduced) || introduced.length > 4 || introduced.some((key) => !key
+    || typeof key.kid !== "string" || key.kid.length === 0 || key.kid.length > 200
+    || typeof key.thumbprint !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(key.thumbprint)))) {
+    throw invalid("The statement's published keys are malformed.");
   }
   return {
     parts: parts as [string, string, string],
@@ -339,7 +350,7 @@ async function findHalf(db: Db, statement: UnverifiedStatement) {
   return link ?? null;
 }
 
-async function verifyStatement(db: Db, statement: UnverifiedStatement, link: PrimaryAgentLinkRow, rawBody: Buffer, now: Date): Promise<string> {
+async function verifyStatement(db: Db, statement: UnverifiedStatement, link: PrimaryAgentLinkRow, rawBody: Buffer, now: Date): Promise<VerifiedKey> {
   const invalid = (message: string) => new PrimaryAgentLinkTrustError("assertion_invalid", message);
   const { claims, parts } = statement;
   if (claims.to_user !== link.userId) throw invalid("The statement is for another person.");
@@ -364,57 +375,101 @@ async function verifyStatement(db: Db, statement: UnverifiedStatement, link: Pri
     throw invalid("The statement is not current.");
   }
   if (claims.body_sha256 !== sha256Hex(rawBody)) throw invalid("The statement does not match the body.");
-  return statement.kid;
+  return { kid: statement.kid, thumbprint: primaryAgentLinkKeyThumbprint(jwk)! };
 }
+
+type VerifiedKey = { kid: string; thumbprint: string };
 
 // ---- The trust decision for acts: which of the other company's link keys this half trusts ----
 
-function trustedKeysOf(link: PrimaryAgentLinkRow): string[] | null {
-  return Array.isArray(link.trustedKeyIds) ? link.trustedKeyIds.filter((kid): kid is string => typeof kid === "string") : null;
+function trustedKeysOf(link: PrimaryAgentLinkRow): PrimaryAgentLinkTrustedKey[] | null {
+  return Array.isArray(link.trustedKeys)
+    ? link.trustedKeys.filter((key) => key && typeof key.kid === "string" && typeof key.thumbprint === "string")
+    : null;
 }
 
-/** Keeps the newest ids, never dropping the one that must stay (the key that signed). */
-function boundedKeys(keys: string[], keep: string | null) {
-  const unique = [...new Set(keys)];
+/** True when this half trusts exactly this key for acts: the same id and the same public key. */
+export function primaryAgentLinkKeyTrusted(link: PrimaryAgentLinkRow, key: { kid: string; thumbprint: string }) {
+  return trustedKeysOf(link)?.some((trusted) => trusted.kid === key.kid && trusted.thumbprint === key.thumbprint) ?? false;
+}
+
+/** Keeps the newest keys, never dropping the one that must stay (the key that signed). */
+function boundedKeys(keys: PrimaryAgentLinkTrustedKey[], keep: string | null) {
+  const unique: PrimaryAgentLinkTrustedKey[] = [];
+  for (const key of keys) if (!unique.some((other) => other.kid === key.kid)) unique.push(key);
   while (unique.length > PRIMARY_AGENT_LINK_TRUSTED_KEYS_PER_HALF) {
-    const index = unique.findIndex((kid) => kid !== keep);
-    unique.splice(index, 1);
+    unique.splice(unique.findIndex((key) => key.kid !== keep), 1);
   }
   return unique;
 }
 
 /**
  * Records the trust decision on a half that has none yet (after its make, remake or re-issue): the other company's
- * published link key ids read now, from the address on the half. Nothing is recorded when none can be read; the
- * first `hello`, `stop` or message the half then verifies records the key that signed it. Elapsed time adds nothing.
+ * published link keys read now, from the address on the half, each by id and thumbprint. Nothing is recorded when
+ * none can be read; then the first `hello`, `stop` or message the half verifies records the key that signed it (the
+ * first pairing). An act never records trust, and elapsed time adds nothing.
  */
-export async function recordPrimaryAgentLinkTrustAtBind(db: Db, link: PrimaryAgentLinkRow) {
+export async function recordPrimaryAgentLinkTrustAtBind(db: Db, link: PrimaryAgentLinkRow, via: "make" | "reissue") {
   const keys = await fetchKeySet(db, link.peerServer, link.peerCompanyId);
-  const kids = (keys ?? []).map((key) => key.kid).filter((kid): kid is string => typeof kid === "string" && kid.length > 0 && kid.length <= 200);
-  if (kids.length === 0) return;
-  await db.update(primaryAgentLinks).set({ trustedKeyIds: boundedKeys(kids, null), trustRecordedAt: new Date(), updatedAt: new Date() })
-    .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id), isNull(primaryAgentLinks.trustedKeyIds)));
+  const at = new Date().toISOString();
+  const trusted = (keys ?? []).flatMap((key): PrimaryAgentLinkTrustedKey[] => {
+    const thumbprint = primaryAgentLinkKeyThumbprint(key);
+    return typeof key.kid === "string" && key.kid.length > 0 && key.kid.length <= 200 && thumbprint
+      ? [{ kid: key.kid, thumbprint, via, vouchedBy: null, at }] : [];
+  });
+  if (trusted.length === 0) return;
+  await db.update(primaryAgentLinks).set({ trustedKeys: boundedKeys(trusted, null), trustRecordedAt: new Date(), updatedAt: new Date() })
+    .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id), isNull(primaryAgentLinks.trustedKeys)));
 }
 
 /**
- * After a statement verified: with no trust decision yet (and not for an act), the signing key and the ids the
- * statement lists are recorded; when the signing key is already trusted, ids it lists that are new are added (a
- * planned rotation's next key). A key that is not trusted introduces nothing. Writes only when something changes.
+ * After a statement of another kind than `act` verified: with no trust decision yet, the key that signed it is
+ * recorded (the first pairing), with the keys it vouches for; when the signing key is already trusted for acts (by
+ * id and public key), the keys it lists and vouches for by thumbprint are added (a planned rotation's next key). A
+ * key that is not trusted vouches for nothing, and a known id is never rebound to another key. Writes only on change.
  */
-async function noteVerifiedKey(db: Db, link: PrimaryAgentLinkRow, kind: PrimaryAgentLinkExchangeKind, kid: string, listed: string[]) {
+async function noteVerifiedKey(db: Db, link: PrimaryAgentLinkRow, signer: VerifiedKey, listed: Array<{ kid: string; thumbprint: string }>) {
   const trusted = trustedKeysOf(link);
-  let next: string[] | null = null;
+  const at = new Date().toISOString();
+  const vouched = (base: PrimaryAgentLinkTrustedKey[]) => listed
+    .filter((key) => !base.some((known) => known.kid === key.kid))
+    .map((key): PrimaryAgentLinkTrustedKey => ({ kid: key.kid, thumbprint: key.thumbprint, via: "succession", vouchedBy: signer.kid, at }));
+  let next: PrimaryAgentLinkTrustedKey[] | null = null;
   if (trusted === null) {
-    if (kind === "act") return;
-    next = boundedKeys([kid, ...listed], kid);
-  } else if (trusted.includes(kid) && listed.some((id) => !trusted.includes(id))) {
-    next = boundedKeys([...trusted, ...listed], kid);
+    const first: PrimaryAgentLinkTrustedKey[] = [{ ...signer, via: "first_pairing", vouchedBy: null, at }];
+    next = boundedKeys([...first, ...vouched(first)], signer.kid);
+  } else if (primaryAgentLinkKeyTrusted(link, signer)) {
+    const added = vouched(trusted);
+    if (added.length > 0) next = boundedKeys([...trusted, ...added], signer.kid);
   }
   if (!next) return;
-  const unchanged = trusted === null ? isNull(primaryAgentLinks.trustedKeyIds)
-    : sql`${primaryAgentLinks.trustedKeyIds} = ${JSON.stringify(trusted)}::jsonb`;
-  await db.update(primaryAgentLinks).set({ trustedKeyIds: next, trustRecordedAt: new Date(), updatedAt: new Date() })
+  const unchanged = trusted === null ? isNull(primaryAgentLinks.trustedKeys)
+    : sql`${primaryAgentLinks.trustedKeys} = ${JSON.stringify(trusted)}::jsonb`;
+  await db.update(primaryAgentLinks).set({ trustedKeys: next, trustRecordedAt: new Date(), updatedAt: new Date() })
     .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id), unchanged));
+}
+
+/**
+ * An act signed with a key that has no trusted path for this half: acts on the half wait for an instance admin's
+ * re-issue (messages are not affected). Marked once, with one audit row; nothing else changes.
+ */
+async function markActsReissueNeeded(db: Db, link: PrimaryAgentLinkRow, kid: string) {
+  if (link.actsReissueNeededAt) return;
+  const [marked] = await db.update(primaryAgentLinks).set({ actsReissueNeededAt: new Date(), updatedAt: new Date() })
+    .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id), isNull(primaryAgentLinks.actsReissueNeededAt)))
+    .returning({ id: primaryAgentLinks.id });
+  if (marked && actsReissueHook) await actsReissueHook(db, link, kid);
+}
+
+let actsReissueHook: ((db: Db, link: PrimaryAgentLinkRow, kid: string) => Promise<void>) | null = null;
+/** The links layer writes the audit row for a half whose acts now wait for a re-issue. */
+export function setPrimaryAgentLinkActsReissueHook(hook: (db: Db, link: PrimaryAgentLinkRow, kid: string) => Promise<void>) {
+  actsReissueHook = hook;
+}
+
+/** The kinds this server accepts on the exchange, listed in its answer to a `hello`. */
+export function primaryAgentLinkExchangeKinds(): string[] {
+  return [...exchangeHandlers.keys()].sort();
 }
 
 /**
@@ -586,22 +641,15 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
   if (!link) return unauthenticated(refusal(404, "no_link", "No link matches."));
   const gate = contactGate ? await contactGate(db, link) : null;
   if (gate) return unauthenticated(refusal(409, gate, gate === "stopped" ? "This link is stopped." : "This link is paused."));
-  let kid: string;
+  let signer: VerifiedKey;
   try {
-    kid = await verifyStatement(db, statement, link, rawBody, new Date());
+    signer = await verifyStatement(db, statement, link, rawBody, new Date());
   } catch (error) {
     if (error instanceof PrimaryAgentLinkTrustError) {
       return unauthenticated(refusal(401, "assertion_invalid", "The signed statement was refused."));
     }
     throw error;
   }
-  // An act verifies only with a key in this half's trust decision; every other kind is checked against the address.
-  const trusted = trustedKeysOf(link);
-  if (statement.claims.kind === "act" && !(trusted?.includes(kid))) {
-    return { answer: refusal(401, PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.keyNotTrusted,
-      "This link holds no trust decision for the key that signed the statement; an instance admin here re-issues the link."), authenticated: true };
-  }
-  await noteVerifiedKey(db, link, statement.claims.kind, kid, statement.claims.link_kids ?? []);
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawBody.toString("utf8"));
@@ -620,7 +668,9 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
     const answer = await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
       const rejected = await acceptStatementOnce(tx, verified.link, verified.claims, verified.envelope);
-      return rejected ?? handler({ db: tx, ...verified });
+      if (rejected) return rejected;
+      await noteVerifiedKey(tx, link, signer, statement.claims.link_keys ?? []);
+      return handler({ db: tx, ...verified });
     });
     return { answer, authenticated: true };
   }
@@ -629,7 +679,16 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
     const rejected = await db.transaction(async (rawTx) =>
       acceptStatementOnce(rawTx as unknown as Db, verified.link, verified.claims, verified.envelope));
     if (rejected) return { answer: rejected, authenticated: true };
+    // An act verifies only with a key this half trusts for acts, by id and public key; every other kind is checked
+    // against the address alone. With no trusted path the half's acts wait for an instance admin's re-issue.
+    const trustedNow = primaryAgentLinkKeyTrusted(link, signer);
+    if (link.actsReissueNeededAt || !trustedNow) {
+      if (trustedKeysOf(link) !== null) await markActsReissueNeeded(db, link, signer.kid);
+      return { answer: refusal(401, PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.actsNeedReissue,
+        "Acts on this link need an instance admin here to re-issue it."), authenticated: true };
+    }
   }
+  await noteVerifiedKey(db, link, signer, statement.claims.link_keys ?? []);
   return { answer: await handler({ db, ...verified }), authenticated: true };
 }
 

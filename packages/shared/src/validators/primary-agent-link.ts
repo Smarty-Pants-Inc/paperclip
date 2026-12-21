@@ -5,6 +5,7 @@ import {
   PRIMARY_AGENT_LINK_PEER_REFUSALS,
 } from "../types/primary-agent-link.js";
 import { primaryAgentLinkActArgumentsSchema } from "./primary-agent-link-act.js";
+import { PRIMARY_AGENT_LINK_ACT_CLAIMED_NAME_MAX_CHARS } from "../types/primary-agent-link-act.js";
 
 const peerServerSchema = z.string().trim().min(1).max(2048);
 
@@ -55,9 +56,13 @@ export const primaryAgentLinkExchangeEnvelopeSchema = z.object({
   inReplyToMessageId: z.string().uuid().optional().nullable(),
   body: z.string().max(PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS).optional(),
   refusal: z.enum(PRIMARY_AGENT_LINK_PEER_REFUSALS).optional(),
-  // An act: its id on both servers, the operation it names, and the operation's arguments (checked by the receiver).
+  // An act: its id on both servers, its request's hash and attempt, and for a run the operation and its arguments
+  // (checked by the receiver against its own list), with the name the sender gives itself, kept only as its claim.
   actId: z.string().uuid().optional(),
+  requestSha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  attempt: z.enum(["run", "status"]).optional(),
   operation: z.string().min(1).max(64).optional(),
   arguments: primaryAgentLinkActArgumentsSchema.optional(),
+  senderName: z.string().max(PRIMARY_AGENT_LINK_ACT_CLAIMED_NAME_MAX_CHARS).optional(),
 }).strict();
 export type PrimaryAgentLinkExchangeEnvelopeInput = z.infer<typeof primaryAgentLinkExchangeEnvelopeSchema>;

@@ -19,15 +19,15 @@ export type SendPrimaryAgentLinkAct = z.infer<typeof sendPrimaryAgentLinkActSche
 const agentIdArgument = z.string().uuid().optional();
 
 /**
- * The arguments each listed operation takes, and nothing else. A model change names the model and the configuration
- * revision it was decided on; it never names a harness, a provider, an AI connection or any other setting.
+ * The arguments each listed operation takes, and nothing else: the registry's request forms. A model change names the
+ * model and the configuration revision it was decided on; it never names a harness, a provider, an AI connection or
+ * any other setting.
  */
 export const primaryAgentLinkActOperationArgumentSchemas = {
-  "agent.read": z.object({ agentId: agentIdArgument }).strict(),
+  "agent.model.read": z.object({ agentId: agentIdArgument }).strict(),
   "agent.model.update": z.object({
     agentId: agentIdArgument,
     model: z.string().trim().min(1).max(200),
     expectedConfigurationRevision: z.string().regex(/^[0-9a-f]{64}$/),
   }).strict(),
-  "agent.last_run.read": z.object({ agentId: agentIdArgument }).strict(),
 } as const satisfies Record<PrimaryAgentLinkActOperation, z.ZodType>;

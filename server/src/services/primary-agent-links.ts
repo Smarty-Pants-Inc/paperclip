@@ -27,14 +27,17 @@ import { logger } from "../middleware/logger.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { setPrimaryAgentLinkSettingsAfterCommitHook, setPrimaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
+import { setPrimaryAgentLinkKeyPublishedHook } from "./workload-identity.js";
 import {
   PrimaryAgentLinkTrustError,
   evictPrimaryAgentLinkKeySetCache,
   primaryAgentLinkIssuer,
   primaryAgentLinkOrigin,
   primaryAgentLinkOwnOrigin,
+  primaryAgentLinkExchangeKinds,
   recordPrimaryAgentLinkTrustAtBind,
   registerPrimaryAgentLinkExchangeKind,
+  setPrimaryAgentLinkActsReissueHook,
   sendPrimaryAgentLinkEnvelope,
   setPrimaryAgentLinkContactGate,
   type PrimaryAgentLinkExchangeAnswer,
@@ -99,6 +102,11 @@ export type PrimaryAgentLinkAuditInput = {
   runId?: string | null;
   taskId?: string | null;
   originLabel?: string | null;
+  requestSha256?: string | null;
+  attempt?: string | null;
+  settledAt?: Date | null;
+  originCommentId?: string | null;
+  peerClaimedName?: string | null;
 } & PrimaryAgentLinkActor;
 
 /**
@@ -130,6 +138,11 @@ export async function recordPrimaryAgentLinkAudit(tx: Db, row: PrimaryAgentLinkA
     runId: row.runId ?? null,
     taskId: row.taskId ?? null,
     originLabel: row.originLabel ?? null,
+    requestSha256: row.requestSha256 ?? null,
+    attempt: row.attempt ?? null,
+    settledAt: row.settledAt ?? null,
+    originCommentId: row.originCommentId ?? null,
+    peerClaimedName: row.peerClaimedName ?? null,
     actorType: row.actorType,
     actorId: row.actorId,
   });
@@ -367,6 +380,8 @@ function adminView(evaluation: PrimaryAgentLinkEvaluation): PrimaryAgentLink {
     pairConfirmed: evaluation.pairConfirmed,
     reissueNeeded: link.reissueNeededAt !== null,
     reissueReason: link.reissueReason,
+    actsNeedReissue: link.actsReissueNeededAt !== null,
+    trustedKeys: link.trustedKeys ? link.trustedKeys.map((key) => ({ kid: key.kid, via: key.via, at: key.at })) : null,
     threadIssueId: link.threadIssueId,
     madeBy: link.madeByUserId,
     madeAt: link.madeAt.toISOString(),
@@ -386,6 +401,7 @@ function personView(evaluation: PrimaryAgentLinkEvaluation): PrimaryAgentLinkFor
     peerRefusal: link.peerRefusal ?? null,
     canRestart: link.personStoppedAt !== null,
     canStop: link.personStoppedAt === null,
+    actsNeedReissue: link.actsReissueNeededAt !== null,
     threadIssueId: link.threadIssueId,
     peerConfirmedAt: iso(link.peerConfirmedAt),
     lastConfirmedAt: iso(link.lastConfirmedAt),
@@ -418,6 +434,11 @@ function auditView(row: typeof primaryAgentLinkAuditEvents.$inferSelect): Primar
     runId: row.runId,
     taskId: row.taskId,
     originLabel: row.originLabel,
+    requestSha256: row.requestSha256,
+    attempt: row.attempt,
+    settledAt: iso(row.settledAt),
+    originCommentId: row.originCommentId,
+    peerClaimedName: row.peerClaimedName,
     actorType: row.actorType,
     actorId: row.actorId,
     createdAt: row.createdAt.toISOString(),
@@ -553,6 +574,10 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
   const peerGeneration = typeof answer.json.generation === "number" && Number.isInteger(answer.json.generation)
     ? answer.json.generation as number : null;
   if (answer.status === 200 && peerGeneration !== null) {
+    // The kinds the other server takes: a sender acts only where the last confirming answer listed `act`.
+    const kinds = Array.isArray(answer.json.kinds)
+      ? (answer.json.kinds as unknown[]).filter((kind): kind is string => typeof kind === "string" && /^[a-z_]{1,32}$/.test(kind)).slice(0, 16)
+      : [];
     await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
       const [row] = await tx.select().from(primaryAgentLinks).where(halfIn(link.companyId, link.id)).for("update");
@@ -564,13 +589,17 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
         && !(row.peerGeneration !== null && peerGeneration < row.peerGeneration)
         // Already confirmed at these generations: nothing to store (the other server cannot grow anything).
         && !(row.peerGeneration === peerGeneration && row.confirmedGeneration === sentGeneration && row.peerRefusal === null);
+      const kindsChanged = JSON.stringify(row.peerKinds ?? []) !== JSON.stringify(kinds);
       if (!confirms) {
-        if (reset) await tx.update(primaryAgentLinks).set({ ...reset, updatedAt: now }).where(halfIn(row.companyId, row.id));
+        if (reset || (kindsChanged && row.stopGeneration === sentGeneration)) {
+          await tx.update(primaryAgentLinks).set({ ...reset, ...(kindsChanged ? { peerKinds: kinds } : {}), updatedAt: now })
+            .where(halfIn(row.companyId, row.id));
+        }
         return;
       }
       // A confirmation is state on the half (a count and the last time), not an audit row.
       await tx.update(primaryAgentLinks).set({
-        peerGeneration, confirmedGeneration: sentGeneration, peerConfirmedAt: row.peerConfirmedAt ?? now,
+        peerGeneration, confirmedGeneration: sentGeneration, peerConfirmedAt: row.peerConfirmedAt ?? now, peerKinds: kinds,
         peerRefusal: null, peerRefusalAt: null, updatedAt: now, assertionRefusalCount: 0,
         confirmCount: sql`${primaryAgentLinks.confirmCount} + 1`, lastConfirmedAt: now,
       }).where(halfIn(row.companyId, row.id));
@@ -718,13 +747,43 @@ export async function announcePrimaryAgentLinksAfterSwitch(db: Db, companyId: st
  * from the address on the half. Best effort: when they cannot be read, the half's next verified `hello`, `stop` or
  * message records the key that signed it, and an act is refused until then.
  */
-async function recordTrustAtBind(db: Db, companyId: string, linkId: string) {
+async function recordTrustAtBind(db: Db, companyId: string, linkId: string, via: "make" | "reissue") {
   const [row] = await db.select().from(primaryAgentLinks).where(halfIn(companyId, linkId));
-  if (!row || row.trustedKeyIds !== null) return;
-  await recordPrimaryAgentLinkTrustAtBind(db, row).catch((error) => {
+  if (!row || row.trustedKeys !== null) return;
+  await recordPrimaryAgentLinkTrustAtBind(db, row, via).catch((error) => {
     logger.warn({ linkId, err: error instanceof Error ? error.name : "Error" }, "primary agent link trust not recorded at bind");
   });
 }
+
+/**
+ * After a planned rotation publishes a company's next link key: every usable half of the company says `hello` once,
+ * confirmed or not, in batches of ten. Each statement is signed with the active key and lists the next one, so the
+ * other half adds it to the keys it trusts for acts before the next key signs, even on a link that is otherwise quiet.
+ */
+export async function announcePrimaryAgentLinkKeyRotation(db: Db, companyId: string) {
+  let afterId: string | null = null;
+  for (;;) {
+    const rows: Array<{ id: string }> = await db.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(and(
+      eq(primaryAgentLinks.companyId, companyId), afterId ? gt(primaryAgentLinks.id, afterId) : undefined,
+      isNull(primaryAgentLinks.endedReason), isNull(primaryAgentLinks.personStoppedAt),
+      isNull(primaryAgentLinks.adminStoppedAt), isNull(primaryAgentLinks.reissueNeededAt),
+    )).orderBy(primaryAgentLinks.id).limit(PRIMARY_AGENT_LINK_HELLO_BATCH);
+    await Promise.allSettled(rows.map((row) => announcePrimaryAgentLinkState(db, companyId, row.id)));
+    if (rows.length < PRIMARY_AGENT_LINK_HELLO_BATCH) return;
+    afterId = rows[rows.length - 1]!.id;
+  }
+}
+
+setPrimaryAgentLinkKeyPublishedHook(announcePrimaryAgentLinkKeyRotation);
+
+// An act came signed with a key that has no trusted path: one audit row, naming the key id only.
+setPrimaryAgentLinkActsReissueHook(async (db, link, kid) => {
+  await recordPrimaryAgentLinkAudit(db, {
+    companyId: link.companyId, linkId: link.id, event: "acts_reissue_needed", userId: link.userId,
+    primaryAgentId: link.primaryAgentId, reason: `untrusted_key:${kid.slice(0, 120)}`, localGeneration: link.stopGeneration,
+    ...SYSTEM_ACTOR,
+  });
+});
 
 /** One notice for the committed stop, never for a later restart or a new binding. No automatic retry. */
 async function sendStopNotice(db: Db, stopped: PrimaryAgentLinkRow) {
@@ -767,7 +826,7 @@ registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => 
   }
   // Already confirmed at these generations: answer the same, but store nothing and write no audit row.
   if (row.peerGeneration === envelope.generation && row.confirmedGeneration === row.stopGeneration && row.peerRefusal === null) {
-    return { status: 200, json: { ok: true, state: stateOf(row, []), generation: row.stopGeneration } };
+    return { status: 200, json: { ok: true, state: stateOf(row, []), generation: row.stopGeneration, kinds: primaryAgentLinkExchangeKinds() } };
   }
   // A confirmation is state on the half (a count and the last time), not an audit row.
   const [updated] = await tx.update(primaryAgentLinks).set({
@@ -775,7 +834,7 @@ registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => 
     peerConfirmedAt: row.peerConfirmedAt ?? now, peerRefusal: null, peerRefusalAt: null, updatedAt: now,
     confirmCount: sql`${primaryAgentLinks.confirmCount} + 1`, lastConfirmedAt: now,
   }).where(halfIn(row.companyId, row.id)).returning();
-  return { status: 200, json: { ok: true, state: stateOf(updated ?? row, []), generation: row.stopGeneration } };
+  return { status: 200, json: { ok: true, state: stateOf(updated ?? row, []), generation: row.stopGeneration, kinds: primaryAgentLinkExchangeKinds() } };
 }));
 
 registerPrimaryAgentLinkExchangeKind("stop", async ({ db, link, envelope }) => db.transaction(async (rawTx) => {
@@ -906,7 +965,7 @@ export function primaryAgentLinkService(db: Db) {
           const [remade] = await tx.update(primaryAgentLinks).set({
             endedAt: null, endedReason: null, primaryAgentId: current, checkedAt, localIssuer: issuer,
             peerCompanyLabel: label ?? row.peerCompanyLabel, madeByUserId: madeBy, madeAt: now, peerRefusal: null, peerRefusalAt: null,
-            trustedKeyIds: null, trustRecordedAt: null, updatedAt: now,
+            trustedKeys: null, trustRecordedAt: null, actsReissueNeededAt: null, updatedAt: now,
           }).where(halfIn(row.companyId, row.id)).returning();
           await advanceGenerations(tx, row.companyId, [row.id], "link_remade", { clearConfirmation: true });
           await recordPrimaryAgentLinkAudit(tx, {
@@ -940,7 +999,7 @@ export function primaryAgentLinkService(db: Db) {
       const result = outcome as { linkId: string; created: boolean; remade: boolean; publications: ActivityPublication[] };
       publishAll(result.publications);
       if (result.created || result.remade) {
-        await recordTrustAtBind(db, companyId, result.linkId);
+        await recordTrustAtBind(db, companyId, result.linkId, "make");
         await announcePrimaryAgentLinkState(db, companyId, result.linkId);
       }
       const link = await view(companyId, result.linkId);
@@ -1077,7 +1136,7 @@ export function primaryAgentLinkService(db: Db) {
         const now = new Date();
         const [updated] = await tx.update(primaryAgentLinks).set({
           reissueNeededAt: null, reissueReason: null, assertionRefusalCount: 0, localIssuer: primaryAgentLinkIssuer(own, companyId),
-          peerRefusal: null, peerRefusalAt: null, trustedKeyIds: null, trustRecordedAt: null,
+          peerRefusal: null, peerRefusalAt: null, trustedKeys: null, trustRecordedAt: null, actsReissueNeededAt: null,
           ...(moving ? { peerServer: peerServer!, checkedAt: checkedAt! } : {}), updatedAt: now,
         }).where(halfIn(row.companyId, row.id)).returning();
         await advanceGenerations(tx, row.companyId, [row.id], moving ? "peer_moved" : "link_reissued", { clearConfirmation: true });
@@ -1092,7 +1151,7 @@ export function primaryAgentLinkService(db: Db) {
       const done = outcome as { publication: ActivityPublication; previousPeerServer: string; peerCompanyId: string };
       publishAll([done.publication]);
       evictPrimaryAgentLinkKeySetCache({ peerServer: done.previousPeerServer, peerCompanyId: done.peerCompanyId });
-      await recordTrustAtBind(db, companyId, linkId);
+      await recordTrustAtBind(db, companyId, linkId, "reissue");
       await announcePrimaryAgentLinkState(db, companyId, linkId);
       return (await view(companyId, linkId))!;
     },

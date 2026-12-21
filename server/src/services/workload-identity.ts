@@ -102,6 +102,12 @@ function base64Url(value: Buffer | string): string {
 
 export type CompanySigningKeyPurpose = "workload_identity" | "primary_agent_link";
 
+/** Called after a planned rotation of a company's link keys publishes its next key (set by the links layer). */
+let linkKeyPublishedHook: ((db: Db, companyId: string) => Promise<void>) | null = null;
+export function setPrimaryAgentLinkKeyPublishedHook(hook: (db: Db, companyId: string) => Promise<void>) {
+  linkKeyPublishedHook = hook;
+}
+
 export function workloadIdentityService(db: Db, options: { now?: () => Date; purpose?: CompanySigningKeyPurpose } = {}) {
   const now = options.now ?? (() => new Date());
   const purpose = options.purpose ?? "workload_identity";
@@ -215,6 +221,11 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date; pur
     });
     if (publication) publishActivity(publication);
     if (step !== "begin") signingKeyCache.delete(cacheKey(companyId));
+    // A new link key was published: the company's links say hello at once, signed with the key their other halves
+    // already trust and listing the new one, so even a quiet link learns it before it signs.
+    if (purpose === "primary_agent_link" && step === "begin" && result.created !== false && linkKeyPublishedHook) {
+      void linkKeyPublishedHook(db, companyId).catch(() => undefined);
+    }
     return result;
   }
 

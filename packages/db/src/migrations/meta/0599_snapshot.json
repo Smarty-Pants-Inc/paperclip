@@ -1,5 +1,5 @@
 {
-  "id": "b5ac200c-6429-4542-9362-c8a65562b405",
+  "id": "89ac24a4-b43c-46f9-b287-e3811ede28e2",
   "prevId": "9021a6ac-9ada-4496-bad4-59fe42dad132",
   "version": "7",
   "dialect": "postgresql",
@@ -60271,6 +60271,19 @@
           "notNull": true,
           "default": 0
         },
+        "status_queries": {
+          "name": "status_queries",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "next_status_at": {
+          "name": "next_status_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "last_attempt_at": {
           "name": "last_attempt_at",
           "type": "timestamp with time zone",
@@ -60413,7 +60426,7 @@
         },
         "primary_agent_link_acts_state_check": {
           "name": "primary_agent_link_acts_state_check",
-          "value": "\"primary_agent_link_acts\".\"state\" in ('in_progress', 'settled', 'outcome_unknown')"
+          "value": "\"primary_agent_link_acts\".\"state\" in ('in_progress', 'settled', 'outcome_unknown', 'not_executed')"
         }
       },
       "isRLSEnabled": false
@@ -60545,6 +60558,36 @@
         },
         "origin_label": {
           "name": "origin_label",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "request_sha256": {
+          "name": "request_sha256",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "attempt": {
+          "name": "attempt",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "settled_at": {
+          "name": "settled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "origin_comment_id": {
+          "name": "origin_comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "peer_claimed_name": {
+          "name": "peer_claimed_name",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -61179,8 +61222,8 @@
           "primaryKey": false,
           "notNull": false
         },
-        "trusted_key_ids": {
-          "name": "trusted_key_ids",
+        "trusted_keys": {
+          "name": "trusted_keys",
           "type": "jsonb",
           "primaryKey": false,
           "notNull": false
@@ -61188,6 +61231,18 @@
         "trust_recorded_at": {
           "name": "trust_recorded_at",
           "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "acts_reissue_needed_at": {
+          "name": "acts_reissue_needed_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "peer_kinds": {
+          "name": "peer_kinds",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },

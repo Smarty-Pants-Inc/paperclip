@@ -75,6 +75,7 @@ export const PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES = [
   "message_received",
   "act_sent",
   "act_received",
+  "acts_reissue_needed",
 ] as const;
 export type PrimaryAgentLinkAuditEventType = (typeof PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES)[number];
 
@@ -223,6 +224,10 @@ export interface PrimaryAgentLink {
   pairConfirmed: boolean;
   reissueNeeded: boolean;
   reissueReason: string | null;
+  /** An act came signed with a key that has no trusted path: acts wait for a re-issue. Messages are not affected. */
+  actsNeedReissue: boolean;
+  /** The other company's keys this half trusts for acts, by id and how each came to be trusted. */
+  trustedKeys: Array<{ kid: string; via: string; at: string }> | null;
   threadIssueId: string | null;
   madeBy: string | null;
   madeAt: string;
@@ -256,6 +261,8 @@ export interface PrimaryAgentLinkForPerson {
   /** True only when the person's own Stop is set: they restart only what they stopped. */
   canRestart: boolean;
   canStop: boolean;
+  /** Acts on this link wait for an instance admin's re-issue; messages are not affected. */
+  actsNeedReissue: boolean;
   threadIssueId: string | null;
   peerConfirmedAt: string | null;
   /** When both halves last confirmed their generations. */
@@ -307,6 +314,14 @@ export interface PrimaryAgentLinkAuditEvent {
   taskId: string | null;
   /** On the receiving server: who the act came from, built from this half's own stored fields only. */
   originLabel: string | null;
+  /** For an act: the hash of its request, the attempt and when it settled; kept for the audit's life. */
+  requestSha256: string | null;
+  attempt: string | null;
+  settledAt: string | null;
+  /** On the sending server: the person's chat message that started the run that sent the act. */
+  originCommentId: string | null;
+  /** On the receiving server: the name the other server gave itself, kept only as its claim. */
+  peerClaimedName: string | null;
   actorType: "user" | "agent" | "system";
   actorId: string;
   createdAt: string;
@@ -328,10 +343,16 @@ export interface PrimaryAgentLinkExchangeEnvelope {
   body?: string;
   /** For `stop`: the coarse reason the sender's half refuses now. */
   refusal?: PrimaryAgentLinkPeerRefusal;
-  /** For `act`: the act's id on both servers, the operation it names and the operation's arguments. */
+  /**
+   * For `act`: the act's id on both servers, the hash of its request, the attempt (`run` or `status`), and for
+   * `run` the operation and its arguments; optionally the name the sender gives itself (kept only as its claim).
+   */
   actId?: string;
+  requestSha256?: string;
+  attempt?: "run" | "status";
   operation?: string;
   arguments?: Record<string, string | number | boolean | null>;
+  senderName?: string;
 }
 
 /** The claims of a signed link statement. */
@@ -348,8 +369,9 @@ export interface PrimaryAgentLinkAssertionClaims {
   exp: number;
   jti: string;
   /**
-   * The key ids the sending company publishes for links now (its active key and a planned next one). A receiver
-   * that verified the statement with a key it already trusts adds them to the keys it trusts for acts.
+   * The keys the sending company publishes for links now (its active key and a planned next one), each by id and
+   * public-key thumbprint, signed by the key that signs this statement. A receiver that verified the statement with a
+   * key it already trusts for acts trusts these too: each next key is vouched for by the key before it.
    */
-  link_kids?: string[];
+  link_keys?: Array<{ kid: string; thumbprint: string }>;
 }

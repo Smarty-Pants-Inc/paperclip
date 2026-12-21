@@ -17,13 +17,15 @@ CREATE TABLE "primary_agent_link_acts" (
 	"local_generation" integer NOT NULL,
 	"peer_generation" integer,
 	"attempts" integer DEFAULT 0 NOT NULL,
+	"status_queries" integer DEFAULT 0 NOT NULL,
+	"next_status_at" timestamp with time zone,
 	"last_attempt_at" timestamp with time zone,
 	"settled_at" timestamp with time zone,
 	"expires_at" timestamp with time zone NOT NULL,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "primary_agent_link_acts_direction_check" CHECK ("primary_agent_link_acts"."direction" in ('outbound', 'inbound')),
-	CONSTRAINT "primary_agent_link_acts_state_check" CHECK ("primary_agent_link_acts"."state" in ('in_progress', 'settled', 'outcome_unknown'))
+	CONSTRAINT "primary_agent_link_acts_state_check" CHECK ("primary_agent_link_acts"."state" in ('in_progress', 'settled', 'outcome_unknown', 'not_executed'))
 );
 --> statement-breakpoint
 ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "act_id" uuid;--> statement-breakpoint
@@ -33,9 +35,16 @@ ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "size_bytes" integer;--
 ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "run_id" uuid;--> statement-breakpoint
 ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "task_id" uuid;--> statement-breakpoint
 ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "origin_label" text;--> statement-breakpoint
+ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "request_sha256" text;--> statement-breakpoint
+ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "attempt" text;--> statement-breakpoint
+ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "settled_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "origin_comment_id" uuid;--> statement-breakpoint
+ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "peer_claimed_name" text;--> statement-breakpoint
 ALTER TABLE "primary_agent_link_seen_statements" ADD COLUMN "kind" text;--> statement-breakpoint
-ALTER TABLE "primary_agent_links" ADD COLUMN "trusted_key_ids" jsonb;--> statement-breakpoint
+ALTER TABLE "primary_agent_links" ADD COLUMN "trusted_keys" jsonb;--> statement-breakpoint
 ALTER TABLE "primary_agent_links" ADD COLUMN "trust_recorded_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "primary_agent_links" ADD COLUMN "acts_reissue_needed_at" timestamp with time zone;--> statement-breakpoint
+ALTER TABLE "primary_agent_links" ADD COLUMN "peer_kinds" jsonb;--> statement-breakpoint
 ALTER TABLE "primary_agent_link_acts" ADD CONSTRAINT "primary_agent_link_acts_company_id_companies_id_fk" FOREIGN KEY ("company_id") REFERENCES "public"."companies"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "primary_agent_link_acts" ADD CONSTRAINT "primary_agent_link_acts_link_id_primary_agent_links_id_fk" FOREIGN KEY ("link_id") REFERENCES "public"."primary_agent_links"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 CREATE UNIQUE INDEX "primary_agent_link_acts_identity_uq" ON "primary_agent_link_acts" USING btree ("link_id","direction","act_id");--> statement-breakpoint

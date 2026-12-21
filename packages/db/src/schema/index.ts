@@ -294,6 +294,7 @@ export {
   type PrimaryAgentLinkSigningKeyStatus,
   type PrimaryAgentLinkEndedReason,
   type PrimaryAgentLinkPeerRefusal,
+  type PrimaryAgentLinkTrustedKey,
 } from "./primary_agent_links.js";
 export {
   primaryAgentLinkActs,
