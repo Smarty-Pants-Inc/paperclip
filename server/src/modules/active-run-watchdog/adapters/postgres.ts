@@ -18,6 +18,7 @@ import {
   heartbeatRuns,
   environmentLeases,
   issues,
+  nativeRunFinalizations,
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject } from "../../../adapters/utils.js";
@@ -43,6 +44,7 @@ import type {
   FoldSourceResolvedRunInput,
   RecordDecisionInput,
   RunProcessCleanupOutcome,
+  RunProgressSnapshot,
   RunSnapshot,
   SourceIssueSnapshot,
   WatchdogDecisionRecord,
@@ -383,6 +385,35 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     return row ? { ...row, isRecoveryOriginKind: isRecoveryOriginKind(row.originKind) } : null;
   }
 
+  async function findRunProgress(companyId: string, runId: string): Promise<RunProgressSnapshot | null> {
+    // A person's held chat turn waits for them on purpose; it never counts as stalled.
+    const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.status} = 'running'`, eq(heartbeatRuns.runtimeMode, "native"),
+      sql`coalesce(${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,provider,conversationMode}', 'false') <> 'true'`,
+      // A proposed or accepted result hands the run to its own finalization.
+      sql`not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+        and ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.resultId} is not null)`,
+    )).limit(1);
+    if (!run) return null;
+    const [result] = await db.select({ eventType: heartbeatRunEvents.eventType }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.companyId, companyId),
+      inArray(heartbeatRunEvents.eventType, ["run.result.proposed", "run.result.rejected", "run.result.accepted"]),
+    )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+    if (result && result.eventType !== "run.result.rejected") return null;
+    // Progress is what the provider itself reported. A steered message's acknowledgement is the
+    // runner answering an outside action (a person's steer), not work of the turn, so it never
+    // restarts the clock. Server-side records (no source event) are not progress either.
+    const [latest] = await db.select({ createdAt: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.companyId, companyId),
+      sql`${heartbeatRunEvents.sourceEventId} is not null`,
+      sql`not (${heartbeatRunEvents.eventType} = 'item.completed'
+        and coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}', '') = 'steering_acknowledgement')`,
+    )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+    // No provider event yet: the run is still starting, and its startup has its own owners.
+    return latest ? { lastProgressAt: latest.createdAt } : null;
+  }
+
   async function findRunningAgent(companyId: string, agentId: string) {
     const [row] = await db
       .select({ id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType })
@@ -709,6 +740,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     findLatestSameRunTerminalEvidence,
     findSourceIssue,
     findRunningAgent,
+    findRunProgress,
     recordDecision,
     foldSourceResolvedRun,
   };

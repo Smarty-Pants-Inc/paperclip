@@ -20,6 +20,8 @@ export type ActiveRunWatchdogConfig = {
   suspicionThresholdMs: number;
   criticalThresholdMs: number;
   continueRearmMs: number;
+  /** No provider progress for this long stops a native run (0: report only). */
+  stalledRunStopThresholdMs?: number;
 };
 
 /**
@@ -38,7 +40,7 @@ export function createActiveRunWatchdog(db: Db, config: ActiveRunWatchdogConfig)
   });
 
   const scanSilentActiveRuns = createScanSilentActiveRuns({ reader: postgresAdapter, foldSourceResolvedRun,
-    suspicionThresholdMs: config.suspicionThresholdMs });
+    suspicionThresholdMs: config.suspicionThresholdMs, stalledRunStopThresholdMs: config.stalledRunStopThresholdMs ?? 0 });
 
   return {
     registerSilenceWork: (coordinator: Parameters<typeof registerActiveRunSilenceWork>[1], canRun: () => boolean,
@@ -68,10 +70,13 @@ export type ActiveRunWatchdog = ReturnType<typeof createActiveRunWatchdog>;
 export type {
   RunOutputSilenceSummary,
   ScanSilentActiveRunsResult,
+  StalledRunStopInput,
+  StopStalledRun,
   WatchdogDecisionActor,
   WatchdogDecisionRecord,
 } from "./application/types.js";
 export { WatchdogDecisionApplicationError } from "./application/types.js";
+export { STALLED_RUN_STOP_DEFAULT_MS, stalledRunStopThresholdMs } from "./domain/policy.js";
 export {
   parsePreloadedRunOutputSilenceState,
   singlePassRunOutputSilenceSql,
