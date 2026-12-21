@@ -34,6 +34,7 @@ import { approvalRoutes } from "../routes/approvals.js";
 import { issueRoutes } from "../routes/issues.js";
 import { companyPortabilityService } from "../services/company-portability.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
+import { approvalForPerson } from "./helpers/approval-for-person.fork.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => {
@@ -176,15 +177,6 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     eq(principalPermissionGrants.permissionKey, "approvals:decide"),
   ));
 
-  async function pendingApproval(companyId: string, requestedByUserId: string) {
-    const [approval] = await ctx.db.insert(approvals).values({
-      companyId, type: "request_board_approval", status: "pending",
-      requestedByUserId, requestedByAgentId: null,
-      payload: { title: "Release the banner" }, decisionNote: null, decidedByUserId: null, decidedAt: null,
-    }).returning();
-    return approval!;
-  }
-
   const storedApproval = (id: string) =>
     ctx.db.select().from(approvals).where(eq(approvals.id, id)).then((rows) => rows[0]!);
 
@@ -192,7 +184,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
 
   it("control: a person grants approvals:decide to their own current main agent, who decides as them", async () => {
     const f = await seed();
-    const approval = await pendingApproval(f.companyId, f.ownerId);
+    const approval = await approvalForPerson(ctx.db, f.companyId, f.ownerId);
     const personApp = personBrowser(f.ownerId);
 
     const granted = await personApp
@@ -310,7 +302,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     ]);
 
     for (const [label, agent] of [["worker", worker], ["former main agent", former]] as const) {
-      const approval = await pendingApproval(f.companyId, f.ownerId);
+      const approval = await approvalForPerson(ctx.db, f.companyId, f.ownerId);
       const token = await agentKey(f.companyId, agent.id, f.ownerId);
       const res = await request(app)
         .post(`/api/approvals/${approval.id}/approve`)
@@ -415,28 +407,23 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
       permissionKey: "approvals:decide", scope: null, grantedByUserId: f.ownerId,
     });
     const token = await agentKey(f.companyId, f.main.id, f.ownerId);
-    const [budgeted] = await ctx.db.insert(approvals).values({
-      companyId: f.companyId, type: "hire_agent", status: "pending",
-      requestedByUserId: f.ownerId, requestedByAgentId: null,
+    const budgeted = await approvalForPerson(ctx.db, f.companyId, f.ownerId, {
+      type: "hire_agent",
       payload: { name: "Budgeted hire", role: "engineer", adapterType: "process", budgetMonthlyCents: 5000 },
-      decisionNote: null, decidedByUserId: null, decidedAt: null,
-    }).returning();
-    const [unbudgeted] = await ctx.db.insert(approvals).values({
-      companyId: f.companyId, type: "hire_agent", status: "pending",
-      requestedByUserId: f.ownerId, requestedByAgentId: null,
-      payload: { name: "Unbudgeted hire", role: "engineer", adapterType: "process" },
-      decisionNote: null, decidedByUserId: null, decidedAt: null,
-    }).returning();
+    });
+    const unbudgeted = await approvalForPerson(ctx.db, f.companyId, f.ownerId, {
+      type: "hire_agent", payload: { name: "Unbudgeted hire", role: "engineer", adapterType: "process" },
+    });
 
     const refused = await request(app)
-      .post(`/api/approvals/${budgeted!.id}/approve`)
+      .post(`/api/approvals/${budgeted.id}/approve`)
       .set("Authorization", `Bearer ${token}`)
       .send({ decisionNote: "Delegated budgeted hire" });
     expect(refused.status, refused.text).toBe(403);
     expect(refused.body.error).toMatch(/budget/i);
     expect(refused.body.error).toMatch(/person/i);
     expect(refused.body.error).toMatch(/hire/i);
-    expect(await storedApproval(budgeted!.id)).toMatchObject({
+    expect(await storedApproval(budgeted.id)).toMatchObject({
       status: "pending", decidedByUserId: null, decidedAt: null,
     });
     expect(await ctx.db.select().from(agents).where(and(
@@ -444,11 +431,11 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     ))).toEqual([]);
 
     const allowed = await request(app)
-      .post(`/api/approvals/${unbudgeted!.id}/approve`)
+      .post(`/api/approvals/${unbudgeted.id}/approve`)
       .set("Authorization", `Bearer ${token}`)
       .send({ decisionNote: "Delegated hire with no budget" });
     expect(allowed.status, allowed.text).toBe(200);
-    expect(await storedApproval(unbudgeted!.id)).toMatchObject({
+    expect(await storedApproval(unbudgeted.id)).toMatchObject({
       status: "approved", decidedByUserId: f.ownerId,
     });
     const [created] = await ctx.db.select().from(agents).where(and(

@@ -386,6 +386,9 @@ export function approvalRoutes(
     if (approval.requestedByAgentId === decider.agentId ||
         (await approvalSubmittedByAgentId(database, approval)) === decider.agentId)
       throw forbidden("An agent cannot decide an approval it requested");
+    // Fork: nor its person's own request: the person who asked decides it themselves, or someone else does.
+    if (approval.requestedByUserId && approval.requestedByUserId === grantor.userId)
+      throw forbidden("An agent cannot decide an approval its person requested");
     if (await approvalPositiveRecipient(database, approval) !== req.actor.userId)
       throw forbidden("The granting person is not the recipient of this approval");
     if (approval.type === "budget_override_required") {
