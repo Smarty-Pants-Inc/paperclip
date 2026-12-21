@@ -119,7 +119,8 @@ describe("managed Antigravity subscription projection and writeback", () => {
     expect(runtime.config.env).toMatchObject({ GEMINI_API_KEY: "", GOOGLE_API_KEY: "", PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: "" });
     expect(await readFile(token, "utf8")).toBe(credential());
     expect((await stat(token)).mode & 0o777).toBe(0o600);
-    expect(JSON.parse(await readFile(join(provider, "antigravity-acp", "settings.json"), "utf8"))).toEqual({ auth: { type: "oauth-personal" } });
+    // Fork design difference (Ruling C, signed): paid credits stay off unless the connection turns them on (a money rule).
+    expect(JSON.parse(await readFile(join(provider, "antigravity-acp", "settings.json"), "utf8"))).toEqual({ auth: { type: "oauth-personal" }, usePaidCredits: false });
     await expect(access(join(provider, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
     await writeFile(token, credential("resolved-project"));
     await runtime.cleanup();
