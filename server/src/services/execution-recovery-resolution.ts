@@ -51,7 +51,9 @@ import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-
 import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
 import {
   FRESH_CONTINUATION_CHECK_KEY,
+  FRESH_CONTINUATION_SCHEMA,
   FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+  requiresCrashResume,
   continueFreshInTransaction,
   continueHeldExecutions,
   freshContinuationKeepsSession,
@@ -59,6 +61,7 @@ import {
   recordFreshContinuationCheck,
   settleCoalescedFreshContinuationHolds,
 } from "./fresh-continuation-fallback.js";
+import { legacyPreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { continueNativeInterruption, handOffProviderCrash, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
@@ -695,11 +698,18 @@ export async function deliverReconciledExecutions(
           await deferContinuationDelivery(db, action, pluginRpcBackoff.retryAt, now);
           continue;
         }
-        if (pluginRpcBackoff.kind === "stop") {
-          const stopNote = pluginRpcBackoff.reason === "non_retryable_plugin_rpc"
-            ? "Automatic retry stopped because the plugin Runner operation failed with a non-retryable error. Inspect the plugin environment before retrying."
-            : `Automatic retry stopped after ${pluginRpcBackoff.consecutiveFailures} consecutive plugin Runner RPC failures. Inspect the plugin environment before retrying.`;
-          await db.transaction(async (tx) => {
+        // A previous release recorded a keep without the writer. Bind it once
+        // under the task lock, or hand it back instead of silently dropping it.
+        const legacyKeep = pluginRpcBackoff.kind !== "stop" && freshContinuationKeepsSession(action.evidence)
+          && !requiresCrashResume(action.evidence) && !Object.hasOwn(parseObject(fresh), "preTurnWriter");
+        if (pluginRpcBackoff.kind === "stop" || legacyKeep) {
+          const stopNote = pluginRpcBackoff.kind !== "stop"
+            ? "The saved conversation could not be verified after the update. Check the task and send a new message to continue."
+            : pluginRpcBackoff.reason === "non_retryable_plugin_rpc"
+              ? "Automatic retry stopped because the plugin Runner operation failed with a non-retryable error. Inspect the plugin environment before retrying."
+              : `Automatic retry stopped after ${pluginRpcBackoff.consecutiveFailures} consecutive plugin Runner RPC failures. Inspect the plugin environment before retrying.`;
+          const reason = pluginRpcBackoff.kind === "stop" ? pluginRpcBackoff.reason : "saved_session_unverified";
+          const upgraded = await db.transaction(async (tx) => {
             const [currentTask] = await tx
               .select()
               .from(issues)
@@ -708,9 +718,23 @@ export async function deliverReconciledExecutions(
             const ownsTask =
               currentTask != null &&
               currentTask.assigneeAgentId === action.returnOwnerAgentId &&
+              !(legacyKeep && currentTask.status === "in_review") &&
               !["done", "cancelled"].includes(currentTask.status) &&
               (!currentTask.executionRunId || currentTask.executionRunId === decision.runId) &&
               (!currentTask.checkoutRunId || currentTask.checkoutRunId === decision.runId);
+            const pending = legacyKeep ? and(pendingDecision,
+              sql`${issueRecoveryActions.evidence}->'freshContinuation' = ${JSON.stringify(fresh)}::jsonb`) : pendingDecision;
+            if (legacyKeep && ownsTask && retried && parseObject(fresh).schema === FRESH_CONTINUATION_SCHEMA
+                && parseObject(fresh).sourceRunId === decision.runId && parseObject(fresh).delivery === "recorded") {
+              const writer = await legacyPreTurnWriter(tx, { companyId: action.companyId, issueId: task.id,
+                agentId: retried.agentId, runId: decision.runId });
+              if (writer) {
+                const [bound] = await tx.update(issueRecoveryActions).set({ updatedAt: now,
+                  evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{freshContinuation,preTurnWriter}', ${JSON.stringify(writer)}::jsonb)`,
+                }).where(pending).returning({ id: issueRecoveryActions.id });
+                return Boolean(bound);
+              }
+            }
             const [updated] = await tx
               .update(issueRecoveryActions)
               .set({
@@ -720,18 +744,18 @@ export async function deliverReconciledExecutions(
                 resolutionNote: stopNote,
                 evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
                   continuationDelivery: ownsTask ? "exhausted" : "invalidated",
-                  pluginRpcRecoveryStopped: {
-                    reason: pluginRpcBackoff.reason,
+                  ...(pluginRpcBackoff.kind === "stop" ? { pluginRpcRecoveryStopped: {
+                    reason,
                     consecutiveFailures: pluginRpcBackoff.consecutiveFailures,
                     maxAttempts: pluginRpcBackoff.maxAttempts,
                     ...(pluginRpcBackoff.pluginTaskError
                       ? { pluginTaskError: pluginRpcBackoff.pluginTaskError }
                       : {}),
                     recordedAt: now.toISOString(),
-                  },
+                  } } : { continuationInvalidatedReason: reason }),
                 })}::jsonb`,
               })
-              .where(pendingDecision)
+              .where(pending)
               .returning({ id: issueRecoveryActions.id });
             if (!updated) return;
             await settleCoalescedFreshContinuationHolds(tx as unknown as Db, {
@@ -769,12 +793,12 @@ export async function deliverReconciledExecutions(
               details: {
                 recoveryActionId: action.id,
                 outcome: ownsTask ? "blocked" : "cancelled",
-                reason: pluginRpcBackoff.reason,
-                consecutiveFailures: pluginRpcBackoff.consecutiveFailures,
+                reason,
+                ...(pluginRpcBackoff.kind === "stop" ? { consecutiveFailures: pluginRpcBackoff.consecutiveFailures } : {}),
               },
             });
           });
-          continue;
+          if (!upgraded) continue;
         }
         const pace = await followsFailedSameRunRetry(db, action.companyId, decision.runId)
           && !await personInputAwaitsContinuation(db, { companyId: action.companyId, issueId: task.id,

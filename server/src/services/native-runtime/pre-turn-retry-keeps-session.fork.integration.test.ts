@@ -246,7 +246,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     }
   }, 60_000);
 
-  realProcessIt.each(["resume", "reset"])("a promoted saved comment is bound to the receiver: %s", async mode => {
+  realProcessIt.each(["resume", "reset", "replaced before promotion"])("a promoted saved comment is bound to the receiver: %s", async mode => {
     const t = await open("chat");
     const { db, companyId, issueId, agentId, owner, heartbeat } = t;
     const id = await neverAttached(t);
@@ -268,6 +268,11 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     const decision = await ensureFreshContinuation(db, { companyId, runId: id, trigger: "recovery_refused" });
     expect(decision).toMatchObject({ kind: "continued", delivery: "saved_input" });
+    if (mode === "replaced before promotion") {
+      const [pointer] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
+      expect((await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }))?.clearedTaskSessions).toBe(1);
+      await db.insert(agentTaskSessions).values({ ...pointer!, id: randomUUID(), createdAt: new Date(), updatedAt: new Date() });
+    }
     if (mode === "reset") t.edits.afterResume = async () => {
       delete t.edits.afterResume;
       expect((await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }))?.clearedTaskSessions).toBe(1);
@@ -278,13 +283,13 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(wake).toMatchObject({ reason: "issue_execution_promoted", runId: receiver?.id });
     expect(receiver?.retryOfRunId).toBeNull();
     expect.soft(receiver?.contextSnapshot?.preTurnRetrySession).toMatchObject({ receivingRunId: receiver!.id, lastRunId: t.first.id });
-    expect.soft(await readFile(t.turns, "utf8")).toBe(mode === "reset" ? "turn\n" : "turn\nturn\n");
-    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
-    if (mode === "reset") expect(receiver?.errorCode).toBe("native_checkpoint_resume_refused");
+    expect.soft(await readFile(t.turns, "utf8")).toBe(mode === "resume" ? "turn\nturn\n" : "turn\n");
+    expect(await t.opens()).toEqual(mode === "replaced before promotion" ? ["thread/start:-"] : ["thread/start:-", t.resume]);
+    if (mode !== "resume") expect(receiver?.errorCode).toBe("native_checkpoint_resume_refused");
     else expect(receiver?.status).toBe("succeeded");
   }, 60_000);
 
-  realProcessIt.each(["resume", "reset"])("upgrade with a pending keep from the previous writer: %s", async mode => {
+  realProcessIt.each(["resume", "reset", "replaced"])("upgrade with a pending keep from the previous writer: %s", async mode => {
     const t = await open("chat");
     t.edits.beforeResume = async execution => {
       delete t.edits.beforeResume;
@@ -300,17 +305,21 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     const [old] = await t.db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} #- '{freshContinuation,preTurnWriter}'` })
       .where(eq(issueRecoveryActions.id, decision.recoveryActionId)).returning();
     expect(old!.evidence).toMatchObject({ freshContinuation: { session: "kept" }, continuationDelivery: "pending" });
-    if (mode === "reset") expect((await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }))?.clearedTaskSessions).toBe(1);
+    const [pointer] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId));
+    if (mode !== "resume") expect((await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }))?.clearedTaskSessions).toBe(1);
+    if (mode === "replaced") await t.db.insert(agentTaskSessions).values({ ...pointer!, id: randomUUID(), createdAt: new Date(), updatedAt: new Date() });
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     const runs = await t.drain();
     const [action] = await t.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, old!.id));
-    if (mode === "reset") {
+    if (mode !== "resume") {
       expect(runs).toHaveLength(2);
       expect(await t.opens()).toEqual(["thread/start:-"]);
-      expect(action?.outcome).toBe("blocked");
+      expect(action).toMatchObject({ outcome: "blocked", evidence: { continuationDelivery: "exhausted" } });
       expect(action?.nextAction).toMatch(/conversation/);
+      const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+      expect(task?.status).toBe("blocked");
     } else {
-      expect(action?.evidence.continuationDelivery).toBe("delivered");
+      expect(action?.evidence).toMatchObject({ continuationDelivery: "delivered", freshContinuation: { preTurnWriter: { id: pointer!.id } } });
       expect(runs[2]?.status).toBe("succeeded");
       expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
       expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");

@@ -109,6 +109,7 @@ async function savedTaskSession(db: Reader, input: Task, lockForDispatch = false
     sessionId: sql<string>`${agentTaskSessions.sessionParamsJson}->>'sessionId'`, driverKind: heartbeatRuns.driverKind,
     nativeSessionId: heartbeatRuns.nativeSessionId, publishedId: heartbeatRuns.sessionIdAfter,
     displayId: agentTaskSessions.sessionDisplayId, createdAt: heartbeatRuns.createdAt,
+    pointerCreated: agentTaskSessions.createdAt, pointerUpdated: agentTaskSessions.updatedAt,
     providerSessionId: sql<string>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}'`,
     threadId: sql<string>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,sessionId}'` })
     .from(agentTaskSessions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, agentTaskSessions.companyId),
@@ -132,6 +133,20 @@ export async function preTurnRetrySession(db: Reader, input: Required<Source>, l
   if (!source) return null;
   const saved = await savedTaskSession(db, input, lockWriter);
   if (!saved || saved.createdAt > source.createdAt || (source.sessionId && source.sessionId !== saved.sessionId)) return null;
+  return { id: saved.id, lastRunId: saved.lastRunId, sessionId: saved.sessionId, driverKind: saved.driverKind };
+}
+
+/** Before writer pins, only a controller interruption could record this keep.
+ * Under the task lock, recover the ID only from an unchanged pointer that
+ * predates that attempt and agrees with its recorded conversation. */
+export async function legacyPreTurnWriter(db: Reader, input: Required<Source>) {
+  const source = await preTurnFailure(db, input);
+  if (!source || source.mode !== "native" || !source.sessionId || !failedOnlyOnControllerLease(source)) return null;
+  const saved = await savedTaskSession(db, input, true);
+  const checkpoint = record(source.checkpoint);
+  if (!saved?.nativeSessionId || saved.nativeSessionId !== source.sessionId || saved.createdAt >= source.createdAt
+    || saved.pointerCreated >= source.createdAt || saved.pointerUpdated >= source.createdAt
+    || checkpoint.sessionId !== saved.threadId || checkpoint.providerSessionId !== saved.providerSessionId) return null;
   return { id: saved.id, lastRunId: saved.lastRunId, sessionId: saved.sessionId, driverKind: saved.driverKind };
 }
 
