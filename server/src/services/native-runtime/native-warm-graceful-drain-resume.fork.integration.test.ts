@@ -6,9 +6,11 @@ import {
   completionContracts,
   environmentLeases,
   environments,
+  heartbeatRunEvents,
   heartbeatRuns,
   issues,
   nativeRunFinalizations,
+  nativeRunnerCheckpoints,
   nativeRunResults,
   type Db,
 } from "@paperclipai/db";
@@ -35,9 +37,11 @@ import {
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
 import { NativeControllerRecoveryWaitingError } from "./native-controller-recovery.js";
-import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { insertMigratedNativeRunnerCheckpoint, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
 import {
   executePaperclipNativeSession,
+  nativeProviderRecoveryEvidence,
+  nativeSessionFailureSourceCode,
   NativeControllerDetachedForRestartError,
   scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
@@ -309,6 +313,78 @@ describeEmbeddedPostgres("native warm graceful-drain pre-attach recovery (fork)"
       hostHash,
     };
   }
+
+  const verification = "runner_remote_provider_verification_unavailable";
+  const ingress = "runner_ingress_startup_failed";
+  it.each([
+    ["local_runtime_api_listener_unavailable", "carried", "bootstrap_retry"],
+    [verification, "carried", "bootstrap_retry"],
+    [verification, "cursor", "ambiguous_state"],
+    [verification, "turn", "ambiguous_state"],
+    [verification, "event", "ambiguous_state"],
+    [verification, "other session", "ambiguous_state"],
+    [verification, "pending request", "ambiguous_state"],
+    [verification, "partial journal", "ambiguous_state"],
+    [verification, "unreadable header", "ambiguous_state"],
+    ["runner_remote_provider_artifact_incompatible", "carried", "ambiguous_state"],
+    // Even an unused, matching prepare/open journal is exact recovery. The inherited
+    // process retirement path needs that mode. A timeout alone is not this proof.
+    [ingress, "never authenticated", "exact_checkpoint_resume"],
+    [ingress, "authenticated", "exact_checkpoint_resume"],
+    [ingress, "missing journal", "ambiguous_state"],
+    [ingress, "cursor", "ambiguous_state"],
+    [ingress, "turn", "ambiguous_state"],
+    [ingress, "event", "ambiguous_state"],
+  ] as const)("warm startup: %s with %s -> %s", async (sourceFailureCode, evidence, expected) => {
+    const { db, issueId, normalizedSessionId, runnerInstanceId, checkpointA } =
+      await seedSettledWarmPredecessor({ label: `WARM-START-${randomUUID()}` });
+    const runId = randomUUID();
+    const checkpoint = {
+      ...checkpointA, backendKind: "runner", identity: { ...checkpointA.identity, runId },
+      providerSessionId: evidence === "other session" ? randomUUID() : checkpointA.providerSessionId,
+      activeTurnId: evidence === "turn" ? randomUUID() : null,
+      pendingRuntimeRequests: evidence === "pending request" ? [{ requestId: randomUUID() }] : [],
+      ...(evidence === "cursor" ? { cursor: { sourceSeq: 1 } } : {}),
+    };
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
+      nativeSessionId: normalizedSessionId, runnerInstanceId, sessionIdBefore: checkpoint.providerSessionId,
+      runnerProfileJson: { nativePreparationFencingVersion: 1, sessionCheckpoint: checkpoint },
+    });
+    if (evidence === "event") {
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 0, stream: "system",
+        level: "info", eventType: "turn.started", sourceEventId: randomUUID() });
+    }
+    if (evidence === "partial journal" || evidence === "unreadable header") {
+      await db.insert(nativeRunnerCheckpoints).values({ companyId, issueId, runId,
+        part: evidence === "partial journal" ? "cursor" : "header", material: {} });
+    }
+    if (sourceFailureCode === ingress) {
+      expect(nativeSessionFailureSourceCode(new Error(
+        "runner_ingress_auth_failed: Runner ingress did not complete PRP authentication before the deadline.",
+      ))).toBe(ingress);
+      if (evidence === "never authenticated" || evidence === "authenticated") {
+        const identity = { runId, runnerInstanceId, normalizedSessionId, environmentLeaseId: randomUUID(),
+          turnId: `turn-${runId}`, itemId: `item-${runId}` };
+        const artifact = { version: "1.0.0", digest: `sha256:${"0".repeat(64)}` };
+        const core = new DurablePrpControlPlane({ identity, stateDirectory: resolve(runtimeRoot, runId),
+          expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
+        try {
+          core.queueCommand("run.prepare", {});
+          core.queueCommand("session.open", { reuse: "same_session" });
+          core.issueBootstrapTicket();
+          const saved = captureLegacyDurablePrpCheckpoint(JSON.stringify({ ...core.store.state,
+            connectionCount: evidence === "authenticated" ? 1 : 0 }), identity, artifact);
+          const binding = { companyId, issueId, runId };
+          await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, binding, saved));
+          expect(await nativeRunnerNeverAuthenticated(db, binding, identity)).toBe(evidence === "never authenticated");
+        } finally { await core.stop(); }
+      }
+    }
+    const decision = await nativeProviderRecoveryEvidence({ db, runId, executionTargetKind: "remote", sourceFailureCode });
+    expect(decision).toMatchObject({ recoveryMode: expected, checkpointExists: true,
+      providerSessionEstablished: expected !== "bootstrap_retry", providerEventsExist: evidence === "event" });
+  });
 
   async function lastRecoveryHistoryReason(db: Db, runId: string): Promise<string | undefined> {
     const [coord] = await db
