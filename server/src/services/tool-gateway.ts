@@ -14072,7 +14072,8 @@ export function createToolGatewayService(
       sessionAttribution.recordAuthentication(
         session,
         {
-          agent: { companyId: input.companyId, agentId: input.agentId },
+          // Fork: preserve the checked agent's trust level in session attribution.
+          agent: { companyId: input.companyId, agentId: input.agentId, lowTrust: agentCheck.value },
           run: {
             id: input.runId,
             companyId: input.companyId,
@@ -14289,6 +14290,7 @@ export function createToolGatewayService(
       };
       const session = await captureSessionIdentity(baseSession, run.activeIdentityContextId);
       const verifiedRows: VerifiedRunToolBinding["verifiedRows"] = {
+        // Fork: keep combined session creation consistent with createSession.
         agent: { companyId: input.companyId, agentId: input.agentId, lowTrust: agentCheck.value },
         run: {
           id: input.runId,

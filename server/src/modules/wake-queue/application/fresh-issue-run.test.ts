@@ -14,6 +14,8 @@ describe("createFreshIssueRunAdmission", () => {
 
     const events: string[] = [];
     const store: FreshIssueRunStore<{ id: string }> = {
+      // Fork design difference (Ruling C, signed)
+      async refuseAutomaticSuccessor(): Promise<boolean> { throw new Error("unexpected call: refuseAutomaticSuccessor"); },
       saveReceipt: vi.fn(async () => {
         events.push("saveReceipt");
         receiptStarted();
@@ -82,6 +84,8 @@ describe("createFreshIssueRunAdmission", () => {
 
   it("does not notify milestones or insert a run when durable receipt insert returns undefined", async () => {
     const store: FreshIssueRunStore<{ id: string }> = {
+      // Fork design difference (Ruling C, signed)
+      async refuseAutomaticSuccessor(): Promise<boolean> { throw new Error("unexpected call: refuseAutomaticSuccessor"); },
       saveReceipt: vi.fn(async () => undefined),
       readCommentCandidates: vi.fn(async () => ({ handoffAgentId: null, candidates: [] })),
       readUndeliveredLegacyCommentIds: vi.fn(async (_issueId, _agentId, ids) => ids),
