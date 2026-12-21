@@ -417,7 +417,13 @@ export async function settleConversationTurn(
     // A deterministic model refusal already committed on the run. Its system
     // notice can be repaired independently; a failed insert must not strand
     // this turn or prevent claim cleanup.
-    if (!response && !interaction && context.conversationReset !== true && !modelSelectionFailed) return false;
+    // A turn that finished without writing a reply (its result says so) is settled like a reply.
+    const [silent] = !response && !interaction && context.conversationReset !== true && !modelSelectionFailed
+      ? await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id),
+          sql`${heartbeatRuns.resultJson}#>>'{nativeResult,continuation,idempotencyKey}' like 'conversation-silent:%'`)).limit(1)
+      : [];
+    if (!response && !interaction && !silent && context.conversationReset !== true && !modelSelectionFailed) return false;
     if (
       context.conversationSessionGeneration !==
       issue.conversationSessionGeneration

@@ -3167,6 +3167,37 @@ export function nativeConversationReplyResult(input: {
   };
 }
 
+/** A chat turn that completed after its work but wrote no reply text: a finished turn, not a failure. */
+export function nativeConversationSilentResult(input: {
+  terminalEvent: PrpEvent;
+  completionContract: NativeExecutionInput["completionContract"]["contract"];
+}): PrpStructuredRunResult | null {
+  if (input.terminalEvent.eventType !== "turn.completed" || !input.terminalEvent.sourceEventId) return null;
+  const ref = `run-event:${input.terminalEvent.sourceEventId}`;
+  return {
+    schema: "paperclip.run_result.v1",
+    reportedWorkDisposition: "yielded",
+    summary: "Finished without a reply.",
+    completionClaim: {
+      contractRevision: input.completionContract.revision,
+      objectiveSatisfied: false,
+      criteria: input.completionContract.criteria.map((criterion) => ({
+        criterionId: criterion.id, status: "unknown", evidenceRefs: [ref],
+      })),
+      remainingWork: [],
+    },
+    evidence: [{ ref }],
+    verification: [],
+    attentionRequests: [],
+    artifacts: [],
+    continuation: {
+      kind: "response_wake",
+      summary: "Wait for the next user message in this conversation.",
+      idempotencyKey: `conversation-silent:${input.terminalEvent.sourceEventId}`,
+    },
+  };
+}
+
 /**
  * Bridge an asynchronous durable-interaction lookup to the runner package's
  * synchronous governed-wait boundary. Observations are single-use and bound
@@ -18019,7 +18050,16 @@ async function executePaperclipNativeSessionAttempt(
                 replyEvent: completedConversationReply,
                 completionContract: input.execution.completionContract.contract,
               });
-              if (conversationReply || isConversation) return conversationReply;
+              if (conversationReply) return conversationReply;
+              // A chat turn that completed with no reply text and no wait still finished: end it as such, never as a
+              // missing result that is retried and then continued in fresh runs.
+              // A person's Stop or a pause keeps its own ending.
+              if (conversation?.agentId === input.execution.binding.agentId
+                  && record(record(stopRun?.resultJson).personStop).requestedAt === undefined
+                  && record(record(stopRun?.resultJson).pauseTurnStop).requestedAt === undefined)
+                return nativeConversationSilentResult({
+                  terminalEvent, completionContract: input.execution.completionContract.contract });
+              if (isConversation) return conversationReply;
               // A task turn that replied but had every completion report refused ends without an accepted
               // finish, as a non-failure: no same-run disposition retry, no new-session recovery.
               const refusedFinish = await nativeFinishRefusedReplyResult(input.db, input.execution.binding, terminalEvent,

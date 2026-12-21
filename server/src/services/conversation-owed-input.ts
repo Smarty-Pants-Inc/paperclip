@@ -188,6 +188,13 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
             and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'semanticToolReceipts') = 'object'
               then answer_run.result_json->'semanticToolReceipts' else '{}'::jsonb end) progress
               where progress.value->>'operationId' = 'report_progress' and progress.value#>>'{result,commentId}' = reply.id::text))
+        and not exists (select 1 from heartbeat_runs answer_run
+          where answer_run.company_id = person.company_id and answer_run.agent_id = issues.conversation_agent_id
+            and answer_run.status = 'succeeded' and answer_run.created_at > person.created_at
+            and coalesce(answer_run.native_issue_id::text, answer_run.issue_id::text, answer_run.context_snapshot->>'issueId') = person.issue_id::text
+            and coalesce(answer_run.context_snapshot->>'conversationSessionGeneration', issues.conversation_session_generation::text) = issues.conversation_session_generation::text
+            and answer_run.result_json#>>'{nativeResult,continuation,idempotencyKey}' like 'conversation-silent:%'
+            and ${runReceived(sql`person.id::text`)})
         and not exists (select 1 from heartbeat_runs stopped
           where stopped.company_id = person.company_id and stopped.agent_id = issues.assignee_agent_id
             and coalesce(stopped.native_issue_id::text, stopped.issue_id::text, stopped.context_snapshot->>'issueId') = person.issue_id::text

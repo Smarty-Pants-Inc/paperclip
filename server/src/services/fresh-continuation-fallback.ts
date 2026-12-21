@@ -912,6 +912,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Count every continuation when deciding whether the next system run is due.
   let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
     : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
+  // A system continuation that failed the same way as the run it continued would only repeat: stop the chain there
+  // and leave the task to the person's Retry. Saved input from a person still continues it.
+  const continuedRunId = object(run.contextSnapshot).wakeReason === "issue_recovery_action_restored"
+    ? object(run.contextSnapshot).previousRunId : undefined;
+  if (!personInput && typeof continuedRunId === "string" && run.errorCode) {
+    const [continued] = await tx.select({ errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id}::text = ${continuedRunId}`)).limit(1);
+    if (continued?.errorCode === run.errorCode) return { kind: "person_owned", reason: "retry_needed" };
+  }
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
     ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
