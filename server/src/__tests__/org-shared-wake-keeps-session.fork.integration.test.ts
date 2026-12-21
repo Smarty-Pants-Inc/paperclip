@@ -1,10 +1,15 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { createDb, agents, agentTaskSessions, authUsers, channels, companies, companyMemberships, heartbeatRuns, issues, issueThreadInteractions, projects } from "@paperclipai/db";
+import { createDb, agents, agentTaskSessions, authUsers, channelAccessMembers, channels, companies, companyMemberships, heartbeatRuns, issueComments, issues, issueThreadInteractions, projectAccessMembers, projects, taskContentWithdrawals } from "@paperclipai/db";
+import { actorMiddleware } from "../middleware/auth.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
@@ -291,6 +296,94 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
     const own = await prepareSecondOnDemandRun(fixture, { responsibleUserId: alice, runtime: a, binding,
       taskSession: first.saved, runState: runState() });
     expect(own.taskResumeSessionId).toBe(first.sessionId);
+  }, 60_000);
+
+
+  it("files and labels a channel-bearing task into a private project through the headless PATCH; after the channel becomes private a non-member's queued comment wake cannot resume, while a channel member's own wake does", async () => {
+    fixture = await companyFixture("headless");
+    const { companyId, agentId, issueId, alice, bob } = fixture;
+    const admin = `admin-${companyId.slice(0, 8)}`;
+    await db.insert(authUsers).values({ id: admin, name: admin, email: `${admin}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalId: admin, principalType: "user", status: "active", membershipRole: "owner" });
+    const app = express();
+    app.use(express.json());
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated",
+      resolveSession: async req => {
+        const uid = req.header("x-test-user-id");
+        return uid ? { session: { id: `sess-${uid}`, userId: uid }, user: { id: uid, name: uid, email: `${uid}@example.test` } } : null;
+      } }));
+    app.use("/api", headlessChannelsSchemasRoutes(db, { deploymentMode: "authenticated" }));
+    app.use(errorHandler);
+
+    const createdChannel = await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", admin)
+      .send({ path: "former-room", visibility: "open" })
+      .expect(201);
+    const channelId = createdChannel.body.id as string;
+    await db.insert(channelAccessMembers).values({ companyId, channelId, subjectType: "user", subjectId: alice });
+    await db.update(issues).set({ channelId, scope: "channel", responsibleUserId: alice })
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    const [privateProject] = await db.insert(projects).values({ companyId, name: "Private work", visibility: "private", privacyOwnerUserId: admin }).returning();
+    await db.insert(projectAccessMembers).values({ companyId, projectId: privateProject!.id, subjectType: "user", subjectId: admin });
+
+    const binding = await shared();
+    const a = await prepareRuntime(fixture, alice, binding);
+    runtimes.push(a);
+    const b = await prepareRuntime(fixture, bob, binding);
+    runtimes.push(b);
+    const first = await publishFirstAutomationRun(fixture, a, binding, runState());
+    expect(first.result).toMatchObject({ activeTask: { channelId, channelPath: "former-room" } });
+    expect(first.record.personScopedReads).toBe(false);
+    await db.update(issues).set({ executionRunId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+
+    // Another member's comment wake is queued while the task is still on the open channel.
+    const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: bob, body: "Please pick this up" }).returning();
+    const bobRunId = randomUUID(), queuedAt = new Date(Date.now() - 10_000);
+    await db.insert(heartbeatRuns).values({
+      id: bobRunId, companyId, agentId, status: "queued", runtimeMode: "native", invocationSource: "on_demand",
+      triggerDetail: "system", responsibleUserId: bob, issueId, nativeIssueId: issueId,
+      contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented", wakeCommentId: message!.id, wakeCommentIds: [message!.id] },
+      createdAt: queuedAt,
+    });
+
+    const filed = await request(app)
+      .patch(`/api/issues/${issueId}`)
+      .set("x-test-user-id", admin)
+      .send({ projectId: privateProject!.id, labels: { stage: "private" } })
+      .expect(200);
+    expect(filed.body).toMatchObject({ id: issueId, kvLabels: { stage: "private" } });
+    const [filedRow] = await db.select({ visibility: issues.visibility }).from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    expect(filedRow?.visibility).toBe("private");
+    // The channel later becomes private too; its cascade skips a task that is already private.
+    await request(app)
+      .post(`/api/companies/${companyId}/channels`)
+      .set("x-test-user-id", admin)
+      .send({ path: "former-room", visibility: "private" })
+      .expect(201);
+
+    const withdrawals = await db.select({ issueId: taskContentWithdrawals.issueId }).from(taskContentWithdrawals)
+      .where(and(eq(taskContentWithdrawals.companyId, companyId), eq(taskContentWithdrawals.issueId, issueId)));
+    const bobWake = await prepareHeartbeatSession(db, await preparationFor(fixture, {
+      runId: bobRunId, createdAt: queuedAt, responsibleUserId: bob, runtime: b, binding,
+      taskSession: first.saved, runState: runState(),
+    }) as never);
+    // The channel member and original writer still keeps her own conversation.
+    const aliceRunId = randomUUID(), aliceQueuedAt = new Date(Date.now() - 5_000);
+    await db.insert(heartbeatRuns).values({
+      id: aliceRunId, companyId, agentId, status: "queued", runtimeMode: "native", invocationSource: "on_demand",
+      triggerDetail: "system", responsibleUserId: alice, issueId, nativeIssueId: issueId,
+      contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented", wakeCommentId: message!.id, wakeCommentIds: [message!.id] },
+      createdAt: aliceQueuedAt,
+    });
+    const aliceWake = await prepareHeartbeatSession(db, await preparationFor(fixture, {
+      runId: aliceRunId, createdAt: aliceQueuedAt, responsibleUserId: alice, runtime: a, binding,
+      taskSession: first.saved, runState: runState(),
+    }) as never);
+    expect({ withdrawals: withdrawals.length, bobResumes: bobWake.taskResumeSessionId === first.sessionId,
+      aliceResumes: aliceWake.taskResumeSessionId === first.sessionId })
+      .toEqual({ withdrawals: 1, bobResumes: false, aliceResumes: true });
   }, 60_000);
 
   afterEach(async () => { for (const runtime of runtimes.splice(0)) await runtime.cleanup(); });
