@@ -6,7 +6,7 @@ import { textAsUuid } from "../../database-id-filter.js";
 import { preparedStatement } from "../prepared-statements.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
+import { deferredBudgetReviewSql, type DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
@@ -1845,6 +1845,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       inArray(agentWakeupRequests.id, ids),
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
       isNull(agentWakeupRequests.runId),
+      sql`not ${deferredBudgetReviewSql}`,
       scope.createdBefore ? lt(agentWakeupRequests.createdAt, scope.createdBefore) : undefined,
     );
     // A routed Stop locks a task's queued wakes in id order (then the run): take them in that order too.
