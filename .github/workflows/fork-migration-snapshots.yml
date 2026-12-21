@@ -41,9 +41,12 @@ jobs:
       # Mergify reads the newest check run for each check name on the head, so a label event that does not
       # change what this job checks must re-post the head's previous conclusion rather than start a fresh
       # verdict or a skipped check. Only labels in the case list below count as unrelated; `upstream-merge`
-      # is deliberately absent because it changes the migration snapshot exception in the script below.
+      # is deliberately absent because it changes the migration snapshot exception in the script below, and
+      # `queued`/`dequeued` are absent because the check resolves the current base tip: a reused verdict on a
+      # queue label could miss a migration that landed after the earlier run.
       # The job's own check run carries the same conclusion: exit 0 for success, exit 1 for failure, while
       # every later step is skipped when `reuse` is true. Any other label, and any error, runs the job.
+      # A reused FAILURE stays until a job re-run or a new head (intended).
       - name: Reuse the previous conclusion on an unrelated label event
         id: reuse
         if: github.event.action == 'labeled' || github.event.action == 'unlabeled'
@@ -55,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           case "$EVENT_LABEL" in
-            queued|dequeued|hold|v2-review|full-ci) ;;
+            hold|v2-review|full-ci) ;;
             *)
               echo "Label '$EVENT_LABEL' is not an unrelated label; run the job."
               echo "reuse=false" >> "$GITHUB_OUTPUT"
