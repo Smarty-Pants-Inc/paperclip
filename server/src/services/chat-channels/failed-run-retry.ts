@@ -2003,6 +2003,22 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
           )
           .returning();
         if (rows.length && result.code === "failed_chat_retry_backup_unavailable") {
+          if (status === "failed" && result.retryable === false) {
+            // This refusal cannot start a run. Retire only the exact unadmitted
+            // deferred wake linked to this retry so the notice is not-started.
+            await tx.update(agentWakeupRequests).set({
+              status: "failed", error: "failed_chat_retry_backup_unavailable",
+              finishedAt: new Date(), updatedAt: new Date(),
+            }).where(and(eq(agentWakeupRequests.id, claimed.id),
+              eq(agentWakeupRequests.companyId, claimed.companyId),
+              eq(agentWakeupRequests.reason, "retry_failed_run"),
+              eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              isNull(agentWakeupRequests.runId)));
+            await notifyStrandedAgentStatus(tx, { companyId: claimed.companyId, agentId: String(claimed.payload.agentId) });
+            await notifyChatInboundWakeNotices(tx, {
+              companyId: claimed.companyId, issueId: String(claimed.payload.issueId),
+            });
+          }
           await logActivityAfterCommit(tx, { companyId: claimed.companyId, actorType: "system", actorId: "chat-retry",
             action: "chat.failed_run_retry_backup_refused", entityType: "issue", entityId: String(claimed.payload.issueId),
             details: { retryActionId: claimed.id, ...result, nextAction: "Check the saved chat session before retrying." } });

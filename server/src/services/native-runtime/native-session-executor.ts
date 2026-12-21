@@ -6993,9 +6993,11 @@ export async function verifyChatRestoreForDispatch(db: Db, execution: NativeExec
 export async function stageFailedChatRestore(db: Db, plan: ChatRestorePlan,
   publish: (commit: (current: ChatRestorePlan) => void) => Promise<void>) {
   let staging: string | undefined;
+  let scopeRoot: string | undefined;
   let reauthorizing = false;
   try {
     const { root, execution, pin } = plan;
+    scopeRoot = root;
     const slot = chatBackupSlot(root);
     let candidate = slot.current;
     if (!slot.existing) {
@@ -7027,7 +7029,20 @@ export async function stageFailedChatRestore(db: Db, plan: ChatRestorePlan,
     if (error instanceof NativeHarnessBackupRestoreRefusalError || (reauthorizing && error instanceof HttpError)) throw error;
     throw new NativeHarnessBackupRestoreRefusalError();
   } finally {
-    if (staging) await removeNativeHarnessBackup(staging);
+    if (staging) {
+      // A refusal must keep the downloaded, unpacked store copy for inspection
+      // instead of deleting it with the scratch directory. Never move or delete
+      // the live session directory or a local slot holding un-stored turns.
+      const unpacked = join(staging, "failover-backups", "current");
+      const stagedQuarantine = join(staging, "quarantine");
+      if (scopeRoot && (existsSync(unpacked) || existsSync(stagedQuarantine))) {
+        const quarantine = join(harnessBackupRoot(scopeRoot), "quarantine");
+        mkdirSync(quarantine, { recursive: true, mode: 0o700 });
+        if (existsSync(unpacked)) renameSync(unpacked, join(quarantine, `chat-retry-${Date.now()}-${randomUUID()}`));
+        if (existsSync(stagedQuarantine)) renameSync(stagedQuarantine, join(quarantine, `chat-retry-store-${Date.now()}-${randomUUID()}`));
+      }
+      await removeNativeHarnessBackup(staging);
+    }
   }
 }
 
