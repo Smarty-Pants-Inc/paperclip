@@ -1978,6 +1978,26 @@ function handOverIdleWarmNativeSessions(scope: object, owners: readonly { compan
   return handedOver;
 }
 
+/**
+ * A waiting run names this controller and an owner run whose session this process no longer holds: the run's turn
+ * failed and closed the session, or the run ended without keeping it, on a road that wrote no close record. Only
+ * this process knows it holds nothing, and its liveness alone keeps that run waiting out the owner's idle bound, so
+ * it answers with the same record a proven close writes. A session it still holds, under that run or a later run
+ * of the same session, is left to the hand-over above, and a run not yet finished is not answered.
+ */
+async function answerWarmOwnerWaitsNotHeld(db: Db, owners: readonly { companyId: string; runId: string }[]) {
+  for (const owner of owners) {
+    const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId, finishedAt: heartbeatRuns.finishedAt })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.id, owner.runId))).limit(1);
+    if (!run?.nativeSessionId || !run.finishedAt) continue;
+    const held = [...warmNativeSessions.values()].some(entry => entry.companyId === owner.companyId
+      && (entry.runId === owner.runId || entry.normalizedSessionId === run.nativeSessionId));
+    if (held) continue;
+    await recordWarmSessionOwnerClosed(db, { companyId: owner.companyId, runId: owner.runId,
+      controllerBootId: currentControllerBootId(), notHeld: true });
+  }
+}
+
 /** The owner runs of this process's warm sessions that a waiting run names, read from the wait rows. Used when a
  * notification carried no hint (a reconnect), so a request is not lost with it. */
 async function warmOwnerRunsWaitedOn(db: Db) {
@@ -2013,8 +2033,12 @@ function listenForWarmOwnerHandover(db: Db): void {
         const owner = readWarmOwnerHandoverHint(hint);
         if (owner?.controllerBootId === bootId) named.push(owner);
       }
-      if (named.length > 0) handOverIdleWarmNativeSessions(scope, named);
-      else if (hints === undefined) {
+      if (named.length > 0) {
+        handOverIdleWarmNativeSessions(scope, named);
+        void answerWarmOwnerWaitsNotHeld(db, named).catch(error => {
+          logger.warn(boundedErrorFields(error), "could not answer a run waiting on a warm session this controller does not hold");
+        });
+      } else if (hints === undefined) {
         void warmOwnerRunsWaitedOn(db).then(owners => handOverIdleWarmNativeSessions(scope, owners)).catch(error => {
           logger.warn(boundedErrorFields(error), "could not read the runs waiting on this controller's warm sessions");
         });
