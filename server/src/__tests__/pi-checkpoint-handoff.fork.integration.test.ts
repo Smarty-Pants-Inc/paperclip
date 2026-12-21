@@ -5,10 +5,10 @@ import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, environments, heartbeatRuns, instanceSettings,
-  issueComments, issues, projects } from "@paperclipai/db";
+  issueComments, issues, nativeRunFinalizations, projects } from "@paperclipai/db";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../realtime/runner-prp-ws.js";
@@ -69,7 +69,7 @@ describe.each(["checkpoint", "upgrade"])("Pi session on the %s board", (board) =
 
   async function exercise(report: unknown, options: {
     refuse?: boolean; sameModel?: boolean; sameRoute?: boolean; legacy?: boolean; large?: boolean; fresh?: boolean;
-    chat?: boolean; damaged?: boolean;
+    chat?: boolean; damaged?: boolean; race?: "writer" | "generation";
   } = {}) {
     const runtimeRoot = server.root;
     const { db, apiUrl } = server;
@@ -85,6 +85,8 @@ describe.each(["checkpoint", "upgrade"])("Pi session on the %s board", (board) =
     let result: unknown;
     let threadId = "", turnId = "";
     let refuse = false;
+    let beforeRefusal: (() => Promise<void>) | undefined;
+    let refusedRunId: string | undefined;
     const gateway = createServer(async (req, res) => {
       if (req.url?.endsWith("/models")) {
         res.writeHead(200, { "Content-Type": "application/json" });
@@ -100,6 +102,7 @@ describe.each(["checkpoint", "upgrade"])("Pi session on the %s board", (board) =
       } else if (method === "thread/start" || method === "thread/resume") {
         methods.push(method);
         if (method === "thread/resume" && refuse) {
+          await beforeRefusal?.();
           frames.push({ id, error: { code: -32000, message: words, data: { providerFailure: {
             schema: `paperclip.provider-failure.v${schemaVersion}`, provider: "pi_rpc", phase: "startup",
             category: "invalid_request", retryability: "requires_action", providerCode: refused, message: words } } } });
@@ -188,6 +191,7 @@ const lines = require("node:readline").createInterface({ input: process.stdin })
       }
       async function launch(execution: NativeExecutionInput) {
         const { runId } = execution.binding;
+        if (refuse && options.race) refusedRunId = runId;
         authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, apiUrl, storage: server.storage });
         const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         const contract = execution.completionContract.contract;
@@ -264,13 +268,13 @@ const lines = require("node:readline").createInterface({ input: process.stdin })
       async function readBack() {
         const runs = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId))).orderBy(asc(heartbeatRuns.createdAt));
-        const run = runs.at(-1)!;
+        const run = refusedRunId ? runs.find(row => row.id === refusedRunId)! : runs.at(-1)!;
         console.info("checkpoint run", board, issueId, run.id, run.status, run.errorCode, run.nativeSessionId, methods, sent.length);
         const response = await fetch(`${apiUrl}/api/agents/${agentId}/task-sessions`, { headers: { cookie } });
         expect(response.status).toBe(200);
-        const rows = await response.json() as { taskKey: string; sessionParamsJson: Record<string, unknown> }[];
-        const saved = rows.find(row => row.taskKey === issueId)?.sessionParamsJson;
-        return { run, saved, count: runs.length };
+        const rows = await response.json() as { taskKey: string; lastRunId: string; sessionParamsJson: Record<string, unknown> }[];
+        const row = rows.find(item => item.taskKey === issueId);
+        return { run, saved: row?.sessionParamsJson, lastRunId: row?.lastRunId, count: runs.length };
       }
       const prior = options.legacy ? await seedPreviousSession() : await send(true);
       expect(prior.run.status, prior.run.error ?? undefined).toBe("succeeded");
@@ -283,6 +287,42 @@ const lines = require("node:readline").createInterface({ input: process.stdin })
         expect(prior.saved).not.toHaveProperty("paperclipPiCheckpoint");
         expect(prior.run.contextSnapshot).not.toHaveProperty("aiSelection");
         expect(prior.run.contextSnapshot?.aiConnection).toMatchObject({ connectionId });
+      }
+      if (options.race) {
+        // Commit the competing write after the driver sees the resume, before it answers.
+        const laterRunId = randomUUID();
+        const checkpoint = { state: "readable", reportedByRunId: laterRunId };
+        beforeRefusal = async () => {
+          if (options.race === "generation") {
+            await db.update(issues).set({ conversationSessionGeneration: 1 }).where(eq(issues.id, issueId));
+          } else {
+            await db.transaction(async tx => {
+              const sessionId = prior.run.nativeSessionId;
+              await tx.insert(heartbeatRuns).values({ id: laterRunId, companyId, agentId, issueId, scopeKind: "issue",
+                responsibleUserId: userId, runtimeMode: "native", driverKind: "pi_rpc", nativeIssueId: issueId,
+                nativeSessionId: sessionId, sessionIdAfter: sessionId, contextSnapshot: { conversationSessionGeneration: 0 },
+                status: "succeeded", startedAt: new Date(), finishedAt: new Date() });
+              await tx.update(agentTaskSessions).set({ lastRunId: laterRunId,
+                sessionParamsJson: sql`jsonb_set(${agentTaskSessions.sessionParamsJson}, '{paperclipPiCheckpoint}', ${JSON.stringify(checkpoint)}::jsonb)`,
+              }).where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, agentId),
+                eq(agentTaskSessions.taskKey, issueId), eq(agentTaskSessions.adapterType, "paperclip_runner")));
+            });
+          }
+        };
+        refuse = true;
+        const stopped = await send(false);
+        expect(stopped.run.errorCode).toBe("native_checkpoint_resume_refused");
+        expect(stopped.run.error).toContain(words);
+        expect(methods).toEqual(["thread/start", "thread/resume"]);
+        expect(sent).toHaveLength(1);
+        const [failure] = await db.select({ detail: nativeRunFinalizations.failureDetail })
+          .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, stopped.run.id));
+        const binding = failure?.detail?.piCheckpointBinding;
+        console.info("late refusal", options.race, stopped.run.id, stopped.lastRunId, stopped.saved?.paperclipPiCheckpoint, binding);
+        expect(stopped.lastRunId).toBe(options.race === "writer" ? laterRunId : prior.run.id);
+        expect(stopped.saved).toEqual(options.race === "writer" ? { ...prior.saved, paperclipPiCheckpoint: checkpoint } : prior.saved);
+        expect(binding).toBe(options.race === "writer" ? "checkpoint_changed" : "generation_changed");
+        return { prior, next: stopped, methods, input: sent[0]!, fact, reads, toolOnly, toolRead };
       }
       if (options.refuse) {
         refuse = true;
@@ -383,6 +423,12 @@ const lines = require("node:readline").createInterface({ input: process.stdin })
       expect(next.run.nativeSessionId).not.toBe(prior.run.nativeSessionId);
       expect(input.split("\n")[0]).toContain(prior.run.id);
       expect(reads).toEqual(["events", "log"]);
+    }, 120_000);
+    it("does not bind a later writer's checkpoint on a late refusal", async () => {
+      await exercise({ state: "none" }, { chat: true, race: "writer" });
+    }, 120_000);
+    it("does not bind the previous conversation generation on a late refusal", async () => {
+      await exercise({ state: "none" }, { chat: true, race: "generation", sameModel: true });
     }, 120_000);
     it("does not resend a refused message and starts fresh on the next send", async () => {
       const { prior, next } = await exercise({ state: "none" }, { refuse: true, chat: true });
