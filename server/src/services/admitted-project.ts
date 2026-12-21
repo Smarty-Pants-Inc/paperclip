@@ -13,6 +13,7 @@
  * A run admitted before this key existed has none and keeps its saved `projectId`.
  */
 import { and, eq } from "drizzle-orm";
+import type { PgInsertValue } from "drizzle-orm/pg-core";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 
@@ -46,7 +47,8 @@ export async function readStoredTaskProject(db: Pick<Db, "select">, companyId: s
   return stored ? stored.projectId ?? null : undefined;
 }
 
-type RunInsert = typeof heartbeatRuns.$inferInsert;
+// What drizzle's own insert accepts (a column may be an SQL expression), so a caller's values pass through unchanged.
+type RunInsert = PgInsertValue<typeof heartbeatRuns>;
 type RunWriter = Pick<Db, "select" | "insert">;
 
 /**
@@ -80,7 +82,9 @@ export function insertHeartbeatRun(tx: RunWriter) {
       // The builder is boxed: a drizzle builder is itself thenable, and returning it from an async function would run it.
       const prepare = async () => ({ builder: tx.insert(heartbeatRuns).values({
         ...values,
-        contextSnapshot: await withMintedAdmittedProject(tx, values.companyId, values.issueId, values.contextSnapshot as Record<string, unknown> | null | undefined),
+        contextSnapshot: typeof values.companyId === "string" && (values.issueId === undefined || values.issueId === null || typeof values.issueId === "string")
+          ? await withMintedAdmittedProject(tx, values.companyId, values.issueId, values.contextSnapshot as Record<string, unknown> | null | undefined)
+          : values.contextSnapshot,
       }) });
       return {
         returning: async (): Promise<Array<typeof heartbeatRuns.$inferSelect>> => (await prepare()).builder.returning(),

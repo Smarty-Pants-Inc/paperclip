@@ -1601,7 +1601,7 @@ interface ToolDiscoveryScope {
   agentId: string;
   runId: string;
   agentChecked: Map<string, Promise<boolean>>;
-  runContext: Map<string, Promise<{ issueId: string | null; projectId: string | null }>>;
+  runContext: Map<string, Promise<{ issueId: string | null; projectId: string | null; issueProjectId: string | null }>>;
   capturedIdentity: Map<string, Promise<{ identityContextId?: string; responsibleUserId?: string | null } | null>>;
   guestBotConnection: Map<string, Promise<string | null>>;
   connectedMcpTools: Map<string, Promise<{

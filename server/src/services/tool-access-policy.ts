@@ -461,13 +461,7 @@ export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows
     const { id, ...run } = rows.run;
     seed(`run:${id}`, [{ ...run, admittedNoProject: run.admittedNoProject ?? false }]);
   }
-  if (rows.issue) {
-    seed(`issue:${rows.issue.id}`, [{ companyId: rows.issue.companyId, projectId: rows.issue.projectId }]);
-    // The same row, read as the run's saved issue to detect a project move after admission.
-    if (rows.run?.issueId === rows.issue.id) {
-      seed(`run-saved-issue:${rows.issue.id}`, [{ companyId: rows.issue.companyId, projectId: rows.issue.projectId }]);
-    }
-  }
+  if (rows.issue) seed(`issue:${rows.issue.id}`, [{ companyId: rows.issue.companyId, projectId: rows.issue.projectId }]);
   if (rows.project) seed(`project:${rows.project.id}`, [{ companyId: rows.project.companyId }]);
   if (rows.connections) {
     for (const connection of rows.connections) {
@@ -1988,6 +1982,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let movedAfterAdmission: { issueId: string; admittedProjectId: string } | null = null;
     let movedToProjectId: string | null = null;
     let admittedNoProject = false;
+    let runSaved: { issueId: string; projectId: string | null; admittedNoProject: boolean } | null = null;
     if (heartbeatRunId) {
       const runId = heartbeatRunId;
       let runRows: Array<{
@@ -2038,23 +2033,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
       issueId = runIssueId ?? issueId;
       projectId = runProjectId ?? projectId;
-      if (runIssueId && run.admittedNoProject && !runProjectId) {
-        // Admitted under no project: the task's project now is a move INTO that project. Its blocks apply; its grants do not.
-        const savedIssueId = runIssueId;
-        const [savedIssue] = await cachedRead(cache, cacheState, `run-saved-issue:${savedIssueId}`, async () =>
-          db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, savedIssueId)));
-        admittedNoProject = true;
-        if (savedIssue && savedIssue.companyId === input.companyId && savedIssue.projectId) movedToProjectId = savedIssue.projectId;
-      }
-      if (runIssueId && runProjectId) {
-        const savedIssueId = runIssueId;
-        const [savedIssue] = await cachedRead(cache, cacheState, `run-saved-issue:${savedIssueId}`, async () =>
-          db.select({ companyId: issues.companyId, projectId: issues.projectId }).from(issues).where(eq(issues.id, savedIssueId)));
-        if (savedIssue && savedIssue.companyId === input.companyId && savedIssue.projectId !== runProjectId) {
-          movedAfterAdmission = { issueId: savedIssueId, admittedProjectId: runProjectId };
-          movedToProjectId = savedIssue.projectId;
-        }
-      }
+      // Whether the run's own task moved is read from the same issue row as the context check below: no extra read.
+      if (runIssueId) runSaved = { issueId: runIssueId, projectId: runProjectId, admittedNoProject: Boolean(run.admittedNoProject) };
       routineId = runRoutineId ?? routineId;
     }
 
@@ -2078,6 +2058,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       const [issue] = issueRows;
       if (!issue || issue.companyId !== input.companyId) {
         return { ok: false, redaction, decision: decision("deny", "deny_company_boundary", "Issue context is outside the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
+      }
+      if (runSaved && runSaved.issueId === contextIssueId) {
+        if (runSaved.projectId && issue.projectId !== runSaved.projectId) {
+          movedAfterAdmission = { issueId: runSaved.issueId, admittedProjectId: runSaved.projectId };
+          movedToProjectId = issue.projectId;
+        } else if (runSaved.admittedNoProject && !runSaved.projectId) {
+          // Admitted under no project: the task's project now is a move INTO that project. Its blocks apply; its grants do not.
+          admittedNoProject = true;
+          if (issue.projectId) movedToProjectId = issue.projectId;
+        }
       }
       // A task moved after its run was admitted: the run keeps the project it was admitted with (the moved-to
       // project's blocks still apply, see movedToProjectId). Only the run's own saved issue and project qualify.
