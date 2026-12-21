@@ -2060,7 +2060,7 @@
         },
         "wake": {
           "additionalProperties": false,
-          "description": "Present when the committed assignment wake was deferred because the assignee is temporarily unavailable.",
+          "description": "Present when the committed assignment could not start its wake yet. deferred means a Resume re-admits it; needs_intervention means a person must first clear the named reason.",
           "properties": {
             "message": {
               "type": "string"
@@ -2070,7 +2070,10 @@
               "type": "string"
             },
             "status": {
-              "const": "deferred"
+              "enum": [
+                "deferred",
+                "needs_intervention"
+              ]
             }
           },
           "required": [
@@ -4418,7 +4421,10 @@
               "type": "string"
             },
             "status": {
-              "const": "deferred"
+              "enum": [
+                "deferred",
+                "needs_intervention"
+              ]
             }
           },
           "required": [

@@ -111,7 +111,7 @@ const operationReceipt = object(
 const deferredWakeSchema: PaperclipJsonSchema = {
   type: "object",
   properties: {
-    status: { const: "deferred" },
+    status: { enum: ["deferred", "needs_intervention"] },
     reason: { type: "string", minLength: 1 },
     message: { type: "string" },
   },

@@ -29,9 +29,9 @@ export const createTaskKvLabelsSchema = {
 
 const deferredWakeSchema = {
   "type": "object",
-  "description": "Present when the committed assignment wake was deferred because the assignee is temporarily unavailable.",
+  "description": "Present when the committed assignment could not start its wake yet. deferred means a Resume re-admits it; needs_intervention means a person must first clear the named reason.",
   "properties": {
-    "status": { "const": "deferred" },
+    "status": { "enum": ["deferred", "needs_intervention"] },
     "reason": { "type": "string", "minLength": 1 },
     "message": { "type": "string" }
   },

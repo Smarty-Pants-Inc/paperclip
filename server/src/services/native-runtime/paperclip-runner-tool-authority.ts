@@ -454,13 +454,17 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
-/** A wake refused after its mutation committed and its wait was saved is a
- * deferred outcome of the committed call, not a failed call. */
-function deferredWake(error: PersistedExecutionWaitRefusal): Record<string, unknown> {
+/** A wake refused after its mutation committed and its wait was saved keeps
+ * the committed receipt, but only a wait a Resume can re-admit is deferred.
+ * A budget stop or a paused assignee that recovery must block needs intervention. */
+function deferredWake(error: PersistedExecutionWaitRefusal, options: { priorRunStopped?: boolean } = {}): Record<string, unknown> {
   const details = record(error.details);
+  const reason = typeof details.scopeType === "string" ? "budget.blocked" : "agent.not_invokable";
+  const resumable = !options.priorRunStopped && reason === "agent.not_invokable"
+    && details.reason === "paused" && details.status === "paused";
   return {
-    status: "deferred",
-    reason: typeof details.scopeType === "string" ? "budget.blocked" : "agent.not_invokable",
+    status: resumable ? "deferred" : "needs_intervention",
+    reason,
     message: error.message,
   };
 }
@@ -4020,7 +4024,7 @@ export class PaperclipRunnerToolAuthority {
           ...(row ? { task: {
             id: row.id, identifier: row.identifier, status: row.status, assigneeActorId: row.assigneeAgentId,
           } } : {}),
-          wake: deferredWake(error),
+          wake: deferredWake(error, { priorRunStopped: Boolean(prepared?.executionRunId) }),
         };
       }
     }
