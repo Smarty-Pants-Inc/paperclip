@@ -25,6 +25,7 @@ import {
   GIT_CREDENTIAL_TOKEN_ENV_KEY,
   resolveGitHubApiCredential,
   resolveManagedGitHubCredential,
+  resolveManagedGitHubIdentitySelection,
 } from "./git-credentials.js";
 import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
 import { secretService } from "./secrets.js";
@@ -180,6 +181,30 @@ async function saveGitHubSummary(
     .update(runIdentityContexts)
     .set({ github: summary })
     .where(eq(runIdentityContexts.id, context.id));
+}
+
+// Fork: presence check for lazy native GitHub bridge startup.
+/** Presence check for bridge startup: any active managed GitHub grant for the live run identity counts. */
+export async function runHasLiveGitHubGrant(
+  db: Db,
+  input: { companyId: string; agentId: string; runId: string; responsibleUserId?: string | null },
+): Promise<boolean> {
+  const { run, context } = await captureRunIdentityWithRetry(db, {
+    companyId: input.companyId,
+    agentId: input.agentId,
+    runId: input.runId,
+  }, { readScope: "github_credentials" });
+  if (!context) return false;
+  const responsibleUserId = input.responsibleUserId !== undefined
+    ? input.responsibleUserId
+    : context.cause === "company_default" ? null : context.responsibleUserId;
+  const selection = await resolveManagedGitHubIdentitySelection(db, run.companyId, {
+    agentId: run.agentId,
+    responsibleUserId,
+    allowStandingDelegation: false,
+    anyLive: true,
+  });
+  return Boolean(selection.grant);
 }
 
 /** No company secrets or ambient credentials are consulted by this path. */

@@ -16,6 +16,8 @@ import { boundRunIssueId, boundRunIssueIdSql, runTaskContextColumn } from "./run
 import { isUuidLike } from "@paperclipai/shared";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
+// Fork: notify active GitHub access handles when a steered identity is accepted.
+import { notifyRunIdentityAccepted } from "./github-access-identity-events.js";
 
 /** Resolve an explicit click from persisted receipts, never caller context or message authors. */
 export async function explicitOperatorRunIdentity(
@@ -644,7 +646,10 @@ export async function acceptSteeredIdentity(
       ),
     )
     .returning();
-  if (accepted) await activate(executor, accepted);
+  if (accepted) {
+    await activate(executor, accepted);
+    notifyRunIdentityAccepted({ runId: accepted.runId, responsibleUserId: accepted.responsibleUserId });
+  }
 }
 
 const runIdentityFields = {

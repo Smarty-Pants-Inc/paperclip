@@ -2,6 +2,8 @@ import { assertSecretsIssuedForAddress, lockGrantsThenConnection } from "../../c
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { lockAgentRuntimeEvents } from "../../agent-runtime-locks.js";
 import { notifyGitHubCredentialChange } from "../../github-connection-notifications.js";
+// Fork: active native GitHub access notices grant activation after commit.
+import { notifyGitHubGrantActivated } from "../../github-access-identity-events.js";
 import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import { connectionActorUserId } from "../actor.js";
@@ -512,6 +514,7 @@ replaceConnectionGrantMembers: async (
         return created;
       });
       if (!grant) throw new Error("Failed to create connection installation");
+      if (connection.config?.sourceTemplateKey === "github") notifyGitHubGrantActivated({ companyId: connection.companyId });
       await db.insert(toolAccessAuditEvents).values({
         companyId: connection.companyId,
         connectionId: connection.id,
