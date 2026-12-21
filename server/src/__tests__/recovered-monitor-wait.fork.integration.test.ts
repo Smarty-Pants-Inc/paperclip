@@ -37,7 +37,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const chat = scenario === "chat" || scenario === "chat after reconciliation" || scenario === "chat with prerequisite";
     const { companyId, runtimeRoot, temporary } = fixture.current;
     // Give each claim probe its own queue, including when an earlier assertion failed.
-    const agentId = scenario === "chat with prerequisite" ? randomUUID() : fixture.current.agentId;
+    const agentId = ["chat with prerequisite", "board block", "board answer"].includes(scenario) ? randomUUID() : fixture.current.agentId;
     const db = createDb(temporary.connectionString);
     if (agentId !== fixture.current.agentId) await db.insert(agents).values({ id: agentId, companyId,
       name: `Monitor ${agentId}`, role: "engineer", status: "active", adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } });
@@ -144,7 +144,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     await db.update(heartbeatRuns).set({ nativePhase: "result_accepted" }).where(eq(heartbeatRuns.id, runId));
     const reopen = scenario === "reopened prerequisite";
     const prerequisiteId = randomUUID();
-    const completed = reopen || scenario === "chat with prerequisite";
+    const completed = reopen || scenario === "chat with prerequisite" || scenario === "board answer";
     if (scenario === "dependency" || completed) {
       await db.insert(issues).values({ companyId, id: prerequisiteId, title: "Review prerequisite",
         status: completed ? "done" : "todo", completedAt: completed ? new Date() : null });
@@ -205,15 +205,15 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     return { db, issueId, agentId, userId, companyId, monitor, owner, task, settle, decisions, holds, resultJson, run, prerequisiteId };
   }
 
-  async function checkDispatch(f: Awaited<ReturnType<typeof recover>>, expected: boolean) {
+  async function checkDispatch(f: Awaited<ReturnType<typeof recover>>, expected: boolean, at?: Date) {
     // Hold capacity so no provider starts. The scheduler visits the entire database;
     // count only this task's durable receipt, even if another check also came due.
     const [busy] = await f.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
     try {
       const heartbeat = heartbeatService(f.db);
-      const tick = await heartbeat.tickIssueMonitors();
+      const tick = await heartbeat.tickIssueMonitors(at);
       if (expected) expect.soft(tick.triggered).toBeGreaterThan(0);
-      await heartbeat.tickIssueMonitors();
+      await heartbeat.tickIssueMonitors(at);
       const wakes = await f.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
         eq(agentWakeupRequests.reason, "issue_monitor_due"), eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${f.issueId}:${f.monitor.nextCheckAt}`)));
       expect(wakes.map(wake => wake.runId)).toEqual(expected ? [expect.any(String)] : []);
@@ -222,11 +222,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     }
   }
 
-  it.each(["after restoration", "after admission"])("waits for a prerequisite reopened %s before running the chat check", async when => {
-    const f = await recover("in_progress", "chat with prerequisite");
-    const { db, companyId, agentId, issueId, userId, prerequisiteId } = f;
-    expect(await f.decisions()).toMatchObject([{ reasonCode: "scheduled_monitor_preserved" }]);
-    await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId: f.run.id });
+  function board({ db, companyId, userId }: Awaited<ReturnType<typeof recover>>) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -236,6 +232,84 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(fixture.current.runtimeRoot, "attachments")))));
     app.use(errorHandler);
+    return app;
+  }
+
+  it.each(["queued", "before checkout"])("never clears a person's new block: %s", async when => {
+    const f = await recover("in_progress", "board block");
+    const { db, companyId, issueId, agentId } = f;
+    const descriptor = { owner: "board", action: "Wait for sign-off" };
+    await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
+    const [wake] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${issueId}:${f.monitor.nextCheckAt}`)));
+    const block = async () => {
+      await request(board(f)).patch(`/api/issues/${issueId}`).send({ status: "blocked", unblockDescriptor: descriptor }).expect(200);
+      expect(await f.task()).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
+    };
+    if (when === "queued") await block();
+    const attempts: string[] = [], selections: string[] = [];
+    const worker = heartbeatService(db, {
+      beforeRunAttempt: async id => {
+        attempts.push(id);
+        if (when === "before checkout") await block();
+      },
+      beforeNativeRuntimeSelection: async id => {
+        selections.push(id);
+        throw new Error("The stale check must not reach provider selection");
+      },
+    });
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
+    expect.soft(attempts).toEqual(when === "queued" ? [] : [run.id]);
+    expect.soft(selections).toEqual([]);
+    expect.soft(run.status).toBe("cancelled");
+    expect(await f.task()).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
+  }, 60_000);
+
+  it("an intervening board answer does not erase a restored check's prerequisite", async () => {
+    const f = await recover("in_progress", "board answer");
+    const { db, companyId, issueId, agentId, userId, prerequisiteId } = f;
+    const question = await issueService(db).addComment(issueId, "Is the report ready?", { userId });
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
+      nativeSessionId: randomUUID(), runnerInstanceId: randomUUID(), status: "running", responsibleUserId: userId,
+      startedAt: sql`now()`, completionContractId: f.run.completionContractId, completionContractSha256: f.run.completionContractSha256,
+      contextSnapshot: { issueId, source: "issue.comment", wakeCommentId: question.id, wakeCommentIds: [question.id] } });
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, runId, source: "automation",
+      reason: "issue_commented", requestedByActorType: "user", requestedByActorId: userId, status: "claimed",
+      payload: { issueId, commentId: question.id } }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: wake.id }).where(eq(heartbeatRuns.id, runId));
+    await issueService(db).checkout(issueId, agentId, ["in_progress"], runId);
+    const resultJson = { terminal: f.resultJson.terminal, result: { ...f.resultJson.result, summary: "I will check again later.",
+      completionClaim: { ...f.resultJson.result.completionClaim, remainingWork: [] },
+      continuation: { kind: "response_wake", summary: "Wait for input", idempotencyKey: "answer" } } };
+    const canonicalSha256 = `sha256:${nativeSha256({ ...resultJson, turnId: null })}`;
+    const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: f.run.completionContractSha256, canonicalSha256 })}`;
+    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: f.run.completionContractId!,
+      serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "result_accepted", resultId: result.id });
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const [answer] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+    expect(answer.reasonCode).toBe("board_response_waiting");
+    expect(await f.task()).toMatchObject({ lastStatusDecisionId: answer.id, monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
+    await request(board(f)).post(`/api/issues/${prerequisiteId}/comments`).send({ body: "Check this again.", reopen: true }).expect(201);
+    vi.setSystemTime(new Date(Date.parse(f.monitor.nextCheckAt) + 1));
+    onTestFinished(() => { vi.useRealTimers(); });
+    await checkDispatch(f, false);
+    const retryAt = readIssueMonitorDeferral((await f.task()).executionState, f.monitor.nextCheckAt)?.retryAt;
+    expect(retryAt).toBeTruthy();
+    await issueService(db).update(prerequisiteId, { status: "done", actorUserId: userId });
+    vi.setSystemTime(new Date(retryAt!));
+    await checkDispatch(f, true);
+  }, 60_000);
+
+  it.each(["after restoration", "after admission"])("waits for a prerequisite reopened %s before running the chat check", async when => {
+    const f = await recover("in_progress", "chat with prerequisite");
+    const { db, companyId, agentId, issueId, userId, prerequisiteId } = f;
+    expect(await f.decisions()).toMatchObject([{ reasonCode: "scheduled_monitor_preserved" }]);
+    await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId: f.run.id });
+    const app = board(f);
     const starts: string[] = [];
     const worker = heartbeatService(db, { beforeRunAttempt: async id => {
       starts.push(id);
