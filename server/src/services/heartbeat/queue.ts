@@ -4899,7 +4899,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
 
-    // Fork: an explicit pick is not permission to copy another task's session fields into this wake.
+    // Fork: an explicit Resume can fail before dispatch. It must neither
+    // consume a deferred Send nor acquire another request's identity.
+    if (opts.manualUserWake && reason === "resume_process_lost_run") opts = { ...opts, allowRunCoalescing: false };
+    // An explicit pick is not permission to copy another task's session fields into this wake.
     const explicitResumeSession = agent.adapterType === "paperclip_runner" && issueId && requestedResume &&
       (requestedResume.issueId !== issueId || requestedResume.taskKey !== issueId) ? null : requestedResume;
     if (requestedResume && !explicitResumeSession) enrichedContextSnapshot.resumeTaskMismatch = true;
@@ -7163,17 +7166,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A just-finished run may have left older person input deferred.
           // Serialize this decision with admission, not with a later sweep: a
           // new comment must not create an old-session run ahead of /new.
-          // Chats only: an ordinary task's new comment takes the saved ones
-          // with it on the normal path, so holding it there answers twice.
-          if (opts.requestedByActorType === "user" && wakeCommentId && isConversation(issue)) {
+          // Fork: an ordinary task normally folds in earlier comments. A saved
+          // recovery has its own identity, so dispatch that receipt first, as
+          // for an older chat message, before accepting a different opening.
+          if (opts.requestedByActorType === "user" && wakeCommentId) {
             const incomingReceiptId = executionWaitRequestId ?? receiptRequest?.id;
             const older = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
               eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
               eq(agentWakeupRequests.requestedByActorType, "user"),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+              isConversation(issue) ? undefined :
+                sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,savedInputFreshContinuation,wakeId}' = ${agentWakeupRequests.id}::text`,
+              // Order stored receipts against each other. A new task Send has
+              // no slot yet and must not overtake an already committed recovery.
               incomingReceiptId ? wakeDispatchesBefore(incomingReceiptId, issue.companyId)
-                : wakeDispatchesBeforeNewReceipt(incomingRequestedAt),
+                : isConversation(issue) ? wakeDispatchesBeforeNewReceipt(incomingRequestedAt) : undefined,
               // Input-only handbacks join this run's first turn; they do not
               // block a new person's request behind an exhausted retry budget.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,

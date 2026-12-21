@@ -94,7 +94,8 @@ export function wakeMustNotJoinActiveRun(
 }
 
 export function hasRecoveryOpening(context: Record<string, unknown>): boolean {
-  return Boolean(context.savedInputFreshContinuation) || context.source === "execution.reconciled";
+  return Boolean(context.savedInputFreshContinuation) || context.source === "execution.reconciled" ||
+    (context.wakeReason === "resume_process_lost_run" && Boolean(context.resumeFromRunId));
 }
 
 const WAKE_REASONS_KEY = "wakeReasons";

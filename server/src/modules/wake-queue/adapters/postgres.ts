@@ -1509,6 +1509,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
             // Fork: keep the recovered input separate even before its run is queued.
             sql`${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> 'savedInputFreshContinuation' is null`,
+            // Fork: the reverse order (Resume first) must keep the later Send separate too.
+            sql`${agentWakeupRequests.payload}->>'resumeFromRunId' is null`,
             // A run-detail Retry cannot absorb other requests or change sources.
             sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' is null`,
             // A passive handback cannot absorb a newly authorized request:
