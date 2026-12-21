@@ -11,7 +11,7 @@ import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
 import { encodedValueForms, hasUnsafeView, holdsEncodedValue, type EncodedForms } from "./trace-search-encoded-forms.js";
-import { traceSearchDenyObjectKey, traceSearchDenyRuns } from "./trace-search-deny-list.js";
+import { traceSearchDenyLocation, traceSearchDenyRuns } from "./trace-search-deny-list.js";
 
 type TraceSearch = typeof TraceSearchPackage;
 
@@ -65,7 +65,7 @@ export function traceSearchReady(): Promise<TraceSearch | null> {
  * company, else null. It is offered only when PAPERCLIP_TRACE_SEARCH_ENABLED
  * is true, PAPERCLIP_TRACE_SEARCH_COMPANY_IDS (comma-separated company
  * ids) lists the company, AND the company has a deny-list object location
- * configured in PAPERCLIP_TRACE_SEARCH_DENY_KEYS. An absent or empty list
+ * configured in PAPERCLIP_TRACE_SEARCH_DENY_URIS. An absent or empty list
  * admits no company; a company with no deny-list location has search disabled
  * (never unfiltered search).
  */
@@ -74,7 +74,7 @@ export function traceSearchDefinition(companyId: string): Record<string, unknown
   const allowed = (process.env.PAPERCLIP_TRACE_SEARCH_COMPANY_IDS ?? "").split(",").map(id => id.trim().toLowerCase()).filter(Boolean);
   if (!allowed.includes(companyId.toLowerCase())) return null;
   try {
-    if (!traceSearchDenyObjectKey(companyId)) return null;
+    if (!traceSearchDenyLocation(companyId)) return null;
   } catch {
     return null;
   }
@@ -90,7 +90,7 @@ const LOGGED_ERROR_CODES = new Set(["trace_search_assume_role_empty", "trace_sea
   "trace_search_company_id_invalid", "trace_search_embedder_required", "trace_search_exclude_run_ids_too_many",
   "trace_search_mode_invalid", "trace_search_queries_invalid", "trace_search_top_k_invalid",
   "trace_search_secret_tool_catalog_invalid", "trace_search_secret_tool_catalog_unavailable",
-  "trace_search_deny_keys_invalid", "trace_search_deny_location_unset", "trace_search_deny_list_unreadable",
+  "trace_search_deny_uris_invalid", "trace_search_deny_location_unset", "trace_search_deny_list_unreadable",
   "trace_search_deny_list_invalid", "trace_search_deny_list_company_mismatch",
   "search_traces_unavailable", "run_secret_registry_unreadable"]);
 
@@ -248,7 +248,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
   if (!search) return UNAVAILABLE;
   try {
     const args = search.parseSearchTracesArgs(input);
-    const listedRuns = await traceSearchDenyRuns(binding.companyId);
+    const listedRuns = await traceSearchDenyRuns(binding.companyId, search.traceSearchQueryIdentity());
     const deps = search.defaultSearchTracesDeps();
     const budget = search.LIMITS.maxCandidates;
     const runs = new Map<string, { link: string | null; agent: string }>();

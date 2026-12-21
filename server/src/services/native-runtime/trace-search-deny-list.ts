@@ -1,45 +1,63 @@
-import type { Readable } from "node:stream";
-import { loadStorageConfig } from "../../storage/config.js";
-import { createStorageProviderFromConfig } from "../../storage/provider-registry.js";
+import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 
 /**
- * The outside ingest job writes one JSON object per company at a fixed object-store key:
+ * The outside ingest job writes one JSON object per company at a configured S3 URI:
  * `{ format: "trace-search-deny/v1", company_id, runs: { "<run uuid>": { conversation, reason, minute, pass } } }`.
  * A listed run's conversation later met client data, so none of its passages may be returned.
  *
  * The location is deployment configuration, not an agent argument:
- * PAPERCLIP_TRACE_SEARCH_DENY_KEYS is a comma-separated list of "<company uuid>=<object key>" entries.
+ * PAPERCLIP_TRACE_SEARCH_DENY_URIS is a comma-separated list of "<company uuid>=s3://<bucket>/<key>" entries.
  * A company with no entry has trace search disabled (definition omitted, direct calls refuse).
- * The object is read once per search call through the deployment's configured storage provider
- * (PAPERCLIP_STORAGE_*: local disk or S3, bucket, prefix, region, endpoint), at a path relative to
- * the configured storage prefix.
+ * The object is read once per search call with a plain S3 GetObject client using the same query-role
+ * credentials provider as the trace search's S3 Vectors client, never the deployment's general
+ * storage provider (whose credentials must not reach this separate bucket).
  */
 export const TRACE_SEARCH_DENY_FORMAT = "trace-search-deny/v1";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_DENY_LIST_BYTES = 4 * 1024 * 1024;
 
+export type TraceSearchDenyLocation = { bucket: string; key: string };
+export type TraceSearchQueryIdentity = {
+  region: string;
+  credentials?: () => Promise<{ accessKeyId: string; secretAccessKey: string; sessionToken?: string; expiration?: Date }>;
+};
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** The object key configured for this company, or null when none is configured. Throws on a malformed setting. */
-export function traceSearchDenyObjectKey(companyId: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  const raw = env.PAPERCLIP_TRACE_SEARCH_DENY_KEYS?.trim();
+function parseS3Uri(uri: string): TraceSearchDenyLocation {
+  const invalid = () => new Error("trace_search_deny_uris_invalid");
+  if (!uri.startsWith("s3://")) throw invalid();
+  const rest = uri.slice(5);
+  const slash = rest.indexOf("/");
+  if (slash <= 0 || slash === rest.length - 1) throw invalid();
+  const bucket = rest.slice(0, slash);
+  const key = rest.slice(slash + 1);
+  if (bucket.length < 3 || bucket.length > 63 || !/^[a-z0-9][a-z0-9.-]*[a-z0-9]$/.test(bucket)) throw invalid();
+  if (!key || key.startsWith("/") || /[\s?#]/.test(key)) throw invalid();
+  return { bucket, key };
+}
+
+/** The S3 object location configured for this company, or null when none is configured. Throws on a malformed setting. */
+export function traceSearchDenyLocation(companyId: string, env: NodeJS.ProcessEnv = process.env): TraceSearchDenyLocation | null {
+  const raw = env.PAPERCLIP_TRACE_SEARCH_DENY_URIS?.trim();
   if (!raw) return null;
   const company = companyId.trim().toLowerCase();
-  if (!UUID.test(company)) throw new Error("trace_search_deny_keys_invalid");
-  let found: string | null = null;
+  if (!UUID.test(company)) throw new Error("trace_search_deny_uris_invalid");
+  let found: TraceSearchDenyLocation | null = null;
   for (const entry of raw.split(",")) {
     const item = entry.trim();
-    if (!item) continue;
+    if (!item) throw new Error("trace_search_deny_uris_invalid");
     const separator = item.indexOf("=");
-    if (separator <= 0) throw new Error("trace_search_deny_keys_invalid");
+    if (separator <= 0) throw new Error("trace_search_deny_uris_invalid");
     const id = item.slice(0, separator).trim().toLowerCase();
-    const objectKey = item.slice(separator + 1).trim();
-    if (!UUID.test(id) || !objectKey) throw new Error("trace_search_deny_keys_invalid");
+    const uri = item.slice(separator + 1).trim();
+    if (!UUID.test(id)) throw new Error("trace_search_deny_uris_invalid");
+    const location = parseS3Uri(uri);
     if (id !== company) continue;
-    if (found !== null) throw new Error("trace_search_deny_keys_invalid");
-    found = objectKey;
+    if (found !== null) throw new Error("trace_search_deny_uris_invalid");
+    found = location;
   }
   return found;
 }
@@ -64,14 +82,18 @@ export function parseTraceSearchDenyList(value: unknown, companyId: string): Set
   return runs;
 }
 
-async function readObjectText(stream: Readable): Promise<string> {
+async function readObjectText(body: unknown): Promise<string> {
+  if (!body || typeof (body as AsyncIterable<unknown>)[Symbol.asyncIterator] !== "function") {
+    throw new Error("trace_search_deny_list_unreadable");
+  }
+  const stream = body as AsyncIterable<Uint8Array | Buffer> & { destroy?: () => void };
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of stream) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += bytes.length;
     if (total > MAX_DENY_LIST_BYTES) {
-      stream.destroy();
+      stream.destroy?.();
       throw new Error("trace_search_deny_list_invalid");
     }
     chunks.push(bytes);
@@ -84,17 +106,22 @@ async function readObjectText(stream: Readable): Promise<string> {
  * malformed document, or document for another company throws a fixed code; the tool maps that
  * to its unavailable refusal (fail closed, never unfiltered results).
  */
-export async function traceSearchDenyRuns(companyId: string): Promise<Set<string>> {
-  const objectKey = traceSearchDenyObjectKey(companyId);
-  if (!objectKey) throw new Error("trace_search_deny_location_unset");
+export async function traceSearchDenyRuns(companyId: string, identity: TraceSearchQueryIdentity): Promise<Set<string>> {
+  const location = traceSearchDenyLocation(companyId);
+  if (!location) throw new Error("trace_search_deny_location_unset");
+  const client = new S3Client({
+    region: identity.region,
+    ...(identity.credentials ? { credentials: identity.credentials } : {}),
+  });
   let text: string;
   try {
-    const provider = createStorageProviderFromConfig(loadStorageConfig());
-    const object = await provider.getObject({ objectKey });
-    text = await readObjectText(object.stream);
+    const output = await client.send(new GetObjectCommand({ Bucket: location.bucket, Key: location.key }));
+    text = await readObjectText(output.Body);
   } catch (error) {
     if (error instanceof Error && error.message === "trace_search_deny_list_invalid") throw error;
     throw new Error("trace_search_deny_list_unreadable");
+  } finally {
+    client.destroy();
   }
   let parsed: unknown;
   try {

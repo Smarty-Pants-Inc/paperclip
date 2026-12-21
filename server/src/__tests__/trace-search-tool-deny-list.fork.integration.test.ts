@@ -27,6 +27,11 @@ const PAGE_SIZE = 100;
 const DENY_FORMAT = "trace-search-deny/v1";
 const DENY_BUCKET = "trace-deny-bucket";
 const DENY_KEY = (companyId: string) => `trace-search/deny/${companyId}.json`;
+const DENY_URI = (companyId: string) => `s3://${DENY_BUCKET}/${DENY_KEY(companyId)}`;
+const QUERY_ROLE_ARN = "arn:aws:iam::123456789012:role/trace-query-test";
+const QUERY_ACCESS_KEY = "ASIAQUERYTEMP000001";
+const QUERY_SECRET_KEY = "query-temp-secret";
+const QUERY_SESSION_TOKEN = "query-temp-token";
 const QUERY = "harbor compass notes";
 
 type StoredVector = {
@@ -235,11 +240,20 @@ function createLocalS3Vectors() {
   };
 }
 
+type S3Request = { method: string; path: string; authorization: string | undefined; securityToken: string | undefined };
+
 /** Local S3 HTTP edge: stores PutObject and serves GetObject path-style. */
 function createLocalS3() {
   const objects = new Map<string, Buffer>();
+  const requests: S3Request[] = [];
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    requests.push({
+      method: request.method ?? "",
+      path: url.pathname,
+      authorization: request.headers.authorization,
+      securityToken: typeof request.headers["x-amz-security-token"] === "string" ? request.headers["x-amz-security-token"] : undefined,
+    });
     const parts = url.pathname.split("/").filter(Boolean).map(part => decodeURIComponent(part));
     const bucket = parts[0] ?? "";
     const key = parts.slice(1).join("/");
@@ -275,7 +289,34 @@ function createLocalS3() {
     response.writeHead(405);
     response.end();
   });
-  return { server, objects };
+  return { server, objects, requests };
+}
+
+/** Local STS HTTP edge: answers AssumeRole with made-up temporary query-role credentials. */
+function createLocalSts() {
+  const assumeRoles: Array<{ roleArn: string; roleSessionName: string }> = [];
+  const server = createServer(async (request, response) => {
+    const raw = await readBody(request);
+    const form = new URLSearchParams(raw.toString("utf8"));
+    const roleArn = form.get("RoleArn") ?? "";
+    const roleSessionName = form.get("RoleSessionName") ?? "";
+    if (request.method !== "POST" || form.get("Action") !== "AssumeRole" || !roleArn || !roleSessionName) {
+      response.writeHead(400, { "content-type": "text/xml" });
+      response.end("<ErrorResponse><Error><Code>InvalidParameterValue</Code><Message>bad request</Message></Error></ErrorResponse>");
+      return;
+    }
+    assumeRoles.push({ roleArn, roleSessionName });
+    response.writeHead(200, { "content-type": "text/xml" });
+    response.end(
+      `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials>`
+      + `<AccessKeyId>${QUERY_ACCESS_KEY}</AccessKeyId><SecretAccessKey>${QUERY_SECRET_KEY}</SecretAccessKey>`
+      + `<SessionToken>${QUERY_SESSION_TOKEN}</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration>`
+      + `</Credentials><AssumedRoleUser><Arn>${roleArn}/${roleSessionName}</Arn>`
+      + `<AssumedRoleId>AROAQUERY:${roleSessionName}</AssumedRoleId></AssumedRoleUser></AssumeRoleResult>`
+      + `<ResponseMetadata><RequestId>1</RequestId></ResponseMetadata></AssumeRoleResponse>`,
+    );
+  });
+  return { server, assumeRoles };
 }
 
 describe("search_traces honors the company deny list and fails closed", () => {
@@ -284,10 +325,15 @@ describe("search_traces honors the company deny list and fails closed", () => {
   let directory: string;
   let vectorsServer: Server;
   let s3Server: Server;
+  let generalServer: Server;
   let vectorsUrl: string;
   let s3Url: string;
+  let stsUrl: string;
+  let generalUrl: string;
   let vectorStore: ReturnType<typeof createLocalS3Vectors>;
   let objectStore: ReturnType<typeof createLocalS3>;
+  let sts: ReturnType<typeof createLocalSts>;
+  const generalRequests: string[] = [];
   let companyId: string;
   let agentId: string;
   let pkg: NonNullable<Awaited<ReturnType<typeof traceSearchReady>>>;
@@ -342,9 +388,17 @@ describe("search_traces honors the company deny list and fails closed", () => {
   beforeAll(async () => {
     vectorStore = createLocalS3Vectors();
     objectStore = createLocalS3();
+    sts = createLocalSts();
     vectorsServer = vectorStore.server;
     s3Server = objectStore.server;
-    [vectorsUrl, s3Url] = await Promise.all([listen(vectorsServer), listen(s3Server)]);
+    generalServer = createServer((request, response) => {
+      generalRequests.push(`${request.method} ${request.url}`);
+      response.writeHead(500);
+      response.end();
+    });
+    [vectorsUrl, s3Url, stsUrl, generalUrl] = await Promise.all([
+      listen(vectorsServer), listen(s3Server), listen(sts.server), listen(generalServer),
+    ]);
     directory = await mkdtemp(join(tmpdir(), "trace-search-deny-"));
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(directory, "master.key"));
@@ -354,11 +408,13 @@ describe("search_traces honors the company deny list and fails closed", () => {
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_REGION", "eu-central-1");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
     vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
-    vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", DENY_BUCKET);
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "general-storage-bucket");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
-    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", s3Url);
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", generalUrl);
     vi.stubEnv("PAPERCLIP_STORAGE_S3_PREFIX", "");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
+    vi.stubEnv("AWS_ENDPOINT_URL_S3", s3Url);
+    vi.stubEnv("AWS_ENDPOINT_URL_STS", stsUrl);
     vi.stubEnv("AWS_ACCESS_KEY_ID", "test-access-key");
     vi.stubEnv("AWS_SECRET_ACCESS_KEY", "test-secret-key");
     vi.stubEnv("AWS_REGION", "eu-central-1");
@@ -392,12 +448,16 @@ describe("search_traces honors the company deny list and fails closed", () => {
     ).returning();
     [runs.caller, runs.listed, runs.unlisted, runs.secondUnlisted] = rows.map(row => row.id);
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_COMPANY_IDS", companyId);
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_KEYS", `${companyId}=${DENY_KEY(companyId)}`);
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", `${companyId}=${DENY_URI(companyId)}`);
   });
 
   beforeEach(async () => {
     vectorStore.clear();
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_KEYS", `${companyId}=${DENY_KEY(companyId)}`);
+    generalRequests.length = 0;
+    objectStore.requests.length = 0;
+    sts.assumeRoles.length = 0;
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", `${companyId}=${DENY_URI(companyId)}`);
     await writeDenyObject(denyList([]));
   });
 
@@ -412,16 +472,18 @@ describe("search_traces honors the company deny list and fails closed", () => {
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_REGION", "eu-central-1");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
     vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
-    vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", DENY_BUCKET);
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "general-storage-bucket");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
-    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", s3Url);
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", generalUrl);
     vi.stubEnv("PAPERCLIP_STORAGE_S3_PREFIX", "");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
+    vi.stubEnv("AWS_ENDPOINT_URL_S3", s3Url);
+    vi.stubEnv("AWS_ENDPOINT_URL_STS", stsUrl);
     vi.stubEnv("AWS_ACCESS_KEY_ID", "test-access-key");
     vi.stubEnv("AWS_SECRET_ACCESS_KEY", "test-secret-key");
     vi.stubEnv("AWS_REGION", "eu-central-1");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_COMPANY_IDS", companyId);
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_KEYS", `${companyId}=${DENY_KEY(companyId)}`);
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", `${companyId}=${DENY_URI(companyId)}`);
   });
 
   afterAll(async () => {
@@ -429,6 +491,8 @@ describe("search_traces honors the company deny list and fails closed", () => {
     await database?.cleanup();
     await close(vectorsServer);
     await close(s3Server);
+    await close(sts.server);
+    await close(generalServer);
     if (directory) await rm(directory, { recursive: true, force: true });
   });
 
@@ -503,10 +567,40 @@ describe("search_traces honors the company deny list and fails closed", () => {
     expect(result.results?.map(hit => hit.entry_id).sort()).toEqual([`${runs.unlisted}#2`, `${runs.listed}#1`].sort());
   });
 
-  it("disables search for a company whose deny list location is unset", async () => {
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_KEYS", "");
-    expect(traceSearchDefinition(companyId)).toBeNull();
+  it("reads the deny list with the trace search query identity, not through the general storage provider", async () => {
     await seed([listedPassage(), unlistedPassage()]);
-    await expectUnavailable();
+    await writeDenyObject(denyList([runs.listed]));
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", QUERY_ROLE_ARN);
+    objectStore.requests.length = 0;
+    generalRequests.length = 0;
+    sts.assumeRoles.length = 0;
+    const result = await search({ mode: "bm25", limit: 1 });
+    expect(result.results?.map(hit => hit.entry_id)).toEqual([`${runs.unlisted}#2`]);
+    expect(generalRequests).toEqual([]);
+    expect(sts.assumeRoles.some(call => call.roleArn === QUERY_ROLE_ARN
+      && call.roleSessionName.startsWith("pi-trace-query-"))).toBe(true);
+    const get = objectStore.requests.find(request => request.method === "GET"
+      && request.path === `/${DENY_BUCKET}/${DENY_KEY(companyId)}`);
+    expect(get).toBeDefined();
+    expect(get?.authorization).toContain(`Credential=${QUERY_ACCESS_KEY}/`);
+    expect(get?.securityToken).toBe(QUERY_SESSION_TOKEN);
+  });
+
+  it("disables search for a company whose deny list location is unset or malformed", async () => {
+    await seed([listedPassage(), unlistedPassage()]);
+    const unsetOrMalformed = [
+      "",
+      `${companyId}=trace-search/deny.json`,
+      `${companyId}=s3://${DENY_BUCKET}`,
+      `${companyId}=s3://${DENY_BUCKET}/`,
+      `not-a-uuid=s3://${DENY_BUCKET}/${DENY_KEY(companyId)}`,
+      `s3://${DENY_BUCKET}/${DENY_KEY(companyId)}`,
+      `${companyId}=s3://${DENY_BUCKET}/${DENY_KEY(companyId)},`,
+    ];
+    for (const value of unsetOrMalformed) {
+      vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", value);
+      expect(traceSearchDefinition(companyId)).toBeNull();
+      await expectUnavailable();
+    }
   });
 });
