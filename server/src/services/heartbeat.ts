@@ -1,4 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
+import { admittedProjectOf } from "./admitted-project.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { harnessCheckoutStatuses } from "./native-runtime/native-tool-call-limit.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
@@ -3118,6 +3119,14 @@ export function heartbeatService(
             : executionProjectId === taskProjectId
               ? taskProjectContext
               : await loadProjectContext(executionProjectId);
+          // Workspace and placement follow the task's LIVE project (above). Project environment, secrets and gateways
+          // follow the project the run was ADMITTED under, which a move to another project must not change
+          // (admitted-project.ts). A run admitted under NO project (an explicit null key) has no project environment,
+          // whatever project the task has now; only a run that predates the key falls back to the project its task has.
+          const admittedProject = admittedProjectOf(context);
+          const admittedProjectContext = admittedProject === undefined ? taskProjectContext
+            : admittedProject === null ? null
+              : admittedProject === taskProjectId ? taskProjectContext : await loadProjectContext(admittedProject);
           const workspacePolicyContext =
             workspaceProjectContext ??
             (!boundSourceWorkspace && !taskWorkspaceIntentRow?.intent && !issueContext?.projectWorkspaceId
@@ -3144,6 +3153,11 @@ export function heartbeatService(
                 project: taskProjectContext
                   ? { companyId: agent.companyId, executionWorkspacePolicy: taskProjectContext.executionWorkspacePolicy }
                   : null,
+                // The trust boundary is authority: every project the run has belonged to applies, each on its own. A task
+                // moved from a restricted project to an unrestricted one (or to one with no workspace) keeps the admitted boundary.
+                admittedProject: admittedProjectContext && admittedProjectContext.id !== taskProjectContext?.id
+                  ? { companyId: agent.companyId, executionWorkspacePolicy: admittedProjectContext.executionWorkspacePolicy }
+                  : null,
                 workspaceSourceProject:
                   workspaceProjectContext && workspaceProjectContext.id !== taskProjectContext?.id
                     ? { companyId: agent.companyId, executionWorkspacePolicy: workspaceProjectContext.executionWorkspacePolicy }
@@ -3162,6 +3176,7 @@ export function heartbeatService(
             boundSourceWorkspace,
             selectedWorkspaceSource,
             taskProjectContext,
+            admittedProjectContext,
             executionProjectId,
             workspaceProjectContext,
             parsedProjectExecutionWorkspacePolicy,
@@ -3189,6 +3204,7 @@ export function heartbeatService(
         boundSourceWorkspace,
         selectedWorkspaceSource,
         taskProjectContext,
+        admittedProjectContext,
         executionProjectId,
         workspaceProjectContext,
         parsedProjectExecutionWorkspacePolicy,
@@ -3457,7 +3473,8 @@ export function heartbeatService(
             context,
             responsibleUserId,
             acceptedPlanContinuationWake,
-            taskProjectContext,
+            // Project environment and secrets follow the admitted project (admitted-project.ts).
+            taskProjectContext: admittedProjectContext,
             routineEnvContext,
             adoptingLiveRunner,
             sourceWorkspaceConfig: selection.sourceWorkspaceConfig,
@@ -3512,7 +3529,7 @@ export function heartbeatService(
         executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
           run, agent,
           task: { issueId, issueLaunchConfiguration: issueContext, context, responsibleUserId, acceptedPlanContinuationWake,
-            acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
+            acceptedPlanWakeRoutingDecision, taskProjectContext: admittedProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
             adoptingLiveRunner,
             liveRunnerAdoption: () => adoptsLiveRunner({ run, restartRecovery: runOptions.nativeRestartRecovery,
               leaseOwner: runOptions.nativeLeaseOwner, executionTarget: fenceExecutionTarget }),
@@ -3574,7 +3591,7 @@ export function heartbeatService(
       ];
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
         run, agent,
-        task: { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
+        task: { context, issueRef, issueContext, taskProjectContext: admittedProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
         session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec },
         config: {
           runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides,
