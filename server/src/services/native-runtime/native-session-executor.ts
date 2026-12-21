@@ -1,5 +1,6 @@
 import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
+import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
@@ -12912,6 +12913,8 @@ export async function nativeProviderRecoveryEvidence(input: {
   db: Db;
   runId: string;
   sourceFailureCode: ReturnType<typeof nativeSessionFailureSourceCode>;
+  /** Set false for a session-control run that submits no task opening (Compact now, goal control or goal heartbeat). */
+  opensTaskWork?: boolean;
   bootstrap?: {
     binding: { companyId: string; issueId: string; runId: string };
     identity: DurableRecoveryIdentity;
@@ -12931,7 +12934,8 @@ export async function nativeProviderRecoveryEvidence(input: {
   const run = await input.db
     .select({ runnerProfileJson: heartbeatRuns.runnerProfileJson, companyId: heartbeatRuns.companyId,
       nativeIssueId: heartbeatRuns.nativeIssueId, nativeSessionId: heartbeatRuns.nativeSessionId,
-      runnerInstanceId: heartbeatRuns.runnerInstanceId, id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
+      runnerInstanceId: heartbeatRuns.runnerInstanceId, id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt,
+      contextSnapshot: heartbeatRuns.contextSnapshot })
     .from(heartbeatRuns)
     .where(eq(heartbeatRuns.id, input.runId))
     .limit(1)
@@ -13038,9 +13042,15 @@ export async function nativeProviderRecoveryEvidence(input: {
     && input.sourceFailureCode === "local_runtime_api_listener_unavailable"
     && await carriesSettledPredecessorSession(input.db, run, checkpointRecord.providerSessionId);
   // The same inherited checkpoint after an ingress startup failure before
-  // provider work keeps its hold with the system, as an ambiguous interruption.
+  // provider work keeps its hold with the system, as an ambiguous interruption,
+  // only for a run admitted warm that submits the task's opening. A maintenance
+  // control run (Compact now, goal control) and a per_turn run stay board-owned.
+  const admittedWarm = record(record(record(record(run?.runnerProfileJson).nativeExecutionInput).session)
+    .lifecyclePolicy).mode === "warm";
+  const opensTaskWork = input.opensTaskWork ?? !submitsNoTaskOpening(run?.contextSnapshot);
   const inheritedCheckpointOnly = carriedCheckpointShape
     && input.sourceFailureCode === "runner_ingress_startup_failed"
+    && admittedWarm && opensTaskWork
     && await carriesSettledPredecessorSession(input.db, run, checkpointRecord.providerSessionId);
   if (carriedAdmissionCheckpointOnly) {
     return {
@@ -18839,6 +18849,7 @@ async function executePaperclipNativeSessionAttempt(
         runId: input.execution.binding.runId,
         executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
         sourceFailureCode: initialSourceFailureCode,
+        opensTaskWork: !input.sessionCompaction && !input.sessionGoalControl && !input.resumeSessionGoalHeartbeat,
         bootstrap,
       });
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
@@ -19134,7 +19145,8 @@ async function executePaperclipNativeSessionAttempt(
           wakeWorkspaceWaitersAfterCommit(input.db, runId);
         if (recoveryEvidence.unclaimedBootstrap && bootstrap) {
           const currentEvidence = await nativeProviderRecoveryEvidence({ db: tx as unknown as Db,
-            runId, executionTargetKind: input.runnerExecutionTarget?.kind ?? "local", sourceFailureCode, bootstrap });
+            runId, executionTargetKind: input.runnerExecutionTarget?.kind ?? "local", sourceFailureCode,
+            opensTaskWork: !input.sessionCompaction && !input.sessionGoalControl && !input.resumeSessionGoalHeartbeat, bootstrap });
           if (!runBeforeWrite || runBeforeWrite.status !== "running"
             || Object.keys(record(runBeforeWrite.resultJson?.nativeCancellation)).length > 0
             || runBeforeWrite.runnerInstanceId !== bootstrap.identity.runnerInstanceId
