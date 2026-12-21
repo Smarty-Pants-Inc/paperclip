@@ -154,22 +154,25 @@ describeAttentionEmbeddedPostgres("a person's Stop keeps another person's queued
     }
   });
 
-  it("a stale Stop cannot return the old primary once another Send has taken it", async () => {
+  it.each([true, false])("a stale Stop cannot return the old primary after adoption (presser sent input: %s)", async sent => {
     const f = await fixture();
     closeProcessRunAdmission();
     try {
       const a = await f.send("a", "Keep this.");
       await waitForReal(async () => expect(await f.queuedTurns()).toHaveLength(1));
       const [old] = await f.queuedTurns();
-      const b = await f.send("b", "Withdraw this.");
-      await waitForReal(async () => expect(await f.receipt(b)).toMatchObject({ status: "coalesced" }));
+      const b = sent ? await f.send("b", "Withdraw this.") : null;
+      if (b) await waitForReal(async () => expect(await f.receipt(b)).toMatchObject({ status: "coalesced" }));
       await f.stopRun(f.people.b, old!.id);
+      const original = (await f.runs()).find(r => r.id === old!.id)!;
+      if (b) expect(original.resultJson?.personStop).toMatchObject({ userId: f.people.b, returned: [b] });
       const c = await f.send("c", "Continue.");
       await waitForReal(async () => expect(await f.queuedTurns()).toMatchObject([{ contextSnapshot: { wakeCommentIds: [a, c] } }]));
       const [next] = await f.queuedTurns();
       await f.stopRun(f.people.a, old!.id);
       const ended = (await f.runs()).find(r => r.id === old!.id)!;
-      expect(ended.resultJson?.personStop).toMatchObject({ userId: f.people.b, returned: [b] });
+      expect(ended.resultJson?.personStop).toEqual(original.resultJson?.personStop);
+      expect(ended.resultJson?.cancelledByUserId).toBe(f.people.b);
       expect(await f.receipt(a)).toMatchObject({ runId: next!.id, status: "coalesced" });
       await deliverNext(f, [a, c]);
     } finally {
