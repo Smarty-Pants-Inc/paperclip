@@ -616,6 +616,10 @@ jobs:
     if: ${{ needs.gate.outputs.full_ci == 'true' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.docker_context_integrity.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
     timeout-minutes: 15
+    # Reader only: docker/setup-compose-action's post step saves
+    # compose-dl-bin-5.5.1-linux-x64 unless the job's effective cache-mode says
+    # read. Only the master workflow_dispatch warm job writes that key.
+    cache-mode: read
 
     env:
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
