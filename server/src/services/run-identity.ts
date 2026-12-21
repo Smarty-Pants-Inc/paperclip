@@ -1,4 +1,3 @@
-import { restartContinuationOwner } from "./heartbeat/task-owner.js";
 import { readTaskRetryIntent, readTaskRetryBoardMessageOrigin } from "./task-retry.js";
 import { and, asc, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -295,12 +294,7 @@ export async function initializeRunIdentity(
         .where(eq(runIdentityContexts.id, run.activeIdentityContextId));
       return current!;
     }
-    // Fork: only a no-input restart can displace a retry parent's identity.
-    // Recheck the exact receipt under the task lock; never override a message's author.
-    const operator = await explicitOperatorRunIdentity(tx, run);
-    const owner = !operator && !input.messageIds?.length && input.issueId && input.issueId === boundRunIssueId(run) && !input.interactionId
-      ? await restartContinuationOwner(tx, run.companyId, input.issueId, run.contextSnapshot ?? {}, run) : null;
-    const operatorIdentity = operator ?? (owner ? { actorId: owner, cause: "restart_recovery" } : null);
+    const operatorIdentity = await explicitOperatorRunIdentity(tx, run);
     let retryOrigin: string | null = null;
     const retryId = run.contextSnapshot?.taskRetryRequestId;
     if (typeof retryId === "string") {

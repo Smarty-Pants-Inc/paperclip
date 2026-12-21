@@ -81,20 +81,12 @@ export function wakeMustNotJoinActiveRun(
   wakeContext: Record<string, unknown>,
   interactionReceipt: boolean,
 ): boolean {
-  // Fork: a no-input restart or a selected Resume cannot adopt a new instruction.
-  const active = parseObject(activeRunContext);
-  if (hasRecoveryOpening(active) || hasRecoveryOpening(wakeContext)) return true;
   // A context compaction run does no task work, so ordinary wakes and
   // compactions never merge, in either arrival order.
   return hasRetainedExternalChatRetry(activeRunContext) || interactionReceipt || Boolean(parseObject(activeRunContext).interactionId) ||
     Boolean(readNonEmptyString(parseObject(activeRunContext).contextCompactionRequestId)) ||
     Boolean(readNonEmptyString(wakeContext.contextCompactionRequestId)) ||
     wakeChatConversationsConflict(activeRunContext, wakeContext);
-}
-
-export function hasRecoveryOpening(context: Record<string, unknown>): boolean {
-  return (context.source === "execution.reconciled" && context.restartWithoutSavedInput === true) ||
-    (context.wakeReason === "resume_process_lost_run" && Boolean(context.resumeFromRunId));
 }
 
 const WAKE_REASONS_KEY = "wakeReasons";

@@ -2681,14 +2681,10 @@ export function heartbeatService(
                   : await executionWorkspacesSvc.releaseAncestorWorkspaceBindingAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
                 const reconciledProjectWorkspace = run.processLossRetryCount > 0 ? false
                   : await executionWorkspacesSvc.reconcileStaleProjectWorkspaceAtAdmission({ companyId: agent.companyId, issueId, runId: run.id });
-                // Fork: refetch the task after either kind of move, but only a deliberate selection
-                // resets a Runner conversation. Ordinary config and native workspace checks still run.
-                if (changed || ((released || reconciledProjectWorkspace) && agent.adapterType !== "paperclip_runner")) {
+                if (changed || released || reconciledProjectWorkspace) {
                   delete context.resumeSessionParams;
                   delete context.resumeSessionDisplayId;
                   context.workspaceSelectionChanged = true;
-                } else if (released || reconciledProjectWorkspace) {
-                  context.workspaceBindingReconciled = true;
                 }
               }
               return readiness;
@@ -2709,7 +2705,7 @@ export function heartbeatService(
             taskKey
               ? getTaskSession(agent.companyId, agent.id, agent.adapterType, taskKey)
               : Promise.resolve(null),
-          shouldRefetchIssueContext: () => Boolean(issueId && (context.workspaceSelectionChanged === true || context.workspaceBindingReconciled === true)),
+          shouldRefetchIssueContext: () => Boolean(issueId && context.workspaceSelectionChanged === true),
         });
       // A verified human answer on a task with open blockers is a bounded turn
       // without checkout. A blocked task keeps that turn even if its last
@@ -3201,11 +3197,6 @@ export function heartbeatService(
       if (issueContext) {
         if (taskProjectId) context.projectId = taskProjectId;
         else delete context.projectId;
-      }
-      // Fork: if input joined after the decision, the locked identity check
-      // can reject a restart-only session keep.
-      if (identityContext.cause !== "restart_recovery" && context.requireRestartIdentity === true) {
-        context.forceFreshSession = true;
       }
       let responsibleUserId: string | null = identityContext.responsibleUserId;
       const freshRetryFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
@@ -4399,7 +4390,6 @@ export function heartbeatService(
             persistedNativeExecutionInput,
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
-            selectedRunId: preparedSession.selectedRunId,
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,
@@ -4902,7 +4892,6 @@ export function heartbeatService(
           return;
         }
         const failed = await runCompletion.failRun({
-          selectedRunId: preparedSession.selectedRunId,
           run, agent, issueId, issueRef, signal: executionControl.controller.signal,
           output: runOutput,
           session: { runtimeForAdapter, previousSessionParams, taskKey, configuredModel, sessionConfigMetadata },

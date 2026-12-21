@@ -22,7 +22,6 @@ import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { conversationOwedInputs } from "./conversation-owed-input.js";
-import { NATIVE_CHECKPOINT_RESUME_REFUSED, SELECTED_CHECKPOINT_REFUSED, SELECTED_CONFIG_REFUSED } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
@@ -495,11 +494,6 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   // The previous controller cannot confirm its own stop. Name the one board
   // action instead of showing the fenced run as working (RC-47).
   if (input.ownerStopRequired) return { ...base, responsibility: "user", state: "waiting_for_user", userAction: "confirm_owner_stop" };
-  // Fork: explain why the selected checkpoint wasn't opened. A generic Retry can start over.
-  if (run.status === "failed" && run.errorCode === NATIVE_CHECKPOINT_RESUME_REFUSED && run.agentId === issue.assigneeAgentId &&
-      (run.error === SELECTED_CONFIG_REFUSED || run.error === SELECTED_CHECKPOINT_REFUSED)) {
-    return { ...base, state: "failed", canRetry: false, retryWait: { reason: run.errorCode, message: run.error } };
-  }
   if (run.status === "failed" && run.errorCode === CLAUDE_CODE_VERSION_FAILURE && run.agentId === issue.assigneeAgentId) {
     const blocked = input.claudeCodeRetryBlock;
     return { ...base, state: "failed", canRetry: !blocked,

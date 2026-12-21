@@ -4439,7 +4439,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
     let taskRetryKeepsSession = false;
-    let restartOnlyKeep = false;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
@@ -4461,15 +4460,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       // Fork: a restart's automatic Retry may keep the verified checkpoint. Other Retry policies
       // (including a person's own explicit reset) and the controller-only exemption stay as before.
       const source = { companyId: receipt.companyId, runId: retry.sourceRunId };
-      if (retry.initiatedBy === "restart_recovery" && retry.restartWithoutSavedInput) {
-        const keep = await nativeSessionKeepForSourceRun(db, source);
-        taskRetryKeepsSession = keep.kept;
-        restartOnlyKeep = keep.restartOnly === true;
-        if (!keep.kept) enrichedContextSnapshot.forceFreshSession = true;
-        if (keep.refusal) enrichedContextSnapshot.sessionKeepRefusal = keep.refusal;
-      } else if (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, source)) {
-        enrichedContextSnapshot.forceFreshSession = true;
+      if (retry.initiatedBy === "restart_recovery" && retry.restartWithoutSavedInput && !retry.wakeCommentIds?.length) {
+        taskRetryKeepsSession = await nativeSessionKeepForSourceRun(db, source);
       }
+      if (!taskRetryKeepsSession && (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, source)))
+        enrichedContextSnapshot.forceFreshSession = true;
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
       if (retry.boardMessageOrigin) enrichedContextSnapshot.boardMessageRetry = true;
@@ -4858,7 +4853,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       schedulingSuppression,
       worktreeExecutionCutoff,
       company,
-      requestedResume,
+      explicitResumeSession,
       prefetchedResolvedIssue,
       prefetchedExperimentalSettings,
       invokability,
@@ -4903,13 +4898,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
 
-    // Fork: an explicit Resume can fail before dispatch. It must neither
-    // consume a deferred Send nor acquire another request's identity.
-    if (opts.manualUserWake && reason === "resume_process_lost_run") opts = { ...opts, allowRunCoalescing: false };
-    // An explicit pick is not permission to copy another task's session fields into this wake.
-    const explicitResumeSession = agent.adapterType === "paperclip_runner" && issueId && requestedResume &&
-      (requestedResume.issueId !== issueId || requestedResume.taskKey !== issueId) ? null : requestedResume;
-    if (requestedResume && !explicitResumeSession) enrichedContextSnapshot.resumeTaskMismatch = true;
     if (explicitResumeSession) {
       enrichedContextSnapshot.resumeFromRunId =
         explicitResumeSession.resumeFromRunId;
@@ -5340,7 +5328,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               modelCorrection = retry.modelCorrection;
               if (retry.initiatedBy === "restart_recovery") {
                 restartCommentIds = retry.wakeCommentIds ?? [];
-                if (restartOnlyKeep && await restartHasSavedInput(tx, agent.companyId, issueId, pending.idempotencyKey)) {
+                if (taskRetryKeepsSession && await restartHasSavedInput(tx, agent.companyId, issueId, pending.idempotencyKey)) {
                   taskRetryKeepsSession = false;
                   enrichedContextSnapshot.forceFreshSession = true;
                 }

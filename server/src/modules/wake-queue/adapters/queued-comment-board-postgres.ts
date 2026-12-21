@@ -51,7 +51,6 @@ import type { QueuedCommentActor, QueuedCommentSteeringPort, QueuedCommentSteeri
 import { createSteerQueuedComment, QueuedCommentMutationError, QueuedCommentMutationForbiddenError, readSteeringTarget,
   type SteerQueuedCommentResult } from "../application/queued-comment-use-cases.js";
 import { parseObject } from "../domain/values.js";
-import { hasRecoveryOpening } from "../domain/context.js";
 import { isAutomaticSteeringComment, isAutomaticSteeringWake } from "../domain/policy.js";
 import { wakeDispatchOrder } from "../dispatch-order.js";
 import { isChatDispatchRevision, lockChatDispatchGroup, readChatDispatchGroup, type ChatDispatchIssue } from "./chat-dispatch-group.js";
@@ -562,10 +561,6 @@ export async function findAutomaticSteeringHead(
       comment.chatDeliveryIntent.mode === "interrupt" && comment.chatDeliveryIntent.runId === activeRun.id)) return null;
     if (wake.payload?.queuedCommentInterrupt) return null;
     const exempt = parked || wakeCarriesExplicitSteer(wake.payload, activeRun.id);
-    // Fork: a later Send must not rejoin the owner's restart through automatic
-    // steering. Explicit Steer and input with no other delivery keep their routes.
-    if (mode === "automatic" && !exempt && hasRecoveryOpening(parseObject(activeRun.contextSnapshot)) &&
-        wake.requestedByActorType === "user") return null;
     for (const comment of ordered) {
       if (heldForOwnRun.has(comment.id)) continue;
       if (answerWaits && comment.authorAgentId) continue;
