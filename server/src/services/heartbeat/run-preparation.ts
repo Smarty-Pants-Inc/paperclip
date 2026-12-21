@@ -798,6 +798,8 @@ export interface WakeupOptions {
   /** Exact failed run selected by an authenticated board Retry request. */
   failedRunId?: string | null;
   durableChatRequest?: DurableChatWakeupRequest;
+  /** Server-owned undo wake for a superseded review whose replacement declined. */
+  supersededReviewUndo?: import("../durable-chat-wakeup.js").SupersededReviewUndoAuthority;
   /** Server-owned Dot admission receipt; never accepted from API payloads. */
   durableDotRequest?: {
     id: string;

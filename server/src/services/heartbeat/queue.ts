@@ -114,6 +114,7 @@ import {
   assertDurableChatWakeupRequest,
   authorizeFailedChatRunRetryWake,
   FailedChatRunRetryAuthorizationError,
+  isSupersededReviewUndoAuthority,
   unadmittedChatWakeupCondition,
 } from "../durable-chat-wakeup.js";
 import { agentService } from "../agents.js";
@@ -4412,7 +4413,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (!await taskRetryMutationAllowed(tx as unknown as Db, { companyId: agent.companyId, issueId,
                 actorId: retry.actorId, actorSource: retry.actorSource })) return { kind: "deferred" as const };
             }
-          } else {
+          } else if (!isSupersededReviewUndoAuthority(opts.supersededReviewUndo)) {
             if (
               source === "on_demand" &&
               triggerDetail === "manual" &&

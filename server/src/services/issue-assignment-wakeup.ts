@@ -19,6 +19,7 @@ export interface IssueAssignmentWakeupDeps {
       requestedByActorCompanyId?: string;
       contextSnapshot?: Record<string, unknown>;
       durableChatRequest?: DurableChatWakeupRequest;
+      supersededReviewUndo?: import("./durable-chat-wakeup.js").SupersededReviewUndoAuthority;
     },
   ) => Promise<unknown>;
 }

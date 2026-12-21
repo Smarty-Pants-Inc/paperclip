@@ -271,7 +271,7 @@ export function deferredChatWakeDeclineForError(error: unknown): DeferredChatWak
 
 export async function recordDeferredChatWakeDecline(db: Db,
   scope: { companyId: string; issueId: string; requestId: string }, decline: DeferredChatWakeDecline) {
-  return db.transaction(async tx => {
+  const result = await db.transaction(async tx => {
     const [receipt] = await tx.select({ payload: agentWakeupRequests.payload, createdAt: agentWakeupRequests.createdAt })
       .from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, scope.requestId),
@@ -308,6 +308,10 @@ export async function recordDeferredChatWakeDecline(db: Db,
           and ${chatActions.kind} = 'inbound_wakeup')`));
     return { outcome: "settled" as const, reason, attempts, silent };
   });
+  if (result?.outcome === "settled") {
+    await undoProvisionalSupersededReviewStop(db, { companyId: scope.companyId, requestId: scope.requestId });
+  }
+  return result;
 }
 
 export async function clearDeferredChatWakeRetry(db: Db, scope: { companyId: string; requestId: string }) {
@@ -351,7 +355,7 @@ export async function findIndependentInboundChatWake(db: Db, scope: {
       eq(chatActions.endpointId, scope.endpointId),
       eq(chatActions.conversationId, scope.conversationId),
       eq(chatActions.kind, "inbound_wakeup"),
-      eq(chatActions.status, "processed"),
+      inArray(chatActions.status, ["preparing", "issued", "processing", "processed"]),
       inArray(chatActions.deliveryId, deliveryIds),
       sql`${chatActions.payload}->>'sessionGeneration' = ${String(scope.sessionGeneration)}`,
       sql`${chatActions.payload}->>'commentId' = ${agentWakeupRequests.payload}->>'wakeCommentId'`,
@@ -371,6 +375,104 @@ export async function findIndependentInboundChatWake(db: Db, scope: {
       sql`not (coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) ? 'githubSteering')`,
     )).limit(1);
   return wake?.id ?? null;
+}
+
+const SUPERSEDED_REVIEW_STOP_KEY = "supersededReviewStoppedRunId";
+export interface SupersededReviewUndoAuthority {
+  readonly runId: string;
+  readonly requestId: string;
+}
+const supersededReviewUndoAuthorities = new WeakSet<object>();
+
+/** Internal authority for the one wake that restores a run stopped on a
+ * replacement wake that then settled declined. Never read from a payload. */
+export function createSupersededReviewUndoAuthority(runId: string, requestId: string): SupersededReviewUndoAuthority {
+  const authority = Object.freeze({ runId, requestId });
+  supersededReviewUndoAuthorities.add(authority);
+  return authority;
+}
+
+export function isSupersededReviewUndoAuthority(value: unknown): value is SupersededReviewUndoAuthority {
+  return typeof value === "object" && value !== null && supersededReviewUndoAuthorities.has(value);
+}
+
+/** Tie a provisional superseded-review stop to the in-flight replacement wake
+ * whose settlement decides whether that stop stays. */
+export async function markSupersededReviewStop(db: Db, scope: {
+  companyId: string;
+  requestId: string;
+  runId: string;
+}) {
+  await db.update(agentWakeupRequests).set({
+    payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ [SUPERSEDED_REVIEW_STOP_KEY]: scope.runId })}::jsonb`,
+    updatedAt: new Date(),
+  }).where(and(
+    eq(agentWakeupRequests.companyId, scope.companyId),
+    eq(agentWakeupRequests.id, scope.requestId),
+  ));
+}
+
+export async function clearSupersededReviewStop(db: Db, scope: {
+  companyId: string;
+  requestId: string;
+}) {
+  const changed = await db.update(agentWakeupRequests).set({
+    payload: sql`${agentWakeupRequests.payload} - ${SUPERSEDED_REVIEW_STOP_KEY}::text`,
+    updatedAt: new Date(),
+  }).where(and(
+    eq(agentWakeupRequests.companyId, scope.companyId),
+    eq(agentWakeupRequests.id, scope.requestId),
+    sql`${agentWakeupRequests.payload} ? ${SUPERSEDED_REVIEW_STOP_KEY}`,
+  )).returning({ id: agentWakeupRequests.id });
+  return changed.length > 0;
+}
+
+async function takeSupersededReviewStop(db: Db, scope: { companyId: string; requestId: string }) {
+  return db.transaction(async tx => {
+    const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, scope.requestId)))
+      .for("update");
+    const runId = wake?.payload?.[SUPERSEDED_REVIEW_STOP_KEY];
+    if (typeof runId !== "string") return null;
+    await tx.update(agentWakeupRequests).set({
+      payload: sql`${agentWakeupRequests.payload} - ${SUPERSEDED_REVIEW_STOP_KEY}::text`,
+      updatedAt: new Date(),
+    }).where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, scope.requestId)));
+    return runId;
+  });
+}
+
+type SupersededReviewStopUndoer = (input: { companyId: string; requestId: string; runId: string }) => Promise<void>;
+const supersededReviewStopUndoers = new WeakMap<Db, SupersededReviewStopUndoer>();
+
+export function registerSupersededReviewStopUndoer(db: Db, undo: SupersededReviewStopUndoer) {
+  supersededReviewStopUndoers.set(db, undo);
+  return () => { if (supersededReviewStopUndoers.get(db) === undo) supersededReviewStopUndoers.delete(db); };
+}
+
+/** Undo a provisional superseded-review stop once its in-flight replacement
+ * wake settles as declined or failed. The wakeup idempotency key makes a
+ * duplicate attempt harmless. */
+export async function undoProvisionalSupersededReviewStop(db: Db, scope: {
+  companyId: string;
+  requestId: string;
+  onError?: (error: unknown) => void;
+}) {
+  const runId = await takeSupersededReviewStop(db, scope);
+  if (!runId) return false;
+  const undo = supersededReviewStopUndoers.get(db);
+  if (!undo) {
+    await markSupersededReviewStop(db, { ...scope, runId });
+    return false;
+  }
+  try {
+    await undo({ companyId: scope.companyId, requestId: scope.requestId, runId });
+    return true;
+  } catch (error) {
+    await markSupersededReviewStop(db, { ...scope, runId });
+    scope.onError?.(error);
+    return false;
+  }
 }
 
 type DeferredChatWakeOwner = (input: DeferredChatWakeScope) => Promise<DeferredChatWakeDecline | void>;

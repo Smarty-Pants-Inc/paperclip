@@ -8,8 +8,20 @@ import { enqueueFastResponse } from "../../fast-responses.js";
 import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { retryChatControlAdmission } from "../../chat-control-admission-retry.js";
 import type { Db } from "@paperclipai/db";
-import { createDurableChatWakeupRequest, assertDurableChatWakeupReceipt, registerDeferredChatWakeOwner, CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS, type DeferredChatWakeDecline } from "../../durable-chat-wakeup.js";
-import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, heartbeatRuns, issues } from "@paperclipai/db";
+import {
+  createDurableChatWakeupRequest,
+  assertDurableChatWakeupReceipt,
+  clearSupersededReviewStop,
+  createSupersededReviewUndoAuthority,
+  recordDeferredChatWakeDecline,
+  registerDeferredChatWakeOwner,
+  registerSupersededReviewStopUndoer,
+  resumeDeferredChatWake,
+  undoProvisionalSupersededReviewStop,
+  CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS,
+  type DeferredChatWakeDecline,
+} from "../../durable-chat-wakeup.js";
+import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, heartbeatRuns, issueRecoveryActions, issues } from "@paperclipai/db";
 import { issueService } from "../../issues.js";
 import { forbidden } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
@@ -297,6 +309,21 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         }
         return changed.length > 0;
       });
+      if (changed && status === "failed") {
+        await undoProvisionalSupersededReviewStop(db, {
+          companyId: claimed.companyId,
+          requestId: claimed.id,
+          onError: error => logger.warn({ err: error, requestId: claimed.id }, "Could not undo superseded GitHub review stop"),
+        });
+      }
+      if (changed && status === "processed"
+          && await clearSupersededReviewStop(db, { companyId: claimed.companyId, requestId: claimed.id }).catch(() => false)) {
+        const wake = { requestId: claimed.id, companyId: claimed.companyId,
+          agentId: String(claimed.payload.agentId), issueId: String(claimed.payload.issueId) };
+        await resumeDeferredChatWake(db, { ...wake, recoverySweep: true })
+          .then(decline => decline && recordDeferredChatWakeDecline(db, wake, decline))
+          .catch(error => logger.warn({ err: error, requestId: claimed.id }, "Could not resume replacement GitHub review wake"));
+      }
       // A durable scheduler receipt must accept the work before GitHub shows
       // it as working. This also covers acceptance after a maintenance retry.
       if (changed && status === "processed") {
@@ -582,5 +609,52 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       attachmentOmissionReasons: action.payload.attachmentOmissionReasons as Record<string, number> | undefined,
       durableChatRequest: request, rethrowOnError: true });
   });
-  return { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner };
+  const unregisterSupersededReviewStopUndoer = registerSupersededReviewStopUndoer(db, async scope => {
+    const [stopped] = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.companyId, scope.companyId),
+    ));
+    if (!stopped || stopped.status !== "cancelled" || stopped.errorCode !== "github_review_superseded") return;
+    const context = stopped.contextSnapshot && typeof stopped.contextSnapshot === "object" && !Array.isArray(stopped.contextSnapshot)
+      ? stopped.contextSnapshot as Record<string, unknown> : {};
+    const issueId = stopped.nativeIssueId ?? stopped.issueId ?? (typeof context.issueId === "string" ? context.issueId : null);
+    if (!issueId) return;
+    const wakeCommentId = typeof context.wakeCommentId === "string" ? context.wakeCommentId
+      : typeof context.commentId === "string" ? context.commentId : null;
+    const wakeReason = typeof context.wakeReason === "string" ? context.wakeReason : "issue_assigned";
+    // The Stop opened a reconciliation hold for the stopped run. Undoing the
+    // stop discards that hold; the approved replacement never took the task.
+    const now = new Date();
+    await db.update(issueRecoveryActions).set({
+      status: "resolved",
+      outcome: "cancelled",
+      resolutionNote: "Superseded review stop was undone because the replacement wake settled declined.",
+      resolvedAt: now,
+      updatedAt: now,
+      evidence: sql`coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb) || ${JSON.stringify({
+        automaticRecovery: { replay: "undone", reason: "superseded_review_stop_undone" },
+      })}::jsonb`,
+    }).where(and(
+      eq(issueRecoveryActions.companyId, stopped.companyId),
+      eq(issueRecoveryActions.sourceIssueId, issueId),
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${stopped.id}`,
+    ));
+    await options.heartbeat.wakeup(stopped.agentId, {
+      source: "assignment",
+      triggerDetail: "system",
+      reason: wakeReason,
+      payload: { issueId, mutation: "chat_message_received", ...(wakeCommentId ? { wakeCommentId } : {}) },
+      requestedByActorType: "system",
+      requestedByActorId: "system",
+      allowRunCoalescing: false,
+      idempotencyKey: `superseded-review-undo:${stopped.id}`,
+      supersededReviewUndo: createSupersededReviewUndoAuthority(stopped.id, scope.requestId),
+      contextSnapshot: { ...context, issueId, taskId: issueId, ...(wakeCommentId ? { wakeCommentId } : {}) },
+    });
+  });
+  const unregisterOwners = () => {
+    unregisterDeferredWakeOwner();
+    unregisterSupersededReviewStopUndoer();
+  };
+  return { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner: unregisterOwners };
 }
