@@ -253,6 +253,9 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "operation",
   "provider",
   "reason",
+  // Fork: the provider_pack.prune span counts removed digests and can name a skipped transport.
+  "removedDigests",
+  "pruneSkipped",
   "runtime",
   "skipReason",
   "stateSource",

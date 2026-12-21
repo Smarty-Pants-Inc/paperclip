@@ -2539,6 +2539,52 @@ impl CodexCommandExecutor {
                 .is_none_or(|goal| goal.status != "active" && !goal.working_now)
     }
 
+    // Fork: EL-84 (Pi provider packs at a stable in-box root): rebind a settled pi_rpc launcher for a cold successor.
+    // A cold successor may be launched from a different verified Pi provider pack. Its
+    // launcher path moves while the conversation (thread id) stays. Rebind only a
+    // settled session with no live provider or in-flight work, and only to an existing
+    // executable launcher. Every other provider profile field stays immutable.
+    fn rebinds_settled_pi_launcher(
+        &self,
+        state: &CodexProviderState,
+        config: &CodexProviderConfig,
+    ) -> bool {
+        if config.provider != "pi_rpc" || state.config.provider != "pi_rpc" {
+            return false;
+        }
+        if config.command == state.config.command && config.args == state.config.args {
+            return false;
+        }
+        if !config.command.is_absolute() || self.provider.is_some() {
+            return false;
+        }
+        if !matches!(
+            state.lifecycle.as_str(),
+            "prepared" | "session_open" | "provider_exited"
+        ) || state.active_provider_turn_id.is_some()
+            || state.ambiguous_turn_start_pending
+            || state.startup_attempt.is_some()
+            || !state.tool_bridge.pending_calls().next().is_none()
+            || !self.awaiting_new_run_attach && state.lifecycle != "prepared"
+        {
+            return false;
+        }
+        let Ok(metadata) = fs::metadata(&config.command) else {
+            return false;
+        };
+        if !metadata.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
     fn bind_cursor_cloud_launch_profile(
         &self,
         config: &CodexProviderConfig,
@@ -4211,6 +4257,10 @@ impl CodexCommandExecutor {
                 {
                     next_state.config.model = config.model.clone();
                 }
+            }
+            if self.rebinds_settled_pi_launcher(&next_state, &config) {
+                next_state.config.command = config.command.clone();
+                next_state.config.args = config.args.clone();
             }
             if config != next_state.config {
                 return Err(DurableRunnerError::invalid(

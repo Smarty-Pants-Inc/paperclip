@@ -627,6 +627,7 @@ function rotatedRunAttachPayload(
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
   opencodeLaunch?: { command: string; args: readonly string[] },
   coldRotation = false,
+  piLaunch?: { command: string },
 ): Record<string, unknown> {
   const commands = Array.isArray(state.commands)
     ? state.commands.map(record)
@@ -656,6 +657,7 @@ function rotatedRunAttachPayload(
     currentInstructions,
     opencodeLaunch,
     coldRotation,
+    piLaunch,
   );
 }
 
@@ -669,6 +671,7 @@ function retargetRunAttachPayload(
   currentInstructions?: { text: string; context: NativeRuntimeContextSnapshot | null },
   opencodeLaunch?: { command: string; args: readonly string[] },
   coldRotation = false,
+  piLaunch?: { command: string },
 ): Record<string, unknown> {
   const payload = structuredClone(seedPayload);
   const provider = record(payload.provider);
@@ -693,24 +696,33 @@ function retargetRunAttachPayload(
       provider.runtimeContext = structuredClone(runtimeContext);
     }
     payload.provider = provider;
-  } else if (coldRotation && provider.kind === "pi_rpc" && runtimeContext !== undefined) {
+  } else if (coldRotation && provider.kind === "pi_rpc") {
+    // Fork: EL-84: a cold Pi successor carries its own verified launcher to run.attach.
     // Fork (pi_rpc): a cold rotation relaunches the Runner, and runnerd takes a run's instructions into a Pi
     // profile only while no provider runs (provider_backend.rs, the fresh run.attach); it refuses a changed profile for a
     // live provider, so a warm attachment keeps the running one. Without this the template kept the session's FIRST
     // run's context and instructions in every later rotation, and a restart re-attach of a later run (which compares the
     // template's context digest with the run's own) never matched.
-    if (currentInstructions !== undefined) {
-      provider.instructions = currentInstructions.context
-        ? retargetComposedInstructions(currentInstructions.text, currentInstructions.context, runtimeContext)
-        : currentInstructions.text;
-    } else if (typeof provider.instructions === "string" && provider.runtimeContext) {
-      provider.instructions = retargetComposedInstructions(
-        provider.instructions,
-        provider.runtimeContext as NativeRuntimeContextSnapshot,
-        runtimeContext,
-      );
+    // A cold successor also carries the controller's verified current Pi launcher, never the pack path a prior
+    // digest may have vacated after release.
+    if (runtimeContext !== undefined) {
+      if (currentInstructions !== undefined) {
+        provider.instructions = currentInstructions.context
+          ? retargetComposedInstructions(currentInstructions.text, currentInstructions.context, runtimeContext)
+          : currentInstructions.text;
+      } else if (typeof provider.instructions === "string" && provider.runtimeContext) {
+        provider.instructions = retargetComposedInstructions(
+          provider.instructions,
+          provider.runtimeContext as NativeRuntimeContextSnapshot,
+          runtimeContext,
+        );
+      }
+      provider.runtimeContext = structuredClone(runtimeContext);
     }
-    provider.runtimeContext = structuredClone(runtimeContext);
+    if (piLaunch !== undefined) {
+      provider.command = piLaunch.command;
+      provider.args = [];
+    }
     payload.provider = provider;
   } else if (provider.kind === "cursor_cloud" && currentInstructions !== undefined) {
     provider.instructions = currentInstructions.context && runtimeContext !== undefined
@@ -8300,6 +8312,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           : undefined,
         // Only a rotated authority relaunches the Runner cold; a source attachment is delivered to a live one.
         rotatedAuthority && !sourceAttachmentTarget,
+        preparesProviderLaunch && provider === "pi_rpc" && this.options.piProxyPath !== undefined
+          ? { command: this.options.piProxyPath }
+          : undefined,
       );
       if (!this.options.prepareLaunch && provider === "codex") {
         // These controller-owned, token-free paths belong to the new run.
