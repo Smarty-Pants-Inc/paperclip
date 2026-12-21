@@ -14,7 +14,7 @@ import { restConnectorFor } from "./connectors/rest-registry.js";
 import { createConnectionCredentialValidation } from "./tool-access/connections/credential-validation.js";
 import { createConnectionGrants } from "./tool-access/connections/grants.js";
 import { createConnectionInstalls } from "./tool-access/connections/installs.js";
-import { companySecretHeldBeyondPath, createConnectionRemoval } from "./tool-access/connections/removal.js";
+import { companySecretHeldBeyondConnection, companySecretHeldBeyondPath, createConnectionRemoval } from "./tool-access/connections/removal.js";
 import { connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
 import { createGenericMcpProbe } from "./tool-access/connections/probe-mcp.js";
 import { createToolRemoteHttp } from "./tool-access/remote-http.js";
@@ -4099,13 +4099,21 @@ export function toolAccessService(
         // as its ref's mark records, and that nothing but the ref being
         // replaced names, is rotated: not another path of this connection, not
         // another of its grants, and nothing outside it. Any other secret is
-        // left alone and this connection gets a new one.
+        // left alone and this connection gets a new one. A sign-in token the
+        // connection made is the exception: it is rotated in place, as a token
+        // refresh rotates it, unless something outside the connection holds
+        // it. Another path or grant of this connection may name it only on a
+        // row written before such namings were refused; that naming takes the
+        // new value with it, and Remove still finds the token by its mark.
+        const ownSignInToken = existing?.madeByConnection === true && isConnectionOAuthTokenPath(field.configPath);
         const leaveAlone = Boolean(existing && !personalIdentity
           && (existing.madeByConnection !== true
-            || await companySecretHeldBeyondPath(tx, current, {
-              secretId: existing.secretId, configPath: field.configPath,
-              rewrittenGrantId: agentGrant?.id ?? null,
-            })));
+            || (ownSignInToken
+              ? await companySecretHeldBeyondConnection(tx, current, existing.secretId)
+              : await companySecretHeldBeyondPath(tx, current, {
+                secretId: existing.secretId, configPath: field.configPath,
+                rewrittenGrantId: agentGrant?.id ?? null,
+              }))));
         const { secret } = await writeConnectionCredential(tx, {
           companyId, connectionName: connection.name, configPath: field.configPath,
           label: field.label, value, ownerUserId: personalIdentity?.subjectUserId,
