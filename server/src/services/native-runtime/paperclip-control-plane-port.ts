@@ -37,7 +37,8 @@ import {
   validatePrpEvent,
   validatePrpStructuredRunResult,
 } from "../../vendor/paperclip-runner/index.js";
-import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch, type AppendHeartbeatRunEventInput,
+import { abandonNativeTurnDispatchAdmission, appendHeartbeatRunEvent, appendHeartbeatRunEventBatch,
+  insertNativeTurnDispatchAdmission, type AppendHeartbeatRunEventInput,
   type AppendHeartbeatRunEventResult, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { publishLiveEvent } from "../live-events.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
@@ -309,6 +310,30 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   #assertActive(options?: { signal: AbortSignal }): void {
     this.#assertControllerActive?.();
     options?.signal.throwIfAborted();
+  }
+
+  /**
+   * Persist turn admission before the Runner may release the prompt. This is
+   * its own marker event; the provider's canonical `turn.accepted` is appended
+   * later at a new sequence.
+   */
+  async admitTurnDispatch(turnId = ""): Promise<{ abandon(): Promise<void> }> {
+    this.#assertActive();
+    const admission = await insertNativeTurnDispatchAdmission(this.#db, {
+      companyId: this.#binding.companyId,
+      runId: this.#binding.runId,
+      agentId: this.#binding.agentId,
+      turnId,
+    });
+    crashPoint("native.turn_dispatch.after_admission_before_provider_start");
+    return {
+      abandon: () => abandonNativeTurnDispatchAdmission(this.#db, {
+        companyId: this.#binding.companyId,
+        runId: this.#binding.runId,
+        agentId: this.#binding.agentId,
+        admissionId: admission.admissionId,
+      }),
+    };
   }
 
   async #waitWhilePending(
