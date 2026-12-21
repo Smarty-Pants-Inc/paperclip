@@ -341,6 +341,24 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     }
   });
 
+  it("releases a task's provider wait when a model edit also changes the connection", async () => {
+    const f = await fixture({ task: true });
+    await f.save(pick(f.own, claude.id, "xhigh")).expect(200);
+    const run = { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, contextSnapshot: { issueId: f.issueId } };
+    const [held] = await ctx.db.insert(heartbeatRuns).values({ ...run, status: "cancelled", errorCode: "provider_limit_wait",
+      finishedAt: new Date(), resultJson: { providerLimitWait: { grantId: f.own.grantId } } }).returning();
+    const [waiting] = await ctx.db.insert(heartbeatRuns).values({ ...run, status: "scheduled_retry", retryOfRunId: held.id,
+      scheduledRetryAt: new Date(Date.now() + 3600_000), scheduledRetryReason: "provider_limit_wait" }).returning();
+
+    const next = pick(f.responses, open.id, "xhigh");
+    await f.save(next).expect(200);
+    expect((await f.read()).body.assigneeAdapterOverrides).toMatchObject(next);
+    const [released] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, waiting.id));
+    expect(released.contextSnapshot?.providerLimitRecheck).toMatchObject({ reason: "ai_connection_changed" });
+    expect(released.scheduledRetryAt!.getTime()).toBeLessThan(waiting.scheduledRetryAt!.getTime());
+    console.info("Model and connection recheck", waiting.id);
+  });
+
   it("uses the selected gateway's list and only retains an unchanged eligible chat choice with a prior run", async () => {
     const f = await fixture({ known: true });
     const chosen = pick(f.responses, open.id, "high");

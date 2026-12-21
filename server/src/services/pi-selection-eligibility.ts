@@ -233,12 +233,8 @@ export async function validatePiTaskSelection<T>(
   const { aiConnection } = parseObject(overrides);
   if (aiConnection == null && !isNativePiAgent(agent)) return overrides;
   const normalized = normalizePiIssueModelSelection(agent, overrides);
-  if (aiConnection == null && !hasPiTaskModelChoice(normalized)) {
-    if (scope.send) await validatePiGatewayModelSelection(db, agent, scope.responsibleUserId, normalized, {
-      id: scope.issueId, environmentId: scope.environmentId, send: true,
-    });
-    return normalized;
-  }
+  const inherited = aiConnection == null && !hasPiTaskModelChoice(normalized);
+  if (inherited && !scope.send) return normalized;
 
   const config = parseObject(parseObject(normalized).adapterConfig);
   const effective = projectPaperclipRunnerTaskConfig("pi_rpc", agent.adapterConfig, config);
@@ -247,6 +243,12 @@ export async function validatePiTaskSelection<T>(
   if (aiConnection == null) {
     if (typeof effective.model === "string" && piModelExcluded(effective.model.replace(/^[^/]+\//, ""))) {
       throw unprocessable(noModel.message, { code: noModel.code, retryability: "requires_action" });
+    }
+    if (inherited) {
+      await validatePiGatewayModelSelection(db, agent, scope.responsibleUserId, normalized, {
+        id: scope.issueId, environmentId: scope.environmentId, send: true,
+      });
+      return normalized;
     }
     // A direct provider has no gateway catalog. Never treat a malformed binding as a direct provider.
     if (configured == null) return normalized;
