@@ -6,6 +6,7 @@ import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { logActivity } from "./activity-log.js";
 import { getExecutionBlocker, pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { endedBeforeStartingWorkSql, runOfTask, sourceRunKey } from "./fresh-continuation-eligibility.js";
+import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { humanGateEvidencePredicate } from "./recovery/human-gate-evidence.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
@@ -40,7 +41,9 @@ function lateReceipt() {
 }
 
 /** Discovery and locked recheck share this condition. It grants a decision
- * only, never permission to run, to settle a wake or to clear a block. */
+ * only, never permission to run, to settle a wake or to clear a block.
+ * A completed save on a reconciliation hold cannot authorize the same-session
+ * resume reserved for a dedicated system-owned provider crash hold. */
 export function terminalVetoSql() {
   const e = actions.evidence;
   return sql<boolean>`(${actions.status} = 'resolved' and ${actions.outcome} = 'blocked'
@@ -61,10 +64,11 @@ export function terminalVetoSql() {
         and ${e}#>>'{retainedSourceFallbackCheck,reason}' = 'workspace_authority_changed'
         and ${e}#>>'{retainedSourceFallbackCheck,generationId}' = ${e}#>>'{systemRecovery,generationId}'
         and ${e}#>'{retainedSourceFallbackCheck,nextCheckAt}' = 'null'::jsonb)
-      or (${e}#>>'{systemRecovery,state}' = 'complete' and exists (select 1 from ${heartbeatRuns} held
-        where held.company_id = source.company_id and held.agent_id = source.agent_id
-          and ${runOfTask("held", sql`${issues.id}`)} and (held.created_at, held.id) > (source.created_at, source.id)
-          and ${ambiguousCancellation("held")})))))`;
+      or (${e}#>>'{systemRecovery,state}' = 'complete' and (source.error_code = ${NATIVE_PROVIDER_CRASH_HOLD_CAUSE}
+        or exists (select 1 from ${heartbeatRuns} held
+          where held.company_id = source.company_id and held.agent_id = source.agent_id
+            and ${runOfTask("held", sql`${issues.id}`)} and (held.created_at, held.id) > (source.created_at, source.id)
+            and ${ambiguousCancellation("held")}))))))`;
 }
 
 /** The backlog and its deadline must agree. A final refusal is not an
@@ -122,13 +126,16 @@ export async function canReturnVeto(tx: Db, issue: Task, run: Run, hold: Hold, n
   return !stop && !(await pendingRunCleanupRunIds(tx, companyId, ids)).size;
 }
 
-export async function returnVetoToBoard(tx: Db, hold: Hold, agentId: string, reasons: string[], now: Date) {
-  const saveFailed = readSystemRecovery(hold.evidence)?.state === "exhausted";
-  const cause = saveFailed ? "The workspace changed before the files could be saved." : "A later attempt stopped without a confirmed result.";
+export async function returnVetoToBoard(tx: Db, hold: Hold, run: Pick<Run, "agentId" | "errorCode">, reasons: string[], now: Date) {
+  const [reason, cause] = readSystemRecovery(hold.evidence)?.state === "exhausted"
+    ? ["workspace_authority_changed", "The workspace changed before the files could be saved."]
+    : run.errorCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE
+      ? [NATIVE_PROVIDER_CRASH_HOLD_CAUSE, "The provider process crashed before the task finished."]
+      : ["later_run_cancelled", "A later attempt stopped without a confirmed result."];
   const attention = (reasons.includes("issue_commented") ? " An agent message is waiting." : "")
     + (reasons.includes("issue_blockers_resolved") ? " A dependency was resolved." : "");
   await tx.update(actions).set({ status: "active", ownerType: "board", ownerAgentId: null, ownerUserId: null,
-    returnOwnerAgentId: agentId, resolvedAt: null, outcome: null, resolutionNote: null, updatedAt: now,
+    returnOwnerAgentId: run.agentId, resolvedAt: null, outcome: null, resolutionNote: null, updatedAt: now,
     nextAction: `${cause}${attention} Check the run, agent messages and completed child reports. Decide whether to continue the task or keep it on hold.`,
     evidence: { ...hold.evidence, priorDisposition: { status: hold.status, outcome: hold.outcome, ownerType: hold.ownerType,
       resolvedAt: hold.resolvedAt, resolutionNote: hold.resolutionNote, nextAction: hold.nextAction,
@@ -139,6 +146,5 @@ export async function returnVetoToBoard(tx: Db, hold: Hold, agentId: string, rea
   await notifyStatusCardIssueChange(tx, hold.companyId);
   await logActivity(tx, { companyId: hold.companyId, actorType: "system", actorId: "execution-recovery",
     action: "issue.execution_recovery_handed_off", entityType: "issue", entityId: hold.sourceIssueId,
-    details: { recoveryActionId: hold.id, kind: hold.kind, ownerType: "board", cause: hold.cause,
-      reason: saveFailed ? "workspace_authority_changed" : "later_run_cancelled" } });
+    details: { recoveryActionId: hold.id, kind: hold.kind, ownerType: "board", cause: hold.cause, reason } });
 }

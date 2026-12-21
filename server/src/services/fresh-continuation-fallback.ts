@@ -655,7 +655,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       || !(await issueService(tx).listDependencyReadiness(companyId, [issue.id], tx)).get(issue.id)?.isDependencyReady
       || !await canReturnVeto(tx, issue, run, veto, now))
       return { kind: "person_owned", reason: "execution_reconciliation_required" };
-    await returnVetoToBoard(tx, veto, run.agentId, reasons, now);
+    await returnVetoToBoard(tx, veto, run, reasons, now);
     return { kind: "not_applicable", reason: "board_decision_pending" };
   }
   if (input.decisionOnly) return { kind: "not_applicable", reason: "request_changed" };
