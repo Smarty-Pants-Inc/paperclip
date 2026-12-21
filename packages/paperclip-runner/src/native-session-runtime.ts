@@ -447,6 +447,7 @@ export interface ExecuteNativeSessionOptions {
   /** Called when exact provider recovery failed and policy opened a new provider session. */
   onContinuityBreak?: (input: {
     reason: string;
+    replacementCause?: "state_unavailable" | "repeated_codex_timeout";
     previousDriverSessionId: string;
     previousProviderSessionId: string | null;
     replacementDriverSessionId: string;
@@ -2856,6 +2857,7 @@ export async function executeNativeSession(
   let session: NativeSession | null = null;
   let continuityBreak: {
     reason: string;
+    replacementCause?: "state_unavailable" | "repeated_codex_timeout";
     previousDriverSessionId: string;
     previousProviderSessionId: string | null;
     providerFailure?: NativeSessionRecoveryResult["providerFailure"];
@@ -3068,6 +3070,10 @@ export async function executeNativeSession(
         throw withProviderFailure(failure);
       }
       continuityBreak = {
+        // Fork: give the host a closed cause, never provider text for the notice.
+        ...(input.provider.kind === "codex" && recovery.repeatedProviderCrash && recovery.providerStartFailureKind === "timeout"
+          ? { replacementCause: "repeated_codex_timeout" as const }
+          : replacementAllowed && recovery.resumeStateUnavailable ? { replacementCause: "state_unavailable" as const } : {}),
         reason: governedWaitFollowUpLostState || confirmedStateLoss
           ? `saved provider state is unavailable, so the follow-up continues in a fresh provider session without the earlier conversation context (${recovery.reason ?? "unknown"})`
           : recovery.reason ?? "provider session is no longer recoverable",
