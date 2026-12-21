@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, createDb, instanceUserRoles, invites, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
+import { activityLog, agents, authUsers, companies, companyMemberships, createDb, instanceUserRoles, invites, joinRequests, principalPermissionGrants, userCompanyPreferences } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { primaryAgentRoutes } from "../routes/primary-agent.js";
 import { primaryAgentPolicy } from "../routes/primary-agent-gates.js";
@@ -319,6 +319,42 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect(refusal).toMatchObject({ actorType: "user", actorId: cal, entityId: cal });
     expect(refusal!.details).toEqual({ inviteId: made.body.id, code: "person_has_primary_agent" });
     expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(0);
+  });
+
+  it("tells a rejoining member's used invite to no one: the invite holds no join request of its own", async () => {
+    const c = await company(["owner-o"]);
+    const [ray, sue] = [await newPerson("ray"), await newPerson("sue")];
+    // Ray and Sue join by plain invites. Ray leaves, and comes back by an invite that names his agent.
+    for (const who of [ray, sue]) {
+      const plain = await invite(signedIn("owner-o", [c]), c, {});
+      const joined = await accept(who, plain.body.token);
+      expect(joined.status, shown(joined)).toBe(202);
+    }
+    await db.update(companyMemberships).set({ status: "archived" })
+      .where(and(eq(companyMemberships.companyId, c), eq(companyMemberships.principalId, ray)));
+    const forRay = await hire(c, "Ray's assistant");
+    const made = await invite(admin(c), c, { primaryAgentId: forRay.id });
+    expect(made.status, shown(made)).toBe(201);
+    const back = await accept(ray, made.body.token, forRay.id);
+    expect(back.status, shown(back)).toBe(202);
+    expect(back.body.primaryAgent).toMatchObject({ bound: true, agentId: forRay.id });
+    expect(await member(c, ray)).toBe("active");
+    expect(await me(ray, c)).toMatchObject({ primaryAgentId: forRay.id, initialized: true });
+    // His earlier join request was reused, so the invite holds none of its own and no record of who used it.
+    expect(await db.select().from(joinRequests).where(eq(joinRequests.inviteId, made.body.id))).toHaveLength(0);
+    // Sue, another member with a join request of her own, holds the old link: no agent, and her accept names none.
+    const seen = await summary(sue, made.body.token);
+    expect(seen.body.primaryAgent ?? null, shown(seen)).toBeNull();
+    expect(JSON.stringify(seen.body).includes(forRay.id), "another member's read names no agent").toBe(false);
+    const tried = await accept(sue, made.body.token, forRay.id);
+    expect(tried.status, shown(tried)).toBe(404);
+    expect(JSON.stringify(tried.body).includes(forRay.id), "another member's accept names no agent").toBe(false);
+    // Nor a signed-out reader, nor Ray: nothing ties this used invite to him, and his sidebar already shows his agent.
+    const outside = await request(app({ type: "none", source: "none" } as Express.Request["actor"])).get(`/api/invites/${made.body.token}`);
+    expect(outside.body.primaryAgent ?? null, shown(outside)).toBeNull();
+    expect((await summary(ray, made.body.token)).body.primaryAgent ?? null).toBeNull();
+    expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(1);
+    expect(await me(sue, c)).toMatchObject({ primaryAgentId: null });
   });
 
   it("binds nothing when the named agent became another person's primary agent or was terminated after the invite", async () => {

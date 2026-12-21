@@ -2198,6 +2198,7 @@ async function resolveAcceptedInviteJoinRequest(
   const directJoinRequest = await db
     .select({
       id: joinRequests.id,
+      inviteId: joinRequests.inviteId,
       requestType: joinRequests.requestType,
       status: joinRequests.status,
       requestingUserId: joinRequests.requestingUserId,
@@ -2220,6 +2221,7 @@ async function resolveAcceptedInviteJoinRequest(
     await db
       .select({
         id: joinRequests.id,
+        inviteId: joinRequests.inviteId,
         requestType: joinRequests.requestType,
         status: joinRequests.status,
         requestingUserId: joinRequests.requestingUserId,
@@ -3668,8 +3670,9 @@ export function accessRoutes(
       joinRequestStatus: inviteJoinRequest?.status ?? null,
       joinRequestType: inviteJoinRequest?.requestType ?? null,
       // Told before acceptance: the agent that accepting makes this person's primary agent. Once the invite is used,
-      // only to the person who accepted it, as the accept route's replay allows.
-      primaryAgent: !invite.acceptedAt || (inviteJoinRequest?.requestType === "human" && findReusableHumanJoinRequest(
+      // only to the person whose join request is this invite's own, as the accept route's replay allows. A rejoin that
+      // reused an older join request leaves the invite none of its own, and then no one is told.
+      primaryAgent: !invite.acceptedAt || (inviteJoinRequest?.inviteId === invite.id && inviteJoinRequest.requestType === "human" && findReusableHumanJoinRequest(
         [inviteJoinRequest],
         {
           requestingUserId: isLocalImplicit(req) ? "local-board" : req.actor.userId ?? null,
