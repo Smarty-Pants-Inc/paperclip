@@ -149,6 +149,19 @@ describeEmbeddedPostgres("Pi history admission on an empty replacement sandbox",
     expect(await f.read()).toEqual([]);
   });
 
+  it.each(["retained", "pending_cleanup", "missing"])("does not borrow a released allocation from before the admitted turn: %s", async status => {
+    const f = await setup();
+    const at = f.expected[0]!.admitted;
+    const source = and(eq(environmentLeases.companyId, f.companyId), eq(environmentLeases.heartbeatRunId, f.sourceRunId));
+    // One run, not two runs: the earlier allocation was retired before the actual writer started.
+    await ctx.db.update(environmentLeases).set({ releasedAt: new Date(at - 1000) }).where(source);
+    if (status !== "missing") {
+      await ctx.db.insert(environmentLeases).values({ ...f.lease, heartbeatRunId: f.sourceRunId, providerLeaseId: `bx_${randomUUID()}`,
+        status, acquiredAt: new Date(at - 500) });
+    }
+    expect(await f.read()).toEqual([]);
+  });
+
   it("refuses while another run holds the source box or after another turn was admitted", async () => {
     const f = await setup();
     const id = randomUUID();
