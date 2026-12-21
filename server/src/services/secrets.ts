@@ -2650,6 +2650,7 @@ function createSecretService(db: Db | DbTransaction) {
         if (binding.value.trim() === REDACTED_SENTINEL) {
           throw unprocessable(`Refusing to persist redacted placeholder for key: ${key}`);
         }
+        // Fork: refuse the 1Password output mask in adapter config secret fields before any write.
         assertNotOnePasswordOutputMask(binding.value.trim());
       }
     }
