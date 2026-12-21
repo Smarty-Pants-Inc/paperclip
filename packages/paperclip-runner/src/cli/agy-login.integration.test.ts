@@ -24,6 +24,13 @@ fs.appendFileSync(store + '/launches.jsonl', JSON.stringify({
   cli: read('antigravity-cli/settings.json'),
   shared: read('config/config.json'),
 }) + '\\n');
+// Google's CLI rewrites settings.json at startup and drops keys set to their default; useG1Credits is off by default
+// (https://antigravity.google/docs/settings). A case opts in, as a real account does after agy's first start.
+const cli = read('antigravity-cli/settings.json');
+if (fs.existsSync(store + '/normalizes-at-startup') && cli && cli.useG1Credits === false) {
+  delete cli.useG1Credits;
+  fs.writeFileSync(store + '/antigravity-cli/settings.json', JSON.stringify(cli));
+}
 if (process.argv[2] === '--version') { console.log('1.6.0'); process.exit(0); }
 if (process.argv[2] === 'login' && process.argv[3] === '--status') process.exit(fs.existsSync(store + '/signed-out') ? 1 : 0);
 if (process.argv[2] === 'usage' && process.argv[3] === '--json') {
@@ -147,4 +154,46 @@ it("keeps status and usage working when credits are off", async () => {
   expect(JSON.parse(usage.stdout)).toMatchObject({ status: "SUCCESS",
     command: { name: "usage", data: { groups: [{ name: "Test", buckets: [{ id: "test", window: "5h", remaining_fraction: 0.75 }] }] } } });
   expect((await launches(usageFixture)).map(launch => launch.args)).toEqual([["--version"], ["usage", "--json"]]);
+});
+
+it("keeps checking sign-in after credits-off when agy drops the default useG1Credits at startup", async () => {
+  // A real account with credits off has userSettings.useAiCredits false and no useG1Credits: agy dropped Google's
+  // default. Status, the credits report and usage must read that as off, not refuse it.
+  const fixture = await setup(false);
+  await writeFile(join(fixture.store, "normalizes-at-startup"), "");
+  const off = await runCli(loginCli, ["credits-off", userInfo().username, fixture.home, fixture.agyPath], fixture);
+  expect(off).toMatchObject({ code: 0, stderr: "" });
+  expect(off.stdout.trim().split("\n")).toEqual(["useG1Credits", "userSettings.useAiCredits", JSON.stringify(signedInStatus)]);
+  expect(JSON.parse(await readFile(fixture.cli, "utf8"))).toEqual({ other: 3 });
+  expect(JSON.parse(await readFile(fixture.shared, "utf8"))).toEqual({
+    userSettings: { useAiCredits: false, theme: "dark" }, unrelated: true,
+  });
+
+  const status = await runCli(loginCli, ["status", userInfo().username, fixture.home, fixture.agyPath], fixture);
+  expect(status).toMatchObject({ code: 0, stderr: "" });
+  expect(JSON.parse(status.stdout.trim())).toEqual(signedInStatus);
+  const usage = await runCli(usageCli, [userInfo().username, fixture.home, fixture.agyPath], fixture);
+  expect(usage).toMatchObject({ code: 0, stderr: "" });
+  expect(JSON.parse(usage.stdout)).toMatchObject({ status: "SUCCESS", command: { name: "usage" } });
+  expect((await launches(fixture)).map(launch => launch.args)).toEqual([
+    ...statusLaunches, ...statusLaunches, ["--version"], ["usage", "--json"],
+  ]);
+  for (const launch of await launches(fixture)) {
+    expect(launch.cli?.useG1Credits === false || (launch.cli !== null && !Object.hasOwn(launch.cli, "useG1Credits"))).toBe(true);
+    expect(useAiCredits(launch)).toBe(false);
+  }
+});
+
+it("answers not confirmed off, without launching agy, when a credits setting is missing or unreadable", async () => {
+  const fixture = await setup(true);
+  for (const [file, content] of [[fixture.cli, "{"], [fixture.shared, JSON.stringify({ userSettings: {} })]] as const) {
+    const saved = await readFile(file, "utf8");
+    await writeFile(file, content);
+    const result = await runCli(loginCli, ["status", userInfo().username, fixture.home, fixture.agyPath], fixture);
+    expect(result).toMatchObject({ code: 0, stderr: "" });
+    expect(JSON.parse(result.stdout.trim())).toEqual({ signedIn: null, creditsOff: false, reason: "credits_unconfirmed" });
+    expect(await runCli(usageCli, [userInfo().username, fixture.home, fixture.agyPath], fixture)).toMatchObject({ code: 1, stdout: "" });
+    await writeFile(file, saved);
+  }
+  expect(await launches(fixture)).toEqual([]);
 });

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, realpath, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { accountCommand, agyVersion, assertAgyCreditsOff, installedAgy, settings, type InstalledAgy } from "../drivers/acpx/agy-sign-in.js";
+import { accountCommand, agyCreditsState, agyVersion, installedAgy, settings, type InstalledAgy } from "../drivers/acpx/agy-sign-in.js";
 
 async function preference(home: string, directory: string, name: string) {
   const root = join(home, ".gemini");
@@ -60,10 +60,13 @@ async function sessionBusPresent(path: string | undefined) {
 async function runAgyLogin(agy: InstalledAgy, action: string) {
   if (action !== "status" && action !== "credits-off") throw new Error("Invalid account action");
   // Credits must be off before any agy launch, the version check included. The credits-off action writes both
-  // preferences first. With credits on, the answer launches nothing and says so, so the board offers that action.
+  // preferences first. Otherwise the answer launches nothing and says whether credits are on or not confirmed off
+  // (a missing, unreadable or invalid setting), so the board offers that action.
   if (action === "credits-off") await turnCreditsOff(agy.home);
-  if (!await assertAgyCreditsOff(agy.home).then(() => true, () => false)) {
-    process.stdout.write(JSON.stringify({ signedIn: null, creditsOff: false, reason: "credits_on" }) + "\n");
+  const credits = await agyCreditsState(agy.home);
+  if (credits !== "off") {
+    const reason = credits === "on" ? "credits_on" : "credits_unconfirmed";
+    process.stdout.write(JSON.stringify({ signedIn: null, creditsOff: false, reason }) + "\n");
     return;
   }
   await agyVersion(agy);
@@ -82,7 +85,7 @@ async function runAgyLogin(agy: InstalledAgy, action: string) {
       reason = "status_unanswered";
     }
   }
-  const creditsOff = await assertAgyCreditsOff(agy.home).then(() => true, () => false);
+  const creditsOff = await agyCreditsState(agy.home) === "off";
   process.stdout.write(JSON.stringify({ signedIn, creditsOff, ...(signedIn === null ? { reason } : {}) }) + "\n");
 }
 

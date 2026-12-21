@@ -262,8 +262,13 @@ process.exit(fs.existsSync('signed-in') ? 0 : 1);
   await turnOff().expect(422);
   expect(await readFile(shared, "utf8")).toBe("invalid");
   expect(await readFile(cli, "utf8")).toBe("{}");
+  // An unreadable setting is not credits on: the board says credits are not confirmed off, and nothing launches.
+  await status().expect(200, { signedIn: null, creditsOff: false, reason: "credits_unconfirmed" });
   await writeFile(shared, "{}");
   await turnOff().expect(200, { signedIn: false, creditsOff: true });
+  // agy drops useG1Credits at startup, because off is Google's default. That account still checks sign-in.
+  await writeFile(cli, JSON.stringify({ other: 3 }));
+  await status().expect(200, { signedIn: false, creditsOff: true });
   await writeFile(join(home, "signed-in"), "fixture only");
   await status().expect(200, { signedIn: true, creditsOff: true });
   // Google documents only exit 0 (signed in) and 1 (not signed in); any other

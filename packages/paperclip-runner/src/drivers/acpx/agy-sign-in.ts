@@ -44,19 +44,32 @@ export function agyAcpArguments(args: readonly string[] = []): readonly string[]
   return ["--settings", '{"useG1Credits":false}', "acp", ...args];
 }
 
-/** Startup can remove a default-valued key. Only this command's sealed override can replace it. */
+export type AgyCreditsState = "off" | "on" | "unconfirmed";
+
+/** Google documents useG1Credits as off by default and drops default-valued keys from settings.json at startup
+ * (https://antigravity.google/docs/settings, read 2026-12-21). So an omitted useG1Credits is off for a check that gates
+ * no model request (no ACP command) and for an ACP command with the sealed override. An ACP command without that
+ * override still needs the explicit false, in case a later agy changes the default. The shared
+ * userSettings.useAiCredits must always be explicitly false. `on` is an explicit true; anything else unread, invalid or
+ * missing is `unconfirmed`. */
+export async function agyCreditsState(home: string, command?: VerifiedAcpxCommandLease): Promise<AgyCreditsState> {
+  // Never echo account file contents or a parse error.
+  const read = (path: string) => settings(path).then(value => value, () => null);
+  const root = join(home, ".gemini");
+  const cli = await read(join(root, "antigravity-cli", "settings.json"));
+  const config = await read(join(root, "config", "config.json"));
+  const shared = config?.userSettings;
+  const useAiCredits = shared && typeof shared === "object" && !Array.isArray(shared)
+    ? (shared as Record<string, unknown>).useAiCredits : undefined;
+  if (cli?.useG1Credits === true || useAiCredits === true) return "on";
+  if (!cli || useAiCredits !== false) return "unconfirmed";
+  const args = command?.fixedArguments;
+  const defaultApplies = !command || agyAcpArguments().every((arg, i) => args?.[i] === arg);
+  return cli.useG1Credits === false || (!Object.hasOwn(cli, "useG1Credits") && defaultApplies) ? "off" : "unconfirmed";
+}
+
 export async function assertAgyCreditsOff(home: string, command?: VerifiedAcpxCommandLease): Promise<void> {
-  try {
-    const root = join(home, ".gemini");
-    const cli = await settings(join(root, "antigravity-cli", "settings.json"));
-    const args = command?.fixedArguments;
-    const overridesDefault = args && agyAcpArguments().every((arg, i) => args[i] === arg);
-    if (cli.useG1Credits === false || (!Object.hasOwn(cli, "useG1Credits") && overridesDefault)) {
-      const config = await settings(join(root, "config", "config.json"));
-      const shared = config.userSettings as Record<string, unknown> | undefined;
-      if (shared?.useAiCredits === false) return;
-    }
-  } catch { /* Never echo account file contents or a parse error. */ }
+  if (await agyCreditsState(home, command) === "off") return;
   throw refusal("AGY_CREDITS_NOT_OFF", "Check the signed-in user's settings. Antigravity requires useG1Credits and userSettings.useAiCredits off.");
 }
 
