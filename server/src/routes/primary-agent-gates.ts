@@ -30,7 +30,9 @@ export function primaryAgentPolicy(db: Db) {
       return { whileCurrent: current };
     },
     async checkRoutineTargets(req: Request, companyId: string, ...agentIds: Array<string | null | undefined>) {
-      for (const agentId of new Set(agentIds)) await assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign");
+      // Fork: existing routine targets keep the prior rule, with no one-time hand-over waiver.
+      for (const agentId of new Set(agentIds)) await assertMayControlPrimaryAgent(
+        db, req, { companyId, agentId, existingRoutineTarget: true }, "tasks:assign");
     },
     restoreOptions(req: Request, companyId: string) {
       if (primaryAgentRuleAlwaysAllows(req.actor)) return undefined;
@@ -94,13 +96,20 @@ export async function gatedIssueById(db: Db, issueId: string): Promise<GatedConv
 export async function assertMayControlPrimaryAgent(
   db: Db,
   req: Request,
-  target: { companyId: string; agentId: string | null | undefined; recurringAssignment?: true },
+  target: {
+    companyId: string;
+    agentId: string | null | undefined;
+    recurringAssignment?: true;
+    // Fork: an existing routine target keeps the prior rule, without the one-time hand-over waiver.
+    existingRoutineTarget?: true;
+  },
   action: "agent_config:update" | "agent:wake" | "tasks:assign" = "agent_config:update",
 ) {
   if (!target.agentId) return;
   const denial = await authorizationService(db).decidePrimaryAgentControl({
     actor: req.actor, action, companyId: target.companyId, agentId: target.agentId,
     recurringAssignment: target.recurringAssignment,
+    existingRoutineTarget: target.existingRoutineTarget,
   });
   if (denial) throw forbidden(denial.explanation, authorizationDeniedDetails(denial));
 }
