@@ -127,6 +127,7 @@ import {
   selectHeartbeatRunFinalAgentMessage,
 } from "../heartbeat-run-summary.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
+import { readRunSteeringSlots } from "../heartbeat-run-steering.js";
 import { settledResponsePublicationSql } from "./native-response-publication-receipt.js";
 import { readSteeredChatReplies } from "./native-steered-chat-replies.js";
 import { chatProseBesideCardEnabled, findCommentaryBeforeOwnCard, displayOnlyDecision, COMMENTARY_BEFORE_OWN_CARD } from "../chat-prose-beside-card.js";
@@ -1481,13 +1482,16 @@ async function recoverCommittedNativeChatResponseInScope(
         }
         if (!finalAgentMessage && !blockedTaskReply && !boardResponseTaskReply) return false;
         const comments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
-          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId })
+          clientRequestId: issueComments.clientRequestId, authorAgentId: issueComments.authorAgentId, createdAt: issueComments.createdAt })
           .from(issueComments).where(and(
             eq(issueComments.companyId, input.companyId),
             eq(issueComments.issueId, input.issueId),
             eq(issueComments.createdByRunId, run.id),
           )).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
         const existingComment = findHeartbeatRunCompletionComment(comments, run.resultJson, finalAgentMessage?.replyKey);
+        const steeringSlots = await readRunSteeringSlots(tx, {
+          companyId: input.companyId, runId: run.id, resultJson: run.resultJson,
+        });
         const displayOnly = finalAgentMessage?.reasonCode === COMMENTARY_BEFORE_OWN_CARD;
         const responseInput = {
           // Chosen from the accepted result as written; the resolver masks the text it posts.
@@ -1505,6 +1509,7 @@ async function recoverCommittedNativeChatResponseInScope(
           existingComment,
           finalAgentMessage,
           runFinalMessages: completedFinalMessages,
+          steeringSlots,
           inventedHostLinkContext: {
             companyPrefix: issue?.identifier?.replace(/-[^-]+$/, "") ?? null,
             ownOrigin: null,

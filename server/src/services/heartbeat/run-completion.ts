@@ -103,6 +103,7 @@ import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
+import { readRunSteeringSlots } from "../heartbeat-run-steering.js";
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import { logActivity } from "../activity-log.js";
@@ -1187,6 +1188,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
             ))
           : null;
+        const steeringSlots = issueId && livenessRun.runtimeMode === "native"
+          ? await measureRunPhase("response.resolve", () => readRunSteeringSlots(db, {
+              companyId: livenessRun.companyId, runId: livenessRun.id, resultJson: responseResultJson,
+            }))
+          : undefined;
         const resolved = resolveHeartbeatRunResponse({
           resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
@@ -1210,13 +1216,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
           runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
-              clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
+              clientRequestId: issueComments.clientRequestId, createdAt: issueComments.createdAt }).from(issueComments).where(and(
               eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
               eq(issueComments.createdByRunId, livenessRun.id))).orderBy(sql`${issueComments.createdAt} desc`, sql`${issueComments.id} desc`)
             : null,
           existingComment: existingRunComment,
           finalAgentMessage,
           runFinalMessages: finalAgentMessage?.completedFinalCandidates,
+          steeringSlots,
           inventedHostLinkContext: {
             companyPrefix: issueRef?.identifier?.replace(/-[^-]+$/, "") ?? null,
             ownOrigin: null,
