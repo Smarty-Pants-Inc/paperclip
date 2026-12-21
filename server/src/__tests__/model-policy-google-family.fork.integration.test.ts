@@ -240,4 +240,29 @@ describeEmbeddedPostgres("model policy: a Google pick through the real hire and 
       allowed: [{ model: antigravityPick.model, thinking: antigravityPick.thinking }],
     });
   }, 60_000);
+
+  it("(f) an Antigravity id whose level differs between a Google account and an API key is refused, and a legacy account id is read by the shared parser", async () => {
+    // gemini-3.5-flash-low is Medium on a Google account and Low with an API key; gemini-3-flash-agent is High on an account.
+    pinPolicy("antigravity-legacy.json", [
+      { model: "gemini-3.5-flash-low", thinking: "low", provider_family: "google" },
+      { model: "gemini-3.5-flash-low", thinking: "medium", provider_family: "google" },
+      { model: "gemini-3-flash-agent", thinking: "high", provider_family: "google" },
+    ]);
+    const { companyId, actor } = await seed();
+    const app = routeApp(ctx.db, actor, agentRoutes);
+    const hire = (name: string, model: string) => request(app)
+      .post(`/api/companies/${companyId}/agents`)
+      .send({ name, role: "designer", adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model } });
+
+    const ambiguous = await hire("Antigravity legacy low", "gemini-3.5-flash-low");
+    expect(ambiguous.status, JSON.stringify(ambiguous.body)).toBe(422);
+    expect(ambiguous.body.details).toMatchObject({ code: "antigravity_model_level_ambiguous", model: "gemini-3.5-flash-low" });
+
+    const legacyHigh = await hire("Antigravity legacy agent", "gemini-3-flash-agent");
+    expect(legacyHigh.status, JSON.stringify(legacyHigh.body)).toBe(201);
+
+    const names = (await ctx.db.select().from(agents).where(eq(agents.companyId, companyId))).map(agent => agent.name);
+    expect(names).toContain("Antigravity legacy agent");
+    expect(names).not.toContain("Antigravity legacy low");
+  }, 60_000);
 });

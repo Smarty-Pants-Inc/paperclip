@@ -1,20 +1,33 @@
 import { normalizeLegacyRunnerProvider } from "@paperclipai/adapter-utils";
 import { ACPX_THINKING_EFFORT_KEYS, resolveAcpxThinkingEffort } from "@paperclipai/adapter-utils/acpx-engine/thinking-effort";
 import { resolveClaudeExecutionEngine } from "@paperclipai/adapter-claude-local/server";
+import { parseAntigravityModelId, type AntigravityModelLevel } from "@paperclipai/shared";
+import { unprocessable } from "../errors.js";
 import { assertModelPolicy, loadModelPolicy } from "../services/model-policy.js";
 import { assertPiHireModelPolicy } from "./pi-model-selection.js";
 
 const nativeEffortKeys = ["modelReasoningEffort", "reasoningEffort", "effort"];
 
-/** Antigravity names the effort in its model ID (for example gemini-4-neon-xhigh); it has no separate effort field. */
-const ANTIGRAVITY_EFFORT_SUFFIXES: ReadonlyArray<readonly [string, string]> = [
-  ["-extra_high", "xhigh"], ["-xhigh", "xhigh"], ["-high", "high"], ["-medium", "medium"], ["-low", "low"],
-];
+/** Antigravity names the effort in its model ID (for example gemini-4-neon-xhigh); it has no separate effort field.
+ * The shared parser reads it. A few legacy Google-account ids mean a different level than the same id read as an
+ * API-key (server) id, for example gemini-3.5-flash-low (account: medium, server: low). The route a hire will use is
+ * not known here, so such an id is refused rather than read one way. */
+const ANTIGRAVITY_POLICY_LEVELS: Readonly<Record<AntigravityModelLevel, string | undefined>> = {
+  minimal: undefined, low: "low", medium: "medium", high: "high", extra_high: "xhigh", max: "max",
+};
 
 function antigravityModelEffort(model: unknown): string | undefined {
-  if (typeof model !== "string") return undefined;
+  if (typeof model !== "string" || !model.trim()) return undefined;
   const id = model.trim();
-  return ANTIGRAVITY_EFFORT_SUFFIXES.find(([suffix]) => id.endsWith(suffix))?.[1];
+  const server = parseAntigravityModelId(id, { catalog: "server" })?.level;
+  const account = parseAntigravityModelId(id, { catalog: "account" })?.level;
+  if (server && account && server !== account) {
+    throw unprocessable(`The Antigravity model ${id} means a different thinking level on a Google account than with a Gemini API key. Choose a model id that names its level, for example one ending in -low, -medium, -high or -xhigh.`, {
+      code: "antigravity_model_level_ambiguous", model: id,
+    });
+  }
+  const level = account ?? server;
+  return level ? ANTIGRAVITY_POLICY_LEVELS[level] : undefined;
 }
 
 export function hasHireModelChoice(config: Record<string, unknown> | undefined): boolean {
