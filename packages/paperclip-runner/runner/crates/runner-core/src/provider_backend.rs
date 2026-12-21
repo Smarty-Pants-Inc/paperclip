@@ -751,13 +751,21 @@ fn normalize_provider_notification(
     if state.config.provider == "codex" && method == "account/rateLimits/updated" {
         // Account-scoped and sparse: merge into the last snapshot and report
         // only a changed one, so repeated identical updates stay out of the log.
+        let observed_at = crate::provider_rate_limits::now_iso();
         let Some(next) = crate::provider_rate_limits::codex_rate_limit_snapshot(
             params,
             state.codex_rate_limits.as_ref(),
-            &crate::provider_rate_limits::now_iso(),
+            &observed_at,
         ) else {
             return Ok(Vec::new());
         };
+        let window_observed_at = crate::provider_rate_limits::codex_rate_limit_window_observed_at(
+            &state.codex_rate_limit_window_observed_at,
+            params,
+            &next,
+            &observed_at,
+        );
+        state.codex_rate_limit_window_observed_at = window_observed_at.clone();
         let changed = crate::provider_rate_limits::rate_limit_snapshot_changed(
             state.codex_rate_limits.as_ref(),
             &next,
@@ -767,10 +775,13 @@ fn normalize_provider_notification(
             return Ok(Vec::new());
         }
         state.rate_limit_notice_seq = state.rate_limit_notice_seq.saturating_add(1);
-        return Ok(vec![crate::provider_rate_limits::rate_limit_notice(
-            &next,
-            &format!("codex-rate-limits-{}", state.rate_limit_notice_seq),
-        )]);
+        return Ok(vec![
+            crate::provider_rate_limits::rate_limit_notice_with_window_observed_at(
+                &next,
+                &format!("codex-rate-limits-{}", state.rate_limit_notice_seq),
+                Some(&window_observed_at),
+            ),
+        ]);
     }
     if state.config.provider == "codex"
         && ["thread/tokenUsage/updated", "paperclip/resumeUsageSnapshot"].contains(&method)
@@ -1399,6 +1410,9 @@ struct CodexProviderState {
     /// Latest Codex account rate-limit snapshot, merged across sparse updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_rate_limits: Option<Value>,
+    /// When each window in `codex_rate_limits` was actually reported by Codex.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    codex_rate_limit_window_observed_at: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     rate_limit_notice_seq: u64,
     #[serde(default)]
@@ -1522,6 +1536,7 @@ impl CodexProviderState {
             cursor_cloud_terminal_receipt: None,
             codex_usage,
             codex_rate_limits: None,
+            codex_rate_limit_window_observed_at: std::collections::BTreeMap::new(),
             rate_limit_notice_seq: 0,
             previous_accounting_origin: None,
             completion_contract,
@@ -9240,6 +9255,7 @@ done
             cursor_cloud_terminal_receipt: None,
             codex_usage: Some(CodexRunUsage::new(false)),
             codex_rate_limits: None,
+            codex_rate_limit_window_observed_at: std::collections::BTreeMap::new(), // Fork design difference (Ruling C, signed): new required field, production default.
             rate_limit_notice_seq: 0,
             previous_accounting_origin: None,
             completion_contract: None,

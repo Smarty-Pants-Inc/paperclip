@@ -15,6 +15,7 @@ import type { CanonicalProviderEvent } from "../provider-events.js";
 export const PROVIDER_RATE_LIMITS_CATEGORY = "provider.rate_limits";
 export const PROVIDER_RATE_LIMITS_SCHEMA = "paperclip.provider.rate_limits.v1";
 export const PROVIDER_RATE_LIMITS_DETAIL = "rateLimits";
+export const PROVIDER_RATE_LIMITS_OBSERVED_AT_DETAIL = "rateLimitsObservedAt";
 
 export interface ProviderRateLimitWindow {
   id: string;
@@ -97,6 +98,11 @@ export function mergeRateLimitSnapshot(
   };
 }
 
+function codexWindowId(limitId: string | null, slot: "primary" | "secondary"): string {
+  const scoped = limitId && limitId !== "codex";
+  return `${scoped ? limitId : "codex"}.${slot}`;
+}
+
 function codexWindow(limitId: string | null, limitName: string | null, slot: "primary" | "secondary", raw: unknown): ProviderRateLimitWindow | null {
   const window = obj(raw);
   if (!window) return null;
@@ -105,7 +111,7 @@ function codexWindow(limitId: string | null, limitName: string | null, slot: "pr
   const scoped = limitId && limitId !== "codex";
   const scope = scoped ? (limitName ?? limitId) : null;
   return {
-    id: `${scoped ? limitId : "codex"}.${slot}`,
+    id: codexWindowId(limitId, slot),
     label: scope ? `${labels.label} (${scope})` : labels.label,
     shortLabel: scope ? `${labels.shortLabel} ${scope}` : labels.shortLabel,
     windowMinutes: minutes !== null && minutes > 0 ? Math.round(minutes) : null,
@@ -113,6 +119,17 @@ function codexWindow(limitId: string | null, limitName: string | null, slot: "pr
     resetsAt: epochSecondsIso(window.resetsAt),
     status: null,
   };
+}
+
+/** Window ids present in this Codex update, before it is merged with cached windows. */
+export function codexRateLimitObservedWindowIds(params: Obj): string[] {
+  const snapshot = obj(params.rateLimits);
+  if (!snapshot) return [];
+  const limitId = str(snapshot.limitId);
+  const limitName = str(snapshot.limitName);
+  return (["primary", "secondary"] as const)
+    .filter((slot) => codexWindow(limitId, limitName, slot, snapshot[slot]) !== null)
+    .map((slot) => codexWindowId(limitId, slot));
 }
 
 /** Normalize Codex `account/rateLimits/updated` params, merged into the previous snapshot. */
@@ -153,6 +170,14 @@ export function codexRateLimitSnapshot(
     ? { windowId: reachedWindow?.id ?? null, reason: reason ?? "rate_limit_reached", resetsAt: reachedWindow?.resetsAt ?? null }
     : null;
   return merged;
+}
+
+/** Window id present in this Claude update, before it is merged with cached windows. */
+export function claudeRateLimitObservedWindowId(meta: unknown): string | null {
+  const info = obj(obj(meta)?.["_claude/rateLimit"]);
+  if (!info) return null;
+  const type = str(info.rateLimitType) ?? "five_hour";
+  return `claude.${type}`;
 }
 
 const CLAUDE_WINDOWS: Record<string, { label: string; shortLabel: string; minutes: number | null }> = {
@@ -225,13 +250,31 @@ function summary(snapshot: ProviderRateLimitSnapshot): string {
   return parts.length ? `${harness} rate limits: ${parts.join(", ")}` : `${harness} rate limits updated`;
 }
 
-export function rateLimitNoticeEvent(snapshot: ProviderRateLimitSnapshot, itemId: string): CanonicalProviderEvent {
+export function rateLimitNoticeEvent(
+  snapshot: ProviderRateLimitSnapshot,
+  itemId: string,
+  windowObservedAt?: Record<string, string>,
+): CanonicalProviderEvent {
   // Notice detail values are capped at 4000 characters; keep the JSON whole.
   const bounded = { ...snapshot, windows: [...snapshot.windows] };
   let serialized = JSON.stringify(bounded);
   while (serialized.length > 4000 && bounded.windows.length > 0) {
     bounded.windows.pop();
     serialized = JSON.stringify(bounded);
+  }
+  const details: Array<{ name: string; value: string }> = [{ name: PROVIDER_RATE_LIMITS_DETAIL, value: serialized }];
+  if (windowObservedAt) {
+    const windows: Record<string, string> = {};
+    for (const window of bounded.windows) {
+      const observedAt = windowObservedAt[window.id];
+      if (typeof observedAt === "string" && Number.isFinite(Date.parse(observedAt))) windows[window.id] = observedAt;
+    }
+    let marker = JSON.stringify({ provider: snapshot.provider, windows });
+    while (marker.length > 4000 && Object.keys(windows).length > 0) {
+      delete windows[Object.keys(windows).at(-1)!];
+      marker = JSON.stringify({ provider: snapshot.provider, windows });
+    }
+    if (Object.keys(windows).length > 0) details.push({ name: PROVIDER_RATE_LIMITS_OBSERVED_AT_DETAIL, value: marker });
   }
   return {
     eventType: "provider.notice.recorded",
@@ -245,7 +288,7 @@ export function rateLimitNoticeEvent(snapshot: ProviderRateLimitSnapshot, itemId
       recoverable: true,
       userActionable: false,
       summary: summary(snapshot).slice(0, 4000),
-      details: [{ name: PROVIDER_RATE_LIMITS_DETAIL, value: serialized }],
+      details,
     },
   };
 }
