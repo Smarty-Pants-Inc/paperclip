@@ -15,10 +15,13 @@ const ctx = run.contextSnapshot;
 const earlier = await api(`/issues/${ctx.issueId}/comments?order=asc`);
 if (earlier.some((c) => c.authorAgentId && c.body.startsWith("The weekly report"))) process.exit(0);
 await api(`/issues/${ctx.issueId}/comments`, "POST", { body: "The weekly report is ready: three tasks finished, none blocked." });
-await api(`/issues/${ctx.issueId}/interactions`, "POST", {
+// "two cards" in the person's message: the run raises two Seen cards after its one message.
+const wake = earlier.find((c) => c.id === ctx.wakeCommentId);
+const titles = /two cards/i.test(wake?.body ?? "") ? ["Weekly report", "Weekly report (2)"] : ["Weekly report"];
+for (const [index, title] of titles.entries()) await api(`/issues/${ctx.issueId}/interactions`, "POST", {
   kind: "ask_user_questions",
-  title: "Weekly report",
-  idempotencyKey: `seen:${process.env.PAPERCLIP_RUN_ID}`,
+  title,
+  idempotencyKey: `seen:${process.env.PAPERCLIP_RUN_ID}:${index}`,
   continuationPolicy: "none",
   payload: {
     version: 1,

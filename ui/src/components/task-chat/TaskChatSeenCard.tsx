@@ -21,8 +21,8 @@ type Comment = {
 };
 
 export type TaskChatSeenCards = {
-  /** The pending card each message carries at its foot. */
-  byMessageId: ReadonlyMap<string, AskUserQuestionsInteraction>;
+  /** The pending cards each message carries at its foot, in the list's order. */
+  byMessageId: ReadonlyMap<string, readonly AskUserQuestionsInteraction[]>;
   /** Every such card, answered or not: none of them is drawn as a card or a receipt elsewhere. */
   hiddenIds: ReadonlySet<string>;
   submit?: (interaction: AskUserQuestionsInteraction, answers: AskUserQuestionsAnswer[]) => Promise<void> | void;
@@ -40,7 +40,7 @@ const at = (value: Date | string) => new Date(value).getTime();
  * Computed once per thread render from the interactions and comments the chat already loaded.
  */
 export function taskChatSeenCards(interactions: readonly { kind: string }[] | undefined, comments: readonly Comment[]) {
-  const byMessageId = new Map<string, AskUserQuestionsInteraction>();
+  const byMessageId = new Map<string, AskUserQuestionsInteraction[]>();
   const hiddenIds = new Set<string>();
   // One pass over the comments: each agent message goes under its run, its time read once.
   const byRun = new Map<string, { id: string; at: number }[]>();
@@ -57,21 +57,26 @@ export function taskChatSeenCards(interactions: readonly { kind: string }[] | un
     let message: { id: string; at: number } | undefined;
     for (const candidate of byRun.get(card.sourceRunId) ?? []) if (candidate.at <= cardAt && (!message || candidate.at >= message.at)) message = candidate;
     if (!message) continue;
-    if (card.status !== "pending") hiddenIds.add(card.id);
-    else if (!byMessageId.has(message.id)) { byMessageId.set(message.id, card); hiddenIds.add(card.id); }
+    hiddenIds.add(card.id);
+    if (card.status === "pending") byMessageId.set(message.id, [...(byMessageId.get(message.id) ?? []), card]);
   }
   return { byMessageId, hiddenIds };
 }
 
-/** One thin line under a message: a link to the card's Inbox item and the card's one button. */
+/** The thin lines under a message, one for each pending card its run raised after it. */
 export function TaskChatSeenCard({ messageId }: { messageId: string }) {
+  const cards = useContext(TaskChatSeenCardsContext)?.byMessageId.get(messageId);
+  return cards ? <>{cards.map(card => <TaskChatSeenLine key={card.id} card={card} />)}</> : null;
+}
+
+/** One thin line: a link to the card's Inbox item and the card's one button. The state is the card's own. */
+function TaskChatSeenLine({ card }: { card: AskUserQuestionsInteraction }) {
   const seen = useContext(TaskChatSeenCardsContext);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const card = seen?.byMessageId.get(messageId);
-  const question = card && questionSetForInteraction(card).questions[0];
-  const option = card && acknowledgementOption(questionSetForInteraction(card));
-  if (!seen || !card || !question || !option) return null;
+  const question = questionSetForInteraction(card).questions[0];
+  const option = acknowledgementOption(questionSetForInteraction(card));
+  if (!seen || !question || !option) return null;
   const title = markdownToPlainText(card.title ?? question.prompt);
   const answer = async () => {
     setWorking(true);

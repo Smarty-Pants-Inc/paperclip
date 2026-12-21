@@ -125,3 +125,25 @@ test("a one-option question inside a form of two questions keeps its implicit Ot
     await expect(page.getByRole("radio", { name: "Other" })).toBeVisible();
   } finally { await f.restore(); }
 });
+
+test("two Seen cards raised by one run hang under its message, each with its own button", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await say(page, "Two cards please");
+    const first = page.getByRole("group", { name: "Seen card: Weekly report", exact: true });
+    const second = page.getByRole("group", { name: "Seen card: Weekly report (2)" });
+    await expect(first).toBeVisible({ timeout: 60_000 });
+    await expect(second).toBeVisible();
+    await expect(page.getByTestId("task-chat-composer-takeover")).toHaveCount(0);
+    await first.getByRole("button", { name: "Seen: Weekly report" }).click();
+    await expect(first).toHaveCount(0);
+    // The next card is drawn as its own line, ready to be pressed (not busy).
+    const next = second.getByRole("button", { name: "Seen: Weekly report (2)" });
+    await expect(next).toBeEnabled();
+    await expect(next).not.toHaveAttribute("aria-busy", "true");
+    await next.click();
+    await expect(second).toHaveCount(0);
+    await expect.poll(async () => (await f.pending()).length).toBe(0);
+  } finally { await f.restore(); }
+});
