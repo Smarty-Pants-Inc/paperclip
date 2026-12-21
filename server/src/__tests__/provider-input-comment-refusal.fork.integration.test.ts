@@ -21,7 +21,8 @@ import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
-import { createRunOutputSecretStore } from "../services/run-secret-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { onePasswordSecretValues } from "../services/connectors/onepassword/catalog.js";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -218,6 +219,40 @@ describeEmbeddedPostgres("a comment wake with a secret value in a never-rewritte
     expect(publicText.includes(dataKey)).toBe(false);
     expect(publicText.includes(f.secretValue)).toBe(false);
   });
+
+  it("names a task field shared by later wakes and runs the same plain text on a different task", async () => {
+    const f = await fixture();
+    // Synthetic result, through the catalog's selector and both stores as in the tool gateway.
+    const item = { id: f.issueId, vaultId: f.issueId };
+    expect(onePasswordSecretValues("onepassword_get_item", item)).toEqual([]);
+    const values = onePasswordSecretValues("onepassword_get_item", {
+      ...item, fields: [{ fieldType: "Concealed", value: f.issueId }],
+    });
+    expect(values).toHaveLength(1);
+    await createRunSecretRedactionRegistry(ctx.db).registerToolValues(f.companyId, f.earlierRunId, values);
+    await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.earlierRunId, values);
+    const [other] = await ctx.db.insert(issues).values({ companyId: f.companyId, title: "Different task", status: "in_progress",
+      assigneeAgentId: f.agentId, responsibleUserId: f.userId, issueNumber: 2 }).returning();
+    const hb = heartbeatService(ctx.db);
+    for (const issueId of [f.issueId, f.issueId, other.id]) {
+      const sent = await request(f.app).post(`/api/issues/${issueId}/comments`).send({ body: "Please continue." }).expect(201);
+      await expect.poll(async () => (await f.runs()).find(row => row.contextSnapshot?.wakeCommentId === sent.body.id)?.status,
+        { timeout: 15_000 }).toBe(issueId === other.id ? "succeeded" : "failed");
+      await hb.drainActiveRunExecutions();
+    }
+    const failed = (await f.runs()).filter(row => row.contextSnapshot?.issueId === f.issueId);
+    expect(failed.map(row => row.error)).toEqual([REFUSAL_CODE, REFUSAL_CODE]);
+    const fieldPath = "paperclipWake.executionContinuation.issueId";
+    for (const run of failed) {
+      expect.soft(run.resultJson?.providerInputRefusal).toEqual({ code: REFUSAL_CODE, fieldPath });
+      expect(JSON.stringify(run.resultJson?.providerInputRefusal ?? {}).includes(f.issueId)).toBe(false);
+    }
+    const page = await request(f.app).get(`/api/issues/${f.issueId}`).expect(200);
+    expect.soft(page.body.interruption).toMatchObject({ canRetry: false, failure: { detail: expect.stringContaining(fieldPath) } });
+    const notices = await ctx.db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system")));
+    expect.soft(notices.some(row => row.body.includes(fieldPath))).toBe(true);
+    for (const row of notices) expect(row.body.includes(f.issueId)).toBe(false);
+  }, 60_000);
 
   it("still masks an ordinary text field and sends it", async () => {
     const f = await fixture();
