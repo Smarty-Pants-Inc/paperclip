@@ -141,7 +141,7 @@ export type {
   AuthorizationResource,
 } from "./authorization.js";
 export { boardAuthService } from "./board-auth.js";
-export { instanceSettingsService, applyManagedExperimentalOverlay } from "./instance-settings.js";
+export { instanceSettingsService, applyManagedExperimentalOverlay, isOperatorManagedInstance } from "./instance-settings.js";
 export {
   getManagedInstanceConfig,
   managedFeatureKeySet,

@@ -500,6 +500,7 @@ describe("Round 33 Chats sub-endpoints performance", () => {
         instanceSettings: {
           getGeneral: async () => ({
             censorUsernameInLogs: false,
+            operatorManaged: false,
             feedbackDataSharingPreference: "prompt",
             backupRetention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 3 },
           }),

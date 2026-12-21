@@ -30,6 +30,8 @@ export type InstanceExecutionMode = "kubernetes" | "any";
 
 export interface InstanceGeneralSettings {
   censorUsernameInLogs: boolean;
+  /** Marks an instance run by an operator. Set only by an instance admin; this marker alone changes no access. */
+  operatorManaged: boolean;
   feedbackDataSharingPreference: FeedbackDataSharingPreference;
   backupRetention: BackupRetentionPolicy;
   /**
