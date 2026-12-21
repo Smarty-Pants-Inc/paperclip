@@ -5,13 +5,15 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import express from "express";
 import request from "supertest";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   completionContracts,
   environmentLeases,
   environments,
   heartbeatRuns,
+  issueComments,
+  issueRecoveryActions,
   issues,
   piCustodyDebts,
   providerTraceRecords,
@@ -20,6 +22,7 @@ import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { agentRoutes } from "../routes/agents.js";
 import { errorHandler } from "../middleware/index.js";
 import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../services/heartbeat.js";
+import { postgresErrorCode } from "../services/transient-lock-contention.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
 import { createNativeSessionBackend } from "../vendor/paperclip-runner/index.js";
 import { executePaperclipNativeSession } from "../services/native-runtime/native-session-executor.js";
@@ -305,5 +308,93 @@ describeEmbeddedPostgres("Pi custody coverage settles a quarantined run", () => 
     expect(["failed", "cancelled", "timed_out", "interrupted"]).toContain(state.run.status);
     expect(state.task).toMatchObject({ executionRunId: null, checkoutRunId: null });
     expect(state.trace).toMatchObject({ id: f.traceId, deletedAt: null });
+  }, 90_000);
+
+  it("names the reason on the task when a covered pass moves it to blocked", async () => {
+    const f = await seedQuarantinedPiRun(environment);
+    const { stopOperationId } = await confirmStopReceipt(f.db, f.leaseId, f.providerLeaseId);
+    const history = await startHistoryEndpoint(f, stopOperationId);
+    try {
+      await history.sweep();
+      await history.sweep();
+    } finally {
+      history.close();
+    }
+
+    const state = await readState(f.db, f.runId, f.issueId, f.leaseId, f.traceId);
+    expect(state.debt).toMatchObject({ status: "covered" });
+    expect(state.task).toMatchObject({ status: "blocked", executionRunId: null, checkoutRunId: null });
+
+    const comments = await f.db.select({ body: issueComments.body })
+      .from(issueComments)
+      .where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.issueId), isNull(issueComments.deletedAt)));
+    const actions = await f.db.select({ status: issueRecoveryActions.status, cause: issueRecoveryActions.cause, nextAction: issueRecoveryActions.nextAction })
+      .from(issueRecoveryActions)
+      .where(and(eq(issueRecoveryActions.companyId, f.companyId), eq(issueRecoveryActions.sourceIssueId, f.issueId)));
+    const visibleReasons = [
+      ...comments.map(comment => `comment: ${comment.body}`),
+      ...actions.map(action => `recovery(${action.status}/${action.cause}): ${action.nextAction}`),
+    ];
+    expect(visibleReasons.join("\n").toLowerCase(),
+      `The blocked task carries no visible reason naming custody covered; monitor lost:\n${visibleReasons.join("\n") || "(none)"}`)
+      .toContain("custody covered; monitor lost");
+  }, 90_000);
+
+  it("deadlocks with a run-then-issue writer during the covered settlement", async () => {
+    const f = await seedQuarantinedPiRun(environment);
+    const { stopOperationId } = await confirmStopReceipt(f.db, f.leaseId, f.providerLeaseId);
+    const history = await startHistoryEndpoint(f, stopOperationId);
+    const gate = () => { let open!: () => void; const opened = new Promise<void>(resolve => { open = resolve; }); return { opened, open }; };
+    const runLocked = gate();
+    const attemptIssueLock = gate();
+    let settlement: Promise<unknown> | null = null;
+    let runSide: Promise<unknown> | null = null;
+    try {
+      // First pass pins the debt. The second pass covers it and moves the task to blocked.
+      await history.sweep();
+      const pinned = await readState(f.db, f.runId, f.issueId, f.leaseId, f.traceId);
+      expect(pinned.debt).toMatchObject({ status: "open" });
+      expect(pinned.debt.evidence.pin).toBeTruthy();
+      // Keep the covered pass from writing its own run event before the settle transaction,
+      // so the second transaction meets the settle path's run lock first.
+      await f.db.update(piCustodyDebts)
+        .set({ evidence: sql`${piCustodyDebts.evidence} - 'unquiesced_at_stop'` })
+        .where(eq(piCustodyDebts.epoch, f.held.epoch));
+
+      // A real run-then-issue writer (for example the active-run watchdog fold)
+      // holds the run row first, then needs the task row.
+      runSide = f.db.transaction(async tx => {
+        await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, f.runId)).for("update");
+        runLocked.open();
+        await attemptIssueLock.opened;
+        await tx.select({ id: issues.id }).from(issues)
+          .where(eq(issues.id, f.issueId)).for("update");
+      });
+      await runLocked.opened;
+
+      settlement = history.sweep();
+      let waiting = false;
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        const rows = await f.db.execute<{ count: number }>(sql`
+          select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and pid <> pg_backend_pid()
+            and wait_event_type = 'Lock'`);
+        if (Number(rows[0]?.count ?? 0) > 0) { waiting = true; break; }
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      expect(waiting, "the covered settlement never waited on the run row held by the run-then-issue writer").toBe(true);
+      attemptIssueLock.open();
+      const [settled, detached] = await Promise.allSettled([settlement, runSide]);
+      const rejected = [settled, detached].filter((result): result is PromiseRejectedResult => result.status === "rejected");
+      expect(rejected.map(result => postgresErrorCode(result.reason)),
+        `outcomes: settlement=${settled.status} runSide=${detached.status}`).toContain("40P01");
+    } finally {
+      attemptIssueLock.open();
+      await runSide?.catch(() => undefined);
+      await settlement?.catch(() => undefined);
+      history.close();
+    }
   }, 90_000);
 });
