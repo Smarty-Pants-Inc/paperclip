@@ -1470,6 +1470,9 @@ fn goal_control_event_payload(
     payload
 }
 
+#[path = "provider_event_coalescing.rs"]
+mod coalescing;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct CodexProviderState {
@@ -1581,6 +1584,8 @@ struct CodexProviderState {
     queued_events: VecDeque<PolledEvent>,
     #[serde(default = "initial_provider_event_seq")]
     next_provider_event_seq: u64,
+    #[serde(skip)]
+    delta_stream: coalescing::DeltaStream,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1673,6 +1678,7 @@ impl CodexProviderState {
             pending_events: VecDeque::new(),
             queued_events: VecDeque::new(),
             next_provider_event_seq: initial_provider_event_seq(),
+            delta_stream: Default::default(),
         }
     }
 
@@ -1996,6 +2002,8 @@ impl CodexProviderState {
                 "Codex provider event backlog exceeds its durable limit",
             ));
         }
+        // A later event makes the previous FIFO tail immutable.
+        self.delta_stream = Default::default();
         let sequence = self.next_provider_event_seq;
         self.next_provider_event_seq = sequence
             .checked_add(1)
@@ -6016,6 +6024,20 @@ impl CodexCommandExecutor {
         })))
     }
 
+    fn ready_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
+        if let Some(error) = &self.startup_evidence_error {
+            return Err(error.clone());
+        }
+        self.save_before_provider_writes(false)?;
+        self.save_acknowledged_events()?;
+        Ok(self
+            .state
+            .iter()
+            .flat_map(|state| state.pending_events.iter().take(state.ready_event_count()))
+            .cloned()
+            .collect())
+    }
+
     fn poll_provider(&mut self) -> Result<(), DurableRunnerError> {
         self.restore()?;
         // `restore_checked` records that the durable file was loaded even when
@@ -6067,7 +6089,7 @@ impl CodexCommandExecutor {
             && self
                 .state
                 .as_ref()
-                .is_some_and(|state| !state.pending_events.is_empty())
+                .is_some_and(|state| state.ready_event_count() > 0)
         {
             return Ok(());
         }
@@ -6566,6 +6588,7 @@ impl CodexCommandExecutor {
                         }
                     }
                     let trace_first_event_sequence = state.next_provider_event_seq;
+                    let mut merged_into = None;
                     if restart_lost_turn_id.is_some()
                         && (!state.active_terminal_tool_rejected
                             || state.active_terminal_tool_rejection_retryable)
@@ -6591,6 +6614,18 @@ impl CodexCommandExecutor {
                         for event in normalized {
                             state.push_receipt_limit_cleanup_event(event)?;
                         }
+                    } else if self.delta_coalesce_hold_ms > 0
+                        && normalized.len() == 1
+                        && normalized[0].event_type == "item.delta"
+                        && matches!(
+                            state.config.provider.as_str(),
+                            "codex" | "opencode" | "pi_rpc"
+                        )
+                    {
+                        merged_into = state.push_stream_delta(
+                            normalized.pop().expect("one delta"),
+                            self.delta_coalesce_hold_ms,
+                        )?;
                     } else {
                         state.extend_events(normalized)?;
                     }
@@ -6603,6 +6638,7 @@ impl CodexCommandExecutor {
                         .map(|identity| {
                             (trace_first_event_sequence..trace_last_event_sequence)
                                 .map(provider_event_id)
+                                .chain(merged_into)
                                 .map(|event_id| identity.source_event_id(&event_id))
                                 .collect::<Vec<_>>()
                         })
@@ -6861,6 +6897,11 @@ impl CommandExecutor for CodexCommandExecutor {
                 self.save_acknowledged_events()?;
             }
             self.restore()?;
+            // A command (including Stop, steer and drain) ends the stream
+            // even if it never emits an event of its own.
+            if let Some(state) = self.state.as_mut() {
+                state.delta_stream = Default::default();
+            }
             if self.awaiting_new_run_attach
                 && !matches!(
                     command.command_type.as_str(),
@@ -6976,7 +7017,7 @@ impl CommandExecutor for CodexCommandExecutor {
 
     fn poll_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
         self.poll_provider()?;
-        self.retained_events()
+        self.ready_events()
     }
 
     fn poll_disconnected_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
@@ -6991,22 +7032,15 @@ impl CommandExecutor for CodexCommandExecutor {
         {
             self.poll_current_provider_with_control(false)?;
         }
-        self.retained_events()
+        self.ready_events()
     }
 
     fn retained_events(&mut self) -> Result<Vec<PolledEvent>, DurableRunnerError> {
-        if let Some(error) = &self.startup_evidence_error {
-            return Err(error.clone());
+        // Explicit drains and failure recovery must see the entire FIFO.
+        if let Some(state) = self.state.as_mut() {
+            state.delta_stream = Default::default();
         }
-        self.save_before_provider_writes(false)?;
-        self.save_acknowledged_events()?;
-        Ok(self
-            .state
-            .as_ref()
-            .into_iter()
-            .flat_map(|state| state.pending_events.iter())
-            .cloned()
-            .collect())
+        self.ready_events()
     }
 
     fn maintain_disconnected_provider(
@@ -7055,11 +7089,12 @@ impl CommandExecutor for CodexCommandExecutor {
             return None;
         }
         self.provider.as_ref().map(|provider| {
-            provider.event_source().with_buffered(
-                self.state
-                    .as_ref()
-                    .is_some_and(|state| !state.pending_events.is_empty()),
-            )
+            let mut source = provider.event_source();
+            if let Some(state) = self.state.as_ref().filter(|s| !s.pending_events.is_empty()) {
+                source.wake_at = state.delta_stream.until;
+                source = source.with_buffered(state.ready_event_count() > 0);
+            }
+            source
         })
     }
 
@@ -7090,7 +7125,7 @@ impl CommandExecutor for CodexCommandExecutor {
             .state
             .as_ref()
             .ok_or_else(|| DurableRunnerError::invalid("Codex provider state is unavailable"))?;
-        if count > state.pending_events.len() {
+        if count > state.ready_event_count() {
             return Err(DurableRunnerError::invalid(
                 "provider event acknowledgement exceeded the pending prefix",
             ));
@@ -9619,6 +9654,7 @@ done
             pending_events: VecDeque::new(),
             queued_events: VecDeque::new(),
             next_provider_event_seq: initial_provider_event_seq(),
+            delta_stream: Default::default(),
         };
         assert!(state.validate().is_err());
     }

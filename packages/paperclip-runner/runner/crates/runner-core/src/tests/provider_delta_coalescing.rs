@@ -228,3 +228,31 @@ fn coalescing_merges_streamed_deltas_per_item() {
     assert!(coalesced_deltas["message-1"].len() <= 6, "{counts:?}");
     assert_eq!(settled_events(&coalesced), settled_events(&base));
 }
+
+#[test]
+fn a_split_credential_is_not_reassembled_in_the_saved_fifo() {
+    let mut off = twin_state();
+    let mut on = twin_state();
+    for part in ["before ", "pass", "word=synthetic-only"] {
+        let mut events = normalize_codex_notification(
+            "item/agentMessage/delta",
+            &json!({"threadId": "thread-1", "turnId": "turn-1", "itemId": "reply", "delta": part}),
+        );
+        let event = events.pop().unwrap();
+        assert_eq!(event.payload["text"], part);
+        off.push_event(event.clone()).unwrap();
+        on.push_stream_delta(event, 200).unwrap();
+    }
+    let reload = |state: &CodexProviderState| -> CodexProviderState {
+        serde_json::from_slice(&serialize_provider_state(state).unwrap()).unwrap()
+    };
+    assert_eq!(reload(&off).pending_events.len(), 3);
+    let restored = reload(&on);
+    assert_eq!(restored.pending_events.len(), 2);
+    assert_eq!(restored.ready_event_count(), 2);
+    assert_eq!(restored.pending_events[0].payload["text"], "before ");
+    assert!(!restored.pending_events[1].payload["text"]
+        .as_str()
+        .unwrap()
+        .contains("synthetic-only"));
+}
