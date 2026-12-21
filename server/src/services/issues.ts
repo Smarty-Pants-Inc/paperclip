@@ -8389,6 +8389,22 @@ export async function assertPublicPeerCommentSource(tx: Db | DbTransaction, comp
   }
 }
 
+/**
+ * A person's unsent draft upload is unbound (no comment yet) and not task-level.
+ * It stays visible only to that uploader until sending the comment binds it.
+ * Task-level files, bound files, and agent/legacy uploads without a user
+ * uploader keep their existing visibility.
+ */
+function visibleIssueAttachmentCondition(viewerUserId: string | null | undefined): SQL {
+  const sharedVisibility = or(
+    isNotNull(issueAttachments.issueCommentId),
+    eq(issueAttachments.issueLevel, true),
+    isNull(assets.createdByUserId),
+  );
+  if (!viewerUserId) return sharedVisibility!;
+  return or(sharedVisibility, eq(assets.createdByUserId, viewerUserId))!;
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -16991,8 +17007,17 @@ export function issueService(db: Db) {
       });
     },
 
-    listAttachments: async (issueId: string, companyId?: string) =>
-      db
+    listAttachments: async (
+      issueId: string,
+      companyId?: string,
+      options: { viewerUserId?: string | null; includeUnboundDrafts?: boolean } = {},
+    ) => {
+      const conditions: SQL[] = [eq(issueAttachments.issueId, issueId)];
+      if (companyId) conditions.push(eq(issueAttachments.companyId, companyId));
+      if (!options.includeUnboundDrafts) {
+        conditions.push(visibleIssueAttachmentCondition(options.viewerUserId));
+      }
+      return db
         .select({
           id: issueAttachments.id,
           companyId: issueAttachments.companyId,
@@ -17013,12 +17038,15 @@ export function issueService(db: Db) {
         })
         .from(issueAttachments)
         .innerJoin(assets, eq(issueAttachments.assetId, assets.id))
-        .where(companyId
-          ? and(eq(issueAttachments.companyId, companyId), eq(issueAttachments.issueId, issueId))
-          : eq(issueAttachments.issueId, issueId))
-        .orderBy(desc(issueAttachments.createdAt)),
+        .where(and(...conditions))
+        .orderBy(desc(issueAttachments.createdAt));
+    },
 
-    listAttachmentsForIssues: async (companyId: string, issueIds: readonly string[]) => {
+    listAttachmentsForIssues: async (
+      companyId: string,
+      issueIds: readonly string[],
+      options: { viewerUserId?: string | null; includeUnboundDrafts?: boolean } = {},
+    ) => {
       const uniqueIds = [...new Set(issueIds)];
       const byIssue = new Map<string, Array<{
         id: string;
@@ -17039,6 +17067,13 @@ export function issueService(db: Db) {
         updatedAt: Date;
       }>>(uniqueIds.map((id) => [id, []]));
       if (uniqueIds.length === 0) return byIssue;
+      const conditions: SQL[] = [
+        eq(issueAttachments.companyId, companyId),
+        inArray(issueAttachments.issueId, uniqueIds),
+      ];
+      if (!options.includeUnboundDrafts) {
+        conditions.push(visibleIssueAttachmentCondition(options.viewerUserId));
+      }
       const rows = await db
         .select({
           id: issueAttachments.id,
@@ -17060,10 +17095,7 @@ export function issueService(db: Db) {
         })
         .from(issueAttachments)
         .innerJoin(assets, eq(issueAttachments.assetId, assets.id))
-        .where(and(
-          eq(issueAttachments.companyId, companyId),
-          inArray(issueAttachments.issueId, uniqueIds),
-        ))
+        .where(and(...conditions))
         .orderBy(desc(issueAttachments.createdAt));
       for (const row of rows) {
         byIssue.get(row.issueId)?.push(row);
