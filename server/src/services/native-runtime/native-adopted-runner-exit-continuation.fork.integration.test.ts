@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
-import { expect, it } from "vitest";
-import { codexSemanticToolSpecs, type NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
+import { expect } from "vitest";
+import { codexSemanticToolSpecs, NativeNotificationTransportFailure } from "@paperclipai/paperclip-runner";
 import {
   agentTaskSessions,
   authUsers,
@@ -41,8 +41,7 @@ import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
-import { currentNativeControllerIdentity, type NativeRestartRecoveryClaim } from "./native-restart-recovery.js";
-import { executePaperclipNativeSession, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { scopedRunnerdStateRoot } from "./native-session-executor.js";
 
 describeEmbeddedPostgres("native run adopted after a server restart then loses its runner", () => {
   const environment = nativeRestartFixture();
@@ -63,7 +62,10 @@ describeEmbeddedPostgres("native run adopted after a server restart then loses i
   }
 
   const survivor = "verified runner exit with the provider process left running";
-  for (const failure of ["verified runner exit", "provider failure", survivor] as const) realProcessIt(`adoption: ${failure}`, async () => {
+  const original = "native_adopted_runner_exited: the verified runner exited while its durable authority was active";
+  const reworded = "native_adopted_runner_exited: the adopted runner stopped serving this session";
+  const cases = ["verified runner exit", "reworded typed exit", "uncoded original wording", "provider failure", survivor] as const;
+  for (const failure of cases) realProcessIt(`adoption: ${failure}`, async () => {
     const { companyId, agentId: runAgentId, runtimeRoot } = environment.current;
     const fixture = await environment.seedRun(`ADOPTED-EXIT-${randomUUID()}`, undefined);
     const { db, issueId, runId, native } = fixture;
@@ -160,6 +162,7 @@ exec '${fakeCodexAppServer}' "$@" ${failure === "provider failure" ? "--fail-tur
       await first.detachControllerForRestart();
 
       let adopted = false;
+      let observedExit: { code: string; message: string } | undefined;
       const heartbeat = heartbeatService(db, {
         nativeSessionBackendFactory: next => {
           if (!("runtimeContext" in next)) throw new Error("Expected the admitted runtime context");
@@ -199,6 +202,22 @@ exec '${fakeCodexAppServer}' "$@" ${failure === "provider failure" ? "--fail-tur
                     turnId: `turn-${next.binding.runId}`, itemId: `item-${next.binding.runId}` },
                   controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId: next.binding.runId, authority }),
                 });
+                if (recover && (failure === "reworded typed exit" || failure === "uncoded original wording")) {
+                  // Relay the real monitor's exit after the process dies. Vary just one field
+                  // before the notification pump records it and the executor decides recovery.
+                  const notifications = bundle.transport.notifications.bind(bundle.transport);
+                  bundle.transport.notifications = async function* () {
+                    try { yield* notifications(); }
+                    catch (error) {
+                      if (error instanceof NativeNotificationTransportFailure) {
+                        observedExit = { code: error.code, message: error.message };
+                        if (failure === "reworded typed exit") error.message = reworded;
+                        else Reflect.deleteProperty(error, "code");
+                      }
+                      throw error;
+                    }
+                  };
+                }
                 launched.push(bundle);
                 return bundle.transport;
               } });
@@ -220,21 +239,30 @@ exec '${fakeCodexAppServer}' "$@" ${failure === "provider failure" ? "--fail-tur
         process.kill(runnerPid, "SIGKILL");
         await waitForCondition("Runner alone exits", () => !processAlive(runnerPid));
         expect(processAlive(providerPid)).toBe(true);
-      } else if (failure === "verified runner exit") await stopOwnedProcessGroup(runnerPid, stateDirectory);
+      } else if (failure !== "provider failure") await stopOwnedProcessGroup(runnerPid, stateDirectory);
       await heartbeat.drainActiveRunExecutions();
 
       const [failedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
 
-      if (failure === "provider failure") {
+      if (failure === "reworded typed exit" || failure === "uncoded original wording") {
+        expect(observedExit).toEqual({ code: "native_adopted_runner_exited", message: original });
+        const [event] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
+          eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "session.failed")));
+        const recorded = (event?.payload?.prpEvent as { payload?: Record<string, unknown> } | undefined)?.payload;
+        expect(recorded).toMatchObject({ code: "notification_transport_failed",
+          message: `Notification transport failed closed: ${failure === "reworded typed exit" ? reworded : original}` });
+        expect(recorded?.transportCode).toBe(failure === "reworded typed exit" ? "native_adopted_runner_exited" : undefined);
+      }
+      if (failure === "provider failure" || failure === "uncoded original wording") {
         expect(failedRun?.errorCode).toBe("native_provider_terminal_failed");
         expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_provider_terminal_failed", nextAttemptAt: null });
         expect(continuationTransports).toEqual([]);
         return;
       }
       // The adopted Runner's exit is runner loss, not a provider verdict on the session.
-      expect(failedRun?.error).toContain("native_adopted_runner_exited: the verified runner exited while its durable authority was active");
-      expect.soft(coordinator?.failureCode).not.toBe("native_provider_terminal_failed");
+      expect(failedRun?.error).toContain(failure === "reworded typed exit" ? reworded : original);
+      expect.soft(coordinator?.failureCode).toBe("native_session_interrupted");
       expect.soft(coordinator?.phase).toBe("retryable_failure");
       expect.soft(failedRun?.errorCode).toBe("native_runner_process_exited");
 
