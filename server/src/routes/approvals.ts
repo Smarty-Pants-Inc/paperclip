@@ -9,7 +9,7 @@ import {
   resolveApprovalSchema,
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
-import { notFound, unprocessable } from "../errors.js";
+import { forbidden, notFound, unprocessable } from "../errors.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
 import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
@@ -29,6 +29,7 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
+import { agentPermissionGrantActor } from "../services/agent-grant-actor.js";
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {
@@ -318,6 +319,20 @@ export function approvalRoutes(
   const { approvalReviewPathContext, lostReviewPathIssueIds, queueAdditionalApprovalReviewPathWakes } =
     approvalReviewPathWakes(db, heartbeat);
 
+  type AgentApprovalDecider = { companyId: string; agentId: string; runId?: string };
+
+  /** An agent holding a person's unscoped approvals:decide grant acts as that person. */
+  async function agentApprovalDecider(req: Request): Promise<AgentApprovalDecider | null> {
+    if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.companyId) return null;
+    const agent = { companyId: req.actor.companyId, agentId: req.actor.agentId, runId: req.actor.runId };
+    const grantor = await agentPermissionGrantActor(db, agent, "approvals:decide");
+    if (!grantor) return null;
+    if (req.actor.keyScope && req.actor.keyScope.kind !== "standard")
+      throw forbidden("Scoped credentials cannot use the approvals:decide grant");
+    req.actor = grantor;
+    return agent;
+  }
+
   /** Who an approval card is for, read before a person decides it (PAP-749 plan §6). */
   async function approvalHandledFor(id: string, userId: string | null | undefined) {
     const approval = await svc.getById(id);
@@ -455,6 +470,7 @@ export function approvalRoutes(
   });
 
   router.post("/approvals/:id/approve", validate(resolveApprovalSchema), async (req, res) => {
+    const agentDecider = await agentApprovalDecider(req);
     assertBoard(req);
     const id = req.params.id as string;
     const found = await requireApprovalAccess(req, id);
@@ -462,6 +478,8 @@ export function approvalRoutes(
       res.status(404).json({ error: "Approval not found" });
       return;
     }
+    if (agentDecider && found.requestedByAgentId === agentDecider.agentId)
+      throw forbidden("An agent cannot decide an approval it requested");
     await assertMayResolveApproval(db, req, found);
     const decidedByUserId = req.actor.userId ?? "board";
     // Who the card was for, read before the decision (PAP-749 plan §6).
@@ -481,6 +499,7 @@ export function approvalRoutes(
         companyId: approval.companyId,
         actorType: "user",
         actorId: req.actor.userId ?? "board",
+        ...(agentDecider ? { agentId: agentDecider.agentId } : {}),
         action: "approval.approved",
         entityType: "approval",
         entityId: approval.id,
@@ -488,6 +507,7 @@ export function approvalRoutes(
           type: approval.type,
           requestedByAgentId: approval.requestedByAgentId,
           linkedIssueIds,
+          ...(agentDecider ? { decidedByAgentId: agentDecider.agentId } : {}),
           ...attentionHandledDetails(handledFor, "approved"),
         },
       });
@@ -577,6 +597,7 @@ export function approvalRoutes(
   });
 
   router.post("/approvals/:id/reject", validate(resolveApprovalSchema), async (req, res) => {
+    const agentDecider = await agentApprovalDecider(req);
     assertBoard(req);
     const id = req.params.id as string;
     const found = await requireApprovalAccess(req, id);
@@ -584,6 +605,8 @@ export function approvalRoutes(
       res.status(404).json({ error: "Approval not found" });
       return;
     }
+    if (agentDecider && found.requestedByAgentId === agentDecider.agentId)
+      throw forbidden("An agent cannot decide an approval it requested");
     await assertMayResolveApproval(db, req, found);
     const decidedByUserId = req.actor.userId ?? "board";
     const handledFor = await approvalHandledFor(id, req.actor.userId);
@@ -596,10 +619,15 @@ export function approvalRoutes(
         companyId: approval.companyId,
         actorType: "user",
         actorId: req.actor.userId ?? "board",
+        ...(agentDecider ? { agentId: agentDecider.agentId } : {}),
         action: "approval.rejected",
         entityType: "approval",
         entityId: approval.id,
-        details: { type: approval.type, ...attentionHandledDetails(handledFor, "rejected", { reason: req.body.decisionNote }) },
+        details: {
+          type: approval.type,
+          ...(agentDecider ? { decidedByAgentId: agentDecider.agentId } : {}),
+          ...attentionHandledDetails(handledFor, "rejected", { reason: req.body.decisionNote }),
+        },
       });
       await queueAdditionalApprovalReviewPathWakes({
         approvalId: approval.id,

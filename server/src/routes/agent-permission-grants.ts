@@ -39,8 +39,9 @@ export function agentPermissionGrantRoutes(db: Db) {
       if (manager) {
         // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
         await assertAgentInteraction(txDb, { companyId: agent.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: agent.id });
-        // A Retry grant acts for the person who saved it, so only a person grants it.
+        // A Retry or approval decision grant acts for the person who saved it, so only a person grants it.
         if (enabled && permissionKey === "tasks:retry") throw forbidden("Board access required: only a board user can grant tasks:retry");
+        if (enabled && permissionKey === "approvals:decide") throw forbidden("Board access required: only a board user can grant approvals:decide");
         // Reading other people's inboxes is a person's decision: a manager never passes it on.
         if (enabled && permissionKey === INBOX_READ_PERMISSION) throw forbidden("Board access required: only a board user can grant inbox:read");
         if (enabled && !await access.hasPermission(agent.companyId, "agent", manager.actorId, permissionKey)) {
