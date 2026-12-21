@@ -1,4 +1,5 @@
-import type { Db } from "@paperclipai/db";
+import { eq } from "drizzle-orm";
+import { heartbeatRunEvents, type Db } from "@paperclipai/db";
 import { AgentDirectoryPreparationDeferral } from "../heartbeat/agent-directory-busy.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 
@@ -7,6 +8,8 @@ export type WarmPreparationClose = {
   kind: "failed_turn" | "idle_timer";
   done: Promise<void>;
 };
+
+export type WarmPreparationWaitOutcome = "resolved" | "rejected-close" | "bound-elapsed" | "aborted";
 
 /** The waiter owns only its timer and abort listener. Neither is authority to stop or forget the owner. */
 export async function waitForPredecessorClose(db: Db, input: {
@@ -23,19 +26,42 @@ export async function waitForPredecessorClose(db: Db, input: {
     timer = setTimeout(() => reject(new AgentDirectoryPreparationDeferral("predecessor_close_pending")),
       Math.max(0, input.startedAt + boundMs - Date.now()));
   });
+  let closeRejected = false;
+  const closeSettled = close.done.then(
+    () => undefined,
+    // A rejection isn't proof of retirement. Admission re-reads the owner and its containment flags.
+    () => { closeRejected = true; },
+  );
+  const waitRecord = appendHeartbeatRunEvent(db, {
+    companyId, agentId, runId, eventType: "native.predecessor_close_wait", stream: "system", level: "info",
+    message: "Waiting for the previous run to finish saving its session.",
+    payload: { predecessorRunId, closeKind: close.kind, boundMs, reasonCode: "predecessor_close_pending" },
+  });
+  let outcome: WarmPreparationWaitOutcome | undefined;
+  let failure: { error: unknown } | undefined;
   try {
-    await Promise.race([deadline, Promise.all([
-      appendHeartbeatRunEvent(db, {
-        companyId, agentId, runId, eventType: "native.predecessor_close_wait", stream: "system", level: "info",
-        message: "Waiting for the previous run to finish saving its session.",
-        payload: { predecessorRunId, closeKind: close.kind, boundMs, reasonCode: "predecessor_close_pending" },
-      }),
-      // A rejection isn't proof of retirement. Admission re-reads the owner and its containment flags.
-      close.done.catch(() => undefined),
-    ])]);
+    await Promise.race([deadline, Promise.all([waitRecord, closeSettled])]);
     signal.throwIfAborted();
+    outcome = closeRejected ? "rejected-close" : "resolved";
+  } catch (error) {
+    if (signal.aborted && error === signal.reason) {
+      outcome = "aborted";
+    } else if (error instanceof AgentDirectoryPreparationDeferral && error.code === "predecessor_close_pending") {
+      outcome = "bound-elapsed";
+    }
+    if (!outcome) throw error;
+    failure = { error };
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", abort!);
   }
+  try {
+    const { row } = await waitRecord;
+    await db.update(heartbeatRunEvents)
+      .set({ payload: { predecessorRunId, closeKind: close.kind, boundMs, reasonCode: "predecessor_close_pending", outcome } })
+      .where(eq(heartbeatRunEvents.id, row.id));
+  } catch (error) {
+    if (!failure) throw error;
+  }
+  if (failure) throw failure.error;
 }
