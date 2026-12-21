@@ -6,6 +6,17 @@ async function json<T = Record<string, any>>(response: APIResponse): Promise<T> 
   return response.json();
 }
 
+const CLOCK_ADVANCE_MS = 15_000;
+const MAX_CLOCK_ADVANCES = 24;
+const HOURLY_BACKOFF_BOUND_MS = 30_000;
+const CLOCK_URL = process.env.PAPERCLIP_E2E_CLOCK_URL
+  ?? `http://127.0.0.1:${process.env.PAPERCLIP_E2E_CLOCK_PORT ?? 3200}`;
+
+async function advanceServerClock(api: APIRequestContext, ms: number) {
+  const body = await json<{ now?: unknown }>(await api.post(`${CLOCK_URL}/advance`, { data: { ms } }));
+  expect(typeof body.now, "server clock /advance returns its new now").toBe("number");
+}
+
 // a task whose process agent keeps failing goes into
 // the hourly recovery back-off. The back-off paces the system's own attempts;
 // a person's message or Retry must still start a run now.
@@ -24,10 +35,31 @@ async function inHourlyBackoff(api: APIRequestContext, kind: "task" | "chat") {
       title: "Keep going", description: "Please continue the saved work.", status: "todo", assigneeAgentId: agent.id,
     } }));
   if (kind === "chat") await json(await api.post(`/api/issues/${task.id}/comments`, { data: { body: "Please start the work.", clientRequestId: randomUUID() } }));
-  await expect.poll(async () => (await json(await api.get(`/api/issues/${task.id}`))).interruption?.retryScheduledReason ?? null,
-    { timeout: 240_000, intervals: [2_000] }).toBe("hourly_backoff");
   const runs = async () => (await json<Array<Record<string, any>>>(await api.get(`/api/companies/${company.id}/heartbeat-runs?limit=100`)))
     .filter(run => run.agentId === agent.id);
+  let advances = 0;
+  let stableRunKey = "";
+  let stablePolls = 0;
+  await expect.poll(async () => {
+    const reason = (await json(await api.get(`/api/issues/${task.id}`))).interruption?.retryScheduledReason ?? null;
+    if (reason === "hourly_backoff") return reason;
+    const currentRuns = await runs();
+    const active = currentRuns.some(run => ["queued", "running", "scheduled_retry"].includes(run.status));
+    if (currentRuns.length > 0 && !active) {
+      const runKey = currentRuns.map(run => `${run.id}:${run.status}`).sort().join(",");
+      if (runKey === stableRunKey) stablePolls += 1;
+      else {
+        stableRunKey = runKey;
+        stablePolls = 0;
+      }
+      if (stablePolls >= 1 && advances < MAX_CLOCK_ADVANCES) {
+        await advanceServerClock(api, CLOCK_ADVANCE_MS);
+        advances += 1;
+        stablePolls = 0;
+      }
+    }
+    return reason;
+  }, { timeout: HOURLY_BACKOFF_BOUND_MS, intervals: [250] }).toBe("hourly_backoff");
   return { company, agent, task, runs };
 }
 
