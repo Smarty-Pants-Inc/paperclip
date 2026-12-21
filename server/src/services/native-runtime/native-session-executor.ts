@@ -18784,7 +18784,8 @@ async function executePaperclipNativeSessionAttempt(
         attempt,
         now,
         sourceFailureCode,
-        { freshBootstrap: bootstrap !== undefined || recoveryEvidence.recoveryMode === "bootstrap_retry" },
+        { freshBootstrap: bootstrap !== undefined || (sourceFailureCode === "runner_remote_provider_verification_unavailable"
+          && recoveryEvidence.recoveryMode === "bootstrap_retry" && recoveryEvidence.checkpointExists) },
       ), {
         attempt, now, adoptedRunnerUnanswered,
         replacing: input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.replaceUnansweredRunner === true,
