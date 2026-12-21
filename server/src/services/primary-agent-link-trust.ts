@@ -1,16 +1,20 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { isIP } from "node:net";
-import { and, eq, inArray, lt } from "drizzle-orm";
-import { primaryAgentLinkSeenStatements, primaryAgentLinks, type Db } from "@paperclipai/db";
+import { and, eq, inArray, isNull, lt, sql } from "drizzle-orm";
+import { primaryAgentLinkSeenStatements, primaryAgentLinkSigningKeys, primaryAgentLinks, type Db } from "@paperclipai/db";
 import {
   PRIMARY_AGENT_LINK_ASSERTION_HEADER,
   PRIMARY_AGENT_LINK_ASSERTION_LIFETIME_SECONDS,
+  PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES,
+  PRIMARY_AGENT_LINK_ACT_STATEMENTS_PER_HALF,
   PRIMARY_AGENT_LINK_ASSERTION_TYP,
   PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS,
+  PRIMARY_AGENT_LINK_EXCHANGE_MAX_ANSWER_BYTES,
   PRIMARY_AGENT_LINK_EXCHANGE_MAX_BODY_BYTES,
   PRIMARY_AGENT_LINK_EXCHANGE_PATH,
   PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF,
   PRIMARY_AGENT_LINK_SUBJECT_PREFIX,
+  PRIMARY_AGENT_LINK_TRUSTED_KEYS_PER_HALF,
   primaryAgentLinkExchangeEnvelopeSchema,
   primaryAgentLinkIssuerPath,
   type PrimaryAgentLinkAssertionClaims,
@@ -39,12 +43,12 @@ const KEY_SET_TTL_MS = 5 * 60 * 1000;
 const KEY_SET_FORCED_REFETCH_MIN_MS = 60 * 1000;
 const CONNECT_TIMEOUT_MS = 5_000;
 const TOTAL_TIMEOUT_MS = 15_000;
-const MAX_ANSWER_BYTES = 16 * 1024;
+const MAX_ANSWER_BYTES = PRIMARY_AGENT_LINK_EXCHANGE_MAX_ANSWER_BYTES;
 const MAX_KEY_SET_BYTES = 64 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class PrimaryAgentLinkTrustError extends Error {
-  constructor(readonly code: "assertion_invalid" | "no_link" | "no_public_origin" | "needs_reissue", message: string) {
+  constructor(readonly code: "assertion_invalid" | "no_link" | "no_public_origin" | "needs_reissue" | "key_not_trusted", message: string) {
     super(message);
   }
 }
@@ -124,6 +128,14 @@ function linkKeys(db: Db) {
   return workloadIdentityService(db, { purpose: "primary_agent_link" });
 }
 
+/** The key ids a company publishes for links that sign now or will next (its active key and a planned next one). */
+async function publishedLinkKeyIds(db: Db, companyId: string): Promise<string[]> {
+  const rows = await db.select({ keyId: primaryAgentLinkSigningKeys.keyId }).from(primaryAgentLinkSigningKeys).where(and(
+    eq(primaryAgentLinkSigningKeys.companyId, companyId), inArray(primaryAgentLinkSigningKeys.status, ["active", "next"]),
+  )).limit(4);
+  return rows.map((row) => row.keyId);
+}
+
 /**
  * Signs the statement for one call from this half to the other, with the company's link-only key. Refused
  * while this server's address differs from the one the half was made with. Every attempt gets a fresh
@@ -140,6 +152,7 @@ export async function signPrimaryAgentLinkAssertion(
     throw new PrimaryAgentLinkTrustError("needs_reissue", "This server's address changed since the link was made.");
   }
   const issuedAt = Math.floor((input.now ?? new Date()).getTime() / 1000);
+  const published = await publishedLinkKeyIds(db, input.link.companyId);
   const claims: PrimaryAgentLinkAssertionClaims = {
     iss: issuer,
     sub: `${PRIMARY_AGENT_LINK_SUBJECT_PREFIX}${input.link.userId}`,
@@ -152,6 +165,8 @@ export async function signPrimaryAgentLinkAssertion(
     nbf: issuedAt,
     exp: issuedAt + PRIMARY_AGENT_LINK_ASSERTION_LIFETIME_SECONDS,
     jti: randomUUID(),
+    // The keys this company publishes now, so a receiver that trusts the signing key also learns a planned next one.
+    ...(published.length > 0 ? { link_kids: published } : {}),
   };
   const signed = await linkKeys(db).signCompanyStatement({
     companyId: input.link.companyId,
@@ -299,6 +314,11 @@ function readStatement(db: Db, assertion: string): UnverifiedStatement {
   if (!own || claims.aud !== `${own}${PRIMARY_AGENT_LINK_EXCHANGE_PATH}`) throw invalid("The statement is for another server.");
   if (!claims.sub.startsWith(PRIMARY_AGENT_LINK_SUBJECT_PREFIX)) throw invalid("The statement does not name a person.");
   if (!UUID.test(claims.to_company)) throw new PrimaryAgentLinkTrustError("no_link", "No link matches.");
+  const introduced = (claims as { link_kids?: unknown }).link_kids;
+  if (introduced !== undefined && (!Array.isArray(introduced) || introduced.length > 4
+    || introduced.some((kid) => typeof kid !== "string" || kid.length === 0 || kid.length > 200))) {
+    throw invalid("The statement's published key ids are malformed.");
+  }
   return {
     parts: parts as [string, string, string],
     kid: header.kid,
@@ -319,7 +339,7 @@ async function findHalf(db: Db, statement: UnverifiedStatement) {
   return link ?? null;
 }
 
-async function verifyStatement(db: Db, statement: UnverifiedStatement, link: PrimaryAgentLinkRow, rawBody: Buffer, now: Date) {
+async function verifyStatement(db: Db, statement: UnverifiedStatement, link: PrimaryAgentLinkRow, rawBody: Buffer, now: Date): Promise<string> {
   const invalid = (message: string) => new PrimaryAgentLinkTrustError("assertion_invalid", message);
   const { claims, parts } = statement;
   if (claims.to_user !== link.userId) throw invalid("The statement is for another person.");
@@ -344,6 +364,57 @@ async function verifyStatement(db: Db, statement: UnverifiedStatement, link: Pri
     throw invalid("The statement is not current.");
   }
   if (claims.body_sha256 !== sha256Hex(rawBody)) throw invalid("The statement does not match the body.");
+  return statement.kid;
+}
+
+// ---- The trust decision for acts: which of the other company's link keys this half trusts ----
+
+function trustedKeysOf(link: PrimaryAgentLinkRow): string[] | null {
+  return Array.isArray(link.trustedKeyIds) ? link.trustedKeyIds.filter((kid): kid is string => typeof kid === "string") : null;
+}
+
+/** Keeps the newest ids, never dropping the one that must stay (the key that signed). */
+function boundedKeys(keys: string[], keep: string | null) {
+  const unique = [...new Set(keys)];
+  while (unique.length > PRIMARY_AGENT_LINK_TRUSTED_KEYS_PER_HALF) {
+    const index = unique.findIndex((kid) => kid !== keep);
+    unique.splice(index, 1);
+  }
+  return unique;
+}
+
+/**
+ * Records the trust decision on a half that has none yet (after its make, remake or re-issue): the other company's
+ * published link key ids read now, from the address on the half. Nothing is recorded when none can be read; the
+ * first `hello`, `stop` or message the half then verifies records the key that signed it. Elapsed time adds nothing.
+ */
+export async function recordPrimaryAgentLinkTrustAtBind(db: Db, link: PrimaryAgentLinkRow) {
+  const keys = await fetchKeySet(db, link.peerServer, link.peerCompanyId);
+  const kids = (keys ?? []).map((key) => key.kid).filter((kid): kid is string => typeof kid === "string" && kid.length > 0 && kid.length <= 200);
+  if (kids.length === 0) return;
+  await db.update(primaryAgentLinks).set({ trustedKeyIds: boundedKeys(kids, null), trustRecordedAt: new Date(), updatedAt: new Date() })
+    .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id), isNull(primaryAgentLinks.trustedKeyIds)));
+}
+
+/**
+ * After a statement verified: with no trust decision yet (and not for an act), the signing key and the ids the
+ * statement lists are recorded; when the signing key is already trusted, ids it lists that are new are added (a
+ * planned rotation's next key). A key that is not trusted introduces nothing. Writes only when something changes.
+ */
+async function noteVerifiedKey(db: Db, link: PrimaryAgentLinkRow, kind: PrimaryAgentLinkExchangeKind, kid: string, listed: string[]) {
+  const trusted = trustedKeysOf(link);
+  let next: string[] | null = null;
+  if (trusted === null) {
+    if (kind === "act") return;
+    next = boundedKeys([kid, ...listed], kid);
+  } else if (trusted.includes(kid) && listed.some((id) => !trusted.includes(id))) {
+    next = boundedKeys([...trusted, ...listed], kid);
+  }
+  if (!next) return;
+  const unchanged = trusted === null ? isNull(primaryAgentLinks.trustedKeyIds)
+    : sql`${primaryAgentLinks.trustedKeyIds} = ${JSON.stringify(trusted)}::jsonb`;
+  await db.update(primaryAgentLinks).set({ trustedKeyIds: next, trustRecordedAt: new Date(), updatedAt: new Date() })
+    .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id), unchanged));
 }
 
 /**
@@ -368,6 +439,8 @@ export async function verifyPrimaryAgentLinkAssertion(
  * A stop supersedes older statements, not just the last hello. Store the signed kind and generation
  * alongside a fixed-length id digest in the replay key. The replacement stop covers the entire remaining
  * lifetime of the ids it supersedes, even if a re-issue clears the half's peer generation meanwhile.
+ * An `act` statement is used once as well, in its own group with its own cap, so acts never crowd out a `hello`
+ * or a `stop` and take no part in a stop's priority.
  */
 async function acceptStatementOnce(
   tx: Db,
@@ -387,12 +460,27 @@ async function acceptStatementOnce(
     return refusal(401, "assertion_invalid", "The signed statement was refused.");
   }
   await tx.delete(seen).where(and(forHalf, lt(seen.expiresAt, now)));
-  const held = await tx.select().from(seen).where(forHalf);
+  const rows = await tx.select().from(seen).where(forHalf);
   // The half stays bound to the same remote company and person across an address change.
   const id = sha256Hex(claims.jti);
   const { kind, generation } = envelope;
-  const superseded: string[] = [];
   let expiresAt = new Date((claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS + 1) * 1000);
+  if (kind === "act") {
+    const acts = rows.filter((row) => row.kind === "act");
+    if (acts.some((row) => /^act:\d+:([a-f0-9]{64})$/.exec(row.jti)?.[1] === id)) {
+      return refusal(409, "statement_replayed", "This statement was already used.");
+    }
+    if (acts.length >= PRIMARY_AGENT_LINK_ACT_STATEMENTS_PER_HALF) {
+      return refusal(429, "statement_limit", "Too many statements for this link; try again later.");
+    }
+    await tx.insert(seen).values({
+      companyId: link.companyId, linkId: link.id, jti: `act:${generation}:${id}`, kind: "act", expiresAt,
+    });
+    return null;
+  }
+  // `hello` and `stop` are counted without the acts.
+  const held = rows.filter((row) => row.kind !== "act");
+  const superseded: string[] = [];
   for (const row of held) {
     const key = /^(hello|stop):(\d+):([a-f0-9]{64})$/.exec(row.jti);
     // A bare id from an earlier build has no generation of its own. Keep it until it expires if the
@@ -498,14 +586,22 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
   if (!link) return unauthenticated(refusal(404, "no_link", "No link matches."));
   const gate = contactGate ? await contactGate(db, link) : null;
   if (gate) return unauthenticated(refusal(409, gate, gate === "stopped" ? "This link is stopped." : "This link is paused."));
+  let kid: string;
   try {
-    await verifyStatement(db, statement, link, rawBody, new Date());
+    kid = await verifyStatement(db, statement, link, rawBody, new Date());
   } catch (error) {
     if (error instanceof PrimaryAgentLinkTrustError) {
       return unauthenticated(refusal(401, "assertion_invalid", "The signed statement was refused."));
     }
     throw error;
   }
+  // An act verifies only with a key in this half's trust decision; every other kind is checked against the address.
+  const trusted = trustedKeysOf(link);
+  if (statement.claims.kind === "act" && !(trusted?.includes(kid))) {
+    return { answer: refusal(401, PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.keyNotTrusted,
+      "This link holds no trust decision for the key that signed the statement; an instance admin here re-issues the link."), authenticated: true };
+  }
+  await noteVerifiedKey(db, link, statement.claims.kind, kid, statement.claims.link_kids ?? []);
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawBody.toString("utf8"));
@@ -528,6 +624,12 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
     });
     return { answer, authenticated: true };
   }
+  if (envelope.data.kind === "act") {
+    // An act's statement is used once under the same lock; the act itself settles in its own transactions.
+    const rejected = await db.transaction(async (rawTx) =>
+      acceptStatementOnce(rawTx as unknown as Db, verified.link, verified.claims, verified.envelope));
+    if (rejected) return { answer: rejected, authenticated: true };
+  }
   return { answer: await handler({ db, ...verified }), authenticated: true };
 }
 
@@ -548,7 +650,20 @@ export async function sendPrimaryAgentLinkEnvelope(
   }
   const { assertion } = await signPrimaryAgentLinkAssertion(db, { link, kind: envelope.kind, bodySha256: sha256Hex(rawBody) });
   if (link.peerServer === primaryAgentLinkOwnOrigin(db)) {
-    return handlePrimaryAgentLinkExchange(db, { assertion, rawBody });
+    // The same outcome, time and size rules as over HTTP: an answer later than 15 seconds is no answer (the call
+    // still settles on its own), a server error is a 500, and more than 16 KiB, or anything but a JSON object, is
+    // read as an empty answer.
+    const pending = handlePrimaryAgentLinkExchange(db, { assertion, rawBody })
+      .catch(() => ({ status: 500, json: { error: "Internal server error" } } as PrimaryAgentLinkExchangeAnswer));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), TOTAL_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    const answer = await Promise.race([pending, late]).finally(() => clearTimeout(timer));
+    if (!answer) return { status: 0, json: { code: "unreachable" } };
+    const text = JSON.stringify(answer.json ?? {});
+    return boundedAnswer(answer.status, Buffer.byteLength(text, "utf8") > MAX_ANSWER_BYTES ? null : text);
   }
   try {
     const response = await guardedRemoteHttpFetch(`${link.peerServer}${PRIMARY_AGENT_LINK_EXCHANGE_PATH}`, {
@@ -557,16 +672,24 @@ export async function sendPrimaryAgentLinkEnvelope(
       body: rawBody,
       signal: AbortSignal.timeout(TOTAL_TIMEOUT_MS),
     }, guardedFetchOptions());
-    const text = await readAnswerText(response, MAX_ANSWER_BYTES);
-    let json: Record<string, unknown> = {};
-    try {
-      const parsed = text ? JSON.parse(text) : {};
-      json = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    } catch {
-      json = {};
-    }
-    return { status: response.status, json };
+    return boundedAnswer(response.status, await readAnswerText(response, MAX_ANSWER_BYTES));
   } catch {
     return { status: 0, json: { code: "unreachable" } };
   }
+}
+
+/**
+ * What the sender reads of an answer, on the HTTP path and in process alike: a JSON object of at most 16 KiB. A
+ * larger answer (`null` text), an array, an empty body or anything that is not JSON is read as an empty object, with
+ * the status kept; a caller that needs a field it does not find treats the outcome as unknown.
+ */
+function boundedAnswer(status: number, text: string | null): PrimaryAgentLinkExchangeAnswer {
+  let json: Record<string, unknown> = {};
+  try {
+    const parsed = text ? JSON.parse(text) : {};
+    json = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    json = {};
+  }
+  return { status, json };
 }

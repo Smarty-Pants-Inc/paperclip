@@ -295,6 +295,11 @@ export {
   type PrimaryAgentLinkEndedReason,
   type PrimaryAgentLinkPeerRefusal,
 } from "./primary_agent_links.js";
+export {
+  primaryAgentLinkActs,
+  type PrimaryAgentLinkActDirection,
+  type PrimaryAgentLinkActRowState,
+} from "./primary_agent_link_acts.js";
 
 export { chatVoiceReports } from "./chat_voice_reports.js";
 

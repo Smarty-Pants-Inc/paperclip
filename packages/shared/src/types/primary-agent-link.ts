@@ -50,8 +50,11 @@ export const PRIMARY_AGENT_LINK_STORED_BLOCKS: readonly PrimaryAgentLinkBlock[] 
 export const PRIMARY_AGENT_LINK_PEER_REFUSALS = ["stopped", "paused"] as const;
 export type PrimaryAgentLinkPeerRefusal = (typeof PRIMARY_AGENT_LINK_PEER_REFUSALS)[number];
 
-/** What one server may send the other. `message` is registered by the messaging layer. */
-export const PRIMARY_AGENT_LINK_EXCHANGE_KINDS = ["hello", "stop", "message"] as const;
+/**
+ * What one server may send the other. `message` is registered by the messaging layer, `act` by the acting layer.
+ * A `hello`, `stop` or `act` statement is refused when it is used again.
+ */
+export const PRIMARY_AGENT_LINK_EXCHANGE_KINDS = ["hello", "stop", "message", "act"] as const;
 export type PrimaryAgentLinkExchangeKind = (typeof PRIMARY_AGENT_LINK_EXCHANGE_KINDS)[number];
 
 export const PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES = [
@@ -70,6 +73,8 @@ export const PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES = [
   "company_setting_changed",
   "message_sent",
   "message_received",
+  "act_sent",
+  "act_received",
 ] as const;
 export type PrimaryAgentLinkAuditEventType = (typeof PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES)[number];
 
@@ -111,6 +116,7 @@ export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   // An agent's own routes (messages).
   notAPrimaryAgent: "not_a_primary_agent",
   notLinkPerson: "not_link_person",
+  responsiblePersonMismatch: "responsible_person_mismatch",
   runNotTaskBound: "run_not_task_bound",
   scopedCredential: "scoped_credential",
   sourcePrivate: "source_private",
@@ -291,6 +297,16 @@ export interface PrimaryAgentLinkAuditEvent {
   stopKind: PrimaryAgentLinkStopKind | null;
   localGeneration: number | null;
   peerGeneration: number | null;
+  /** For an act: its id on both servers, its listed operation, the status it settled with and the answer's size. */
+  actId: string | null;
+  operation: string | null;
+  httpStatus: number | null;
+  sizeBytes: number | null;
+  /** On the sending server: the run and the task that sent the act. */
+  runId: string | null;
+  taskId: string | null;
+  /** On the receiving server: who the act came from, built from this half's own stored fields only. */
+  originLabel: string | null;
   actorType: "user" | "agent" | "system";
   actorId: string;
   createdAt: string;
@@ -312,6 +328,10 @@ export interface PrimaryAgentLinkExchangeEnvelope {
   body?: string;
   /** For `stop`: the coarse reason the sender's half refuses now. */
   refusal?: PrimaryAgentLinkPeerRefusal;
+  /** For `act`: the act's id on both servers, the operation it names and the operation's arguments. */
+  actId?: string;
+  operation?: string;
+  arguments?: Record<string, string | number | boolean | null>;
 }
 
 /** The claims of a signed link statement. */
@@ -327,4 +347,9 @@ export interface PrimaryAgentLinkAssertionClaims {
   nbf: number;
   exp: number;
   jti: string;
+  /**
+   * The key ids the sending company publishes for links now (its active key and a planned next one). A receiver
+   * that verified the statement with a key it already trusts adds them to the keys it trusts for acts.
+   */
+  link_kids?: string[];
 }

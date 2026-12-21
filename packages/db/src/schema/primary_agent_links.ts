@@ -67,6 +67,13 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   /** The other half's refusals of this half's statements in a row; the second marks the half "needs re-issue". */
   assertionRefusalCount: integer("assertion_refusal_count").notNull().default(0),
   threadIssueId: uuid("thread_issue_id").references(() => issues.id, { onDelete: "set null" }),
+  /**
+   * The other company's link key ids this half trusts for acts: those read at the make and at a re-issue, and those
+   * a statement signed by a key already trusted introduced. Null until the first trust decision is recorded. Elapsed
+   * time alone never adds a key.
+   */
+  trustedKeyIds: jsonb("trusted_key_ids").$type<string[]>(),
+  trustRecordedAt: timestamp("trust_recorded_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
@@ -106,6 +113,16 @@ export const primaryAgentLinkAuditEvents = pgTable("primary_agent_link_audit_eve
   claimedMessageId: uuid("claimed_message_id"),
   wakeRequestId: uuid("wake_request_id"),
   stopKind: text("stop_kind"),
+  /** For an act: its id on both servers, the operation's listed name, the status it settled with and its answer's size. */
+  actId: uuid("act_id"),
+  operation: text("operation"),
+  httpStatus: integer("http_status"),
+  sizeBytes: integer("size_bytes"),
+  /** On the sending server: the run and the task that sent the act. */
+  runId: uuid("run_id"),
+  taskId: uuid("task_id"),
+  /** On the receiving server: who the act came from, built only from this half's own stored fields. */
+  originLabel: text("origin_label"),
   /** The two generations the event was decided on: this half's and the other half's. */
   localGeneration: integer("local_generation"),
   peerGeneration: integer("peer_generation"),
@@ -156,14 +173,17 @@ export const primaryAgentLinkSigningKeys = pgTable("primary_agent_link_signing_k
 }));
 
 /**
- * Replay keys for accepted controls. The jti field holds kind, generation and an id digest. A newer
- * stop can cover older keys through their expiry, across restarts and server processes.
+ * Replay keys for accepted `hello`, `stop` and `act` statements. The jti field holds kind, generation and an id
+ * digest. A newer stop can cover older `hello` and `stop` keys through their expiry, across restarts and server
+ * processes. Acts are kept in their own group (`kind`).
  */
 export const primaryAgentLinkSeenStatements = pgTable("primary_agent_link_seen_statements", {
   id: uuid("id").primaryKey().defaultRandom(),
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   linkId: uuid("link_id").notNull().references(() => primaryAgentLinks.id, { onDelete: "cascade" }),
   jti: text("jti").notNull(),
+  /** `act` for an act's statement; null for `hello` and `stop`. Each group has its own cap per half. */
+  kind: text("kind"),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({

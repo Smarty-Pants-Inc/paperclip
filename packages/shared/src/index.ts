@@ -3324,3 +3324,5 @@ export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
 export * from "./types/primary-agent-link.js";
 export * from "./validators/primary-agent-link.js";
+export * from "./types/primary-agent-link-act.js";
+export * from "./validators/primary-agent-link-act.js";

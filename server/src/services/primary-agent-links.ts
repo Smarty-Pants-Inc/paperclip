@@ -33,6 +33,7 @@ import {
   primaryAgentLinkIssuer,
   primaryAgentLinkOrigin,
   primaryAgentLinkOwnOrigin,
+  recordPrimaryAgentLinkTrustAtBind,
   registerPrimaryAgentLinkExchangeKind,
   sendPrimaryAgentLinkEnvelope,
   setPrimaryAgentLinkContactGate,
@@ -91,6 +92,13 @@ export type PrimaryAgentLinkAuditInput = {
   stopKind?: PrimaryAgentLinkStopKind | null;
   localGeneration?: number | null;
   peerGeneration?: number | null;
+  actId?: string | null;
+  operation?: string | null;
+  httpStatus?: number | null;
+  sizeBytes?: number | null;
+  runId?: string | null;
+  taskId?: string | null;
+  originLabel?: string | null;
 } & PrimaryAgentLinkActor;
 
 /**
@@ -115,6 +123,13 @@ export async function recordPrimaryAgentLinkAudit(tx: Db, row: PrimaryAgentLinkA
     stopKind: row.stopKind ?? null,
     localGeneration: row.localGeneration ?? null,
     peerGeneration: row.peerGeneration ?? null,
+    actId: row.actId ?? null,
+    operation: row.operation ?? null,
+    httpStatus: row.httpStatus ?? null,
+    sizeBytes: row.sizeBytes ?? null,
+    runId: row.runId ?? null,
+    taskId: row.taskId ?? null,
+    originLabel: row.originLabel ?? null,
     actorType: row.actorType,
     actorId: row.actorId,
   });
@@ -396,6 +411,13 @@ function auditView(row: typeof primaryAgentLinkAuditEvents.$inferSelect): Primar
     stopKind: row.stopKind as PrimaryAgentLinkStopKind | null,
     localGeneration: row.localGeneration,
     peerGeneration: row.peerGeneration,
+    actId: row.actId,
+    operation: row.operation,
+    httpStatus: row.httpStatus,
+    sizeBytes: row.sizeBytes,
+    runId: row.runId,
+    taskId: row.taskId,
+    originLabel: row.originLabel,
     actorType: row.actorType,
     actorId: row.actorId,
     createdAt: row.createdAt.toISOString(),
@@ -691,6 +713,19 @@ export async function announcePrimaryAgentLinksAfterSwitch(db: Db, companyId: st
   if (next) continueAnnouncing(db, companyId, next);
 }
 
+/**
+ * The trust decision at a bind (a make, a remake, a re-issue): the other company's published link key ids, read now
+ * from the address on the half. Best effort: when they cannot be read, the half's next verified `hello`, `stop` or
+ * message records the key that signed it, and an act is refused until then.
+ */
+async function recordTrustAtBind(db: Db, companyId: string, linkId: string) {
+  const [row] = await db.select().from(primaryAgentLinks).where(halfIn(companyId, linkId));
+  if (!row || row.trustedKeyIds !== null) return;
+  await recordPrimaryAgentLinkTrustAtBind(db, row).catch((error) => {
+    logger.warn({ linkId, err: error instanceof Error ? error.name : "Error" }, "primary agent link trust not recorded at bind");
+  });
+}
+
 /** One notice for the committed stop, never for a later restart or a new binding. No automatic retry. */
 async function sendStopNotice(db: Db, stopped: PrimaryAgentLinkRow) {
   const [row] = await db.select().from(primaryAgentLinks).where(halfIn(stopped.companyId, stopped.id));
@@ -871,7 +906,7 @@ export function primaryAgentLinkService(db: Db) {
           const [remade] = await tx.update(primaryAgentLinks).set({
             endedAt: null, endedReason: null, primaryAgentId: current, checkedAt, localIssuer: issuer,
             peerCompanyLabel: label ?? row.peerCompanyLabel, madeByUserId: madeBy, madeAt: now, peerRefusal: null, peerRefusalAt: null,
-            updatedAt: now,
+            trustedKeyIds: null, trustRecordedAt: null, updatedAt: now,
           }).where(halfIn(row.companyId, row.id)).returning();
           await advanceGenerations(tx, row.companyId, [row.id], "link_remade", { clearConfirmation: true });
           await recordPrimaryAgentLinkAudit(tx, {
@@ -904,7 +939,10 @@ export function primaryAgentLinkService(db: Db) {
       if ("conflict" in outcome && outcome.conflict) throw new PrimaryAgentLinkConflict(outcome.conflict);
       const result = outcome as { linkId: string; created: boolean; remade: boolean; publications: ActivityPublication[] };
       publishAll(result.publications);
-      if (result.created || result.remade) await announcePrimaryAgentLinkState(db, companyId, result.linkId);
+      if (result.created || result.remade) {
+        await recordTrustAtBind(db, companyId, result.linkId);
+        await announcePrimaryAgentLinkState(db, companyId, result.linkId);
+      }
       const link = await view(companyId, result.linkId);
       if (!link) throw notFound("Link not found");
       return { link, created: result.created, remade: result.remade };
@@ -1039,7 +1077,7 @@ export function primaryAgentLinkService(db: Db) {
         const now = new Date();
         const [updated] = await tx.update(primaryAgentLinks).set({
           reissueNeededAt: null, reissueReason: null, assertionRefusalCount: 0, localIssuer: primaryAgentLinkIssuer(own, companyId),
-          peerRefusal: null, peerRefusalAt: null,
+          peerRefusal: null, peerRefusalAt: null, trustedKeyIds: null, trustRecordedAt: null,
           ...(moving ? { peerServer: peerServer!, checkedAt: checkedAt! } : {}), updatedAt: now,
         }).where(halfIn(row.companyId, row.id)).returning();
         await advanceGenerations(tx, row.companyId, [row.id], moving ? "peer_moved" : "link_reissued", { clearConfirmation: true });
@@ -1054,6 +1092,7 @@ export function primaryAgentLinkService(db: Db) {
       const done = outcome as { publication: ActivityPublication; previousPeerServer: string; peerCompanyId: string };
       publishAll([done.publication]);
       evictPrimaryAgentLinkKeySetCache({ peerServer: done.previousPeerServer, peerCompanyId: done.peerCompanyId });
+      await recordTrustAtBind(db, companyId, linkId);
       await announcePrimaryAgentLinkState(db, companyId, linkId);
       return (await view(companyId, linkId))!;
     },
