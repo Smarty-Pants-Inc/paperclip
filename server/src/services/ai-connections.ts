@@ -17,6 +17,7 @@ import {
   companies,
   companyMemberships,
   companySecrets,
+  companySecretVersions,
   userSecretDefinitions,
   connectionGrants,
   connectionGrantMembers,
@@ -830,12 +831,29 @@ export function aiConnectionService(db: Db) {
         if (!privateSlot) secretId = undefined;
       }
       if (!verifiedCredential) { secretId = undefined; }
-      else if (secretId)
-        await secrets.rotate(
-          secretId,
-          { value: verifiedCredential },
-          { userId },
-        );
+      else if (secretId) {
+        // Compare the stored credential fingerprint, never the secret itself. Saving the same
+        // credential again leaves its version and session epoch untouched.
+        const [secret] = await tx.select({ latestVersion: companySecrets.latestVersion, status: companySecrets.status })
+          .from(companySecrets)
+          .where(and(eq(companySecrets.companyId, companyId), eq(companySecrets.id, secretId)))
+          .for("update");
+        const [version] = secret
+          ? await tx.select({ fingerprintSha256: companySecretVersions.fingerprintSha256 })
+            .from(companySecretVersions)
+            .where(and(
+              eq(companySecretVersions.secretId, secretId),
+              eq(companySecretVersions.version, secret.latestVersion),
+            ))
+          : [];
+        const fingerprint = createHash("sha256").update(verifiedCredential).digest("hex");
+        if (secret?.status !== "active" || version?.fingerprintSha256 !== fingerprint)
+          await secrets.rotate(
+            secretId,
+            { value: verifiedCredential },
+            { userId },
+          );
+      }
       else if (input.ownership === "personal") {
         const [existingDefinition] = await tx.select().from(userSecretDefinitions)
           .where(and(eq(userSecretDefinitions.companyId, companyId), eq(userSecretDefinitions.key, `ai_${grantId.replaceAll("-", "_")}`)));
