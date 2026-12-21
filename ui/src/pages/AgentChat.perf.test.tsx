@@ -129,8 +129,6 @@ vi.mock("@/context/CompanyContext", () => ({
 vi.mock("@/context/DialogContext", () => ({
   useDialogActions: () => ({
     openNewAgent: vi.fn(),
-    // Fork design difference (Ruling C, signed): the fork's dialog action (402e71f8).
-    setNewIssueAssigneeAgentId: vi.fn(),
   }),
 }));
 

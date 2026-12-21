@@ -151,6 +151,8 @@ export interface TaskChatMessageItem {
   kvLabels?: Record<string, string> | null;
   schemaBlocks?: readonly import("@paperclipai/shared").SchemaBlock[] | null;
   text: string;
+  /** "plain": a person's text from the plain chat composer, shown exactly as typed. Unset: Markdown. */
+  bodyFormat?: "plain";
   /** Runner-authored output channel. Legacy adapters leave this unset. */
   channel?: "progress" | "final" | "unknown";
   /** Transport attribution for an inbound human comment. */

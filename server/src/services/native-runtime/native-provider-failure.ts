@@ -87,6 +87,13 @@ export function antigravityAccountRefusalCode(error: unknown, depth = 0): string
   return null;
 }
 
+/** Whether a recorded failure is the typed form of a deterministic Antigravity account refusal. */
+export function isAntigravityAccountRefusalFailure(failure: ProviderFailure | null | undefined): boolean {
+  return failure?.provider === "antigravity" && failure.phase === "startup"
+    && failure.retryability === "requires_action" && failure.providerCode !== undefined
+    && ANTIGRAVITY_ACCOUNT_REFUSALS.has(failure.providerCode);
+}
+
 /** The typed refusal for a deterministic Antigravity account refusal, by error code. */
 export function withAntigravityAccountRefusal(error: unknown, failure: ProviderFailure | null): ProviderFailure | null {
   const code = antigravityAccountRefusalCode(error);
