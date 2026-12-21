@@ -424,7 +424,20 @@ async function prepareHeartbeatExecutionConfigurationInner(
     const prefetchedAi = lookup.hit && prefetchedAiPromise
       ? await prefetchedAiPromise.then(runtime => ({ runtime }), error => ({ error }))
       : null;
-    if (lookup.hit && (!warmCache.isCurrentEntry(warmCacheKey, lookup.entryVersion) ||
+    // A managed grant is separate from the environment secret manifest. A
+    // missing or failed check discards the prefetch before ordinary acquisition.
+    const grantCurrent = !lookup.hit || !prefetchedAi || "error" in prefetchedAi || (
+      aiBinding && typeof prefetchedAi.runtime.isCurrentForHandoff === "function" &&
+      await prefetchedAi.runtime.isCurrentForHandoff({
+        companyId: agent.companyId, agentId: agent.id, userId: responsibleUserId,
+        adapterType: agent.adapterType, binding: aiBinding,
+        model: lookup.snapshot.resolvedConfig.model,
+        runnerProvider: lookup.snapshot.resolvedConfig.provider,
+        acpxAgent: lookup.snapshot.resolvedConfig.acpxAgent,
+      }).catch(() => false)
+    );
+    // Check entry and scope after the last await, not just before the live read.
+    if (lookup.hit && (!grantCurrent || !warmCache.isCurrentEntry(warmCacheKey, lookup.entryVersion) ||
         (prefetchedAi && !matchesPrefetch(speculation, warmCacheKey)))) {
       await speculation.dispose();
       lookup = { hit: false, reason: "no_entry" };
