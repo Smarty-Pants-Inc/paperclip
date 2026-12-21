@@ -119,6 +119,9 @@ describeEmbeddedPostgres("ownership reconciler page reads on a long run history"
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-ownership-page-reads-", { localOnly: true });
     db = createDb(temporary.connectionString);
     reader = createDb(temporary.connectionString, { maxConnections: 1, prepare: true });
+    // The one reader connection plans every prepared statement generically from its first call, so the measured
+    // call is the generic plan a long-lived pass keeps, not a custom plan that six warm-ups may not have replaced.
+    await reader.execute(sql`set plan_cache_mode = force_generic_plan`);
     await db.insert(companies).values({ id: companyId, name: "Ownership page reads", issuePrefix: "OPR" });
     await db.insert(agents).values({ id: agentId, companyId, name: "History agent" });
     await seedHistory(HISTORY, 0);
