@@ -114,7 +114,16 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
   }
 
 
-  async function warmIngress(providerWork: boolean) {
+  type WarmIngressOptions = {
+    providerWork?: boolean;
+    lifecycle?: "warm" | "per_turn";
+    leasePolicy?: "reuse_by_environment" | "ephemeral";
+    maintenance?: "compaction" | "goal_control" | null;
+  };
+
+  async function warmIngress(options: WarmIngressOptions = {}) {
+    const { providerWork = false, lifecycle = "per_turn",
+      leasePolicy = lifecycle === "warm" ? "reuse_by_environment" : "ephemeral", maintenance = null } = options;
     const db = h.db;
     const companyId = randomUUID(), agentId = randomUUID(), userId = randomUUID(), runId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
@@ -125,8 +134,15 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     const [issue] = await db.insert(issues).values({ companyId, title: "Prepare the notes", status: "in_progress", workMode: "standard",
       assigneeAgentId: agentId, createdByUserId: userId, responsibleUserId: userId }).returning();
     const issueId = issue!.id;
+    const compactionRequestId = randomUUID(), goalControlRequestId = randomUUID();
+    const maintenanceContext = maintenance === "compaction"
+      ? { contextCompactionRequestId: compactionRequestId }
+      : maintenance === "goal_control"
+        ? { goalControlRequestId, runnerGoalControl: { requestId: goalControlRequestId, action: "pause" } }
+        : {};
     const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId,
-      status: "running", runtimeMode: "native", startedAt: new Date(), responsibleUserId: userId, contextSnapshot: { issueId } }).returning();
+      status: "running", runtimeMode: "native", startedAt: new Date(), responsibleUserId: userId,
+      contextSnapshot: { issueId, ...maintenanceContext } }).returning();
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     const leaseId = randomUUID();
     const native = await prepareNativeHeartbeatRun({ db, run: run!, issue: issue!, environmentLeaseId: leaseId });
@@ -138,7 +154,9 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
       task: { identifier: issueId, title: issue!.title, description: null, prompt: "Prepare the notes.", workMode: "standard" },
       workspace: { cwd: tmpdir(), repoUrl: null, repoRef: null, branchName: null },
       session: { normalizedSessionId: native.normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1,
-        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+        lifecyclePolicy: lifecycle === "warm"
+          ? { mode: "warm", idleTimeoutMs: 300_000 }
+          : { mode: "per_turn", idleTimeoutMs: null } },
       completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) },
       interactionResponses: [], credentialBindings: [],
@@ -146,8 +164,9 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     const [environment] = await db.insert(environments).values({ name: `Warm sandbox ${companyId}`, driver: "sandbox" }).returning();
     const providerLeaseId = randomUUID();
     await db.insert(environmentLeases).values({ id: leaseId, environmentId: environment!.id, companyId, issueId, heartbeatRunId: runId,
-      provider: "daytona", providerLeaseId, status: "active", leasePolicy: "ephemeral",
-      metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/workspace" } });
+      provider: "daytona", providerLeaseId, status: "active", leasePolicy,
+      metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/workspace",
+        ...(leasePolicy === "reuse_by_environment" ? { runnerTaskLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } } : {}) } });
     const now = Date.now();
     await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", runtimeMode: "native",
       nativeIssueId: issueId, nativeSessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId,
@@ -168,9 +187,16 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     const failure = new Error("runner_ingress_auth_failed: Runner ingress did not complete PRP authentication before the deadline.");
     const abort = async () => { throw failure; };
     const target = { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", environmentId: environment!.id,
-      leaseId, providerKey: "daytona" } as never;
+      leaseId, providerKey: "daytona",
+      ...(lifecycle === "warm" ? { reusableLeaseConfigured: true,
+        runnerLifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } } : {}) } as never;
+    const maintenanceInput = maintenance === "compaction"
+      ? { sessionCompaction: { requestId: compactionRequestId } }
+      : maintenance === "goal_control"
+        ? { sessionGoalControl: { requestId: goalControlRequestId, action: "pause" as const } }
+        : {};
     await expect(executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId,
-      runnerExecutionTarget: target, backend: { descriptor: abort, openSession: abort } })).rejects.toThrow(failure.message);
+      runnerExecutionTarget: target, backend: { descriptor: abort, openSession: abort }, ...maintenanceInput })).rejects.toThrow(failure.message);
     const holds = () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     const hold = async () => (await holds()).find(row => row.cause === "runner_ingress_startup_failed")!;
     const coordinator = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
@@ -179,14 +205,14 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     return { companyId, issueId, runId, agentId, userId, holds, hold, coordinator, cards };
   }
 
-  it("keeps a warm run's ingress startup failure with an inherited checkpoint with the system and continues it once", async () => {
+  it("keeps a genuinely warm run's ingress startup failure with an inherited checkpoint with the system and delivers the saved continuation once", async () => {
     const db = h.db;
-    const f = await warmIngress(false);
+    const f = await warmIngress({ providerWork: false, lifecycle: "warm", leasePolicy: "reuse_by_environment" });
     const [final] = await f.coordinator();
     expect(final).toMatchObject({ phase: "terminal_failure", failureCode: "runner_ingress_startup_failed",
-      failureDetail: { recoveryMode: "ambiguous_state", recoveryOwner: { kind: "system" } } });
+      failureDetail: { recoveryMode: "ambiguous_state", recoveryOwner: { kind: "system" }, inheritedCheckpointOnly: true } });
     expect.soft(await f.hold()).toMatchObject({ ownerType: "system", status: "active",
-      evidence: { runId: f.runId, recoveryMode: "ambiguous_state" } });
+      evidence: { runId: f.runId, recoveryMode: "ambiguous_state", inheritedCheckpointOnly: true } });
     expect.soft(await f.cards()).toHaveLength(0);
     const blocked = await db.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.entityId, f.issueId),
       eq(activityLog.action, "issue.updated")));
@@ -202,16 +228,43 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     await heartbeat.drainActiveRunExecutions();
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
-    expect(runs).toMatchObject([{ status: "succeeded", contextSnapshot: { wakeReason: "issue_recovery_action_restored" },
+    expect(runs).toHaveLength(1);
+    expect(runs).toMatchObject([{ status: "succeeded", contextSnapshot: { issueId: f.issueId,
+      wakeReason: "issue_recovery_action_restored", previousRunId: f.runId, retryOfRunId: f.runId },
       stdoutExcerpt: expect.stringContaining("continued notes") }]);
     expect(await f.cards()).toHaveLength(0);
   }, 60_000);
 
   it("keeps a warm ingress startup failure with recorded provider work with the board", async () => {
-    const f = await warmIngress(true);
+    const f = await warmIngress({ providerWork: true, lifecycle: "warm", leasePolicy: "reuse_by_environment" });
     const [final] = await f.coordinator();
     expect(final).toMatchObject({ phase: "terminal_failure", failureCode: "runner_ingress_startup_failed",
       failureDetail: { recoveryMode: "ambiguous_state", recoveryOwner: { kind: "board" } } });
+    const held = await f.hold();
+    expect(held).toMatchObject({ ownerType: "board", status: "active",
+      evidence: { runId: f.runId, recoveryMode: "ambiguous_state" } });
+    expect((await f.cards()).map(item => item.subject.id)).toEqual([held.id]);
+  }, 60_000);
+
+  it.each(["compaction", "goal_control"] as const)("keeps a maintenance-only run (%s) hitting the warm ingress failure board-owned", async maintenance => {
+    const f = await warmIngress({ providerWork: false, lifecycle: "warm", leasePolicy: "reuse_by_environment", maintenance });
+    const [final] = await f.coordinator();
+    expect(final).toMatchObject({ phase: "terminal_failure", failureCode: "runner_ingress_startup_failed",
+      failureDetail: { recoveryMode: "ambiguous_state", recoveryOwner: { kind: "board" } } });
+    expect(final!.failureDetail).not.toHaveProperty("inheritedCheckpointOnly");
+    const held = await f.hold();
+    expect(held).toMatchObject({ ownerType: "board", status: "active",
+      evidence: { runId: f.runId, recoveryMode: "ambiguous_state" } });
+    expect(held.evidence).not.toHaveProperty("inheritedCheckpointOnly");
+    expect((await f.cards()).map(item => item.subject.id)).toEqual([held.id]);
+  }, 60_000);
+
+  it("keeps a per_turn run with an ephemeral lease hitting the warm ingress failure unchanged", async () => {
+    const f = await warmIngress({ providerWork: false, lifecycle: "per_turn", leasePolicy: "ephemeral" });
+    const [final] = await f.coordinator();
+    expect(final).toMatchObject({ phase: "terminal_failure", failureCode: "runner_ingress_startup_failed",
+      failureDetail: { recoveryMode: "ambiguous_state", recoveryOwner: { kind: "board" } } });
+    expect(final!.failureDetail).not.toHaveProperty("inheritedCheckpointOnly");
     const held = await f.hold();
     expect(held).toMatchObject({ ownerType: "board", status: "active",
       evidence: { runId: f.runId, recoveryMode: "ambiguous_state" } });
