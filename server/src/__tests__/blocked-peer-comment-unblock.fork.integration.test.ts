@@ -19,6 +19,7 @@ import { continueHeldExecutions, resetBacklogContinuationPacingForTests } from "
 import { heartbeatService } from "../services/heartbeat.js";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
 import { waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
+import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
 // This suite writes only fixture rows for the failed source run, its recovery
@@ -183,6 +184,20 @@ describeAttentionEmbeddedPostgres("a peer comment skipped during a Block reaches
     return (await f.wakes()).find(w => w.payload?.commentId === commentId && w.status === "skipped")!;
   }
 
+  async function skippedPeerWakes(f: Awaited<ReturnType<typeof fixture>>, commentId: string) {
+    return (await f.wakes()).filter(w => w.payload?.commentId === commentId && w.status === "skipped" &&
+      (w.reason === "issue_blocked" || w.reason === "issue_dependencies_blocked"));
+  }
+
+  async function waitForSkippedPeerWakeCount(f: Awaited<ReturnType<typeof fixture>>, commentId: string, count: number) {
+    await waitForReal(async () => {
+      if ((await skippedPeerWakes(f, commentId)).length < count) {
+        throw new Error(`skipped peer wakes for ${commentId} reached ${(await skippedPeerWakes(f, commentId)).length}, not ${count}`);
+      }
+    }, { timeout: 10_000 });
+    return skippedPeerWakes(f, commentId);
+  }
+
   it("RED: the first Unblock run carries the skipped peer comment once after the person's saved opening", async () => {
     const f = await fixture(), path = `/api/issues/${f.issueId}`;
     try {
@@ -204,6 +219,132 @@ describeAttentionEmbeddedPostgres("a peer comment skipped during a Block reaches
       expect(comments).toEqual([openingId, peer.body.id]);
     } finally { resetProcessRunAdmissionForTests(); }
   }, 60_000);
+
+  it("RED: a status-plus-comment PATCH delivers the skipped peer comment on the winning wake", async () => {
+    const f = await fixture(), path = `/api/issues/${f.issueId}`;
+    try {
+      const [openingId] = await savedOpeningThenBlock(f, 1);
+      const peer = await f.app("peer", await f.reviewRun()).post(`${path}/comments`)
+        .send({ body: "Peer update before the combined Unblock." }).expect(201);
+      const skipped = await skippedPeerWake(f, peer.body.id);
+      const combined = await f.app("peer", await f.reviewRun()).patch(path)
+        .send({ status: "todo", comment: "Unblock and report the peer note." }).expect(200);
+      const combinedCommentId = combined.body.comment.id as string;
+      await waitForWake(f, w => w.reason === "issue_commented" &&
+        queuedCommentIdsFromWakePayload(w.payload).includes(combinedCommentId), "combined unblock wake");
+      await f.dispatchQueued();
+      await f.productSweep();
+      await f.dispatchQueued();
+      await waitForReal(async () => {
+        const runs = await f.startedRuns();
+        if (!runs.some(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(peer.body.id) &&
+          queuedCommentIdsFromRunContext(run.contextSnapshot).includes(combinedCommentId))) {
+          throw new Error(`combined unblock run has not carried both peer comments: ${JSON.stringify(await f.describeStarts())}`);
+        }
+      }, { timeout: 15_000 });
+      const runs = await f.startedRuns();
+      const carrying = runs.filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(peer.body.id));
+      expect(carrying, `combined unblock report: ${JSON.stringify(await f.describeStarts())}`).toHaveLength(1);
+      expect(queuedCommentIdsFromRunContext(carrying[0]!.contextSnapshot)).toEqual(
+        expect.arrayContaining([openingId, peer.body.id, combinedCommentId]),
+      );
+      expect((await f.wakes()).find(w => w.id === skipped.id)?.payload?.carriedOnUnblock).toBe(true);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 90_000);
+
+  it("RED: a daily-cap refusal on Unblock leaves the skipped peer comment for the next Unblock", async () => {
+    const f = await fixture(), path = `/api/issues/${f.issueId}`;
+    try {
+      const [openingId] = await savedOpeningThenBlock(f, 1);
+      const peer = await f.app("peer", await f.reviewRun()).post(`${path}/comments`)
+        .send({ body: "Peer update before the capped Unblock." }).expect(201);
+      const skipped = await skippedPeerWake(f, peer.body.id);
+      await h.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxDailyRuns: 1 } } })
+        .where(eq(agents.id, f.agentId));
+      await f.app().patch(path).send({ status: "todo" }).expect(200);
+      await waitForWake(f, w => w.reason === "heartbeat.daily_run_limit" && w.status === "skipped", "daily cap wake");
+      await f.dispatchQueued();
+      expect(await f.startedRuns(), "daily-cap refusal admitted a run").toEqual([]);
+      expect((await f.wakes()).find(w => w.id === skipped.id)?.payload?.carriedOnUnblock,
+        "daily-cap refusal consumed the skipped peer receipt").not.toBe(true);
+      await h.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } })
+        .where(eq(agents.id, f.agentId));
+      await f.app().patch(path).send({ status: "blocked", unblockDescriptor: HOLD }).expect(200);
+      await f.app().patch(path).send({ status: "todo" }).expect(200);
+      await waitForWake(f, w => w.reason === "issue_status_changed" && w.status !== "skipped" &&
+        queuedCommentIdsFromWakePayload(w.payload).includes(peer.body.id), "recovery unblock wake");
+      await f.dispatchQueued();
+      await f.productSweep();
+      await f.dispatchQueued();
+      await waitForReal(async () => {
+        const runs = await f.startedRuns();
+        if (!runs.some(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(peer.body.id))) {
+          throw new Error(`peer comment not delivered after cap was lifted: ${JSON.stringify(await f.describeStarts())}`);
+        }
+      }, { timeout: 15_000 });
+      const delivering = (await f.startedRuns()).filter(run =>
+        queuedCommentIdsFromRunContext(run.contextSnapshot).includes(peer.body.id));
+      expect(delivering).toHaveLength(1);
+      expect(queuedCommentIdsFromRunContext(delivering[0]!.contextSnapshot)).toContain(openingId);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
+
+  it("RED: an identical peer comment repeated in a second Block cycle is not delivered again", async () => {
+    const f = await fixture(), path = `/api/issues/${f.issueId}`;
+    try {
+      const [openingId] = await savedOpeningThenBlock(f, 1);
+      const peerRunId = await f.reviewRun();
+      const peer = await f.app("peer", peerRunId).post(`${path}/comments`)
+        .send({ body: "Repeated identical peer update." }).expect(201);
+      await skippedPeerWake(f, peer.body.id);
+      await f.app().patch(path).send({ status: "todo" }).expect(200);
+      await waitForWake(f, w => w.reason === "issue_status_changed" && w.status !== "skipped", "first unblock wake");
+      await f.dispatchQueued();
+      await waitForReal(async () => {
+        const runs = await f.startedRuns();
+        if (!runs.some(run => run.status === "succeeded" &&
+          queuedCommentIdsFromRunContext(run.contextSnapshot).includes(peer.body.id))) {
+          throw new Error("first Unblock did not deliver the peer comment");
+        }
+      }, { timeout: 15_000 });
+      const firstDeliveries = (await f.startedRuns()).filter(run =>
+        queuedCommentIdsFromRunContext(run.contextSnapshot).includes(peer.body.id));
+      expect(firstDeliveries).toHaveLength(1);
+      expect(queuedCommentIdsFromRunContext(firstDeliveries[0]!.contextSnapshot)).toEqual([openingId, peer.body.id]);
+      await f.productSweep();
+      await f.dispatchQueued();
+
+      await f.app().patch(path).send({ status: "blocked", unblockDescriptor: HOLD }).expect(200);
+      const repeated = await f.app("peer", peerRunId).post(`${path}/comments`)
+        .send({ body: "Repeated identical peer update." }).expect(201);
+      expect(repeated.body.id).toBe(peer.body.id);
+      await waitForSkippedPeerWakeCount(f, peer.body.id, 2);
+      const wakesBeforeSecondUnblock = new Set((await f.wakes()).map(w => w.id));
+      await f.app().patch(path).send({ status: "todo" }).expect(200);
+      await waitForWake(f, w => !wakesBeforeSecondUnblock.has(w.id) &&
+        w.payload?._paperclipWakeContext?.source === "issue.status_change", "second unblock wake");
+      await f.dispatchQueued();
+      await f.productSweep();
+      await f.dispatchQueued();
+      await waitForReal(async () => {
+        const runs = await f.startedRuns();
+        if (runs.length < 2) throw new Error(`second Unblock did not start a run: ${JSON.stringify(await f.describeStarts())}`);
+      }, { timeout: 15_000 });
+      const runs = await f.startedRuns();
+      const afterSecond = runs.filter(run => run.id !== firstDeliveries[0]!.id);
+      expect(afterSecond.length).toBeGreaterThanOrEqual(1);
+      for (const run of afterSecond) {
+        expect(queuedCommentIdsFromRunContext(run.contextSnapshot), "the repeated peer comment was delivered again")
+          .not.toContain(peer.body.id);
+      }
+      const deliveries = runs.filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(peer.body.id));
+      expect(deliveries).toHaveLength(1);
+      await waitForReal(async () => {
+        const consumed = (await skippedPeerWakes(f, peer.body.id)).filter(w => w.payload?.carriedOnUnblock === true);
+        if (consumed.length !== 2) throw new Error(`skipped peer receipts consumed=${consumed.length}`);
+      }, { timeout: 10_000 });
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
 
   it("control: a peer comment during Block still starts no run", async () => {
     const f = await fixture(), path = `/api/issues/${f.issueId}`;
@@ -259,26 +400,36 @@ describeAttentionEmbeddedPostgres("a peer comment skipped during a Block reaches
       const first = await f.startedRuns();
       expect(first, `first unblock report: ${JSON.stringify(await f.describeStarts())}`).toHaveLength(1);
       expect(first[0]!.contextSnapshot?.wakeCommentIds).toEqual([openingId, peer1.body.id]);
+      await f.productSweep();
+      await f.dispatchQueued();
 
       await f.app().patch(path).send({ status: "blocked", unblockDescriptor: HOLD }).expect(200);
       const peer2 = await f.app("peer", await f.reviewRun()).post(`${path}/comments`)
         .send({ body: "Second skipped peer update." }).expect(201);
       await skippedPeerWake(f, peer2.body.id);
+      const wakesBeforeSecondUnblock = new Set((await f.wakes()).map(w => w.id));
       await f.app().patch(path).send({ status: "todo" }).expect(200);
-      await waitForReal(async () => {
-        const peer2Wake = (await f.wakes()).find(w => w.payload?.commentId === peer2.body.id);
-        if (peer2Wake?.payload?.carriedOnUnblock !== true) throw new Error("second unblock did not claim the new skipped comment");
-      }, { timeout: 10_000 });
+      await waitForWake(f, w => !wakesBeforeSecondUnblock.has(w.id) &&
+        w.payload?._paperclipWakeContext?.source === "issue.status_change", "second unblock wake");
       await f.dispatchQueued();
-      await new Promise(resolve => setTimeout(resolve, 500));
+      await waitForReal(async () => {
+        const runs = await f.startedRuns();
+        if (!runs.some(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(peer2.body.id))) {
+          throw new Error(`peer2 was not delivered: ${JSON.stringify(await f.describeStarts())}`);
+        }
+      }, { timeout: 15_000 });
       const runs = await f.startedRuns();
-      const peer1Runs = runs.filter(run => ((run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []).includes(peer1.body.id));
-      expect(peer1Runs, "first skipped peer comment was delivered twice").toHaveLength(1);
-      expect(peer1Runs[0]!.id).toBe(first[0]!.id);
+      const deliveries = (id: string) => runs.filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(id));
+      expect(deliveries(peer1.body.id), "first skipped peer comment was delivered twice").toHaveLength(1);
+      expect(deliveries(peer1.body.id)[0]!.id).toBe(first[0]!.id);
+      expect(deliveries(peer2.body.id), "second skipped peer comment delivery count").toHaveLength(1);
       const statusWakes = (await f.wakes()).filter(w => w.reason === "issue_status_changed");
-      const peer1Status = statusWakes.filter(w =>
-        ((w.payload?._paperclipWakeContext?.wakeCommentIds as string[] | undefined) ?? []).includes(peer1.body.id));
+      const peer1Status = statusWakes.filter(w => queuedCommentIdsFromWakePayload(w.payload).includes(peer1.body.id));
       expect(peer1Status, "a later unblock wake carried the first skipped peer comment again").toHaveLength(1);
+      await waitForReal(async () => {
+        const peer2Wake = (await f.wakes()).find(w => w.payload?.commentId === peer2.body.id && w.reason === "issue_blocked");
+        if (peer2Wake?.payload?.carriedOnUnblock !== true) throw new Error("second unblock did not consume the new skipped comment receipt");
+      }, { timeout: 10_000 });
     } finally { resetProcessRunAdmissionForTests(); }
   }, 90_000);
 });
