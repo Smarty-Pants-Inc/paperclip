@@ -11,6 +11,7 @@ import { createHash } from "node:crypto";
 
 import type { Db } from "@paperclipai/db";
 import { chatDeliveries } from "@paperclipai/db";
+import type { GitHubReviewEventContext } from "@paperclipai/shared";
 import type { EndpointRow, RuntimeContext, InboundRuntimeContext, LifecycleRuntimeFence } from "../runtime-types.js";
 import type { ChatEndpointRuntime } from "../../voice/voice-runtime.js";
 import type { Thread, Message } from "chat";
@@ -123,33 +124,45 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
     if (request.headers.get("x-github-event") === "pull_request") {
       const event = githubAutomaticReviewEvent(await request.clone().json(), request.headers.get("x-github-delivery") ?? "");
       if (!event) return new Response("ignored", { status: 200 });
-      // Marking a pull request ready does not change its code. When this exact
-      // head is already assessed, its review and check stand as they are.
-      if (event.event === "ready_for_review" &&
-        await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha)) {
-        await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "head_already_assessed", runtimeContext);
-        return new Response("ignored", { status: 200 });
-      }
-      const admission = await githubAutomaticAdmission(db, endpoint, event);
-      if (admission) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, admission.allowed, admission.reason);
-      if (!admission?.allowed) {
-        await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", admission?.reason, runtimeContext);
-        return new Response("ignored", { status: 200 });
-      }
-      const previousAssessment = await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber);
-      if (previousAssessment) event.priorReviewedHeadSha = previousAssessment.headSha;
-      const thread = endpointRuntime.thread(`github:${event.repository}:${event.pullNumber}`);
-      const message = {
-        id: `pr-event:${event.deliveryId}`, threadId: thread.id, text: githubReviewPrompt(event, admission.policy, admission.revision),
-        formatted: { type: "root", children: [] }, raw: {},
-        author: { userId: event.author.id, userName: event.author.login, fullName: event.author.login, isBot: false, isMe: false, isSystem: false },
-        metadata: { dateSent: new Date(), edited: false }, attachments: [], links: [], isMention: true,
-      } as unknown as Message;
-      githubAutomaticMessages.set(message, { context: event, revision: admission.revision, policy: admission.policy });
-      await processMessage(endpoint, thread, message, "mention", true, `https://github.com/${event.repository}/pull/${event.pullNumber}`, { ...runtimeContext, endpointRuntime }, undefined, null, false);
-      return new Response("accepted", { status: 202 });
+      return await startGitHubAutomaticReview(endpoint, event, endpointRuntime, runtimeContext)
+        ? new Response("accepted", { status: 202 })
+        : new Response("ignored", { status: 200 });
     }
     return null;
   }
-  return { handleGitHubWebhookEvent };
+  /**
+   * The path of an automatic pull request review: admission, the review check,
+   * and the review request on the pull request's thread. A `pull_request`
+   * delivery and the review sweep both take it. True when the review was asked for.
+   */
+  async function startGitHubAutomaticReview(
+    endpoint: EndpointRow, event: GitHubReviewEventContext, endpointRuntime: ChatEndpointRuntime, runtimeContext: RuntimeContext,
+  ): Promise<boolean> {
+    // Marking a pull request ready does not change its code. When this exact
+    // head is already assessed, its review and check stand as they are.
+    if (event.event === "ready_for_review" &&
+      await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha)) {
+      await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", "head_already_assessed", runtimeContext);
+      return false;
+    }
+    const admission = await githubAutomaticAdmission(db, endpoint, event);
+    if (admission) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, admission.allowed, admission.reason);
+    if (!admission?.allowed) {
+      await recordGitHubAutomaticSkip(endpoint, event.deliveryId, "pull request event", admission?.reason, runtimeContext);
+      return false;
+    }
+    const previousAssessment = await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber);
+    if (previousAssessment) event.priorReviewedHeadSha = previousAssessment.headSha;
+    const thread = endpointRuntime.thread(`github:${event.repository}:${event.pullNumber}`);
+    const message = {
+      id: `pr-event:${event.deliveryId}`, threadId: thread.id, text: githubReviewPrompt(event, admission.policy, admission.revision),
+      formatted: { type: "root", children: [] }, raw: {},
+      author: { userId: event.author.id, userName: event.author.login, fullName: event.author.login, isBot: false, isMe: false, isSystem: false },
+      metadata: { dateSent: new Date(), edited: false }, attachments: [], links: [], isMention: true,
+    } as unknown as Message;
+    githubAutomaticMessages.set(message, { context: event, revision: admission.revision, policy: admission.policy });
+    await processMessage(endpoint, thread, message, "mention", true, `https://github.com/${event.repository}/pull/${event.pullNumber}`, { ...runtimeContext, endpointRuntime }, undefined, null, false);
+    return true;
+  }
+  return { handleGitHubWebhookEvent, startGitHubAutomaticReview };
 }

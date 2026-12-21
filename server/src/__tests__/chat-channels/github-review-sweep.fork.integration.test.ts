@@ -1,0 +1,295 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, inArray } from "drizzle-orm";
+import { beforeAll, describe, expect, it } from "vitest";
+import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatGitHubReviews, heartbeatRuns } from "@paperclipai/db";
+import type { ChatChannelService } from "../../services/chat-channels.js";
+import { githubReviewCheckService } from "../../services/chat-github-checks.js";
+import { githubChatReviewService } from "../../services/chat-github-reviews.js";
+import { type TestDb, FakeChatSdkRuntime, describeEmbeddedPostgres } from "./providers.js";
+import { createChatChannelHarness } from "./harness.js";
+import { createGitHubHarness } from "./github-harness.js";
+import { createGitHubReviewHarness } from "./github-review-harness.js";
+
+// A review starts only from a pull_request delivery. The review sweep reads each
+// enabled repository's open pull requests and starts a review for an admitted
+// head that has none, on the path a synchronize delivery takes. Real server
+// service, real webhook entry point and sweep tick, real PostgreSQL; GitHub is
+// faked only at its HTTP boundary.
+const GRACE_MS = 15 * 60_000;
+const REPOSITORY = { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } };
+
+describeEmbeddedPostgres("chat channels: github review sweep", () => {
+  const h = createChatChannelHarness();
+  let db!: TestDb;
+  beforeAll(() => { db = h.db; });
+  const gh = createGitHubHarness(h);
+  const reviews = createGitHubReviewHarness(h, gh);
+
+  type Pull = { number: number; title: string; body: string; draft: boolean; base: { sha: string; ref: string };
+    head: { sha: string; repo: { full_name: string } }; user: { id: number; login: string; type: string };
+    labels: Array<{ name: string }> };
+  const pull = (number: number, head: string, overrides: Partial<Pull> = {}): Pull => ({
+    number, title: `Change ${number}`, body: "", draft: false, base: { sha: "a".repeat(40), ref: "master" },
+    head: { sha: head, repo: { full_name: REPOSITORY.full_name } }, user: { id: 42, login: "octocat", type: "User" },
+    labels: [], ...overrides,
+  });
+
+  /** GitHub's side of the sweep and of the review check: open pull requests, one pull, check runs. */
+  function fakeGitHub(f: { setSupplementalProviderFetch(value: (input: string | URL | Request, init?: RequestInit) =>
+    Promise<Response | undefined>): void }, fallback?: (input: string | URL | Request, init?: RequestInit) => Promise<Response | undefined>) {
+    let open: Pull[] = [];
+    const checkWrites: Array<Record<string, unknown>> = [];
+    const listReads: string[] = [];
+    f.setSupplementalProviderFetch(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+      if (url.pathname === "/repos/paperclipai/paperclip/pulls" && method === "GET") {
+        listReads.push(url.search);
+        const page = Number(url.searchParams.get("page")), size = Number(url.searchParams.get("per_page"));
+        return Response.json(open.slice((page - 1) * size, page * size));
+      }
+      const one = /^\/repos\/paperclipai\/paperclip\/pulls\/([0-9]+)$/.exec(url.pathname);
+      if (one && method === "GET") {
+        const found = open.find(row => row.number === Number(one[1]));
+        if (found) return Response.json({ ...found, state: "open" });
+      }
+      if (/^\/repos\/paperclipai\/paperclip\/commits\/[0-9a-f]{40}\/check-runs$/.test(url.pathname) && method === "GET")
+        return Response.json({ check_runs: [] });
+      if (url.pathname === "/repos/paperclipai/paperclip/check-runs" && method === "POST") {
+        checkWrites.push(JSON.parse(String(init!.body)));
+        return Response.json({ id: 7000 + checkWrites.length, html_url: `https://github.com/checks/${7000 + checkWrites.length}` });
+      }
+      return fallback?.(input, init);
+    });
+    return { checkWrites, listReads, setOpen: (value: Pull[]) => { open = value; } };
+  }
+
+  async function fixture(defaults: Record<string, unknown> = {}) {
+    const f = await reviews.reviewBotFixture();
+    if (Object.keys(defaults).length) {
+      const config = await f.management.configuration(f.endpoint.id, "owner-user");
+      await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: config.revision,
+        configuration: { ...config.configuration, defaults: { ...config.configuration.defaults, ...defaults } } }, "owner-user");
+    }
+    const github = fakeGitHub(f);
+    return { ...f, ...github, ...helpers(f) };
+  }
+
+  function helpers(f: { companyId: string; endpoint: { id: string; publicId: string }; webhookSecret: string;
+    service: ChatChannelService }) {
+    const reviewsOf = (number: number, head: string) => db.select().from(chatGitHubReviews).where(and(
+      eq(chatGitHubReviews.endpointId, f.endpoint.id), eq(chatGitHubReviews.pullNumber, number),
+      eq(chatGitHubReviews.headSha, head)));
+    const checkActionsOf = async (head: string) => (await db.select().from(chatActions).where(and(
+      eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_check"))))
+      .filter(row => (row.payload.event as { headSha: string }).headSha === head);
+    const sweepLines = () => db.select().from(chatActions).where(and(
+      eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_sweep")));
+    const sweep = (now: number) => f.service.processGitHubReviewSweep(now);
+    const deliveries = async () => (await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id))).length;
+    const deliver = async (action: "opened" | "synchronize", value: Pull) => {
+      const response = await f.service.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
+        event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret,
+        payload: { action, installation: { id: 2468 }, repository: REPOSITORY, sender: { id: 42, login: "octocat" },
+          pull_request: value },
+      }));
+      expect(response.status).toBeLessThan(300);
+    };
+    /** The review task's run ended with no assessment: its wake was taken by a run that failed. */
+    const pending = () => db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId),
+      inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"])));
+    // The review request's wake is recorded after its review row.
+    const queuedWake = () => expect.poll(async () => (await pending()).length, { timeout: 10_000 }).toBeGreaterThan(0);
+    const endRunsOf = async (issueId: string) => {
+      await queuedWake();
+      const waiting = await pending();
+      const [endpoint] = await db.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.endpoint.id));
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: endpoint!.assignedAgentId,
+        status: "failed", contextSnapshot: { issueId }, startedAt: new Date(), finishedAt: new Date() }).returning();
+      if (waiting.length) await db.update(agentWakeupRequests).set({ status: "completed", runId: run!.id, finishedAt: new Date() })
+        .where(inArray(agentWakeupRequests.id, waiting.map(row => row.id)));
+    };
+    return { reviewsOf, checkActionsOf, sweepLines, sweep, deliveries, deliver, queuedWake, endRunsOf };
+  }
+
+  it("starts one review for an eligible head that no delivery reached, with its check queued, and none on the next tick", async () => {
+    const f = await fixture();
+    const head = "c".repeat(40);
+    f.setOpen([pull(81, head)]);
+    const t0 = Date.now();
+    // First sight: inside the grace period nothing starts.
+    expect(await f.sweep(t0)).toEqual({ started: 0 });
+    expect(f.listReads).toEqual(["?state=open&per_page=100&page=1"]);
+    expect(await f.reviewsOf(81, head)).toHaveLength(0);
+
+    expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 1 });
+    await expect.poll(async () => (await f.reviewsOf(81, head)).length, { timeout: 10_000 }).toBe(1);
+    const [review] = await f.reviewsOf(81, head);
+    expect(review).toMatchObject({ state: "queued", assessment: null, event: expect.objectContaining({
+      event: "synchronize", headSha: head, deliveryId: `review-sweep:97531:81:${head}:1` }) });
+    const [check] = await f.checkActionsOf(head);
+    expect(check).toMatchObject({ status: "received", payload: expect.objectContaining({ admitted: true }) });
+    // The check shares the pull request's publication lease with the request's working comment, so its
+    // worker may find the lease held; the worker runs again until it writes.
+    const checks = githubReviewCheckService(db, f.providerFetch);
+    await expect.poll(async () => { await checks.processPending(); return f.checkWrites.length; }, { timeout: 10_000 }).toBe(1);
+    expect(f.checkWrites).toEqual([expect.objectContaining({ name: "Paperclip Review", head_sha: head,
+      status: "in_progress", output: expect.objectContaining({ title: "Queued for agent" }) })]);
+    expect((await db.select().from(chatActions).where(eq(chatActions.id, check!.id)))[0]!.result)
+      .toMatchObject({ state: "queued" });
+
+    // The review is queued: later ticks start nothing for this head.
+    expect(await f.sweep(t0 + 3 * GRACE_MS)).toEqual({ started: 0 });
+    expect(await f.reviewsOf(81, head)).toHaveLength(1);
+    expect(await f.sweepLines()).toHaveLength(1);
+    const activity = await f.service.listActivity(f.endpoint.id);
+    expect(activity).toContainEqual(expect.objectContaining({ kind: "repair", status: "started",
+      summary: "Paperclip Review started again by the review sweep",
+      detail: expect.stringContaining(`paperclipai/paperclip#81 at ${head.slice(0, 12)}`) }));
+  });
+
+  it("starts a pull request refused for its base once its base changes with no event", async () => {
+    const f = await fixture({ targetBranches: ["main"] });
+    const head = "d".repeat(40);
+    const opened = pull(82, head, { base: { sha: "a".repeat(40), ref: "feature" } });
+    f.setOpen([opened]);
+    await f.deliver("opened", opened);
+    await expect.poll(async () => (await f.checkActionsOf(head)).map(row => row.payload.reason), { timeout: 10_000 })
+      .toEqual(["branch_excluded"]);
+    const t0 = Date.now();
+    expect(await f.sweep(t0)).toEqual({ started: 0 });
+    expect(await f.reviewsOf(82, head)).toHaveLength(0);
+
+    // Retargeted on GitHub: an `edited` event, which starts no review.
+    f.setOpen([{ ...opened, base: { sha: "a".repeat(40), ref: "main" } }]);
+    expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 1 });
+    await expect.poll(async () => (await f.reviewsOf(82, head)).length, { timeout: 10_000 }).toBe(1);
+    expect((await f.reviewsOf(82, head))[0]!.event).toMatchObject({ baseBranch: "main", headSha: head });
+    expect((await f.checkActionsOf(head)).map(row => row.payload.admitted).sort()).toEqual([false, true]);
+  });
+
+  it("starts an admitted review again once its run ended with no assessment, at most three times, 15 minutes apart", async () => {
+    const f = await fixture();
+    const head = "e".repeat(40);
+    const value = pull(83, head);
+    f.setOpen([value]);
+    await f.deliver("synchronize", value);
+    await expect.poll(async () => (await f.reviewsOf(83, head)).length, { timeout: 10_000 }).toBe(1);
+    const issueId = (await f.reviewsOf(83, head))[0]!.issueId;
+    await f.queuedWake();
+    const t0 = Date.now();
+    // While the admitted review waits for its run, the sweep leaves it alone.
+    expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 0 });
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      await f.endRunsOf(issueId);
+      // Not again within 15 minutes of the last attempt.
+      if (attempt > 1) expect(await f.sweep(t0 + attempt * GRACE_MS - 60_000)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + attempt * GRACE_MS)).toEqual({ started: 1 });
+      await expect.poll(async () => (await f.reviewsOf(83, head)).length, { timeout: 10_000 }).toBe(1 + attempt);
+      expect((await f.reviewsOf(83, head)).every(row => row.issueId === issueId)).toBe(true);
+    }
+    await f.endRunsOf(issueId);
+    expect(await f.sweep(t0 + 10 * GRACE_MS)).toEqual({ started: 0 });
+    expect(await f.reviewsOf(83, head)).toHaveLength(4);
+    expect((await f.sweepLines()).map(row => [row.providerActionId, row.payload.reason]).sort()).toEqual([1, 2, 3]
+      .map(n => [`review-sweep:97531:83:${head}:${n}`, "run_ended"]));
+  });
+
+  it("does nothing for a head that is already assessed", async () => {
+    // A review of PR 418 assessed through the reviewer's own tools.
+    const f = await reviews.toolReplyFixture("github:paperclipai/paperclip:418", true);
+    const head = "b".repeat(40);
+    const github = fakeGitHub(f, async input => {
+      const url = String(input);
+      if (url.includes("/pulls/418/files?")) return Response.json([{ filename: "src/math.ts", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new" }]);
+      if (url.includes("/pulls/418/comments?")) return Response.json([]);
+      return undefined;
+    });
+    github.setOpen([pull(418, head)]);
+    const reviewer = githubChatReviewService(db, f.providerFetch);
+    await reviewer.execute(f.session, "begin_review", { reviewedCommit: head });
+    expect(await reviewer.execute(f.session, "submit_review", { reviewedCommit: head, score: 3, complete: true,
+      summary: "Advisory review", rationale: "Reviewed the file", findings: [],
+      coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] } }, "submit-assessed"))
+      .toMatchObject({ status: "processed" });
+    // The reviewer's run has ended and nothing waits: only the assessment keeps the sweep away.
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.run.id));
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() })
+      .where(eq(agentWakeupRequests.companyId, f.companyId));
+    const { reviewsOf, checkActionsOf, sweepLines, sweep } = helpers(f);
+    const before = { reviews: (await reviewsOf(418, head)).length, checks: (await checkActionsOf(head)).length };
+    expect(before.reviews).toBe(1);
+    const t0 = Date.now();
+    expect(await sweep(t0)).toEqual({ started: 0 });
+    expect(await sweep(t0 + 4 * GRACE_MS)).toEqual({ started: 0 });
+    expect(github.listReads).toHaveLength(2);
+    expect({ reviews: (await reviewsOf(418, head)).length, checks: (await checkActionsOf(head)).length }).toEqual(before);
+    expect(await sweepLines()).toHaveLength(0);
+  });
+
+  it("starts at most ten reviews per endpoint in a window, over two servers sharing the database", async () => {
+    const f = await fixture();
+    // A second server: its own chat service on the same database.
+    const other = h.createService(new FakeChatSdkRuntime(), f.providerFetch).service;
+    const heads = Array.from({ length: 12 }, (_, i) => (i + 10).toString(16).repeat(40).slice(0, 40));
+    f.setOpen(heads.map((head, i) => pull(100 + i, head)));
+    const t0 = Date.now();
+    expect(await f.sweep(t0)).toEqual({ started: 0 });
+    expect(await other.processGitHubReviewSweep(t0)).toEqual({ started: 0 });
+
+    const both = await Promise.all([f.sweep(t0 + GRACE_MS), other.processGitHubReviewSweep(t0 + GRACE_MS)]);
+    expect(both[0].started + both[1].started).toBe(10);
+    await expect.poll(async () => (await Promise.all(heads.map((head, i) => f.reviewsOf(100 + i, head))))
+      .filter(rows => rows.length).length, { timeout: 20_000 }).toBe(10);
+    expect(await f.sweepLines()).toHaveLength(10);
+
+    // The next window starts the other two, and no head gets a second review.
+    const next = await Promise.all([f.sweep(t0 + GRACE_MS + 5 * 60_000), other.processGitHubReviewSweep(t0 + GRACE_MS + 5 * 60_000)]);
+    expect(next[0].started + next[1].started).toBe(2);
+    await expect.poll(async () => (await Promise.all(heads.map((head, i) => f.reviewsOf(100 + i, head))))
+      .map(rows => rows.length), { timeout: 20_000 }).toEqual(heads.map(() => 1));
+    expect(new Set((await f.sweepLines()).map(row => row.providerActionId)).size).toBe(12);
+  }, 120_000);
+
+  it("reaches an eligible pull request behind a thousand refused ones, over bounded ticks", async () => {
+    const f = await fixture();
+    const head = "9".repeat(40);
+    const drafts = Array.from({ length: 1000 }, (_, i) => pull(2000 + i, (i + 1).toString(16).padStart(40, "a"), { draft: true }));
+    // GitHub lists the newest first: the eligible pull request is at position 1,001, on page 11.
+    f.setOpen([...drafts, pull(1999, head)]);
+    // Ticks at 0, 15 and 30 minutes: the second one first sees it, the third starts it.
+    const t0 = Date.now();
+    const started = [];
+    for (let tick = 0; tick < 3; tick++) started.push((await f.sweep(t0 + tick * GRACE_MS)).started);
+    expect(started).toEqual([0, 0, 1]);
+    await expect.poll(async () => (await f.reviewsOf(1999, head)).length, { timeout: 10_000 }).toBe(1);
+    expect((await f.checkActionsOf(head)).map(row => row.payload.admitted)).toEqual([true]);
+    // Each tick read ten pages, and together they read all eleven.
+    expect(f.listReads).toHaveLength(30);
+    expect(new Set(f.listReads).size).toBe(11);
+    expect(await f.sweepLines()).toHaveLength(1);
+  }, 180_000);
+
+  describe("a head the policy refuses", () => {
+    it.each([
+      ["a draft, with draft reviews off", {}, { draft: true }],
+      ["an excluded label", { excludedLabels: ["wip"] }, { labels: [{ name: "wip" }] }],
+    ])("does nothing for %s", async (_name, defaults, overrides) => {
+      const f = await fixture(defaults);
+      const head = "f".repeat(40);
+      f.setOpen([pull(84, head, overrides)]);
+      const deliveries = await f.deliveries();
+      const t0 = Date.now();
+      expect(await f.sweep(t0)).toEqual({ started: 0 });
+      expect(await f.sweep(t0 + 4 * GRACE_MS)).toEqual({ started: 0 });
+      expect(f.listReads).toHaveLength(2);
+      expect(await f.reviewsOf(84, head)).toHaveLength(0);
+      expect(await f.checkActionsOf(head)).toHaveLength(0);
+      expect(await f.sweepLines()).toHaveLength(0);
+      // No skip line either.
+      expect(await f.deliveries()).toBe(deliveries);
+    });
+  });
+});
