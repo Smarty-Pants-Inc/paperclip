@@ -251,13 +251,12 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   // The owner closed the session (for example, handing it over to this waiting run): nothing is left to wait for,
   // although its process is still alive.
   if (warmSessionOwnerClosed(owner)) return null;
-  // Fork: a closing owner stays held (warmSessionOwnerClosing).
-  // A close that started but has not settled is still held past the idle bound; the waiter's own hand-over bound
-  // ends it with native_warm_owner_handover_timeout when the close never settles.
-  const closing = warmSessionOwnerClosing(owner);
+  // A closing owner is still held until its close settles, but the closing
+  // marker never removes the finite idle-plus-margin cutoff: a stale marker
+  // must not strand a waiter forever.
   const releasedAt = (input.finishedAt ?? owner.updatedAt).getTime();
   const closesBy = releasedAt + (input.idleTimeoutMs ?? PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS) + WARM_OWNER_CLOSE_MARGIN_MS;
-  if (!closing && closesBy <= now.getTime()) return null;
+  if (closesBy <= now.getTime()) return null;
   const proof = await proveOwnerGone({
     kind: "local", scope: "native_warm_session", generation: null, host: null,
     processSpace: owner.controllerHostHash, processSpaceUnrecorded: owner.controllerHostHash == null,
@@ -266,7 +265,7 @@ export async function liveWarmSessionOwnerRetryAt(input: {
     touchedAt: owner.updatedAt.toISOString(),
   }, { ...currentProcessProbe(), readOnly: true });
   if (proof.verdict !== "alive") return null;
-  return new Date(closing ? now.getTime() + WARM_OWNER_RECHECK_MS : Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
+  return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
 }
 
 /**
