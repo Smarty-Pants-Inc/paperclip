@@ -19,6 +19,10 @@ export function boardContinuationHold(issue: Issue) {
     || action.cause !== "native_continuation_requires_reconciliation"
     || !["active", "escalated"].includes(action.status) || ["done", "cancelled"].includes(issue.status)) return null;
   const { evidence } = action;
+  // Keep the task's own Retry in its usual place. A returned decision is
+  // not permission to record a new automatic continuation.
+  const returned = Boolean(evidence.priorDisposition);
+  if (returned && (issue.interruption?.canRetry || issue.executionBlocker?.canRetry)) return null;
   if (evidence.executionReconciliation || evidence.workspaceRestoreFailure || evidence.workspaceRestoreRecovery
     || evidence.controllerAuthority || evidence.reason === "controller_process_space_unverified"
     || issue.executionBlocker?.workspaceRepairRequired || issue.interruption?.retryRefusal) return null;
@@ -29,10 +33,10 @@ export function boardContinuationHold(issue: Issue) {
   const run = blocker?.recoveryActionId === action.id && blocker.runId === runId ? blocker : null;
   const agentId = run?.agentId ?? action.returnOwnerAgentId;
   const stoppedChannel = issue.originKind === "chat_channel" && (run?.runStatus === "cancelled" || run?.runStatus === "interrupted");
-  const canContinue = !stoppedChannel && issue.status === "blocked" && !issue.executionRunId && !issue.checkoutRunId
+  const canContinue = !returned && !stoppedChannel && issue.status === "blocked" && !issue.executionRunId && !issue.checkoutRunId
     && !!run?.agentId && run.agentId === issue.assigneeAgentId
     && ["failed", "timed_out", "cancelled", "interrupted"].includes(run.runStatus ?? "");
-  return { action, agentId, runId, stoppedChannel, canContinue };
+  return { action, agentId, runId, stoppedChannel, canContinue, returned };
 }
 
 export function ContinuationHoldNotice({ hold, canResolve, onRecorded, className }: {
@@ -48,6 +52,7 @@ export function ContinuationHoldNotice({ hold, canResolve, onRecorded, className
         <p className="font-medium">This task needs a board decision</p>
         <p>{action.nextAction} {stoppedChannel
           ? "A board member must check the run, then close the task or request the remaining work in the original channel."
+          : hold.returned ? "After checking the run, send a new message on this task to continue."
           : "A board member must check what the agent did before work can continue."}</p>
       </div>
       {canResolve && agentId && runId && (
