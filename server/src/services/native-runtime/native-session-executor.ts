@@ -44,6 +44,8 @@ import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { beforeCapTurn, capStart } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { assertChatRestoreReservation, chatProviderDigest, NativeHarnessBackupRestoreRefusalError,
+  pinChatRestore, requireChatRestore, type ChatRestorePin } from "./failed-chat-restore.fork.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -6727,10 +6729,7 @@ async function assertCleanupActivationCommitted(
   rmSync(path);
 }
 
-/** Read-only admission evidence for an explicit retry of a terminal failed
- * run. Never migrate/archive state, release an owner, or contact a provider.
- * Normal executor admission independently verifies the state again. */
-export function nativeFailedRunRetryStateIsSafe(input: {
+export type NativeFailedRunRetryStateInput = {
   execution: unknown;
   companyId: string;
   issueId: string;
@@ -6744,7 +6743,17 @@ export function nativeFailedRunRetryStateIsSafe(input: {
   processGroupId: number | null;
   recoveryMode: "bootstrap_retry" | "exact_checkpoint_resume";
   allowVerifiedBackup: boolean;
-}): boolean {
+};
+
+type NativeFailedRunRetryState =
+  | { kind: "safe" }
+  | { kind: "denied" }
+  | { kind: "backup"; execution: NativeExecutionInput; root: string };
+
+function evaluateNativeFailedRunRetryState(input: NativeFailedRunRetryStateInput,
+  candidate?: "inspect" | { root: string; ackedSourceSeq: number }): NativeFailedRunRetryState {
+  const denied = { kind: "denied" } as const;
+  const safe = { kind: "safe" } as const;
   try {
     const execution = parseNativeExecutionInput(input.execution);
     if (
@@ -6755,25 +6764,25 @@ export function nativeFailedRunRetryStateIsSafe(input: {
       nativeSessionKey(execution) !== input.nativeSessionId ||
       !input.runnerInstanceId
     )
-      return false;
+      return denied;
     const scope = nativeSessionScopeKey(execution);
     if (
       executingRunnerdSessionScopes.has(scope) ||
       initializingSessionToolAuthorities.has(scope) ||
       warmNativeSessions.has(scope)
     )
-      return false;
+      return denied;
     for (const [id, group] of [
       [input.processPid, false],
       [input.processGroupId, true],
     ] as const) {
       if (id === null) continue;
-      if (!Number.isSafeInteger(id) || id <= 0) return false;
+      if (!Number.isSafeInteger(id) || id <= 0) return denied;
       try {
         process.kill(group ? -id : id, 0);
-        return false;
+        return denied;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false;
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return denied;
       }
     }
     const root = scopedRunnerdStateRoot(execution);
@@ -6787,11 +6796,11 @@ export function nativeFailedRunRetryStateIsSafe(input: {
           throwIfNoEntry: false,
         })
       )
-        return false;
+        return denied;
       // A missing root after quarantine is not proof of a clean bootstrap.
       const quarantine = resolve(runnerdStateBase(), "quarantine");
       if (lstatSync(quarantine, { throwIfNoEntry: false })) {
-        if (!isSafeNativeStateDirectory(quarantine)) return false;
+        if (!isSafeNativeStateDirectory(quarantine)) return denied;
         const directory = opendirSync(quarantine);
         try {
           const prefixes = [
@@ -6806,13 +6815,13 @@ export function nativeFailedRunRetryStateIsSafe(input: {
               count >= 4096 ||
               prefixes.some((prefix) => entry.name.startsWith(prefix))
             )
-              return false;
+              return denied;
           }
         } finally {
           directory.closeSync();
         }
       }
-      return true;
+      return safe;
     }
     const identity = readRunnerdDurableIdentity(root);
     if (
@@ -6820,20 +6829,17 @@ export function nativeFailedRunRetryStateIsSafe(input: {
       !durableIdentityMatchesExecution(identity, execution) ||
       identity.runnerInstanceId !== input.runnerInstanceId
     )
-      return false;
+      return denied;
     let stateRoot = root;
     const direct = runnerdAuthorityLifecycle(root, identity);
     if (direct === "absent" && input.allowVerifiedBackup) {
-      const backup = verifyNativeHarnessBackup({
-        root,
-        execution,
-        runnerInstanceId: input.runnerInstanceId,
-      });
-      if (!backup) return false;
+      if (candidate === "inspect") return { kind: "backup", execution, root };
+      const backup = candidate ?? verifyNativeHarnessBackup({ root, execution, runnerInstanceId: input.runnerInstanceId });
+      if (!backup) return denied;
       stateRoot = backup.root;
-    }
+    } else if (candidate && candidate !== "inspect") return denied;
     if (runnerdAuthorityLifecycle(stateRoot, identity) !== "suspended")
-      return false;
+      return denied;
     const runnerState = record(
       JSON.parse(
         readBoundedNativeFile(
@@ -6850,16 +6856,17 @@ export function nativeFailedRunRetryStateIsSafe(input: {
       runnerState.runnerInstanceId !== identity.runnerInstanceId ||
       runnerState.normalizedSessionId !== identity.normalizedSessionId ||
       runnerState.environmentLeaseId !== identity.environmentLeaseId ||
+      (candidate && candidate !== "inspect" && runnerState.nextSourceSeq !== candidate.ackedSourceSeq + 1) ||
       !Array.isArray(runnerState.outbox) ||
       runnerState.outbox.length !== 0
     )
-      return false;
+      return denied;
     const providerFile = resolve(
       stateRoot,
       "runner",
       runnerProviderStateFilename(execution),
     );
-    if (input.recoveryMode === "bootstrap_retry") return false;
+    if (input.recoveryMode === "bootstrap_retry") return denied;
     const providerState = record(
       JSON.parse(
         readBoundedNativeFile(
@@ -6878,19 +6885,155 @@ export function nativeFailedRunRetryStateIsSafe(input: {
         0 ||
       providerState.activeProviderResultFingerprint != null
     )
-      return false;
+      return denied;
     const providerIdentity = providerSessionIdentityFromDurableProviderState({
       execution,
       providerState,
     });
-    return (
-      !!input.providerSessionId &&
+    return !!input.providerSessionId &&
       providerIdentity.providerSessionId === input.providerSessionId &&
       providerIdentity.providerBackendSessionId ===
         input.providerBackendSessionId
-    );
+      ? safe
+      : denied;
   } catch {
-    return false;
+    return denied;
+  }
+}
+
+/** Read-only admission evidence for an explicit retry of a terminal failed
+ * run. Never migrate/archive state, release an owner, or contact a provider.
+ * Normal executor admission independently verifies the state again. */
+export function nativeFailedRunRetryStateIsSafe(input: NativeFailedRunRetryStateInput): boolean {
+  return evaluateNativeFailedRunRetryState(input).kind === "safe";
+}
+
+export type ChatRestorePlan = {
+  pin: ChatRestorePin; input: NativeFailedRunRetryStateInput; execution: NativeExecutionInput;
+  root: string; leaseIds: string[];
+};
+
+/** Inspect only bounded metadata under the chat authorization locks. A missing
+ * suspended copy is not authority to replace a damaged or unproven slot. */
+export async function planFailedChatRestore(tx: Db, input: NativeFailedRunRetryStateInput,
+  checkpointIdentity: unknown, leaseIds: string[]): Promise<boolean | ChatRestorePlan> {
+  const state = evaluateNativeFailedRunRetryState(input, "inspect");
+  if (state.kind !== "backup") return state.kind === "safe";
+  // Without a durable store keep the original read-only local proof.
+  try {
+    if (!durableNativeHarnessStorage()) return nativeFailedRunRetryStateIsSafe(input);
+  } catch {
+    throw new NativeHarnessBackupRestoreRefusalError("storage_unavailable");
+  }
+  const { execution, root } = state;
+  const identity = record(checkpointIdentity);
+  const ackedSourceSeq = readRunnerdControllerAckedSourceSeq(root);
+  requireChatRestore(input.recoveryMode === "exact_checkpoint_resume" && ackedSourceSeq !== null &&
+    identity.companyId === input.companyId && identity.agentId === input.agentId && identity.issueId === input.issueId &&
+    identity.runId === input.runId && identity.sessionId === input.nativeSessionId);
+  const pin = await pinChatRestore(tx, input, {
+    sourceRunId: input.runId, nativeSessionId: input.nativeSessionId, runnerInstanceId: input.runnerInstanceId,
+    scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"), ackedSourceSeq,
+    providerDigest: chatProviderDigest(input.providerSessionId, input.providerBackendSessionId),
+  });
+  return { input, execution, root, pin, leaseIds };
+}
+
+function chatBackupSlot(root: string) {
+  const parent = harnessBackupRoot(root);
+  const current = join(parent, "current");
+  let slot: "parent" | "previous" | "current" = "parent";
+  try {
+    requireChatRestore(isSafeNativeStateDirectory(root) &&
+      (!lstatSync(parent, { throwIfNoEntry: false }) || isSafeNativeStateDirectory(parent)));
+    slot = "previous";
+    requireChatRestore(!lstatSync(join(parent, slot), { throwIfNoEntry: false }));
+    slot = "current";
+    const existing = lstatSync(current, { throwIfNoEntry: false });
+    requireChatRestore(!existing || existing.isDirectory());
+    return { parent, current, existing };
+  } catch {
+    throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", slot);
+  }
+}
+
+export function assertChatBackupMetadata(plan: ChatRestorePlan, candidate?: string) {
+  const { pin, input } = plan;
+  const root = candidate ?? chatBackupSlot(plan.root).current;
+  try {
+    requireChatRestore(isSafeNativeStateDirectory(root) && readRunnerdControllerAckedSourceSeq(plan.root) === pin.ackedSourceSeq &&
+      evaluateNativeFailedRunRetryState(input, { root, ackedSourceSeq: pin.ackedSourceSeq }).kind === "safe");
+    const manifest = readBoundedNativeFile(join(root, "manifest.json"), NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "manifest_too_large");
+    requireChatRestore(nativeHarnessBackupManifestSha256(manifest) === pin.manifestSha256 &&
+      plan.leaseIds.includes(JSON.parse(manifest.toString("utf8")).sourceProviderLeaseId));
+  } catch {
+    throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", candidate ? "store" : "current");
+  }
+}
+
+/** The queue may have waited since verification. Check all local bytes
+ * again before launch, outside the transaction that reauthorizes the chat. */
+export async function verifyChatRestoreForDispatch(db: Db, execution: NativeExecutionInput, pin: ChatRestorePin) {
+  const root = scopedRunnerdStateRoot(execution);
+  requireChatRestore(createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex") === pin.scopeDigest);
+  try {
+    const { current } = chatBackupSlot(root);
+    const verified = await verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId: pin.runnerInstanceId }, [current]);
+    if (verified && nativeHarnessBackupManifestSha256(readBoundedNativeFile(join(current, "manifest.json"),
+      NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "manifest_too_large")) === pin.manifestSha256) return;
+    throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", "current");
+  } catch (error) {
+    const refusal = error instanceof NativeHarnessBackupRestoreRefusalError ? error
+      : new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", "current");
+    const { companyId, issueId, runId } = execution.binding;
+    const { publication } = await persistActivity(db, { companyId, runId, actorType: "system", actorId: "chat-retry",
+      action: "chat.failed_run_retry_backup_refused", entityType: "issue", entityId: issueId,
+      details: { code: "failed_chat_retry_backup_unavailable", slot: refusal.slot, reason: refusal.reason, nextAction: refusal.message } });
+    publishActivity(publication);
+    throw refusal;
+  }
+}
+
+/** No task or run lock during the download or directory digests. Publish only
+ * the verified directory, never rotate, recover from or remove either slot. */
+export async function stageFailedChatRestore(db: Db, plan: ChatRestorePlan,
+  publish: (commit: (current: ChatRestorePlan) => void) => Promise<void>) {
+  let staging: string | undefined;
+  let reauthorizing = false;
+  try {
+    const { root, execution, pin } = plan;
+    const slot = chatBackupSlot(root);
+    let candidate = slot.current;
+    if (!slot.existing) {
+      const storage = durableNativeHarnessStorage();
+      if (!storage) throw new NativeHarnessBackupRestoreRefusalError("storage_unavailable");
+      staging = mkdtempSync(join(root, ".retry-"));
+      requireChatRestore(await restoreDurableNativeHarnessBackup({ db, storage, companyId: plan.input.companyId,
+        scopeDigest: pin.scopeDigest, backupRoot: staging, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }));
+      candidate = join(staging, "current");
+    }
+    const verified = await verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId: pin.runnerInstanceId }, [candidate]);
+    if (!verified) throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", staging ? "store" : "current");
+    const provider = record(verified.manifest.providerSessionIdentity);
+    requireChatRestore(chatProviderDigest(provider.providerSessionId, provider.providerBackendSessionId) === pin.providerDigest);
+    reauthorizing = true;
+    await publish(current => {
+      const now = chatBackupSlot(root);
+      requireChatRestore(current.root === root &&
+        (slot.existing ? now.existing?.ino === slot.existing.ino && now.existing.dev === slot.existing.dev : !now.existing));
+      assertChatBackupMetadata(current, staging ? candidate : undefined);
+      if (staging) {
+        mkdirSync(now.parent, { recursive: true, mode: 0o700 });
+        renameSync(candidate, now.current);
+      }
+    });
+  } catch (error) {
+    // A revoked chat grant is not a transient storage outage. Never expose
+    // the provider's storage exception as the public reason, though.
+    if (error instanceof NativeHarnessBackupRestoreRefusalError || (reauthorizing && error instanceof HttpError)) throw error;
+    throw new NativeHarnessBackupRestoreRefusalError();
+  } finally {
+    if (staging) await removeNativeHarnessBackup(staging);
   }
 }
 
@@ -17812,6 +17955,7 @@ async function executePaperclipNativeSessionAttempt(
                 // reserved, this is an ordinary turn, even during recovery.
                 if (run?.status === "running" && beforeCapTurn(run) &&
                     await capStart(tx as unknown as Db, run, "check", capPublications) !== "quiet") return null;
+                if (run) await assertChatRestoreReservation(tx as unknown as Db, run);
                 if (run && (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx as unknown as Db, run, "dispatch"))) {
                   if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
