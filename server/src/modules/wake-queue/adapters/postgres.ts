@@ -376,7 +376,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               eq(agentWakeupRequests.companyId, companyId),
               eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
               // A blocked chat peer comment waits for an authorized fresh turn after Unblock.
-              sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'parkedChatPeerComment', '') <> 'true'`,
+              sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,

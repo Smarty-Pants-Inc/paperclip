@@ -109,6 +109,7 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
     !isInteractionResolutionWakePayload(payload) &&
     !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
+    !isParkedBlockedChatPeerCommentPayload(payload) &&
     payload.preDispatchInputOnly !== true &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
 }
@@ -172,12 +173,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const adopted = candidates.filter((wake) => {
       const parkedChatPeer = issue.isConversation && issue.allowParkedBlockedChatPeerComments === true &&
         isParkedBlockedChatPeerCommentPayload(wake.payload);
-      return wake.id !== savedId && (wake.id === executionWaitRequestId ||
+      const required = wake.id === executionWaitRequestId ||
         wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-        wake.id === input.boardRetryReceiptId || parkedChatPeer ||
+        wake.id === input.boardRetryReceiptId;
+      return wake.id !== savedId && (required || parkedChatPeer ||
         (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
     });
-    const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId
       ? { kind: "promote", wakeId: savedId, agentId, payload }
@@ -197,10 +198,22 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         adoptedCommentIds = [...new Set(adoptedCommentIds)].map(id => ids.has(id) ? ordered[index++]! : id);
       }
     }
+    const parkedCommentIds = new Set(adopted
+      .filter(wake => issue.isConversation && issue.allowParkedBlockedChatPeerComments === true &&
+        isParkedBlockedChatPeerCommentPayload(wake.payload))
+      .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
-      commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
+      const undelivered = new Set(await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds));
+      commentIds = commentIds.filter(id => parkedCommentIds.has(id) || undelivered.has(id));
     }
+    // Bind only the receipts whose input this run actually carries.
+    const carriedCommentIds = new Set(commentIds);
+    const adoptedCarried = adopted.filter(wake => {
+      const ids = queuedCommentIdsFromWakePayload(wake.payload);
+      return ids.length === 0 || ids.every(id => carriedCommentIds.has(id));
+    });
+    const adoptedWakeIds = adoptedCarried.map((wake) => wake.id);
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
     // independently validated owed-question attribution after legacy filtering.
     const carried = input.retryQuestionCommentIds ?? [];
@@ -234,7 +247,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       responsibleUserId,
       wakeupRequestId: primary.id,
       retryOfRunId,
-      contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
+      contextSnapshot: adoptedCarried.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
       sessionIdBefore,
       continuationAttempt: input.continuationAttempt,
       ...(input.initialRunnerProfileJson ? { runnerProfileJson: input.initialRunnerProfileJson } : {}),
@@ -248,7 +261,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       wakeId: primary.id,
       runId: run.id,
       failedChatRetryReceiptId: input.failedChatRetryReceiptId,
-      adopted: adopted.length ? {
+      adopted: adoptedCarried.length ? {
         wakeIds: adoptedWakeIds,
         payload: withQueuedCommentIdsInWakePayload(payload, commentIds),
       } : undefined,

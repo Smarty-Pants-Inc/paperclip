@@ -174,6 +174,7 @@ import {
   issueRelations,
   issues,
   nativeRunFinalizations,
+  statusDecisions,
 } from "@paperclipai/db";
 import {
   conflict,
@@ -554,7 +555,7 @@ const deferredStrandedQueuesStatements = preparedStatements<DeferredScopeShape, 
         assignmentWakePayloadSql,
       ),
       sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
-      sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'parkedChatPeerComment', '') <> 'true'`,
+      sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
       shape[1] === "r" ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
       sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs live_issue_run
         WHERE live_issue_run.company_id = ${issues.companyId}
@@ -3361,7 +3362,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
               dependencyResolvedWakePayloadSql, assignmentWakePayloadSql),
               sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
-              sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>'parkedChatPeerComment', '') <> 'true'`,
+              sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
               scope.requestId ? undefined : sql`coalesce((${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`})::timestamptz <= now(), true)`,
               sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs live_issue_run
                 WHERE live_issue_run.company_id = ${issues.companyId}
@@ -6332,10 +6333,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           const blockedByDependencies = !activeExecutionRun && dependencyReadiness &&
             !dependencyReadiness.isDependencyReady && !blockedInteractionWake && !monitorWakeVerified;
+          // A cap continuation that new input withdrew restores the reporting
+          // run's block to hold the task until that input runs. That block is
+          // the cap's own saved decision, not a person's Block: the input that
+          // withdrew the cap owns the continuation and must be admitted.
+          const capRestoredBlock = issue.status === "blocked" && issue.lastStatusDecisionId && issue.blockedTransitionAt
+            ? (await tx.select({ id: statusDecisions.id }).from(statusDecisions).where(and(
+                eq(statusDecisions.companyId, issue.companyId),
+                eq(statusDecisions.id, issue.lastStatusDecisionId),
+                eq(statusDecisions.applicationState, "applied"),
+                eq(statusDecisions.reasonCode, NATIVE_TOOL_CALL_LIMIT_CODE),
+                eq(statusDecisions.appliedAt, issue.blockedTransitionAt),
+              )).limit(1)).length > 0
+            : false;
           // Under the task lock, an agent's ordinary comment cannot undo a
           // Block, take a saved opening or join work queued before the Block.
           // The route authorizes explicit resume separately.
-          const blockedAgentComment = issue.status === "blocked" && opts.requestedByActorType === "agent" &&
+          const blockedAgentComment = issue.status === "blocked" && !capRestoredBlock &&
+            opts.requestedByActorType === "agent" &&
             wakeCommentId && (reason === "issue_commented" || reason === "issue_reopened_via_comment") &&
             payload?.resumeIntent !== true && enrichedContextSnapshot.resumeIntent !== true;
           if (blockedByDependencies || blockedAgentComment) {

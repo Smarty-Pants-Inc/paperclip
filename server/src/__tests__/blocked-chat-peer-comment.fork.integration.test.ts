@@ -6,7 +6,8 @@ import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companyMemberships, companies, heartbeatRuns, issueComments, issues,
+  agents, agentWakeupRequests, authUsers, companyMemberships, companies, heartbeatRuns, heartbeatRunEvents,
+  issueComments, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { primaryAgentRoutes } from "../routes/primary-agent.js";
@@ -18,6 +19,10 @@ import { issueService } from "../services/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
+import { stopQueuedRun } from "../services/person-stop-before-turn.js";
+import { steerCommittedQueuedComment } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
+import { PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY } from "../lib/queued-comment-context.js";
+import { currentControllerBootId } from "../services/controller-process-identity.js";
 import { waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
@@ -98,8 +103,14 @@ describeAttentionEmbeddedPostgres("a blocked chat keeps a peer comment until its
       await worker.resumeDeferredExecutionReceipts({ companyId });
       await worker.drainActiveRunExecutions();
     }
+    async function queueOnly() {
+      const worker = heartbeatService(db);
+      resetProcessRunAdmissionForTests();
+      await worker.resumeQueuedRunsForAgent(companyId, bea.id);
+      closeProcessRunAdmission();
+    }
     return { companyId, userA, userB, ann, bea, senderRun, chat, board: app(boardActor), peer: app(peerActor),
-      wakes, runsFor, chatRuns, dispatchQueued, productSweep };
+      wakes, runsFor, chatRuns, dispatchQueued, productSweep, queueOnly, lifecycle };
   }
 
   it("delivers the exact peer comment and its actor once on the first chat turn after Unblock", async () => {
@@ -237,5 +248,178 @@ describeAttentionEmbeddedPostgres("a blocked chat keeps a peer comment until its
     } finally {
       resetProcessRunAdmissionForTests();
     }
+  }, 60_000);
+
+  async function blockedParkedPeer(f: Awaited<ReturnType<typeof fixture>>) {
+    const path = `/api/issues/${f.chat.id}`;
+    const peerId = `/api/companies/${f.companyId}/primary-agents/${f.userB}/messages`;
+    const body = `Peer note ${randomUUID()}`;
+    await f.board.patch(path).send({ status: "blocked", unblockDescriptor: HOLD }).expect(200);
+    const sent = await f.peer.post(peerId).send({ body, idempotencyKey: `peer-blocked-${randomUUID()}` }).expect(201);
+    return { path, commentId: sent.body.commentId as string, body };
+  }
+
+  it("never starts a blocked chat after a completed chat turn while a parked peer note waits for Unblock", async () => {
+    const f = await fixture();
+    const priorRun = (await h.db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.bea.id, status: "done", responsibleUserId: f.userB,
+      issueId: f.chat.id, finishedAt: new Date(),
+      contextSnapshot: { issueId: f.chat.id, taskKey: f.chat.id, conversationMode: true, wakeReason: "issue_commented" },
+    }).returning())[0]!;
+    const { path, commentId } = await blockedParkedPeer(f);
+    await f.productSweep();
+    await f.dispatchQueued();
+    const before = await f.chatRuns();
+    expect(before.filter(run => run.id !== priorRun.id), JSON.stringify(before.map(run => ({ id: run.id, status: run.status })))).toEqual([]);
+    const parked = (await f.wakes()).find(wake => {
+      const payload = (wake.payload ?? {}) as Record<string, unknown>;
+      return payload.commentId === commentId;
+    });
+    expect(parked).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    await f.board.patch(path).send({ status: "todo" }).expect(200);
+    await waitForReal(async () => {
+      if (!(await f.wakes()).some(wake => wake.reason === "issue_status_changed")) throw new Error("unblock wake missing");
+    }, { timeout: 10_000 });
+    await f.dispatchQueued();
+    await waitForReal(async () => {
+      if ((await f.chatRuns()).filter(run => run.id !== priorRun.id).length === 0) throw new Error("unblocked chat turn missing");
+    }, { timeout: 10_000 });
+    const run = (await f.chatRuns()).filter(run => run.id !== priorRun.id)[0]!;
+    expect(((run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []).filter(id => id === commentId)).toHaveLength(1);
+  }, 60_000);
+
+  it("does not steer a parked peer note into a live turn while Block holds", async () => {
+    const previousSteer = process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+    const previousSplit = process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+    process.env.PAPERCLIP_AGENT_CHAT_STEERING = "true";
+    process.env.PAPERCLIP_CROSS_PROCESS_WORK = "true";
+    try {
+      const f = await fixture();
+      await f.board.patch(`/api/issues/${f.chat.id}`).send({ status: "blocked", unblockDescriptor: HOLD }).expect(200);
+      const liveRun = (await h.db.insert(heartbeatRuns).values({
+        companyId: f.companyId, agentId: f.bea.id, status: "running", responsibleUserId: f.userB,
+        runtimeMode: "native", nativeIssueId: f.chat.id, startedAt: new Date(),
+        runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } },
+        contextSnapshot: { issueId: f.chat.id, taskKey: f.chat.id, conversationMode: true },
+        resultJson: {},
+      }).returning())[0]!;
+      await h.db.update(issues).set({ executionRunId: liveRun.id }).where(eq(issues.id, f.chat.id));
+      await h.db.insert(nativeRunFinalizations).values({
+        runId: liveRun.id, companyId: f.companyId, issueId: f.chat.id, phase: "executing",
+        controllerBootId: currentControllerBootId(), controllerGeneration: 0,
+        leaseExpiresAt: new Date(Date.now() + 600_000),
+      });
+      await h.db.insert(heartbeatRunEvents).values({
+        companyId: f.companyId, runId: liveRun.id, agentId: f.bea.id, seq: 1, eventType: "turn.started",
+        payload: { prpEvent: { turnId: "turn-1" } },
+      });
+      const peerId = `/api/companies/${f.companyId}/primary-agents/${f.userB}/messages`;
+      const sentPeer = await f.peer.post(peerId).send({ body: `Peer note ${randomUUID()}`, idempotencyKey: `peer-blocked-${randomUUID()}` }).expect(201);
+      const commentId = sentPeer.body.commentId as string;
+      await steerCommittedQueuedComment(h.db, { companyId: f.companyId, issueId: f.chat.id, agentId: f.bea.id });
+      const [wake] = await f.wakes();
+      expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      expect((wake!.payload as Record<string, unknown>)?.executionWait).toMatchObject({
+        reason: "issue_blocked", [PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY]: true,
+      });
+      const [run] = await f.runsFor(f.chat.id).then(rows => rows.filter(row => row.id === liveRun.id));
+      expect(run?.resultJson?.automaticSteeringSends).toBeUndefined();
+      const comments = await h.db.select().from(issueComments).where(and(
+        eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.chat.id)));
+      expect(comments.map(comment => comment.id)).toContain(commentId);
+      expect(run?.resultJson?.queuedSteeringAcknowledgements).toBeUndefined();
+    } finally {
+      if (previousSteer === undefined) delete process.env.PAPERCLIP_AGENT_CHAT_STEERING;
+      else process.env.PAPERCLIP_AGENT_CHAT_STEERING = previousSteer;
+      if (previousSplit === undefined) delete process.env.PAPERCLIP_CROSS_PROCESS_WORK;
+      else process.env.PAPERCLIP_CROSS_PROCESS_WORK = previousSplit;
+    }
+  }, 60_000);
+
+  it("Owner Retry carries the parked peer note or leaves the receipt parked, never consumes it silently", async () => {
+    const f = await fixture();
+    const { commentId } = await blockedParkedPeer(f);
+    const priorRun = (await h.db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.bea.id, status: "done", responsibleUserId: f.userB,
+      finishedAt: new Date(), contextSnapshot: { issueId: f.chat.id, taskKey: f.chat.id, conversationMode: true },
+    }).returning())[0]!;
+    await f.board.post(`/api/issues/${f.chat.id}/retry`).send({
+      idempotencyKey: randomUUID(), observedRunId: priorRun.id,
+    }).expect(202);
+    await f.productSweep();
+    await f.dispatchQueued();
+    await f.dispatchQueued();
+    const wakes = await f.wakes();
+    const receipt = wakes.find(wake => {
+      const payload = (wake.payload ?? {}) as Record<string, unknown>;
+      const context = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
+      return payload.commentId === commentId ||
+        (Array.isArray(context.wakeCommentIds) && context.wakeCommentIds.includes(commentId));
+    });
+    expect(receipt).toBeDefined();
+    if (receipt!.status === "coalesced") {
+      expect(receipt!.runId).toBeTruthy();
+      const boundRun = await f.runsFor(f.chat.id).then(rows => rows.find(row => row.id === receipt!.runId));
+      const carried = [
+        ...(((boundRun?.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? [])),
+      ];
+      expect(carried, `bound run context: ${JSON.stringify(boundRun?.contextSnapshot ?? null)}`).toContain(commentId);
+    } else {
+      expect(receipt!.status).toBe("deferred_issue_execution");
+    }
+  }, 60_000);
+
+  it("restores an adopted parked peer receipt when a queued unblocked chat turn is stopped before it starts", async () => {
+    const f = await fixture();
+    const { path, commentId, body } = await blockedParkedPeer(f);
+    await f.board.patch(path).send({ status: "todo" }).expect(200);
+    await waitForReal(async () => {
+      if (!(await f.wakes()).some(wake => wake.reason === "issue_status_changed")) throw new Error("unblock wake missing");
+    }, { timeout: 10_000 });
+    await f.queueOnly();
+    await waitForReal(async () => {
+      if ((await f.chatRuns()).length === 0) throw new Error("queued run missing");
+    }, { timeout: 10_000 });
+    const queuedRun = (await f.chatRuns())[0]!;
+    expect(["queued", "running"]).toContain(queuedRun.status);
+    await stopQueuedRun(h.db, queuedRun, { pressedAt: new Date().toISOString(), userId: f.userB });
+    const receipt = (await f.wakes()).find(wake => {
+      const payload = (wake.payload ?? {}) as Record<string, unknown>;
+      const context = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
+      return wake.requestedByActorType === "agent" && wake.requestedByActorId === f.ann.id &&
+        (payload.commentId === commentId ||
+          (Array.isArray(context.wakeCommentIds) && context.wakeCommentIds.includes(commentId)));
+    });
+    expect(receipt, "parked peer receipt").toBeDefined();
+    expect(receipt).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect((receipt!.payload as Record<string, unknown>)?.executionWait).toMatchObject({
+      reason: "issue_blocked", [PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY]: true,
+    });
+    const comments = await h.db.select().from(issueComments).where(and(
+      eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.chat.id)));
+    expect(comments.find(comment => comment.id === commentId)?.body).toBe(body);
+  }, 60_000);
+
+  it("keeps a parked peer receipt through Pause and Resume does not start it while Block holds", async () => {
+    const f = await fixture();
+    const { commentId } = await blockedParkedPeer(f);
+    const before = (await f.wakes()).find(wake => {
+      const payload = (wake.payload ?? {}) as Record<string, unknown>;
+      return payload.commentId === commentId;
+    })!;
+    await f.lifecycle.pauseAgent(f.bea.id);
+    await heartbeatService(h.db).agentInvocationStopBlocker(
+      [f.bea.id], "Agent lifecycle stop requested", { preservePauseDeferred: true });
+    const paused = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, before.id));
+    expect(paused[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect((paused[0]!.payload as Record<string, unknown>)?.executionWait).toMatchObject({
+      reason: "issue_blocked", [PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY]: true,
+    });
+    await f.lifecycle.resumeAgent(f.bea.id);
+    await f.productSweep();
+    await f.dispatchQueued();
+    const after = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, before.id));
+    expect(after[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect(await f.chatRuns()).toEqual([]);
   }, 60_000);
 });
