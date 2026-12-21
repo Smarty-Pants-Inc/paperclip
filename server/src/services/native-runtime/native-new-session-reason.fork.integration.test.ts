@@ -12,6 +12,7 @@ import { heartbeatService } from "../heartbeat.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { secretService } from "../secrets.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
+import { acceptSteeredIdentity, prepareSteeredIdentity } from "../run-identity.js";
 
 const SCHEMA_VERSION = 1;
 
@@ -129,7 +130,20 @@ child.on('exit', code => process.exit(code ?? 0));
       await executionWorkspaceService(db).selectTaskWorkspace({ companyId, issueId, selection: { kind: "task_directory" },
         actor: { type: "board", source: "local_implicit", isInstanceAdmin: true }, expectedBindingRevision: row!.revision, requestKey: randomUUID() });
     }
-    return { db, companyId, agentId, issueId, owner, nextPerson, drain, runs, wakeFor, line, replaceKey, selectWorkspace };
+    /**
+     * The other person's comment is steered into a run of the task and accepted, with the product's own identity functions. The
+     * run is a finished one here, so it is running again only while the steer is written.
+     */
+    async function steerInto(runId: string, person: string) {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, body: "One more thing.", authorUserId: person }).returning();
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
+      await db.transaction(async tx => {
+        const pending = await prepareSteeredIdentity(tx as never, { companyId, runId, messageId: comment!.id, issueId });
+        await acceptSteeredIdentity(tx as never, pending);
+      });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    }
+    return { db, companyId, agentId, issueId, owner, nextPerson, drain, runs, wakeFor, line, replaceKey, selectWorkspace, steerInto };
   }
 
   /** The Reason rows of the line's Conversation section, as the thread shows them. */
@@ -163,6 +177,25 @@ child.on('exit', code => process.exit(code ?? 0));
     const lines = await t.line(next.id);
     expect(lines).toHaveLength(1);
     expect(reasons(lines)).toEqual(["the AI account's credential changed"]);
+  }, 180_000);
+
+  realProcessIt("the first person's next run after another person's message was steered into the conversation names that as the reason", async () => {
+    const t = await task();
+    // The first person's run saves the conversation (and, as in the first-run tests, reads as that person). Another person steers a
+    // comment into it, and it is accepted.
+    const first = (await t.wakeFor(t.owner)).at(-1)!;
+    expect(first).toMatchObject({ status: "succeeded", responsibleUserId: t.owner });
+    await t.steerInto(first.id, t.nextPerson);
+    // The first person's next run has the saved identity, yet the conversation is not offered to it.
+    const next = (await t.wakeFor(t.owner)).at(-1)!;
+    expect(next).toMatchObject({ status: "succeeded", responsibleUserId: t.owner });
+    expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
+    // The fingerprint matches; only the conversation's own record refuses it.
+    expect((next.resultJson as { configFreshness: { session: Record<string, unknown> } }).configFreshness.session)
+      .toMatchObject({ reset: false, credentialIdentityResetRunId: next.id });
+    const lines = await t.line(next.id);
+    expect(lines).toHaveLength(1);
+    expect(reasons(lines)).toEqual(["the saved conversation also ran for a different person"]);
   }, 180_000);
 
   realProcessIt("a run that starts over because the task's workspace selection changed keeps that reason", async () => {
