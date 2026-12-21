@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { WebSocketServer } from "ws";
 import { agentTaskSessions, agentWakeupRequests, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
@@ -357,17 +357,17 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
         eq(issueComments.authorType, "system"), eq(issueComments.body, action!.nextAction)));
       expect(notices).toHaveLength(1);
-      if (mode === "reset") {
-        // Only a new user request may start a conversation after Reset.
-        const after = await next(t, failed!.id, "comment");
-        expect(after.at(-1)?.status).toBe("succeeded");
-        expect(after[2]!.contextSnapshot?.wakeCommentIds).toEqual([waiting.payload?.commentId]);
-        expect(after[3]!.contextSnapshot?.wakeCommentId).not.toBe(waiting.payload?.commentId);
-        expect(after[3]!.nativeSessionId).toBe(after[2]!.nativeSessionId);
-        expect(after[2]!.nativeSessionId).not.toBe(t.first.nativeSessionId);
-        expect(await t.opens()).toEqual(["thread/start:-", "thread/start:-", t.resume]);
-        expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\nturn\n");
-      }
+      // The owner's new message after the notice continues each waiting message
+      // once in order, on a new thread, not the unverified one.
+      const after = (await next(t, failed!.id, "comment")).slice(2);
+      const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.issueId, issueId),
+        eq(issueComments.authorUserId, t.owner))).orderBy(asc(issueComments.createdAt));
+      expect(comments.length).toBe(carrier === "newer send" ? 3 : 2);
+      expect(after.map(row => row.contextSnapshot?.wakeCommentId)).toEqual(comments.map(row => row.id));
+      expect(after.every(row => row.status === "succeeded" && row.nativeSessionId === after[0]!.nativeSessionId)).toBe(true);
+      expect.soft(after[0]!.nativeSessionId).not.toBe(t.first.nativeSessionId);
+      expect(await t.opens()).toEqual(["thread/start:-", "thread/start:-", ...comments.slice(1).map(() => t.resume)]);
+      expect(await readFile(t.turns, "utf8")).toBe("turn\n".repeat(comments.length + 1));
     }
   }, 60_000);
 
