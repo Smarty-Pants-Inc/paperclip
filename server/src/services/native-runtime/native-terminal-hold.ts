@@ -19,7 +19,10 @@ export const UNVERIFIED_PROVIDER_FAILURE = "provider_failure_meaning_unverified"
  * any other driver's crash is the board's (native-session-executor.ts).
  */
 export const NATIVE_PROVIDER_CRASH_HOLD_CAUSE = "native_provider_process_crashed";
-export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE];
+/** A terminal failure whose failure transaction also records the system's save of that run's files. */
+export const NATIVE_SAVED_WORK_HOLD_CAUSES = ["native_provider_terminal_failed", "native_session_retry_exhausted"] as const;
+export const NATIVE_HANDOFF_CAUSES = [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
+  ...NATIVE_SAVED_WORK_HOLD_CAUSES];
 
 /** Only the system wake needs the old task decision. A person's own message or Retry
  * may carry the same session requirement, but has its own admission authority. */
@@ -150,15 +153,40 @@ export function isAmbiguousNativeInterruption(cause: string, recoveryMode: unkno
 export const NATIVE_TERMINAL_HOLD_HANDOFF_MS = HELD_RECOVERY_BOUND_MS;
 
 /**
+ * The system's own save of the same run is still able to act (or has completed and the fresh continuation can act).
+ * An exhausted save has handed back to the board and no longer covers this terminal hold.
+ */
+function savedWorkspaceStillSystems() {
+  return sql<boolean>`exists (
+    select 1 from issue_recovery_actions saved
+    where saved.company_id = ${issueRecoveryActions.companyId}
+      and saved.source_issue_id = ${issueRecoveryActions.sourceIssueId}
+      and saved.kind = 'active_run_watchdog'
+      and saved.fingerprint = 'native-workspace:' || (${issueRecoveryActions.evidence}->>'runId')
+      and saved.status = 'resolved'
+      and saved.owner_type = 'system'
+      and saved.evidence ? 'systemRecovery'
+      and saved.evidence #>> '{systemRecovery,schema}' = 'paperclip.system-recovery.v1'
+      and saved.evidence #>> '{systemRecovery,sourceRunId}' = ${issueRecoveryActions.evidence}->>'runId'
+      and saved.evidence #>> '{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence', 'complete')
+  )`;
+}
+
+/**
  * An open native terminal hold the system still owns and the disposition pass acts on. A hold that workspace
- * recovery adopted (`systemRecovery` evidence) is left to that recovery and its own board handoff.
+ * recovery adopted (`systemRecovery` evidence) is left to that recovery and its own board handoff. A terminal
+ * hold written beside the system's save of the same run stays the system's only while that save or its fresh
+ * continuation can still act; an exhausted save or a refused continuation hands it to the board once.
  */
 export function systemHeldNativeTerminalHoldCondition() {
   return and(
     eq(issueRecoveryActions.ownerType, "system"),
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
     or(
-      and(eq(issueRecoveryActions.status, "active"), inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES)),
+      and(eq(issueRecoveryActions.status, "active"),
+        inArray(issueRecoveryActions.cause, [NATIVE_TERMINAL_HOLD_CAUSE, UNVERIFIED_PROVIDER_FAILURE, NATIVE_PROVIDER_CRASH_HOLD_CAUSE])),
+      and(eq(issueRecoveryActions.status, "active"), inArray(issueRecoveryActions.cause, [...NATIVE_SAVED_WORK_HOLD_CAUSES]),
+        savedWorkspaceStillSystems()),
       // A third attempt can escalate the same interruption after two retryable bootstrap failures.
       and(
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
