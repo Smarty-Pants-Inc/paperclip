@@ -199,11 +199,20 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect(await blockerCards()).toHaveLength(0);
     const boardBlock = { owner: "board", action: "Wait for approval." };
     if (scenario === "reblocked") await patch({ status: "blocked", unblockDescriptor: boardBlock });
+    let approvalId: string | undefined;
     async function linkApproval() {
       const [approval] = await h.db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
         requestedByAgentId: agentId, payload: { title: "Proceed?" } }).returning();
       await issueApprovalService(h.db).link(issueId, approval!.id, { userId });
+      approvalId = approval!.id;
     }
+    const verifyBoardBlock = async () => {
+      expect.soft(await readTask()).toMatchObject({ status: "blocked", unblockDescriptor: boardBlock });
+      const sweep = await heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });
+      await heartbeat.drainActiveRunExecutions();
+      expect.soft(sweep.healed).toBe(0);
+      expect(await readTask()).toMatchObject({ status: "blocked", unblockDescriptor: boardBlock });
+    };
     const paced = scenario === "paced" || scenario === "reblocked while paced" || scenario === "approval while paced";
     if (paced) await h.db.insert(heartbeatRuns).values(Array.from({ length: QUEUED_RECOVERY_RUNS_PER_AGENT },
       () => ({ companyId, agentId, issueId: other, status: "queued", contextSnapshot: { issueId: other, wakeReason: "issue_recovery_action_restored" } })));
@@ -270,7 +279,7 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
           eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, holder!.id)));
         await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
         await heartbeat.drainActiveRunExecutions();
-        expect(await readTask()).toMatchObject({ status: "blocked", unblockDescriptor: boardBlock });
+        await verifyBoardBlock();
         return;
       }
     } else expect.soft(dispatch).toMatchObject({ dispatched: 1, deferred: 0 });
@@ -323,8 +332,14 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
         expect(linked).toBe(true);
         expect.soft(delivered).toMatchObject([{ id: runs[0]!.id, status: "cancelled" }]);
         expect(delivered[0]?.stdoutExcerpt ?? "").not.toContain("dependency-ready");
+        if (approvalId) {
+          await request(boardApp()).post(`/api/approvals/${approvalId}/approve`).send({}).expect(200);
+          await worker.drainActiveRunExecutions();
+          const starts = (await successors()).filter(r => r.context?.wakeReason === "approval_approved");
+          expect(starts).toMatchObject([{ status: "succeeded" }]);
+        }
       } else if (scenario === "reblocked after queue") {
-        expect.soft(await readTask()).toMatchObject({ status: "blocked", unblockDescriptor: boardBlock });
+        await verifyBoardBlock();
         expect(delivered).toMatchObject([{ id: runs[0]!.id, startedAt: null }]);
       } else expect(delivered).toMatchObject([{ id: runs[0]!.id, status: "succeeded", stdoutExcerpt: expect.stringContaining("dependency-ready") }]);
     }
