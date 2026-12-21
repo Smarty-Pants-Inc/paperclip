@@ -19,6 +19,7 @@ import { runAgentJourney } from "./agent-flows.js";
 import { retainHireRequestFailure } from "./hire-delegate-flow.js";
 import { runActiveFollowup } from "./active-followup-flow.js";
 import { runClarificationJourney } from "./clarification-flow.js";
+import { runChatModelSwitch } from "./chat-model-switch-flow.js";
 import { runChatContinuity } from "./chat-continuity-flow.js";
 import { runRepositoryContinuation } from "./repository-continuation-flow.js";
 import { runScheduledRoutine } from "./routine-schedule-flow.js";
@@ -183,6 +184,9 @@ export async function launchProductJourneys(args: string[], repositoryRoot: stri
     "../chat-flow.ts",
     "chat-continuity-flow.ts",
     "chat-continuity-evidence.ts",
+    "chat-model-switch-flow.ts",
+    "chat-model-switch-evidence.ts",
+    "chat-model-switch-target.ts",
     "../chat-cases.ts",
     "../continuation-readiness.ts",
     "../continuation-cases.ts",
@@ -257,7 +261,9 @@ export async function launchProductJourneys(args: string[], repositoryRoot: stri
   try {
     try {
       browser = await chromium.launch({ headless: !config.headed, ...(process.env.PAPERCLIP_RUNNER_E2E_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PAPERCLIP_RUNNER_E2E_CHROMIUM_EXECUTABLE } : {}) });
-      context = await browser.newContext();
+      context = await browser.newContext(config.journeys.includes("chat-model-switch")
+        ? { recordVideo: { dir: path.join(outputDir, "private-stories", "chat-model-switch"), size: { width: 1280, height: 720 } } }
+        : {});
       context.setDefaultTimeout(30_000);
       if (controller.signal.aborted) throw new JourneyError("blocked", "campaign_deadline_or_interruption");
       const loaded = config.mode === "managed-self-hosted" ? await import("./local-target.js") : await import(pathToFileURL(path.resolve(config.adapterModule!)).href);
@@ -328,6 +334,8 @@ export async function launchProductJourneys(args: string[], repositoryRoot: stri
                 await mkdir(directory, { recursive: true, mode: 0o700 });
                 await captureProductScreenshot(ready!.page, ready!.api.origin, path.join(directory, file), deadlineAt);
               } });
+            else if (id === "chat-model-switch") await runChatModelSwitch(ready, session!, campaignId, evidence,
+              { deadlineAt, directory: path.join(outputDir, "private-stories", id) });
             else if (id === "chat-continuity") await runChatContinuity(ready, session!, campaignId, evidence,
               { deadlineAt, directory: path.join(outputDir, "private-stories", id) });
             else await runAgentJourney(id, ready, session!, campaignId, evidence, { deadlineAt,

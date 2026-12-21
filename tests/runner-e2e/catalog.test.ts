@@ -132,6 +132,7 @@ describe("runner E2E catalog", () => {
       "task-dependency-resume",
       "ask-question",
       "chat-continuity",
+      "chat-model-switch",
       "question-answer-resume",
       "task-properties",
       "task-document-persistence",

@@ -29,6 +29,7 @@ associate(["product-journeys"], {
   "question-answer-resume": ["questions-and-approvals/questions", "questions-and-approvals/continuation"],
   "followup-while-running": ["steering/queue"],
   "chat-continuity": ["agent-chat/history", "runs-adapters/session"],
+  "chat-model-switch": ["agent-chat/history", "runs-adapters/session"],
   "hire-delegate-reuse": ["agents/hire", "documents-artifacts/documents"],
   "agent-settings-persistence": ["agents/instructions", "tasks/completion"],
   "project-task-context": ["projects/lifecycle", "projects/task-context", "tasks/create"],

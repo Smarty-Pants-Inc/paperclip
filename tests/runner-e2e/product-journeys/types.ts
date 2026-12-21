@@ -11,6 +11,7 @@ export type JourneyId =
   | "task-document-persistence"
   | "ask-question"
   | "chat-continuity"
+  | "chat-model-switch"
   | "cloud-onboarding"
   | "question-answer-resume"
   | "task-search-filter"
