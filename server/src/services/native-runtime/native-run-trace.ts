@@ -261,6 +261,7 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "target",
 ]);
 
+// Fork: upstream copies failureCheck into the span as written. Keep only a closed leading code.
 // Closed set of check codes a run span may carry. A check can arrive from
 // sandbox output or include manifest keys and artifact names after a colon, so
 // only a fixed leading code from this list is kept.
