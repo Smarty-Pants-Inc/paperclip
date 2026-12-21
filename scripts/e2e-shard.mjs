@@ -17,7 +17,7 @@ const DURATIONS_MANIFEST_LABEL = path.relative(REPO_ROOT, DURATIONS_MANIFEST).sp
 // Specs the default local_trusted Playwright project deliberately skips. Keep
 // this in sync with `testIgnore` in tests/e2e/playwright.config.ts — the unit
 // test in scripts/__tests__/e2e-shard.test.mjs fails if the two ever drift.
-export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "primary-agent-listing.fork.spec.ts", "sidebar-follows-mark.fork.spec.ts"];
+export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "primary-agent-listing.fork.spec.ts", "sidebar-follows-mark.fork.spec.ts", "invite-binds-primary.fork.spec.ts"];
 
 // Specs that mutate instance-wide state on the shared throwaway server or
 // assert strict real-time latency / focus restoration sensitive to concurrent
