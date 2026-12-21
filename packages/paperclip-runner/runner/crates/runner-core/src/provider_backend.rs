@@ -3565,7 +3565,16 @@ impl CodexCommandExecutor {
                         // trustworthy success notification to replay. Terminate it
                         // conservatively so the controller cannot wait forever or
                         // mistake an unknown outcome for success.
-                        let restart_continuable = restart_lost_turn_is_continuable(&provider_label);
+                        // Pi reports the exact turn a restored process lost with a typed
+                        // recoverable error. An absent, rejected or different turn is not a
+                        // verified restart loss and receives no continuation.
+                        let restart_continuable = if provider_label == "pi_rpc" {
+                            previous_active_turn_id.is_some()
+                                && provider.restored_restart_lost_turn_id()
+                                    == previous_active_turn_id.as_deref()
+                        } else {
+                            restart_lost_turn_is_continuable(&provider_label)
+                        };
                         let result_ids = self.startup_terminal_result_ids.as_ref();
                         let pending_terminal_result = provider_label == "pi_rpc"
                             && result_ids.is_some_and(|(call_id, op)| {
