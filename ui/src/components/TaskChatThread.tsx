@@ -643,7 +643,12 @@ function steeringSlotForComment(
   if (!Number.isFinite(ms)) return undefined;
   let slot = 0;
   for (const steer of slots) {
-    const boundary = Number.isFinite(steer.atMs) ? steer.atMs! : steer.readMs;
+    // The heard boundary is when the run read the steer (or the cursor point it
+    // saw), not when the steer was sent. Only a steer with no read record keeps
+    // its send time as a fallback.
+    const boundary = Number.isFinite(steer.readMs)
+      ? steer.readMs
+      : Number.isFinite(steer.atMs) ? steer.atMs! : Number.POSITIVE_INFINITY;
     if (Number.isFinite(boundary) && boundary <= ms) slot += 1;
   }
   return slot;
@@ -660,16 +665,35 @@ function withdrawnCarrierWasReused(resultJson: unknown, commentId: string): bool
     (decision.commentAction === "reuse" || decision.chosenSource === "existing_issue_comment");
 }
 
-function withdrawnCarriersNeedAllAnswersClosed(input: {
-  answerCarriersComplete?: boolean;
-  answerCarriers?: readonly RunAnswerCarrier[] | null;
-  resultJson?: unknown;
-}): boolean {
+type WithdrawnCarrierClosure = {
+  /** Close every unpaired final of the run (a failed read or an unknown carrier). */
+  all: boolean;
+  /** Close unpaired finals only in these steering slots (reused withdrawn carriers). */
+  slots: ReadonlySet<number>;
+};
+
+function withdrawnCarrierClosure(
+  input: {
+    answerCarriersComplete?: boolean;
+    answerCarriers?: readonly RunAnswerCarrier[] | null;
+    resultJson?: unknown;
+  },
+  slotForCarrier: (commentId: string) => number | undefined,
+): WithdrawnCarrierClosure {
+  // A failed carrier read proves nothing about any final. Check it before the
+  // carrier list, which is empty when the read fails.
+  if (input.answerCarriersComplete === false) return { all: true, slots: new Set() };
   const withdrawn = (input.answerCarriers ?? []).filter(carrier => carrier.deleted || carrier.masked);
-  if (withdrawn.length === 0) return false;
-  if (input.answerCarriersComplete === false) return true;
-  if (withdrawn.some(carrier => carrier.recorded === false)) return true;
-  return withdrawn.some(carrier => withdrawnCarrierWasReused(input.resultJson, carrier.commentId));
+  if (withdrawn.length === 0) return { all: false, slots: new Set() };
+  if (withdrawn.some(carrier => carrier.recorded === false)) return { all: true, slots: new Set() };
+  const slots = new Set<number>();
+  for (const carrier of withdrawn) {
+    if (!withdrawnCarrierWasReused(input.resultJson, carrier.commentId)) continue;
+    const slot = slotForCarrier(carrier.commentId);
+    if (slot === undefined) return { all: true, slots: new Set() };
+    slots.add(slot);
+  }
+  return { all: false, slots };
 }
 
 /**
@@ -4525,15 +4549,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           meta?.answerCarriers, steeringSlotsByRun.get(source.id)),
         companyPrefix);
       const failClosedAnswers = tombstonedRunIds.has(source.id);
-      const withdrawnCarriers = (meta?.answerCarriers ?? []).filter(carrier => carrier.deleted || carrier.masked);
-      const reusedWithdrawnCarrier = withdrawnCarriers.some(carrier =>
-        withdrawnCarrierWasReused(meta?.resultJson, carrier.commentId));
-      const hasUnpairedFinal = segmentFinals.flat().some(final => !answerMatches.commentByFinal.has(final.key));
-      const failClosedAllAnswers = failClosedAnswers && (
-        meta?.answerCarriersComplete === false ||
-        withdrawnCarriers.some(carrier => carrier.recorded === false) ||
-        (reusedWithdrawnCarrier && hasUnpairedFinal)
-      );
+      const carrierClosure = failClosedAnswers
+        ? withdrawnCarrierClosure(meta ?? {}, commentId => {
+            const createdAt = commentsById.get(commentId)?.createdAt;
+            if (createdAt) return steeringSlotForComment(createdAt, steeringSlotsByRun.get(source.id));
+            const ownedFinalKey = [...answerMatches.recordedCommentByFinal.entries()]
+              .find(([, ownerId]) => ownerId === commentId)?.[0];
+            return ownedFinalKey
+              ? segmentFinals.flat().find(final => final.key === ownedFinalKey)?.steeringSlot
+              : undefined;
+          })
+        : { all: false, slots: new Set<number>() };
+      const failClosedAllAnswers = carrierClosure.all;
+      const closedAnswerSlots = carrierClosure.slots;
       const replyByItem = new Map<string, typeof projectedComments[number]>();
       const sourceReplies = replyCommentsByRun.get(source.id) ?? [];
       for (const comment of sourceReplies) {
@@ -4676,8 +4704,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       };
       const drawnSavedResponseIds = new Set<string>();
       const segmentFinalResponses = projectedSegments.map(({ parsed }, index) => settledSegmentFinalResponse(index, parsed))
-        .map((response) => {
-          if (failClosedAllAnswers && response && !messageItemsById.has(response.id)) return undefined;
+        .map((response, index) => {
+          if ((failClosedAllAnswers || closedAnswerSlots.has(slotOf[index]!)) &&
+              response && !messageItemsById.has(response.id)) return undefined;
           if (response && messageItemsById.has(response.id)) {
             if (drawnSavedResponseIds.has(response.id)) return undefined;
             drawnSavedResponseIds.add(response.id);
@@ -4690,6 +4719,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       const openingMs = openingInputsByRun.get(source.id)?.placementMs || toMs(meta?.createdAt ?? source.createdAt) || segments[0]!.startMs;
       for (const [segmentIndex, projected] of projectedSegments.entries()) {
         const { segment, parsed } = projected;
+        const hiddenNativeFinalIds = segmentFinals[segmentIndex]!.flatMap(final => {
+          const carrier = answerMatches.commentByFinal.get(final.key);
+          if (carrier && deletedAnswerCarrierIds.has(carrier)) return [final.key];
+          if (carrier) return [];
+          return failClosedAllAnswers || closedAnswerSlots.has(slotOf[segmentIndex]!)
+            ? [final.key] : [];
+        });
         const questionSlot = firstOfSlot(segmentIndex) ? steeringSlotsByRun.get(source.id)?.[slotOf[segmentIndex]! - 1] : undefined;
         const finalResponse = segmentFinalResponses[segmentIndex];
         const savedFinalIsStopMarker = Boolean(finalResponse && stopMarkerCommentIds.has(finalResponse.id));
@@ -4795,11 +4831,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           turnId,
           workHistory: segmentWorkHistory,
           finalResponse: finalResponse ?? null,
+          hiddenNativeFinalIds,
           savedFinalIsStopMarker,
           nativeStopMarkerId,
           savedStopMarkerId: slotReplies(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
           // A comment of unknown ownership (deleted, with no recorded source) may carry any final: keep them all hidden.
-          unsavedNativeFinalIds: failClosedAllAnswers || answerMatches.unknownCarrier ? [] :
+          unsavedNativeFinalIds: failClosedAllAnswers || answerMatches.unknownCarrier ||
+            closedAnswerSlots.has(slotOf[segmentIndex]!) ? [] :
             segmentFinals[segmentIndex]!.flatMap(final => answerMatches.commentByFinal.has(final.key) ? [] : [final.key]),
           // A saved reply drawn here leaves the standalone thread (responseIds
           // below), and with it its comment permalink; the turn keeps the
@@ -5482,9 +5520,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     waitSummary: acceptedSemanticResultSummary(tailRunId ? linkedRunMetaById.get(tailRunId)?.resultJson : null),
   }) : undefined;
   const tailMetaForFinal = tailRunId ? linkedRunMetaById.get(tailRunId) : undefined;
-  const tailFailClosedAllFinal = Boolean(tailRunId && tombstonedRunIds.has(tailRunId) &&
-    withdrawnCarriersNeedAllAnswersClosed(tailMetaForFinal ?? {}));
-  const tailFinalResponse = tailFailClosedAllFinal &&
+  const tailCarrierClosure = tailRunId && tombstonedRunIds.has(tailRunId)
+    ? withdrawnCarrierClosure(tailMetaForFinal ?? {}, commentId => {
+        const createdAt = commentsById.get(commentId)?.createdAt;
+        return createdAt
+          ? steeringSlotForComment(createdAt, steeringSlotsByRun.get(tailRunId))
+          : undefined;
+      })
+    : { all: false, slots: new Set<number>() };
+  const tailFailClosedAllFinal = tailCarrierClosure.all;
+  const tailClosedAnswerSlot = tailCarrierClosure.slots.has(tailSlotOf[tailSegmentIndex] ?? 0);
+  const tailFinalResponse = (tailFailClosedAllFinal || tailClosedAnswerSlot) &&
     tailFinalResponseCandidate && !messageItemsById.has(tailFinalResponseCandidate.id)
     ? undefined : tailFinalResponseCandidate;
   // A final channel names the answer, not its end: a final item still streaming
@@ -5505,18 +5551,26 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [tailReplyKey, tailRunId, tailFinalResponse?.text, projectedComments, commentItems]);
   // The settled turn's rule for the live and settling tail: a final that no saved comment of the run
   // carries stays as prose once the run ends.
-  const tailUnsavedNativeFinalIds = useMemo(() => {
-    if (!tailRunId || !paperclipRunnerTail) return undefined;
-    const tailMeta = linkedRunMetaById.get(tailRunId);
-    const tailFailClosedAll = tombstonedRunIds.has(tailRunId) &&
-      withdrawnCarriersNeedAllAnswersClosed(tailMeta ?? {});
-    if (tailFailClosedAll) return [];
+  const tailAnswerClosure = useMemo(() => {
+    if (!tailRunId || !paperclipRunnerTail) return { unsaved: undefined, hidden: undefined };
     const finals = runFinalOccurrences(tailItems, tailEntries);
     const { commentByFinal, unknownCarrier } = matchRunAnswers(finals, runSavedComments(tailRunId, answerCommentsByRun.get(tailRunId) ?? [],
       linkedRunMetaById.get(tailRunId)?.resultJson, nativeReplyKeysByCommentId,
       linkedRunMetaById.get(tailRunId)?.answerCarriers, steeringSlotsByRun.get(tailRunId)), companyPrefix);
-    return unknownCarrier ? [] : finals.flatMap(final => commentByFinal.has(final.key) ? [] : [final.key]);
-  }, [tailRunId, paperclipRunnerTail, tailItems, tailEntries, answerCommentsByRun, linkedRunMetaById, nativeReplyKeysByCommentId, steeringSlotsByRun, companyPrefix, tombstonedRunIds]);
+    const closesAll = tailFailClosedAllFinal || tailClosedAnswerSlot;
+    return {
+      unsaved: closesAll || unknownCarrier ? [] : finals.flatMap(final => commentByFinal.has(final.key) ? [] : [final.key]),
+      hidden: finals.flatMap(final => {
+        const carrier = commentByFinal.get(final.key);
+        if (carrier && deletedAnswerCarrierIds.has(carrier)) return [final.key];
+        if (carrier) return [];
+        return closesAll ? [final.key] : [];
+      }),
+    };
+  }, [tailRunId, paperclipRunnerTail, tailItems, tailEntries, tailFailClosedAllFinal, tailClosedAnswerSlot,
+    answerCommentsByRun, linkedRunMetaById, nativeReplyKeysByCommentId, steeringSlotsByRun, companyPrefix, deletedAnswerCarrierIds]);
+  const tailUnsavedNativeFinalIds = tailAnswerClosure.unsaved;
+  const tailHiddenNativeFinalIds = tailAnswerClosure.hidden;
   // Match the runner turn's replay latch, including its yielded-wait reset.
   const tailFinalRef = useRef<{ runId: string | null; item?: TaskChatMessageItem; isStopMarker?: boolean }>({ runId: null });
   if (tailFinalRef.current.runId !== tailSegmentKey || (
@@ -7159,6 +7213,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                       } : undefined}
                                       items={tailItems}
                                       nativeStopMarkerId={tailIsStopMarker ? tailFinalRef.current.item?.id : undefined}
+                                      hiddenNativeFinalIds={tailHiddenNativeFinalIds}
                                       unsavedNativeFinalIds={tailUnsavedNativeFinalIds}
                                       readReceipt={tailReadReceipt}
                                       startupStage={liveRun?.id === tailRunId && "startupStage" in liveRun ? liveRun.startupStage ?? null : null}

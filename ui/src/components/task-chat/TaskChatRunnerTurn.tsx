@@ -290,6 +290,7 @@ function RunnerTurnContent({
   finalResponse,
   savedFinalIsStopMarker = false,
   nativeStopMarkerId,
+  hiddenNativeFinalIds,
   unsavedNativeFinalIds,
   savedStopMarkerId,
   finalCommentAnchorId,
@@ -339,6 +340,7 @@ function RunnerTurnContent({
   nativeStopMarkerId?: string;
   /** Native finals that no saved comment of the run carries (the thread's answer matcher). */
   unsavedNativeFinalIds?: readonly string[];
+  hiddenNativeFinalIds?: readonly string[];
   savedStopMarkerId?: string;
   /** Saved-comment permalink whose standalone wrapper was removed. */
   finalCommentAnchorId?: string;
@@ -402,6 +404,7 @@ function RunnerTurnContent({
   const placeWorkAt = useTaskChatRunItemPlacement(runId, true);
   const crossesAnswer = useTaskChatAnswerBoundary(runId);
   const { failures: mcpStartupFailures, rest: turnItems } = partitionRunHealthItems(items);
+  const hiddenNativeFinals = new Set(hiddenNativeFinalIds);
   const terminal = isTerminalRunStatus(status);
   const waitingToStart = useRunnerWaitingToStart({ runId, status, execution, preparationLabel, startedAtMs });
   const waitingLabel = runnerWaitingLabel({ runId, status, execution, preparationLabel, startedAtMs }, waitingToStart);
@@ -460,7 +463,8 @@ function RunnerTurnContent({
   const final = finalResponse === undefined ? finalRef.current.item : finalResponse ?? undefined;
   const savedIds = new Set(savedResponses?.map(reply => reply.id));
   const timelineItems = paperclipRunnerTimelineItems(turnItems.filter(item =>
-    item.kind !== "message" || (item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
+    item.kind !== "message" || (!hiddenNativeFinals.has(item.id) &&
+      item.id !== nativeStopMarkerId && !savedIds.has(answerFor(item.id)?.answerId ?? item.id)),
   ).map((item) =>
     item.kind === "message" && item.id !== final?.id ? { ...item, interstitial: true } : item,
   ));
