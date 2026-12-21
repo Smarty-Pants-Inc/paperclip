@@ -20,14 +20,14 @@ import {
   parseNativeExecutionInput,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
+import { nativeSha256 } from "./canonical.js";
+import { readKeptRestart } from "./kept-restart-source.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
-import { readKeptRestart } from "./kept-restart-source.fork.js";
-import { nativeSha256 } from "./canonical.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
