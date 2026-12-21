@@ -109,7 +109,7 @@ import { chatCompletionDeliveryService } from "./services/chat-completion-delive
 import { instrumentationReady, shutdownInstrumentation } from "./instrumentation.js";
 import { controllerInstanceLeaseEnabled, installControllerConnectionFence, registerControllerInstanceDb,
   registerControllerInstanceLeaseWork, stopControllerInstanceLease } from "./services/controller-instance-lease.js";
-import { createInstanceScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
+import { createInstanceScanLease, createRecoverableScanLease, provisionInstanceScanLease } from "./services/instance-scan-lease.js";
 import { registerPeerEndpoint, resolveControllerInternalUrl } from "./services/peer-ipc.js";
 import { registerPeerRunControlHandler } from "./services/heartbeat/run-control.js";
 import { sentryReady, shutdownSentry, captureException } from "./sentry.js";
@@ -1911,6 +1911,8 @@ async function startServerWithDatabaseTeardown(
     let lastTerminalWorkspaceSkipLogAt = 0;
     const terminalWorkspaceWorker = registerTerminalWorkspaceWork(deliveryWork, {
       ...terminalWorkspaces,
+      localFolderWork: config.taskDirectoryRetentionEnabled,
+      scanLease: crossProcessWork ? createRecoverableScanLease(db, "terminal_workspaces") : undefined,
       terminalWorkspaceWorkSettled: (hints, options) => {
         terminalWorkspaces.terminalWorkspaceWorkSettled?.(hints, options);
         gitRestorePointWorker.issuesChanged();
@@ -2103,7 +2105,8 @@ async function startServerWithDatabaseTeardown(
     // Its first pass runs in the background so it never delays readiness.
       void registerOwnershipReconciliationWork(db as any, deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
-      { enabled: async () => !(await heartbeat.resolveSchedulingSuppression()).suppressed }).ready
+      { enabled: async () => !(await heartbeat.resolveSchedulingSuppression()).suppressed,
+        scanLease: crossProcessWork ? createRecoverableScanLease(db, "ownership_report") : undefined }).ready
       .catch(err => logger.warn({ err }, "ownership reconciliation report pass failed"));
       await pass("ActiveRunSilence", () => heartbeat.registerActiveRunSilenceWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);

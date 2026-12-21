@@ -483,6 +483,16 @@ export interface AcpxSessionIdentity {
 
 export type PersistedHarnessProviderIdentity = AcpxSessionIdentity;
 
+/** Process identities observed for a native provider lifetime and retained
+ * in its durable checkpoint so recovery can prove whether the provider still
+ * runs after its Runner is gone. */
+export interface PersistedHarnessProcessIdentity {
+  runnerPid: number;
+  runnerProcessGroupId: number | null;
+  providerPid: number;
+  providerProcessStartedAt: string | null;
+}
+
 export interface PersistedHarnessSession {
   driverKind: string;
   /** Execution-host startup root, revalidated before a cold provider launch. */
@@ -522,6 +532,8 @@ export interface PersistedHarnessSession {
     | "same_session_only"
     | "allow_replacement_after_governed_wait"
     | "allow_replacement_after_resume_failure";
+  /** Provider and Runner process identities observed for this session lifetime. */
+  process?: PersistedHarnessProcessIdentity;
   awaitingProviderTurn?: boolean;
 }
 

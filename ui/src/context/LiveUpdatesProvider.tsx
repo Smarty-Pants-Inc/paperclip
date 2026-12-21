@@ -2625,6 +2625,12 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: ["primary-agent", companyId] });
   }
 
+  if (action?.startsWith("primary_agent.") || action?.startsWith("company_member")) {
+    // An agent's detail says whether its name is fixed (someone's primary agent, listed or not); a change of
+    // someone's primary, or of a member, can change that for any agent, and the event does not name it.
+    queryClient.invalidateQueries({ queryKey: ["agents", "detail"] });
+  }
+
   if (action?.startsWith("resource_membership.") || action?.startsWith("primary_agent.")) {
     const targetUserId = readString(details?.userId);
     if (!targetUserId || targetUserId === currentActor.userId) {

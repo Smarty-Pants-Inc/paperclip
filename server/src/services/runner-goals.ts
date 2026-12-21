@@ -881,8 +881,11 @@ export async function applyRunnerGoalPrpEvent(
       const prior = owners.find((run) => run.id === priorRunId);
       const next = owners.find((run) => run.id === nextRunId);
       const priorGoal = storedGoal(session);
-      // Fork: a blocked or pending task can finish a comment turn without checkout. Advance only the empty session stub.
-      const goalLessCompletion = event.eventType === "turn.completed" && session.goalJson === null &&
+      // Fork: a blocked or pending task can finish a comment turn without checkout. Advance only a session stub with no
+      // goal in progress: an empty one, or one whose goal is complete, which stays on view (as for a running task below).
+      // A turn that ends failed is published with its accepted result too (native-task-session-publication.ts).
+      const goalLessCompletion = (event.eventType === "turn.completed" || event.eventType === "turn.failed")
+        && (session.goalJson === null || priorGoal?.status === "complete") &&
         payload.awaitingProviderTurn !== true && !asRecord(payload.sessionGoals) &&
         (issue?.status === "blocked" || issue?.status === "todo");
       const currentFreshSession = issue?.executionRunId === nextRunId &&
