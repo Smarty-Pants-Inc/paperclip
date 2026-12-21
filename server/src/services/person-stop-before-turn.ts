@@ -347,7 +347,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         const now = new Date();
         const released = acked ? await releaseSteer(tx, { companyId: run.companyId, runId: run.id, queueId: acked.id,
           commentId: comment.id, now }) : null;
-        if (released) {
+        if (released && acked) {
           // A merged receipt holds other messages whose own receipts the channel coalesced into it; the chat's owner admits
           // it with its own message alone. Each of them goes back to its own receipt, or it is never admitted.
           const split = await splitMergedChatReceipt(tx, { companyId: run.companyId, runId: run.id, receipt: acked, now });
