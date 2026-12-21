@@ -10,12 +10,14 @@ import { issueService } from "./issues.js";
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
-import { crashDecisionCurrent, isAmbiguousNativeInterruption, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
-  systemHeldNativeTerminalHoldCondition, systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, isAmbiguousNativeInterruption, isSystemHeldInheritedIngress, isSystemHeldProviderCrash,
+  NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldInheritedIngressCondition, systemHeldNativeTerminalHoldCondition,
+  systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
 
 export function nativeInterruptionHold() {
   return and(
     or(inArray(issueRecoveryActions.cause, [...RESTART_CLASS_FAILURE_CODES]), systemHeldProviderCrashCondition(),
+      systemHeldInheritedIngressCondition(),
       and(eq(issueRecoveryActions.cause, LEGACY_LAUNCH_UNPREPARED_FAILURE.code),
         sql`strpos(coalesce(${heartbeatRuns.error}, ''), ${LEGACY_LAUNCH_UNPREPARED_FAILURE.marker}) > 0`)),
     eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativePhase, "terminal_failure"),
@@ -101,7 +103,8 @@ export async function continueNativeInterruption(tx: Db, input: {
   now: Date;
 }): Promise<boolean> {
   const { action, run, coordinator, now } = input;
-  if ((!isRestartClassFailureCode(action.cause) && !isSystemHeldProviderCrash(action) && !isLegacyLaunchUnpreparedFailure(action.cause, run))
+  if ((!isRestartClassFailureCode(action.cause) && !isSystemHeldProviderCrash(action) && !isSystemHeldInheritedIngress(action)
+    && !isLegacyLaunchUnpreparedFailure(action.cause, run))
     || run.runtimeMode !== "native" || run.nativePhase !== "terminal_failure"
     || coordinator?.phase !== "terminal_failure" || coordinator.nextAttemptAt || coordinator.leaseOwner || coordinator.resultId)
     return false;
@@ -115,7 +118,8 @@ export async function continueNativeInterruption(tx: Db, input: {
   await recordFreshContinuationCheck(tx, { companyId: action.companyId, actionId: action.id }, fresh, now);
   // A changed task can itself cause a refusal. Only hand off a hold the
   // stopped run still owns, under the disposition pass's task and run locks.
-  if (input.current && action.ownerType === "system" && isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode) &&
+  if (input.current && action.ownerType === "system" && isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode,
+    action.evidence.inheritedCheckpointOnly) &&
       (fresh.kind === "person_owned" || fresh.kind === "dependency_wait" || fresh.kind === "not_applicable")) {
     const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
       .where(and(eq(issueRecoveryActions.id, action.id), systemHeldNativeTerminalHoldCondition())).returning();

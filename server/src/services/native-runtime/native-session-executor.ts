@@ -12246,12 +12246,15 @@ export function nativeSessionRecoveryProjection(input: {
   agentId: string;
   /** Only a first crash with a saved Pi checkpoint can be continued. */
   sessionKeptOnContinuation?: boolean;
+  /** A warm run whose checkpoint only rebinds its settled predecessor's session. */
+  inheritedCheckpointOnly?: boolean;
 }) {
   const exhausted = input.phase === "terminal_failure";
   // Only the saved Pi session continues without blocking. An ambiguous interruption
   // still blocks the task while the system recovers its saved work.
   const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true;
-  const terminalOwner = systemContinues || isAmbiguousNativeInterruption(input.failureCode, input.recoveryMode)
+  const terminalOwner = systemContinues || isAmbiguousNativeInterruption(input.failureCode, input.recoveryMode,
+    input.inheritedCheckpointOnly)
     ? "system" as const : "board" as const;
   return {
     exhausted,
@@ -12922,6 +12925,7 @@ export async function nativeProviderRecoveryEvidence(input: {
   providerSessionEstablished: boolean;
   providerEventsExist: boolean;
   checkpointExists: boolean;
+  inheritedCheckpointOnly?: boolean;
   unclaimedBootstrap?: { fingerprint: string };
 }> {
   const run = await input.db
@@ -13016,21 +13020,27 @@ export async function nativeProviderRecoveryEvidence(input: {
     && !checkpointExists && !providerEventsExist && !!run?.nativeIssueId && !!run.nativeSessionId && !!run.runnerInstanceId
     && await nativeRunnerNeverAuthenticated(input.db, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id },
       { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId }));
-  // A closed runtime API listener means this server stopped serving (a
-  // graceful drain) before the attempt could reach its remote runner. A
-  // follow-up may still carry its settled predecessor's provider session,
+  // A follow-up may still carry its settled predecessor's provider session,
   // rebound at admission with no cursor, turn, result or request of its own.
   // With no runner checkpoint and no provider event for this run, that
-  // carried session is not this run's provider work: retry its startup on the
-  // same run instead of holding the task for a manual Retry.
-  const carriedAdmissionCheckpointOnly = checkpointExists && !providerEventsExist
-    && input.sourceFailureCode === "local_runtime_api_listener_unavailable"
+  // carried session is not this run's provider work.
+  const carriedCheckpointShape = checkpointExists && !providerEventsExist
     && controllerCheckpointAbsent && !!run
     && checkpointRecord.cursor == null && checkpointRecord.activeTurnId == null
     && checkpointRecord.semanticResult == null && checkpointRecord.terminal == null
     && (!Array.isArray(checkpointRecord.terminalTurns) || checkpointRecord.terminalTurns.length === 0)
     && (checkpointRecord.pendingRuntimeRequests == null || (Array.isArray(checkpointRecord.pendingRuntimeRequests)
-      && checkpointRecord.pendingRuntimeRequests.length === 0))
+      && checkpointRecord.pendingRuntimeRequests.length === 0));
+  // A closed runtime API listener means this server stopped serving (a
+  // graceful drain) before the attempt could reach its remote runner: retry
+  // its startup on the same run instead of holding the task for a manual Retry.
+  const carriedAdmissionCheckpointOnly = carriedCheckpointShape
+    && input.sourceFailureCode === "local_runtime_api_listener_unavailable"
+    && await carriesSettledPredecessorSession(input.db, run, checkpointRecord.providerSessionId);
+  // The same inherited checkpoint after an ingress startup failure before
+  // provider work keeps its hold with the system, as an ambiguous interruption.
+  const inheritedCheckpointOnly = carriedCheckpointShape
+    && input.sourceFailureCode === "runner_ingress_startup_failed"
     && await carriesSettledPredecessorSession(input.db, run, checkpointRecord.providerSessionId);
   if (carriedAdmissionCheckpointOnly) {
     return {
@@ -13056,6 +13066,7 @@ export async function nativeProviderRecoveryEvidence(input: {
       providerSessionEstablished || providerEventsExist,
     providerEventsExist,
     checkpointExists,
+    ...(inheritedCheckpointOnly ? { inheritedCheckpointOnly: true } : {}),
     ...(unclaimedBootstrap ? { unclaimedBootstrap: { fingerprint: unclaimedBootstrap.fingerprint } } : {}),
   };
 }
@@ -19054,6 +19065,7 @@ async function executePaperclipNativeSessionAttempt(
         const nextAttemptAt = capExit ? null : plannedRetryAt;
         const recoveryProjection = nativeSessionRecoveryProjection({
           phase, failureCode, recoveryMode: recoveryEvidence.recoveryMode,
+          inheritedCheckpointOnly: recoveryEvidence.inheritedCheckpointOnly,
           agentId: input.execution.binding.agentId, sessionKeptOnContinuation: crashSession !== null,
         });
         const { exhausted } = recoveryProjection;
@@ -19177,6 +19189,7 @@ async function executePaperclipNativeSessionAttempt(
                 recoveryEvidence.providerSessionEstablished,
               providerEventsExist: recoveryEvidence.providerEventsExist,
               checkpointExists: recoveryEvidence.checkpointExists,
+              ...(recoveryEvidence.inheritedCheckpointOnly ? { inheritedCheckpointOnly: true } : {}),
               // Restart recovery relaunches a remote runner for this retry only
               // with this proof that the failed runner is gone.
               ...(recoveryEvidence.recoveryMode === "bootstrap_retry" && nativeRunnerExitConfirmed(error)
@@ -19433,6 +19446,7 @@ async function executePaperclipNativeSessionAttempt(
             recoveryMode: recoveryEvidence.recoveryMode,
             providerSessionEstablished:
               recoveryEvidence.providerSessionEstablished,
+            ...(recoveryEvidence.inheritedCheckpointOnly ? { inheritedCheckpointOnly: true } : {}),
             ...(providerCooldownAt ? { providerCooldownAt: providerCooldownAt.toISOString() } : {}),
             ...(providerLimit?.plan.resetAt ? { providerLimitResetAt: providerLimit.plan.resetAt.toISOString() } : {}),
             ...(providerLimit ? { providerLimitAutomatic: providerLimit.plan.automatic,
