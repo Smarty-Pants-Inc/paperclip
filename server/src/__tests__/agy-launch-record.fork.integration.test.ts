@@ -64,6 +64,19 @@ async function runState(run: AgyOperatorRun, events: unknown) {
     launchArtifacts: run.launchArtifacts.map(line => line.split(run.home).join("~")) })}`;
 }
 
+/**
+ * Where any of these appears, by name only, never the text itself: the account home (outside the harness's own
+ * temporary directory, which a hosted machine keeps inside the home), the name of the account's credential file and
+ * the secret planted in it.
+ */
+function accountSecretsIn(run: AgyOperatorRun, texts: Record<string, string>) {
+  return Object.entries(texts).flatMap(([where, text]) => [
+    text.split(run.root).join("").includes(run.home) ? `${where}: account home` : null,
+    text.includes(run.credentialFile) ? `${where}: credential file name` : null,
+    text.includes(run.credentialMarker) ? `${where}: credential secret` : null,
+  ].filter((found): found is string => found !== null));
+}
+
 /** The run's events and log over HTTP, both answered and not empty. */
 async function readBack(run: AgyOperatorRun) {
   const events = await run.get(`/api/heartbeat-runs/${run.runId}/events?limit=1000`);
@@ -79,7 +92,7 @@ describe.skipIf(!onDisposableCiMachine)("operator-managed agy launch record, rea
   it("stores exactly one record for the one launch, with the fixed label, the update switch and the binary digest", async () => {
     const run = await startAgyOperatorRun();
     try {
-      const { events } = await readBack(run);
+      const { events, log } = await readBack(run);
       // The stand-in's own launch first, so a failure says whether agy started at all or its record was lost.
       const state = await runState(run, events.body);
       const launches = await acpLaunches(run);
@@ -95,6 +108,7 @@ describe.skipIf(!onDisposableCiMachine)("operator-managed agy launch record, rea
       expect(facts.updateSwitch).toEqual({ AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
       expect(facts.binarySha256).toBe(createHash("sha256").update(standInAgy()).digest("hex"));
       expect(records[0]!.message.includes(`${run.home}/`)).toBe(false);
+      expect(accountSecretsIn(run, { record: records[0]!.message, events: events.text, log: log.text, stderr: run.stderr() })).toEqual([]);
     } finally { await run.close(); }
   }, 300_000);
 
@@ -122,6 +136,7 @@ describe.skipIf(!onDisposableCiMachine)("operator-managed agy launch record, rea
         expect(text.includes(marker)).toBe(false);
         expect(text.includes(agyDirectory)).toBe(false);
       }
+      expect(accountSecretsIn(run, { record: records[0]!.message, events: events.text, log: log.text, stderr: run.stderr() })).toEqual([]);
     } finally { await run.close(); }
   }, 300_000);
 });

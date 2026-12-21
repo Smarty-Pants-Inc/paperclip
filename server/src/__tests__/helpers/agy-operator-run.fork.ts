@@ -30,6 +30,9 @@ const runnerPackage = resolve(import.meta.dirname, "../../../../packages/papercl
 export const onDisposableCiMachine = process.platform === "linux" && process.env.GITHUB_ACTIONS === "true"
   && Boolean(process.env.RUNNER_TEMP?.trim());
 
+/** agy's token file when no keyring is available, in ~/.gemini/antigravity-cli. */
+const AGY_CREDENTIAL_FILE = "antigravity-oauth-token";
+
 /** The stand-in's one reply. It reaches the run's events and log, so a search for absent text can be shown to see. */
 export const STAND_IN_AGY_REPLY = "Done. PCCONTROL-agy-stand-in-reply";
 
@@ -78,8 +81,13 @@ export interface AgyOperatorRun {
   errorCode: string | null;
   /** The account home the operator assigned: this machine's own. */
   home: string;
+  /** The harness's own temporary directory (on a hosted machine it is inside the home). */
+  root: string;
   /** The stand-in agy's installed path, in the harness's own temporary directory. */
   agyPath: string;
+  /** The name of the account's agy credential file, and the secret this harness planted in it. */
+  credentialFile: string;
+  credentialMarker: string;
   /** Each launch artifact the Runner checks, as `stat -c '%a %n'` prints it: the Node it was given, then the sidecar. */
   launchArtifacts: string[];
   /** Everything the server stack wrote to stderr, the Runner's and sidecar's output included. */
@@ -166,6 +174,10 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
     await mkdir(join(store, "config"), { recursive: true, mode: 0o700 });
     await writeFile(join(store, "antigravity-cli", "settings.json"), '{"useG1Credits":false}', { mode: 0o600 });
     await writeFile(join(store, "config", "config.json"), '{"userSettings":{"useAiCredits":false}}', { mode: 0o600 });
+    // A signed-in account's token file, where agy keeps its token without a keyring, holding a secret only this
+    // run knows. Nothing the stack stores or prints may carry its name or its contents.
+    const credentialMarker = `PCSECRET${randomBytes(12).toString("hex")}`;
+    await writeFile(join(store, "antigravity-cli", AGY_CREDENTIAL_FILE), JSON.stringify({ refresh_token: credentialMarker }), { mode: 0o600 });
     const bin = join(root, "bin");
     await mkdir(bin, { mode: 0o700 });
     // The stack's own HOME, so that git, Node and the server read nothing under the account's home. The Runner
@@ -201,7 +213,8 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
     const baseUrl = result.baseUrl as string;
     return {
       baseUrl, companyId: result.companyId as string, agentId: result.agentId as string, runId: result.runId as string,
-      status: result.status as string, errorCode: result.errorCode as string | null, home, agyPath, launchArtifacts,
+      status: result.status as string, errorCode: result.errorCode as string | null, home, root, agyPath, launchArtifacts,
+      credentialFile: AGY_CREDENTIAL_FILE, credentialMarker,
       stderr: () => stderr,
       stdout: () => stdout,
       async get(path: string) {
