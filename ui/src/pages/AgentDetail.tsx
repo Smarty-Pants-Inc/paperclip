@@ -42,6 +42,7 @@ import { runCancellationLabel } from "../lib/run-cancellation-label";
 import { stopFailedNativeRun } from "../lib/native-run-stop";
 import { isNativePiAgentConfig, nativePiHireError } from "../lib/native-pi-hire";
 import { ApiError } from "../api/client";
+import { AgentSaveCancelled, saveAgentSettings } from "../lib/agent-configuration/update";
 import { activityApi } from "../api/activity";
 import { accessApi } from "../api/access";
 import { issuesApi } from "../api/issues";
@@ -1936,7 +1937,7 @@ export function ConfigurationTab({
 
   const updateAgent = useMutation({
     mutationFn: ({ target, patch }: { target: AgentDetailRecord; patch: Record<string, unknown> }) =>
-      agentsApi.update(target.id, patch, target.companyId),
+      saveAgentSettings(target.id, patch, target.companyId),
     onMutate: () => {
       setAwaitingRefreshAfterSave(true);
     },
@@ -1954,6 +1955,7 @@ export function ConfigurationTab({
     },
     onError: (err) => {
       setAwaitingRefreshAfterSave(false);
+      if (err instanceof AgentSaveCancelled) return;
       const message =
         err instanceof ApiError
           ? err.message

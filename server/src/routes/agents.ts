@@ -6437,6 +6437,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     }
     const replaceAdapterConfig = patchData.replaceAdapterConfig === true;
     delete patchData.replaceAdapterConfig;
+    const confirmResetConversations = patchData.confirmResetConversations === true;
+    delete patchData.confirmResetConversations;
+    const savedSessionFingerprint = patchData.savedSessionFingerprint as string | undefined;
+    delete patchData.savedSessionFingerprint;
     // The apply-existing flag is not an agent column. The server binds the fixed
     // reference to the owner stored value with no login round trip. Remove it
     // from the patch so it never reaches the update values.
@@ -6766,6 +6770,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         createdByUserId: actor.actorType === "user" ? actor.actorId : null,
         source: "patch",
       },
+      confirmResetConversations,
+      savedSessionFingerprint,
       claudeLogin: {
         ownerUserId: req.actor.type === "agent" ? null : (req.actor.userId ?? null),
         // The apply-existing path runs only for a user actor. The owner comes
