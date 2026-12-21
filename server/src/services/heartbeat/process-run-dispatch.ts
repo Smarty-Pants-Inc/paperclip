@@ -32,6 +32,20 @@ function maxOwnedRunningRuns(): number | null {
   return max;
 }
 
+// Fork: optional start ramp for a fresh controller's owned-run claims,
+// '<start>/<step>/<everySeconds>'; unset keeps the owned cap as the only limit.
+function startRamp(): { start: number; step: number; everyMs: number } | null {
+  const raw = process.env.PAPERCLIP_SERVER_START_RAMP;
+  if (raw === undefined) return null;
+  const match = /^([0-9]+)\/([1-9]\d*)\/([1-9]\d*)$/.exec(raw);
+  const start = match ? Number(match[1]) : NaN, step = match ? Number(match[2]) : NaN, everySeconds = match ? Number(match[3]) : NaN;
+  if (!match || !Number.isSafeInteger(start) || !Number.isSafeInteger(step) || !Number.isSafeInteger(everySeconds)
+      || step > 2_147_483_647 || everySeconds > 2_147_483_647) {
+    throw new Error("PAPERCLIP_SERVER_START_RAMP must be '<start>/<step>/<everySeconds>' with a non-negative integer start and positive integer step and everySeconds, or be left unset");
+  }
+  return { start, step, everyMs: everySeconds * 1_000 };
+}
+
 const dispatchers = new WeakMap<Db, ReturnType<typeof createProcessRunDispatch>>();
 
 export function processRunDispatch(db: Db) {
@@ -46,6 +60,10 @@ export function processRunDispatch(db: Db) {
 
 function createProcessRunDispatch(db: Db) {
   const cap = maxOwnedRunningRuns();
+  // Fork: the start ramp shapes the owned cap; no owned cap means nothing to ramp.
+  const ramp = cap === null ? null : startRamp();
+  // Fork: secondsSinceBoot counts from this controller dispatcher's boot.
+  const bootAt = Date.now();
   const bootId = currentControllerBootId();
   const capacityRefusals = new Set<string>();
   const affinityDeadlines = new Map<string, { at: number; hint: string }>();
@@ -53,18 +71,48 @@ function createProcessRunDispatch(db: Db) {
   let claims: Promise<unknown> = Promise.resolve();
   let settlements = 0;
   let capacityOverflow = false;
+  let rampTimer: ReturnType<typeof setTimeout> | undefined;
 
   function wakeScope(hint: string) {
     publishDatabaseWorkSettled(db, DELIVERY_QUEUES.queuedRunDispatch, hint);
   }
 
-  async function atCapacity(limit: number, controllerBootId = bootId) {
+  function rampStep(now = Date.now()) {
+    return Math.max(0, Math.floor((now - bootAt) / ramp!.everyMs));
+  }
+
+  function rampEffectiveLimit(step = rampStep()) {
+    return Math.min(cap!, ramp!.start + ramp!.step * step);
+  }
+
+  // Fork: while the ramp is below the cap, all owned runs (a member's own
+  // agent's included) count toward the ramp. Once it reaches the cap, the
+  // ordinary cap applies with its member-own exclusion, as before.
+  function rampBinding(now = Date.now()) {
+    return ramp !== null && rampEffectiveLimit(rampStep(now)) < cap!;
+  }
+
+  function armRampWake(now = Date.now()) {
+    if (!rampBinding(now) || capacityRefusals.size === 0 || rampTimer !== undefined) return;
+    const at = bootAt + (rampStep(now) + 1) * ramp!.everyMs;
+    rampTimer = setTimeout(() => {
+      rampTimer = undefined;
+      const scopes = capacityOverflow ? ["*"] : [...capacityRefusals];
+      capacityOverflow = false;
+      capacityRefusals.clear();
+      for (const hint of scopes) wakeScope(hint);
+    }, Math.max(0, at - now));
+    rampTimer.unref?.();
+  }
+
+  async function atCapacity(limit: number, controllerBootId = bootId, includeMemberOwn = false) {
     const [row] = await db.select({ owned: count() }).from(heartbeatRuns)
       .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
         eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId), eq(heartbeatRuns.runtimeMode, "native")))
       // A member's own agent's runs do not count toward the limit (memberOwnAgentSql).
+      // Fork: the start ramp count includes them, and caps with the effective limit.
       .where(and(sql`${heartbeatRuns.status} = 'running'`,
-        sql`not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)}`, or(
+        includeMemberOwn ? undefined : sql`not ${memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId)}`, or(
         and(eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.controllerBootId, controllerBootId)),
         and(eq(heartbeatRuns.runtimeMode, "native"), sql`coalesce(${nativeRunFinalizations.controllerBootId},
           ${heartbeatRuns.controllerProcess}->>'bootId') = ${controllerBootId}`),
@@ -77,16 +125,39 @@ function createProcessRunDispatch(db: Db) {
     capped: cap !== null,
     async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: () => Promise<T>) {
       if (cap === null) return { full: false as const, result: canClaim() ? await attempt() : null };
+      const reserved = (await readReservedRunIds(db, [scope.id])).has(scope.id);
+      // Fork: a member-own-agent run rides the active start ramp too; other
+      // reserved runs still pass, and a member-own run passes the cap once the
+      // ramp has reached it.
+      const memberOwn = reserved && ramp !== null && rampBinding()
+        && (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, scope.id), memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId))).limit(1)).length > 0;
       // A reserved run (reservedRunSql) passes whether or not there is room, so it does not wait behind other claims.
-      if ((await readReservedRunIds(db, [scope.id])).has(scope.id))
+      if (reserved && !memberOwn)
         return { full: false as const, result: canClaim() ? await attempt() : null };
       const next = claims.then(async () => {
         if (!canClaim()) return { full: false as const, result: null };
+        if (memberOwn && !rampBinding()) return { full: false as const, result: await attempt() };
         const generation = settlements;
         const hint = JSON.stringify({ companyId: scope.companyId, agentId: scope.agentId });
-        if (await atCapacity(cap)) {
+        const now = Date.now();
+        const binding = rampBinding(now);
+        const step = binding ? rampStep(now) : null;
+        const full = binding
+          ? await atCapacity(rampEffectiveLimit(step!), bootId, true)
+          : await atCapacity(cap);
+        if (full) {
           if (settlements !== generation) wakeScope(hint);
-          else if (capacityRefusals.size < MAX_PENDING_DISPATCH_SCOPES) capacityRefusals.add(hint);
+          else if (binding) {
+            // Fork: a step that passes while this count is in flight must wake
+            // now, not wait for the next step.
+            if (rampStep() > step!) wakeScope(hint);
+            else {
+              if (capacityRefusals.size < MAX_PENDING_DISPATCH_SCOPES) capacityRefusals.add(hint);
+              else if (!capacityRefusals.has(hint)) capacityOverflow = true;
+              armRampWake();
+            }
+          } else if (capacityRefusals.size < MAX_PENDING_DISPATCH_SCOPES) capacityRefusals.add(hint);
           else if (!capacityRefusals.has(hint)) capacityOverflow = true;
           return { full: true as const, result: null };
         }
