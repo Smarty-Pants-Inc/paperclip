@@ -10,7 +10,7 @@ import { redactCurrentUserValue } from "../../log-redaction.js";
 import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
-import { encodedValueForms, holdsEncodedValue, percentDecodedViews, type EncodedForms } from "./trace-search-encoded-forms.js";
+import { encodedValueForms, hasUnsafeView, holdsEncodedValue, type EncodedForms } from "./trace-search-encoded-forms.js";
 
 type TraceSearch = typeof TraceSearchPackage;
 
@@ -175,8 +175,8 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
  * Only values with an output form of at least MIN_SECRET_OUTPUT_VALUE_LENGTH
  * (8) characters are used, that is, secretOutputForms([value]) is not empty.
  * This is the product's own floor for masking a value in output. A shorter
- * value is not screened company-wide; it is still masked in its own run's hits
- * by redactHitTexts.
+ * value is not screened company-wide, including in encoded or projected fields.
+ * Only its own run's plain text gets the shorter-value mask in redactHitTexts.
  *
  * The values are read once per search call into ONE array, so the product
  * memoizes its forms, and they are not kept. A failed or unreadable read
@@ -190,6 +190,13 @@ async function companyScreenValues(db: Db, companyId: string): Promise<ScreenVal
 /** The company's registered values, and their base64 and percent-encoded forms (withheld for, never masked in place). */
 type ScreenValues = { values: string[]; encoded: EncodedForms };
 
+function unsafeField(field: string | null, screen: ScreenValues | null) {
+  if (typeof field !== "string" || !screen) return false;
+  // Apply the decoding bound even when the registry has no eligible values.
+  return hasUnsafeView(field, view =>
+    redactRegisteredSecretValues(view, screen.values) !== view || holdsEncodedValue(view, screen.encoded));
+}
+
 /**
  * Whether a hit's stored fields hold a value registered in the company. The
  * product's own redaction decides, with its forms, escapes and edge rule. The
@@ -200,15 +207,8 @@ type ScreenValues = { values: string[]; encoded: EncodedForms };
  * across two pieces) would not be found.
  */
 function holdsRegisteredValue(hit: { text: string; role: string | null; ts: string | null }, screen: ScreenValues | null) {
-  if (!screen?.values.length) return false;
-  const { values, encoded } = screen;
   const body = hit.text.startsWith("[seq ") && hit.text.includes("\n") ? hit.text.slice(hit.text.indexOf("\n") + 1) : null;
-  // The product's masking knows a value as it is, trimmed, per line and JSON-escaped; the encoded forms (base64 at any
-  // alignment, percent-encoded) are found by trace-search-encoded-forms.ts. Either withholds the hit.
-  // Each field is also read percent-decoded (form or URL spelling, any case), so a value in a query string is found too.
-  return [hit.text, body, hit.role, hit.ts].some(field => typeof field === "string"
-    && [field, ...percentDecodedViews(field)].some(view =>
-      redactRegisteredSecretValues(view, values) !== view || holdsEncodedValue(view, encoded)));
+  return [hit.text, body, hit.role, hit.ts].some(field => unsafeField(field, screen));
 }
 
 /**
@@ -281,8 +281,12 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         // A hit whose stored text the product's own redaction would change is withheld whole too.
         // So is a hit whose stored fields hold a secret value registered for any run of the company.
         if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered) || !search.hitIsShowable(final)) { withheld++; return; }
-        results.push({ text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
-          role: hit.role, ts: hit.ts, entry_id: hit.key });
+        // Screen the exact returned shape too. The resolved agent name and link
+        // come from the database, not from the stored passage.
+        const result = { text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
+          role: hit.role, ts: hit.ts, entry_id: hit.key };
+        if (Object.values(result).some(field => unsafeField(field, registered))) { withheld++; return; }
+        results.push(result);
       });
     } while (next && results.length < args.limit && pages < MAX_PAGES);
     // Short of the limit, the search covered every candidate only if the index ran out before the budget (or the
