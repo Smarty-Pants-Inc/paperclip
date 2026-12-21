@@ -9107,3 +9107,4 @@ function inlineAgentFileMimeType(filename: string): string | null {
   return router;
 }
 import { listRunIdentityContexts } from "../services/run-identity.js";
+// Fork: raw provider traces are hidden and kept, never deleted; hide releases the capture owner and says "hidden; kept".

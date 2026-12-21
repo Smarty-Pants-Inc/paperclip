@@ -2,6 +2,7 @@ import { uiStyle } from "@/lib/ui-refresh";
 import type { ProviderTraceMetadata } from "@paperclipai/shared";
 import { Bug, CircleOff } from "lucide-react";
 import { cn } from "@/lib/utils";
+// Fork: raw provider traces are hidden and kept, never deleted; hide releases the capture owner and says "hidden; kept".
 
 export function runRequestedProviderTrace(
   contextSnapshot: Record<string, unknown> | null | undefined,

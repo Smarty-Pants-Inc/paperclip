@@ -408,6 +408,7 @@ import {
   COMPANY_IMPORT_TRANSFERS_API_PATH,
   companyImportTransferDeclarationSchema,
 } from "@paperclipai/shared/company-import-transfer";
+// Fork: raw provider traces are hidden and kept, never deleted; hide releases the capture owner and says "hidden; kept".
 
 type JsonSchema = Record<string, unknown>;
 type OpenApiResponse = Record<string, unknown>;

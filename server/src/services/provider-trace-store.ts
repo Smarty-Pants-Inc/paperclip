@@ -15,6 +15,7 @@ import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
 import { loadStorageConfig } from "../storage/config.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { logActivity } from "./activity-log.js";
+// Fork: raw provider traces are hidden and kept, never deleted; hide releases the capture owner and says "hidden; kept".
 
 export const PROVIDER_TRACE_MAX_BYTES = 64 * 1024 * 1024;
 // Seam 0271: raw provider traces are kept (0) unless PAPERCLIP_PROVIDER_TRACE_RETENTION_MS sets an expiry in ms.
