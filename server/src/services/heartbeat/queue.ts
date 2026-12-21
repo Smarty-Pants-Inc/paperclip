@@ -42,7 +42,7 @@ import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
-import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
+import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql, nativeStatusWakeSourceSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
@@ -620,7 +620,7 @@ const nativeStatusWakeCandidatesStatements = preparedStatements<DeferredScopeNoC
       shape[0] === "c" ? eq(agentWakeupRequests.companyId, sql.placeholder("companyId")) : undefined,
       shape[1] === "r" ? eq(agentWakeupRequests.id, sql.placeholder("requestId")) : undefined,
       sql`${agentWakeupRequests.requestedByActorType} = 'system'`,
-      sql`${agentWakeupRequests.requestedByActorId} = 'native-status-committer'`,
+      nativeStatusWakeSourceSql,
       sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
       isNull(agentWakeupRequests.runId),
       nativeStatusWakeNotHeldByCompanyPauseSql,
@@ -7657,7 +7657,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 : undefined,
               input.requestId ? eq(agentWakeupRequests.id, input.requestId) : undefined,
               eq(agentWakeupRequests.requestedByActorType, "system"),
-              eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+              nativeStatusWakeSourceSql,
               sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
               isNull(agentWakeupRequests.runId),
               nativeStatusWakeNotHeldByCompanyPauseSql,

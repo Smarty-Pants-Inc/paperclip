@@ -17817,6 +17817,7 @@ export function issueRoutes(
       }
 
       const stopRequested = updateFields.status === "blocked" || updateFields.status === "cancelled";
+      let stopRelayParentId: string | null = null;
       const patchChannelPublications: ActivityPublication[] = [];
       if (rawChannelPatch === null) {
         updateFields.channelId = null;
@@ -18088,6 +18089,7 @@ export function issueRoutes(
             postCommitActivityPublications.length = patchChannelPublications.length;
             postCommitIssueActions.length = 0;
             transactionalComment = null;
+            stopRelayParentId = null;
             if (agentCommentUpdate && existing.conversationAgentId && existing.conversationAgentId !== actor.agentId) {
               // Acquire the company privacy-tree lock before assertAgentInteraction
               // locks the destination conversation row so concurrent peer PATCH and
@@ -18164,7 +18166,8 @@ export function issueRoutes(
               const { lockStopDependents, relayDependentStops } = await import("../services/recovery/continuation-refusal-relay.js");
               const recipients = await lockStopDependents(tx as unknown as Db, updated);
               const dual = recipients.some(row => row.issueId === updated.parentId);
-              await relayChildStop(tx as unknown as Db, updated, dual ? updated.statusVersion : undefined);
+              const relay = await relayChildStop(tx as unknown as Db, updated, dual ? updated.statusVersion : undefined);
+              if (relay?.parent.assigneeAgentId && !isClosedIssueStatus(relay.parent.status)) stopRelayParentId = relay.parent.id;
               await relayDependentStops(tx as unknown as Db, updated, undefined, recipients);
             }
 
@@ -19274,7 +19277,9 @@ export function issueRoutes(
           });
           await destroyReusableSandboxLeasesForTerminalIssue(issue);
         }
-        if (becameTerminal && issue.parentId) {
+        // A contained cancellation already sent this parent its safe notice.
+        // A second wake would also carry the child's untrusted summary.
+        if (becameTerminal && issue.parentId && issue.parentId !== stopRelayParentId) {
           const parent = await svc.getWakeableParentAfterChildCompletion(
             issue.parentId,
           );

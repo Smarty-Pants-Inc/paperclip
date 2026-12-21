@@ -507,7 +507,7 @@ export async function enqueueWake(input: {
   contextSnapshot?: Record<string, unknown>;
   originRunId?: string;
   originOperation?: "assign" | "comment";
-  requestedByActorId?: string;
+  requestedByActorId?: "issue_stop_relay";
 }) {
   const existing = await input.tx
     .select({ id: agentWakeupRequests.id })
@@ -2874,7 +2874,7 @@ export async function commitNativeStatusDecision(input: {
       });
       // A contained/low-trust child's own native stop is relayed to its parent
       // in this status transaction, exactly like a board route PATCH.
-      await relayChildStop(tx as unknown as Db, updated);
+      await relayChildStop(tx as unknown as Db, { ...updated, executionRunId: input.runId });
     }
 
     if (input.decision.statusAction === "done" && issue.status !== "done") {

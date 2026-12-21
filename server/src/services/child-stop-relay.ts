@@ -1,5 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { agents, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
+import type { IssueChanges } from "@paperclipai/shared";
 import { logActivityAfterCommit } from "./activity-log.js";
 import { issueService } from "./issues.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
@@ -16,25 +17,14 @@ type ChildStopIssue = Pick<
   | "assigneeAgentId"
   | "checkoutRunId"
   | "executionRunId"
->;
+> & { changes?: IssueChanges };
 
 /**
  * Non-standard (contained/low-trust) assignees do not report directly to their
  * parent, so a stop must be relayed by the server. Mirrors the issue route's
  * child->parent reporting predicate.
  */
-export async function directParentReportDisabledForIssue(
-  db: Db,
-  issue: Pick<
-    ChildStopIssue,
-    | "companyId"
-    | "projectId"
-    | "executionPolicy"
-    | "assigneeAgentId"
-    | "checkoutRunId"
-    | "executionRunId"
-  >,
-): Promise<boolean> {
+async function directParentReportDisabledForIssue(db: Db, issue: ChildStopIssue): Promise<boolean> {
   const agent = issue.assigneeAgentId
     ? await db
         .select()
@@ -45,7 +35,10 @@ export async function directParentReportDisabledForIssue(
     : null;
 
   if (agent?.companyId === issue.companyId) {
-    const runId = issue.checkoutRunId ?? issue.executionRunId;
+    // The stop itself clears both locks. Use the locked transition's prior
+    // writer to preserve any run-only restriction for the same assignee.
+    const prior = issue.changes?.checkoutRunId?.from ?? issue.changes?.executionRunId?.from;
+    const runId = issue.checkoutRunId ?? issue.executionRunId ?? (typeof prior === "string" ? prior : null);
     const run = runId
       ? await db
           .select({

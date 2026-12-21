@@ -26,6 +26,20 @@ const NATIVE_REVIEW_REPAIR_KEY_SUFFIX = ":repair";
 export const nativeReviewRepairKey = (interactionId: string) =>
   `${NATIVE_REVIEW_REPAIR_KEY_PREFIX}${interactionId}${NATIVE_REVIEW_REPAIR_KEY_SUFFIX}`;
 
+/** The child relay also writes a native status outbox, but keeps its own
+ * actor. Do not pick up ordinary comment wakes (including old route sends). */
+const relayContext = sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'`;
+export const nativeStatusWakeSourceSql = sql`(${agentWakeupRequests.requestedByActorId} = 'native-status-committer' or (
+  ${agentWakeupRequests.requestedByActorType} = 'system' and ${agentWakeupRequests.requestedByActorId} = 'issue_stop_relay'
+  and ${agentWakeupRequests.source} = 'automation' and ${agentWakeupRequests.triggerDetail} = 'system'
+  and ${agentWakeupRequests.reason} = 'issue_commented'
+  and ${relayContext}->>'source' = 'native_status_decision' and ${relayContext}->>'childStatus' in ('blocked', 'cancelled')
+  and ${relayContext}->>'issueId' = ${agentWakeupRequests.payload}->>'issueId'
+  and ${relayContext}->>'wakeCommentId' = ${agentWakeupRequests.payload}->>'commentId'
+  and ${agentWakeupRequests.idempotencyKey} = 'issue-stop-relay:' || (${relayContext}->>'childIssueId') || ':'
+    || (${relayContext}->>'childStatus') || coalesce(':' || (${relayContext}->>'stopVersion'), '')
+))`;
+
 const nativeReviewInteractionIdSql = sql`${agentWakeupRequests.payload}->>'nativeReviewInteractionId'`;
 export const nativeReviewRepairIntentSql = sql<boolean>`coalesce(
   ${agentWakeupRequests.requestedByActorType} = 'system'
