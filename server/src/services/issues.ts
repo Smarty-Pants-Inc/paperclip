@@ -14134,13 +14134,11 @@ export function issueService(db: Db) {
         if (receiptExisting.status === "blocked" && issueData.status === "blocked" && !blockedByIssueIds?.length) {
           await invalidateDependencyBlock(tx, receiptExisting, { userId: actorUserId, agentId: actorAgentId });
         }
-        // Reasserting Blocked or changing its blockers is a fresh decision even
-        // when the status string stays the same. Invalidate recovery's prior
-        // status receipt without treating comment recency as blocking intent.
+        // Reasserting Blocked or changing its unblock descriptor is a fresh
+        // decision even when the status string stays the same. A blocker-only
+        // edit keeps the status and its recovery hold's status receipt in place.
         if (receiptExisting.status === "blocked" &&
-            (issueData.status === "blocked" ||
-              (issueData.status === undefined &&
-                (blockedByIssueIds !== undefined || issueData.unblockDescriptor !== undefined)))) {
+            (issueData.status === "blocked" || issueData.unblockDescriptor !== undefined)) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
         }
         await notifyStatusCardIssueChange(tx, receiptExisting.companyId);
