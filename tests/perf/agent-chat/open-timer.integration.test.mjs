@@ -1,0 +1,209 @@
+// Black-box CLI test: real Chrome, HTTP/WS and Postgres, no Paperclip install or login.
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const dbRequire = createRequire(new URL("../../../packages/db/package.json", import.meta.url));
+const { default: EmbeddedPostgres } = dbRequire("embedded-postgres");
+const postgres = dbRequire("postgres");
+const { WebSocketServer } = createRequire(new URL("../../../server/package.json", import.meta.url))("ws");
+const cli = fileURLToPath(new URL("./open-timer.mjs", import.meta.url));
+const host = "127.0.0.1";
+const fixture = { company: { id: randomUUID() }, issue: { id: randomUUID() }, agent: { id: randomUUID() } };
+const live = `/api/companies/${fixture.company.id}/events/ws`;
+const plan = `/api/issues/${fixture.issue.id}/documents/plan`;
+const entry = "/assets/index-shared.js";
+const preload = '<link rel="preload" href="/italic.woff2" as="font" crossorigin />\n';
+const html = `<!doctype html><html><head>
+<!-- PAPERCLIP_OPEN_GRAPH_START --><!-- PAPERCLIP_OPEN_GRAPH_END -->
+<!-- PAPERCLIP_RUNTIME_BRANDING_START --><!-- PAPERCLIP_RUNTIME_BRANDING_END -->
+<!-- PAPERCLIP_FAVICON_START --><!-- PAPERCLIP_FAVICON_END -->
+${preload}<script type="module" src="${entry}"></script></head><body></body></html>`;
+
+// Both builds serve this same module. Use the rows the CLI really wrote, not its private clocks.
+const script = `
+const { mode, rows } = await (await fetch('/history')).json();
+fetch('${plan}');
+if (mode === 'errors') { fetch('/unavailable'); fetch('/broken').catch(() => {}); }
+if (mode === 'rejected') new WebSocket('/other');
+const socket = new WebSocket('${live}?view=fixture');
+if (mode === 'closed') await new Promise(resolve => socket.onclose = resolve);
+for (const { body } of mode === 'errors' ? rows.slice(0, 1) : rows) {
+  const row = document.createElement('p'); row.textContent = body; document.body.append(row);
+}
+const wrapper = document.createElement('div');
+const field = document.createElement(mode === 'rich' ? 'div' : 'textarea');
+if (mode === 'rich') { field.contentEditable = 'true'; field.style.minHeight = '32px'; }
+(mode === 'rich' || mode === 'blocked' ? wrapper : field).dataset.testid = 'task-chat-composer-input';
+if (mode === 'inert') wrapper.inert = true;
+if (mode === 'pointer') field.style.pointerEvents = 'none';
+if (mode === 'blur') field.onfocus = () => field.blur();
+if (mode === 'blocked') field.onbeforeinput = e => e.preventDefault();
+wrapper.append(field); document.body.append(wrapper);
+`;
+
+async function listen(server) {
+  server.listen(0, host);
+  await once(server, "listening");
+  return server.address().port;
+}
+
+test("open timer CLI", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "chat-open-test-"));
+  const cleanup = [];
+  t.after(async () => {
+    for (const close of cleanup.reverse()) await close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const link = join(dir, "ui-dist");
+  for (const name of ["base", "head"]) {
+    mkdirSync(join(dir, name));
+    writeFileSync(join(dir, name, "index.html"), name === "base" ? html : html.replace(preload, ""));
+  }
+  writeFileSync(join(dir, "fixture.json"), JSON.stringify(fixture));
+  writeFileSync(join(dir, "empty.jar"), "");
+  const reservation = createServer();
+  const port = await listen(reservation);
+  await new Promise(resolve => reservation.close(resolve));
+  const password = randomUUID();
+  const db = new EmbeddedPostgres({ databaseDir: join(dir, "pg"), port, user: "timer", password,
+    postgresFlags: ["-h", host, "-k", dir], initdbFlags: ["--locale=C", "--encoding=UTF8"], onLog() {} });
+  await db.initialise();
+  await db.start();
+  const url = `postgres://timer:${password}@${host}:${port}/postgres`;
+  const sql = postgres(url, { max: 1 });
+  cleanup.push(async () => { await sql.end(); await db.stop(); });
+  await sql`create table issue_comments (id serial primary key, company_id uuid, issue_id uuid,
+    author_agent_id uuid, author_type text, body text, created_at timestamptz, updated_at timestamptz)`;
+
+  let cases, mode;
+  const server = createServer(async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    if (req.url === "/chat") {
+      const [{ id }] = await sql`select id from issue_comments order by id desc limit 1`;
+      // Row one primes the profiles. Each subsequent insert is one measured open.
+      mode = cases[id - 2] ?? "control";
+      const build = mode === "stale" ? "base" : basename(realpathSync(link));
+      const index = readFileSync(join(dir, build, "index.html"), "utf8");
+      res.setHeader("Content-Type", "text/html");
+      res.end(index.replace("<head>", `<head>\n    <meta property="csp-nonce" nonce="${randomBytes(16).toString("base64")}" />`)
+        .replace("<!-- PAPERCLIP_RUNTIME_BRANDING_END", '<meta name="paperclip-build-commit" content="abcd1234" /><!-- PAPERCLIP_RUNTIME_BRANDING_END')
+        .replace("<!-- PAPERCLIP_OPEN_GRAPH_END", '<meta property="og:url" content="/" /><!-- PAPERCLIP_OPEN_GRAPH_END')
+        .replace("<!-- PAPERCLIP_FAVICON_END", '<link rel="icon" href="/favicon.ico" /><!-- PAPERCLIP_FAVICON_END'));
+    } else if (req.url === entry) {
+      res.setHeader("Content-Type", "text/javascript"); res.end(script);
+    } else if (req.url === "/history") {
+      const rows = await sql`select body from issue_comments order by id desc limit 2`;
+      res.end(JSON.stringify({ mode, rows }));
+    } else if (req.url === "/broken") res.destroy();
+    else res.writeHead(req.url === plan ? 404 : req.url === "/unavailable" ? 503 : 200).end();
+  });
+  const sockets = new WebSocketServer({ noServer: true });
+  server.on("upgrade", (req, socket, head) => {
+    if (mode === "rejected" && req.url.startsWith(live)) {
+      socket.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+    sockets.handleUpgrade(req, socket, head, ws => { if (mode === "closed") ws.close(); });
+  });
+  const origin = `http://${host}:${await listen(server)}`;
+  cleanup.push(() => { for (const ws of sockets.clients) ws.terminate(); sockets.close(); server.close(); });
+
+  const base = `base=${join(dir, "base")}`;
+  async function run(modes, variants = base) {
+    await sql`truncate issue_comments restart identity`;
+    cases = modes;
+    const settings = { ORIGIN: origin, DATABASE_URL: url, CHAT_PATH: "/chat", FIXTURE: join(dir, "fixture.json"),
+      COOKIE_JAR: join(dir, "empty.jar"), UI_DIST_LINK: link, VARIANTS: variants, KINDS: "afterbuild",
+      ROUNDS: modes.length / variants.split(",").length, CHROME: process.env.PAPERCLIP_OPEN_TIMER_CHROME ?? "google-chrome" };
+    const env = { PATH: process.env.PATH, HOME: dir, TMPDIR: dir };
+    for (const [name, value] of Object.entries(settings)) env[`PAPERCLIP_OPEN_TIMER_${name}`] = String(value);
+    const proc = spawn(process.execPath, [cli], { env, timeout: 480_000 });
+    let stdout = "", stderr = "";
+    proc.stdout.on("data", chunk => { stdout += chunk; });
+    proc.stderr.on("data", chunk => { stderr += chunk; });
+    const [code, signal] = await once(proc, "close");
+    assert.equal(signal, null);
+    const lines = text => text.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
+    const samples = lines(stdout), summaries = lines(stderr);
+    const summary = summaries.pop();
+    t.diagnostic(JSON.stringify({ modes, code, summary, pairs: summaries, opens: samples.map((s, i) =>
+      ({ mode: modes[i], variant: s.variant, ready: s.ready, artifactOk: s.artifactOk, valid: s.valid, invalidReasons: s.invalidReasons })) }));
+    return { samples, code, summary, pairs: summaries, stderr };
+  }
+
+  await t.test("a rejected live upgrade and an inert ancestor each invalidate an open", async t => {
+    const modes = ["rejected", "inert", "control", "closed", "pointer", "blur", "blocked", "errors"];
+    const { samples, summary, code, stderr } = await run(modes);
+    assert.equal(samples.length, modes.length, stderr);
+    for (const [i, mode] of modes.entries()) await t.test(mode, () => {
+      const open = samples[i];
+      assert.equal(open.artifactOk, true);
+      assert.ok(open.httpErrors.includes(`${plan}:404`));
+      if (mode === "control") {
+        assert.ok(open.ready > 0 && open.wsOpen != null && open.ready >= open.fresh);
+        assert.equal(open.valid, true);
+        assert.deepEqual(open.invalidReasons, []);
+      } else {
+        assert.equal(open.ready, null);
+        assert.equal(open.valid, false);
+        if (mode === "rejected" || mode === "closed") {
+          assert.equal(open.fresh, null);
+          assert.deepEqual(open.invalidReasons, ["socket"]);
+        } else if (mode === "errors") {
+          assert.deepEqual(open.invalidReasons.toSorted(), ["failedRequest", "httpError", "missingSeen"]);
+        } else assert.deepEqual(open.invalidReasons, ["composer"]);
+      }
+    });
+    assert.equal(code, 1);
+    assert.equal(summary.invalid, 7);
+    assert.deepEqual(summary.invalidByReason, { socket: 2, composer: 4, failedRequest: 1, httpError: 1, missingSeen: 1 });
+  });
+
+  const both = `${base},head=${join(dir, "head")}`;
+  await t.test("identical JS, one preload apart: both valid and paired", async () => {
+    const { code, samples, summary, pairs, stderr } = await run(["control", "rich"], both);
+    assert.equal(code, 0, stderr);
+    assert.equal(samples.length, 2);
+    for (const open of samples) {
+      assert.equal(open.servedEntry, entry);
+      assert.equal(open.artifactOk, true);
+      assert.equal(open.valid, true);
+      assert.ok(open.ready > 0);
+    }
+    assert.notEqual(samples[0].servedHtmlSha256, samples[1].servedHtmlSha256);
+    assert.equal(summary.invalid, 0);
+    assert.equal(pairs[0].pairs, 1);
+    assert.deepEqual(pairs[0].readyDeltaMs, [samples[1].ready - samples[0].ready]);
+  });
+
+  await t.test("the wrong HTML with the right entry excludes only its pair", async () => {
+    const { code, samples, pairs, summary, stderr } = await run(["control", "control", "stale", "control"], both);
+    assert.equal(samples.length, 4, stderr);
+    assert.equal(code, 1);
+    const [baseOpen, headOpen, stale] = samples;
+    assert.equal(stale.variant, "head");
+    assert.equal(stale.artifactOk, false);
+    assert.equal(stale.servedHtmlSha256, baseOpen.servedHtmlSha256);
+    assert.equal(stale.ready, null);
+    assert.deepEqual(stale.invalidReasons, ["wrongArtifact"]);
+    assert.equal(summary.invalid, 1);
+    assert.equal(pairs[0].pairs, 1);
+    assert.deepEqual(pairs[0].readyDeltaMs, [headOpen.ready - baseOpen.ready]);
+  });
+
+  await t.test("indistinguishable documents are refused before measuring", async () => {
+    const { code, samples, stderr } = await run(["control", "control"], `${base},copy=${join(dir, "base")}`);
+    assert.equal(code, 1);
+    assert.match(stderr, /distinct.*index\.html|indistinguishable/);
+    assert.equal(samples.length, 0);
+  });
+});
