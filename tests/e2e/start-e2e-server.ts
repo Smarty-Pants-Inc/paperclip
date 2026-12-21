@@ -23,6 +23,7 @@ import {
   ownTestPostgres,
   type TestPostgresInstance,
 } from "../../packages/db/src/test-postgres-owner.js";
+import { splitRolesEnabled, startSplitRoleServers } from "./start-e2e-split-roles.js";
 
 // Fast throwaway server bootstrap for Playwright E2E shards.
 // Replaces `cli onboard --yes --run` (and avoids building/copying a durable
@@ -463,8 +464,16 @@ try {
 
   process.env.DATABASE_URL = db.connectionString;
 
-  const started = await serverModule.startServer();
-  shutdownServer = started.shutdown;
+  if (splitRolesEnabled()) {
+    shutdownServer = await startSplitRoleServers({
+      repoRoot: REPO_ROOT,
+      webPort: port,
+      connectionString: db.connectionString,
+    });
+  } else {
+    const started = await serverModule.startServer();
+    shutdownServer = started.shutdown;
+  }
 } catch (error) {
   stopUiBuild();
   const cleanupDb = db ?? (await dbPromise?.catch(() => undefined));
