@@ -603,7 +603,7 @@ type Answer = { status: number; body: any };
    */
   type PeerAnswer = { status: number; json: Record<string, unknown> };
   const openAnswer: PeerAnswer = { status: 200, json: { ok: true, state: "open", generation: 0 } };
-  async function fakePeer(answer: (kind: string) => PeerAnswer = () => openAnswer) {
+  async function fakePeer(answer: (kind: string) => PeerAnswer | Promise<PeerAnswer> = () => openAnswer) {
     const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
     const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
     const kid = `made-up-${randomUUID()}`;
@@ -616,10 +616,10 @@ type Answer = { status: number; body: any };
       }
       const chunks: Buffer[] = [];
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
+      req.on("end", async () => {
         let kind = "";
         try { kind = String(JSON.parse(Buffer.concat(chunks).toString("utf8")).kind ?? ""); } catch { kind = ""; }
-        const chosen = answer(kind);
+        const chosen = await answer(kind);
         res.writeHead(chosen.status, { "content-type": "application/json" });
         res.end(JSON.stringify(chosen.json));
       });
@@ -629,14 +629,14 @@ type Answer = { status: number; body: any };
     if (!address || typeof address === "string") throw new Error("No HTTP test address");
     const base = `http://127.0.0.1:${address.port}`;
     const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-    async function send(target: Started, toCompany: string, toUser: string, fromUser: string, envelope: Record<string, unknown>) {
+    async function send(target: Started, toCompany: string, toUser: string, fromUser: string, envelope: Record<string, unknown>, jti = randomUUID()) {
       const body = JSON.stringify(envelope);
       const now = Math.floor(Date.now() / 1000);
       const header = part({ alg: "ES256", typ: "paperclip-primary-agent-link+jwt", kid });
       const claims = part({
         iss: `${base}/oidc/companies/${companyId}/primary-agent-links`, sub: `primary-agent-link-user:${fromUser}`,
         aud: `${target.base}${EXCHANGE}`, to_company: toCompany, to_user: toUser, kind: envelope.kind,
-        body_sha256: createHash("sha256").update(body).digest("hex"), iat: now, nbf: now, exp: now + 60, jti: randomUUID(),
+        body_sha256: createHash("sha256").update(body).digest("hex"), iat: now, nbf: now, exp: now + 60, jti,
       });
       const signature = sign("sha256", Buffer.from(`${header}.${claims}`), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url");
       const res = await fetch(`${target.base}${EXCHANGE}`, {
@@ -845,6 +845,142 @@ type Answer = { status: number; body: any };
       const audit = (await call(one, "GET", `${links(ids.acorn)}/audit?linkId=${linkId}&limit=500`, asSession(ids.admin1))).body.events.length;
       expect({ held: rows[0]?.n, limited: answers.filter((status) => status === 429).length, audit })
         .toEqual({ held: 20, limited: 5, audit: 1 });
+    } finally {
+      await peer.close();
+    }
+  }, 120_000);
+
+  it("Stop gets through after twenty hellos and Restart opens both halves again", async () => {
+    const users = await linkedPerson("North");
+    const local = await halfOf(one, ids.admin1, ids.acorn, users.one);
+    const remote = () => halfOf(two, ids.admin2, ids.bluebird, users.two);
+    const before = await remote();
+    const held = async () => (await two.db.$client.unsafe(
+      "select count(*)::int as n from primary_agent_link_seen_statements where company_id = $1 and link_id = $2",
+      [ids.bluebird, before.id],
+    ))[0]?.n;
+    for (let index = 0; index < 20; index++) {
+      const result = await call(one, "POST", `${links(ids.acorn)}/${local.id}/reissue`, asSession(ids.admin1), {});
+      expect(result.body.state).toBe("open");
+    }
+    expect(await held()).toBe(20);
+    const action = (name: string) => call(one, "POST", `${links(ids.acorn)}/me/${local.id}/${name}`, asSession(users.one), {});
+    expect((await action("stop")).body.links[0].state).toBe("stopped");
+    const seen = await remote();
+    expect(seen).toMatchObject({ state: "stopped", peerRefusal: "stopped", peerGeneration: local.stopGeneration + 21 });
+    expect((await call(two, "GET", `${links(ids.bluebird)}/me`, asSession(users.two))).body.links[0].state).toBe("stopped");
+    expect(await held()).toBeLessThanOrEqual(20);
+    expect((await action("restart")).body.links[0].state).toBe("open");
+    expect((await remote()).state).toBe("open");
+  }, 120_000);
+
+  it("a refused restart counts at its own generation even if the other half was already stopped", async () => {
+    const users = await linkedPerson("South");
+    const local = await halfOf(one, ids.admin1, ids.acorn, users.one);
+    const remote = () => halfOf(two, ids.admin2, ids.bluebird, users.two);
+    expect((await call(one, "POST", `${links(ids.acorn)}/me/${local.id}/stop`, asSession(users.one), {})).status).toBe(200);
+    const first = await remote();
+    expect(first.peerRefusal).toBe("stopped");
+    for (const action of ["stop", "restart"]) {
+      expect((await call(two, "POST", `${links(ids.bluebird)}/me/${first.id}/${action}`, asSession(users.two), {})).status).toBe(200);
+    }
+    const second = await remote();
+    expect(second.peerRefusal).toBe("stopped");
+    expect(second.exchange).toMatchObject({
+      peerRefusals: first.exchange.peerRefusals + 1, lastPeerRefusalGeneration: first.stopGeneration + 2,
+    });
+    expect(second.exchange.lastPeerRefusalAt).toBe(second.peerRefusalAt);
+    expect(second.peerRefusalAt > first.peerRefusalAt).toBe(true);
+  }, 120_000);
+
+  it("a fresh stop at the same peer generation counts once for each local generation", async () => {
+    const peer = await fakePeer();
+    try {
+      const user = randomUUID(), other = randomUUID();
+      await person(one.db, user);
+      await member(one.db, ids.acorn, user);
+      await primary(one.db, ids.acorn, user, agentIds.sharedAcorn);
+      const made = await make(one, ids.admin1, ids.acorn, {
+        userId: user, peer: { server: peer.base, companyId: peer.companyId, userId: other }, checkedAt: checked,
+      });
+      expect(made.status).toBe(201);
+      const stop = () => peer.send(one, ids.acorn, user, other, { kind: "stop", generation: 1 });
+      const read = () => halfOf(one, ids.admin1, ids.acorn, user);
+      expect((await stop()).status).toBe(200);
+      const first = await read();
+      expect((await stop()).status).toBe(200);
+      expect(await read()).toEqual(first);
+      expect((await call(one, "POST", `${links(ids.acorn)}/me/${first.id}/stop`, asSession(user), {})).status).toBe(200);
+      expect((await stop()).status).toBe(200);
+      const second = await read();
+      expect(second.exchange).toMatchObject({
+        peerRefusals: first.exchange.peerRefusals + 1, lastPeerRefusalGeneration: first.stopGeneration + 1,
+      });
+      expect(second.exchange.lastPeerRefusalAt > first.exchange.lastPeerRefusalAt).toBe(true);
+      expect((await stop()).status).toBe(200);
+      expect(await read()).toEqual(second);
+    } finally {
+      await peer.close();
+    }
+  }, 120_000);
+
+  it("a late refusal cannot undo the confirmation of a newer generation", async () => {
+    let release!: () => void;
+    let arrived!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const sent = new Promise<void>((resolve) => { arrived = resolve; });
+    let calls = 0;
+    const peer = await fakePeer(async () => {
+      if (++calls !== 2) return openAnswer;
+      arrived();
+      await pending;
+      return { status: 409, json: { code: "paused" } };
+    });
+    try {
+      const user = randomUUID();
+      await person(one.db, user);
+      await member(one.db, ids.acorn, user);
+      await primary(one.db, ids.acorn, user, agentIds.sharedAcorn);
+      const made = await make(one, ids.admin1, ids.acorn, {
+        userId: user, peer: { server: peer.base, companyId: peer.companyId, userId: randomUUID() }, checkedAt: checked,
+      });
+      expect(made.status).toBe(201);
+      const renew = () => call(one, "POST", `${links(ids.acorn)}/${made.body.link.id}/reissue`, asSession(ids.admin1), {});
+      const earlier = renew();
+      await sent;
+      const current = await renew();
+      expect(current.body.state).toBe("open");
+      release();
+      expect((await earlier).status).toBe(200);
+      expect(await halfOf(one, ids.admin1, ids.acorn, user)).toEqual(current.body);
+    } finally {
+      release();
+      await peer.close();
+    }
+  }, 120_000);
+
+  it("a newer stop supersedes older statements without admitting their replay after re-issue", async () => {
+    const peer = await fakePeer();
+    try {
+      const user = randomUUID(), other = randomUUID();
+      await person(one.db, user);
+      await member(one.db, ids.acorn, user);
+      await primary(one.db, ids.acorn, user, agentIds.sharedAcorn);
+      const made = await make(one, ids.admin1, ids.acorn, {
+        userId: user, peer: { server: peer.base, companyId: peer.companyId, userId: other }, checkedAt: checked,
+      });
+      expect(made.status).toBe(201);
+      const notice = (generation: number, id = randomUUID()) =>
+        peer.send(one, ids.acorn, user, other, { kind: "stop", generation }, id);
+      const initial = randomUUID(), latest = randomUUID();
+      expect((await notice(1, initial)).status).toBe(200);
+      for (let n = 2; n <= 20; n++) expect((await notice(n)).status).toBe(200);
+      expect((await notice(21, latest)).status).toBe(200);
+      expect((await notice(21, latest)).body.code).toBe("statement_replayed");
+      const renewed = await call(one, "POST", `${links(ids.acorn)}/${made.body.link.id}/reissue`, asSession(ids.admin1), {});
+      expect(renewed.status).toBe(200);
+      expect((await notice(1, initial)).body.code).toBe("stale_generation");
+      expect(await halfOf(one, ids.admin1, ids.acorn, user)).toEqual(renewed.body);
     } finally {
       await peer.close();
     }
