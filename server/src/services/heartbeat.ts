@@ -2993,6 +2993,7 @@ export function heartbeatService(
         : false;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
+      const recoveringAdmittedRun = routerHasPersistedInput || !!run.nativeSessionId || !!run.contextSnapshot?.aiSelection;
       const taskEnvironmentId = parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null;
       const applyPlanWakeDecisionToContext = (
         decision: Awaited<ReturnType<typeof resolveAcceptedPlanWakeRoutingDecision>>,
@@ -3603,7 +3604,7 @@ export function heartbeatService(
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
         run, agent,
         task: { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
-        session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec },
+        session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec, recoveringAdmittedRun },
         config: {
           runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides,
           managedAiRuntime, responsibleUserId, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext,
@@ -4418,6 +4419,7 @@ export function heartbeatService(
             persistedNativeExecutionInput,
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
+            piResumeSourceRunId: preparedSession.piResumeSourceRunId,
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,

@@ -513,6 +513,8 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
   sessionParams: Record<string, unknown> | null | undefined;
   lastRunId: string | null | undefined;
   managedAiRuntime: { identity: string; sessionIdentity: string; sharedIdentity?: true };
+  /** Decision for the native checkpoint, not the last attempt that published the row. */
+  piAccount?: import("./heartbeat/pi-session-account.js").PiAccountDecision;
   /** Set when the run resumes a session it named itself (a Resume of an earlier run), not the task session row's. */
   explicitResume?: { runId: string | null } | null;
   /** The run is placed as a portable plug-in task (runsAsPortableTask); unless it is known not to be, no other person continues. */
@@ -528,6 +530,12 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
 }): Promise<{ compatible: boolean; sharedGrantMigration: boolean }> {
   const runtime = input.managedAiRuntime;
   const stored = input.sessionParams?.paperclipAiCredentialIdentity;
+  if (input.piAccount?.kind === "fresh") return { compatible: false, sharedGrantMigration: false };
+  if (input.piAccount?.kind === "carry") {
+    const compatible = runtime.sharedIdentity === true && !!input.responsibleUserId && !input.explicitResume &&
+      input.portableTask === false && input.readsCounted && await writerMayResume(db, input);
+    return { compatible, sharedGrantMigration: false };
+  }
   if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)) {
     return { compatible: await writerMayResume(db, input), sharedGrantMigration: false };
   }

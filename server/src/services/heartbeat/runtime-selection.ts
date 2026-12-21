@@ -235,6 +235,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    piResumeSourceRunId?: string | null;
     configFreshness?: Record<string, unknown>;
     /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
@@ -843,6 +844,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               currentRunId: run.id,
               beforeCreatedAt: run.createdAt,
             }));
+      // A decision for one checkpoint never authorizes a different writer.
+      if (input.session.piResumeSourceRunId && resumableTaskSessionId && !run.nativeSessionId &&
+          previousNativeRun?.id !== input.session.piResumeSourceRunId) {
+        return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId: null, previousNativeRun: null };
+      }
       return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun };
     };
     const executionMode =
