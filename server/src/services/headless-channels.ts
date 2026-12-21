@@ -154,6 +154,7 @@ export async function createChannelPost(
   options: {
     assertMayAssignAgent?: (agentId: string) => Promise<void>;
     assertTaskInAssigneeTrustBoundary?: (
+      db: DbOrTx,
       agentId: string,
       task: { projectId: string | null; parentId: string | null },
     ) => Promise<void>;

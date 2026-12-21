@@ -51,6 +51,7 @@ import {
   resolveIssueByIdOrIdentifier,
   resolveProjectReference,
   touchChannelsLastActivity,
+  type DbOrTx,
   type HeadlessActorContext,
 } from "./headless-common.js";
 import {
@@ -290,6 +291,7 @@ export async function createBatchIssuesPlan(
   options: {
     assertMayAssignAgent?: (agentId: string) => Promise<void>;
     assertTaskInAssigneeTrustBoundary?: (
+      db: DbOrTx,
       agentId: string,
       task: { projectId: string | null; parentId: string | null },
     ) => Promise<void>;
@@ -408,7 +410,7 @@ export async function createBatchIssuesPlan(
       });
       if (assigneeAgentId) {
         await options.assertMayAssignAgent?.(assigneeAgentId);
-        await options.assertTaskInAssigneeTrustBoundary?.(assigneeAgentId, {
+        await options.assertTaskInAssigneeTrustBoundary?.(tx, assigneeAgentId, {
           projectId: taskProjectId,
           parentId: null,
         });

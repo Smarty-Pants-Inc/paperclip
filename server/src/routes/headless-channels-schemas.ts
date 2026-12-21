@@ -103,6 +103,7 @@ import {
   serializeCommentView,
   touchChannelsLastActivity,
   tryResolveFastBoardReadActor,
+  type DbOrTx,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
@@ -414,8 +415,8 @@ export function headlessChannelsSchemasRoutes(
         ...(primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
           assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
         }),
-        assertTaskInAssigneeTrustBoundary: (agentId: string, task: { projectId: string | null; parentId: string | null }) =>
-          assertAgentTaskInAssigneeTrustBoundary(db, req.actor, companyId, agentId, task),
+        assertTaskInAssigneeTrustBoundary: (tx: DbOrTx, agentId: string, task: { projectId: string | null; parentId: string | null }) =>
+          assertAgentTaskInAssigneeTrustBoundary(tx, req.actor, companyId, agentId, task),
       });
       if (
         result.created &&
@@ -555,8 +556,8 @@ export function headlessChannelsSchemasRoutes(
           ...(primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
             assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
           }),
-          assertTaskInAssigneeTrustBoundary: (agentId: string, task: { projectId: string | null; parentId: string | null }) =>
-            assertAgentTaskInAssigneeTrustBoundary(db, req.actor, companyId, agentId, task),
+          assertTaskInAssigneeTrustBoundary: (tx: DbOrTx, agentId: string, task: { projectId: string | null; parentId: string | null }) =>
+            assertAgentTaskInAssigneeTrustBoundary(tx, req.actor, companyId, agentId, task),
         },
       );
       if (!result.idempotentReplay) {

@@ -75,6 +75,7 @@ export interface CoalescedChannelPostInput {
   /** Runs before any write with the agent the post would be assigned to; throws to refuse this post. */
   assertMayAssignAgent?: (agentId: string) => Promise<void>;
   assertTaskInAssigneeTrustBoundary?: (
+    db: DbOrTx,
     agentId: string,
     task: { projectId: string | null; parentId: string | null },
   ) => Promise<void>;
@@ -132,7 +133,7 @@ async function prevalidateChannelPostItem(
   });
   if (assigneeAgentId) {
     await item.assertMayAssignAgent?.(assigneeAgentId);
-    await item.assertTaskInAssigneeTrustBoundary?.(assigneeAgentId, {
+    await item.assertTaskInAssigneeTrustBoundary?.(tx, assigneeAgentId, {
       projectId: explicitProjectId !== undefined ? explicitProjectId : (existingChannel?.defaultProjectId ?? null),
       parentId: null,
     });
