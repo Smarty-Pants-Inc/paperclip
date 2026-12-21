@@ -11,6 +11,7 @@ import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
+import { executionReviewRepairKey } from "../recovery/review-path-recovery.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import {
@@ -5547,6 +5548,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
           const issueStateGuard = opts.issueStateGuard;
+          if (issueStateGuard?.reviewStillMissing && !await issueStateGuard.reviewStillMissing(tx as unknown as Db)) {
+            return { kind: "skipped" as const };
+          }
+          // A board update sends its original request after commit. Recovery
+          // may already have delivered it, even if that run has since ended.
+          if (reviewStageId && source === "assignment" && !savedReviewId) {
+            const attempt = readNonEmptyString(parseObject(payload?.executionStage).stageAttemptId);
+            if (attempt && await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+              eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+              eq(agentWakeupRequests.idempotencyKey, executionReviewRepairKey(issue.id, reviewStageId, attempt)),
+              ne(agentWakeupRequests.status, "skipped"),
+            )).limit(1).then(rows => rows.length > 0)) return { kind: "skipped" as const };
+          }
           const workspaceWait = issueStateGuard?.workspaceWait;
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
             return { kind: "skipped" as const };
