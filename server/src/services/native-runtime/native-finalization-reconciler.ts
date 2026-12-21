@@ -1,4 +1,5 @@
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
+import { readRunnerIngressSignInProgress } from "./native-session-executor.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import {
   appendBoundedRecoveryHistory,
@@ -527,6 +528,9 @@ export async function claimNativeSessionResumptions(input: {
       const controllerGeneration = crossProcessWorkEnabled() ? row.coordinator.controllerGeneration + 1 : undefined;
       const resumeClaim = sameRunResumeClaimEntry({ at: now, controllerBootId: stamp.bootId,
         providerAttempt: row.coordinator.attempt, failureDetail: row.coordinator.failureDetail, controllerGeneration });
+      const retainedRunnerIngressSignIn = readRunnerIngressSignInProgress({
+        signInProgress: record(row.coordinator.failureDetail).runnerIngressSignIn,
+      });
       const updated = await tx.update(nativeRunFinalizations).set({
         phase: "observed",
         leaseOwner,
@@ -538,7 +542,8 @@ export async function claimNativeSessionResumptions(input: {
         recoveryHistory: appendBoundedRecoveryHistory(recheckStall
           ? { ...resumeClaim, blockerStallWakeId: run.wakeupRequestId } : resumeClaim),
         failureCode: null,
-        failureDetail: null,
+        failureDetail: retainedRunnerIngressSignIn
+          ? { runnerIngressSignIn: retainedRunnerIngressSignIn } : null,
         nextAttemptAt: null,
         updatedAt: now,
       }).where(and(

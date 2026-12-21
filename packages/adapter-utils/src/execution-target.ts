@@ -258,6 +258,7 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
     leaseId: string;
     port: number;
     path: string;
+    runId?: string;
   }) => Promise<RunnerIngressEndpoint>;
   /**
    * Sandbox-backed adapter runs stream the agent CLI's stdout/stderr
