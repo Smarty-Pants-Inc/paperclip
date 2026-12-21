@@ -91,7 +91,7 @@ describe.skipIf(!support.supported)("wakes behind a resolved execution-recovery 
   it("a watchdog twin created while its run continues fresh resolves with the continuation, and parked wakes release", async () => {
     const f = await seed();
     let actionId: string | undefined;
-    let twinPromise: ReturnType<typeof issueRecoveryActionService>["upsertSourceScoped"] | undefined;
+    let twinPromise: Promise<{ id: string }> | undefined;
     await db.transaction(async raw => {
       const tx = raw as unknown as ReturnType<typeof createDb>;
       // Hold the task lock first, as the production continuation does, so the competing
@@ -111,7 +111,7 @@ describe.skipIf(!support.supported)("wakes behind a resolved execution-recovery 
         attemptCount: 1, maxAttempts: 3, evidence: { runId: f.runId } });
       await sleep(250);
       const continued = await continueFreshInTransaction(tx as unknown as ReturnType<typeof createDb>, {
-        companyId: f.companyId, runId: f.runId, trigger: "recovery_refused", delivery: "recorded" });
+        companyId: f.companyId, runId: f.runId, trigger: "recovery_refused", delivery: "record" });
       expect(continued.kind).toBe("continued");
     });
     const twin = await twinPromise!;
