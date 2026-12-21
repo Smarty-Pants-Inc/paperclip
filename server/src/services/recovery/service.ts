@@ -137,10 +137,12 @@ import {
 } from "@paperclipai/db";
 import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
-import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
+import { canContinueRecoveryRunAutomatically, continuesAutomatically, isSetupFailureBeforeProviderWork } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
+import { readConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
-import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
+import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS,
+  isProviderInputSetupRefusal, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
   isNativeRunnerOwnershipHeld,
@@ -172,6 +174,7 @@ import { issueRunColumns, originalWorkspaceWaiter, readWorkspaceWait, staleWorks
   verifiedLegacyWorkspaceWait, verifiedNativeReviewWait } from "./workspace-wait.js";
 import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
+import { refusedWakeReceiptKey } from "../provider-input-redaction.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService, SOURCE_TERMINAL_RESOLUTION } from "../issue-recovery-actions.js";
@@ -223,6 +226,7 @@ import {
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
+  refusedWakeNextAction,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
@@ -886,6 +890,7 @@ function assignedWorkSweepOwnsFailedRun(
 ) {
   return Boolean(latestRun && (issue.status === "todo" || issue.status === "in_progress") && !issue.assigneeUserId
     && issue.assigneeAgentId === agentId && latestRun.agentId === agentId
+    && !isProviderInputSetupRefusal(latestRun)
     && Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime() <= STRANDED_CONTINUATION_MAX_AGE_MS
     && canContinueRecoveryRunAutomatically({ status: latestRun.status, errorCode: latestRun.errorCode, error: latestRun.error,
       retryOfRunId: latestRun.retryOfRunId ?? null, scheduledRetryReason: latestRun.scheduledRetryReason ?? null,
@@ -3192,6 +3197,7 @@ export function recoveryService(
       issue: input.issue,
       latestRun: input.latestRun,
     });
+    const changeInput = refusedWakeNextAction(input.latestRun);
     const refusal = isAssignmentRefusal(recoveryCause) && input.latestRun?.agentId === input.issue.assigneeAgentId
       ? await refusedAssignmentRoute(database as Db, input.issue) : null;
     // The persisted failure is historical. A repaired assignment needs no corrective instruction.
@@ -3235,8 +3241,7 @@ export function recoveryService(
       evidenceOnCreate: refusal
         ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
-      nextAction: refusal ? refusal.nextAction
-        : isClaudeCodeVersionFailure(input.latestRun)
+      nextAction: changeInput ?? refusal?.nextAction ?? (isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work."
@@ -3263,7 +3268,7 @@ export function recoveryService(
                       ).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
                       ? input.notice?.nextAction ?? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
-                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION),
       wakePolicy: refusal
         ? { type: refusal.maker ? "bounded_recovery_owner" : "board_escalation", reason: recoveryCause, preservesSourceAssignee: true }
         : isProviderQuotaWait
@@ -4150,7 +4155,8 @@ export function recoveryService(
     const rows = await db
       .select({
         action: issueRecoveryActions,
-        issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId },
+        issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId,
+          conversationAgentId: issues.conversationAgentId, originKind: issues.originKind },
       })
       .from(issueRecoveryActions)
       .innerJoin(
@@ -4175,6 +4181,8 @@ export function recoveryService(
           actionId: action.id,
           companyId: action.companyId,
           issueId: issue.id,
+          failedSetupAgentId: action.kind === STRANDED_KIND && action.evidence?.latestRunErrorCode === "setup_failed"
+            && !issue.conversationAgentId && issue.originKind !== "chat_channel" ? issue.assigneeAgentId : null,
         })),
     );
 
@@ -4736,6 +4744,58 @@ export function recoveryService(
       && current.updatedAt.getTime() === observed.updatedAt.getTime();
   }
 
+  function parkedSetupInput(issue: RecoveryIssue, run: LatestIssueRun) {
+    if (!["todo", "in_progress"].includes(issue.status) || issue.conversationAgentId || issue.originKind === "chat_channel"
+      || run?.status !== "failed" || run.errorCode !== "setup_failed" || run.agentId !== issue.assigneeAgentId) return undefined;
+    return pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId: run.agentId });
+  }
+
+  // A failed opening can leave a task in todo. Do not send an expired or
+  // refused attempt through the lost-assignment scheduler instead of handoff.
+  async function todoSetupHandoffDue(companyId: string, run: LatestIssueRun) {
+    if (!run) return false;
+    if (isProviderInputSetupRefusal(run)) return true;
+    if (!run.finishedAt || Date.now() - run.finishedAt.getTime() <= STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS) return false;
+    // Only old todo attempts need this proof, omitted by the sweep projection.
+    const [source] = await db.select({ errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+    return !!source && isSetupFailureBeforeProviderWork(source);
+  }
+
+  // Dedicated preparation retries keep their own exhaustion policy. A channel
+  // task needs its blocked state for the assigned-work sweep to see it.
+  async function setupFailureOwnedBySweep(tx: Db, issue: RecoveryIssue, latest: LatestIssueRun) {
+    if (!latest?.finishedAt || latest.status !== "failed" || latest.errorCode !== "setup_failed"
+      || !["todo", "in_progress"].includes(issue.status) || issue.assigneeUserId || issue.assigneeAgentId !== latest.agentId
+      || issue.conversationAgentId || issue.originKind === "chat_channel" || isStrandedIssueRecoveryIssue(issue)) return false;
+
+    // The sweep projection omits the bootstrap and explicit-continuation evidence.
+    // Read this run under the task lock instead of assuming that no work started.
+    const [run] = await tx.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, latest.agentId), eq(heartbeatRuns.id, latest.id),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+        ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issue.id}`,
+    ));
+    const now = new Date();
+    const connection = readConnectionFailure(run?.resultJson?.connectionFailure);
+    if (!run || run.status !== "failed" || run.errorCode !== latest.errorCode || !run.finishedAt
+      || (connection?.provider === "git" && connection.reason === "dns_failure")
+      || isProviderInputSetupRefusal(run)
+      || now.getTime() - run.finishedAt.getTime() > STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS
+      || run.contextSnapshot?.explicitUserContinuation || run.contextSnapshot?.wakeReason === "task_retry"
+      || run.contextSnapshot?.taskRetryRequestId || !isSetupFailureBeforeProviderWork(run) || !continuesAutomatically(run)
+      || await failedRunWorkspaceHoldRefusesStart(tx, run)) return false;
+    const [agent] = await tx.select(strandedAgentFields).from(agents).where(and(
+      eq(agents.companyId, issue.companyId), eq(agents.id, latest.agentId),
+    ));
+    if (!agent || isAgentAwaitingSetup(agent) || agent.lifecycleHolds.length > 0
+      || !(await evaluateAgentInvokabilityFromDb(tx, agent)).invokable
+      || await budgetServiceInTransaction(tx).getInvocationBlock(issue.companyId, agent.id, { issueId: issue.id, projectId: issue.projectId })) return false;
+    const attempts = await taskAutomaticAttempts(tx, issue.companyId, issue.id, now);
+    const allowance = continuationAllowance(attempts.started, now, attempts.all);
+    return allowance.allowed || !allowance.capped;
+  }
+
   async function escalateStrandedAssignedIssue(input: {
     issue: RecoveryIssue;
     previousStatus: StrandedPreviousStatus;
@@ -4746,6 +4806,7 @@ export function recoveryService(
     successfulRunHandoffEvidence?: SuccessfulRunHandoffRecoveryEvidence | null;
     workspaceWait?: StrandedWorkspaceRetry;
     refusals?: StagedRunEvent[];
+    checkSetupContinuation?: boolean;
   }) {
     const publishRefusals: Array<() => void> = [];
     const publications: ActivityPublication[] = [];
@@ -4760,6 +4821,11 @@ export function recoveryService(
       )).for("update").limit(1).then((rows) => rows[0] ?? null);
       if (!current || !sameStrandedIssue(current, input.issue)) return null;
       if (input.workspaceWait && !await input.workspaceWait.stillNeeded(tx as unknown as Db)) return null;
+      if (input.checkSetupContinuation) {
+        if (await setupFailureOwnedBySweep(tx as unknown as Db, current, input.latestRun)) return null;
+        const parked = parkedSetupInput(current, input.latestRun);
+        if (parked && await hasActiveExecutionPath(current.companyId, current.id, null, parked, tx as unknown as Db)) return null;
+      }
 
       if (input.latestRun && await projectGitAuthorizationService(tx as unknown as Db).hasAcceptedPreparationAuthorization(
         current.companyId, current.id, input.latestRun)) return null;
@@ -4971,7 +5037,14 @@ export function recoveryService(
     if (shouldPostEscalationComment) {
       const escalationCommentMarker = `Recovery action: \`${recoveryAction.id}\``;
 
-      const hasEscalationComment = await tx
+      // Run completion or an earlier action may already have posted the notice. Use
+      // that receipt, not the action id (a rebuilt action gets a new id), under the
+      // same task lock. A task-field refusal has no comment, so its failed run ids it.
+      const receiptKey = refusedWakeReceiptKey(input.latestRun);
+      const hasEscalationComment = receiptKey ? (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, input.issue.companyId), eq(issueComments.issueId, input.issue.id),
+        eq(issueComments.authorType, "system"), eq(issueComments.clientRequestId, receiptKey),
+      )).limit(1)).length > 0 : await tx
         .select({
           id: issueComments.id,
           body: issueComments.body,
@@ -5020,6 +5093,7 @@ export function recoveryService(
             {},
             {
               authorType: "system",
+              ...(receiptKey ? { clientRequestId: receiptKey } : {}),
               presentation: escalationNotice.presentation,
               metadata: escalationNotice.metadata,
             },
@@ -5767,6 +5841,8 @@ export function recoveryService(
         result.issueIds.push(issue.id);
         continue;
       }
+      const setupInput = parkedSetupInput(issue, latestRun);
+      const handOffAssignment = issue.status === "todo" && !!setupInput && await todoSetupHandoffDue(issue.companyId, latestRun);
       if (
         await hasActiveExecutionPath(
           issue.companyId,
@@ -5775,7 +5851,8 @@ export function recoveryService(
           // Assigned work takes parked input after its grace period, except
           // for reviews and monitored tasks that its scan does not visit.
           stranded.owed && (issue.monitorNextCheckAt || issue.status === "in_review")
-            ? pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId }) : undefined,
+            ? pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId })
+            : issue.status === "in_progress" || handOffAssignment ? setupInput : undefined,
         )
       ) {
         result.skipped += 1;
@@ -6504,8 +6581,8 @@ export function recoveryService(
           continue;
         }
 
-        if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
-          if (assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
+        if (handOffAssignment || didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
+          if (!handOffAssignment && assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
             result.skipped += 1;
             continue;
           }
@@ -6513,6 +6590,7 @@ export function recoveryService(
             issue,
             previousStatus: "todo",
             latestRun,
+            checkSetupContinuation: handOffAssignment,
             notice: buildNoRunningExecutionNoticeSeed({
               status: "todo",
               workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
@@ -6966,6 +7044,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_progress",
             latestRun,
+            checkSetupContinuation: true,
             notice: nonRetryableContinuationNotice(),
           });
           if (updated) {

@@ -1,5 +1,6 @@
 import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { createUuid } from "@/lib/uuid";
+import { isTaskFieldRefusalNotice } from "../lib/task-field-refusal-notice";
 import { invalidateAfterInFlightRead, useRereadAfterJoinedInvalidation } from "@/lib/reread-after-joined-invalidation";
 import { invalidateInteractionRecordViews } from "@/lib/attention-record-views";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
@@ -5363,7 +5364,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         ...optimisticComments.filter(comment => comment.clientRequestId),
       ]);
       return merged.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
-      .filter(comment => !(comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system"))
+      .filter(comment => !(comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system") || isTaskFieldRefusalNotice(comment))
       .map((comment) => {
         if ("clientId" in comment && comment.clientId)
           commentRenderKeys.current.set(comment.id, comment.clientId);

@@ -173,6 +173,7 @@ export async function loadLatestInterruptionRuns(
     "executionCancellation" jsonb,
     "configurationIncomplete" jsonb,
     "nativeTurnPromptRefusalCause" jsonb,
+    "providerInputRefusal" jsonb,
     "claudeCodeEngine" jsonb,
     "requiredClaudeCodeVersion" jsonb,
     "detectedClaudeCodeVersion" jsonb,
@@ -349,6 +350,7 @@ export async function loadLatestInterruptionRuns(
       resultJson: sql<Record<string, unknown>>`case when ${needsResultJson} then ${runStopPresentationFieldsJson(rjCol("cancellation"), rjCol("executionCancellation"))} || jsonb_build_object(
         'configurationIncomplete', ${rjCol("configurationIncomplete")},
         'nativeTurnPromptRefusalCause', ${rjCol("nativeTurnPromptRefusalCause")},
+        'providerInputRefusal', ${rjCol("providerInputRefusal")},
         'claudeCodeEngine', ${boundedJsonString(rjCol("claudeCodeEngine"), 3)},
         'requiredClaudeCodeVersion', ${boundedJsonString(rjCol("requiredClaudeCodeVersion"), 32)},
         'detectedClaudeCodeVersion', ${boundedJsonString(rjCol("detectedClaudeCodeVersion"), 32)},

@@ -13,6 +13,7 @@ import {
 } from "@paperclipai/db";
 import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import { visibleIssueCondition } from "../issue-visibility.js";
+import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
 
 const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const ACTIVE_WAKEUP_STATUSES = ["queued", "deferred_issue_execution", "claimed"] as const;
@@ -108,6 +109,7 @@ export type ActiveRecoveryReadinessTarget = {
   actionId: string;
   companyId: string;
   issueId: string;
+  failedSetupAgentId?: string | null;
 };
 
 export type ActiveRecoveryReadinessFacts = DurableWaitingFacts & {
@@ -150,14 +152,20 @@ export async function readActiveRecoveryReadinessBatch(
   const actionIds = targets.map((target) => target.actionId);
   const companyIds = targets.map((target) => target.companyId);
   const issueIds = targets.map((target) => target.issueId);
+  const setupAgents = targets.map(target => target.failedSetupAgentId ?? null);
+  // An unanswered message waiting for a new opening is not itself a new
+  // execution path. Verify it by the same rule the opening uses.
+  const parked = pendingParkedInputCondition({ id: sql`target.issue_id::text`, conversationAgentId: null },
+    { companyId: sql`target.company_id`, agentId: sql`target.setup_agent_id` });
 
   const rows = await db.execute<ActiveRecoveryReadinessFacts>(sql`with targets as (
     select *
     from unnest(
       ${sql.param(actionIds)}::uuid[],
       ${sql.param(companyIds)}::uuid[],
-      ${sql.param(issueIds)}::uuid[]
-    ) as t(action_id, company_id, issue_id)
+      ${sql.param(issueIds)}::uuid[],
+      ${sql.param(setupAgents)}::uuid[]
+    ) as t(action_id, company_id, issue_id, setup_agent_id)
   ),
   null_issue_active_wakes as materialized (
     select
@@ -218,6 +226,7 @@ export async function readActiveRecoveryReadinessBatch(
           and ${agentWakeupRequests.status} in (${ACTIVE_WAKEUP_STATUSES_SQL})
           and (${agentWakeupRequests.payload} ->> 'issueId') = target.issue_id::text
           and coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> target.action_id::text
+          and (target.setup_agent_id is null or (${parked}) is not true)
       )
       or exists (
         select 1 from null_issue_active_wakes wake

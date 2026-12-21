@@ -7,6 +7,7 @@ import {
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
+import { isTaskFieldRefusalNotice } from "@/lib/task-field-refusal-notice";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity, TaskChatQueuedLabel } from "./task-chat/TaskChatBubble";
 import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
@@ -1588,7 +1589,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ...comment, body: `${failure.title}\n\n${executionFailureDetail(failure, linkedRunMetaById.get(props.interruption.observedRunId ?? "")?.resultJson)}`,
           presentation: { ...comment.presentation!, title: failure.title, detailsDefaultOpen: true },
         }];
-        if (comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system") return [];
+        if (comment.authorType === "system" && comment.metadata?.recoveryResponsibility === "system" && !isTaskFieldRefusalNotice(comment)) return [];
         if (statusRelevance.isHistoricalNotice(comment) && !nativeFailureNoticeRunId(comment)) return [];
         if (isRedundantAiRecoveryNotice(comment, interactions)) return [];
         const runId = replyRunId(comment);

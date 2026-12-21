@@ -19,9 +19,11 @@ import { models } from "@paperclipai/adapter-codex-local";
 // and runner-provider-launch.ts:255-262 is the process boundary. Its frames follow the Pi driver's responses:
 // startup refusal -32000 with typed data.providerFailure, thread identity, initialize and turn. Runner traffic,
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
-export function piCrashFixture() {
+type Scenario = "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
+
+export function piTaskFixture() {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat") {
+  return async function prepare(duringCrash?: Scenario) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -195,6 +197,16 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     await db.update(issues).set({ status: "in_progress", completedAt: null,
       ...(duringCrash === "chat" ? { conversationState: "active" } : {}) }).where(eq(issues.id, issueId));
+    return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, drain, wake, holds, runs, edits, root,
+      calls, mode, turns, getEarlyPass: () => earlyPass };
+  };
+}
+
+export function piCrashFixture() {
+  const prepare = piTaskFixture();
+  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: Scenario) {
+    const { db, heartbeat, companyId, agentId, issueId, owner, first, drain, wake, holds, runs, edits, root,
+      calls, mode, turns, getEarlyPass } = await prepare(duringCrash);
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
@@ -219,7 +231,7 @@ child.on('exit', code => process.exit(code ?? 0));
         continuationDelivery: "pending", freshContinuation: { session: "kept", sourceRunId: crashed!.id } } }]);
     };
     return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, crashed: crashed!, holds, checkpoint, resume, status, cards, settle,
-      drain, runs, edits, root, calls, turns, earlyPass: await earlyPass,
+      drain, runs, edits, root, calls, turns, earlyPass: await getEarlyPass(),
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n"),
       async recover(fault: string) {
         await writeFile(mode, fault);

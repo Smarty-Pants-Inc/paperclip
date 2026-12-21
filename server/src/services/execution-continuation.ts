@@ -20,6 +20,7 @@ import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { discardedRefusedInputs } from "./refused-comment-retry.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
@@ -438,10 +439,20 @@ export async function buildExecutionContinuation(input: {
       ))
     : [];
   const inheritedForeignIds = new Set(inheritedForeignComments.map(row => row.id));
+  const inherited = new Set(continuationOriginCommentIds(sourceRun?.context));
+  // A person can discard an unsent message after a refused opening. Never
+  // waive a missing row for a current wake, interaction or unproved origin.
+  if (resumeSourceRunId && sourceRun?.result?.providerInputRefusal) {
+    for (const removed of await discardedRefusedInputs(db, companyId, [resumeSourceRunId])) {
+      if (removed.issueId === issueId && removed.agentId === input.agentId && !rows.some(row => row.id === removed.commentId)) {
+        inherited.delete(removed.commentId);
+      }
+    }
+  }
   const originCommentIds = [
     ...new Set([
       ...continuationOriginCommentIds(input.context),
-      ...continuationOriginCommentIds(sourceRun?.context),
+      ...inherited,
       ...recordedOrigins.filter(id => !inheritedForeignIds.has(id)),
       ...(triggerInteraction?.sourceCommentId
         ? [triggerInteraction.sourceCommentId]

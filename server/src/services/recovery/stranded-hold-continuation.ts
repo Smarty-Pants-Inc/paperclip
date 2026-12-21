@@ -1,4 +1,5 @@
 import { continuesAutomatically, isSetupFailureBeforeProviderWork } from "../continuation-cause.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES } from "../provider-input-redaction.js";
 import { STALE_BLOCK_MS } from "./assigned-work-invariant.js";
 
 export const STRANDED_CONTINUATION_MAX_AGE_MS = 24 * 60 * 60_000;
@@ -43,6 +44,13 @@ function strandedHoldResultJson(
   };
 }
 
+// Setup records the input builder's exact refusal token in run.error. Its
+// answer delivery owns any retries; another task run must not replay it.
+export function isProviderInputSetupRefusal(run: { errorCode: string | null; error?: string | null }): boolean {
+  return run.errorCode === "setup_failed" && (run.error === PROVIDER_INPUT_ID_HOLDS_VALUE ||
+    PROVIDER_INPUT_NOT_SENT_CODES.includes(run.error ?? ""));
+}
+
 export function strandedHoldContinuesAutomatically(
   hold: { kind: string; ownerType: string },
   run: StrandedHoldRun | null,
@@ -74,6 +82,7 @@ export function strandedRunCauseIsTemporary(
     | "runnerProfileJson"
   >,
 ): boolean {
+  if (isProviderInputSetupRefusal(run)) return false;
   return continuesAutomatically({ status: run.status, errorCode: run.errorCode, error: run.error,
     retryOfRunId: run.retryOfRunId ?? null, scheduledRetryReason: run.scheduledRetryReason ?? null,
     contextSnapshot: run.contextSnapshot ?? null, runnerProfileJson: run.runnerProfileJson,

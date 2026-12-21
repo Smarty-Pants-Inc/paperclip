@@ -56,8 +56,8 @@ import { runStopPresentationJson } from "../run-cancellation.js";
 import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
 import type { WakeupOptions } from "../heartbeat/run-preparation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
-import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
-  type StrandedHoldRun } from "./stranded-hold-continuation.js";
+import { isProviderInputSetupRefusal, STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND,
+  STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import {
@@ -219,8 +219,12 @@ function interruptionFact(presentation: TaskInterruptionPresentation | null | un
     userAction: presentation.userAction, nextRetryAt: presentation.nextRetryAt, canRetry: presentation.canRetry } : null;
 }
 
-function leftToWorkspaceWriterHold(status: string, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
-  return status !== "blocked" && facts.workspaceWriterRefused === true && verdict.kind === "violation"
+function leftToRecoveryHandoff(status: string, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
+  if (verdict.kind !== "violation") return false;
+  // Resolving a hold does not change the refused input on its source run.
+  if (status === "blocked") return facts.latestRun?.setupHandoffRequired === true
+    && (verdict.reason === "recovery_block" || verdict.reason === "unknown_block");
+  return (facts.workspaceWriterRefused === true || facts.latestRun?.setupHandoffRequired === true)
     && (verdict.reason === "retry_offered" || verdict.reason === "no_pending_path");
 }
 
@@ -658,6 +662,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         ? await readWorkspaceWait(database, issue, waiters.get(latest.id) ?? latest, latest.workspaceHolderId) : null;
       const waitRunId = latest?.status === "succeeded" ? latest.id : workspace && !workspace.owed ? workspace.holder.id : null;
       const latestFinishedAt = latest?.finishedAt ? new Date(latest.finishedAt) : null;
+      // An open task has no block timestamp. Recheck the failed attempt's
+      // own window here and on the locked reload, even if this pass runs first.
+      const setupHandoffRequired = latest?.status === "failed" && latest.agentId === issue.assigneeAgentId
+        && latest.errorCode === "setup_failed" && (isProviderInputSetupRefusal(latest) || (issue.status !== "blocked" && latestFinishedAt !== null
+          && at.getTime() - latestFinishedAt.getTime() > STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS
+          && isSetupFailureBeforeProviderWork(latest)));
       const leaseUntil = latest?.controllerLeaseExpiresAt ? new Date(latest.controllerLeaseExpiresAt) : null;
       const goal = goals.find(row => row.taskKey === issue.id && row.agentId === issue.assigneeAgentId);
       const action = actionMap.get(issue.id) ?? null;
@@ -681,6 +691,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         activeRuns: ownedRuns,
         latestRun: latest ? {
           id: latest.id, agentId: latest.agentId, status: latest.status, runtimeMode: latest.runtimeMode, errorCode: latest.errorCode, finishedAt: latestFinishedAt,
+          ...(setupHandoffRequired ? { setupHandoffRequired } : {}),
           ...(workspace || (latest.workspaceWaiterId && latest.agentId === issue.assigneeAgentId) ? { workspaceWait: true } : {}),
           boardResponseWaiting: waitRunId !== null && boardWaitRunIds.has(waitRunId) && issue.status === "in_progress"
             && latest.agentId === issue.assigneeAgentId && (await hasCommittedNativeBoardResponseWait(database, {
@@ -961,7 +972,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     }
     // A stalled native run is ended by native recovery, not here: the sweep
     // builds no second ender. It stays a counted violation in the report.
-    if (leftToWorkspaceWriterHold(issue.status, facts, verdict)) return { verdict, outcome: "left_to_hold_owner", retryAt: null };
+    if (leftToRecoveryHandoff(issue.status, facts, verdict)) return { verdict, outcome: "left_to_hold_owner", retryAt: null };
     if (leftToSucceededContinuationOwner(issue.status, facts, verdict)) {
       return { verdict, outcome: "left_to_hold_owner", retryAt: null };
     }
@@ -1292,7 +1303,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       let stalledFence: Claimed["stalledFence"] = null;
       if (verdict.kind !== "violation" || verdict.stale || verdict.reason === "run_owner_gone" || verdict.reason === "native_run_stalled"
         || (current.status === "blocked" && fresh.activeRecoveryAction && !fresh.activeRecoveryAction.continuedBySweep)
-        || leftToWorkspaceWriterHold(current.status, fresh, verdict)
+        || leftToRecoveryHandoff(current.status, fresh, verdict)
         || leftToSucceededContinuationOwner(current.status, fresh, verdict)) return { kind: "changed" as const };
       if (verdict.reason === "queued_run_stalled") {
         const stall = fresh.activeRuns.find(run => run.id === verdict.runId)?.queuedStall;

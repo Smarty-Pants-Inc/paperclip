@@ -1421,6 +1421,7 @@ export function heartbeatService(
           issue: rows.issueRow,
           previousStatus: input.previousStatus,
           latestRun: rows.runRow,
+          checkSetupContinuation: input.noticeKind === "immediate_execution_path",
           notice,
           recoveryCause,
         });
@@ -2548,7 +2549,8 @@ export function heartbeatService(
         await finalizeAgentStatus(agent.id, "succeeded");
         return;
       }
-      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity);
+      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity)
+        && !conversationIdentity.hasParkedInput && !run.contextSnapshot?.parkedInputTaken;
       const preparedConversation = skipNonConversationPrepare
         ? { context: { ...(run.contextSnapshot ?? {}) }, reset: false, conversation: false }
         : await timePreparation("conversation", () => prepareConversationTurn(db, run));

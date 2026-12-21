@@ -114,6 +114,7 @@ import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCand
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import { logActivity } from "../activity-log.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, RefusedWakeInput, writeRefusedCommentNotice } from "../provider-input-redaction.js";
 import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagnostic, type UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
@@ -2720,8 +2721,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           )
         : null);
     const connectionFailure = findGitConnectionFailure(outerErr);
+    const refusedInput = setupFailureErrorCode === "setup_failed" && !providerDispatchStarted
+      && outerErr instanceof RefusedWakeInput ? outerErr : null;
     const setupFailureResultJson = {
       ...setupFailureDetails,
+      ...(refusedInput ? { providerInputRefusal: { code: PROVIDER_INPUT_ID_HOLDS_VALUE, fieldPath: refusedInput.fieldPath,
+        ...(refusedInput.commentId ? { commentId: refusedInput.commentId } : {}) } } : {}),
       ...(nativePromptCauseFromError(outerErr) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(outerErr) } : {}),
       ...(nonRetryablePreflightCode === PI_MODEL_PROVIDER_REQUIRED && outerErr instanceof HttpError
         ? { modelSelection: { model: parseObject(outerErr.details).model, retryability: "requires_action" } } : {}),
@@ -2823,6 +2828,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).issueId,
       );
       if (setupFailureIssueId) {
+        if (refusedInput?.commentId) {
+          await writeRefusedCommentNotice(db, run.companyId, setupFailureIssueId, refusedInput)
+            .catch(() => logger.warn({ runId }, "Could not post the refused message notice"));
+        }
         if (livenessRun.errorCode === PI_MODEL_PROVIDER_REQUIRED) {
           // The terminal failure is durable authority to park the turn. Notice
           // publication is repairable and must never prevent settle/release.
