@@ -483,7 +483,6 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
 const PRE_TURN_UNSTARTED_FAILURE_CODES = new Set<string>([
   RUNNER_REVISION_MISMATCH_CODE,
   NATIVE_PRE_DISPATCH_FAILURE_CODE,
-  "native_continuation_requires_reconciliation",
   WORKSPACE_PROVIDER_FAILED_CODE,
   ...WORKSPACE_STORAGE_RETRY_CODES,
 ]);
@@ -638,12 +637,20 @@ export async function nativeRunHasNoProviderWork(db: Db,
     (evidence.phase === null || ["observed", "terminal_failure"].includes(evidence.phase)) &&
     evidence.resultId === null && !evidence.committedTurn && !evidence.controllerCheckpoint && !evidence.result;
   if (!noProviderWork) return false;
-  // A failure classified as pre-turn must prove that classification; it cannot
-  // fall back to the ordinary inherited follower's looser startup rule.
-  if (options.allowProcessStartup && evidence.status === "failed" &&
-      PRE_TURN_UNSTARTED_FAILURE_CODES.has(evidence.failureCode ?? "") &&
-      (evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null ||
-        await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: runId }))) return false;
+  if (options.allowProcessStartup && evidence.status === "failed") {
+    const codes = [evidence.errorCode, evidence.failureCode];
+    // Only nativeRunNeverOpened can clear a harness refusal. A missing
+    // controller record is a gap in that proof, not evidence of no work.
+    if (codes.includes("runner_harness_state_mismatch")) return false;
+    // A later reconciliation refusal can still be proven pre-turn, but not
+    // if the run itself records a process even without a launch event.
+    const reconciliation = codes.includes("native_continuation_requires_reconciliation");
+    if (reconciliation && (evidence.processPid !== null || evidence.processGroupId !== null ||
+        evidence.processStartedAt !== null)) return false;
+    if ((reconciliation || PRE_TURN_UNSTARTED_FAILURE_CODES.has(evidence.failureCode ?? "")) &&
+        (evidence.phase !== "terminal_failure" || evidence.leaseOwner !== null ||
+          await hasNativeExecutionStartEvidence(db, { companyId: input.companyId, id: runId }))) return false;
+  }
   return !(await nativeSessionProviderEvidence(db, [runId])).has(runId);
 }
 
