@@ -107,11 +107,17 @@ function mergeProviderRateLimitsByWindow(
   next: ProviderRateLimitSnapshot,
   reportedOrder: Map<string, string> | null,
 ): { snapshot: ProviderRateLimitSnapshot; observations: Map<string, string> } {
-  const reportedAt = (windowId: string): string => reportedOrder?.get(windowId) ?? next.observedAt;
+  // A marked notice lists each window whose observation time is known. A
+  // window omitted from a partial marker (for example a cached window after
+  // a Runner upgrade) has no observation time and must not inherit the
+  // enclosing snapshot time. Unmarked notices keep the legacy fallback.
+  const reportedAt = (windowId: string): string | null =>
+    reportedOrder === null ? next.observedAt : reportedOrder.get(windowId) ?? null;
   if (!stored || stored.provider !== next.provider) {
+    const windows = next.windows.filter((window) => reportedAt(window.id) !== null);
     return {
-      snapshot: next,
-      observations: new Map(next.windows.map((window) => [window.id, reportedAt(window.id)])),
+      snapshot: { ...next, windows },
+      observations: new Map(windows.map((window) => [window.id, reportedAt(window.id)!])),
     };
   }
   const storedAt = Date.parse(stored.observedAt);
@@ -130,6 +136,11 @@ function mergeProviderRateLimitsByWindow(
   const ambiguousUnmarked = reportedOrder === null && next.windows.length > 1;
   const acceptedWindows: ProviderRateLimitWindow[] = [];
   for (const window of next.windows) {
+    const reported = reportedAt(window.id);
+    // A window missing from a partial marker was not observed by this notice:
+    // keep the stored window and its known observation time instead of
+    // treating the cached value as freshly measured.
+    if (reported === null) continue;
     const priorObservedAt = observations.get(window.id);
     const priorWindow = stored.windows.find((candidate) => candidate.id === window.id);
     // An unmarked multi-window snapshot can carry a cached copy of a stored
@@ -140,7 +151,7 @@ function mergeProviderRateLimitsByWindow(
       && priorWindow !== undefined
       && sameProviderRateLimitWindow(priorWindow, window)
       ? priorObservedAt
-      : reportedAt(window.id);
+      : reported;
     if (priorObservedAt !== undefined && Date.parse(observedAt) < Date.parse(priorObservedAt)) continue;
     acceptedWindows.push(window);
     observations.set(window.id, observedAt);

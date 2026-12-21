@@ -9255,7 +9255,7 @@ done
             cursor_cloud_terminal_receipt: None,
             codex_usage: Some(CodexRunUsage::new(false)),
             codex_rate_limits: None,
-            codex_rate_limit_window_observed_at: std::collections::BTreeMap::new(),
+            codex_rate_limit_window_observed_at: std::collections::BTreeMap::new(), // Fork design difference (Ruling C, signed): new required field, production default.
             rate_limit_notice_seq: 0,
             previous_accounting_origin: None,
             completion_contract: None,
