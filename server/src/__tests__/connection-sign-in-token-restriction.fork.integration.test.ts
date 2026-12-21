@@ -1023,29 +1023,33 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
       }
     });
 
-    // A row written before this rule (by an earlier build of this change) can
-    // already name the access token on a second header. An edit that leaves
-    // that naming as it was is not refused for it: the rule reads what the
-    // edit sends against what the row holds.
+    // A row written before this rule, by an earlier build of this change, can
+    // already name the access token on a second header: what such a build's
+    // accepted edit stored on the connection, its grant and its bindings.
+    async function asAnEarlierBuildLeftASecondHeader(companyId: string, connectionId: string, accessToken: string) {
+      const second = { secretId: accessToken, versionSelector: "latest" as const, configPath: "headers.x-extra-key", required: true };
+      const row = await connectionRow(connectionId);
+      await db.update(toolConnections).set({
+        credentialRefs: [...row.credentialRefs, secondHeader(accessToken) as (typeof row.credentialRefs)[number]],
+        credentialSecretRefs: [...row.credentialSecretRefs, second],
+      }).where(eq(toolConnections.id, connectionId));
+      for (const grant of await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connectionId))) {
+        await db.update(connectionGrants).set({ credentialSecretRefs: [...grant.credentialSecretRefs, second] }).where(eq(connectionGrants.id, grant.id));
+      }
+      await db.insert(companySecretBindings).values({
+        companyId, secretId: accessToken, targetType: "tool_connection", targetId: connectionId, configPath: second.configPath,
+        versionSelector: "latest", required: true, label: null, projectionClass: "unclassified", projectionAllowlistKey: null,
+      });
+    }
+
+    // An edit that leaves that naming as it was is not refused for it: the
+    // rule reads what the edit sends against what the row holds.
     it("(guard, shared, new sign-in) on a row that already names the access token on a second header, edits that send its lists back, or change only another path, answer 200 and store what they send", async () => {
       const service = await startSignInService();
       try {
         const { companyId, connectionId, tokens } = await signIn("shared", "new", service);
         const accessToken = tokens["oauth.access_token"]!;
-        const second = { secretId: accessToken, versionSelector: "latest" as const, configPath: "headers.x-extra-key", required: true };
-        const row = await connectionRow(connectionId);
-        await db.update(toolConnections).set({
-          credentialRefs: [...row.credentialRefs, secondHeader(accessToken) as (typeof row.credentialRefs)[number]],
-          credentialSecretRefs: [...row.credentialSecretRefs, second],
-        }).where(eq(toolConnections.id, connectionId));
-        for (const grant of await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connectionId))) {
-          await db.update(connectionGrants).set({ credentialSecretRefs: [...grant.credentialSecretRefs, second] }).where(eq(connectionGrants.id, grant.id));
-        }
-        // The binding that build's edit wrote for the second path.
-        await db.insert(companySecretBindings).values({
-          companyId, secretId: accessToken, targetType: "tool_connection", targetId: connectionId, configPath: second.configPath,
-          versionSelector: "latest", required: true, label: null, projectionClass: "unclassified", projectionAllowlistKey: null,
-        });
+        await asAnEarlierBuildLeftASecondHeader(companyId, connectionId, accessToken);
         const read = await readConnection(connectionId);
         for (const body of [
           { credentialRefs: read.credentialRefs, credentialSecretRefs: read.credentialSecretRefs },
@@ -1061,6 +1065,28 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
         const stored = await connectionRow(connectionId);
         expect(stored.credentialRefs.map((ref) => `${ref.name}=${ref.secretId}`).sort())
           .toEqual([`headers.x-extra-key=${accessToken}`, `headers.x-other-key=${other.id}`, `oauth.access_token=${accessToken}`].sort());
+      } finally {
+        await service.close();
+      }
+    });
+
+    // On such a row a reconnect still rotates the token in place, as a token
+    // refresh does: only something outside the connection keeps it from that.
+    // Both headers then name the one token, and Remove deletes it by its mark.
+    it.each(["kept", "dropped"] as const)("(shared, new sign-in) on a row that already names the access token on a second header, a reconnect rotates the token in place, and after the second header is %s, Remove deletes both tokens", async (form) => {
+      const service = await startSignInService();
+      try {
+        const { companyId, connectionId, tokens } = await signIn("shared", "new", service);
+        const accessToken = tokens["oauth.access_token"]!;
+        await asAnEarlierBuildLeftASecondHeader(companyId, connectionId, accessToken);
+        const written = await reconnectAccessToken(connectionId);
+        if (form === "dropped") {
+          const read = await readConnection(connectionId);
+          const dropped = await patchConnection(connectionId, { credentialRefs: read.credentialRefs.filter((ref) => ref.name !== "headers.x-extra-key") });
+          expect(dropped.status, JSON.stringify(dropped.body?.error ?? null)).toBe(200);
+        }
+        const after = await removeAndCount(connectionId, [...new Set([...Object.values(tokens), written])]);
+        expect({ rotatedInPlace: written === accessToken, after }).toEqual({ rotatedInPlace: true, after: NOTHING_LEFT });
       } finally {
         await service.close();
       }
