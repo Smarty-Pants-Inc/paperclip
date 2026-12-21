@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import pino from "pino";
 import request from "supertest";
 import { eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
@@ -9,7 +10,9 @@ import {
   companyMemberships,
   heartbeatRuns,
   issues,
+  issueThreadInteractions,
 } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import { issueRoutes } from "../routes/issues.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import {
@@ -173,6 +176,85 @@ describeEmbeddedPostgres("asking agent sees who an interaction card reached", ()
       userId: f.addresseeUserId,
       reason: "addressee",
     });
+  }, 60_000);
+
+  it("answers 201 with a null audience and a bounded warning when the audience lookup fails", async () => {
+    const f = await task();
+    // resolveAttentionCardAudience joins projects and reads
+    // projects.decision_owner_user_id to resolve a project's decision owner for
+    // escalation through resolveIssueAudienceContextMap. The card-create path
+    // reads projects only for visibility and workspace policy (projects.id,
+    // company_id, visibility, execution_workspace_policy); it never reads
+    // projects.decision_owner_user_id. Renaming that column for this one request
+    // makes the audience read fail at the database while card creation succeeds.
+    const lines: string[] = [];
+    const streamSym = pino.symbols.streamSym as unknown as symbol;
+    const holder = logger as unknown as Record<symbol, unknown>;
+    const destination = holder[streamSym];
+    holder[streamSym] = { write: (line: string) => { lines.push(line); } };
+    let response: request.Response;
+    try {
+      await ctx.db.execute(sql`ALTER TABLE projects RENAME COLUMN decision_owner_user_id TO decision_owner_user_id_audience_fault`);
+      try {
+        response = await request(f.app)
+          .post(`/api/issues/${f.issueId}/interactions`)
+          .send({
+            kind: "ask_user_questions",
+            title: "Which direction?",
+            payload: questionsPayload,
+          });
+      } finally {
+        await ctx.db.execute(sql`ALTER TABLE projects RENAME COLUMN decision_owner_user_id_audience_fault TO decision_owner_user_id`);
+      }
+    } finally {
+      holder[streamSym] = destination;
+    }
+
+    expect(response.status, response.text).toBe(201);
+    expect(response.body.audience).toBeNull();
+    expect(response.body.id).toEqual(expect.any(String));
+    const [stored] = await ctx.db
+      .select({
+        id: issueThreadInteractions.id,
+        issueId: issueThreadInteractions.issueId,
+        kind: issueThreadInteractions.kind,
+        status: issueThreadInteractions.status,
+      })
+      .from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, response.body.id));
+    expect(stored).toMatchObject({
+      id: response.body.id,
+      issueId: f.issueId,
+      kind: "ask_user_questions",
+      status: "pending",
+    });
+
+    // The existing logger test seam: swap the pino stream on the exported
+    // server logger with a capturing stream, then put the original back.
+    const records = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    const warnings = records.filter((record) =>
+      record.msg === "could not resolve interaction audience for create response");
+    expect(warnings).toHaveLength(1);
+    const warning = warnings[0]!;
+    // Pino adds its own metadata (level, time, pid, hostname, msg). The record's
+    // own fields are exactly these three, with no error, query or issue text.
+    const metadataKeys = new Set(["level", "time", "pid", "hostname", "msg"]);
+    const payloadKeys = Object.keys(warning).filter((key) => !metadataKeys.has(key)).sort();
+    expect(payloadKeys).toEqual(["companyId", "errorClass", "interactionId"]);
+    expect(warning).toMatchObject({
+      companyId: f.companyId,
+      interactionId: stored!.id,
+      errorClass: "DrizzleQueryError",
+    });
+    const serialized = JSON.stringify(warning);
+    expect(serialized).not.toContain(f.issueId);
+    expect(serialized).not.toContain("decision_owner_user_id");
+    expect(serialized).not.toContain("Failed query");
+    expect(serialized).not.toContain("params");
+    expect(warning).not.toHaveProperty("issueId");
+    expect(warning).not.toHaveProperty("taskId");
+    expect(warning).not.toHaveProperty("parentId");
+    expect(warning).not.toHaveProperty("ancestorIds");
   }, 60_000);
 
   it("does not show a private task's assignee or instigator to a company member who cannot read it", async () => {
