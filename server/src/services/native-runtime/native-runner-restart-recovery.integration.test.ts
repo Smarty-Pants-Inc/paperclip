@@ -2954,10 +2954,23 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     checkpoint?: boolean;
     /** False: the controller saved its checkpoint, but no remote runner was launched yet. */
     launched?: boolean;
+    /** False: no provider termination receipt proves the remote session ended. */
+    terminated?: boolean;
   } = {}) {
     const fixture = await seedRun(`REMOTE-CLAIMED-${label}`);
     const { runId, issueId, native } = fixture;
     const remote = remotePreparedWorkspace();
+    if (options.terminated !== false) {
+      const leaseId = randomUUID(), provider = "sandbox", confirmedAt = new Date().toISOString();
+      await fixture.db.insert(environmentLeases).values({
+        id: leaseId, companyId, issueId, heartbeatRunId: runId, provider, providerLeaseId: remote.providerLeaseId,
+        leasePolicy: "ephemeral", status: "released", releasedAt: new Date(), cleanupStatus: "success",
+        metadata: { remoteExecutionTermination: {
+          schema: "paperclip.remote-termination.v1", companyId, runId, leaseId, provider,
+          providerLeaseId: remote.providerLeaseId, state: "stopped", confirmedAt,
+        } },
+      });
+    }
     await fixture.db.update(heartbeatRuns).set({
       runnerProfileJson: { ...fixture.preparedProfile, nativeWorkspaceSync: remote },
       ...(options.launched === false ? {} : { processPid: 443, processStartedAt: new Date(Date.now() - 30_000) }),
@@ -3109,6 +3122,61 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     })) as never;
     core.store.state.ackedSourceSeq = eventTypes.length;
   };
+
+  async function seedPendingRemoteStop(fixture: Awaited<ReturnType<typeof seedClaimedRemoteBootstrap>>) {
+    const intentAuditId = randomUUID(), intentId = `native-cancellation:${randomUUID()}`;
+    const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    await fixture.db.update(heartbeatRuns).set({ resultJson: {
+      ...(run?.resultJson ?? {}),
+      nativeCancellation: {
+        schema: "paperclip.native-cancellation.v1", intentId, intentAuditId, companyId,
+        runId: fixture.runId, issueId: fixture.issueId, scope: "run", reasonCode: "cancellation_run_only",
+        effects: ["release_run_resources"], dispatchState: "pending", dispatched: false,
+        decisionId: null, recordedAt: new Date().toISOString(),
+      },
+    } }).where(eq(heartbeatRuns.id, fixture.runId));
+    await fixture.db.insert(activityLog).values({
+      id: intentAuditId, companyId, actorType: "system", actorId: "native-session-cancellation",
+      action: "native.cancellation_intent_recorded", entityType: "heartbeat_run", entityId: fixture.runId,
+      runId: fixture.runId, agentId,
+    });
+  }
+
+  it("holds an opened remote session without a termination receipt instead of proving its bootstrap incomplete", async () => {
+    const fixture = await seedClaimedRemoteBootstrap("OPENED-NO-RECEIPT", {
+      mutate: core => openSession(core), terminated: false,
+    });
+    expect(await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] })).toEqual([{
+      kind: "blocked", runId: fixture.runId, reason: "ambiguous_remote_recovery_evidence",
+    }]);
+    const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+    expect(run).toMatchObject({ status: "failed", errorCode: "native_restart_recovery_blocked" });
+  });
+
+  it("holds a pending Stop for a remote session opened without a turn until its termination is proven", async () => {
+    const unproven = await seedClaimedRemoteBootstrap("OPENED-STOP-NO-RECEIPT", {
+      mutate: core => openSession(core), terminated: false,
+    });
+    await seedPendingRemoteStop(unproven);
+    expect(await claimNativeRestartRecoveries({ db: unproven.db, controller: successor,
+      restartKind: "hard", runIds: [unproven.runId] })).toEqual([{
+      kind: "blocked", runId: unproven.runId, reason: "native_stop_requires_existing_remote_session",
+    }]);
+    const [held] = await unproven.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, unproven.runId));
+    expect(held).toMatchObject({ status: "running", resultJson: { nativeCancellation: { dispatchState: "pending" } } });
+
+    const proven = await seedClaimedRemoteBootstrap("OPENED-STOP-PROVEN", { mutate: core => openSession(core) });
+    await seedPendingRemoteStop(proven);
+    expect(await claimNativeRestartRecoveries({ db: proven.db, controller: successor,
+      restartKind: "hard", runIds: [proven.runId] })).toEqual([expect.objectContaining({
+      kind: "blocked", runId: proven.runId, reason: "native_retry_cancelled",
+    })]);
+    const [settled] = await proven.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, proven.runId));
+    expect(settled).toMatchObject({ status: "cancelled", resultJson: {
+      nativeCancellation: { dispatchState: "acknowledged", dispatched: false, beforeProviderTurn: true },
+    } });
+  });
 
   it("restarts a drained remote bootstrap whose runner opened its session but never got a turn", async () => {
     const fixture = await seedClaimedRemoteBootstrap("SESSION-OPENED", { mutate: core => openSession(core) });
