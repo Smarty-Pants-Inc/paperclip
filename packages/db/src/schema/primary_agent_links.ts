@@ -143,8 +143,6 @@ export const primaryAgentLinkAuditEvents = pgTable("primary_agent_link_audit_eve
   settledAt: timestamp("settled_at", { withTimezone: true }),
   /** On the sending server: the person's chat message that started the run that sent the act. */
   originCommentId: uuid("origin_comment_id"),
-  /** On the receiving server: the name the other server gave itself, at most 80 characters, kept only as its claim. */
-  peerClaimedName: text("peer_claimed_name"),
   /** The two generations the event was decided on: this half's and the other half's. */
   localGeneration: integer("local_generation"),
   peerGeneration: integer("peer_generation"),

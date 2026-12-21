@@ -66,8 +66,6 @@ export const PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS = [5_000, 15_000, 4
 export const PRIMARY_AGENT_LINK_EXCHANGE_MAX_ANSWER_BYTES = 16 * 1024;
 /** The keys one half trusts for acts: those recorded at the make and at a re-issue, and those a trusted key signed for. */
 export const PRIMARY_AGENT_LINK_TRUSTED_KEYS_PER_HALF = 8;
-/** The longest name the other server may give itself on an act, kept only as its claim. */
-export const PRIMARY_AGENT_LINK_ACT_CLAIMED_NAME_MAX_CHARS = 80;
 
 /** The machine codes of acts: the sending agent's routes and the exchange between servers. */
 export const PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES = {

@@ -13,7 +13,6 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
-  PRIMARY_AGENT_LINK_ACT_CLAIMED_NAME_MAX_CHARS,
   PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS,
   PRIMARY_AGENT_LINK_ACT_OPERATIONS,
   PRIMARY_AGENT_LINK_ACT_RECEIPT_RETENTION_MS,
@@ -646,21 +645,14 @@ export async function sendPrimaryAgentLinkAct(
     return { receipt: receiptOf(settled, true), created: false };
   }
 
-  const senderName = await agentName(db, actor.agentId);
   const answer = await exchange(db, link, {
     kind: "act", attempt: "run", generation: row.localGeneration, peerGeneration: row.peerGeneration ?? undefined,
     actId: row.actId, requestSha256: row.requestSha256, operation: row.operation, arguments: input.arguments,
-    ...(senderName ? { senderName } : {}),
   });
   const settled = await applyAnswer(db, row, readAnswer(answer, row.actId));
   if (answer.status !== 0 && answer.status !== 200) await recordPrimaryAgentLinkPeerAnswer(db, link, row.localGeneration, answer);
   if (settled.state === "outcome_unknown") scheduleStatusQueries(db, settled);
   return { receipt: receiptOf(settled, !created), created };
-}
-
-async function agentName(db: Db, agentId: string) {
-  const [row] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
-  return row?.name?.trim().slice(0, PRIMARY_AGENT_LINK_ACT_CLAIMED_NAME_MAX_CHARS) || null;
 }
 
 /** The calling primary agent reads its own receipt of one act, with the same run, person and credential checks as the send. */
@@ -755,7 +747,6 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
     return exchangeRefusal(422, CODES.envelopeInvalid, "The act's request does not match its hash.");
   }
   const requestSha256 = envelope.requestSha256;
-  const claimedName = envelope.senderName?.trim().slice(0, PRIMARY_AGENT_LINK_ACT_CLAIMED_NAME_MAX_CHARS) || null;
   const accepted = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     // The half under its lock: every stored stop, the member, the person's current primary agent.
@@ -818,7 +809,7 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
     await recordPrimaryAgentLinkAudit(tx, {
       companyId: link.companyId, linkId: link.id, event: "act_received", direction: "inbound", userId: link.userId,
       primaryAgentId: actingAgentId, actId, operation: operation!.slice(0, 64), requestSha256, attempt: "run", result: "in_progress",
-      originLabel: label, peerClaimedName: claimedName,
+      originLabel: label,
       localGeneration: link.stopGeneration, peerGeneration: envelope.generation, actorType: "agent", actorId: actingAgentId,
     });
     // The act's own rules, before anything runs: the list, the request's form, and the receiving primary agent's state.
@@ -855,7 +846,7 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
       source: "primary_agent_link",
     };
     try {
-      outcome = await runWithPrimaryAgentLinkActOrigin({ linkId: link.id, actId: row.actId, agentId: actingAgentId, label, claimedName },
+      outcome = await runWithPrimaryAgentLinkActOrigin({ linkId: link.id, actId: row.actId, agentId: actingAgentId, label },
         () => OPERATIONS[listed].run({ db, call, actor, companyId: link.companyId, args, target: targetAgentId }));
     } catch (error) {
       logger.warn({ linkId: link.id, actId: row.actId, err: error instanceof Error ? error.name : "Error" }, "primary agent link act failed to run");

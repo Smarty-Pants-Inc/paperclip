@@ -320,8 +320,6 @@ export interface PrimaryAgentLinkAuditEvent {
   settledAt: string | null;
   /** On the sending server: the person's chat message that started the run that sent the act. */
   originCommentId: string | null;
-  /** On the receiving server: the name the other server gave itself, kept only as its claim. */
-  peerClaimedName: string | null;
   actorType: "user" | "agent" | "system";
   actorId: string;
   createdAt: string;
@@ -345,14 +343,13 @@ export interface PrimaryAgentLinkExchangeEnvelope {
   refusal?: PrimaryAgentLinkPeerRefusal;
   /**
    * For `act`: the act's id on both servers, the hash of its request, the attempt (`run` or `status`), and for
-   * `run` the operation and its arguments; optionally the name the sender gives itself (kept only as its claim).
+   * `run` the operation and its arguments.
    */
   actId?: string;
   requestSha256?: string;
   attempt?: "run" | "status";
   operation?: string;
   arguments?: Record<string, string | number | boolean | null>;
-  senderName?: string;
 }
 
 /** The claims of a signed link statement. */

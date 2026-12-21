@@ -1,5 +1,5 @@
 {
-  "id": "89ac24a4-b43c-46f9-b287-e3811ede28e2",
+  "id": "472c0732-9d07-41a7-8ab2-995995627ed7",
   "prevId": "9021a6ac-9ada-4496-bad4-59fe42dad132",
   "version": "7",
   "dialect": "postgresql",
@@ -60583,12 +60583,6 @@
         "origin_comment_id": {
           "name": "origin_comment_id",
           "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "peer_claimed_name": {
-          "name": "peer_claimed_name",
-          "type": "text",
           "primaryKey": false,
           "notNull": false
         },

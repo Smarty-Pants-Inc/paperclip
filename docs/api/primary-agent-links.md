@@ -405,9 +405,10 @@ started the run. The receiving row names where the act came from, for example
 "Ada's Smarty on Acorn, over the link (a.example.test)", built only from that
 half's own stored fields when the row is written: the person's name there, the
 label the instance admin gave the other company (or, with no label, the other
-server's host and company id) and the other server's host. A name the other
-server gives itself is kept beside it, at most 80 characters, only as its claim
-(`peerClaimedName`). Every activity row the call writes
+server's host and company id) and the other server's host. Nothing the other
+server says about itself is part of that name or kept anywhere: an envelope
+with a field the exchange does not list is refused (`422 envelope_invalid`)
+before anything is stored. Every activity row the call writes
 there carries the same name and the act id (`details.viaPrimaryAgentLink`), so
 the company's activity view shows it. Rows never hold a body, a query, a
 statement or a key.

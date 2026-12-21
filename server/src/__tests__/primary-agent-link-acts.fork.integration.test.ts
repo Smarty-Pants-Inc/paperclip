@@ -527,7 +527,9 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(rowA).toMatchObject({ event: "act_sent", direction: "outbound", result: "settled", httpStatus: 200, operation: "agent.model.update",
       attempt: "run", userId: w.pA, primaryAgentId: w.saP, runId: pat.runId, taskId: pat.issueId, originCommentId: pat.commentId });
     expect(rowB).toMatchObject({ event: "act_received", direction: "inbound", result: "settled", httpStatus: 200, operation: "agent.model.update",
-      attempt: "run", userId: w.pB, primaryAgentId: w.sbP, originLabel: patOrigin(), peerClaimedName: "Pat's primary agent" });
+      attempt: "run", userId: w.pB, primaryAgentId: w.sbP, originLabel: patOrigin() });
+    // The sending server gives no name of its own, and B shows none.
+    expect(rowB).not.toHaveProperty("peerClaimedName");
     expect(rowA!.requestSha256).toBe(rowB!.requestSha256);
     expect(rowA!.localGeneration).toBe(rowB!.peerGeneration);
     // No body, model, statement or key in either audit.
@@ -1013,10 +1015,11 @@ const support = await getEmbeddedPostgresTestSupport();
       const altered = body1.replace(`"actId":"${actId1}"`, `"actId":"${randomUUID()}"`);
       const changedBody = await peer.post(peer.statement(k1, { toUser: rae, fromUser: remoteRae, kind: "act", body: body1 }), altered);
       results.bodyChanged = [changedBody.status, changedBody.body?.code];
-      // A sending name of the other server's own: kept only as its claim; the name B shows is built from its half.
-      const named = await sendAct(k1, await envelope("agent.model.read", { senderName: "Someone else's Smarty" }));
-      const tooLongName = await sendAct(k1, await envelope("agent.model.read", { senderName: "x".repeat(81) }));
-      results.named = [named.status, named.body?.result, tooLongName.status, tooLongName.body?.code];
+      // An envelope that claims another name for the sender: the envelope's rule for fields it does not list refuses
+      // it, the name B shows stays built from its half, and the claimed name (with a marker in it) is stored nowhere.
+      const marker = `claimed-name-marker-${randomUUID()}`;
+      const named = await sendAct(k1, await envelope("agent.model.read", { senderName: `Someone else's agent ${marker}` }));
+      results.named = [named.status, named.body?.code];
       // An operation that is not on the act list (answering an approval, in this cut): refused by the list, and recorded.
       const notListed = await sendAct(k1, await envelope("approval.approve"));
       results.notListed = [notListed.status, notListed.body?.status, notListed.body?.refusal?.code];
@@ -1060,7 +1063,7 @@ const support = await getEmbeddedPostgresTestSupport();
         statusQueries: ["settled", "not_found"],
         usedTwice: [409, "statement_replayed"],
         bodyChanged: [401, "assertion_invalid"],
-        named: [200, "settled", 422, "envelope_invalid"],
+        named: [422, "envelope_invalid"],
         notListed: [200, 422, "operation_not_allowed"],
         plannedRotation: [200, "settled"],
         vouched: true,
@@ -1074,8 +1077,20 @@ const support = await getEmbeddedPostgresTestSupport();
       const acts = recorded.events.filter((event) => event.event === "act_received");
       const raeOrigin = `Rae's Smarty on Juniper, over the link (${new URL(peer.base).host})`;
       expect(acts.every((event) => event.originLabel === raeOrigin)).toBe(true);
-      expect(acts.filter((event) => event.peerClaimedName).map((event) => event.peerClaimedName)).toEqual(["Someone else's Smarty"]);
-      expect(acts.map((event) => event.result).sort()).toEqual(["refused", "settled", "settled", "settled", "settled"]);
+      expect(acts.some((event) => "peerClaimedName" in event)).toBe(false);
+      expect(acts.map((event) => event.result).sort()).toEqual(["refused", "settled", "settled", "settled"]);
+      // Every table of B's database, every row read as text: the marker is in none of them.
+      const tables = await b.db.execute(sql`select table_schema, table_name from information_schema.tables
+        where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog', 'information_schema')`) as unknown as
+        Array<{ table_schema: string; table_name: string }>;
+      expect(tables.length).toBeGreaterThan(100);
+      const holding: string[] = [];
+      for (const table of tables) {
+        const rows = await b.db.execute(sql`select count(*)::int as n from ${sql.identifier(table.table_schema)}.${sql.identifier(table.table_name)} t
+          where strpos(t::text, ${marker}) > 0`) as unknown as Array<{ n: number }>;
+        if ((rows[0]?.n ?? 0) > 0) holding.push(`${table.table_schema}.${table.table_name}`);
+      }
+      expect(holding).toEqual([]);
       // One row when the emergency key was refused, and one when the old key was refused after the re-issue.
       expect(recorded.events.filter((event) => event.event === "acts_reissue_needed")).toHaveLength(2);
 

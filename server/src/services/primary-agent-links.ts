@@ -106,7 +106,6 @@ export type PrimaryAgentLinkAuditInput = {
   attempt?: string | null;
   settledAt?: Date | null;
   originCommentId?: string | null;
-  peerClaimedName?: string | null;
 } & PrimaryAgentLinkActor;
 
 /**
@@ -142,7 +141,6 @@ export async function recordPrimaryAgentLinkAudit(tx: Db, row: PrimaryAgentLinkA
     attempt: row.attempt ?? null,
     settledAt: row.settledAt ?? null,
     originCommentId: row.originCommentId ?? null,
-    peerClaimedName: row.peerClaimedName ?? null,
     actorType: row.actorType,
     actorId: row.actorId,
   });
@@ -438,7 +436,6 @@ function auditView(row: typeof primaryAgentLinkAuditEvents.$inferSelect): Primar
     attempt: row.attempt,
     settledAt: iso(row.settledAt),
     originCommentId: row.originCommentId,
-    peerClaimedName: row.peerClaimedName,
     actorType: row.actorType,
     actorId: row.actorId,
     createdAt: row.createdAt.toISOString(),

@@ -39,7 +39,6 @@ ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "request_sha256" text;-
 ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "attempt" text;--> statement-breakpoint
 ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "settled_at" timestamp with time zone;--> statement-breakpoint
 ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "origin_comment_id" uuid;--> statement-breakpoint
-ALTER TABLE "primary_agent_link_audit_events" ADD COLUMN "peer_claimed_name" text;--> statement-breakpoint
 ALTER TABLE "primary_agent_link_seen_statements" ADD COLUMN "kind" text;--> statement-breakpoint
 ALTER TABLE "primary_agent_links" ADD COLUMN "trusted_keys" jsonb;--> statement-breakpoint
 ALTER TABLE "primary_agent_links" ADD COLUMN "trust_recorded_at" timestamp with time zone;--> statement-breakpoint
