@@ -78,7 +78,8 @@ export function useReasoningDisplay(adapterType?: string, agentId?: string | nul
     save(value, true);
   });
   const request = mutation.variables;
-  const error = request?.owner === userId && !request?.onlyIfUnset ? mutation.error : null;
+  // A failed save's error shows only under the account and agent it was for.
+  const error = request?.owner === userId && request?.id === agent && !request?.onlyIfUnset ? mutation.error : null;
   return { ...shown, canSave: Boolean(companyId && userId && agent), error, setDisplay: (display: ReasoningDisplay) => save(display) };
 }
 

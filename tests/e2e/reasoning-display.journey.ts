@@ -145,8 +145,9 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
     adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
   });
-  const [first, second, earlier, newer, failing, racing] = [
+  const [first, second, earlier, newer, failing, racing, original, replacement] = [
     await agent("First"), await agent("Second"), await agent("Earlier"), await agent("Newer"), await agent("Failing"), await agent("Racing"),
+    await agent("Original"), await agent("Replacement"),
   ];
   const savedChoice = async (agentId: string) => (await api<{ reasoningDisplay?: Record<string, string> }>(page, "/api/workspace-preferences/me")).reasoningDisplay?.[agentId];
   const earlierKey = (agentId: string) => `paperclip.reasoning-display.${userId}.${agentId}`;
@@ -301,6 +302,34 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       await page.unroute("**/workspace-preferences/me");
       await page.reload();
       await soft(await showReasoning(page), "the row after a reload, after an edit during the import").toHaveValue("inline");
+    });
+
+    await test.step("a failed save's error stays with its agent when the task's assignee changes", async () => {
+      const task = await api<{ identifier: string }>(page, `/api/companies/${company.id}/issues`, "POST", {
+        title: "Show reasoning across assignees", status: "backlog", assigneeAgentId: original.id,
+      });
+      await page.goto(`/${company.issuePrefix}/issues/${task.identifier}`);
+      const select = await showReasoning(page);
+      await expect(select).toHaveValue("inline");
+      await page.route("**/workspace-preferences/me", route => route.request().method() === "PUT" ? route.abort() : route.fallback());
+      const failedSave = page.waitForEvent("requestfailed", { predicate: isSave, timeout: 15_000 });
+      await select.selectOption("folded");
+      await failedSave;
+      await page.unroute("**/workspace-preferences/me");
+      await expect(saveError, "the error under the agent whose save failed").toBeVisible();
+      // The task chat keeps its composer, and its settings, while the person picks another assignee.
+      const assign = async (name: string) => {
+        await page.getByRole("button", { name: "Choose assignee" }).click();
+        await page.getByRole("listbox", { name: "Assignees" }).getByRole("option", { name }).click();
+        const row = await showReasoning(page);
+        await expect(page.getByRole("button", { name: "Choose assignee" })).toContainText(name);
+        return row;
+      };
+      await soft(await assign("Replacement"), "the new assignee's row after the other agent's failed save").toHaveValue("inline");
+      await soft(saveError, "the other agent's error under the new assignee").toBeHidden();
+      await soft(await assign("Original"), "the row of the agent whose save failed, shown again").toHaveValue("inline");
+      await soft(saveError, "the error when the agent whose save failed is shown again").toBeVisible();
+      soft(await savedChoice(replacement.id), "the new assignee's saved choice").toBeUndefined();
     });
 
     await test.step("(f) a sign-out and sign-in", async () => {
