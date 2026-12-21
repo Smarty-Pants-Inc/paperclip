@@ -318,6 +318,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
         },
       })) : [];
   const compatibleCandidateInputs: SessionMetadataInput[] = [...compatibleInputs, ...legacyInputs, ...previousPiInputs];
+  // Fork: read the short-lived expanded writer only on a miss. Always save
+  // the primary fingerprint so older servers can resume this turn too.
+  if (managedAiRuntime && storedFingerprintDiffers) {
+    compatibleCandidateInputs.push({ ...sessionConfigMetadataInput, retainExpandedAuthPlaceholders: true });
+  }
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
     compatibleCandidateInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
