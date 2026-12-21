@@ -26,6 +26,8 @@ type QueuedRunSeed = {
   runnerProfileJson?: Record<string, unknown>;
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: "transient_failure";
+  /** The server-owned held-input marker; see heldInputAuthorId. */
+  resultJson?: { quotaInputHeld: true };
 };
 
 type SaveWakeReceipt =
@@ -37,6 +39,8 @@ type DeferredCommentCandidate = {
   reason: string | null;
   idempotencyKey: string | null;
   payload: unknown;
+  requestedByActorType?: string | null;
+  requestedByActorId?: string | null;
 };
 
 export type FreshIssueRunStore<Run> = {
@@ -77,6 +81,13 @@ type FreshIssueRunInput = {
   boardRetryReceiptId?: string;
   /** Server-validated source questions still owed by this person's Retry, not undelivered legacy input. */
   retryQuestionCommentIds?: string[];
+  /** The run carries this person's input from a run stopped before provider work. It takes no other person's saved
+   * comment (that comment keeps its own turn) and is marked as holding input, so later admission keeps it to one person. */
+  heldInputAuthorId?: string;
+  /** The agent keeps each run's input to one person (a Google Antigravity agent with the quota fallback set). The run
+   * adopts only saved comments by its own person: the held-input author, else the requesting person, else the author of
+   * the first saved comment. Another person's saved comment stays saved for its own turn. */
+  oneAuthorInput?: boolean;
   /** The new comment that won admission over an interrupted, ordered batch. */
   interruptedFollowupCommentId?: string;
   failedChatRetryReceiptId?: string;
@@ -169,9 +180,22 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     // A saved-input carrier already has its opening. A recorded recovery has
     // none yet: it must still collect input parked behind the original hold.
     const collectParked = !input.retryOnlySource && !contextSnapshot.savedInputFreshContinuation;
+    // One person's input per run: the held-input author, else the person whose saved message this run was asked to send
+    // (the required receipt), else the requesting person, else the author of the first saved comment.
+    const userOf = (wake: DeferredCommentCandidate | undefined) =>
+      wake?.requestedByActorType === "user" ? readNonEmptyString(wake.requestedByActorId) : null;
+    const onlyAuthorId = input.heldInputAuthorId ?? (input.oneAuthorInput
+      ? userOf(candidates.find(wake => wake.id === requiredReceiptId))
+        ?? (receipt.requestedByActorType === "user" ? readNonEmptyString(receipt.requestedByActorId) : null)
+        ?? userOf(candidates.find(wake => wake.id !== savedId && isOrdinaryBoardComment(wake) && wake.requestedByActorType === "user"))
+      : null);
     const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (collectParked && isOrdinaryBoardComment(wake))));
+      wake.id === input.boardRetryReceiptId || (collectParked && isOrdinaryBoardComment(wake) &&
+        (!onlyAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
+      // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
+      // own turn. System and agent wakes are unchanged.
+      .filter(wake => !onlyAuthorId || wake.requestedByActorType !== "user" || wake.requestedByActorId === onlyAuthorId);
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId
@@ -237,6 +261,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
         scheduledRetryAttempt: input.reconciledRestoreRetryCount,
         scheduledRetryReason: "transient_failure",
       } : {}),
+      ...(input.heldInputAuthorId ? { resultJson: { quotaInputHeld: true } as const } : {}),
     });
     await input.recordContinuationDelivery(run.id);
     await store.bindReceipts({

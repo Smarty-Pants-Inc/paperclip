@@ -44,6 +44,10 @@ import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/ref
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
+import {
+  carriesInput, QUOTA_INPUT_HELD, saveStoppedPreProviderInputForAuthor, STOPPED_PRE_PROVIDER_INPUT_KEY_PREFIX,
+  undeliveredPreProviderInput, withoutWithdrawnSavedQuestion,
+} from "../../../services/pre-provider-input-carry.js";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
@@ -616,6 +620,22 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return await handedBackReceiptCurrent(tx, task, agentId, decision) ? null : "not_current";
     },
 
+    async recheckSavedStoppedInput({ companyId, issueId, candidate, now }) {
+      const [row] = await tx.select({ key: agentWakeupRequests.idempotencyKey }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, candidate.id)));
+      if (!row?.key?.startsWith(STOPPED_PRE_PROVIDER_INPUT_KEY_PREFIX)) return candidate;
+      const payload = await withoutWithdrawnSavedQuestion(tx as unknown as Db, { companyId, agentId: candidate.agentId, issueId,
+        payload: candidate.payload });
+      if (payload === candidate.payload) return candidate;
+      if (!queuedCommentIdsFromWakePayload(payload).length) return "withdrawn";
+      const [rewritten] = await tx.update(agentWakeupRequests)
+        .set({ payload, source: "issue", triggerDetail: "comment", updatedAt: now })
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, candidate.id),
+          eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS)))
+        .returning();
+      return rewritten ? toDeferredWakeCandidate(rewritten) : null;
+    },
+
     async getPauseHoldFacts({ companyId, issueId, wakeAgentId, deferredContextSeed, requestedByActorType, requestedByActorId }) {
       const activePauseHold = await treeControlSvc.getActivePauseHoldGate(companyId, issueId);
       if (!activePauseHold) {
@@ -929,6 +949,29 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           ),
         );
 
+      // A stopped run's undelivered pre-provider input is the next turn's input. When another person's saved wake
+      // won this release, keep that input as its own saved wake for its author behind the promoted run so it is
+      // not lost with the finishing run and never merges into the other person's promoted run.
+      const [promotedWake] = await tx.select({
+        requestedByActorType: agentWakeupRequests.requestedByActorType,
+        requestedByActorId: agentWakeupRequests.requestedByActorId,
+      }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        eq(agentWakeupRequests.id, input.wakeId),
+      )).limit(1);
+      if (promotedWake?.requestedByActorType === "user" && promotedWake.requestedByActorId) {
+        const [stopped] = await tx.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, input.companyId),
+          eq(heartbeatRuns.id, input.finishingRun.id),
+        )).limit(1);
+        if (stopped) {
+          await saveStoppedPreProviderInputForAuthor(tx as unknown as Db, {
+            run: stopped, issueId: input.issue.id,
+            promotedByUserId: promotedWake.requestedByActorId, now: input.now,
+          });
+        }
+      }
+
       return toRunSummary(newRun);
     },
 
@@ -1096,6 +1139,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       now,
     }) {
       await notifyChatRunMilestones(tx, { companyId, issueId: issue.id });
+      // A run stopped before provider work never delivered the person's input it held. The recovery is its next turn.
+      const [stopped] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.id, finishingRun.id), eq(heartbeatRuns.agentId, recoveryAgent.id)));
+      const carried = stopped ? await undeliveredPreProviderInput(tx as unknown as Db, { run: stopped, issueId: issue.id }) : {};
+      // The carried input belongs to one person; the marker keeps another person's input out of this run.
+      const held = carriesInput(carried);
+      if (held) contextSnapshot = { ...contextSnapshot, ...carried };
       const wakeupRequest = await tx
         .insert(agentWakeupRequests)
         .values({
@@ -1124,6 +1174,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           status: "queued",
           wakeupRequestId: wakeupRequest.id,
           contextSnapshot,
+          ...(held ? { resultJson: { ...QUOTA_INPUT_HELD } } : {}),
           responsibleUserId,
           sessionIdBefore: sessionBefore,
           retryOfRunId: finishingRun.id,
@@ -1495,7 +1546,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
     },
 
     async findExistingDeferredWake(
-      { companyId, agentId, issueId, chatConversationId, durableActor },
+      { companyId, agentId, issueId, chatConversationId, durableActor, onePersonAuthorId },
     ) {
       assertAdmissionCompany(admittedCompanyId, companyId);
       const row = await tx
@@ -1548,6 +1599,18 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
                         agentWakeupRequests.requestedByActorId,
                         durableActor.id,
                       ),
+                ]
+              : []),
+            // One person's input per turn: join only this person's own wake, and only one that holds no other author's comment.
+            ...(onePersonAuthorId
+              ? [
+                  eq(agentWakeupRequests.requestedByActorType, "user"),
+                  eq(agentWakeupRequests.requestedByActorId, onePersonAuthorId),
+                  sql`not exists (select 1 from ${issueComments} saved where saved.company_id = ${companyId}
+                    and saved.issue_id = ${issueId}::uuid
+                    and (saved.id::text = ${agentWakeupRequests.payload}->>'commentId'
+                      or coalesce(${agentWakeupRequests.payload}->${DEFERRED_WAKE_CONTEXT_KEY}::text->'wakeCommentIds', '[]'::jsonb) ? saved.id::text)
+                    and (saved.author_type <> 'user' or saved.author_user_id is distinct from ${onePersonAuthorId}))`,
                 ]
               : []),
           ),
@@ -2300,6 +2363,8 @@ export function createFreshIssueRunStore(
             reason: agentWakeupRequests.reason,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
             payload: agentWakeupRequests.payload,
+            requestedByActorType: agentWakeupRequests.requestedByActorType,
+            requestedByActorId: agentWakeupRequests.requestedByActorId,
           }).from(agentWakeupRequests).where(and(
             eq(agentWakeupRequests.companyId, companyId),
             inArray(agentWakeupRequests.agentId, handoff ? [agentId, handoff.agentId] : [agentId]),
