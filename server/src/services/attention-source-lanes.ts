@@ -14,7 +14,7 @@ import {
 } from "@paperclipai/db";
 import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
-import { firstApprovalIssueId } from "./approval-visibility.js";
+import { firstApprovalIssueId, readableApprovalResponsibleUserId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
 import { loadDecisionLane } from "./attention-decision-lane.js";
@@ -135,6 +135,7 @@ async function loadApprovalLane(
       .select({
         id: approvals.id,
         linkedIssueId: firstApprovalIssueId(),
+        readableApprovalUserId: readableApprovalResponsibleUserId(),
         type: approvals.type,
         status: approvals.status,
         requestedByAgentId: approvals.requestedByAgentId,
