@@ -124,6 +124,7 @@ import { getSecretProvider } from "../../secrets/provider-registry.js";
 import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 import { workspaceFileResourceService } from "../workspace-file-resources.js";
 import { badRequest, forbidden, notFound, HttpError, unprocessable } from "../../errors.js";
+import { PersistedExecutionWaitRefusal } from "../deferred-execution-wait.js";
 import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runner-api-catalog.js";
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, RUNNER_API_KEEP_NAMESPACE, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
@@ -451,6 +452,17 @@ function record(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
+}
+
+/** A wake refused after its mutation committed and its wait was saved is a
+ * deferred outcome of the committed call, not a failed call. */
+function deferredWake(error: PersistedExecutionWaitRefusal): Record<string, unknown> {
+  const details = record(error.details);
+  return {
+    status: "deferred",
+    reason: typeof details.scopeType === "string" ? "budget.blocked" : "agent.not_invokable",
+    message: error.message,
+  };
 }
 
 function canonicalJson(value: unknown): string {
@@ -3752,24 +3764,29 @@ export class PaperclipRunnerToolAuthority {
       ? task.assigneeActorId
       : null;
     if (this.binding.enqueueWakeup && assignedAgentId && scheduledWakeIds.length > 0) {
-      await this.binding.enqueueWakeup(assignedAgentId, {
-        source: "assignment",
-        triggerDetail: "system",
-        reason: "issue_assigned",
-        payload: {
-          issueId: childId,
-          mutation: "create_child",
-          parentIssueId: task.parentId ?? null,
-        },
-        idempotencyKey: scheduledWakeIds[0]!,
-        requestedByActorType: "agent",
-        requestedByActorId: this.binding.agentId,
-        contextSnapshot: {
-          issueId: childId,
-          source: "paperclip_runner.create_task",
-          parentIssueId: task.parentId ?? null,
-        },
-      });
+      try {
+        await this.binding.enqueueWakeup(assignedAgentId, {
+          source: "assignment",
+          triggerDetail: "system",
+          reason: "issue_assigned",
+          payload: {
+            issueId: childId,
+            mutation: "create_child",
+            parentIssueId: task.parentId ?? null,
+          },
+          idempotencyKey: scheduledWakeIds[0]!,
+          requestedByActorType: "agent",
+          requestedByActorId: this.binding.agentId,
+          contextSnapshot: {
+            issueId: childId,
+            source: "paperclip_runner.create_task",
+            parentIssueId: task.parentId ?? null,
+          },
+        });
+      } catch (error) {
+        if (!(error instanceof PersistedExecutionWaitRefusal)) throw error;
+        return { ...record(result), wake: deferredWake(error) };
+      }
     }
     return result;
   }
@@ -3985,13 +4002,27 @@ export class PaperclipRunnerToolAuthority {
     // Replay repairs a failed dispatch. The durable wake key and state/version guard
     // prevent duplicate successors and prevent waking a later, unrelated assignment.
     if (assigneeAgentId && result.scheduledWakeIds.length && this.binding.enqueueWakeup) {
-      await this.binding.enqueueWakeup(assigneeAgentId, {
-        source: "assignment", triggerDetail: "system", reason: "issue_assigned",
-        payload: { issueId: taskId, mutation: "reassign_task", reason },
-        idempotencyKey: result.scheduledWakeIds[0]!, requestedByActorType: "agent", requestedByActorId: this.binding.agentId,
-        contextSnapshot: { issueId: taskId, source: "paperclip_runner.reassign_task", reassignmentReason: reason },
-        issueStateGuard: { statuses: ["todo"], assigneeAgentId, statusVersion: result.stateRevision },
-      });
+      try {
+        await this.binding.enqueueWakeup(assigneeAgentId, {
+          source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+          payload: { issueId: taskId, mutation: "reassign_task", reason },
+          idempotencyKey: result.scheduledWakeIds[0]!, requestedByActorType: "agent", requestedByActorId: this.binding.agentId,
+          contextSnapshot: { issueId: taskId, source: "paperclip_runner.reassign_task", reassignmentReason: reason },
+          issueStateGuard: { statuses: ["todo"], assigneeAgentId, statusVersion: result.stateRevision },
+        });
+      } catch (error) {
+        if (!(error instanceof PersistedExecutionWaitRefusal)) throw error;
+        const [row] = await this.db.select({
+          id: issues.id, identifier: issues.identifier, status: issues.status, assigneeAgentId: issues.assigneeAgentId,
+        }).from(issues).where(and(eq(issues.id, taskId), eq(issues.companyId, this.binding.companyId))).limit(1);
+        return {
+          ...record(result),
+          ...(row ? { task: {
+            id: row.id, identifier: row.identifier, status: row.status, assigneeActorId: row.assigneeAgentId,
+          } } : {}),
+          wake: deferredWake(error),
+        };
+      }
     }
     return result;
   }

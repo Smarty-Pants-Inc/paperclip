@@ -1,4 +1,29 @@
 import { piTaskChoices } from "./hire-agent.js";
+const deferredWakeSchema = {
+  "type": "object",
+  "description": "Present when the committed assignment wake was deferred because the assignee is temporarily unavailable.",
+  "properties": {
+    "status": { "const": "deferred" },
+    "reason": { "type": "string", "minLength": 1 },
+    "message": { "type": "string" }
+  },
+  "required": ["status", "reason", "message"],
+  "additionalProperties": false
+} as const;
+
+const reassignTaskSchema = {
+  "type": "object",
+  "description": "Present when the committed reassignment wake was deferred because the assignee is temporarily unavailable.",
+  "properties": {
+    "id": { "type": "string", "minLength": 1 },
+    "identifier": { "type": ["string", "null"] },
+    "status": { "type": "string", "minLength": 1 },
+    "assigneeActorId": { "type": ["string", "null"] }
+  },
+  "required": ["id", "identifier", "status", "assigneeActorId"],
+  "additionalProperties": false
+} as const;
+
 /** Canonical definition and documentation for `reassign_task`. */
 export const reassignTaskAction = {
   "id": "reassign_task",
@@ -172,7 +197,9 @@ export const reassignTaskAction = {
             },
             "maxItems": 200,
             "uniqueItems": true
-          }
+          },
+          "wake": deferredWakeSchema,
+          "task": reassignTaskSchema
         },
         "required": [
           "commandId",
