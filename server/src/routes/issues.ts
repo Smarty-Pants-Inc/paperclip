@@ -18167,7 +18167,7 @@ export function issueRoutes(
               const recipients = await lockStopDependents(tx as unknown as Db, updated);
               if (recipients.some(row => row.id === updated.parentId)) stopRelayParentId = updated.parentId;
               else {
-                const relay = await relayChildStop(tx as unknown as Db, updated);
+                const relay = await relayChildStop(tx as unknown as Db, updated, "patch");
                 if (relay?.parent.assigneeAgentId && !isClosedIssueStatus(relay.parent.status)) stopRelayParentId = relay.parent.id;
               }
               await relayDependentStops(tx as unknown as Db, updated, recipients);

@@ -5,6 +5,7 @@ import { logActivityAfterCommit } from "./activity-log.js";
 import { issueService } from "./issues.js";
 import { canActorReadIssuePrivacy, type IssuePrivacyRow } from "./authorization.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+import { canReceiveDependencyStop, dependencyStopKey } from "./recovery/dependency-stop.fork.js";
 
 type ChildStopIssue = Pick<
   typeof issues.$inferSelect,
@@ -120,7 +121,7 @@ async function directParentReportDisabledForIssue(db: Db, issue: ChildStopIssue)
  * for a former parent cannot suppress the new parent's wake. No child text is copied into the parent comment
  * or wake: the child may be a low-trust worker.
  */
-export async function relayChildStop(tx: Db, child: ChildStopIssue) {
+export async function relayChildStop(tx: Db, child: ChildStopIssue, source: "patch" | "internal" = "internal") {
   if (
     !child.parentId ||
     (child.status !== "blocked" && child.status !== "cancelled")
@@ -137,15 +138,20 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue) {
     if (child.changes?.status) await relayDependentStops(tx, child, dependent);
     return null;
   }
-  // A stored link is visible to every parent reader, not just its current
-  // assignee. Only identify children readable without a personal grant.
-  if (!await canActorReadIssuePrivacy(tx, { type: "none" }, child)) {
-    const parents = await tx.select().from(issues).where(and(
+  // Only the original PATCH contract links an open child. Native and
+  // recovery notices must stay safe even if access changes before delivery.
+  const open = await canActorReadIssuePrivacy(tx, { type: "none" }, child);
+  const linked = source === "patch" && open;
+  if (!linked) {
+    const [parent] = await tx.select().from(issues).where(and(
       eq(issues.companyId, child.companyId), eq(issues.id, child.parentId),
     )).for("update", { noWait: true });
-    return relayDependentStops(tx, child, parents, undefined, "child");
+    if (!parent || (parent.assigneeAgentId
+      ? !await canReceiveDependencyStop(tx, parent, parent.assigneeAgentId) : !open)) return null;
   }
-  const relay = await issueService(tx).addStopRelayCommentIfNeeded(child, tx);
+  const relay = await issueService(tx).addStopRelayCommentIfNeeded(child, tx, linked ? undefined : {
+    recipientId: child.parentId, relation: "child", key: dependencyStopKey(child.parentId, child.id, `child:${child.status}`),
+  });
   if (!relay) return null;
   const { parent, comment, relayKey } = relay;
   await logActivityAfterCommit(tx, {
@@ -159,9 +165,7 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue) {
     details: {
       commentId: comment.id,
       source: "child_stop_relay",
-      childIssueId: child.id,
-      childIdentifier: child.identifier,
-      childStatus: child.status,
+      ...(linked ? { childIssueId: child.id, childIdentifier: child.identifier, childStatus: child.status } : {}),
     },
   });
   if (
@@ -176,7 +180,7 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue) {
       issueId: parent.id,
       agentId: parent.assigneeAgentId,
       reason: "issue_commented",
-      idempotencyKey: `${relayKey}:parent:${parent.id}`,
+      idempotencyKey: linked ? `${relayKey}:parent:${parent.id}` : `issue-stop-relay:comment:${comment.id}:parent:${parent.id}`,
       requestedByActorId: "issue_stop_relay",
       payload: {
         commentId: comment.id,
@@ -187,8 +191,7 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue) {
         wakeCommentId: comment.id,
         source: "issue.stop_relay",
         stopRelay: true,
-        childIssueId: child.id,
-        childStatus: child.status,
+        ...(linked ? { childIssueId: child.id, childStatus: child.status } : { dependencyStop: true }),
       },
     });
   }

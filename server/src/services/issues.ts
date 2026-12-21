@@ -9588,7 +9588,7 @@ export function issueService(db: Db) {
           }>,
         ) => rows[0] ?? null,
       );
-    if (!parent || (notice && (!parent.assigneeAgentId || ["done", "cancelled"].includes(parent.status)))) return null;
+    if (!parent || (notice && ((!parent.assigneeAgentId && notice.relation === "dependency") || ["done", "cancelled"].includes(parent.status)))) return null;
 
     const [comment] = await insertIssueComment(dbOrTx, {
       companyId: child.companyId,

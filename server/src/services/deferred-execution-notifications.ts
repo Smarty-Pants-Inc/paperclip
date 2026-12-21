@@ -35,11 +35,13 @@ export const nativeStatusWakeSourceSql = sql`(${agentWakeupRequests.requestedByA
   ${agentWakeupRequests.requestedByActorType} = 'system' and ${agentWakeupRequests.requestedByActorId} = 'issue_stop_relay'
   and ${agentWakeupRequests.source} = 'automation' and ${agentWakeupRequests.triggerDetail} = 'system'
   and ${agentWakeupRequests.reason} = 'issue_commented'
-  and ${relayContext}->>'source' = 'native_status_decision' and ${relayContext}->>'childStatus' in ('blocked', 'cancelled')
+  and ${relayContext}->>'source' = 'native_status_decision' and ${relayContext}->'stopRelay' = 'true'::jsonb
   and ${relayContext}->>'issueId' = ${agentWakeupRequests.payload}->>'issueId'
   and ${relayContext}->>'wakeCommentId' = ${agentWakeupRequests.payload}->>'commentId'
-  and ${agentWakeupRequests.idempotencyKey} = 'issue-stop-relay:' || (${relayContext}->>'childIssueId') || ':'
-    || (${relayContext}->>'childStatus') || ':parent:' || (${agentWakeupRequests.payload}->>'issueId')
+  and ${agentWakeupRequests.idempotencyKey} = 'issue-stop-relay:' || case
+    when ${relayContext}->'dependencyStop' = 'true'::jsonb then 'comment:' || (${agentWakeupRequests.payload}->>'commentId')
+    when ${relayContext}->>'childStatus' in ('blocked', 'cancelled') then (${relayContext}->>'childIssueId') || ':' || (${relayContext}->>'childStatus')
+  end || ':parent:' || (${agentWakeupRequests.payload}->>'issueId')
 ))`;
 
 /** A pure notice cannot lift a board block. Re-read the actual run and its
@@ -63,7 +65,10 @@ export async function isStopRelayDelivery(db: Db, input: {
     .where(and(eq(heartbeatRuns.id, id), eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${context}->'stopRelay' = 'true'::jsonb`,
-      sql`coalesce(${context}->'wakeCommentIds', '[]'::jsonb) <@ jsonb_build_array(${context}->>'wakeCommentId')`));
+      sql`coalesce(${context}->'wakeCommentIds', '[]'::jsonb) <@ jsonb_build_array(${context}->>'wakeCommentId')`,
+      // A later request can join at the first-turn seal, after checkout.
+      sql`(${context}#>>'{firstTurnQueuedInput,runId}' is distinct from ${heartbeatRuns.id}::text
+        or coalesce(${context}#>'{firstTurnQueuedInput,commentIds}', '[]'::jsonb) = '[]'::jsonb)`));
   // A resource gate replaces the dispatch with a new system receipt. Follow
   // only those proved links, keeping one comment and one intent throughout.
   let [run] = await read(input.runId);
