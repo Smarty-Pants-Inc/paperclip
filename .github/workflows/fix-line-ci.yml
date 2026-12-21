@@ -2126,10 +2126,11 @@ jobs:
           rc=0; pnpm run test:e2e $specs || rc=$?
           # The fork's own browser specs (*.fork.journey.ts) sit outside upstream's partition; each shard runs its share,
           # and the last shard also runs the serial ones on one worker.
+          # Each run writes its own report and results folders (FORK_JOURNEYS_RUN).
           journeys="node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts"
-          $journeys --project fork-parallel --shard=$(( ${{ matrix.shard_index }} + 1 ))/${{ matrix.shard_count }} --pass-with-no-tests || rc=$?
+          FORK_JOURNEYS_RUN=parallel $journeys --project fork-parallel --shard=$(( ${{ matrix.shard_index }} + 1 ))/${{ matrix.shard_count }} --pass-with-no-tests || rc=$?
           if [[ "${{ matrix.shard_index }}" == "$(( ${{ matrix.shard_count }} - 1 ))" ]]; then
-            $journeys --project fork-serial --workers=1 || rc=$?
+            FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 || rc=$?
           fi
           exit $rc
 
@@ -2141,6 +2142,8 @@ jobs:
           path: |
             tests/e2e/playwright-report/
             tests/e2e/test-results/
+            tests/e2e/playwright-report-fork-*/
+            tests/e2e/test-results-fork-*/
           retention-days: 14
 
       - name: Upload CI profile timings
