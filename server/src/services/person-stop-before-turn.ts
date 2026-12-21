@@ -32,7 +32,8 @@ export async function parkStoppedCommentReceipts(tx: Tx, run: Run, issueId: stri
   // unread message when someone else presses Stop; riders joined it the same way.
   const scope = and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.runId, run.id),
-    or(eq(agentWakeupRequests.id, run.wakeupRequestId ?? ""), eq(agentWakeupRequests.status, "coalesced")),
+    or(run.wakeupRequestId ? eq(agentWakeupRequests.id, run.wakeupRequestId) : undefined,
+      eq(agentWakeupRequests.status, "coalesced")),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
     inArray(agentWakeupRequests.requestedByActorType, ["agent", "user"]),
     inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment", "issue_execution_same_name"]));
