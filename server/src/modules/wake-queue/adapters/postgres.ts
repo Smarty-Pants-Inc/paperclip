@@ -10,6 +10,7 @@ import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../servic
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { taskClosedByAgentSql } from "../../../services/work-intent-outbox.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
@@ -110,6 +111,7 @@ import {
   isWorkspaceValidationFailedRun,
   parseObject,
   readNonEmptyString,
+  TERMINAL_TASK_DEFERRED_WAKE_REASON,
 } from "../domain/values.js";
 import type {
   DeferredWakeCandidate,
@@ -366,7 +368,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         paused: !invokability.invokable && invokability.reason === "paused" };
     },
 
-    async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+    async findNextDeferredWake({ companyId, issueId, excludedWakeIds, now }) {
+      const nowIso = (now ?? new Date()).toISOString();
       while (true) {
         const row = await tx
           .select()
@@ -378,6 +381,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+              // Release can precede the scheduled check. Compare the server's
+              // canonical UTC timestamps without casting caller payloads.
+              sql`(${agentWakeupRequests.payload}#>>'{heartbeatSkip,reason}' = 'issue_rewake_throttled'
+                and ${agentWakeupRequests.payload}#>>'{heartbeatSkip,nextAllowedAt}' > ${nowIso}) is not true`,
               excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
@@ -390,6 +397,19 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
+        // A cooldown preserves the comment, not authority over the task. Even
+        // explicit resume intent must respect a later reassignment or board close.
+        if (task && row.requestedByActorType === "agent" && parseObject(row.payload?.heartbeatSkip).reason === "issue_rewake_throttled") {
+          const reassigned = task.assigneeAgentId !== row.agentId;
+          const [close] = !reassigned && task.status === "done"
+            ? await tx.execute<{ byAgent: boolean }>(sql`select ${taskClosedByAgentSql(companyId, issueId)} as "byAgent"`)
+            : [];
+          if (reassigned || (task.status === "done" && close?.byAgent !== true)) {
+            await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId, now: now ?? new Date(),
+              reason: reassigned ? "Deferred task messages now belong to the current assignee" : TERMINAL_TASK_DEFERRED_WAKE_REASON });
+            continue;
+          }
+        }
         const candidate = toDeferredWakeCandidate(row);
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.
@@ -1516,6 +1536,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             eq(agentWakeupRequests.agentId, agentId),
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+            // An independent request must not inherit an agent comment's cooldown.
+            sql`${agentWakeupRequests.payload}#>>'{heartbeatSkip,reason}' is distinct from 'issue_rewake_throttled'`,
             // A run-detail Retry cannot absorb other requests or change sources.
             sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' is null`,
             // A passive handback cannot absorb a newly authorized request:

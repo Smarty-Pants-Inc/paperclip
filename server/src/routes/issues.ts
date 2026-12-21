@@ -17597,10 +17597,10 @@ export function issueRoutes(
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
-      // A dependency block's issue.updated is its release authority. Make it
-      // visible with the block so a later board decision can retire it.
+      // Release checks the block decision or who marked the task Done. Make
+      // the activity visible with the status, never after a saved wake can act.
       const persistTransitionActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId) ||
+        enteringReviewRequested || Boolean(reviewInteractionId) || updateFields.status === "done" ||
         (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
 
       const nextAssigneeAgentId =
