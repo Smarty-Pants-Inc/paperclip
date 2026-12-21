@@ -3,7 +3,7 @@ import { readPendingNativeRunStop } from "./native-cancellation-request.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
-import { currentControllerProcessStamp, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
+import { currentControllerProcessStamp, sameProcessSpace, UNKNOWN_PROCESS_SPACE } from "../controller-process-identity.js";
 import { readNativeSessionResumptionAgent, restoreNativeSessionExecution } from "./native-session-resumption-admission.js";
 import { getNativeReviewAssignment } from "./native-review-participant.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
@@ -152,6 +152,7 @@ export type NativeRestartRecoveryClaim =
 
 export type NativeRestartRecoveryDisposition =
   | NativeRestartRecoveryClaim
+  | { kind: "ordinary_retry"; runId: string }
   | {
       kind: "awaiting_evidence" | "blocked" | "already_finalized";
       runId: string;
@@ -878,6 +879,45 @@ export function nativeProviderProcessIdentities(
     }
   }
   return identities;
+}
+
+/** The PID space that recorded a run's local process. A legacy row with no
+ * processHostHash is judged in its controller's recorded host; with neither
+ * recorded the space is unverifiable. */
+function runRecordedProcessHostHash(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "processHostHash">,
+  controllerHostHash: string | null | undefined,
+): string | null {
+  return run.processHostHash ?? controllerHostHash ?? null;
+}
+
+/** The stable cause of a native run failure, kept apart from mutable
+ * process-ownership diagnostics in heartbeatRuns.errorCode. Legacy rows
+ * without the recorded cause fall back to that error code. */
+export function nativeFailureRecoveryCause(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode">,
+  failureDetail?: Record<string, unknown> | null,
+): string | null {
+  const cause = failureDetail?.recoveryCause;
+  return typeof cause === "string" && cause.length > 0 ? cause : run.errorCode;
+}
+
+/** A local Runner stop is not proof its provider stopped. Only a live or
+ * ambiguous child needs the restart owner's verdict; a dead or recycled PID
+ * stays on the ordinary retry path with all its admission checks. */
+export async function providerNeedsRestartOwner(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "errorCode" | "runnerProfileJson" | "processHostHash">,
+  controllerHostHash?: string | null,
+  failureDetail?: Record<string, unknown> | null): Promise<boolean> {
+  if (nativeFailureRecoveryCause(run, failureDetail) !== "native_runner_process_exited") return false;
+  const profile = run.runnerProfileJson;
+  const checkpoint = profile?.sessionCheckpoint;
+  if (profile?.nativeWorkspaceSync != null || profile?.remoteWorkspace != null || !checkpoint || typeof checkpoint !== "object") return false;
+  const identities = nativeProviderProcessIdentities(checkpoint as Record<string, unknown>, []);
+  if (!identities.length) return false;
+  if (!sameProcessSpace(runRecordedProcessHostHash(run, controllerHostHash))) return true;
+  const observed = await evaluateNativeProviderProcesses({ identities });
+  return observed.livePids.length > 0 || observed.ambiguousLivePids.length > 0;
 }
 
 export type NativeLocalRunnerStopProof =
@@ -2106,12 +2146,28 @@ export async function claimNativeRestartRecoveries(input: {
         )
         .orderBy(desc(heartbeatRunEvents.id))
         .limit(100);
+      const checkpointProviderIdentities = nativeProviderProcessIdentities(checkpointRecord, []);
       const providerProcessIdentities = nativeProviderProcessIdentities(checkpointRecord, providerEvents);
+      const localProviderRetry = !remoteProcess && row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
+        && nativeFailureRecoveryCause(row.run, row.coordinator.failureDetail) === "native_runner_process_exited"
+        && checkpointProviderIdentities.length > 0;
+      // A checkpointed provider PID recorded in another process space is
+      // unverifiable here, never proven alive or dead by a local probe.
+      const providerSpaceUnknown = !remoteProcess && checkpointProviderIdentities.length > 0
+        && !sameProcessSpace(runRecordedProcessHostHash(row.run, row.coordinator.controllerHostHash));
       const providerProcesses = await evaluateNativeProviderProcesses({
-        identities: (remoteProcess ? [] : providerProcessIdentities).filter(
+        identities: (remoteProcess || providerSpaceUnknown ? [] : providerProcessIdentities).filter(
           (identity) => identity.pid !== row.run.processPid,
         ),
       });
+      if (localProviderRetry) {
+        // Routing preceded these locks. A pause must not spend the retry, and a provider
+        // that exited in the meantime no longer needs restart recovery to refuse it.
+        const eligible = await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator });
+        if (!eligible || (!providerSpaceUnknown && !providerProcesses.livePids.length && !providerProcesses.ambiguousLivePids.length)) {
+          return { kind: "ordinary_retry", runId: row.run.id } as const;
+        }
+      }
       const hasProviderEvidence =
         hasCheckpointProviderIdentity || providerEvents.length > 0;
 
@@ -2355,7 +2411,7 @@ export async function claimNativeRestartRecoveries(input: {
         processStartMatches: exactRunnerIdentity,
         knownProviderProcessAlive: providerProcesses.livePids.length > 0,
         knownProviderProcessIdentityAmbiguous:
-          providerProcesses.ambiguousLivePids.length > 0,
+          providerSpaceUnknown || providerProcesses.ambiguousLivePids.length > 0,
         hasCheckpoint: hasCheckpoint && !portablePreparation && !remoteRunnerNeverReceivedCommands && !(unclaimedBootstrap && inheritedCheckpointOnly)
           && !remoteRunnerNeverLaunched && !remoteFollowUpNeverAttached && !(remoteBootstrapProvenIncomplete && reboundSessionOnly)
           && !remoteBootstrapRestartDeferredBeforeLaunch,
