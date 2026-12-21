@@ -51,7 +51,7 @@ active company member who can read the task. A company can name service accounts
 (`serviceAccountUserIds`, set by an owner or admin through the company update
 route). Routing never treats a service account as a task's creator, its
 responsible user or a decision owner, so the card goes on to the next step. A
-card addressed to a service account still goes to it. For approvals, that member must
+card addressed to a service account still goes to it. For approvals, the responsible user must
 be able to read every linked task and task referenced in the payload.
 This affects placement, not permission to act.
 A card with no owner enters Unassigned. After seven days it moves to Company. A required

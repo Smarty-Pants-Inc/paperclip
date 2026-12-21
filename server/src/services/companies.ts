@@ -191,13 +191,24 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     };
   }
 
-  /** The directory reads (`list`, `listByIds`) leave out the service accounts: that list is read only where one company is bound. */
-  function getCompanyQuery(database: Pick<Db, "select">, withServiceAccounts = false) {
+  /**
+   * The company's service accounts, read apart from the shared company query so that `list`, `listByIds` and `getById`
+   * return one shape and no directory row carries the list. A caller that reads one company for the board merges it in.
+   */
+  async function withServiceAccounts<T extends { id: string }>(database: Pick<Db, "select">, company: T) {
+    const found = await database
+      .select({ serviceAccountUserIds: companies.serviceAccountUserIds })
+      .from(companies)
+      .where(eq(companies.id, company.id))
+      .then((rows) => rows[0] ?? null);
+    return { ...company, serviceAccountUserIds: found?.serviceAccountUserIds ?? [] };
+  }
+
+  function getCompanyQuery(database: Pick<Db, "select">) {
     const { start, end } = currentUtcMonthWindow();
     return database
       .select({
         ...companySelection,
-        ...(withServiceAccounts ? { serviceAccountUserIds: companies.serviceAccountUserIds } : {}),
         spentMonthlyCents: sql<number>`(
           select coalesce(sum(${costEvents.costCents}), 0)::double precision
           from ${costEvents}
@@ -302,28 +313,29 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return rows.map((row) => enrichCompany(row));
     },
 
-    getById: async (id: string) => {
+    getById: async (id: string, options: { withServiceAccounts?: boolean } = {}) => {
       // Non-UUID refs previously reached the uuid-typed query and threw a
       // DrizzleQueryError ("invalid input syntax for type uuid"), surfacing
       // as HTTP 500 from GET /api/companies/:companyId. Treat them as
       // not-found so the route returns 404.
       if (!UUID_RE.test(id)) return null;
-      const row = await getCompanyQuery(db, true)
+      const row = await getCompanyQuery(db)
         .where(eq(companies.id, id))
         .then((rows) => rows[0] ?? null);
       if (!row) return null;
-      return enrichCompany(row);
+      const company = enrichCompany(row);
+      return options.withServiceAccounts === true ? withServiceAccounts(db, company) : company;
     },
 
     create: async (data: Omit<typeof companies.$inferInsert, "lastResumedAt">) => {
       const created = await createCompanyWithUniquePrefix(data);
       await environmentsSvc.ensureLocalEnvironment(created.id);
       await builtInAgents.autoProvisionBundledAgents(created.id);
-      const row = await getCompanyQuery(db, true)
+      const row = await getCompanyQuery(db)
         .where(eq(companies.id, created.id))
         .then((rows) => rows[0] ?? null);
       if (!row) throw notFound("Company not found after creation");
-      return enrichCompany(row);
+      return withServiceAccounts(db, enrichCompany(row));
     },
 
     update: async (
@@ -460,7 +472,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
             scopeType: "company", scopeId: id, amount: data.budgetMonthlyCents, isActive: data.budgetMonthlyCents > 0, windowKind: "calendar_month_utc",
           }, actor.actorType === "user" ? actor.actorId : null);
         }
-        const row = await getCompanyQuery(tx, true)
+        const row = await getCompanyQuery(tx)
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
@@ -469,7 +481,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           (existing.status === "archived" || agentsRestored > 0);
 
         return {
-          company: enrichCompany(row),
+          company: await withServiceAccounts(tx, enrichCompany(row)),
           reactivated: shouldLogReactivation ? { agentsRestored } : null,
           archiveCascade,
           unarchived: willReactivate && existing.status === "archived",
@@ -537,7 +549,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         const cascade = wasAlreadyArchived ? null : await archiveCompanyInTransaction(tx, id);
         if (!wasAlreadyArchived) await fenceActiveCompanyAgentStopsInTransaction(tx as unknown as Db, id, "archived");
 
-        const row = await getCompanyQuery(tx, true)
+        const row = await getCompanyQuery(tx)
           .where(eq(companies.id, id))
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
