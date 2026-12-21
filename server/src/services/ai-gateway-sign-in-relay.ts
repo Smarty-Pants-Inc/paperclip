@@ -77,12 +77,15 @@ export type GatewayRelayErrorCode =
   | "gateway_relay_invalid_response";
 
 export class GatewayRelayError extends Error {
+  /** The relay failure's stable code: a GatewayRelayErrorCode, or the relay's own error name. */
+  readonly code: GatewayRelayErrorCode | string;
   readonly status: number | undefined;
   readonly relayError: string | undefined;
 
   constructor(code: GatewayRelayErrorCode | string, status?: number, relayError?: string) {
     super(code);
     this.name = "GatewayRelayError";
+    this.code = code;
     this.status = status;
     this.relayError = relayError;
   }
