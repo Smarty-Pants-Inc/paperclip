@@ -131,7 +131,7 @@ ${options.brokerFile ? String.raw`
   let connected = false;
   // Set when the broker was asked and failed, not when it refused or has no identity.
   let brokerFault = '';
-  let gitCommand, gitOptions = [];
+  let gitCommand;
   let localOperation = false;
   let closeAskpass = () => {};
   let credentialInput;
@@ -186,7 +186,7 @@ ${options.brokerFile ? String.raw`
       if (gitValueOptions.some(option => arg.startsWith(option + '=')) || gitFlagOptions.includes(arg)) continue;
       break;
     }
-    if (program === 'git') { gitCommand = args[commandIndex]; gitOptions = args.slice(0, commandIndex); }
+    if (program === 'git') gitCommand = args[commandIndex];
     const credentialFill = program === 'git' && args[commandIndex] === 'credential' && args[commandIndex + 1] === 'fill';
     let credentialRepository;
     if (credentialFill) {
@@ -617,20 +617,11 @@ ${options.brokerFile ? String.raw`
     } catch { brokerFault = 'broker_transport_unavailable'; diagnostic(brokerFault); }
   }
   // A command that writes commits would take the fallback author in silence
-  // while the broker fails. Refuse it then, unless the command or the repository
-  // names its own author and committer.
-  if (brokerFault && !askpassPrompt && ['commit', 'merge', 'cherry-pick', 'revert', 'rebase', 'am', 'pull'].includes(gitCommand)) {
-    const fallback = ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT'].some(name => {
-      const ident = spawnSync(executable, [...gitOptions, 'var', name], { env, encoding: 'utf8', timeout: 2000, maxBuffer: 65536 });
-      return ident.status !== 0 || / <noreply@paperclip\.ing> /.test(ident.stdout || '');
-    });
-    if (fallback) {
-      process.stderr.write('Paperclip: git ' + gitCommand + ' was not run: the GitHub broker gave no identity (' + brokerFault +
-        '), so the commit would have the fallback author Paperclip <noreply@paperclip.ing>. Run it again in a moment.\n');
-      process.exitCode = 1;
-      return;
-    }
-  }
+  // while the broker fails. Withhold that fallback for it: Git itself then refuses
+  // only a commit that needs an identity the command or repository does not name,
+  // and a fast-forward, an abort or a commit with a configured author still runs.
+  const identityWithheld = Boolean(brokerFault) && !askpassPrompt && ['commit', 'merge', 'cherry-pick', 'revert', 'rebase', 'am', 'pull'].includes(gitCommand);
+  if (identityWithheld) env.GIT_CONFIG_GLOBAL = '/dev/null';
   if (askpassPrompt) {
     // Without an answer, Git fails as it did before.
     const token = connected ? env.PAPERCLIP_GIT_TOKEN : '';
@@ -663,7 +654,14 @@ ${options.brokerFile ? String.raw`
   }
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => child.kill(signal));
   child.once('error', () => { process.stderr.write('Paperclip: GitHub command could not start.\n'); process.exitCode = 1; });
-  child.once('exit', (code, signal) => { closeAskpass(); process.exitCode = code === null ? 128 : code; });
+  child.once('exit', (code, signal) => {
+    closeAskpass();
+    if (identityWithheld && code !== 0) {
+      process.stderr.write('Paperclip: the GitHub broker gave no identity (' + brokerFault + '), so this git ' + gitCommand +
+        ' had no fallback author. If Git asked for an identity above, run it again in a moment.\n');
+    }
+    process.exitCode = code === null ? 128 : code;
+  });
 }
 main().catch(() => { process.stderr.write('Paperclip: GitHub launcher_setup_failed.\n'); process.exitCode = 1; });
 `;
