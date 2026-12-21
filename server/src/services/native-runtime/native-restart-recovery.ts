@@ -2123,10 +2123,14 @@ export async function claimNativeRestartRecoveries(input: {
         )
         .orderBy(desc(heartbeatRunEvents.id))
         .limit(100);
+      const checkpointProviderIdentities = nativeProviderProcessIdentities(checkpointRecord, []);
       const providerProcessIdentities = nativeProviderProcessIdentities(checkpointRecord, providerEvents);
       const localProviderRetry = !remoteProcess && row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
-        && row.run.errorCode === "native_runner_process_exited" && nativeProviderProcessIdentities(checkpointRecord, []).length > 0;
-      const providerSpaceUnknown = localProviderRetry && !sameProcessSpace(row.run.processHostHash);
+        && row.run.errorCode === "native_runner_process_exited" && checkpointProviderIdentities.length > 0;
+      // A checkpointed provider PID recorded in another process space is
+      // unverifiable here, never proven alive or dead by a local probe.
+      const providerSpaceUnknown = !remoteProcess && checkpointProviderIdentities.length > 0
+        && !sameProcessSpace(row.run.processHostHash);
       const providerProcesses = await evaluateNativeProviderProcesses({
         identities: (remoteProcess || providerSpaceUnknown ? [] : providerProcessIdentities).filter(
           (identity) => identity.pid !== row.run.processPid,
