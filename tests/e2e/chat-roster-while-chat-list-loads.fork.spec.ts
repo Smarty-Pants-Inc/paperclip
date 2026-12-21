@@ -417,3 +417,92 @@ test("mobile picker shows no chat label while chat history loads and labels each
     await f.restore();
   }
 });
+
+test("historical chats do not show 'No chats yet' while the chat list read is pending", async ({ browser, request }, testInfo) => {
+  test.setTimeout(180_000);
+  const f = await setup(request, { agentCount: 3 });
+  const outDir = process.env.CHAT_ROSTER_PROBE_OUT ?? path.join(testInfo.outputDir, "chat-roster-probe");
+  fs.mkdirSync(outDir, { recursive: true });
+  const baseURL = test.info().project.use.baseURL as string;
+  const chatsPath = `/api/companies/${f.company.id}/chats`;
+  const probes: Array<Record<string, unknown>> = [];
+  try {
+    for (const agent of f.agents) {
+      await json(await request.post(`${chatsPath}/${agent.id}`, { data: {} }));
+    }
+    // Retire every agent, so the live roster is empty and every past chat belongs to a historical agent.
+    for (const agent of f.agents) {
+      await json(await request.post(`/api/agents/${agent.id}/terminate`, { data: {} }));
+    }
+    expect(await json(await request.get(`/api/companies/${f.company.id}/agents`))).toEqual([]);
+    const chats = await json(await request.get(chatsPath));
+    expect(new Set(chats.map((chat: any) => chat.conversationAgentId))).toEqual(new Set(f.agents.map((agent) => agent.id)));
+
+    const viewports = [
+      { name: "desktop", width: 1280, height: 800 },
+      { name: "mobile", width: 390, height: 844, isMobile: true, hasTouch: true },
+    ] as const;
+    for (const viewport of viewports) {
+      let release!: () => void;
+      const chatsReleased = new Promise<void>((resolve) => { release = resolve; });
+      let markHeld!: () => void;
+      const chatsHeld = new Promise<void>((resolve) => { markHeld = resolve; });
+      let heldRequests = 0;
+      const context = await browser.newContext({
+        baseURL,
+        viewport: { width: viewport.width, height: viewport.height },
+        ...(viewport.isMobile ? { isMobile: true, hasTouch: true } : {}),
+        storageState: {
+          cookies: [],
+          origins: [{ origin: baseURL, localStorage: [{ name: "paperclip:browser-data-owner", value: "local-board" }] }],
+        },
+      });
+      const page = await context.newPage();
+      const heldPath = path.join(outDir, `historical-chats-${viewport.name}-held.png`);
+      const releasedPath = path.join(outDir, `historical-chats-${viewport.name}-released.png`);
+      try {
+        await page.route((url) => url.pathname === chatsPath, async (route) => {
+          if (route.request().method() !== "GET") {
+            await route.continue();
+            return;
+          }
+          heldRequests += 1;
+          markHeld();
+          await chatsReleased;
+          await route.continue();
+        });
+
+        await page.goto(`/${f.company.issuePrefix}/chats`, { waitUntil: "domcontentloaded" });
+        await Promise.race([
+          chatsHeld,
+          sleep(30_000).then(() => { throw new Error(`Timed out waiting for chats list GET at ${viewport.name}`); }),
+        ]);
+
+        const aside = page.getByRole("complementary", { name: "Chat contacts", exact: true });
+        await expect(aside).toBeVisible({ timeout: 30_000 });
+        // Wait for the roster and session reads to settle: with an empty roster the
+        // sidebar's status announces 0 agents, and the only read still pending is chats.
+        await expect(aside.locator('span[role="status"]')).toHaveText("0 agents", { timeout: 30_000 });
+        await expect(aside.getByText("No chats yet", { exact: true })).toHaveCount(0);
+        await page.screenshot({ path: heldPath, fullPage: false });
+        probes.push({ viewport: viewport.name, phase: "held", heldRequests, noChatsYet: 0 });
+
+        release();
+        for (const agent of f.agents) {
+          await expect(aside.getByRole("link", { name: `Open chat with ${agent.name}`, exact: true })).toBeVisible({ timeout: 30_000 });
+        }
+        await expect(aside.getByText("No chats yet", { exact: true })).toHaveCount(0);
+        await page.screenshot({ path: releasedPath, fullPage: false });
+        probes.push({ viewport: viewport.name, phase: "released", heldRequests, rows: f.agents.map((agent) => agent.name) });
+        await testInfo.attach(`historical-chats-${viewport.name}-held`, { path: heldPath, contentType: "image/png" });
+        await testInfo.attach(`historical-chats-${viewport.name}-released`, { path: releasedPath, contentType: "image/png" });
+      } finally {
+        release();
+        await context.close();
+      }
+    }
+    fs.writeFileSync(path.join(outDir, "historical-chat-list-probe.json"), JSON.stringify({ companyId: f.company.id, probes }, null, 2));
+  } finally {
+    await f.restore();
+  }
+});
