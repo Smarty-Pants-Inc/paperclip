@@ -109,7 +109,7 @@ describe("attachment and issue deletion use the stored-object deletion queue", (
     expect(ordinary!.objectKey).toContain(`${companyId}/issues/${issueId}/`);
 
     // No product path links an existing runner-api saved-response asset as an issue attachment: the upload
-    // route always stores a new object under issues/:issueId (server/src/routes/issues.ts:24063), and
+    // route always stores a new object under issues/:issueId (server/src/routes/issues.ts:24050), and
     // issueService.createAttachment always inserts a new asset from that object key
     // (server/src/services/issues.ts:16876). Build the saved response, its capture reservation, and the link row.
     const saved = await storage.putFile({

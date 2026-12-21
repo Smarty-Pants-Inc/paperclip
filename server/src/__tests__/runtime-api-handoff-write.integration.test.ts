@@ -130,43 +130,31 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
       expect(before.rows).toContainEqual(expect.objectContaining({ runId, payload: expect.objectContaining({ span: "runner.api.upload", outcome: "ok" }) }));
       expect(await attachments()).toHaveLength(1);
       if (stage === "delete" || stage === "cut-delete") {
-        // Pause after the real storage removal, before the route can do any further SQL. It must already
-        // have atomically removed the reference and left durable cleanup for a successor.
+        // The route commits the unlink and the stored-object deletion queue row and leaves the object to the
+        // worker. A cut or hand-over after the reply still leaves that durable row for the next controller.
         const [attachment] = await attachments();
         const [asset] = await db.select().from(assets).where(eq(assets.id, attachment!.assetId));
-        const remove = storage.deleteObject.bind(storage);
-        storage.deleteObject = async (...args) => {
-          await remove(...args);
-          stored.resolve();
-          await release.promise;
-        };
-        const deleting = fetch(`${resolveLocalRuntimeApiUrl()}/api/attachments/${attachment!.id}`, {
-          method: "DELETE", headers: { authorization: `Bearer ${createLocalAgentJwt(agentId, companyId, "paperclip_runner", runId)}` },
-        });
-        await stored.promise;
         const pending = () => db.select().from(storedObjectDeletions).where(and(eq(storedObjectDeletions.companyId, companyId),
           eq(storedObjectDeletions.objectKey, asset!.objectKey)));
-        try {
-          expect((await storage.headObject(companyId, asset!.objectKey)).exists).toBe(false);
-          expect(await attachments()).toHaveLength(0);
-          expect(await pending()).toMatchObject([{ companyId, kind: "file" }]);
-          if (stage === "cut-delete") {
-            const handingOff = heartbeatService(db).handOffNativeRunsForShutdown("SIGTERM");
-            await expect.poll(() => isRunHandedOffForShutdown(runId)).toBe(true);
-            expect(await admittedRunCallsSettled([{ companyId, runId }], 100)).toBe(false);
-            expect(await handingOff).toContain(runId);
-            expect(await claimNativeRestartRecoveries({ db, controller: successor, runIds: [runId], restartKind: "graceful" }))
-              .toMatchObject([{ kind: "reattach_remote_runner", runId, controllerGeneration: 2 }]);
-          }
-        } finally { release.resolve(); }
-        const reply = await deleting;
-        if (stage === "delete") expect(reply.status).toBe(200);
-        else {
-          expect(await pending()).toHaveLength(1);
-          await createStoredObjectDeletion(db, { runLogStore: () => logs, storage: () => storage }).drain(new AbortController().signal);
-          expect(await readTrace()).toEqual(before);
+        const reply = await fetch(`${resolveLocalRuntimeApiUrl()}/api/attachments/${attachment!.id}`, {
+          method: "DELETE", headers: { authorization: `Bearer ${createLocalAgentJwt(agentId, companyId, "paperclip_runner", runId)}` },
+        });
+        expect(reply.status).toBe(200);
+        expect(await attachments()).toHaveLength(0);
+        expect(await pending()).toMatchObject([{ companyId, kind: "file" }]);
+        expect((await storage.headObject(companyId, asset!.objectKey)).exists).toBe(true);
+        if (stage === "cut-delete") {
+          // The worker did not run in this controller; hand the run over before the successor drains the row.
+          const handingOff = heartbeatService(db).handOffNativeRunsForShutdown("SIGTERM");
+          await expect.poll(() => isRunHandedOffForShutdown(runId)).toBe(true);
+          expect(await handingOff).toContain(runId);
+          expect(await claimNativeRestartRecoveries({ db, controller: successor, runIds: [runId], restartKind: "graceful" }))
+            .toMatchObject([{ kind: "reattach_remote_runner", runId, controllerGeneration: 2 }]);
         }
+        await createStoredObjectDeletion(db, { runLogStore: () => logs, storage: () => storage }).drain(new AbortController().signal);
+        expect((await storage.headObject(companyId, asset!.objectKey)).exists).toBe(false);
         expect(await pending()).toHaveLength(0);
+        expect(await readTrace()).toEqual(before);
         return;
       }
       if (waitAtInsert) {
