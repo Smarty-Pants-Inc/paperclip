@@ -505,6 +505,66 @@ describeDatabase("issue comment rewake cooldown delivery", () => {
     }
   }, 240_000);
 
+  rewakeTest("does not take an earlier agent close for a person's new Done while logging it", async ({ databaseUrl }) => {
+    const server = await startMaintenanceServer(databaseUrl, { clock: true });
+    const fixture = createDb(databaseUrl, { maxConnections: 2 });
+    try {
+      await settleClock(server);
+      const company = await seedCompany(server, fixture);
+      const { assignee, task, commenter, token, commenterRunId } = await seedAgentsAndTask(server, fixture, company.id);
+      // A reopened task whose earlier Done was the agent's, before the two quiet runs.
+      const now = (await server.snapshot()).now;
+      await fixture.update(issues).set({ status: "todo", createdByUserId: "local-board", createdAt: new Date(now - 600_000) })
+        .where(eq(issues.id, task.id));
+      await fixture.insert(activityLog).values([
+        { companyId: company.id, actorType: "agent", actorId: commenter.id, agentId: commenter.id, entityType: "issue",
+          entityId: task.id, action: "issue.updated", details: { status: "done" }, createdAt: new Date(now - 400_000) },
+        { companyId: company.id, actorType: "user", actorId: "local-board", entityType: "issue",
+          entityId: task.id, action: "issue.updated", details: { status: "todo", reopened: true }, createdAt: new Date(now - 300_000) },
+      ]);
+      await seedNoProgressRuns(server, fixture, company.id, assignee.id, task.id);
+      const comment = await postAgentComment(server, token, commenterRunId, task.id, COMMENT_BODY, true);
+      const wake = await waitForWake(fixture, assignee.id, comment.id);
+      const due = cooldownEnd(wake);
+      await fixture.execute(sql`create function hold_done_activity() returns trigger language plpgsql as $$begin
+        perform pg_advisory_xact_lock(452198); return new; end$$`);
+      await fixture.execute(sql`create trigger hold_done_activity before insert on activity_log for each row
+        when (new.action = 'issue.updated' and new.actor_type = 'user' and new.details->>'status' = 'done')
+        execute function hold_done_activity()`);
+      let close: Promise<unknown> | undefined;
+      try {
+        await fixture.transaction(async tx => {
+          await tx.execute(sql`select pg_advisory_xact_lock(452198)`);
+          close = server.api("PATCH", `/issues/${task.id}`, { status: "done" });
+          await vi.waitFor(async () => {
+            const waiting = await tx.execute(sql`select 1 from pg_locks where locktype = 'advisory'
+              and objid = 452198 and not granted and pg_backend_pid() = any(pg_blocking_pids(pid))`);
+            expect(waiting).toHaveLength(1);
+          }, { timeout: 5_000 });
+          const [visible] = await tx.select({ status: issues.status }).from(issues).where(eq(issues.id, task.id));
+          expect.soft(visible.status).toBe("todo");
+          if (visible.status === "done") {
+            await server.freeze();
+            await reachDeadline(server, due);
+            await server.realtime();
+            expect.soft(await waitForDisposition(fixture, wake.id)).toEqual({ status: "cancelled", runId: null });
+          }
+        });
+      } finally {
+        await close;
+      }
+      await reachDeadline(server, due);
+      await server.realtime();
+      expect(await waitForDisposition(fixture, wake.id)).toEqual({ status: "cancelled", runId: null });
+      const [closed] = await fixture.select({ status: issues.status }).from(issues).where(eq(issues.id, task.id));
+      expect(closed.status).toBe("done");
+      expect(await runsCarryingComment(fixture, company.id, assignee.id, [comment.id])).toEqual([]);
+    } finally {
+      await fixture.$client.end({ timeout: 5 });
+      await server.stop();
+    }
+  }, 240_000);
+
   rewakeTest("never throttles a person's comment", async ({ databaseUrl }) => {
     const server = await startMaintenanceServer(databaseUrl, { clock: true });
     const fixture = createDb(databaseUrl, { maxConnections: 2 });
