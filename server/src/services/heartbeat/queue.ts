@@ -6370,7 +6370,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 payload: withQueuedCommentIdsInWakePayload({
                   ...(payload ?? {}),
                   issueId,
-                  [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot },
+                  [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot,
+                    conversationSessionGeneration: issue.conversationSessionGeneration },
                   executionWait: {
                     reason: "issue_blocked",
                     [PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY]: true,
@@ -7238,7 +7239,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               idempotencyKey: opts.idempotencyKey ?? null,
             },
             issue: { id: issue.id, assigneeAgentId: issue.assigneeAgentId, isConversation: isConversation(issue),
-              allowParkedBlockedChatPeerComments: isConversation(issue) && issue.status !== "blocked" },
+              conversationSessionGeneration: issue.conversationSessionGeneration,
+              allowParkedBlockedChatPeerComments: isConversation(issue) && issue.status !== "blocked" &&
+                !submitsNoTaskOpening(enrichedContextSnapshot) },
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,

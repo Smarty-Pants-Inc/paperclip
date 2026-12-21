@@ -10,6 +10,7 @@ import {
 import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
+import { parkedBlockedChatPeerAdoptable } from "../domain/parked-chat-peer.js";
 
 type QueuedRunSeed = {
   id?: string;
@@ -67,7 +68,8 @@ export type FreshIssueRunStore<Run> = {
 
 type FreshIssueRunInput = {
   receipt: WakeReceiptSeed;
-  issue: { id: string; assigneeAgentId: string | null; isConversation: boolean; allowParkedBlockedChatPeerComments?: boolean };
+  issue: { id: string; assigneeAgentId: string | null; isConversation: boolean; allowParkedBlockedChatPeerComments?: boolean;
+    conversationSessionGeneration?: number };
   durableReceipt?: DurableWakeAdmissionReceipt;
   durableChatReceiptId?: string;
   /** Keep the person's original request as the run's only primary receipt. */
@@ -170,9 +172,14 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
+    const adoptableParkedPeer = (wake: DeferredCommentCandidate) => parkedBlockedChatPeerAdoptable({
+      payload: wake.payload,
+      isConversation: issue.isConversation,
+      allowParkedBlockedChatPeerComments: issue.allowParkedBlockedChatPeerComments === true,
+      conversationSessionGeneration: issue.conversationSessionGeneration ?? 0,
+    });
     const adopted = candidates.filter((wake) => {
-      const parkedChatPeer = issue.isConversation && issue.allowParkedBlockedChatPeerComments === true &&
-        isParkedBlockedChatPeerCommentPayload(wake.payload);
+      const parkedChatPeer = adoptableParkedPeer(wake);
       const required = wake.id === executionWaitRequestId ||
         wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
         wake.id === input.boardRetryReceiptId;
@@ -199,8 +206,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       }
     }
     const parkedCommentIds = new Set(adopted
-      .filter(wake => issue.isConversation && issue.allowParkedBlockedChatPeerComments === true &&
-        isParkedBlockedChatPeerCommentPayload(wake.payload))
+      .filter(adoptableParkedPeer)
       .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {

@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { claimedAdapterType } from "./conversation-continuation.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -88,11 +88,33 @@ function sendingCommentIds(result: unknown) {
 }
 
 
+/** A pre-turn cancellation is proven only by the absence of every dispatch/turn
+ * receipt: no accepted steering input, no execution/turn event, no finalization
+ * result, and no saved provider result. */
+async function provenPreTurnCancellation(target: Db, run: Pick<Run, "id" | "companyId" | "resultJson">) {
+  if (readFirstTurnQueuedInputReceipt(run) ||
+      Object.keys(asRecord(run.resultJson?.queuedSteeringAcknowledgements) ?? {}).length) return false;
+  const [started] = await target.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    or(executionStartedEventPredicate(), sql`${heartbeatRunEvents.eventType} like 'turn.%'`))).limit(1);
+  if (started) return false;
+  const [finalization] = await target.select({ resultId: nativeRunFinalizations.resultId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  if (finalization?.resultId) return false;
+  const [saved] = await target.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
+  return !saved;
+}
+
 /** A parked chat peer receipt adopted by a queued run is still owed when that
  * run is stopped before its first turn. Restore the receipt atomically so a
  * later authorized chat turn carries the peer note; never leave it coalesced
- * on a cancelled run. */
-async function restoreAdoptedParkedPeerReceipts(target: Db, run: Pick<Run, "id" | "companyId" | "agentId">, issueId: string) {
+ * on a cancelled run or restore it after a provider turn began. */
+export async function restoreAdoptedParkedPeerReceipts(target: Db, run: Pick<Run, "id" | "companyId" | "agentId">, issueId: string) {
+  const [current] = await target.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+    resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).limit(1);
+  if (!current || !await provenPreTurnCancellation(target, current)) return;
   const rows = await target.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "coalesced"),
