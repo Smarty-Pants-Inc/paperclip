@@ -2,7 +2,7 @@ import { notFound } from "../../../errors.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
 import { wakeWorkspaceWaitersAfterCommit } from "../../../services/workspace-busy-wake-after-run-end.js";
-import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
+import { isStopRelayDelivery, notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "../../../services/deferred-execution-notifications.js";
 import { hasRequiredWorkspaceRecovery } from "../../../services/workspace-restore-recovery-state.js";
 import { readNativeWorkspaceSyncReference } from "../../../services/native-runtime/native-workspace-sync.js";
 import { isPreDispatchExecutionWaitVerified } from "../../../services/pre-dispatch-execution-wait.js";
@@ -611,6 +611,11 @@ export function createPostgresRunDispatchAdapter(
             .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
               eq(agentWakeupRequests.id, input.wakeupRequestId))).then(rows => rows[0]?.actor ?? null) : null })
       : false;
+    // An AI wait replaces the comment's wake reason. Verify the original
+    // delivery at both scheduling and promotion before allowing a reply-only turn.
+    const stopAdmitted = readiness && !readiness.isDependencyReady && retryReasonKind === "ai_connection_wait"
+      && input.contextSnapshot.stopRelay === true && input.contextSnapshot.dependencyBlockedInteraction === true
+      && await isStopRelayDelivery(dbOrTx, { companyId: input.companyId, issueId, agentId: input.agentId, runId: input.runId });
     const responseAdmitted = readiness && !readiness.isDependencyReady
       && input.contextSnapshot.dependencyBlockedInteraction === true
       && await isVerifiedDependencyInteractionResponse(dbOrTx, { companyId: input.companyId,
@@ -635,10 +640,10 @@ export function createPostgresRunDispatchAdapter(
         })
       : false;
     facts.dependenciesBlocked =
-      readiness && !readiness.isDependencyReady && !stallAdmitted && !responseAdmitted && !preparationWaitAdmitted
+      readiness && !readiness.isDependencyReady && !stallAdmitted && !stopAdmitted && !responseAdmitted && !preparationWaitAdmitted
         && !commentRetryAdmitted && !monitorAdmitted && !facts.continuesNoWorkRunOnBlockedTask
         ? {
-            unresolvedBlockerIssueIds: readiness.unresolvedBlockerIssueIds,
+            unresolvedBlockerIssueIds: input.contextSnapshot.stopRelay === true ? [] : readiness.unresolvedBlockerIssueIds,
             unresolvedBlockerCount: readiness.unresolvedBlockerCount,
           }
         : null;

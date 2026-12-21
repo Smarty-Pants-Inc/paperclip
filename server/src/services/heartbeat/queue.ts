@@ -42,7 +42,7 @@ import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
-import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
+import { assignmentWakePayloadSql, isAssignmentWakePayload, isStopRelayDelivery, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
@@ -2155,6 +2155,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             issueId, agentId: run.agentId, context }),
           monitorWakeVerified,
         ) &&
+        // An AI wait changed the reason on this reply-only comment. The
+        // dispatch receipt, not the copied marker, must still prove it.
+        !(context.stopRelay === true && context.dependencyBlockedInteraction === true && await isStopRelayDelivery(db, {
+          companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
+        })) &&
         // A removal has to restore the new wait, not just drop the run.
         // Its locked claim below rechecks the entire dependency graph.
         !savedDecision(run) && !await removalForRun(db, run)
@@ -2162,7 +2167,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         await cancelQueuedRunForBlockedDependencies(
           run,
           issueId,
-          readiness?.unresolvedBlockerIssueIds ?? [],
+          context.stopRelay === true ? [] : readiness?.unresolvedBlockerIssueIds ?? [],
         );
         logger.info(
           { runId: run.id, issueId, unresolvedBlockerCount },

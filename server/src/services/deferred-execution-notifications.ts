@@ -46,12 +46,22 @@ export async function isStopRelayDelivery(db: Db, input: {
       and ${w.payload}->>'issueId' = ${input.issueId} and ${w.payload}->>'retryOfRunId' = ${heartbeatRuns.retryOfRunId}::text
       and ${w.payload}->>'retryReason' = ${heartbeatRuns.scheduledRetryReason}
       and exists (select 1 from heartbeat_runs r where r.id = ${heartbeatRuns.retryOfRunId}
-        and r.error_code = ${heartbeatRuns.scheduledRetryReason} and ${preDispatchResourceWaitSql("r")})`,
+        and ${preDispatchResourceWaitSql("r")}
+        and ${heartbeatRuns.scheduledRetryReason} = case r.error_code
+          when 'ai_connection_pool_exhausted' then 'ai_connection_pool_wait' else r.error_code end)`,
   }).from(heartbeatRuns).innerJoin(w, and(eq(w.id, heartbeatRuns.wakeupRequestId), eq(w.runId, heartbeatRuns.id),
     eq(w.companyId, input.companyId), eq(w.agentId, input.agentId)))
     .where(and(eq(heartbeatRuns.id, id), eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.issueId, input.issueId),
       sql`${context}->'stopRelay' = 'true'::jsonb`,
+      // POST /retry joins the scheduled run, leaving its primary wake untouched.
+      // Timer acceleration alone has no such person-owned receipt.
+      sql`not exists (select 1 from agent_wakeup_requests click where click.company_id = ${w.companyId}
+        and click.agent_id = ${w.agentId} and click.run_id = ${heartbeatRuns.id} and click.status = 'coalesced'
+        and click.reason = 'task_retry' and click.requested_by_actor_type = 'user'
+        and click.payload->>'issueId' = ${input.issueId} and click.payload#>>'{taskRetry,actorId}' = click.requested_by_actor_id
+        and click.payload#>>'{taskRetry,sourceRunId}' = ${heartbeatRuns.id}::text
+        and click.payload#>'{taskRetry,initiatedBy}' is null)`,
       sql`coalesce(${context}->'wakeCommentIds', '[]'::jsonb) <@ jsonb_build_array(${context}->>'wakeCommentId')`));
   // A resource gate replaces the dispatch with a new system receipt. Follow
   // only those proved links, keeping one comment and one intent throughout.
