@@ -10,8 +10,8 @@ import { json } from "./agent-chat.shared";
 // it on a loopback address, for the one chat it drives (see the lookup below), so the provider reads no comment itself.
 // Run: pnpm exec playwright test --config tests/e2e/playwright-chat-messages-in-a-row.config.ts
 // Real Pi: CHAT_ROWS_REAL_PI=1 on the same command. The first case then runs against a real Pi and its model (CHAT_ROWS_PI_MODEL
-// names the model, default paperclip/agent-default). It checks the same three facts; a real model's words are not scripted,
-// so each word must appear in an agent reply, and the case has no exact reply count.
+// names the model, default paperclip/agent-default). It checks the same facts, but a real model's words are not scripted, so
+// it counts agent replies that contain each word (exactly one each) and has no exact reply count.
 test.setTimeout(180_000);
 
 const WORDS = ["ALPHA", "KIWI", "MANGO"] as const;
@@ -165,11 +165,9 @@ for (const mode of Object.keys(OPENING) as Array<keyof typeof OPENING>) {
     const seen = await journey(page, request, mode);
     // MANGO is never drawn in the tray ("Queued for next run").
     expect(seen.tray.MANGO ?? false).toBe(false);
-    // Every message is answered by exactly one reply: none twice, none left out. (A real model's words are not scripted:
-    // there each word must be in an agent reply, and a second run, which would answer one twice, fails the run count.)
-    const counts = Object.fromEntries(WORDS.map((word) => [word, answered(seen.list, word)]));
-    expect(realPi ? Object.fromEntries(Object.entries(counts).map(([word, count]) => [word, count > 0])) : counts)
-      .toEqual(realPi ? { ALPHA: true, KIWI: true, MANGO: true } : { ALPHA: 1, KIWI: 1, MANGO: 1 });
+    // Every message is answered by exactly one reply: none twice, none left out. This holds with a real model too: each word
+    // must be in exactly one agent reply, so an opening answered twice in the same run fails here, not only a second run.
+    expect(Object.fromEntries(WORDS.map((word) => [word, answered(seen.list, word)]))).toEqual({ ALPHA: 1, KIWI: 1, MANGO: 1 });
     // Only one run starts for the chat.
     expect(seen.runs).toBe(1);
     // One run answers the chat in one reply, or in two when MANGO came after the first final.
