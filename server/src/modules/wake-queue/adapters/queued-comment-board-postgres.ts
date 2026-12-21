@@ -412,6 +412,7 @@ async function chatSteeringBoundary(_executor: IssueQueueDb, _issue: Pick<Automa
  * Marks the queued chat entries automatic delivery will not send into the live reply (findAutomaticSteeringHead),
  * so a plain Send is not shown as joining it: one saved before the run was created or behind a multi-input opening.
  * A person's Steer is still offered except during a multi-input opening or while an earlier steer is unanswered.
+ * A message queued behind the one automatic steering sends first is held too (it waits for its own turn once that one is steered).
  */
 export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<AutomaticSteeringIssue, "id" | "companyId"
   | "assigneeAgentId" | "conversationAgentId">, activeRunId: string, wake: Pick<IssueQueueWake, "payload"> | null,
@@ -423,8 +424,7 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
     : await executor.select({ conversationAgentId: issues.conversationAgentId }).from(issues)
       .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).then(rows => rows[0]?.conversationAgentId ?? null);
   if (!conversationAgentId) return;
-  const [run] = await executor.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId, status: heartbeatRuns.status,
-    createdAt: heartbeatRuns.createdAt, contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+  const [run] = await executor.select().from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, activeRunId), eq(heartbeatRuns.companyId, issue.companyId)));
   if (!run || run.status !== "running") return;
   // While a steered message in the run is unanswered, nothing more is steered (findAutomaticSteeringHead holds it and a person's Steer is refused):
@@ -435,9 +435,23 @@ export async function markAutomaticHolds(executor: IssueQueueDb, issue: Pick<Aut
   // not return here: the boundary equals the creation time, so an early return on "boundary <= creation" skipped the marking for every chat run.
   const boundary = separate ? Infinity : await chatSteeringBoundary(executor, issue, run);
   // Each message saved before the run was created waits for its own run; the ones saved after it are not held behind it.
-  for (const entry of [...queue.entries].sort((left, right) => left.position - right.position)) {
+  const ordered = [...queue.entries].sort((left, right) => left.position - right.position);
+  for (const entry of ordered) {
     if (entry.source?.kind !== "interaction" && isAutomaticSteeringComment(entry.comment, issue.assigneeAgentId ?? "")
       && new Date(entry.comment.createdAt).getTime() < boundary) entry.automaticHold = "next_run";
+  }
+  // A person's message that automatic steering sends first (the head) holds every message queued behind it: once the head is
+  // steered and unanswered, holdsUnansweredSteer holds the next one for its own turn. Mark those now, so the page shows them
+  // queued from the start and not as sent into this reply. A person's Queue or Interrupt pick acts as it always did.
+  if (separate || ordered.length < 2) return;
+  const [chat] = await executor.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).limit(1);
+  const head = chat ? await findAutomaticSteeringHead(executor, chat, run, false) : null;
+  const headAt = head ? ordered.findIndex(entry => entry.comment.id === head.commentId) : -1;
+  if (headAt < 0) return;
+  for (const entry of ordered.slice(headAt + 1)) {
+    const mode = entry.comment.chatDeliveryIntent?.mode;
+    if (!entry.automaticHold && entry.source?.kind !== "interaction" && mode !== "queue" && mode !== "interrupt" &&
+      isAutomaticSteeringComment(entry.comment, issue.assigneeAgentId ?? "")) entry.automaticHold = "next_run";
   }
 }
 
@@ -583,19 +597,22 @@ export async function findAutomaticSteeringHead(
  * delivery applies (conversationDeliveryBlock: a paused agent, a broken reporting chain, a reached daily limit), a paused
  * chat, and, from the queue's selection (findAutomaticSteeringHead), the carried several-message opening
  * (waitsForCarriedOpening), the first reply the run owes (chatSteeringBoundary), a queued /new and a pending Interrupt;
- * An earlier steer still unanswered (holdsUnansweredSteer) also holds the next Send for its own turn;
+ * An earlier steer still unanswered (holdsUnansweredSteer), or an earlier message that waits to be steered first (the queue's head), also holds the next Send for its own turn;
  * then the live session's steering capability, as the queue read probes it. A Send with files is never steered
  * (steering carries text only), and a transient refusal at the send (no active turn yet, a registry read) leaves the
- * message queued: neither is part of this answer.
+ * message queued: neither is part of this answer. A live run that has not chosen its runtime yet gives no answer (undefined).
  */
-export async function sendWouldSteer(executor: IssueQueueDb, issue: Pick<IssueRow, "id" | "companyId">): Promise<boolean> {
+export async function sendWouldSteer(executor: IssueQueueDb, issue: Pick<IssueRow, "id" | "companyId">): Promise<boolean | undefined> {
   const [current] = await executor.select({ id: issues.id, companyId: issues.companyId, status: issues.status,
     assigneeAgentId: issues.assigneeAgentId, conversationAgentId: issues.conversationAgentId, executionRunId: issues.executionRunId })
     .from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId))).limit(1);
   if (!current?.conversationAgentId || !current.assigneeAgentId || !current.executionRunId) return false;
   const [run] = await executor.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, current.executionRunId),
     eq(heartbeatRuns.companyId, current.companyId))).limit(1);
-  if (!run || run.status !== "running" || run.runtimeMode !== "native" || !runTargetsIssue(run, current.id)) return false;
+  if (!run || run.status !== "running" || !runTargetsIssue(run, current.id)) return false;
+  // A run that is live but has not chosen its runtime yet (the first moments after its claim) reads as not native. Its
+  // answer is not known yet, so none is given: the page assumes the usual steer until a later read has one.
+  if (run.runtimeMode !== "native") return run.runtimeModeResolvedAt ? false : undefined;
   if (!chatManualSteeringAllowed({ agent: await readChatDeliveryAgent(executor, current.companyId, current.assigneeAgentId), inChat: true })) {
     return false;
   }
@@ -605,6 +622,8 @@ export async function sendWouldSteer(executor: IssueQueueDb, issue: Pick<IssueRo
   if (waitsForCarriedOpening(run, { payload: {} })) return false;
   if (holdsUnansweredSteer(run, "")) return false;
   if (await chatSteeringBoundary(executor, current, run) > Date.now()) return false;
+  // A person's message already waits to be steered first (the queue's head): it steers, then holds this one for its own turn.
+  if (await findAutomaticSteeringHead(executor, current, run, false)) return false;
   const wakes = await executor.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, current.companyId), eq(agentWakeupRequests.agentId, current.assigneeAgentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${current.id}`));

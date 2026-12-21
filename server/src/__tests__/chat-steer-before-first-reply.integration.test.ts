@@ -164,14 +164,14 @@ const support = await getEmbeddedPostgresTestSupport();
     const after = await seed({ kiwiAfterMs: 90_000, replyAfterMs: 80_000 });
     const afterBoard = await readBoardQueuedComments({ executor: db, issue: after.issue, activeRun: after.run, actor });
     expect(afterBoard.entries.find(entry => entry.comment.id === after.kiwiId)?.automaticHold).toBeUndefined();
-    // Neither message is held, and the earlier one is still first.
+    // The earlier message is first and is not held. The later one waits behind it for its own turn: once the first is steered and unanswered, nothing more is steered.
     const backlog = await seed({ kiwiAfterMs: 70_000, replyAfterMs: 80_000, laterAfterMs: 90_000 });
     expect(await findAutomaticSteeringHead(db, backlog.issue, backlog.run, false)).toMatchObject({ commentId: backlog.kiwiId });
     const backlogBoard = await readBoardQueuedComments({ executor: db, issue: backlog.issue, activeRun: backlog.run, actor });
     process.stdout.write(`BOARD_BACKLOG ${JSON.stringify(backlogBoard.entries.map(entry => ({ id: entry.comment.id === backlog.kiwiId
       ? "KIWI" : entry.comment.id === backlog.laterId ? "LATER" : entry.comment.id, automaticHold: entry.automaticHold ?? null })))}\n`);
     expect(backlogBoard.entries.map(entry => [entry.comment.id, entry.automaticHold])).toEqual([
-      [backlog.kiwiId, undefined], [backlog.laterId, undefined],
+      [backlog.kiwiId, undefined], [backlog.laterId, "next_run"],
     ]);
     // Parked input left out of the opening keeps its steer, so the board does not call it held either.
     const parked = await seed({ kiwiAfterMs: 70_000 });

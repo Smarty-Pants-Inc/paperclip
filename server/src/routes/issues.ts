@@ -20245,7 +20245,8 @@ export function issueRoutes(
       queue = { ...snapshot, entries: snapshot.entries.map(entry => ({ ...entry, canEdit: false, canDiscard: false })) };
     }
     // Ours: whether a text-only Send with Steer chosen now would be steered, so the page offers Steer only then.
-    if (issue.conversationAgentId) queue = { ...queue, sendWouldSteer: await queuedCommentQueue.sendWouldSteer(db, issue) };
+    const sendWouldSteer = issue.conversationAgentId ? await queuedCommentQueue.sendWouldSteer(db, issue) : undefined;
+    if (sendWouldSteer !== undefined) queue = { ...queue, sendWouldSteer };
     const redactedQueue = queue.entries.length === 0 && !queue.executionWait
       ? queue
       : await runRedactions.redactForIssue(issue.companyId, issue.id, queue);

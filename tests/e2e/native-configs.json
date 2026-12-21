@@ -34,6 +34,11 @@
       "reason": "composer-stop.spec.ts:136 times out on its run predicate (:49) on fix-line 712c573a"
     },
     {
+      "config": "playwright-steer-placement.config.ts",
+      "mode": "report",
+      "reason": "new: report-only until it has run in the native job on fix-line"
+    },
+    {
       "config": "playwright-transcript-delivery.config.ts",
       "mode": "report",
       "native": true,

@@ -2847,8 +2847,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const inThread = sent || incomingIds.has(comment.id) || afterStopCommentIds.has(comment.id);
       const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment && comment.chatDeliveryPreview === "interrupt";
       // A saved plain send stays "Sending into this reply" until the steer lands, unless the server
-      // refuses it for now (its queue lists it without steering available, or holds it for the next run)
-      // or its run ended first.
+      // refuses it (steering is unsupported, or its queue holds it for the next run) or its run ended first.
+      // Steering that is only unavailable for now is no refusal: the server steers it once the reply can.
       const expectedSteerRunId = comment.clientRequestId ? expectedSteerRequestRunIds.get(comment.clientRequestId) : undefined;
       const expectedSteer = Boolean(expectedSteerRunId && liveRunIds.has(expectedSteerRunId) &&
         !queuedCommentHeldFromLiveReply(authoritativeQueuedCommentQueue, comment.id));
@@ -3439,6 +3439,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onInterruptQueued={interruptQueuedComments}
             queuedCommentQueue={visibleQueuedCommentQueue}
             chatSteeringDisposition={authoritativeQueuedCommentQueue?.steeringDisposition}
+            chatSendWouldSteer={authoritativeQueuedCommentQueue?.sendWouldSteer}
             chatDeliveryHeld={Boolean(authoritativeQueuedCommentQueue?.queueId || authoritativeQueuedCommentQueue?.executionWait ||
               authoritativeQueuedCommentQueue?.entries.some(entry => entry.automaticHold))}
             sentCommentIds={sentCommentIds}

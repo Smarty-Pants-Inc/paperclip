@@ -3187,6 +3187,13 @@ function handleLiveEvent(
   // The startup stage only patches cached runs; the next run read carries it too.
   if (event.type === "heartbeat.run.log" || event.type === "heartbeat.run.activity"
     || event.type === "heartbeat.run.startup_stage") {
+    // The turn started (no stage left): the server's answer on steering can have changed since the queue was last read.
+    if (event.type === "heartbeat.run.startup_stage" && payload.stage === null) {
+      const context = resolveVisibleIssueRouteContext(queryClient, pathname);
+      if (context && runEventMatchesVisibleIssue(context, payload)) {
+        for (const ref of context.issueRefs) void invalidateAfterInFlightRead(queryClient, queryKeys.issues.queuedComments(ref));
+      }
+    }
     return;
   }
 

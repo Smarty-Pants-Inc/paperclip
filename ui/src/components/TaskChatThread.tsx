@@ -816,6 +816,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
   chatSteeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
+  /** The server's answer (the queue read's sendWouldSteer): a plain text Send now would be steered into the live reply. */
+  chatSendWouldSteer?: boolean;
   /** The server's queue already holds this chat's messages (a pending wake, an admission wait or a message hold). */
   chatDeliveryHeld?: boolean;
   hiddenThreadCommentIds?: ReadonlySet<string>;
@@ -5402,10 +5404,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A plain Send the composer steers by default (no countdown, steering available, or briefly unavailable with
   // nothing queued) is saved straight into the live native reply, without a queue entry: until the save lands its
   // own footer reads the same words instead of "Sending…".
+  // The server's own answer decides; until a queue read carries it (right after a queue change), steering available, or
+  // briefly unavailable with nothing queued, stands in for it.
+  const plainSendSteers = props.chatSendWouldSteer ?? (props.chatSteeringDisposition === "available" ||
+    (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog));
   const plainSendSteersIntoLiveReply = Boolean(conversationMode && onInterruptQueued && liveRun?.status === "running" &&
     !tailEnded && !stopPending && !stoppingReply && !queueAgentStarting && !queuedMessageAutoSteerDelayMs &&
-    nativeRuns.some(run => run.id === liveRun.id) &&
-    (props.chatSteeringDisposition === "available" || (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)));
+    nativeRuns.some(run => run.id === liveRun.id) && plainSendSteers);
   // A message the queue is known to hold is not going into this reply: a hold on a whole queue (executionWait), or the
   // message's own hold, in either collection (saved entries or entries still posting). It keeps the neutral words,
   // "Sending…" while it posts and "Queued" once held.
@@ -7078,14 +7083,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           modelRetryControl={props.modelRetryControl}
                           deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
                             ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog,
-                              // With no queue yet the server has nothing to probe and says temporarily_unavailable,
-                              // but it steers a plain Send into this live reply by default (no countdown).
-                              steersByDefault: !queuedMessageAutoSteerDelayMs && (props.chatSteeringDisposition === "available" ||
-                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)),
-                              // Steer is offered only where the server would take it into this reply now: steering available,
-                              // or briefly unavailable with no queue yet, nothing waiting and no hold.
-                              offersSteer: props.chatSteeringDisposition === "available" ||
-                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog && !chatDeliveryHeld),
+                              // The server steers a plain Send into this live reply by default (no countdown), where it says it would.
+                              steersByDefault: !queuedMessageAutoSteerDelayMs && plainSendSteers,
+                              // Steer is offered only where the server would take it into this reply now.
+                              offersSteer: props.chatSendWouldSteer ?? (props.chatSteeringDisposition === "available" ||
+                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog && !chatDeliveryHeld)),
                               // The agent's own default for a plain Send while it works; Steer (or none saved) keeps today's choice.
                               defaultMode: assigneeChatDelivery === "steer" ? undefined : assigneeChatDelivery,
                               // A saved default the page holds back would still apply on the server: Steer is posted explicitly.

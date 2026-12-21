@@ -172,6 +172,7 @@ export function normalizeIssueQueuedCommentQueue(
     ...(Array.isArray(source?.firstTurnCommentIds) ? {
       firstTurnCommentIds: source.firstTurnCommentIds.filter((id): id is string => typeof id === "string" && id.length > 0),
     } : {}),
+    ...(typeof source?.sendWouldSteer === "boolean" ? { sendWouldSteer: source.sendWouldSteer } : {}),
   };
 }
 
@@ -194,6 +195,8 @@ export function mergePendingIssueQueuedComments(params: {
   fallbackProtocol: IssueQueuedCommentProtocol;
   /** The server's queue, which these later wakes follow, holds a message for its own run. */
   behindHeld?: boolean;
+  /** The server's read said a plain Send would not steer (sendWouldSteer false). */
+  wontSteer?: boolean;
 }): DisplayIssueQueuedCommentQueue | null {
   const authoritativeEntries = params.authoritativeQueue?.entries ?? [];
   const authoritativeIds = new Set(
@@ -201,6 +204,8 @@ export function mergePendingIssueQueuedComments(params: {
   );
   // A message sent behind one the server holds for its own run waits behind it, as the server then marks it.
   const behindHeld = params.behindHeld === true || authoritativeEntries.some((entry) => entry.automaticHold);
+  // A plain Send that the server's own read said would not steer is held for its own turn, as the server then marks it.
+  const wontSteer = params.wontSteer ?? params.authoritativeQueue?.sendWouldSteer === false;
   const pendingEntries = params.pendingComments
     .filter(({ comment }) => !authoritativeIds.has(comment.id))
     .map(({ comment }, position) => ({
@@ -208,7 +213,8 @@ export function mergePendingIssueQueuedComments(params: {
       position: authoritativeEntries.length + position,
       canEdit: false,
       canDiscard: true,
-      ...(behindHeld ? { automaticHold: "behind_held" as const } : {}),
+      ...(behindHeld || (wontSteer && !comment.chatDeliveryIntent?.mode && !(comment as { chatDeliveryPreview?: string }).chatDeliveryPreview)
+        ? { automaticHold: "behind_held" as const } : {}),
     }));
   const entries = [...authoritativeEntries, ...pendingEntries].map(
     (entry, position) => ({ ...entry, position }),
@@ -244,7 +250,7 @@ export function mergePendingIssueQueuedComments(params: {
     // In particular, /new owns a reset boundary, not the messages behind it.
     entries: authoritativeOwnsQueue ? authoritativeEntries : entries,
     pendingQueue: authoritativeOwnsQueue && pendingEntries.length ? mergePendingIssueQueuedComments({
-      ...params, authoritativeQueue: null, behindHeld,
+      ...params, authoritativeQueue: null, behindHeld, wontSteer,
       pendingComments: params.pendingComments.filter(({ comment }) => !authoritativeIds.has(comment.id)),
     }) : null,
     executionWait: params.authoritativeQueue?.executionWait ?? null,
@@ -261,13 +267,13 @@ export function isQueuedInterruptHandoff(queue: Pick<IssueQueuedCommentQueue, "s
 }
 
 /**
- * Whether the server's queue keeps this comment from the live reply for now: it lists the comment while that
- * reply cannot take steering, or holds it for its own run (`automaticHold`). A plain Send that expected to join
- * the reply is then shown as queued, not as "Sending into this reply".
+ * Whether the server's queue keeps this comment from the live reply: steering is unsupported there, or the
+ * comment is held for its own run (`automaticHold`). Steering that is only temporarily unavailable (the reply's
+ * session is still starting, or waits to retry) holds nothing: the server steers the comment once the reply can take it.
  */
 export function queuedCommentHeldFromLiveReply(queue: IssueQueuedCommentQueue | null | undefined, commentId: string): boolean {
   const entry = queue?.entries.find(item => item.comment.id === commentId);
-  return Boolean(entry && (queue!.steeringDisposition !== "available" || entry.automaticHold));
+  return Boolean(entry && (queue!.steeringDisposition === "unsupported" || entry.automaticHold));
 }
 
 /**
