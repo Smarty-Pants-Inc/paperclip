@@ -54,12 +54,14 @@ type Fixture = {
   sessionId: string;
 };
 
-async function seed(): Promise<Fixture> {
-  const companyId = randomUUID();
-  const agentId = randomUUID();
-  const issueId = randomUUID();
-  const projectId = randomUUID();
-  const workspaceId = randomUUID();
+type SeedOptions = { provider?: string; model?: string; ids?: Omit<Fixture, "sessionId">; cwd?: string };
+
+async function seed(options: SeedOptions = {}): Promise<Fixture> {
+  const companyId = options.ids?.companyId ?? randomUUID();
+  const agentId = options.ids?.agentId ?? randomUUID();
+  const issueId = options.ids?.issueId ?? randomUUID();
+  const projectId = options.ids?.projectId ?? randomUUID();
+  const workspaceId = options.ids?.workspaceId ?? randomUUID();
   const sessionId = randomUUID();
   await db.insert(companies).values({
     id: companyId,
@@ -71,7 +73,7 @@ async function seed(): Promise<Fixture> {
     companyId,
     name: "Primary writer",
     adapterType: "paperclip_runner",
-    adapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol" },
+    adapterConfig: { provider: options.provider ?? "pi_rpc", model: options.model ?? "paperclip/gpt-6.1-sol" },
     status: "idle",
   });
   await db.insert(projects).values({
@@ -91,7 +93,7 @@ async function seed(): Promise<Fixture> {
     projectId,
     name: "Primary repository",
     sourceType: "local_path",
-    cwd: path.join(home, "primary-repo"),
+    cwd: options.cwd ?? path.join(home, "primary-repo"),
     isPrimary: true,
   });
   await db.insert(issues).values({
@@ -108,6 +110,8 @@ async function seed(): Promise<Fixture> {
 }
 
 type SavedSession = typeof agentTaskSessions.$inferSelect;
+
+const PRIMARY_FINGERPRINT_FIXED_INPUT = "v1:sha256:f2fa7f019c4180f4c7f63b3bd8b8312ef55503d3021f82312735c689e31291b2";
 
 /** The project's policy as a pre-0553 run parsed it: the normalized current policy plus the removed key. */
 async function preChangeProjectPolicy(f: Fixture) {
@@ -255,6 +259,29 @@ describe("a kept session across the 0553 defaultProjectWorkspaceId removal (fork
     expect(next.prepared.resetTaskSession).toBe(false);
     expect(next.prepared.taskSessionForRun?.id).toBe(row.id);
     expect(next.prepared.taskResumeSessionId).toBe(f.sessionId);
+  });
+
+  it("keeps a Codex task's session across the same removal (the repair is not Pi-specific)", async () => {
+    const f = await seed({ provider: "codex", model: "gpt-6.1-sol" });
+    const { row, before } = await savePreChangeSession(f);
+    await removeDefaultProjectWorkspaceKey(f);
+
+    const next = await prepare(f, { taskSession: row });
+
+    expect(next.prepared.sessionConfigMetadata.fingerprint).not.toBe(before.sessionConfigMetadata.fingerprint);
+    expect(next.prepared.sessionResetReason).toBeNull();
+    expect(next.prepared.taskResumeSessionId).toBe(f.sessionId);
+  });
+
+  it("builds today's primary fingerprint unchanged for a fixed input (no drift on either build)", async () => {
+    const ids = { companyId: "0b1f8f8e-5c55-4d2a-9b1e-000000000553", agentId: "0b1f8f8e-5c55-4d2a-9b1e-000000000a01",
+      issueId: "0b1f8f8e-5c55-4d2a-9b1e-000000000a02", projectId: "0b1f8f8e-5c55-4d2a-9b1e-000000000a03",
+      workspaceId: "0b1f8f8e-5c55-4d2a-9b1e-000000000a04" };
+    const f = await seed({ ids, cwd: "/srv/fixed/primary-repo" });
+    await removeDefaultProjectWorkspaceKey(f);
+    const today = await prepare(f);
+    // Committed from bc7d5dce's own builder; the repair touches only candidates built when the stored fingerprint differs.
+    expect(today.prepared.sessionConfigMetadata.fingerprint).toBe(PRIMARY_FINGERPRINT_FIXED_INPUT);
   });
 
   it("still resets when the issue's workspace settings are really edited", async () => {
