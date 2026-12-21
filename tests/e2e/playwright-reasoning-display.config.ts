@@ -15,7 +15,8 @@ export default defineConfig({
   expect: { timeout: 15_000 },
   retries: 0,
   workers: 1,
-  use: { headless: true, actionTimeout: 30_000, navigationTimeout: 60_000, screenshot: "only-on-failure", trace: "retain-on-failure" },
+  // No trace: it would keep the signed-in people's cookies and passwords.
+  use: { headless: true, actionTimeout: 30_000, navigationTimeout: 60_000, screenshot: "only-on-failure", trace: "off" },
   projects: [{
     name: "chromium",
     use: { browserName: "chromium", ...(process.env.PAPERCLIP_PLAYWRIGHT_CHANNEL ? { channel: process.env.PAPERCLIP_PLAYWRIGHT_CHANNEL } : {}) },

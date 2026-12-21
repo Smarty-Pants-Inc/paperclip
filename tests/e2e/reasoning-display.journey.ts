@@ -14,10 +14,9 @@ type Preference = { reasoningDisplay?: Record<string, string> };
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-reasoning-display-"));
 const INSTANCE = path.join(HOME, "instances", "default");
-// The server prints its first invitation here, token included, so this file goes away with HOME. The copy kept with the
-// test results has no tokens.
-const LOG = path.join(HOME, "server.log");
-const KEPT_LOG = path.join(ROOT, "test-results", "reasoning-display-server.log");
+// The server prints its first invitation, token included, so its output stays in memory. Only a copy without tokens is written.
+const LOG = path.join(ROOT, "test-results", "reasoning-display-server.log");
+let output = "";
 const OWNER = { name: "Reasoning Owner", email: "owner@reasoning.test", password: "reasoning-owner-password" };
 const OTHER = { name: "Other Person", email: "other@reasoning.test", password: "reasoning-other-password" };
 const VIEWER = { name: "Viewer Person", email: "viewer@reasoning.test", password: "reasoning-viewer-password" };
@@ -46,11 +45,11 @@ const listening = (target: number) => new Promise<boolean>(resolve => {
 async function startServer() {
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([key]) => !key.startsWith("PAPERCLIP_") && !["PORT", "HOST", "DATABASE_URL", "BETTER_AUTH_URL", "BETTER_AUTH_BASE_URL"].includes(key)));
-  const out = fs.openSync(LOG, "a");
   server = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "cli/src/index.ts", "run", "--data-dir", HOME], {
-    cwd: ROOT, detached: true, stdio: ["ignore", out, out],
+    cwd: ROOT, detached: true, stdio: ["ignore", "pipe", "pipe"],
     env: { ...env, BETTER_AUTH_SECRET: AUTH_SECRET, PAPERCLIP_OPEN_ON_LISTEN: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_TELEMETRY_DISABLED: "1", DO_NOT_TRACK: "1" },
   });
+  for (const stream of [server.stdout, server.stderr]) stream?.setEncoding("utf8").on("data", (text: string) => { output += text; });
   await expect.poll(() => fetch(`http://127.0.0.1:${port}/api/health`).then(r => r.ok, () => false), { timeout: 180_000 }).toBe(true);
 }
 
@@ -89,10 +88,8 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await stopServer();
-  if (fs.existsSync(LOG)) {
-    fs.mkdirSync(path.dirname(KEPT_LOG), { recursive: true });
-    fs.writeFileSync(KEPT_LOG, fs.readFileSync(LOG, "utf8").replace(/pcp_[A-Za-z0-9_-]+/g, "pcp_removed"));
-  }
+  fs.mkdirSync(path.dirname(LOG), { recursive: true });
+  fs.writeFileSync(LOG, output.replace(/pcp_[A-Za-z0-9_-]+/g, "pcp_removed"));
   fs.rmSync(HOME, { recursive: true, force: true });
 });
 
@@ -165,7 +162,7 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
   };
 
   await signUp(page, OWNER);
-  const invite = fs.readFileSync(LOG, "utf8").match(/http:\/\/\S+\/invite\/pcp_bootstrap_\w+/g)?.at(-1);
+  const invite = output.match(/http:\/\/\S+\/invite\/pcp_bootstrap_\w+/g)?.at(-1);
   if (!invite) throw new Error("The server printed no bootstrap invite");
   await acceptInvitation(page, invite);
   await expect.poll(async () => (await api<{ bootstrapStatus: string }>(page, "/api/health")).bootstrapStatus).toBe("ready");
