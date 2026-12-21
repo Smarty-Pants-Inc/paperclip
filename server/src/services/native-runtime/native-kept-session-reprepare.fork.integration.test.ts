@@ -44,7 +44,7 @@ describe.skipIf(!support.supported)("kept session re-prepared on a second contro
     await db?.$client.end(); await database?.cleanup();
   });
 
-  type Scenario = "intact" | "missing" | "unequal" | "foreign" | "current_run_lease" | "foreign_scope" | "live_predecessor" | "newer_run";
+  type Scenario = "intact" | "missing" | "unequal" | "foreign" | "current_run_lease" | "foreign_scope" | "live_predecessor" | "newer_run" | "queued_earlier_started_later" | "queued_never_started";
 
   async function runScenario(scenario: Scenario) {
     // Each scenario gets fresh controller state, as the second controller had.
@@ -98,11 +98,15 @@ describe.skipIf(!support.supported)("kept session re-prepared on a second contro
     if (scenario === "live_predecessor") {
       await db.update(heartbeatRuns).set({ status: "running", finishedAt: null, nativePhase: null }).where(eq(heartbeatRuns.id, a));
     }
-    if (scenario === "newer_run") {
-      const c = uuid();
-      await db.insert(heartbeatRuns).values({ id: c, companyId, agentId, nativeIssueId: issueId, nativeSessionId: normalizedSessionId,
-        runnerInstanceId, runtimeMode: "native", status: "failed", issueId, contextSnapshot: { issueId }, invocationSource: "on_demand",
-        triggerDetail: "manual", createdAt: at(-600), startedAt: at(-590), finishedAt: at(-500), sessionIdBefore: providerSessionId });
+    // Another run of the session: created and started after the predecessor; or queued before it and claimed after it;
+    // or created after it and never started (it holds no turns, so the save is still the session's last word).
+    if (scenario === "newer_run" || scenario === "queued_earlier_started_later" || scenario === "queued_never_started") {
+      const started = scenario !== "queued_never_started";
+      await db.insert(heartbeatRuns).values({ id: uuid(), companyId, agentId, nativeIssueId: issueId, nativeSessionId: normalizedSessionId,
+        runnerInstanceId, runtimeMode: "native", status: started ? "failed" : "queued", issueId, contextSnapshot: { issueId },
+        invocationSource: "on_demand", triggerDetail: "manual",
+        createdAt: scenario === "queued_earlier_started_later" ? at(-1300) : at(-600),
+        startedAt: started ? at(-590) : null, finishedAt: started ? at(-500) : null, sessionIdBefore: providerSessionId });
     }
     await db.update(heartbeatRuns).set({ driverKind, sessionIdBefore: providerSessionId, runnerProfileJson: profile(false) })
       .where(eq(heartbeatRuns.id, b));
@@ -210,7 +214,13 @@ describe.skipIf(!support.supported)("kept session re-prepared on a second contro
     expect(o.backupState).toMatchObject({ lifecycle: "suspended" });
   }, 120_000);
 
-  it.each(["missing", "unequal", "foreign", "current_run_lease", "foreign_scope", "live_predecessor", "newer_run"] as const)(
+  it("still accepts the save when a later run of the session never started", async () => {
+    const o = await runScenario("queued_never_started");
+    expect(o).toMatchObject({ error: null, passed: true, quarantined: false });
+  }, 120_000);
+
+  it.each(["missing", "unequal", "foreign", "current_run_lease", "foreign_scope", "live_predecessor", "newer_run",
+    "queued_earlier_started_later"] as const)(
     "still fails closed when the backup is not an intact predecessor save (%s)", async scenario => {
       const o = await runScenario(scenario);
       expect(o.error).toBe("runner_state_identity_mismatch: authority_indeterminate");

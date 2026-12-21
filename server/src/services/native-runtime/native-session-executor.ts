@@ -4396,21 +4396,23 @@ async function verifiedBackupNamesSuspendedPriorRun(input: {
       || state.runnerInstanceId !== input.identity.runnerInstanceId
       || typeof state.runId !== "string" || !state.runId || state.runId === input.identity.runId) return false;
     const [prior] = await input.db.select({ status: heartbeatRuns.status, createdAt: heartbeatRuns.createdAt,
-      runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+      startedAt: heartbeatRuns.startedAt, runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, state.runId),
         eq(heartbeatRuns.companyId, input.execution.binding.companyId),
         eq(heartbeatRuns.agentId, input.execution.binding.agentId),
         eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)),
         eq(heartbeatRuns.runnerInstanceId, input.identity.runnerInstanceId))).limit(1);
     if (!prior || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status)) return false;
-    // Any other run of this session created after the predecessor may hold turns this save does not; keep the refusal.
-    const [newer] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    // Any other run of this session that STARTED after the predecessor (created later, or queued earlier and claimed
+    // later) may hold turns this save does not; keep the refusal. A run that never started holds none.
+    const [later] = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, input.execution.binding.companyId),
       eq(heartbeatRuns.agentId, input.execution.binding.agentId),
       eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)),
-      gt(heartbeatRuns.createdAt, prior.createdAt),
+      isNotNull(heartbeatRuns.startedAt),
+      or(gt(heartbeatRuns.createdAt, prior.createdAt), gt(heartbeatRuns.startedAt, prior.startedAt ?? prior.createdAt)),
       notInArray(heartbeatRuns.id, [state.runId, input.execution.binding.runId]))).limit(1);
-    if (newer) return false;
+    if (later) return false;
     const persisted = record(prior.runnerProfileJson).nativeExecutionInput;
     if (persisted === undefined) return false;
     const priorExecution = parseNativeExecutionInput(persisted);
