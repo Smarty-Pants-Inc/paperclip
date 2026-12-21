@@ -136,7 +136,7 @@ export interface CodexAppServerTransport {
   recoversForStop?(): boolean;
   processInfo?(): CodexTransportProcessInfo;
   /** Provider process identity to retain in the durable session checkpoint. */
-  processEvidence?(): PersistedHarnessProcessIdentity;
+  processEvidence?(): PersistedHarnessProcessIdentity | undefined;
   beginRunAttachment?(input: { runId: string }): boolean;
   attachRun?(input: {
     runId: string;
@@ -634,16 +634,6 @@ export class ProcessCodexAppServerTransport implements CodexAppServerTransport {
       exited: this.#exited,
       exitCode: this.#exitCode,
       signal: this.#exitSignal,
-    };
-  }
-
-  processEvidence(): PersistedHarnessProcessIdentity {
-    const pid = this.#process.pid ?? null;
-    return pid === null ? {} : {
-      providerPid: pid,
-      providerProcessStartedAt: this.#startedAt,
-      codexPid: pid,
-      codexProcessStartedAt: this.#startedAt,
     };
   }
 

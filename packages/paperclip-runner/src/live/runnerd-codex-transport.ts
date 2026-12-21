@@ -6243,20 +6243,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     };
   }
 
-  processEvidence(): PersistedHarnessProcessIdentity {
-    const evidence = this.#evidence;
-    return {
-      ...(evidence.runnerPid === null ? {} : { runnerPid: evidence.runnerPid }),
-      ...(evidence.runnerProcessGroupId === null ? {} : { runnerProcessGroupId: evidence.runnerProcessGroupId }),
-      ...(evidence.providerPid === null ? {} : { providerPid: evidence.providerPid }),
-      ...(evidence.providerProcessStartedAt === null ? {} : { providerProcessStartedAt: evidence.providerProcessStartedAt }),
-      ...(evidence.codexPid === null ? {} : { codexPid: evidence.codexPid }),
-      ...(evidence.codexProcessStartedAt === null ? {} : { codexProcessStartedAt: evidence.codexProcessStartedAt }),
-      ...(evidence.sidecarPid === null ? {} : { sidecarPid: evidence.sidecarPid }),
-      ...(evidence.sidecarProcessStartedAt === null ? {} : { sidecarProcessStartedAt: evidence.sidecarProcessStartedAt }),
-      ...(evidence.agentPid === null ? {} : { agentPid: evidence.agentPid }),
-      ...(evidence.agentProcessStartedAt === null ? {} : { agentProcessStartedAt: evidence.agentProcessStartedAt }),
-    };
+  processEvidence(): PersistedHarnessProcessIdentity | undefined {
+    // Only this authenticated local adoption can name a child in the controller's PID space.
+    const { adoptExistingRunner, provider = "codex", runnerFilesystemRoot, prepareLaunch } = this.options;
+    const { runnerPid, runnerProcessGroupId, providerPid, providerProcessStartedAt } = this.#evidence;
+    if (!adoptExistingRunner || !this.#adoptedRunnerAuthenticated || runnerFilesystemRoot !== undefined || prepareLaunch
+      || (provider !== "codex" && provider !== "pi_rpc") || !runnerPid || runnerPid !== adoptExistingRunner.pid
+      || !providerPid || providerPid === runnerPid) return undefined;
+    return { runnerPid, runnerProcessGroupId, providerPid, providerProcessStartedAt };
   }
 
   async #publishSpawnedProcess(handle: RunnerProcessHandle): Promise<void> {

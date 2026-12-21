@@ -323,6 +323,7 @@ child.on('exit', code => process.exit(code ?? 0));
       }
       if (restoredTurn === "live_provider") {
         expect(providerPid).toBeGreaterThan(1);
+        expect(await readProcessStartedAt(runnerPid)).toBe(startedAt);
         process.kill(runnerPid, "SIGKILL");
         await waitForCondition("Runner alone exits", () => !processAlive(runnerPid));
         expect(processAlive(providerPid)).toBe(true);
@@ -393,7 +394,9 @@ child.on('exit', code => process.exit(code ?? 0));
       const [decision] = await db.select().from(issues).where(eq(issues.id, issueId));
       if (restoredTurn === "live_provider") {
         expect(processAlive(providerPid)).toBe(true);
-        expect.soft(failedRun?.runnerProfileJson?.sessionCheckpoint).toMatchObject({ process: { providerPid } });
+        expect.soft(failedRun?.runnerProfileJson?.sessionCheckpoint).toMatchObject({ process: {
+          providerPid, providerProcessStartedAt: await readProcessStartedAt(providerPid!),
+        } });
         expect.soft(next?.errorCode).toBe("native_restart_recovery_blocked");
         expect.soft(settled).toMatchObject({ phase: "terminal_failure", recoveryState: "blocked",
           failureDetail: { reason: "live_provider_process_without_runner_authority" } });

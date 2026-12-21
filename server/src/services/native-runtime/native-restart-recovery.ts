@@ -880,6 +880,22 @@ export function nativeProviderProcessIdentities(
   return identities;
 }
 
+/** A local Runner stop is not proof its provider stopped. Only a live or
+ * ambiguous child needs the restart owner's verdict; a dead or recycled PID
+ * stays on the ordinary retry path with all its admission checks. */
+export async function providerNeedsRestartOwner(run: Pick<typeof heartbeatRuns.$inferSelect,
+  "errorCode" | "runnerProfileJson" | "processHostHash">): Promise<boolean> {
+  if (run.errorCode !== "native_runner_process_exited") return false;
+  const profile = run.runnerProfileJson;
+  const checkpoint = profile?.sessionCheckpoint;
+  if (profile?.nativeWorkspaceSync != null || profile?.remoteWorkspace != null || !checkpoint || typeof checkpoint !== "object") return false;
+  const identities = nativeProviderProcessIdentities(checkpoint as Record<string, unknown>, []);
+  if (!identities.length) return false;
+  if (run.processHostHash && run.processHostHash !== currentProcessSpaceHash()) return true;
+  const observed = await evaluateNativeProviderProcesses({ identities });
+  return observed.livePids.length > 0 || observed.ambiguousLivePids.length > 0;
+}
+
 export type NativeLocalRunnerStopProof =
   | { stopped: true }
   | {

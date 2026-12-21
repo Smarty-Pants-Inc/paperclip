@@ -1025,9 +1025,7 @@ export class CodexHarnessSession
         ? { descendantOwnerTurns: Object.fromEntries(this.descendantOwnerTurnByThread) }
         : {}),
       lastSourceSequence: this.sourceSequence,
-      ...(process !== undefined && Object.keys(process).length > 0
-        ? { process: structuredClone(process) }
-        : {}),
+      ...(process && { process }),
       ...(this.awaitingProviderTurn ? { awaitingProviderTurn: true } : {}),
     };
   }

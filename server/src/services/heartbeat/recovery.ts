@@ -119,7 +119,7 @@ import { proveRunProcessGone } from "../run-process-owner.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { runAsRunAttemptOwner } from "../run-attempt-owner.js";
-import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
+import { LEGACY_HOST_FALLBACK_EVENT, providerNeedsRestartOwner } from "../native-runtime/native-restart-recovery.js";
 import { releaseRuntimeServicesForRun } from "../workspace-runtime.js";
 import { isProcessGroupAlive } from "../local-service-supervisor.js";
 import {
@@ -2491,16 +2491,9 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     const claimableNativeRunIds = new Set<string>();
     const remoteRetryRunIds: string[] = [];
-    // A saved provider process identity belongs to the restart-recovery owner,
-    // which judges it against the Runner authority before any same-run resume
-    // can reach the previous session's cleanup gate.
-    const hasSavedProviderProcess = (run: Pick<typeof heartbeatRuns.$inferSelect, "runnerProfileJson">) => {
-      const checkpoint = parseObject(parseObject(run.runnerProfileJson).sessionCheckpoint);
-      const process = parseObject(checkpoint.process);
-      return ["providerPid", "codexPid", "sidecarPid", "agentPid"].some((field) => {
-        const value = process[field];
-        return typeof value === "number" && Number.isInteger(value) && value > 0;
-      });
+    const routeLocalRetry = async (run: HeartbeatRun) => {
+      if (await providerNeedsRestartOwner(run)) remoteRetryRunIds.push(run.id);
+      else claimableNativeRunIds.add(run.id);
     };
     for (const { run, nextAttemptAt, failureDetail } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
@@ -2517,8 +2510,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         continue;
       }
       if (!run.processPid && !run.processGroupId) {
-        if (hasSavedProviderProcess(run)) remoteRetryRunIds.push(run.id);
-        else claimableNativeRunIds.add(run.id);
+        await routeLocalRetry(run);
         continue;
       }
       if (!await nativeProcessIsLocal(run)) {
@@ -2585,10 +2577,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if (cleared) await recordNativeLocalProcessStopInTransaction(tx as unknown as Db, run);
         return cleared;
       });
-      if (cleared) {
-        if (hasSavedProviderProcess(run)) remoteRetryRunIds.push(cleared.id);
-        else claimableNativeRunIds.add(cleared.id);
-      }
+      if (cleared) await routeLocalRetry(run);
     }
 
     await beforeDispatch?.();

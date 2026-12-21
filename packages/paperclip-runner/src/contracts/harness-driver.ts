@@ -487,16 +487,10 @@ export type PersistedHarnessProviderIdentity = AcpxSessionIdentity;
  * in its durable checkpoint so recovery can prove whether the provider still
  * runs after its Runner is gone. */
 export interface PersistedHarnessProcessIdentity {
-  runnerPid?: number | null;
-  runnerProcessGroupId?: number | null;
-  providerPid?: number | null;
-  providerProcessStartedAt?: string | null;
-  codexPid?: number | null;
-  codexProcessStartedAt?: string | null;
-  sidecarPid?: number | null;
-  sidecarProcessStartedAt?: string | null;
-  agentPid?: number | null;
-  agentProcessStartedAt?: string | null;
+  runnerPid: number;
+  runnerProcessGroupId: number | null;
+  providerPid: number;
+  providerProcessStartedAt: string | null;
 }
 
 export interface PersistedHarnessSession {
