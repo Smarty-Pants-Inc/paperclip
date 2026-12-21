@@ -2,6 +2,10 @@
 // Fork-only: a task-field refusal is written by the recovery notice builder as a system-owned
 // "Message not sent" system notice. The task thread must still draw it exactly once, so the
 // person sees why their message was not sent and which field to change.
+// Caught-RED exception for this mocked UI case: this fork has no browser runner for the thread
+// component, so transcript/router hooks are mocked to mount the real TaskChatThread. The server
+// refusal path is covered black-box on embedded PostgreSQL through the real comment, queue and
+// retry routes in server/src/services/native-runtime/pi-refused-comment-discard.fork.integration.test.ts.
 import type { ComponentProps } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
