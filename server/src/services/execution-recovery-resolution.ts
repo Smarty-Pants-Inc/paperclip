@@ -1342,6 +1342,11 @@ export async function settleUnrecoverableExecutions(
           if (task.status !== "blocked" && isInterruptedNativePreparationCandidate(run)) {
             nativeBootstrapFailureBlock = { runId: run.id, statusVersion: projected!.statusVersion, previousStatus: task.status };
           }
+          const holdOwnsBlock = task.status !== "blocked" || holdOwnsBlockedStatus(action, task, run);
+          // The task may already be blocked by another hold's block. Without its
+          // own matching status-version receipt this hold cannot capture or
+          // redirect that block to its presser.
+          if (!holdOwnsBlock) stoppedOnRequestByUserId = null;
           if (stoppedOnRequestByUserId && projected?.blockedTransitionAt) {
             stoppedOnRequestBlockerKey = `blocked-owner:${task.id}:${projected.blockedTransitionAt.toISOString()}`;
           }

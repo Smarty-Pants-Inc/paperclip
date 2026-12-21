@@ -372,6 +372,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+      const personStop = parseObject(run.resultJson?.personStop);
+      const personStopAt = (() => {
+        const requestedAt = personStop.requestedAt;
+        if (run.runtimeMode !== "native" || typeof requestedAt !== "string") return null;
+        const parsed = new Date(requestedAt);
+        return Number.isNaN(parsed.getTime()) ? null : parsed;
+      })();
+      const personStopUserId = typeof personStop.userId === "string" && personStop.userId ? personStop.userId : null;
       while (true) {
         const row = await tx
           .select()
@@ -389,6 +397,17 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // A release on behalf of a settled hold promotes only the wakes that waited behind that hold.
               onlyWakeIds ? inArray(agentWakeupRequests.id, onlyWakeIds.length ? [...onlyWakeIds] : [""]) : undefined,
               interruptQueueId ? eq(agentWakeupRequests.agentId, run.agentId) : undefined,
+              // A person's Stop is a cutoff for their own old input and automatic
+              // work, not for another person's waiting message: input saved after
+              // the Stop is new direction, and another person's earlier message
+              // was never the stopper's to take back.
+              !interruptQueueId && personStopAt
+                ? (personStopUserId
+                  ? sql`(${agentWakeupRequests.requestedAt} > ${personStopAt.toISOString()}::timestamptz
+                      or (${agentWakeupRequests.requestedByActorType} = 'user'
+                        and ${agentWakeupRequests.requestedByActorId} is distinct from ${personStopUserId}::text))`
+                  : sql`${agentWakeupRequests.requestedAt} > ${personStopAt.toISOString()}::timestamptz`)
+                : undefined,
             ),
           )
           .orderBy(...wakeDispatchOrder)
@@ -1330,12 +1349,16 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status) &&
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
+  const steeringInterrupt = typeof run.resultJson?.queuedCommentInterruptQueueId === "string"
+    || run.resultJson?.queuedCommentInterruptTarget != null;
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)
-      || isAcknowledgedNativePersonStopBeforeProviderTurn(run)) return false;
+      || (!steeringInterrupt && isAcknowledgedNativePersonStopBeforeProviderTurn(run))) return false;
   // A person's acknowledged run-only Stop without dispatch and without the
   // before-turn stamp is still a pre-turn Stop when the run's own events show
-  // no provider or runner work; such a Stop left nothing to reconcile.
-  if (isAcknowledgedNativePersonStopWithoutDispatch(run)
+  // no provider or runner work; such a Stop left nothing to reconcile. A
+  // steering interrupt keeps its deferred handoff receipt and must not be
+  // released as a person Stop.
+  if (!steeringInterrupt && isAcknowledgedNativePersonStopWithoutDispatch(run)
       && !await hasNativeProviderWorkEvidence(tx, run)
       && !await hasNativeRunnerOriginatedEvidence(tx, run)) return false;
   // A stale automatic start that never reserved a turn cannot replace the
@@ -2031,7 +2054,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
                 eq(nativeRunFinalizations.issueId, run.nativeIssueId), eq(nativeRunFinalizations.phase, "committed"),
               )).limit(1)
             : [];
-          if (!finalized) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          // A pre-turn person Stop settled by restart recovery has no provider
+          // result to commit; its acknowledged terminal receipt is the durable
+          // finalization, and a follow-up saved after the Stop must still reach
+          // the ordinary release drain.
+          if (!finalized && !isAcknowledgedNativePersonStopBeforeProviderTurn(run)) {
+            return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+          }
         }
         // These two holds protect the old executor's workspace and resources. A
         // continuation in a new isolated workspace (or an abandoned remote epoch)

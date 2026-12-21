@@ -1528,6 +1528,7 @@ async function stoppedOnRequestPresserByBlockedOwnerKey(
       sourceIssueId: issueRecoveryActions.sourceIssueId,
       presser: sql<string>`${issueRecoveryActions.evidence}->>'stoppedOnRequestByUserId'`,
       blockerKey: sql<string | null>`${issueRecoveryActions.evidence}->>'stoppedOnRequestBlockerKey'`,
+      evidence: issueRecoveryActions.evidence,
       resolvedAt: issueRecoveryActions.resolvedAt,
       updatedAt: issueRecoveryActions.updatedAt,
     })
@@ -1545,7 +1546,20 @@ async function stoppedOnRequestPresserByBlockedOwnerKey(
     ))
     .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id));
   const issuesById = new Map(blockedIssues.map((issue) => [issue.id, issue]));
+  const versions = await db.select({ id: issues.id, statusVersion: issues.statusVersion })
+    .from(issues).where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
+  const statusVersionById = new Map(versions.map((row) => [row.id, Number(row.statusVersion)]));
   for (const row of rows) {
+    // A hold may redirect only the block its status-version receipt proves it
+    // created; a later block by another hold keeps its own audience.
+    const evidence = readRecord(row.evidence);
+    const receipts = [evidence.nativeFailureBlock, evidence.nativeBootstrapFailureBlock,
+      evidence.legacyCancellationBlock, evidence.workspaceFinalizationBlock].map(readRecord)
+      .filter((receipt) => receipt.statusVersion !== undefined && receipt.statusVersion !== null);
+    if (receipts.length > 0) {
+      const current = statusVersionById.get(row.sourceIssueId);
+      if (current === undefined || !receipts.some((receipt) => Number(receipt.statusVersion) === current)) continue;
+    }
     if (row.blockerKey) {
       if (!byKey.has(row.blockerKey)) byKey.set(row.blockerKey, row.presser);
       continue;
@@ -2108,7 +2122,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               blockedTaskCount: 0,
               images: [],
             },
-          }), { issueId: terminalIssueId }, {
+          }), {
+            issueId: terminalIssueId,
+            stoppedOnRequestByUserId: (() => {
+              const transitionAt = candidate.issue.blockedTransitionAt
+                ?? (candidate.terminalSummary as { blockedTransitionAt?: Date | null }).blockedTransitionAt ?? null;
+              if (!transitionAt) return null;
+              return stoppedPresserByBlockedOwnerKey.get(`blocked-owner:${candidate.terminalSummary.id}:${transitionAt.toISOString()}`)
+                ?? stoppedPresserByBlockedOwnerKey.get(`blocked-owner:${candidate.issue.id}:${transitionAt.toISOString()}`)
+                ?? null;
+            })(),
+          }, {
             content: { state: candidate.state },
             since: candidate.terminalSummary.updatedAt,
           }, { key: `blocked:${terminalIssueId}`, anchor: true });

@@ -1,5 +1,6 @@
 import { carriesInheritedRunnerIdentity } from "./native-inherited-runner-retry.js";
 import { readPendingNativeRunStop } from "./native-cancellation-request.js";
+import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { nativeRunHandedOffTask } from "./native-human-self-handoff.js";
 import { CONTROLLER_LEASE_RENEW_MS } from "../controller-instance-lease.js";
@@ -2393,10 +2394,15 @@ export async function claimNativeRestartRecoveries(input: {
           companyId: row.run.companyId, issueId: row.coordinator.issueId, runId: row.run.id,
         }, { runnerInstanceId: row.run.runnerInstanceId!, normalizedSessionId: row.run.nativeSessionId! })
         : null;
-      // Projected session-open events need the stronger session-opened proof.
+      // Projected session-open events need the stronger session-opened proof,
+      // and accepting that proof requires the provider's termination receipt:
+      // an opened session may have run work that no local snapshot recorded.
       const ownProviderEvidence = reboundSessionOnly ? providerEvents.length > 0 : hasProviderEvidence;
+      const remoteSessionTerminated = remoteBootstrapProof === "session_opened_without_turn"
+        ? await remoteExecutionHasStopped(tx as unknown as Db, row.run.companyId, row.run.id)
+        : false;
       const remoteBootstrapProvenIncomplete = remoteBootstrapProof !== null
-        && (!ownProviderEvidence || remoteBootstrapProof === "session_opened_without_turn");
+        && (remoteBootstrapProof === "session_opened_without_turn" ? remoteSessionTerminated : !ownProviderEvidence);
 
       const remoteRunnerNeverReceivedCommands = !unclaimedBootstrap && !remoteRunnerNeverLaunched
         && !remoteRunnerExitedBeforeProviderWork && !remoteBootstrapProvenIncomplete && !remoteFollowUpNeverAttached
