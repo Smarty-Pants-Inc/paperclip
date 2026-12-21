@@ -104,6 +104,7 @@ import {
   buildDocumentReviewContext,
   buildPlanReviewContext,
 } from "../plan-review-context.js";
+import { notDismissedInteractionCondition } from "../issue-question-context.js";
 import {
   WAKE_COMMENT_IDS_KEY,
   extractWakeCommentIds,
@@ -2488,6 +2489,7 @@ export async function readAddressedInteractionWake(input: ProviderExcerptInput &
         eq(issueThreadInteractions.issueId, input.issueId),
         eq(issueThreadInteractions.addresseeAgentId, input.agentId),
         eq(issueThreadInteractions.status, "pending"),
+        notDismissedInteractionCondition(),
       ),
     )
     .then((rows) => rows[0] ?? null);
