@@ -464,8 +464,29 @@ export async function buildExecutionContinuation(input: {
         eq(agentWakeupRequests.runId, input.runId), savedWakeId ? sql`${agentWakeupRequests.id}::text = ${savedWakeId}`
           : eq(agentWakeupRequests.requestedByActorId, "execution-recovery"))).limit(1)
     : [];
-  const messages = rows.filter(row => !opening || !row.authorUserId || row.createdByRunId ||
-    row.createdAt <= opening.at || originCommentIds.includes(row.id)).map((row) => {
+  // Fork: a selected Resume has a separate receipt from Send. The latter
+  // must not also supply the resumed turn's history, objective or criteria.
+  // A comment may commit before its wake, so enforce the Resume cutoff too.
+  const resume = input.runId && input.context.wakeReason === "resume_process_lost_run" && string(input.context.resumeFromRunId);
+  const separate = new Set<string>();
+  let resumeAt: Date | undefined;
+  if (resume && input.runId) {
+    const requests = await db.select({ runId: agentWakeupRequests.runId, at: agentWakeupRequests.requestedAt,
+      payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+      or(and(eq(agentWakeupRequests.runId, input.runId), sql`${agentWakeupRequests.payload}->>'resumeFromRunId' = ${resume}`),
+        and(isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "deferred_issue_execution")))));
+    for (const wake of requests) {
+      if (wake.runId) resumeAt = wake.at;
+      else for (const id of queuedCommentIdsFromWakePayload(wake.payload)) separate.add(id);
+    }
+  }
+  const messages = rows.filter(row => {
+    if (!row.authorUserId || row.createdByRunId) return true;
+    if (separate.has(row.id) || (resumeAt && row.createdAt > resumeAt)) return false;
+    return !opening || row.createdAt <= opening.at || originCommentIds.includes(row.id);
+  }).map((row) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);
