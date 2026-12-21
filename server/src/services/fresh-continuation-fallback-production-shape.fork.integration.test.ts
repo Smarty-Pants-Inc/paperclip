@@ -204,6 +204,20 @@ suite("fresh-continuation fallback in the production shape", () => {
     expect(await continueHeldExecutions(db)).toMatchObject({ continued: 0 });
   }, 60_000);
 
+  it("does not expedite a question_pending check for a question from a different source run", async () => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const other = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId, issueId: f.issueId, kind: "ask_user_questions",
+      status: "pending", sourceRunId: other.runId, payload: { version: 1, questions: [{ id: "q", prompt: "Continue?", required: true, selectionMode: "single", options: [{ id: "yes", label: "Yes" }] }] } } as unknown as typeof issueThreadInteractions.$inferInsert).returning();
+    const held = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" });
+    expect(held).toMatchObject({ kind: "person_owned", reason: "question_pending" });
+    await recordFreshContinuationCheck(db, { companyId, actionId: f.actionId! }, held);
+    await issueThreadInteractionService(db).answerQuestions({ id: f.issueId, companyId, status: "blocked" }, question!.id,
+      { answers: [{ questionId: "q", optionIds: ["yes"] }] }, { userId });
+    const [check] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId!));
+    expect((check!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt).toBeGreaterThan(Date.now() + 55 * 60_000);
+  }, 60_000);
+
   it("does not expedite a different task's question_pending check", async () => {
     const held = await unfinishedRun({ runtime: "native", errorCode: "native_continuation_requires_reconciliation", hold: "settled_blocked" });
     await db.insert(issueThreadInteractions).values({ companyId, issueId: held.issueId, kind: "ask_user_questions",
