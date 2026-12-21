@@ -550,7 +550,7 @@ import {
   type IssueThreadInteractionResolverAudienceDecision,
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
-import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { resolveSelectedSuggestedTasks, type InteractionResolutionMutationOptions } from "../services/issue-thread-interactions.js";
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import {
   crossIssueInfluenceLimitError,
@@ -6971,6 +6971,14 @@ export function issueRoutes(
       );
     if (!resolutionAuthorization) return false;
     return { interactionSvc, current, resolutionAuthorization } as const;
+  }
+
+  /**
+   * The service's mutation options for an answer by a person's own primary agent, as a trailing argument: none for
+   * every other answer, so those calls keep the arguments they always had.
+   */
+  function ownerMutationOptions(resolution: { mutationOptions: InteractionResolutionMutationOptions } | null) {
+    return resolution ? [resolution.mutationOptions] as const : [] as const;
   }
 
   /**
@@ -21160,7 +21168,7 @@ export function issueRoutes(
             resolutionAuthorization.resolverPolicyRestriction,
           suggestedTaskEffectsAuthorized,
           ...(ownerResolution?.actorFields ?? {}),
-        }, ownerResolution?.mutationOptions);
+        }, ...ownerMutationOptions(ownerResolution));
       const toolAction =
         interaction.payload && typeof interaction.payload === "object"
           ? (
@@ -21506,7 +21514,7 @@ export function issueRoutes(
             resolutionAuthorization.resolverPolicyRestriction,
           ...(ownerResolution?.actorFields ?? {}),
         },
-        ownerResolution?.mutationOptions,
+        ...ownerMutationOptions(ownerResolution),
       );
 
       await logActivity(db, {
@@ -21610,7 +21618,7 @@ export function issueRoutes(
             resolutionAuthorization.resolverPolicyRestriction,
           ...(ownerResolution?.actorFields ?? {}),
         },
-        ownerResolution?.mutationOptions,
+        ...ownerMutationOptions(ownerResolution),
       );
 
       await logActivity(db, {
@@ -21706,7 +21714,7 @@ export function issueRoutes(
               resolutionAuthorization.resolverPolicyRestriction,
             ...(ownerResolution?.actorFields ?? {}),
           },
-          ownerResolution?.mutationOptions,
+          ...ownerMutationOptions(ownerResolution),
         );
 
       await logActivity(db, {
@@ -21814,7 +21822,7 @@ export function issueRoutes(
             resolutionAuthorization.resolverPolicyRestriction,
           ...(ownerResolution?.actorFields ?? {}),
         },
-        ownerResolution?.mutationOptions,
+        ...ownerMutationOptions(ownerResolution),
       );
 
       await logActivity(db, {

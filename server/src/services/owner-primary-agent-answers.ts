@@ -133,6 +133,8 @@ export type OwnerPrimaryAgentActor = {
   agentId?: string | null;
   runId?: string | null;
   companyId?: string | null;
+  /** The person the run acts for, as the credential carries it (the run's responsible person). */
+  onBehalfOfUserId?: string | null;
   keyScope?: { kind?: string } | null;
   authorizingUserId?: string | null;
 };
@@ -245,6 +247,9 @@ export async function evaluateOwnerPrimaryAgentAnswer(
   if (actor.type !== "agent" || !actor.agentId || !actor.runId?.trim()) return NOT_APPLICABLE;
   // The agent's own company is the card's: an agent of another company is never anyone's agent here.
   if (actor.companyId !== companyId) return NOT_APPLICABLE;
+  // A credential that acts for no person is no person's agent: nothing is read for it.
+  const actingFor = actor.onBehalfOfUserId?.trim();
+  if (!actingFor) return NOT_APPLICABLE;
   if (actor.authorizingUserId) return NOT_APPLICABLE;
   if (actor.keyScope && actor.keyScope.kind !== "standard") return NOT_APPLICABLE;
   const agentId = actor.agentId;
@@ -271,7 +276,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
     .limit(1);
-  if (!run || run.status !== "running" || !run.responsibleUserId) return NOT_APPLICABLE;
+  if (!run || run.status !== "running" || !run.responsibleUserId || run.responsibleUserId !== actingFor) return NOT_APPLICABLE;
   const forUserId = run.responsibleUserId;
 
   const [agent] = await db
