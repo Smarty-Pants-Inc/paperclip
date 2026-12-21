@@ -109,6 +109,7 @@ export const companiesApi = {
         | "budgetMonthlyCents"
         | "defaultDecisionOwnerUserId"
         | "budgetOwnerUserId"
+        | "serviceAccountUserIds"
         | "requireBoardApprovalForNewAgents"
         | "instructionsPrefix"
         | "interactionResolverGovernance"

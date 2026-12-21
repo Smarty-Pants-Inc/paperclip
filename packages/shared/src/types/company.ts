@@ -46,6 +46,13 @@ export interface Company {
    * Placement only, like {@link defaultDecisionOwnerUserId}.
    */
   budgetOwnerUserId: string | null;
+  /**
+   * Member user accounts that are not people, such as the account an automation
+   * files tasks through. Card routing never sends a card to one of these through
+   * the creator, responsible-member or decision-owner steps. Explicit addressees
+   * are unchanged. Empty by default.
+   */
+  serviceAccountUserIds: string[];
   requireBoardApprovalForNewAgents: boolean;
   /**
    * Board-owned text that Paperclip puts first in each new agent's entry

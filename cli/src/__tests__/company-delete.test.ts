@@ -24,6 +24,7 @@ function makeCompany(overrides: Partial<Company>): Company {
     defaultResponsibleUserId: null,
     defaultDecisionOwnerUserId: null,
     budgetOwnerUserId: null,
+    serviceAccountUserIds: [],
     createdAt: new Date(),
     updatedAt: new Date(),
     ...overrides,
