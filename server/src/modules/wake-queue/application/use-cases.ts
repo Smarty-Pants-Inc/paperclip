@@ -933,6 +933,7 @@ export type AdmitWakeBehindIssueExecutionInput = {
   requestedByActorType: string | null;
   requestedByActorId: string | null;
   idempotencyKey: string | null;
+  requestedAt?: Date;
 };
 
 export type { AdmitWakeBehindIssueExecutionResult };
@@ -1131,6 +1132,7 @@ export function createAdmitWakeBehindIssueExecution(deps: {
       triggerDetail: input.triggerDetail,
       payload: deferredPayload,
       ...(input.durableReceipt ? { durableReceipt: input.durableReceipt } : {}),
+      ...(input.requestedAt ? { requestedAt: input.requestedAt } : {}),
       requestedByActorType: input.requestedByActorType,
       requestedByActorId: input.requestedByActorId,
       idempotencyKey: input.idempotencyKey,
