@@ -5,6 +5,7 @@ import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { assertAgyTarget, type AgySignIn } from "../agy-sign-in.js";
+import type { NativeSessionHandoffLoader } from "./native-session-handoff.js";
 import { isAntigravitySwarmExecution } from "../antigravity-swarm.js";
 import { settleStartupStop } from "../person-stop-before-turn.js";
 import { applyNativeAcceptedOutcome, nativeRetainsWarmSession, readNativeAcceptedOutcome, type NativeAcceptedOutcome } from "./native-accepted-outcome.js";
@@ -14258,7 +14259,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   clippedChatWakeComment?: ClippedChatWakeComment;
   responsibilitiesEnabled?: boolean;
   codeModeEnabled?: boolean;
-  getFreshSessionHandoff?: () => Promise<string | null>;
+  getFreshSessionHandoff?: NativeSessionHandoffLoader;
   /** Retire a retained transport so recovery can replace provider tool declarations. */
   refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
@@ -23315,6 +23316,7 @@ export function remoteCheckpointIncompleteFailure(
 
 /** Production runnerd backend seam, exported so provider wiring can be regression tested. */
 export async function createRunnerdBackend(input: {
+  getFreshSessionHandoff?: NativeSessionHandoffLoader;
   toolCatalogStartup?: NativeToolCatalogStartup;
   takeWarmAppTools?: ReturnType<typeof warmAppCatalog>["take"];
   executionContext?: NativeExecutionContext;
@@ -24153,12 +24155,23 @@ async function createRunnerdBackendWithinSessionClaim(
     return { root, durableIdentity, durableBinding };
   }
   let launchedProcess: { pid: number; processGroupId: number | null } | undefined;
-  function openWithCatalog(
+  // Open (including a replacement after failed recovery), never resume or warm attach.
+  // Rebuild before thread/start so the provider and the authority see the same tools.
+  async function prepareFreshCatalog(signal?: AbortSignal) {
+    if (!input.getFreshSessionHandoff?.hasPreviousSession || input.recoveryPurpose === "stop_cleanup"
+        || isAntigravitySwarmExecution(input.execution)) return false;
+    const changed = await authority.prepareFreshSessionTools(input.getFreshSessionHandoff);
+    signal?.throwIfAborted();
+    if (changed) dynamicTools = authorityEpoch.definitions();
+    return changed;
+  }
+  async function openWithCatalog(
     session: Parameters<NativeSessionBackend["openSession"]>[0],
     backend: NativeSessionBackend,
     rebuild: () => NativeSessionBackend,
     archiveSubmitted?: () => Promise<void>,
   ) {
+    if (await prepareFreshCatalog(session.signal)) backend = rebuild();
     if (!input.toolCatalogStartup || !assignedMcpTools?.directToolNames?.length
         || input.recoveryPurpose === "stop_cleanup" || durableIdentity || retainedTransition || input.remoteWarmRecovery
         || input.retainedPluginTaskOwner || input.relaunchReleased || input.restartRecovery) return backend.openSession(session);
@@ -24572,7 +24585,7 @@ async function createRunnerdBackendWithinSessionClaim(
           signal: (signal: NodeJS.Signals = "SIGTERM") => signalVerifiedRecoveryProcess(recoveredProcess, signal) } : undefined),
     };
     const backendOptions = {
-      onSpawn: input.onSpawn, dynamicTools,
+      onSpawn: input.onSpawn,
       dynamicToolHandler: async (call: Parameters<SessionAuthorityEpoch["execute"]>[0]) => {
         await assertExternalNativeRunAuthority(input.db, externalExecution); return authorityEpoch.execute(call);
       },
@@ -24581,12 +24594,17 @@ async function createRunnerdBackendWithinSessionClaim(
         return nativeCompletionFeedback(input.db, externalExecution.binding.runId, result);
       },
     };
-    const backend = externalExecution.schema === "paperclip.native-execution-input.v8"
-      ? createNativeSessionBackend(externalExecution, { ...backendOptions, museRunnerOptions: { ...externalOptions, port: museRunnerBroker(input.db).port(externalExecution) } })
-      : createNativeSessionBackend(externalExecution, { ...backendOptions, dotRunnerOptions: { ...externalOptions, port: dotRunnerBroker(input.db).port(externalExecution) } });
+    const buildBackend = () => externalExecution.schema === "paperclip.native-execution-input.v8"
+      ? createNativeSessionBackend(externalExecution, { ...backendOptions, dynamicTools, museRunnerOptions: { ...externalOptions, port: museRunnerBroker(input.db).port(externalExecution) } })
+      : createNativeSessionBackend(externalExecution, { ...backendOptions, dynamicTools, dotRunnerOptions: { ...externalOptions, port: dotRunnerBroker(input.db).port(externalExecution) } });
+    let backend = buildBackend();
     const prior = sessionToolAuthorityEpochs.get(sessionScopeId); if (prior) prior.revoke();
     sessionToolAuthorityEpochs.set(sessionScopeId, authorityEpoch);
-    return { ...backend, dynamicTools, descriptor: () => backend.descriptor(), openSession: input => backend.openSession(input),
+    return { ...backend, get dynamicTools() { return dynamicTools; }, descriptor: () => backend.descriptor(),
+      openSession: async session => {
+        if (await prepareFreshCatalog(session.signal)) backend = buildBackend();
+        return backend.openSession(session);
+      },
       recoverSession: (snapshot, options) => backend.recoverSession!(snapshot, options), bindManagedSession: session => session };
   }
   if (remoteTarget && input.controllerPersistence && durableNativeHarnessStorage()) {
@@ -27899,6 +27917,7 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       cursorCloudRuntime?.register();
       try {
+        if (await prepareFreshCatalog(sessionInput.signal)) backend = buildBackend();
         const session = await backend.openSession(sessionInput);
         const managed = wrapManagedSession(session);
         await recordAdmittedProviderPack(managed, sessionInput.identity, false);

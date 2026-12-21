@@ -88,9 +88,14 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
       .where(eq(issues.id, target));
     const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId: caller, issueId: target, runId: run!.id,
       storage: options.unavailable ? createStorageService(createLocalDiskStorageProvider(join(runtimeRoot, "offline"))) : storage });
-    const read = (args = {}) => authority.execute({ tool, callId: randomUUID(), arguments: args });
+    async function read(args = {}) {
+      await firstInput();
+      return authority.execute({ tool, callId: randomUUID(), arguments: args });
+    }
     // The packet Runner prepends to the first provider input, before any detached continuity write.
-    async function firstInput() {
+    let packet: Promise<string | null> | undefined;
+    const firstInput = () => packet ??= open();
+    async function open() {
       const [agent] = await db.select().from(agents).where(eq(agents.id, caller));
       const prepared = await prepareHeartbeatSession(db, {
         run: run!, agent: agent!,
@@ -107,6 +112,7 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
         environment: { environmentResolution: { source: "default" }, selectedEnvironmentId: null, selectedEnvironmentForConfig: null } as never,
         getLatestAgentConfigRevision: createHeartbeatRunState(db).getLatestAgentConfigRevision,
       });
+      await authority.prepareFreshSessionTools(prepared.getFreshSessionHandoff!);
       return prepared.getFreshSessionHandoff!();
     }
     return { db, read, firstInput, authority, runId, companyId, issueId, agentId, normalizedSessionId, providerSessionId, current: run!.id };
@@ -118,6 +124,8 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
     expect(input).toContain(t.runId);
     expect(input).toMatch(/read .*previous session.*read_previous_session.*pick up where you left off/i);
     expect(t.authority.definitions()).toContainEqual(expect.objectContaining({ name: tool }));
+    expect(await t.read({ limit: 1 })).toMatchObject({ entries: [{ text: "Check the bridge." }] });
+    expect(await t.read({ runId: t.runId })).toMatchObject({ code: "not_yours" });
   });
 
   it.each(["missing native session", "missing backup", "unknown provider", "oversize"] as const)(
@@ -195,7 +203,8 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
     const t = await task();
     await t.db.update(heartbeatRuns).set({ runnerProfileJson: {} }).where(eq(heartbeatRuns.id, t.runId));
     expect(await t.firstInput()).not.toContain(tool);
-    expect(await t.read()).toMatchObject({ code: "no_previous_session" });
+    expect(t.authority.definitions()).not.toContainEqual(expect.objectContaining({ name: tool }));
+    await expect(t.read()).rejects.toMatchObject({ status: 403 });
   });
 
   it.each(["generation", "agent", "task"] as const)("no prior conversation across a different %s", async other => {
@@ -203,8 +212,9 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
     const input = await t.firstInput();
     expect(input).toContain("Continue the inspection.");
     expect(input).not.toContain(tool);
-    expect(await t.read()).toMatchObject({ code: "no_previous_session" });
-    expect(await t.read({ runId: t.runId })).toMatchObject({ code: "not_yours" });
+    expect(t.authority.definitions()).not.toContainEqual(expect.objectContaining({ name: tool }));
+    await expect(t.read()).rejects.toMatchObject({ status: 403 });
+    await expect(t.read({ runId: t.runId })).rejects.toMatchObject({ status: 403 });
   });
 
   it("pages only verified messages, withholds company values and audits the read", async () => {
