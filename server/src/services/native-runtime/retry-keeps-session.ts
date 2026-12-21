@@ -6,7 +6,9 @@ import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.j
 import { isPiChatStartupModelRejection, readPiChatTerminalAttempt } from "./pi-chat-model-retry.js";
 
 /** A stopped run that says its own session can never be loaded again. */
-const SESSION_CANNOT_CONTINUE_CODES = new Set(["native_provider_state_incompatible", "native_provider_side_effect_pending",
+/** Failure codes whose session cannot be resumed: the saved provider state cannot be restored, a provider
+ * side effect is awaiting explicit reconciliation, or the session's cleanup is quarantined. */
+export const SESSION_CANNOT_CONTINUE_CODES = new Set(["native_provider_state_incompatible", "native_provider_side_effect_pending",
   "native_session_cleanup_quarantined"]);
 const RETAINED_BINDING_MISSING = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
 const record = (value: unknown): Record<string, unknown> =>
