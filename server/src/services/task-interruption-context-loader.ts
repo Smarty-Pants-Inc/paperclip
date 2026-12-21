@@ -15,6 +15,8 @@ export type ActiveInterruptionContextAndGates = {
   anyActivePauseHold: boolean;
   approvalIssueIds: string[];
   questionIssueIds: string[];
+  /** Runs that raised a still-pending question on one of these tasks (issue_thread_interactions.source_run_id). */
+  questionSourceRunIds: string[];
   company: { status: string; pauseReason: string | null } | null;
 };
 
@@ -35,6 +37,7 @@ export async function loadActiveInterruptionContextAndGates(
       anyActivePauseHold: false,
       approvalIssueIds: [],
       questionIssueIds: [],
+      questionSourceRunIds: [],
       company: null,
     };
   }
@@ -109,6 +112,16 @@ export async function loadActiveInterruptionContextAndGates(
           and "issue_thread_interactions"."status" = 'pending'
           and ${activeIssueInteractionCondition()}
       ), '[]'::jsonb)`,
+      questionSourceRunIds: sql<string[]>`coalesce((
+        select jsonb_agg(distinct "issue_thread_interactions"."source_run_id")
+        from "issue_thread_interactions"
+        where "issue_thread_interactions"."company_id" = "companies"."id"
+          and "issue_thread_interactions"."issue_id" = any(${activeIdsParam}::uuid[])
+          and "issue_thread_interactions"."kind" = 'ask_user_questions'
+          and "issue_thread_interactions"."status" = 'pending'
+          and "issue_thread_interactions"."source_run_id" is not null
+          and ${activeIssueInteractionCondition()}
+      ), '[]'::jsonb)`,
     })
     .from(companies)
     .where(eq(companies.id, companyId));
@@ -121,6 +134,7 @@ export async function loadActiveInterruptionContextAndGates(
       anyActivePauseHold: false,
       approvalIssueIds: [],
       questionIssueIds: [],
+      questionSourceRunIds: [],
       company: null,
     };
   }
@@ -137,6 +151,7 @@ export async function loadActiveInterruptionContextAndGates(
     anyActivePauseHold: row.anyActivePauseHold === true,
     approvalIssueIds: Array.isArray(row.approvalIssueIds) ? row.approvalIssueIds : [],
     questionIssueIds: Array.isArray(row.questionIssueIds) ? row.questionIssueIds : [],
+    questionSourceRunIds: Array.isArray(row.questionSourceRunIds) ? row.questionSourceRunIds : [],
     company: { status: row.companyStatus, pauseReason: row.companyPauseReason },
   };
 }
