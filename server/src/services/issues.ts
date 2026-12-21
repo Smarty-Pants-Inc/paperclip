@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { CHILD_COMPLETION_REPORT_PROJECTION_VERSION, cappedChildReports } from "./child-completion-summary-limits.js";
 import {
   recordChildCompletionWakeObligation,
@@ -300,7 +301,9 @@ import {
   assertExpectedExecutionStageMatch,
   buildInitialIssueMonitorFields,
   normalizeIssueExecutionPolicy,
+  parseIssueExecutionState,
 } from "./issue-execution-policy.js";
+import { scheduledIssueMonitorWait } from "./issue-monitors.js";
 import { assertQualityReviewPolicyMutation, assertQualityReviewPolicyReuse, assertRequiredQualityReviewComplete, requiredQualityReview } from "./required-quality-review.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { sandboxProviderForAssignee } from "./agent-runner-selection.js";
@@ -4366,6 +4369,9 @@ type IssueBlockerAttentionNode = {
   executionRunId?: string | null;
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
+  executionPolicy?: Record<string, unknown> | null;
+  executionState?: Record<string, unknown> | null;
+  monitorNextCheckAt?: Date | string | null;
 };
 type IssueBlockerAttentionInputNode = Pick<
   IssueBlockerAttentionNode,
@@ -4412,6 +4418,8 @@ type IssueBlockerAttentionActivePathRow = {
 type IssueBlockerAttentionAgentRow = {
   id: string;
   companyId: string;
+  name?: string;
+  reportsTo?: string | null;
   status: string;
 };
 
@@ -4677,6 +4685,34 @@ function blockerSampleIdentifier(
   node: IssueBlockerAttentionNode | null | undefined,
 ) {
   return node?.identifier ?? node?.id ?? null;
+}
+
+/** A future scheduled monitor owned by the blocker's own assignee keeps an
+ * idle in-review blocker live. A pending stage or another agent's monitor is
+ * a different wait and does not count here. */
+function blockerHasLiveScheduledReviewMonitor(
+  node: IssueBlockerAttentionNode,
+  now: number,
+) {
+  if (node.status !== "in_review" || !node.assigneeAgentId) return false;
+  if (parseIssueExecutionState(node.executionState)?.status === "pending") return false;
+  const nextCheckAt = node.monitorNextCheckAt instanceof Date
+    ? node.monitorNextCheckAt
+    : node.monitorNextCheckAt
+      ? new Date(node.monitorNextCheckAt)
+      : null;
+  if (!nextCheckAt || Number.isNaN(nextCheckAt.getTime()) || nextCheckAt.getTime() <= now) return false;
+  try {
+    return scheduledIssueMonitorWait({
+      assigneeAgentId: node.assigneeAgentId,
+      assigneeUserId: node.assigneeUserId,
+      status: node.status,
+      monitorNextCheckAt: nextCheckAt,
+      executionPolicy: node.executionPolicy ?? null,
+    }, node.assigneeAgentId) !== null;
+  } catch {
+    return false;
+  }
 }
 
 function appendBlockerAttentionEdges(
@@ -5104,6 +5140,9 @@ async function readBlockerGraphSingleQuery(
           bi.execution_workspace_id as "executionWorkspaceId",
           bi.assignee_agent_id as "assigneeAgentId",
           bi.assignee_user_id as "assigneeUserId",
+          bi.monitor_next_check_at as "monitorNextCheckAt",
+          bi.execution_policy as "executionPolicy",
+          bi.execution_state as "executionState",
           (bi.status = 'done') as "pendingFinalize",
           0 as "edgeKind"
         from expandable_nodes en
@@ -5132,6 +5171,9 @@ async function readBlockerGraphSingleQuery(
           child.execution_workspace_id as "executionWorkspaceId",
           child.assignee_agent_id as "assigneeAgentId",
           child.assignee_user_id as "assigneeUserId",
+          child.monitor_next_check_at as "monitorNextCheckAt",
+          child.execution_policy as "executionPolicy",
+          child.execution_state as "executionState",
           false as "pendingFinalize",
           1 as "edgeKind"
         from expandable_nodes en
@@ -5160,6 +5202,9 @@ async function readBlockerGraphSingleQuery(
         "executionWorkspaceId",
         "assigneeAgentId",
         "assigneeUserId",
+        "monitorNextCheckAt",
+        "executionPolicy",
+        "executionState",
         "pendingFinalize",
         "edgeKind"
       from bounded_raw_edges
@@ -5180,6 +5225,9 @@ async function readBlockerGraphSingleQuery(
         e."executionWorkspaceId",
         e."assigneeAgentId",
         e."assigneeUserId",
+        e."monitorNextCheckAt",
+        e."executionPolicy",
+        e."executionState",
         e."pendingFinalize",
         false as "capped"
       from deduped_edges e
@@ -5200,6 +5248,9 @@ async function readBlockerGraphSingleQuery(
         null::uuid as "executionWorkspaceId",
         null::uuid as "assigneeAgentId",
         null::text as "assigneeUserId",
+        null::timestamptz as "monitorNextCheckAt",
+        null::jsonb as "executionPolicy",
+        null::jsonb as "executionState",
         false as "pendingFinalize",
         true as "capped"
       where (select capped from edge_status)
@@ -5340,6 +5391,9 @@ async function readIssueBlockerAttentionBatch(
           executionRunId: row.executionRunId,
           assigneeAgentId: row.assigneeAgentId,
           assigneeUserId: row.assigneeUserId,
+          monitorNextCheckAt: row.monitorNextCheckAt ?? null,
+          executionPolicy: row.executionPolicy ?? null,
+          executionState: row.executionState ?? null,
         });
       }
       const edges = edgesByIssueId.get(row.issueId) ?? [];
@@ -5412,6 +5466,9 @@ async function readIssueBlockerAttentionBatch(
         executionWorkspaceId: issues.executionWorkspaceId,
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
+        monitorNextCheckAt: issues.monitorNextCheckAt,
+        executionPolicy: issues.executionPolicy,
+        executionState: issues.executionState,
       };
       const explicitBlockerRowsPromise: Promise<IssueBlockerAttentionQueryRow[]> = dbOrTx
         .select(explicitSelectFields)
@@ -5467,6 +5524,9 @@ async function readIssueBlockerAttentionBatch(
           executionRunId: issues.executionRunId,
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
+          monitorNextCheckAt: issues.monitorNextCheckAt,
+          executionPolicy: issues.executionPolicy,
+          executionState: issues.executionState,
         })
         .from(issues)
         .where(
@@ -5544,6 +5604,9 @@ async function readIssueBlockerAttentionBatch(
             id: row.blockerIssueId, companyId: row.companyId, parentId: row.parentId, identifier: row.identifier,
             title: row.title, status: row.status, executionRunId: row.executionRunId,
             assigneeAgentId: row.assigneeAgentId, assigneeUserId: row.assigneeUserId,
+            monitorNextCheckAt: row.monitorNextCheckAt ?? null,
+            executionPolicy: row.executionPolicy ?? null,
+            executionState: row.executionState ?? null,
           });
         }
         const edges = edgesByIssueId.get(row.issueId) ?? [];
@@ -5858,22 +5921,22 @@ async function readIssueBlockerAttentionBatch(
         })(),
     preloaded?.agents !== undefined
       ? Promise.resolve(
-          preloaded.agents.filter(
-            (row) => row.companyId === companyId && agentIds.has(row.id),
-          ),
+          agentIds.size === 0
+            ? []
+            : preloaded.agents.filter((row) => row.companyId === companyId),
         )
-      : (async () => {
-          const out: IssueBlockerAttentionAgentRow[] = [];
-          for (const chunk of chunkList([...agentIds], ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-            out.push(
-              ...(await dbOrTx
-                .select({ id: agents.id, companyId: agents.companyId, status: agents.status })
-                .from(agents)
-                .where(and(eq(agents.companyId, companyId), inArray(agents.id, chunk)))),
-            );
-          }
-          return out;
-        })(),
+      : agentIds.size === 0
+        ? Promise.resolve([] as IssueBlockerAttentionAgentRow[])
+        : (dbOrTx
+            .select({
+              id: agents.id,
+              companyId: agents.companyId,
+              name: agents.name,
+              reportsTo: agents.reportsTo,
+              status: agents.status,
+            })
+            .from(agents)
+            .where(eq(agents.companyId, companyId)) as Promise<IssueBlockerAttentionAgentRow[]>),
   ]);
 
   for (const row of activeRunRows) {
@@ -6003,7 +6066,37 @@ async function readIssueBlockerAttentionBatch(
     }
   }
 
-  const agentsById = new Map(agentRows.map((agent) => [agent.id, agent]));
+  const companyAgents = agentRows.map((agent) => ({
+    id: agent.id,
+    companyId: agent.companyId,
+    name: agent.name ?? agent.id,
+    reportsTo: agent.reportsTo ?? null,
+    status: agent.status,
+  }));
+  const agentsById = new Map(companyAgents.map((agent) => [agent.id, agent]));
+  const invokableAgentIds = new Map<string, boolean>();
+  const isAgentInvokable = (agentId: string | null | undefined) => {
+    if (!agentId) return false;
+    const cached = invokableAgentIds.get(agentId);
+    if (cached !== undefined) return cached;
+    const assignee = agentsById.get(agentId);
+    const invokable = Boolean(
+      assignee &&
+      assignee.companyId === companyId &&
+      evaluateAgentInvokability(assignee, companyAgents).invokable,
+    );
+    invokableAgentIds.set(agentId, invokable);
+    return invokable;
+  };
+  const scheduledMonitorNow = Date.now();
+  for (const node of evidenceNodes.values()) {
+    if (
+      blockerHasLiveScheduledReviewMonitor(node, scheduledMonitorNow) &&
+      isAgentInvokable(node.assigneeAgentId)
+    ) {
+      explicitWaitingIssueIds.add(node.id);
+    }
+  }
 
   type PathClassification = {
     covered: boolean;
@@ -15968,6 +16061,8 @@ export function issueService(db: Db) {
         authorType?: IssueCommentAuthorType | null;
         presentation?: IssueCommentPresentation | null;
         metadata?: IssueCommentMetadata | null;
+        /** "plain": a person's literal text from the plain chat composer, stored as `metadata.bodyFormat`. Ignored for agent comments. */
+        bodyFormat?: "plain";
         attachmentIds?: string[];
         kvLabels?: Record<string, string>;
         schemaBlocks?: SchemaBlock[];
@@ -16260,7 +16355,9 @@ export function issueService(db: Db) {
                 options?.metadata ?? null,
                 options?.authorizationReason,
               )
-            : (options?.metadata ?? null),
+            : options?.bodyFormat === "plain"
+              ? { sections: [], ...options.metadata, version: 1, bodyFormat: "plain" }
+              : (options?.metadata ?? null),
         );
       let comment: typeof issueComments.$inferSelect | null = null;
       if (createdByRunId && !options?.proactiveChatMessage && !options?.headlessPeerComment && !(actor.userId && options?.clientRequestId)) {

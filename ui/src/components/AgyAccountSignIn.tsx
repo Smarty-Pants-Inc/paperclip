@@ -19,7 +19,7 @@ interface Assignment {
 type Available = Assignment & { connectionId: null; environmentId: string };
 type Connected = Assignment & { connectionId: string; account: string; terminalCommand: string | null; needsDirectAccess: boolean };
 /** `reason` says why `signedIn` is null; an older provider pack sends none and gave null only for a session bus. */
-type AccountStatus = { signedIn: boolean | null; creditsOff: boolean; reason?: "session_bus" | "status_unanswered" };
+type AccountStatus = { signedIn: boolean | null; creditsOff: boolean; reason?: "session_bus" | "status_unanswered" | "credits_on" | "credits_unconfirmed" };
 
 function accountsPath(companyId: string) {
   return `/companies/${companyId}/ai-connections`;
@@ -121,7 +121,9 @@ function Account({ companyId, userId, seat }: { companyId: string; userId: strin
         <div role="status" className="flex flex-wrap gap-2">
           <Badge variant="secondary" className="max-w-full shrink whitespace-normal">
             {status.data.signedIn === null
-              ? status.data.reason === "status_unanswered" ? "Sign-in unknown: the sign-in check did not answer"
+              ? status.data.reason === "credits_on" ? "Sign-in not checked: credits are on"
+                : status.data.reason === "credits_unconfirmed" ? "Sign-in not checked: credits not confirmed off"
+                : status.data.reason === "status_unanswered" ? "Sign-in unknown: the sign-in check did not answer"
                 : "Sign-in unknown: this host user has a session bus"
               : status.data.signedIn ? "Signed in" : "Not signed in, or this host user has a session bus"}
           </Badge>
@@ -129,7 +131,8 @@ function Account({ companyId, userId, seat }: { companyId: string; userId: strin
           <Badge variant="secondary">Telemetry off at launch</Badge>
         </div>
       )}
-      {status.data && !status.data.signedIn && status.data.reason !== "status_unanswered" && (
+      {status.data && !status.data.signedIn && status.data.reason !== "status_unanswered" && status.data.reason !== "credits_on"
+        && status.data.reason !== "credits_unconfirmed" && (
         <a className="self-start text-xs underline underline-offset-4" target="_blank" rel="noopener noreferrer"
           href="https://github.com/Smarty-Pants-Inc/paperclip/blob/fix-line/docs/adapters/antigravity.md#operator-managed-host-let-agy-own-google-sign-in">
           Operator note: session bus
@@ -137,7 +140,9 @@ function Account({ companyId, userId, seat }: { companyId: string; userId: strin
       )}
       <OnboardingLoginCard revealTogether instruction={command ? (
         <span className="grid gap-1">
-          {status.data?.signedIn === null ? <span>Check the account environment before signing in again.</span> : (
+          {status.data?.reason === "credits_on" ? <span>Set credits off below, then check sign-in.</span>
+            : status.data?.reason === "credits_unconfirmed" ? <span>Credits not confirmed off: set credits off below, then check sign-in.</span>
+            : status.data?.signedIn === null ? <span>Check the account environment before signing in again.</span> : (
             <span>{status.data?.signedIn ? "Renew sign-in" : "Sign in with Google"}: run this line in Terminal. Enter the code only in agy.</span>
           )}
           {seat.needsDirectAccess && <span>Needs SSH access as <code className="break-all font-mono">{seat.osUser}</code>.</span>}
