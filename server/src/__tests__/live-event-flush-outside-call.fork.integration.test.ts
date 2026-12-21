@@ -171,7 +171,7 @@ describeEmbeddedPostgres("a live event flush started inside a fenced run API cal
     await bus.ready;
     const sent = () => events.map(event => event.id);
     return {
-      relay, packets, events, seen, sent, runId, direct, resyncs: () => resyncs,
+      relay, packets, events, seen, sent, runId, entryCount: () => packets.reduce((total, packet) => total + packet[5].length, 0), direct, resyncs: () => resyncs,
       // The run's API call: publishes inside the call, then stays open until leaveCall.
       startCall() {
         const response = fetch(`http://127.0.0.1:${port}/api/publish-in-call`, { method: "POST",
@@ -250,7 +250,7 @@ describeEmbeddedPostgres("a live event flush started inside a fenced run API cal
     onTestFinished(async () => { commit.resolve(); await taken.catch(() => undefined); await takeover.$client.end({ timeout: 0 }); });
     await locked.promise;
     const checks = () => page.relay.statements.filter(statement => statement.includes("native_run_finalizations") && statement.includes("for share")).length;
-    const { event: inside } = await page.startCall();
+    const { event: inside, response } = await page.startCall();
     const other = page.publishOtherRun();
     // Wait for the flush to reach the database (it needs the lease row), or to be delivered without it.
     const delivered = () => page.sent().includes(inside.id) && page.sent().includes(other.id);
@@ -265,7 +265,7 @@ describeEmbeddedPostgres("a live event flush started inside a fenced run API cal
     // Wait for the delivery, or for three more tries of the flush with the lease gone. The call is still open.
     const at = checks();
     await page.seen.until(() => deliveredAll() || checks() >= at + 3, "the events, or three more tries of the flush");
-    return { all, deliveredAll, deliveredWhileOpen: [...page.sent()] };
+    return { all, response, deliveredAll, deliveredWhileOpen: [...page.sent()] };
   }
 
   it("delivers the other run's event, in order, while the call's lease is lost and the call is still open", async () => {
@@ -280,8 +280,17 @@ describeEmbeddedPostgres("a live event flush started inside a fenced run API cal
     const page = await scene("LOST-2");
     const lost = await leaseLostWhileTheCallIsOpen(page);
     page.leaveCall();
-    await page.seen.until(() => lost.deliveredAll() && page.packets.length >= 1, "the events after the call ended");
-    expect(page.sent()).toEqual(lost.all);
+    // The call is over when its own response has ended.
+    await lost.response;
+    // One more event of another run, published after the call ended. It goes through the same publisher connection, behind
+    // every earlier packet. Once it is at the listener, no earlier packet is still on its way, repeated or not.
+    const last = page.publishOtherRun();
+    const everything = [...lost.all, last.id];
+    const lastRunId = (last.payload as { runId: string }).runId;
+    await page.seen.until(() => JSON.stringify(page.packets).includes(lastRunId) && everything.every(id => page.sent().includes(id)),
+      "the last event at the listener, and every event at the receiver");
+    expect(page.sent()).toEqual(everything);
+    expect(page.entryCount()).toBe(everything.length);
     const sequences = page.packets.map(packet => packet[2]);
     expect(new Set(sequences).size).toBe(sequences.length);
     expect(page.resyncs()).toBe(0);
