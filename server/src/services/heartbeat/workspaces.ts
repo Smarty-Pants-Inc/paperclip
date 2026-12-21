@@ -20,6 +20,7 @@ import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js"
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
 import { SHARED_AUDIENCE_KEY, type SharedAudienceCarry, type SharedAudienceRecord } from "../managed-ai-session-personal-use.js";
+import { connectionGuidanceSourceList } from "../connection-instructions.js";
 import { paperclipRunnerSessionAdapterConfig, previousPiSessionInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionPiTurnSettings } from "./session-fingerprint-inputs.js";
 import {
   PROJECT_REPOSITORIES_DIR,
@@ -41,6 +42,7 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  type ConnectionInstructionsSnapshot,
   type ExecutionWorkspace,
   type ExecutionWorkspaceConfig,
 } from "@paperclipai/shared";
@@ -2169,6 +2171,13 @@ const SESSION_CONFIG_CATEGORIES_KEY = "__paperclipConfigCategories";
 const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
   "__paperclipConfigCategoryFingerprints";
 
+/**
+ * Fork (pi_rpc): the adapterConfig category fingerprint with paperclipConnectionInstructions reduced to its verified source
+ * list (connection id, grant id, template; no prose). Stored beside the primary fingerprints; older servers ignore it.
+ */
+const SESSION_CONFIG_CONNECTION_GUIDANCE_FINGERPRINT_KEY =
+  "__paperclipConfigConnectionGuidanceFingerprint";
+
 /** Carried categories a Compact now run could not tell the conversation about (it sends no text): owed to the next task turn. */
 const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
 
@@ -2182,6 +2191,7 @@ const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_CONFIG_FINGERPRINT_VERSION_KEY,
   SESSION_CONFIG_CATEGORIES_KEY,
   SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY,
+  SESSION_CONFIG_CONNECTION_GUIDANCE_FINGERPRINT_KEY,
   SHARED_AUDIENCE_KEY,
 ]);
 
@@ -2229,6 +2239,12 @@ export type EffectiveRunSessionConfigMetadata = {
   fingerprint: string;
   categories: EffectiveRunSessionConfigCategory[];
   categoryFingerprints: Record<EffectiveRunSessionConfigCategory, string>;
+  /**
+   * Fork (pi_rpc): the adapterConfig category fingerprint computed with paperclipConnectionInstructions reduced to its verified
+   * source list (connection id, grant id, template; no prose). Never part of the primary fingerprint or the ten categories;
+   * stored under its own session-param key and compared only on a primary miss where adapterConfig changed alone.
+   */
+  connectionGuidanceFingerprint?: string;
   fingerprints: EffectiveRunConfigFingerprints;
   /**
    * Fork (pi_rpc): the carried categories a Compact now run kept but could not deliver. Never part of any fingerprint; saved with the row,
@@ -3068,11 +3084,35 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     subcategories: EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES,
     secretManifest,
   });
+  // Fork (pi_rpc): a second hash beside the primary fingerprints, over the same adapterConfig category with the standing
+  // connection guidance reduced to its verified source list (connection id, grant id, template; no prose). A prose edit
+  // leaves it equal while changing adapterConfig; a changed grant, template, added/removed source or other adapter setting
+  // changes it. Older servers ignore the stored key.
+  let connectionGuidanceFingerprint: string | undefined;
+  const adapterConfig = parseObject(categoryValues.adapterConfig);
+  if (input.adapterType === "paperclip_runner" && adapterConfig.provider === "pi_rpc") {
+    const hasGuidanceKey = Object.prototype.hasOwnProperty.call(adapterConfig, "paperclipConnectionInstructions");
+    const guidanceSources = connectionGuidanceSourceList(
+      hasGuidanceKey ? adapterConfig.paperclipConnectionInstructions as ConnectionInstructionsSnapshot | null : null,
+    );
+    if (guidanceSources !== undefined) {
+      const reducedAdapterConfig = hasGuidanceKey
+        ? { ...adapterConfig, paperclipConnectionInstructions: guidanceSources }
+        : adapterConfig;
+      connectionGuidanceFingerprint = createEffectiveRunConfigSubcategoryFingerprints({
+        category: "session",
+        value: { ...categoryValues, adapterConfig: reducedAdapterConfig },
+        subcategories: ["adapterConfig"],
+        secretManifest,
+      }).adapterConfig;
+    }
+  }
   return {
     version: EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION,
     fingerprint: fingerprints.sessionFingerprint.fingerprint,
     categories: [...EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES],
     categoryFingerprints,
+    ...(connectionGuidanceFingerprint ? { connectionGuidanceFingerprint } : {}),
     fingerprints,
   };
 }
@@ -3347,6 +3387,11 @@ export function attachPaperclipSessionMetadataToSessionParams(
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;
     next[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY] =
       configMetadata.categoryFingerprints;
+    // Fork (pi_rpc): every save states the second hash, or clears a key the earlier params held.
+    delete next[SESSION_CONFIG_CONNECTION_GUIDANCE_FINGERPRINT_KEY];
+    if (configMetadata.connectionGuidanceFingerprint) {
+      next[SESSION_CONFIG_CONNECTION_GUIDANCE_FINGERPRINT_KEY] = configMetadata.connectionGuidanceFingerprint;
+    }
     // Every save states what is owed: a run that is not a compaction clears it, whatever the earlier params held.
     delete next.__paperclipConnectionSources;
     delete next.__paperclipConnectionSourceRunId;
@@ -3408,6 +3453,12 @@ export function resolveTaskSessionConfigFreshness(input: {
    * recorded a fingerprint for every category, so the change is known exactly.
    */
   compatibleChangedCategories?: readonly EffectiveRunSessionConfigCategory[];
+  /**
+   * Fork (pi_rpc): session preparation verified from the saved checkpoint that the standing connection guidance changed by
+   * prose alone under the same sources and grants. With this true, a primary miss where only adapterConfig differs is kept
+   * when the stored second hash matches the candidate's second hash (a session saved before the key existed still resets).
+   */
+  connectionGuidanceProseOnly?: boolean;
   /**
    * Every compatibility candidate (the current inputs with an equivalence put back: the saved run's skill versions, an
    * earlier hashing, a retained managed bundle path, in any combination). Used only with `compatibleChangedCategories`:
@@ -3472,21 +3523,30 @@ export function resolveTaskSessionConfigFreshness(input: {
         next: input.configMetadata.categoryFingerprints,
       });
       const allowed = input.compatibleChangedCategories ?? [];
+      const storedConnectionGuidanceFingerprint = readNonEmptyString(
+        input.taskSessionParams?.[SESSION_CONFIG_CONNECTION_GUIDANCE_FINGERPRINT_KEY],
+      );
+      const guidanceMatched = (metadata: EffectiveRunSessionConfigMetadata) =>
+        input.connectionGuidanceProseOnly === true &&
+        storedConnectionGuidanceFingerprint !== null &&
+        metadata.connectionGuidanceFingerprint === storedConnectionGuidanceFingerprint;
+      const allowedFor = (metadata: EffectiveRunSessionConfigMetadata) => (category: EffectiveRunSessionConfigCategory) =>
+        allowed.includes(category) || (category === "adapterConfig" && guidanceMatched(metadata));
       const storedEveryCategory = EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.every(
         (category) => readNonEmptyString(storedConfig.categoryFingerprints[category]) !== null,
       );
       if (
-        allowed.length > 0 &&
         storedEveryCategory &&
         changedCategories.length > 0 &&
         changedCategories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length &&
-        changedCategories.every((category) => allowed.includes(category))
+        changedCategories.every(allowedFor(input.configMetadata))
       ) {
         keptChangedCategories = changedCategories;
       } else {
-        // Fork: a compatibility candidate together with an allowed change (an instructions edit), for instance a skill
-        // version bump: the candidate already carries the saved equivalence, so against it only the allowed category differs.
-        const replayed = allowed.length > 0 && storedEveryCategory
+        // Fork: a compatibility candidate together with an allowed change (an instructions edit or a prose-only guidance edit),
+        // for instance a skill version bump: the candidate already carries the saved equivalence, so against it only the allowed
+        // categories differ. The guidance second hash is checked against that candidate, not the unreplayed current inputs.
+        const replayed = storedEveryCategory
           ? (input.candidateConfigMetadata ?? []).map((candidate, index) => ({
               index,
               categories: candidate.version === storedConfig.version
@@ -3495,9 +3555,10 @@ export function resolveTaskSessionConfigFreshness(input: {
                     next: candidate.categoryFingerprints,
                   })
                 : [],
-            })).find(({ categories }) => categories.length > 0
+              candidateAllowed: allowedFor(candidate),
+            })).find(({ categories, candidateAllowed }) => categories.length > 0
               && categories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length
-              && categories.every((category) => allowed.includes(category)))
+              && categories.every(candidateAllowed))
           : undefined;
         if (replayed) {
           keptChangedCategories = replayed.categories;

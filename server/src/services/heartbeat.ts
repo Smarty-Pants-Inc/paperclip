@@ -4393,6 +4393,8 @@ export function heartbeatService(
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,
+            // Fork: EL-85: the saved session was kept across a prose-only guidance edit.
+            connectionGuidanceReplayed: preparedSession.connectionGuidanceReplayed,
             connectionNoticeReplayed: preparedSession.connectionNoticeReplayed,
             authorizeSavedContext: preparedSession.authorizeSavedContext,
             isFailedChatRunRetry,
