@@ -116,7 +116,9 @@ export function cancellationResultJson(run: Run, status: string, patch?: Run["re
     const intent = objectValue(objectValue(run.resultJson?.startupCancellation).budgetEnforcement);
     if (typeof intent.scopeType === "string" && intent.scopeType.length > 0) {
       const startup = objectValue(result.startupCancellation);
-      const deliveredAt = typeof intent.deliveredAt === "string" ? intent.deliveredAt : new Date().toISOString();
+      const existingDeliveredAt = objectValue(startup.budgetEnforcement).deliveredAt;
+      const deliveredAt = typeof intent.deliveredAt === "string" ? intent.deliveredAt
+        : typeof existingDeliveredAt === "string" ? existingDeliveredAt : new Date().toISOString();
       result.startupCancellation = { ...startup, budgetEnforcement: { ...intent, deliveredAt } };
     }
   }

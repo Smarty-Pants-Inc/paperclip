@@ -2373,7 +2373,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                 throw error;
               }
             }
-            if (options.deferNativeAckFinish && run.runtimeMode === "native") {
+            // A failed run awaiting a native retry has no cancellable status for a concurrent
+            // budget fence, and its acknowledged no-op Stop has no dispatch proof to wait on.
+            if (options.deferNativeAckFinish && run.runtimeMode === "native" && run.status !== "failed") {
               throw conflict("Stop is recorded; the native session will stop before the sweep answers.",
                 { code: "native_stop_pending", runId: run.id });
             }
