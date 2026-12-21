@@ -106,7 +106,7 @@ describeEmbeddedPostgres("a hidden provider trace keeps both raw channels", () =
       provider: "codex",
       requestedBy: "test",
     });
-    expect(capture.metadata.expiresAt.getTime()).toBe(FIXED_NOW + 1);
+    expect(new Date(capture.metadata.expiresAt).getTime()).toBe(FIXED_NOW + 1);
     const rehydrationPath = `${capture.path}.rehydration`;
     await fs.writeFile(capture.path, nativeBytes);
     await fs.writeFile(rehydrationPath, rehydrationBytes);

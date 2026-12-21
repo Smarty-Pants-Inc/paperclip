@@ -281,6 +281,7 @@ describe("provider trace retention", () => {
     expect(returning).toHaveBeenCalledOnce();
   });
 
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it("keeps an expired row denied and preserves its raw trace reference without cleanup", async () => {
     mockUnlink.mockReset();
     const { db, row } = statefulExpiredTraceDb();
@@ -315,6 +316,7 @@ describe("provider trace retention", () => {
     })).rejects.toThrow("provider_trace_unavailable");
   });
 
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it("does not let concurrent finalization overwrite expiry or lose the trace reference", async () => {
     mockUnlink.mockReset();
     mockUnlink.mockResolvedValue(undefined);

@@ -109,6 +109,7 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
     await replacement.remove(runId, companyId);
     expect(await store.nextRetentionDeadline()).toBeNull();
   });
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it("drains more than one page of expired local files without requiring another producer", async () => {
     const companyId = randomUUID(),
       expiresAt = new Date(Date.now() - 60_000);
@@ -136,6 +137,7 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
       expect(await fs.readFile(path.join(directory, row.traceRef), "utf8")).toBe("{}\n");
     }
   });
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it("expires a local trace without touching its sidecar even when the path cannot be unlinked", async () => {
     const companyId = randomUUID(),
       runId = randomUUID(),
@@ -163,6 +165,7 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
       traceRef,
     });
   });
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it.skipIf(!endpoint)(
     "shares capture ownership across routes and workers and hides deleted traces without deleting them",
     async () => {
@@ -209,6 +212,7 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
       );
     },
   );
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it.skipIf(!endpoint)(
     "keeps an interrupted import readable locally and leaves its staged remote prefix untouched when hidden",
     async () => {
@@ -244,6 +248,7 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
       expect(objects.Contents ?? []).toEqual([]);
     },
   );
+  // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it.skipIf(!endpoint)(
     "does not lose the tombstone when a trace is hidden before its first journal claim",
     async () => {
