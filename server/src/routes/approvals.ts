@@ -323,7 +323,10 @@ export function approvalRoutes(
   const router = Router();
   router.param("id", async (req, res, next, id) => {
     try {
-      if (!(await canActorReadApproval(db, req.actor, id))) {
+      // An agent's first read of an approval names the agent's own company: a row of another company is never fetched,
+      // and its id reads as not found. A person's read is by id, as before.
+      const agentCompanyId = req.actor.type === "agent" ? req.actor.companyId?.trim() || null : undefined;
+      if (agentCompanyId === null || !(await canActorReadApproval(db, req.actor, id, agentCompanyId))) {
         res.status(404).json({ error: "Approval not found" });
         return;
       }
@@ -347,8 +350,12 @@ export function approvalRoutes(
       : null;
   }
 
-  async function requireApprovalAccess(req: Request, id: string) {
-    const approval = await svc.getById(id);
+  /**
+   * The approval, when the actor may reach its company. With `companyId` (an agent's own company), the read names that
+   * company, so no row of another company is fetched; a person's read is by id, as before.
+   */
+  async function requireApprovalAccess(req: Request, id: string, companyId?: string) {
+    const approval = companyId ? await svc.getByIdInCompany(companyId, id) : await svc.getById(id);
     if (!approval || !hasCompanyAccess(req, approval.companyId)) {
       return null;
     }
@@ -380,7 +387,8 @@ export function approvalRoutes(
         contextSnapshot: heartbeatRuns.contextSnapshot,
       })
       .from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId))
+      // Read in the approval's company only: a run of another company was never this check's, and is not fetched.
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)))
       .then((rows) => rows[0] ?? null);
     if (!run || run.companyId !== companyId || run.agentId !== req.actor.agentId) return true;
     if (!isStatusOnlyRecoveryContext(run.contextSnapshot)) return true;
@@ -493,10 +501,12 @@ export function approvalRoutes(
       const decider: ApprovalDecisionActor = { actorType: "user", actorId: req.actor.userId ?? "board" };
       return { found, owner: null, decider, decidedBy: req.actor.userId ?? "board" } as const;
     }
-    // The company check holds for an agent exactly as for a person (requireApprovalAccess: the approval is in the
-    // actor's company, and assertCompanyAccess, which for an agent acting for a person also needs that person's active,
-    // non-viewer membership there). A status-only recovery run may not decide it, as it may not make one.
-    const found = await requireApprovalAccess(req, id);
+    // The read names the agent's own company, as the route's id check does: an approval of another company is never
+    // fetched. Then the company check holds for an agent exactly as for a person
+    // (requireApprovalAccess: assertCompanyAccess, which for an agent acting for a person also needs that person's
+    // active, non-viewer membership there). A status-only recovery run may not decide it, as it may not make one.
+    const agentCompanyId = req.actor.companyId?.trim();
+    const found = agentCompanyId ? await requireApprovalAccess(req, id, agentCompanyId) : null;
     if (!found) {
       assertBoard(req);
       res.status(404).json({ error: "Approval not found" });

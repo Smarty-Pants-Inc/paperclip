@@ -4430,9 +4430,11 @@ export function approvalReadConditionForIssues(readable: SQL<boolean>): SQL<bool
   )`;
 }
 
-export async function canActorReadApproval(db: Db | DbTransaction, actor: AuthorizationActor, approvalId: string) {
+/** With `companyId`, the read names that company: an approval of another company is never fetched, and reads as unreadable. */
+export async function canActorReadApproval(db: Db | DbTransaction, actor: AuthorizationActor, approvalId: string, companyId?: string) {
   return db.select({ id: approvals.id }).from(approvals)
-    .where(and(eq(approvals.id, approvalId), await approvalReadSqlCondition(db, actor)))
+    .where(and(...(companyId ? [eq(approvals.companyId, companyId)] : []), eq(approvals.id, approvalId),
+      await approvalReadSqlCondition(db, actor)))
     .limit(1).then(rows => rows.length > 0);
 }
 

@@ -47,6 +47,14 @@ export function approvalRecords(db: Db) {
         .where(eq(approvals.id, id))
         .then((rows) => rows[0] ?? null),
 
+    /** One approval by its id, read in the named company only: no row of another company is fetched. */
+    getByIdInCompany: (companyId: string, id: string) =>
+      db
+        .select()
+        .from(approvals)
+        .where(and(eq(approvals.companyId, companyId), eq(approvals.id, id)))
+        .then((rows) => rows[0] ?? null),
+
     findOpenHireApprovalForAgent: async (companyId: string, agentId: string) => {
       const rows = await db
         .select()
