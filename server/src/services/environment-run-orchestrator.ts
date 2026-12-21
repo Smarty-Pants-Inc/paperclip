@@ -67,7 +67,9 @@ import { unlaunchedPortableTaskLease } from "./plugin-task-ownership.js";
 import {
   resolveEnvironmentExecutionTarget,
   resolveEnvironmentExecutionTransport,
+  type PreResolvedSandboxTargetConfig,
 } from "./environment-execution-target.js";
+import { parseEnvironmentDriverConfig } from "./environment-config.js";
 import {
   adapterExecutionTargetToRemoteSpec,
   type AdapterExecutionTarget,
@@ -168,6 +170,24 @@ export interface EnvironmentAcquisitionResult {
   activityLogPromise?: Promise<void>;
   pluginTaskDescription?: PluginTaskDescription;
   sandboxLeaseAcquisition?: SandboxLeaseAcquisition;
+  /** Secret-free sandbox target config validated during lease acquisition. */
+  preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
+}
+
+function toPreResolvedSandboxTargetConfig(
+  environment: Pick<Environment, "driver" | "config">,
+): PreResolvedSandboxTargetConfig | undefined {
+  if (environment.driver !== "sandbox") return undefined;
+  const parsed = parseEnvironmentDriverConfig(environment);
+  if (parsed.driver !== "sandbox") return undefined;
+  return {
+    provider: parsed.config.provider,
+    timeoutMs: "timeoutMs" in parsed.config ? parsed.config.timeoutMs : null,
+    runnerLifecycleMode: parsed.config.runnerLifecycleMode,
+    runnerIdleTimeoutMs: parsed.config.runnerIdleTimeoutMs,
+    reuseLease: parsed.config.reuseLease,
+    streamRunLogs: parsed.config.streamRunLogs,
+  };
 }
 
 export interface EnvironmentRealizationResult {
@@ -773,10 +793,12 @@ export function environmentRunOrchestrator(
     } else {
       [, executionTransport] = await allSettledOrThrow([activityLogPromise, resolveTransportPromise] as const);
     }
+    const preResolvedSandboxConfig = toPreResolvedSandboxTargetConfig(environment);
     return {
       environment, lease: leaseRecord.lease, leaseContext: leaseRecord.leaseContext, executionTransport,
       ...(input.deferActivityLog ? { activityLogPromise } : {}),
       ...(sandboxLeaseAcquisition ? { sandboxLeaseAcquisition } : {}),
+      ...(preResolvedSandboxConfig ? { preResolvedSandboxConfig } : {}),
     };
   }
 
@@ -830,6 +852,7 @@ export function environmentRunOrchestrator(
     effectiveExecutionWorkspaceMode: string | null;
     persistedExecutionWorkspace: ExecutionWorkspace | null;
     runnerTaskProjectIds?: readonly string[];
+    preResolvedSandboxConfig?: PreResolvedSandboxTargetConfig;
     deferInitialSave?: boolean;
     signal?: AbortSignal;
     assertOwned?: () => Promise<void>;
@@ -864,7 +887,9 @@ export function environmentRunOrchestrator(
       }
       const target = withAcquisitionReceipt(await measureRunPhase("environment.realize.remote_target", () => resolveEnvironmentExecutionTarget({
         db, companyId, adapterType, environment, leaseId: lease.id, leaseMetadata: lease.metadata,
-        lease, environmentRuntime, duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
+        lease, environmentRuntime,
+        ...(input.preResolvedSandboxConfig ? { preResolvedSandboxConfig: input.preResolvedSandboxConfig } : {}),
+        duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
       })));
       if (!target || target.kind !== "remote" || (target.transport === "sandbox" && (!target.runner || target.runnerTask))) {
         throw new EnvironmentRunError("transport_resolution_failed", "Remote workspace storage requires a remote file transport");
@@ -1109,6 +1134,7 @@ export function environmentRunOrchestrator(
         lease,
         environmentRuntime,
         ...(supportsTasksResult !== undefined ? { supportsTasks: supportsTasksResult } : {}),
+        ...(input.preResolvedSandboxConfig ? { preResolvedSandboxConfig: input.preResolvedSandboxConfig } : {}),
         signal: input.signal,
         duplexObservabilityRecorder: input.duplexObservabilityRecorder ?? null,
       })));

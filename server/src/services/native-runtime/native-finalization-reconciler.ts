@@ -10,6 +10,7 @@ import {
 import { endRefusedOwnerWaitAtBound, WARM_OWNER_HANDOVER_TIMEOUT_MS, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
+import type { RecoverableScanLease } from "../instance-scan-lease.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { NATIVE_SESSION_RESUMPTION_ISSUE_STATUSES } from "./native-session-resumption-statuses.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
@@ -1119,6 +1120,7 @@ export function registerOwnershipReconciliationWork(
   canRun: () => boolean,
   options: {
     onReport?: (report: OwnershipReport) => void;
+    scanLease?: RecoverableScanLease;
     /** False while heartbeat scheduling is suppressed for this instance. */
     enabled?: () => Promise<boolean>;
   } = {},
@@ -1147,7 +1149,7 @@ export function registerOwnershipReconciliationWork(
     // full passes are throttled below without SQL.
     coalesceMs: 0,
     pausePassiveMaintenance: true,
-    run: async () => {
+    run: async signal => {
       if (!canRun()) return;
       if (options.enabled && !(await options.enabled())) {
         parked = true;
@@ -1160,6 +1162,18 @@ export function registerOwnershipReconciliationWork(
       if (lastPassAt !== null && Date.now() - lastPassAt < OWNERSHIP_REPORT_INTERVAL_MS) {
         nextRunAt = lastPassAt + OWNERSHIP_REPORT_INTERVAL_MS;
         return;
+      }
+      if (options.scanLease) {
+        const admitted = await options.scanLease.admit();
+        if (signal.aborted || !canRun()) return;
+        if (!admitted) {
+          // Keep the wake for takeover. A new holder reconstructs the
+          // whole report rather than trusting a previous settle watch.
+          pendingWake = true;
+          parked = true;
+          nextRunAt = options.scanLease.retryAt();
+          return;
+        }
       }
       if (watchOnly && !pendingWake && (graceDueAt === null || Date.now() < graceDueAt)) {
         // Bounded and cheap: indexed listings of the settling kinds only.
@@ -1209,6 +1223,7 @@ export function registerOwnershipReconciliationWork(
     nextRunAt: () => nextRunAt,
     onStop: () => { for (const unsubscribe of unsubscribers.splice(0)) unsubscribe(); },
   });
+  if (options.scanLease) unsubscribers.push(options.scanLease.subscribe(worker.wake));
   // Producers of the registered kinds that already publish settled work
   // signals. Kinds whose writers publish none are read on any of these
   // wakes and at startup (named in the report's coverage gaps).

@@ -2540,16 +2540,28 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
   async function readPageActiveRunWorkspaces(workspaces: Array<Pick<ExecutionWorkspaceRow, "id" | "companyId" | "sourceIssueId">>) {
     if (workspaces.length === 0) return new Set<string>();
     const pairs = workspaces.map(workspace => ({ id: workspace.id, companyId: workspace.companyId, sourceIssueId: workspace.sourceIssueId }));
-    const rows = await db.execute<{ id: string }>(sql`SELECT workspace.id::text AS id
-      FROM jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS workspace(id uuid, "companyId" uuid, "sourceIssueId" uuid)
-      WHERE EXISTS (
-        SELECT 1 FROM ${issues} linked
-        JOIN ${heartbeatRuns} live_run ON live_run.company_id = linked.company_id
-          AND live_run.id IN (linked.checkout_run_id, linked.execution_run_id)
-          AND live_run.status IN ('queued', 'running')
-        WHERE linked.company_id = workspace."companyId"
-          AND (linked.execution_workspace_id = workspace.id OR linked.id = workspace."sourceIssueId")
-      )`);
+    // Read the two partial run-pointer indexes once for the page. Separate equality
+    // joins avoid comparing every live link to every workspace. Either link and
+    // either pointer can match, so deduplicate only the resulting workspace ids.
+    const rows = await db.execute<{ id: string }>(sql`WITH page AS (
+        SELECT * FROM jsonb_to_recordset(${JSON.stringify(pairs)}::jsonb) AS w(id uuid, "companyId" uuid, "sourceIssueId" uuid)
+      ), candidates AS (
+        SELECT id, company_id, execution_workspace_id, checkout_run_id, execution_run_id
+        FROM ${issues}
+        WHERE company_id IN (SELECT "companyId" FROM page)
+          AND (checkout_run_id IS NOT NULL OR execution_run_id IS NOT NULL)
+      ), linked AS (
+        SELECT w.id AS workspace_id, i.company_id, i.checkout_run_id, i.execution_run_id
+        FROM page w JOIN candidates i ON i.company_id = w."companyId" AND i.execution_workspace_id = w.id
+        UNION ALL
+        SELECT w.id AS workspace_id, i.company_id, i.checkout_run_id, i.execution_run_id
+        FROM page w JOIN candidates i ON i.company_id = w."companyId" AND i.id = w."sourceIssueId"
+      )
+      SELECT DISTINCT linked.workspace_id::text AS id
+      FROM linked
+      CROSS JOIN LATERAL (VALUES (linked.checkout_run_id), (linked.execution_run_id)) AS ref(run_id)
+      JOIN ${heartbeatRuns} live_run ON live_run.company_id = linked.company_id AND live_run.id = ref.run_id
+      WHERE live_run.status IN ('queued', 'running')`);
     return new Set(rows.map(row => row.id));
   }
 
