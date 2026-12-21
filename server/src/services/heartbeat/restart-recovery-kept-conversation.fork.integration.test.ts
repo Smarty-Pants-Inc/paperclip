@@ -9,7 +9,7 @@ import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import {
   agents, agentTaskSessions, agentWakeupRequests, authAccounts, authUsers, companies, companyMemberships,
-  createDb, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
+  createDb, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { createApp } from "../../app.js";
 import { createBetterAuthInstance, createBetterAuthHandler, resolveBetterAuthSession } from "../../auth/better-auth.js";
@@ -18,8 +18,8 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
-import { findNativeSessionResumeRun, rebindNativeSessionCheckpoint } from "../native-runtime/native-session-resume.js";
-import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { findNativeSessionResumeRun } from "../native-runtime/native-session-resume.js";
+import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { createDecisionWakeOriginAgent } from "../decision-wakeup.js";
@@ -41,6 +41,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
   let companyId: string, agentId: string, owner: string, commenter: string, grantId: string, calls: string;
   let heartbeat: ReturnType<typeof heartbeatService>;
   let api: Awaited<ReturnType<typeof createApp>> | undefined;
+  let refuseStageUpload: boolean;
   let afterClaim: ((id: string) => Promise<void>) | undefined;
   const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
 
@@ -53,6 +54,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     const root = join(runtimeRoot, agentId), proxy = join(root, "local-provider"), reply = join(root, "result.json");
     calls = join(root, "opens");
     afterClaim = undefined;
+    refuseStageUpload = false;
     await mkdir(root);
     await db.insert(authUsers).values([owner, commenter].map(id => ({ id, name: id, email: `${id}@example.test`,
       emailVerified: true, createdAt: new Date(), updatedAt: new Date() })));
@@ -99,6 +101,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
             criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
           evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
         return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
+          // Simulate the transport refusing the upload at the pre-launch boundary,
+          // after the real selector staged the run and before the Runner starts.
+          if (refuseStageUpload) throw new Error("Boat signed upload failed");
           const normalizedSessionId = execution.session.normalizedSessionId!;
           const bundle = createRunnerdCodexTransport({ runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: proxy,
             codexArgs: [`thread-${normalizedSessionId}`], stateDirectory: join(root, normalizedSessionId),
@@ -178,7 +183,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
 
   // The first turn publishes a real task pointer. Model the next run's
   // durable interruption either before dispatch or after a provider turn.
-  async function interrupted(input: { actor: string; writer?: string; owed?: boolean; hold?: boolean; owned?: boolean; afterTurn?: string; stage?: boolean }) {
+  async function interrupted(input: { actor: string; writer?: string; owed?: boolean; hold?: boolean; owned?: boolean; afterTurn?: string }) {
     const issueId = randomUUID(), runId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Long conversation task", status: "in_progress",
       priority: "medium", assigneeAgentId: agentId, responsibleUserId: owner, statusVersion: 4 });
@@ -202,7 +207,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       responsibleUserId: input.actor, contextSnapshot: { issueId, taskId: issueId, wakeReason: reason,
         ...(input.owed ? { wakeCommentId: comment!.id, commentId: comment!.id } : {}) },
       sessionIdBefore: prior.nativeSessionId, nativePhase: "terminal_failure", errorCode,
-      error: input.stage ? "Boat signed upload failed" : "runner_remote_process_identity_unavailable", nextEventSeq: input.afterTurn ? 3 : 2, startedAt: new Date(), finishedAt: new Date() });
+      error: "runner_remote_process_identity_unavailable", nextEventSeq: input.afterTurn ? 3 : 2, startedAt: new Date(), finishedAt: new Date() });
     if (input.owned) {
       const [task] = await db.select().from(issues).where(taskWhere(issueId));
       expect(task?.executionWorkspaceId).toBeTruthy();
@@ -218,9 +223,6 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
         { companyId, runId, agentId, eventType: "turn.started", level: "info", message: "turn started", stream: "provider", seq: 1, payload: { turnId: "turn-1" } },
         { ...exitEvent(runId, 2), payload: { remoteRunnerRecovery: { stage: "process_verification", reason: "process_not_running", providerTurnIssued: true } } },
       ]);
-    } else if (input.stage) {
-      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 1, eventType: "error", level: "error",
-        message: "Boat signed upload failed" });
     } else await db.insert(heartbeatRunEvents).values(exitEvent(runId, 1));
     if (input.hold) await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       status: "active", ownerType: "board", returnOwnerAgentId: agentId, cause: "native_continuation_requires_reconciliation",
@@ -247,14 +249,14 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     return id;
   }
 
-  async function park(f: Source) {
+  async function park(f: Pick<Source, "issueId" | "commentId">) {
     await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
       reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: commenter,
       payload: { issueId: f.issueId, commentId: f.commentId, _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId,
         wakeCommentId: f.commentId, commentId: f.commentId, wakeCommentIds: [f.commentId], wakeReason: "issue_commented", source: "issue.comment" } } });
   }
 
-  realProcessIt.each(["Retry", "recorded", "later work", "reset", "not kept"])(
+  realProcessIt.each(["Retry", "recorded", "later work", "changed checkpoint", "wrong successor", "reset", "not kept"])(
     "uses the failed writer's own published checkpoint only for its authorized successor: %s", async mode => {
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Check the ledger", status: "in_progress",
@@ -304,6 +306,12 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
         evidence: sql`${issueRecoveryActions.evidence} #- '{freshContinuation,session}'`,
       }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, action!.id)));
     }
+    if (mode === "wrong successor") await db.update(issueRecoveryActions).set({
+      evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{continuationRunId}', to_jsonb(gen_random_uuid()))`,
+    }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+    if (mode === "changed checkpoint") await db.update(heartbeatRuns).set({
+      runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,cursor}', '42'::jsonb)`,
+    }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, source.id)));
     if (mode === "later work") await appendHeartbeatRunEvent(db, { companyId, agentId, runId: source.id,
       eventType: "turn.started", stream: "provider", level: "info", message: "Late provider work" });
     if (mode === "reset") await state.clearTaskSessions(companyId, agentId, { taskKey: issueId });
@@ -326,59 +334,126 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     }
   }, 90_000);
 
-  realProcessIt.each(["recorded", "waiting comment", "provider started", "superseded writer", "late work", "reset"])(
+  async function lostUpload(actor: string) {
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Continue after staging", status: "in_progress",
+      priority: "medium", assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+    const open = async () => {
+      await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", manualUserWake: true, reason: "manual",
+        requestedByActorType: "user", requestedByActorId: actor, payload: { issueId, taskId: issueId } });
+      await drain();
+    };
+    await open();
+    await issueService(db).update(issueId, { companyGuard: companyId, actorUserId: owner, status: "in_progress" });
+    refuseStageUpload = true;
+    await open();
+    refuseStageUpload = false;
+    const history = await runs(issueId);
+    expect(history).toHaveLength(2);
+    const prior = history[0]!, lost = history[1]!;
+    expect(prior.status).toBe("succeeded");
+    expect(lost).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", error: "Boat signed upload failed",
+      nativeSessionId: prior.nativeSessionId, sessionIdAfter: null, runnerProfileJson: { sessionCheckpoint: {
+        identity: { runId: lost.id, sessionId: prior.nativeSessionId }, cursor: null, terminal: null, activeTurnId: null } } });
+    const pointer = await createHeartbeatRunState(db).getTaskSession(companyId, agentId, "paperclip_runner", issueId);
+    expect(pointer).toMatchObject({ lastRunId: prior.id, sessionParamsJson: { sessionId: prior.nativeSessionId } });
+    expect(await opens()).toEqual([`thread/start:thread-${prior.nativeSessionId}`]);
+    // The local backend has no remote lease recovery worker. Settle its
+    // retryable coordinator and release the test lease as on the stopped box.
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null, recoveryState: "blocked" })
+      .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, lost.id)));
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, lost.id)));
+    await db.update(issues).set({ executionRunId: null, executionLockedAt: null })
+      .where(and(taskWhere(issueId), eq(issues.executionRunId, lost.id)));
+    return { issueId, runId: lost.id, prior, pointerId: pointer!.id };
+  }
+
+  realProcessIt.each(["recorded", "waiting comment", "later Send", "provider started", "superseded writer", "late work",
+    "writer changed", "late settlement", "controller checkpoint", "provider event", "reset", "pointer B",
+    "no copy on another session", "unrelated pointer", "wrong session"])(
     "passes a refused Runner-stage upload only to the last committed writer: %s", async mode => {
-    const waiting = mode === "waiting comment";
+    const waiting = mode === "waiting comment" || mode === "later Send";
     const actor = waiting ? commenter : owner;
-    const f = await interrupted({ actor, writer: actor, hold: true, stage: true });
-    const previous = f.prior;
-    const execution = parseNativeExecutionInput(previous.runnerProfileJson!.nativeExecutionInput);
-    execution.binding.runId = f.runId;
-    if (execution.binding.executionWorkspaceId === previous.id) execution.binding.executionWorkspaceId = f.runId;
-    const checkpoint = rebindNativeSessionCheckpoint({ previousRun: previous, currentExecution: execution, executionTargetKind: "local", toolRefreshOnResume: true });
-    expect(checkpoint).toMatchObject({ identity: { runId: f.runId, sessionId: previous.nativeSessionId }, cursor: null, terminal: null });
-    await db.update(heartbeatRuns).set({ nativeSessionId: previous.nativeSessionId,
-      runnerInstanceId: previous.runnerInstanceId, driverKind: previous.driverKind,
-      runnerProfileJson: { nativeToolContractFingerprint: previous.runnerProfileJson!.nativeToolContractFingerprint,
-        nativeExecutionInput: execution, sessionCheckpoint: checkpoint } }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, f.runId)));
+    const lost = await lostUpload(actor);
+    const previous = lost.prior;
+    const f = { ...lost, commentId: randomUUID() };
+    if (mode === "pointer B" || mode === "unrelated pointer") {
+      const writer = mode === "unrelated pointer" ? (await db.insert(heartbeatRuns).values({ companyId, agentId,
+        status: "succeeded", invocationSource: "automation" }).returning())[0]!.id : f.runId;
+      await db.update(agentTaskSessions).set({ lastRunId: writer })
+        .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.id, lost.pointerId)));
+    }
+    // With no inherited copy the failed attempt has its own native id. It is
+    // outside the previous session's search even without a recovery decision.
+    if (mode === "no copy on another session") {
+      const other = randomUUID();
+      await db.update(heartbeatRuns).set({ nativeSessionId: other,
+        runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson} - 'sessionCheckpoint',
+          '{nativeExecutionInput,session,normalizedSessionId}', to_jsonb(${other}::text))`,
+      }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, f.runId)));
+    }
     const providerStarted = () => appendHeartbeatRunEvent(db, { companyId, agentId, runId: f.runId, eventType: "turn.started",
       stream: "provider", level: "info", message: "Provider work" });
     if (mode === "provider started") await providerStarted();
-    if (waiting) await park(f);
-    const release = await occupySlot();
     if (waiting) {
-      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
-        .toMatchObject({ kind: "continued", delivery: "saved_input" });
-      await deliverReconciledExecutions(db, heartbeat.wakeup);
-      await drain();
-    } else await record(f);
+      await db.insert(issueComments).values({ id: f.commentId, companyId, issueId: f.issueId, authorType: "user", authorUserId: actor,
+        body: "The latest person input on this task." });
+      await park(f);
+    }
+    const release = await occupySlot();
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", delivery: waiting ? "saved_input" : "recorded" });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    if (waiting) await drain();
     const carrier = (await runs(f.issueId)).at(-1)!;
     expect(carrier.status).toBe("queued");
     if (mode !== "provider started") expect(carrier.contextSnapshot?.forceFreshSession).not.toBe(true);
+    if (mode === "later Send") {
+      const browser = await openBoard(commenter);
+      const sent = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: "A separate later instruction." }).expect(201);
+      await waitForCondition("later Send after the saved carrier", async () =>
+        (await taskWakes(f.issueId)).some(w => w.payload?.commentId === sent.body.id));
+    }
     if (mode === "late work") await providerStarted();
+    if (mode === "controller checkpoint") await db.insert(nativeRunnerCheckpoints).values({ companyId, issueId: f.issueId,
+      runId: f.runId, part: "header", material: { sessionId: previous.nativeSessionId } });
+    if (mode === "provider event") await appendHeartbeatRunEvent(db, { companyId, agentId, runId: f.runId,
+      eventType: "session.resumed", stream: "provider", level: "info", message: "Provider session was opened" });
+    if (mode === "wrong session") await db.update(agentTaskSessions).set({
+      sessionParamsJson: sql`${agentTaskSessions.sessionParamsJson} || jsonb_build_object('sessionId', gen_random_uuid())`,
+    }).where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.id, lost.pointerId)));
+    if (mode === "writer changed") await appendHeartbeatRunEvent(db, { companyId, agentId, runId: previous.id, eventType: "turn.started",
+      stream: "provider", level: "info", message: "The earlier writer ran another turn" });
+    if (mode === "late settlement") await db.update(heartbeatRuns).set({
+      resultJson: sql`${heartbeatRuns.resultJson} || '{"executionRecovery":{"providerWorkStarted":true}}'::jsonb`,
+    }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, f.runId)));
     if (mode === "reset") await createHeartbeatRunState(db).clearTaskSessions(companyId, agentId, { taskKey: f.issueId });
     if (mode === "superseded writer") await db.update(heartbeatRuns).set({
       resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object('freshContinuationSupersededAt', clock_timestamp())`,
     }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, previous.id)));
     const selected = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: f.issueId, normalizedSessionId: previous.nativeSessionId!,
       currentRunId: carrier.id, beforeCreatedAt: carrier.createdAt });
-    const keep = waiting || mode === "recorded";
+    const keep = ["waiting comment", "recorded", "pointer B", "no copy on another session"].includes(mode);
     expect.soft(selected?.id).toBe(keep ? previous.id : f.runId);
     await release();
     await drain();
     const next = (await runs(f.issueId)).at(-1)!;
-    if (!keep) {
-      expect(next.nativeSessionId).not.toBe(previous.nativeSessionId);
-      return;
-    }
-    expect.soft(next).toMatchObject({ id: carrier.id, status: "succeeded", nativeSessionId: previous.nativeSessionId, responsibleUserId: actor });
     if (waiting) {
-      expect(next.contextSnapshot?.wakeCommentIds).toEqual([f.commentId]);
+      if (keep) expect(next.contextSnapshot?.wakeCommentIds).toEqual([f.commentId]);
       const received = await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
         eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
         sql`position('The latest person input' in ${heartbeatRunEvents.payload}::text) > 0`));
       expect(received).toEqual([{ run: carrier.id }]);
     }
+    if (!keep) {
+      expect(next.nativeSessionId).not.toBe(previous.nativeSessionId);
+      return;
+    }
+    expect.soft(next).toMatchObject({ id: carrier.id, status: "succeeded", nativeSessionId: previous.nativeSessionId, responsibleUserId: actor });
+    expect((await readFile(calls + ".turns", "utf8")).trim().split("\n")).toEqual([
+      `thread-${previous.nativeSessionId}`, `thread-${previous.nativeSessionId}`,
+    ]);
     expect(await opens()).toEqual([`thread/start:thread-${previous.nativeSessionId}`, `thread/resume:thread-${previous.nativeSessionId}`]);
   }, 60_000);
 
