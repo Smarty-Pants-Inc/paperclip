@@ -133,6 +133,7 @@ import { applyObservabilityEnvironment, type ProviderObservabilityLaunch } from 
 import { museRunnerBroker } from "../muse-runner-broker.js";
 import { assertExternalNativeRunAuthority } from "./external-native-authority.js";
 import { stageRemoteLaunchAssets } from "./remote-launch-assets.js";
+import { retryBoatSignedTransfer, signedTransferRetryLogLine } from "./boat-signed-transfer-retry.js";
 import { READ_PROVIDER_CHECKPOINT_SCRIPT } from "./remote-file-checks.js";
 import {
   createRemoteRunnerDiskReserve,
@@ -20427,25 +20428,35 @@ export async function stageRemoteRunnerFile(input: {
   targetPath: string;
   mode: number;
   signal?: AbortSignal;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> | void;
+  deadlineAtMs?: number;
 }): Promise<void> {
   const runner = input.runner;
   if (runner.syncIn) {
     // A file small enough for the default sync budget keeps upstream's
     // single-argument call; a large one still gets its size-based budget.
     const byteSize = (await stat(input.sourcePath).catch(() => undefined))?.size;
-    await runRunnerDirectorySync(runner.syncIn, [
-      {
-        operationId: `runner-stage-${randomUUID()}`,
-        files: [
-          {
-            sourcePath: input.sourcePath,
-            targetPath: input.targetPath,
-            kind: "file",
-            mode: input.mode,
-          },
-        ],
-      },
-    ], resolveSandboxSyncOptions(byteSize ?? null));
+    const syncOptions = resolveSandboxSyncOptions(byteSize ?? null);
+    const operationStartedAtMs = Date.now();
+    const deadlineAtMs = input.deadlineAtMs ?? (syncOptions?.minimumTimeoutMs !== undefined
+      ? operationStartedAtMs + syncOptions.minimumTimeoutMs : undefined);
+    await retryBoatSignedTransfer({
+      operation: () => runRunnerDirectorySync(runner.syncIn!, [
+        {
+          operationId: `runner-stage-${randomUUID()}`,
+          files: [
+            {
+              sourcePath: input.sourcePath,
+              targetPath: input.targetPath,
+              kind: "file",
+              mode: input.mode,
+            },
+          ],
+        },
+      ], syncOptions),
+      onOutcome: event => Promise.resolve(input.onLog?.("stderr", signedTransferRetryLogLine(event))).catch(() => undefined),
+      deadlineAtMs,
+    });
     return;
   }
   if (
@@ -20545,6 +20556,8 @@ export async function stageRemoteRuntimeBundles(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
   assets: readonly RuntimeBundleAsset[];
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> | void;
+  deadlineAtMs?: number;
 }): Promise<void> {
   if (input.runner.syncIn) {
     for (const asset of input.assets) await stageRemoteRunnerDirectory({ ...input, ...asset, runtimeBundle: true });
@@ -20709,6 +20722,8 @@ export async function stageRemoteRunnerDirectory(input: {
   // of damaged/extra files, without writing through retained read-only inodes.
   runtimeBundle?: boolean;
   signal?: AbortSignal;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> | void;
+  deadlineAtMs?: number;
 }): Promise<void> {
   const excludeArgs = archiveExcludeArgs(input.excludeEntries ?? []);
   if (input.runner.syncIn) {
@@ -20735,9 +20750,11 @@ export async function stageRemoteRunnerDirectory(input: {
         await localDirectoryByteSize(sourcePath),
         CHECKPOINT_SYNC_MS_PER_MIB,
       );
-      await runRunnerDirectorySync(
-        input.runner.syncIn,
-        [
+      const operationStartedAtMs = Date.now();
+      const deadlineAtMs = input.deadlineAtMs ?? (syncOptions?.minimumTimeoutMs !== undefined
+        ? operationStartedAtMs + syncOptions.minimumTimeoutMs : undefined);
+      await retryBoatSignedTransfer({
+        operation: () => runRunnerDirectorySync(input.runner.syncIn!, [
           {
             operationId: `runner-stage-dir-${randomUUID()}`,
             files: [
@@ -20749,9 +20766,10 @@ export async function stageRemoteRunnerDirectory(input: {
               },
             ],
           },
-        ],
-        syncOptions,
-      );
+        ], syncOptions),
+        onOutcome: event => Promise.resolve(input.onLog?.("stderr", signedTransferRetryLogLine(event))).catch(() => undefined),
+        deadlineAtMs,
+      });
     } finally {
       if (stagingRoot) rmSync(stagingRoot, { recursive: true, force: true });
     }
@@ -20837,6 +20855,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
   signal?: AbortSignal;
   trace?: NativeRunTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => void | Promise<void>;
+  deadlineAtMs?: number;
   acceptProvenanceDifferences?: boolean;
 }): Promise<{ root: string; manifest: RemoteProviderPackManifest; source: "staged" | "preinstalled" | "uploaded" }> {
   const remoteTarget = input.target, remoteCommandRunner = input.runner;
@@ -20984,6 +21003,8 @@ export async function prepareRemoteProviderPackOnTarget(input: {
           targetPath: stagedRemoteProviderPackRoot,
           mode: 0o700,
           signal: input.signal,
+          onLog: input.onLog,
+          deadlineAtMs: input.deadlineAtMs,
         }),
         verifyStagedCore: async () => {
           const escapedTarget = stagedRemoteProviderPackRoot.replaceAll("'", "'\\''");
@@ -21239,6 +21260,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
   onArchiveFailure?: (error: Error) => void;
   /** Defer a provider's file-mode mapping only for a private warm snapshot. */
   onDeferredMode?: (mode: number) => void;
+  onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> | void;
+  deadlineAtMs?: number;
   runner: CommandManagedRuntimeRunner;
   sourcePath: string;
   targetPath: string;
@@ -21321,25 +21344,33 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         syncBytes = await remoteRunnerDirectoryByteSize(input.runner, syncSourcePath);
       }
       const syncOptions = resolveSandboxSyncOptions(syncBytes, CHECKPOINT_SYNC_MS_PER_MIB);
-      await runRunnerDirectorySync(
-        input.runner.syncOut,
-        [
-          {
-            operationId: `runner-checkpoint-dir-${randomUUID()}`,
-            files: [
-              {
-                sourcePath: syncSourcePath,
-                targetPath: input.targetPath,
-                kind: "directory",
-                ...(snapshotPath && input.onDeferredMode ? {} : { mode: input.mode }),
-                ...(providerExclude ? { exclude: providerExclude } : {}),
-                ...(input.providerSnapshot ? { preserveSourceEntries: true } : {}),
-              },
-            ],
-          },
-        ],
-        syncOptions,
-      ).catch((error: unknown) => {
+      const operationStartedAtMs = Date.now();
+      const deadlineAtMs = input.deadlineAtMs ?? (syncOptions?.minimumTimeoutMs !== undefined
+        ? operationStartedAtMs + syncOptions.minimumTimeoutMs : undefined);
+      await retryBoatSignedTransfer({
+        // A fresh operation id makes Boat mint a fresh signed URL for each attempt.
+        operation: () => runRunnerDirectorySync(
+          input.runner.syncOut!,
+          [
+            {
+              operationId: `runner-checkpoint-dir-${randomUUID()}`,
+              files: [
+                {
+                  sourcePath: syncSourcePath,
+                  targetPath: input.targetPath,
+                  kind: "directory",
+                  ...(snapshotPath && input.onDeferredMode ? {} : { mode: input.mode }),
+                  ...(providerExclude ? { exclude: providerExclude } : {}),
+                  ...(input.providerSnapshot ? { preserveSourceEntries: true } : {}),
+                },
+              ],
+            },
+          ],
+          syncOptions,
+        ),
+        onOutcome: event => Promise.resolve(input.onLog?.("stderr", signedTransferRetryLogLine(event))).catch(() => undefined),
+        deadlineAtMs,
+      }).catch((error: unknown) => {
         // Boat's outbound archive command receipt, not preflight, timeout, validation or extraction.
         if (error instanceof Error && /^Boat sync command failed \(exit [12], timedOut false\)$/.test(error.message)) {
           input.onArchiveFailure?.(error);
@@ -23275,7 +23306,8 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
           throw new Error("runner_remote_artifact_platform_mismatch: configure PAPERCLIP_RUNNER_REMOTE_BINARY_PATH for the sandbox platform");
         }
       }
-      await stageRemoteRunnerFile({ target, runner, sourcePath: runnerBinary, targetPath: remoteBinary, mode: 0o700 });
+      await stageRemoteRunnerFile({ target, runner, sourcePath: runnerBinary, targetPath: remoteBinary, mode: 0o700,
+        onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs });
     }
     const metadata = await runner.execute({ command: remoteBinary, args: ["--build-metadata"], bypassSession: true, timeoutMs: 30000 });
     if (metadata.exitCode !== 0 || metadata.timedOut) throw new Error(formatRemoteArtifactVerificationError("build metadata", metadata));
@@ -23346,7 +23378,8 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     processStarted, processIdentityReady,
     mapCaBundle: async sourcePath => {
       const targetPath = posix.join(remoteRoot, "bin", "runner-ca-bundle.pem");
-      await stageRemoteRunnerFile({ target, runner, sourcePath, targetPath, mode: 0o600 });
+      await stageRemoteRunnerFile({ target, runner, sourcePath, targetPath, mode: 0o600,
+        onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs });
       return targetPath;
     },
     process: {
@@ -24645,7 +24678,7 @@ async function createRunnerdBackendWithinSessionClaim(
         model: input.execution.provider.kind === "codex" ? input.execution.provider.model : null,
         reuseRetainedRunner: sandboxLeaseAcquisition?.outcome === "resumed", targetPlatformArtifactVerified: remoteOpenCodeArtifacts !== null || remotePiCompanion !== null || useBundledRemoteImageAssets || targetMatchedCodexArtifact || remoteClaude,
         tryFixedRunnerArtifact: sandboxLeaseAcquisition?.outcome === "created",
-        trace: input.trace, onLog: input.onLog,
+        trace: input.trace, onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs,
         assertStartupActive: input.retainedWarmAttachment ? undefined : () => assertNoStopBeforeProviderSession(input.execution.binding.runId),
         providerPackRoots: requiresRemoteProviderPack && stagedRemoteProviderPackRoot
           ? [stagedRemoteProviderPackRoot, "/opt/paperclip-runner/provider-pack"] : undefined,
@@ -24816,6 +24849,7 @@ async function createRunnerdBackendWithinSessionClaim(
         target: remoteTarget, runner: remoteCommandRunner, configuredProviderPackRoot,
         manifest: expectedProviderPackManifest, ...(packProvider ? { provider: packProvider } : {}),
         trace: input.trace, onLog: input.onLog,
+        deadlineAtMs: input.executionContext?.deadlineAtMs,
         signal: sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined,
         acceptProvenanceDifferences: providerPackProvenanceReuseAllowed({ retainProviderPack, explicitProviderPackSelection,
           authoritySelectable: providerPackAuthority !== null }),
@@ -24854,7 +24888,8 @@ async function createRunnerdBackendWithinSessionClaim(
       manifest: expectedProviderPackManifest, nonce: randomUUID(),
       ...(providerArtifacts ? { restored: { receipt: providerArtifacts, directory: restoredArtifactDirectory } }
         : { sourceRoot: activeRemoteProviderPackRoot! }),
-      stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
+      stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset,
+        onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs }),
     });
   };
 
@@ -25587,6 +25622,8 @@ async function createRunnerdBackendWithinSessionClaim(
             sourcePath: resolve(backup.root, directory.name),
             targetPath,
             mode: 0o700,
+            onLog: input.onLog,
+            deadlineAtMs: input.executionContext?.deadlineAtMs,
           });
         }
       },
@@ -26003,6 +26040,8 @@ async function createRunnerdBackendWithinSessionClaim(
                         targetPath: remoteDirectory,
                         mode: 0o700,
                         excludeEntries: directory.excludeEntries,
+                        onLog: input.onLog,
+                        deadlineAtMs: input.executionContext?.deadlineAtMs,
                       });
                     }
                   }
@@ -26044,10 +26083,14 @@ async function createRunnerdBackendWithinSessionClaim(
               ? { source: await runtimeContextSource.forStaging(), target: remoteRuntimeContext, filesystemRoot: remoteRunnerFilesystemRoot }
               : null,
             caBundleMapping: remoteCaBundleMapping,
-            stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
-            stageDirectory: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset }),
-            stageRuntimeBundle: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset, runtimeBundle: true }),
-            stageRuntimeBundles: assets => stageRemoteRuntimeBundles({ target: remoteTarget, runner: remoteCommandRunner, assets }),
+            stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset,
+              onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs }),
+            stageDirectory: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset,
+              onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs }),
+            stageRuntimeBundle: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset, runtimeBundle: true,
+              onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs }),
+            stageRuntimeBundles: assets => stageRemoteRuntimeBundles({ target: remoteTarget, runner: remoteCommandRunner, assets,
+              onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs }),
             isolatedCodexSkills: input.execution.provider.kind === "codex"
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured")
               ? { workspaceRoot: remoteTarget.remoteCwd } : undefined,
@@ -26288,6 +26331,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     targetPath,
                     mode: 0o700,
                     excludeEntries: remoteHarnessBackupExcludeEntries(directory),
+                    onLog: runCtx.onLog,
                     // After the idle writer has exited, let Boat archive the runner tree once.
                     // A preliminary tar can fail as restored files hydrate on first read.
                     // The live and copied journal comparisons below still fence the save.
@@ -27696,6 +27740,7 @@ export function createRemoteNativeArtifactPreparation(input: {
   providerPackRoots?: readonly string[];
   trace?: NativeRunTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  deadlineAtMs?: number;
   assertStartupActive?: () => void;
 }) {
   const remoteTarget = input.target;
@@ -28051,6 +28096,8 @@ export function createRemoteNativeArtifactPreparation(input: {
           sourcePath: sourceBinary,
           targetPath: remoteBinary,
           mode: 0o700,
+          onLog: input.onLog,
+          deadlineAtMs: input.deadlineAtMs,
         });
         uploadedRunner = true;
       });
@@ -28078,6 +28125,8 @@ export function createRemoteNativeArtifactPreparation(input: {
           sourcePath: explicitRemoteCodex,
           targetPath: remoteCodexBinary,
           mode: 0o700,
+          onLog: input.onLog,
+          deadlineAtMs: input.deadlineAtMs,
         });
         await verifyRemoteCodex();
       }
