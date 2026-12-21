@@ -79,7 +79,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
           contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment.id, source: "issue.comment", wakeReason: "issue_commented" } });
         return t.drain();
       };
-      const post = async (person: string, body: string, reason: string) => {
+      const boardRequest = (person: string) => {
         const app = express();
         app.use(express.json());
         app.use((req, _res, next) => {
@@ -88,7 +88,16 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
         });
         app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(t.root, "http-storage")))));
         app.use(errorHandler);
-        const response = await request(app).post(`/api/issues/${issueId}/comments`).send({ body, clientRequestId: randomUUID() });
+        return request(app);
+      };
+      const moveStatus = async (person: string, status: string) => {
+        const response = await boardRequest(person).patch(`/api/issues/${issueId}`).send({ status });
+        expect(response.status, response.body.error).toBe(200);
+        const [task] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId));
+        expect(task?.status).toBe(status);
+      };
+      const post = async (person: string, body: string, reason: string) => {
+        const response = await boardRequest(person).post(`/api/issues/${issueId}/comments`).send({ body, clientRequestId: randomUUID() });
         expect(response.status, response.body.error).toBe(201);
         await waitForCondition("comment route committed its deferred receipt", async () => {
           const [receipt] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
@@ -122,18 +131,31 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
           await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person,
             membershipRole: "operator", status: "active" });
           await db.update(issues).set({ responsibleUserId: carrier === "task unowned" ? null : person }).where(eq(issues.id, issueId));
-          expect(await (http ? post(t.owner, "From the previous person.", "issue_reopened_via_comment") :
+          // A board user moves the handed-back task blocked -> in_progress before anyone replies.
+          if (http) await moveStatus(t.owner, "in_progress");
+          expect(await (http ? post(t.owner, "From the previous person.", "issue_commented") :
             send(t.owner, "From the previous person."))).toHaveLength(2);
+          if (http) {
+            const [heldAfterOutsider] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, old!.id));
+            expect(heldAfterOutsider?.evidence).not.toHaveProperty("savedSessionReplyCommentId");
+          }
           expect(await t.opens()).toEqual(["thread/start:-"]);
           if (carrier === "task unowned") return;
+        } else if (carrier === "HTTP owner") {
+          await moveStatus(t.owner, "in_progress");
         }
-        const released = http ? await post(person, "Continue on a new thread.",
-          carrier === "HTTP owner" ? "issue_reopened_via_comment" : "issue_commented") : await send(person, "Continue on a new thread.");
+        const released = http ? await post(person, "Continue on a new thread.", "issue_commented") : await send(person, "Continue on a new thread.");
         expect(released[2]?.status).toBe("succeeded");
         expect(released[2]?.nativeSessionId).not.toBe(t.first.nativeSessionId);
         expect((await t.opens())[1]).toBe("thread/start:-");
         const [delivered] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting.id));
         expect(delivered?.runId).toBe(released[2]?.id);
+        if (http) {
+          const [reply] = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
+            eq(issueComments.authorUserId, person), eq(issueComments.body, "Continue on a new thread.")));
+          const [action] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, old!.id));
+          expect(action?.evidence.savedSessionReplyCommentId).toBe(reply?.id);
+        }
       }
       return;
     }
@@ -267,6 +289,47 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     }
   }, 60_000);
 
+
+  realProcessIt("an in_progress reply without a live saved-input receipt is not recorded", async () => {
+    const t = await open(undefined, true);
+    const { db, issueId, companyId, agentId, heartbeat } = t;
+    t.edits.beforeResume = async execution => {
+      delete t.edits.beforeResume;
+      await refuseRetirement(t, execution.binding.runId);
+    };
+    const [, failed] = await t.wake();
+    expect(failed?.resultJson?.failureCause).toBe("native_predecessor_retirement_unproven");
+    const waiting = await saveCommentBeforeRelease(t, failed!.id);
+    const decision = await ensureFreshContinuation(db, { companyId, runId: failed!.id, trigger: "recovery_refused" });
+    expect(decision).toMatchObject({ kind: "continued", delivery: "saved_input" });
+    if (decision.kind !== "continued") return;
+    await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} #- '{freshContinuation,preTurnWriter}'` })
+      .where(eq(issueRecoveryActions.id, decision.recoveryActionId));
+    const [pointer] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
+    expect((await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }))?.clearedTaskSessions).toBe(1);
+    await db.insert(agentTaskSessions).values({ ...pointer!, id: randomUUID(), createdAt: new Date(), updatedAt: new Date() });
+    expect(await next(t, failed!.id, "comment")).toHaveLength(2);
+    const [handback] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, decision.recoveryActionId));
+    expect(handback).toMatchObject({ outcome: "blocked", evidence: { continuationDelivery: "exhausted" } });
+    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
+      .where(eq(agentWakeupRequests.id, waiting.id));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: t.owner, companyIds: [companyId] };
+      next();
+    });
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(t.root, "http-storage")))));
+    app.use(errorHandler);
+    expect((await request(app).patch(`/api/issues/${issueId}`).send({ status: "in_progress" })).status).toBe(200);
+    const reply = await request(app).post(`/api/issues/${issueId}/comments`).send({
+      body: "Continue on a new thread.", clientRequestId: randomUUID() });
+    expect(reply.status, reply.body.error).toBe(201);
+    const [after] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, decision.recoveryActionId));
+    expect(after?.evidence).not.toHaveProperty("savedSessionReplyCommentId");
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(task?.status).toBe("in_progress");
+  }, 60_000);
 
   realProcessIt("the kept provider thread survives an idle close and a failed attachment", async () => {
     const t = await open("chat", true, true);
