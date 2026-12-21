@@ -5,16 +5,40 @@ import { classifyError, isTransientError } from "@/api/errors";
 import { detachInflightGets } from "@/api/client";
 import { markCachedSession, verifyCachedSession, hasUnverifiedSession } from "./cached-session";
 import { isLiveReconciledQuery, LIVE_EVENT_FREE_STALE_TIME_MS } from "./live-reconcile";
+import {
+  ADAPTER_CONFIG_DISPLAY_BOOLEANS,
+  ADAPTER_CONFIG_DISPLAY_FIELDS,
+  CHAT_EXCLUDED_FIELDS,
+  LEGACY_INBOX_DISPLAY_LIMIT,
+  MAX_LINK_PREVIEWS,
+  MAX_RECORD_BYTES,
+  PERSISTED_EXCLUDED_FIELDS,
+  PERSISTED_INFINITE_PAGE_LIMIT,
+  QUERY_CACHE_MAX_AGE,
+  QUERY_CACHE_MAX_ISSUES,
+  QUERY_CACHE_SHAPE_VERSION,
+  SAVED_TASK_CHAT_MAX_BYTES,
+  SAVED_TASK_CHAT_MAX_COMMENTS,
+  SAVED_TASK_CHAT_MAX_COMMENTS_BYTES,
+  SAVED_TASK_CHAT_MAX_TASK_BYTES,
+  matchSavedKeyTemplate,
+} from "./persisted-query-shape";
 import { queryKeys } from "./queryKeys";
 import { createUuid } from "./uuid";
+
+export {
+  QUERY_CACHE_MAX_AGE,
+  QUERY_CACHE_MAX_ISSUES,
+  QUERY_CACHE_SHAPE_VERSION,
+  SAVED_TASK_CHAT_MAX_BYTES,
+  SAVED_TASK_CHAT_MAX_COMMENTS,
+  SAVED_TASK_CHAT_MAX_COMMENTS_BYTES,
+  SAVED_TASK_CHAT_MAX_TASK_BYTES,
+} from "./persisted-query-shape";
 
 export const QUERY_CACHE_PREFIX = "paperclip:query-cache:v1:";
 export const QUERY_CACHE_ACTIVE = `${QUERY_CACHE_PREFIX}active`;
 export const QUERY_CACHE_CLEARED = "paperclip:query-cache-cleared";
-export const QUERY_CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
-export const QUERY_CACHE_MAX_ISSUES = 20;
-const MAX_LINK_PREVIEWS = 100;
-const MAX_RECORD_BYTES = 2 * 1024 * 1024;
 export const QUERY_CACHE_WRITE_BYTES_PER_SECOND = 100_000;
 const UNCHANGED_RECORD_REFRESH = 60 * 60 * 1000;
 export const REVISION_PREFIX = "paperclip:query-cache-revision:";
@@ -27,7 +51,7 @@ const controllers = new WeakMap<QueryClient, {
 /** Per client: each restored query's hash and the read time it was restored with. */
 const restoredReads = new WeakMap<QueryClient, Map<string, number>>();
 type CacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
-type Envelope = { version: 1; userId: string; companyId: string | null; buildId: string; revision: string | null; savedAt: number; state: DehydratedState; visits?: Record<string, number> };
+type Envelope = { version: 1; shapeVersion: number; userId: string; companyId: string | null; buildId: string; revision: string | null; savedAt: number; state: DehydratedState; visits?: Record<string, number> };
 const object = (value: unknown): Record<string, unknown> | null => value != null && typeof value === "object" ? value as Record<string, unknown> : null;
 const userIdOf = (value: unknown) => {
   const id = object(object(value)?.user)?.id;
@@ -42,10 +66,8 @@ const agentChatIssueRefs = (query: { queryKey: readonly unknown[]; state: { data
   const row = object(query.state.data);
   return [row?.id, row?.identifier].filter((id): id is string => typeof id === "string").map(id => id.toLowerCase());
 };
-const excludedFields = new Set(["planDocument", "legacyPlanDocument", "documentSummaries", "documents", "comments", "workProducts", "browsers", "pairingCode", "viewerUrl", "accessToken", "refreshToken", "sessionToken", "token", "password", "apiKey", "privateKey", "authorization", "access_token", "refresh_token", "id_token", "clientSecret", "client_secret", "api_key", "private_key", "credentials", "env"].map(key => key.toLowerCase()));
-// A saved task's chat keeps its comments (the owner approved saving recent
-// comments on 2026-11-14); every other exclusion still applies.
-const chatExcludedFields = new Set([...excludedFields].filter(key => key !== "comments"));
+const excludedFields = new Set(PERSISTED_EXCLUDED_FIELDS);
+const chatExcludedFields = new Set(CHAT_EXCLUDED_FIELDS);
 function displayData(value: unknown, denied: ReadonlySet<string>, excluded: ReadonlySet<string> = excludedFields): unknown {
   if (Array.isArray(value)) return value.map(item => displayData(item, denied, excluded)).filter(item => item !== undefined);
   if (!value || typeof value !== "object" || value instanceof Date) return value;
@@ -56,56 +78,34 @@ function displayData(value: unknown, denied: ReadonlySet<string>, excluded: Read
       if (key === "runtimeConfig") return [key, {}];
       if (key === "adapterConfig") {
         const config = object(item);
-        return [key, Object.fromEntries(["provider", "model", "agent", "acpxAgent", "effort", "modelReasoningEffort", "reasoningEffort", "piRpcThinkingLevel", "thinking", "variant"]
-          .filter(field => typeof config?.[field] === "string").map(field => [field, config![field]]).concat(typeof config?.fastMode === "boolean" ? [["fastMode", config.fastMode]] : []))];
+        return [key, Object.fromEntries(ADAPTER_CONFIG_DISPLAY_FIELDS
+          .filter(field => typeof config?.[field] === "string").map(field => [field, config![field]])
+          .concat(ADAPTER_CONFIG_DISPLAY_BOOLEANS
+            .filter(field => typeof config?.[field] === "boolean").map(field => [field, config![field]])))];
       }
       return [key, displayData(item, denied, excluded)];
     }));
 }
 
+const LEGACY_INBOX_TEMPLATE_IDS = new Set(["issues.legacy-compact", "issues.legacy-compact.mine", "issues.legacy-compact.touched"]);
+
 function isLegacyInboxQuery(key: readonly unknown[]): boolean {
-  const suffix = key[2] === "mine-by-me" || key[2] === "touched-by-me" ? key.slice(3) : key.slice(2);
-  return key[0] === "issues" && suffix.length === 4 && suffix[0] === "compact"
-    && suffix[1] === "with-routine-executions" && suffix[2] === "live-descendant-summary" && suffix[3] === 500;
+  const template = matchSavedKeyTemplate(key);
+  return template !== null && LEGACY_INBOX_TEMPLATE_IDS.has(template.id);
 }
 
 function queryDisplayData(key: readonly unknown[], data: unknown, denied: ReadonlySet<string>): unknown {
   if (taskChatFirstFrameRef(key) !== null) return displayData(boundedChatData(key, data), denied, chatExcludedFields);
-  return displayData(isLegacyInboxQuery(key) && Array.isArray(data) ? data.slice(0, 100) : data, denied);
+  return displayData(isLegacyInboxQuery(key) && Array.isArray(data) ? data.slice(0, LEGACY_INBOX_DISPLAY_LIMIT) : data, denied);
 }
-
-/** Saved recent comments per task: the latest ones, enough for the first frame. */
-export const SAVED_TASK_CHAT_MAX_COMMENTS = 50;
-/** Saved chat bytes per task; a larger task opens through the bootstrap as before. */
-export const SAVED_TASK_CHAT_MAX_TASK_BYTES = 192 * 1024;
-/** Byte budget for the persisted comments slice within a task's saved chat budget. */
-export const SAVED_TASK_CHAT_MAX_COMMENTS_BYTES = 144 * 1024;
-/** Saved chat bytes per user across companies, newest tasks first. Keeps room for the rest of the cache. */
-export const SAVED_TASK_CHAT_MAX_BYTES = 1024 * 1024;
 
 /**
  * The task ref of a read that the first chat frame of a task waits for, or
  * null for any other key. These reads are saved only for recently opened tasks.
  */
 export function taskChatFirstFrameRef(key: readonly unknown[]): string | null {
-  const [root, kind, ref] = key;
-  if (root !== "issues" || typeof ref !== "string" || !ref) return null;
-  const rest = key.slice(3);
-  const tail = (...values: string[]) => rest.length === values.length && values.every((value, index) => rest[index] === value);
-  switch (kind) {
-    case "comments": return tail("recent") ? ref : null;
-    case "activity": return tail("recent") ? ref : null;
-    case "comment-inputs":
-      if (tail("batch-ids")) return ref;
-      return rest.length === 2 && rest[0] === "batch" && Array.isArray(rest[1]) ? ref : null;
-    case "runs": return tail("recent-window") ? ref : null;
-    case "documents": return tail("plan") ? ref : null;
-    // The pause state decides whether the first frame may draw the composer and
-    // a pending card's actions at all, so it is saved with them.
-    case "interactions": case "attachments": case "live-runs": case "active-run": case "work-products":
-    case "tree-control-state": return rest.length === 0 ? ref : null;
-    default: return null;
-  }
+  const template = matchSavedKeyTemplate(key);
+  return template?.scope === "task-chat" ? String(key[2]) : null;
 }
 
 function boundedChatData(key: readonly unknown[], data: unknown): unknown {
@@ -258,50 +258,60 @@ function companyIdsFor(client: QueryClient, userId: string): string[] {
 }
 
 export function persistedQueryScope(key: readonly unknown[], data: unknown, userId: string, companyIds: readonly string[], taskCompanies?: ReadonlyMap<string, string>): string | null | undefined {
-  const [root, second, third] = key;
-  const chatRef = taskChatFirstFrameRef(key);
-  if (chatRef !== null) {
+  const template = matchSavedKeyTemplate(key, userId);
+  if (!template) return undefined;
+  if (template.scope === "task-chat") {
     // A chat read belongs to the company of a saved (recent) task record.
-    const companyId = taskCompanies?.get(chatRef.toLowerCase());
+    const companyId = taskCompanies?.get(String(key[2]).toLowerCase());
     return companyId && companyIds.includes(companyId) ? companyId : undefined;
   }
-  if (hashKey(key) === hashKey(queryKeys.auth.session)) return userIdOf(data) === userId ? null : undefined;
-  if (key.length === 1 && root === "health") return null;
-  if (root === "companies" && second === "list" && third === userId && key.length === 3) return null;
-  if (root === "access" && second === "current-board-access" && third === userId && key.length === 3 && object(data)?.userId === userId) return null;
-  if (root === "instance" && key.length === 2 && ["experimental-settings", "general-settings"].includes(String(second))) return null;
-  if (root === "workspace-preferences" && second === userId && key.length === 2 && object(data)?.userId === userId) return null;
-  if (root === "sidebar-preferences" && second === "company-order" && third === userId && key.length === 3) return null;
-  if (root === "plugins" && second === "ui-contributions" && key.length === 2) return null;
-  if (root === "issues" && second === "detail" && (key.length === 3 || (key.length === 4 && key[3] === "core"))) {
+  if (template.scope === "none") {
+    switch (template.id) {
+      case "auth.session":
+        return hashKey(key) === hashKey(queryKeys.auth.session) && userIdOf(data) === userId ? null : undefined;
+      case "health":
+      case "companies.list":
+      case "instance.experimental-settings":
+      case "instance.general-settings":
+      case "sidebar-preferences.company-order":
+      case "plugins.ui-contributions":
+        return null;
+      case "access.current-board-access":
+      case "workspace-preferences.mine":
+        return object(data)?.userId === userId ? null : undefined;
+      default:
+        return undefined;
+    }
+  }
+  if (template.scope === "issue-detail") {
     const companyId = object(data)?.companyId;
     return typeof companyId === "string" && companyIds.includes(companyId) ? companyId : undefined;
   }
+  const second = key[1];
   if (typeof second !== "string" || !companyIds.includes(second)) return undefined;
-  if (root === "link-preview" && typeof key[3] === "string"
-    && hashKey(key) === hashKey(queryKeys.linkPreview(second, userId, key[3]))) return second;
-  if (isLegacyInboxQuery(key) && Array.isArray(data)) return second;
-  if (["sidebar-badges", "agents", "built-in-agents"].includes(String(root)) && key.length === 2) return second;
-  if (root === "sidebar-badges" && key.length === 3 && third === "joins") return second;
-  if (root === "projects" && key.length <= 3) return second;
-  if (root === "agent-chats" && key.length === 3 && third === userId) return second;
-  if (root === "agent-chat" && key.length === 4 && third === userId && typeof key[3] === "string" && key[3].length > 0) {
-    const row = object(data);
-    return row && typeof row.id === "string" && row.id.length > 0
-      && row.companyId === second
-      && (row.conversationUserId ?? null) === userId
-      && row.conversationAgentId === key[3]
-      ? second
-      : undefined;
+  switch (template.id) {
+    case "issues.legacy-compact":
+    case "issues.legacy-compact.mine":
+    case "issues.legacy-compact.touched":
+      return Array.isArray(data) ? second : undefined;
+    case "link-preview":
+      return typeof key[3] === "string" && hashKey(key) === hashKey(queryKeys.linkPreview(second, userId, key[3])) ? second : undefined;
+    case "agent-chat.detail": {
+      const row = object(data);
+      return row && typeof row.id === "string" && row.id.length > 0
+        && row.companyId === second
+        && (row.conversationUserId ?? null) === userId
+        && row.conversationAgentId === key[3]
+        ? second
+        : undefined;
+    }
+    case "issues.mine-context":
+      return object(data)?.userId === userId ? second : undefined;
+    case "inbox.mine-reveal-sources":
+      return object(data)?.userId === userId && object(data)?.companyId === second ? second : undefined;
+    default:
+      return second;
   }
-  if (root === "primary-agent" && third === userId && key.length === 3) return second;
-  if (root === "issues" && third === "mine-context" && key.length === 4 && key[3] === userId && object(data)?.userId === userId) return second;
-  if (root === "inbox" && third === "mine-reveal-sources" && key.length === 4 && key[3] === userId
-    && object(data)?.userId === userId && object(data)?.companyId === second) return second;
-  if (root === "issues" && ["mine-by-me", "touched-by-me"].includes(String(third))
-    && key[3] === "index" && key[4] === "with-routine-executions" && key[5] === "live-descendant-summary"
-    && key[6] === 100 && (third === "mine-by-me" ? key.length === 8 && key[7] === userId : key.length === 7)) return second;
-  return undefined;
 }
 
 function clearAccountData(client: QueryClient) {
@@ -436,7 +446,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       if (!raw) return null;
       const entry = JSON.parse(raw) as Envelope;
       if (raw.length > MAX_RECORD_BYTES || entry.version !== 1 || entry.userId !== userId || entry.companyId !== companyId
-        || entry.buildId !== buildId || (entry.revision ?? null) !== revisionFor(userId) || !Number.isFinite(entry.savedAt) || now() - entry.savedAt < 0
+        || entry.shapeVersion !== QUERY_CACHE_SHAPE_VERSION || (entry.revision ?? null) !== revisionFor(userId) || !Number.isFinite(entry.savedAt) || now() - entry.savedAt < 0
         || now() - entry.savedAt > QUERY_CACHE_MAX_AGE || !Array.isArray(entry.state?.queries)) {
         storage.removeItem(key);
         return null;
@@ -486,7 +496,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       data = { session: { userId }, user: { id: userId, name: user.name, email: user.email, image: user.image }, sentryDsn: null };
     } else if (Array.isArray(object(data)?.pages)) {
       const value = object(data)!;
-      data = { ...value, pages: (value.pages as unknown[]).slice(0, 1), pageParams: (value.pageParams as unknown[] | undefined)?.slice(0, 1) };
+      data = { ...value, pages: (value.pages as unknown[]).slice(0, PERSISTED_INFINITE_PAGE_LIMIT), pageParams: (value.pageParams as unknown[] | undefined)?.slice(0, PERSISTED_INFINITE_PAGE_LIMIT) };
     }
     return { queryKey: query.queryKey, queryHash: hashKey(query.queryKey), dehydratedAt: query.state.dataUpdatedAt, state: { ...query.state, data, error: null, status: "success", fetchStatus: "idle", fetchFailureReason: null, fetchMeta: null } };
   };
@@ -650,7 +660,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
             const at = visits.get(identity);
             return at === undefined ? [] : [[identity, at]];
           }));
-          const envelope = (savedAt: number) => JSON.stringify({ version: 1, userId, companyId, buildId, revision: ownerRevision, savedAt,
+          const envelope = (savedAt: number) => JSON.stringify({ version: 1, shapeVersion: QUERY_CACHE_SHAPE_VERSION, userId, companyId, buildId, revision: ownerRevision, savedAt,
             state: { mutations: [], queries: records }, visits: savedVisits } satisfies Envelope);
           const previous = entries.find(entry => entry.companyId === companyId);
           if (previous && now() - previous.savedAt < UNCHANGED_RECORD_REFRESH) {

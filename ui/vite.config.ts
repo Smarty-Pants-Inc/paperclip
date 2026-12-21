@@ -1,16 +1,28 @@
 import path from "path";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { createUiDevWatchOptions } from "./src/lib/vite-watch";
 import { createApiProxy } from "./src/lib/vite-api-proxy";
 import { serviceWorkerBuildIdPlugin } from "./src/lib/vite-sw-build-id";
 import { preloadIssueDetail } from "./src/lib/vite-issue-detail-preload";
+import { checkPersistedQueryShape } from "../scripts/check-persisted-query-shape.mjs";
+
+function persistedQueryShapeCheckPlugin(): Plugin {
+  return {
+    name: "paperclip-persisted-query-shape-check",
+    apply: "build",
+    async buildStart() {
+      const result = await checkPersistedQueryShape();
+      if (!result.ok) this.error(result.message);
+    },
+  };
+}
 
 const apiProxy = createApiProxy();
 
 export default defineConfig(({ mode }) => ({
-  plugins: [react(), tailwindcss(), serviceWorkerBuildIdPlugin(), preloadIssueDetail()],
+  plugins: [react(), tailwindcss(), serviceWorkerBuildIdPlugin(), preloadIssueDetail(), persistedQueryShapeCheckPlugin()],
   build: {
     minify: "esbuild",
     rolldownOptions: {
