@@ -133,7 +133,11 @@ export function cancellationResultJson(run: Run, status: string, patch?: Run["re
     const intent = objectValue(objectValue(run.resultJson?.startupCancellation).budgetEnforcement);
     if (typeof intent.scopeType === "string" && intent.scopeType.length > 0) {
       const startup = objectValue(result.startupCancellation);
-      const confirmed = hasConfirmedStopAcknowledgement(run, result);
+      // A queued or scheduled run that never started, with no native Stop intent,
+      // has no provider work to stop: its terminal cancellation is the proof.
+      const neverStarted = run.startedAt == null && (run.status === "queued" || run.status === "scheduled_retry")
+        && !Object.hasOwn(result, "nativeCancellation");
+      const confirmed = neverStarted || hasConfirmedStopAcknowledgement(run, result);
       const existingDeliveredAt = typeof intent.deliveredAt === "string" ? intent.deliveredAt
         : confirmed ? objectValue(startup.budgetEnforcement).deliveredAt : undefined;
       const deliveredAt = typeof existingDeliveredAt === "string" ? existingDeliveredAt

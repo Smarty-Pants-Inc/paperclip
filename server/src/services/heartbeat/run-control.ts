@@ -1955,11 +1955,18 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       && typeof intent.intentAuditId === "string" && intent.intentAuditId.length > 0;
   }
 
+  // A queued or scheduled run that never started and has no native Stop intent
+  // has no provider work to stop, so its terminal cancellation is the proof.
+  function hadNoProviderWork(run: typeof heartbeatRuns.$inferSelect, resultJson: Record<string, unknown>) {
+    return run.startedAt == null && (run.status === "queued" || run.status === "scheduled_retry")
+      && !Object.hasOwn(resultJson, "nativeCancellation");
+  }
+
   function deliveredBudgetCancellationResult(run: typeof heartbeatRuns.$inferSelect, resultJson: Record<string, unknown>, deliveredAt: Date) {
     const startup = parseObject(resultJson.startupCancellation);
     const intent = parseObject(startup.budgetEnforcement);
     if (!intent.scopeType || typeof intent.deliveredAt === "string"
-      || !hasConfirmedStopAcknowledgement(run, resultJson)) return {};
+      || !(hasConfirmedStopAcknowledgement(run, resultJson) || hadNoProviderWork(run, resultJson))) return {};
     return { startupCancellation: { ...startup,
       budgetEnforcement: { ...intent, deliveredAt: deliveredAt.toISOString() } } };
   }
