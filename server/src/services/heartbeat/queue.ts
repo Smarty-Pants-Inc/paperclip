@@ -101,6 +101,7 @@ import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.
 import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
+import { carriesInput, keepsInputToOnePerson, undeliveredPreProviderInput } from "../pre-provider-input-carry.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import {
   findPendingPluginTaskLeaseCleanup,
@@ -6935,6 +6936,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               reason,
               liveRunExecutions,
               wakeCommentId,
+              // An agent that keeps each turn to one person (or a run already holding one person's input): a deferred
+              // comment joins only its own person's saved wake, never another person's.
+              onePersonAuthorId: replyUser && (keepsInputToOnePerson(agent)
+                || (holder.resultJson as { quotaInputHeld?: unknown } | null)?.quotaInputHeld === true) ? replyUser : null,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
               contextSnapshot: enrichedContextSnapshot,
@@ -7228,6 +7233,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // legacy delivery filter would discard them. Whether the Retry or a
           // new comment wins admission, carry only the still-owed input.
           const retryQuestionCommentIds = owedBySource ?? [];
+          // A task's source run stopped before provider work (a native startup refusal, a quota stop) never
+          // delivered its person's input. The person's own Retry is that input's next turn.
+          // It then takes only that person's saved comments; another person's comment keeps its own turn.
+          let heldInputAuthorId: string | undefined;
+          if (opts.taskRetryRequestId && taskRetryActorId && personRetryQuestionSource && !owedBySource && !failedChatRetry) {
+            const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, issue.companyId),
+              eq(heartbeatRuns.id, personRetryQuestionSource.sourceRunId), eq(heartbeatRuns.agentId, agentId)));
+            const carried = source
+              ? await undeliveredPreProviderInput(tx as unknown as Db, { run: source, issueId: issue.id, author: taskRetryActorId }) : {};
+            if (carriesInput(carried)) {
+              const { wakeCommentIds, wakeCommentId: _latest, commentId: _comment, ...question } = carried;
+              for (const id of Array.isArray(wakeCommentIds) ? wakeCommentIds as string[] : []) {
+                if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
+              }
+              Object.assign(enrichedContextSnapshot, question);
+              heldInputAuthorId = taskRetryActorId;
+            }
+          }
           let liveRestartIds: string[] = [];
           let heldRunId: string | null = null;
           let interruptedFollowupCommentId: string | undefined;
@@ -7294,6 +7317,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             queuedCommentRequestId: opts.queuedCommentRequestId,
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
+            heldInputAuthorId,
+            oneAuthorInput: keepsInputToOnePerson(agent),
             interruptedFollowupCommentId,
             failedChatRetryReceiptId: failedChatRetry ? opts.taskRetryRequestId : undefined,
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),
