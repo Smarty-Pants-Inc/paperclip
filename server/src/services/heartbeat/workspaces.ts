@@ -2169,6 +2169,12 @@ const SESSION_CONFIG_CATEGORIES_KEY = "__paperclipConfigCategories";
 const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
   "__paperclipConfigCategoryFingerprints";
 
+// Fork: EL-76: a second fingerprint beside the primary one, read only on a Pi primary miss; older builds ignore the key,
+// so a roll-back keeps upstream's behaviour.
+/** Second fingerprint saved by newer builds: ignores secret-bound environment entries and secret versions. */
+const SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY =
+  "__paperclipConfigFingerprintSecretIndependent";
+
 /** Carried categories a Compact now run could not tell the conversation about (it sends no text): owed to the next task turn. */
 const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
 
@@ -2182,6 +2188,7 @@ const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_CONFIG_FINGERPRINT_VERSION_KEY,
   SESSION_CONFIG_CATEGORIES_KEY,
   SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY,
+  SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY,
   SHARED_AUDIENCE_KEY,
 ]);
 
@@ -2227,6 +2234,8 @@ export type EffectiveRunSessionConfigMetadata = {
   sharedAudience?: SharedAudienceCarry;
   version: typeof EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION;
   fingerprint: string;
+  /** Fork (pi_rpc): fingerprint of the same inputs without secret-bound env entries or secret versions. */
+  secretIndependentFingerprint?: string;
   categories: EffectiveRunSessionConfigCategory[];
   categoryFingerprints: Record<EffectiveRunSessionConfigCategory, string>;
   fingerprints: EffectiveRunConfigFingerprints;
@@ -2551,6 +2560,14 @@ function readConfigCategoriesFromSessionParams(
       (EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES as readonly string[]).includes(
         category,
       ),
+  );
+}
+
+export function readSecretIndependentFingerprintFromSessionParams(
+  sessionParams: Record<string, unknown> | null | undefined,
+) {
+  return readNonEmptyString(
+    sessionParams?.[SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY],
   );
 }
 
@@ -3068,9 +3085,18 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     subcategories: EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES,
     secretManifest,
   });
+  const secretIndependentFingerprint =
+    input.adapterType === "paperclip_runner" && effectiveAdapterConfig.provider === "pi_rpc"
+      ? createEffectiveRunConfigFingerprints({
+          session: categoryValues,
+          secretManifest,
+          secretIndependent: true,
+        }).sessionFingerprint.fingerprint
+      : undefined;
   return {
     version: EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION,
     fingerprint: fingerprints.sessionFingerprint.fingerprint,
+    ...(secretIndependentFingerprint ? { secretIndependentFingerprint } : {}),
     categories: [...EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES],
     categoryFingerprints,
     fingerprints,
@@ -3347,6 +3373,12 @@ export function attachPaperclipSessionMetadataToSessionParams(
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;
     next[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY] =
       configMetadata.categoryFingerprints;
+    if (configMetadata.secretIndependentFingerprint) {
+      next[SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY] =
+        configMetadata.secretIndependentFingerprint;
+    } else {
+      delete next[SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY];
+    }
     // Every save states what is owed: a run that is not a compaction clears it, whatever the earlier params held.
     delete next.__paperclipConnectionSources;
     delete next.__paperclipConnectionSourceRunId;
@@ -3416,6 +3448,10 @@ export function resolveTaskSessionConfigFreshness(input: {
    * session in any other category never keeps it.
    */
   candidateConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
+  /** Current secret-independent session fingerprint (Pi only). */
+  secretIndependentFingerprint?: string | null;
+  /** Keep a Pi session on a primary miss when the stored and current secret-independent fingerprints match. */
+  allowSecretIndependentMatch?: boolean;
 }): TaskSessionConfigFreshnessDecision {
   if (!input.hasTaskSession) {
     return {
@@ -3475,7 +3511,20 @@ export function resolveTaskSessionConfigFreshness(input: {
       const storedEveryCategory = EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.every(
         (category) => readNonEmptyString(storedConfig.categoryFingerprints[category]) !== null,
       );
-      if (
+      const storedSecretIndependent = readSecretIndependentFingerprintFromSessionParams(
+        input.taskSessionParams,
+      );
+      const secretIndependentMatches =
+        input.allowSecretIndependentMatch === true &&
+        storedEveryCategory &&
+        changedCategories.length > 0 &&
+        changedCategories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length &&
+        storedSecretIndependent !== null &&
+        typeof input.secretIndependentFingerprint === "string" &&
+        storedSecretIndependent === input.secretIndependentFingerprint;
+      if (secretIndependentMatches) {
+        keptChangedCategories = changedCategories;
+      } else if (
         allowed.length > 0 &&
         storedEveryCategory &&
         changedCategories.length > 0 &&

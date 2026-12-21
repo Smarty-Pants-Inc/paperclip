@@ -39,6 +39,10 @@ export interface EffectiveRunConfigFingerprintInput {
   workspace?: unknown;
   lease?: unknown;
   secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
+  // Fork: EL-76 (a rotated or added env secret keeps a kept Pi conversation). Off by default, so the primary fingerprint
+  // is byte-identical to upstream's for the same inputs; only the second, saved-beside fingerprint sets it.
+  /** Also produce a secret-independent value: secret-bound env entries and the secret manifest do not contribute. */
+  secretIndependent?: boolean;
 }
 
 export interface EffectiveRunConfigFingerprint {
@@ -279,11 +283,13 @@ function canonicalizeEnvRecord(
     if (GENERATED_RUNTIME_ENVIRONMENT_KEYS.has(key)) continue;
     const manifestEntry = context.secrets.byConfigPath.get(`env.${key}`) ?? context.secrets.byEnvKey.get(key);
     if (manifestEntry) {
+      if (context.secretIndependent) continue;
       canonicalEnv[key] = canonicalSecretMetadata(manifestEntry);
       continue;
     }
     const rawBinding = envValue[key];
     if (isSecretRefBinding(rawBinding)) {
+      if (context.secretIndependent) continue;
       canonicalEnv[key] = canonicalSecretRefBinding(rawBinding, `env.${key}`);
       continue;
     }
@@ -300,6 +306,7 @@ type CanonicalizeContext = {
   category: EffectiveRunConfigFingerprintCategory;
   path: string[];
   secrets: SecretManifestIndex;
+  secretIndependent?: boolean;
 };
 
 function canonicalizeValue(
@@ -320,6 +327,7 @@ function canonicalizeValue(
   if (isPlainObject(value)) {
     const canonicalObject: Record<string, EffectiveRunConfigCanonicalValue> = {};
     for (const key of Object.keys(value).sort()) {
+      if (context.secretIndependent && key === "secrets" && context.path.length === 0) continue;
       if (key === "env") {
         const env = canonicalizeEnvRecord(value[key], { ...context, path: [...context.path, key] });
         if (env !== OMIT) canonicalObject[key] = env;
@@ -351,11 +359,14 @@ export function canonicalizeEffectiveRunConfigCategory(input: {
   category: EffectiveRunConfigFingerprintCategory;
   value: unknown;
   secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
+  secretIndependent?: boolean;
 }): EffectiveRunConfigCanonicalValue {
+  if (input.secretIndependent && input.category === "secrets") return {};
   const canonical = canonicalizeValue(input.value ?? {}, {
     category: input.category,
     path: [],
     secrets: buildSecretManifestIndex(input.secretManifest),
+    secretIndependent: input.secretIndependent,
   });
   return canonical === OMIT ? {} : canonical;
 }
@@ -364,6 +375,7 @@ function createCategoryFingerprint(input: {
   category: EffectiveRunConfigFingerprintCategory;
   value: unknown;
   secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
+  secretIndependent?: boolean;
 }): EffectiveRunConfigFingerprint {
   const canonicalValue = canonicalizeEffectiveRunConfigCategory(input);
   const canonicalJson = stableStringify({
@@ -411,11 +423,13 @@ export function createEffectiveRunConfigSubcategoryFingerprints<T extends string
   value: Record<T, unknown>;
   subcategories: readonly T[];
   secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
+  secretIndependent?: boolean;
 }): Record<T, string> {
   const canonicalValue = canonicalizeEffectiveRunConfigCategory({
     category: input.category,
     value: input.value,
     secretManifest: input.secretManifest,
+    secretIndependent: input.secretIndependent,
   });
   const record = canonicalRecord(canonicalValue);
   return Object.fromEntries(
@@ -444,16 +458,19 @@ export function createEffectiveRunConfigFingerprints(
       category: "session",
       value: input.session,
       secretManifest: input.secretManifest,
+      secretIndependent: input.secretIndependent,
     }),
     workspaceFingerprint: createCategoryFingerprint({
       category: "workspace",
       value: input.workspace,
       secretManifest: input.secretManifest,
+      secretIndependent: input.secretIndependent,
     }),
     leaseFingerprint: createCategoryFingerprint({
       category: "lease",
       value: input.lease,
       secretManifest: input.secretManifest,
+      secretIndependent: input.secretIndependent,
     }),
   };
 }
