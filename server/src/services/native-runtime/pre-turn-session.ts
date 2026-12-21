@@ -6,7 +6,7 @@ import { agentTaskSessions, chatConversations, heartbeatRunEvents, heartbeatRuns
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
 import { failedOnlyOnControllerLease, RESUME_PREPARATION_EXHAUSTED_KEY } from "../continuation-cause.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
-import { loadNativeRunnerCheckpointHeader, nativeRunnerCheckpointRemoteBootstrapProof } from "./native-runner-checkpoint.js";
+import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -96,8 +96,10 @@ export async function preTurnFailure(db: Reader, input: Source) {
       }
     }
   }
-  return await nativeRunnerCheckpointRemoteBootstrapProof(db, binding,
-    { runnerInstanceId: row.runnerInstanceId, normalizedSessionId: row.sessionId }) ? row : null;
+  // A bootstrap journal can belong to an authenticated Runner, even without a
+  // turn. It cannot authorize skipping that owner. Ordinary never-opened runs
+  // still go through nativeRunNeverOpened and its lease and delivery checks.
+  return null;
 }
 
 type Task = Omit<Required<Source>, "runId">;
