@@ -1464,6 +1464,77 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }, 180_000);
 
+  it("fails a COPY backup whose copy connection drops while the driver sets it up, and keeps no archive", async () => {
+    // The backup reaches the database through a relay in this test. Its first connection is the backup's own session;
+    // each later one is a table's copy session. On the first copy connection, the relay closes the connection when the
+    // database answers the driver's setup query (its read of the array types), before the answer reaches the driver,
+    // and lets every later connection through. The driver then reconnects; the backup must still settle within the
+    // deadline, failed, with no archive, no partial file and no check before pruning, rather than wait for ever.
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-setup-"));
+    const target = new URL(database.connectionString);
+    const setupQuery = Buffer.from("select b.oid, b.typarray");
+    const sockets = new Set<Socket>();
+    let connections = 0;
+    let dropped = false;
+    const relay = createNetServer((client) => {
+      sockets.add(client);
+      connections += 1;
+      const copyConnection = connections === 2;
+      const upstream = createConnection({ host: target.hostname, port: Number(target.port) });
+      sockets.add(upstream);
+      let sent = Buffer.alloc(0);
+      let armed = false;
+      client.on("data", (chunk: Buffer) => {
+        if (copyConnection && !dropped && !armed) {
+          sent = Buffer.concat([sent, chunk]).subarray(-4096);
+          if (sent.includes(setupQuery)) armed = true;
+        }
+        upstream.write(chunk);
+      });
+      upstream.on("data", (chunk: Buffer) => {
+        if (armed && !dropped) {
+          // The setup query's answer is withheld, and the connection closes as a dropped one would.
+          dropped = true;
+          client.destroy();
+          upstream.destroy();
+          return;
+        }
+        client.write(chunk);
+      });
+      const close = () => { client.destroy(); upstream.destroy(); };
+      client.on("error", close).on("close", close);
+      upstream.on("error", close).on("close", close);
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = new URL(database.connectionString);
+    relayed.hostname = "127.0.0.1";
+    relayed.port = String((relay.address() as AddressInfo).port);
+    let verified = 0;
+    try {
+      let settled = false;
+      let failure: unknown = null;
+      const backup = runDatabaseBackup({
+        connectionString: relayed.toString(), backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
+        verifyBeforePrune: async () => { verified += 1; },
+      }).then(() => { settled = true; }, (error: unknown) => { settled = true; failure = error; });
+      const deadline = Date.now() + DEADLINE_MS;
+      while (!settled) {
+        if (Date.now() > deadline) throw new Error("The backup did not settle after a copy connection dropped during its setup");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      await backup;
+      expect(dropped, "the relay dropped a copy connection during the driver's setup query").toBe(true);
+      expect(failure, "the backup succeeded").not.toBeNull();
+      expect(verified, "no archive reached the check before pruning").toBe(0);
+      expect(await readdir(backupDir), "no archive or partial file is left").toEqual([]);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => relay.close(() => resolve()));
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
   it("returns from a manual backup whose connection outlived its lifetime and then dropped, and takes the next one", async () => {
     // A second server runs on a database of its own (a second embedded PostgreSQL, migrated), with a connection string that asks the driver for a one-second
     // connection lifetime (its max_lifetime option). Its manual backup (POST /api/instance/database-backups) is stopped

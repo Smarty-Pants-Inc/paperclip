@@ -544,6 +544,8 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   // No connection lifetime: the driver would otherwise end this connection at a random 30 to 60 minutes, and a
   // backup's transaction holds its one connection for as long as the backup runs.
   const backupConnectionOptions = { max: 1, connect_timeout: connectTimeout, max_lifetime: null };
+  // Long enough for a connection attempt that runs to its own timeout, a second one and the driver's setup queries.
+  const copySessionAcquireMs = (connectTimeout * 2 + 5) * 1000;
   let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, backupConnectionOptions);
   let sqlClosed = false;
   const closeSql = async () => {
@@ -994,7 +996,22 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
             // Every query below runs on one reserved session. If its connection closes, even while it waits between the
             // count and the COPY, each later query on it fails: the driver does not open a new session outside the
             // imported snapshot for it, so a lost copy session fails the backup instead of mixing two snapshots.
-            copySql = await copyClient.reserve();
+            // Getting the reservation is bounded: if the connection drops while the driver is still setting it up, the
+            // driver can reconnect without handing the reservation over, and the backup must fail, not wait for ever.
+            let acquireTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              copySql = await Promise.race([
+                copyClient.reserve(),
+                new Promise<never>((_, reject) => {
+                  acquireTimer = setTimeout(
+                    () => reject(new Error("The backup could not open a database session to copy a table in time")),
+                    copySessionAcquireMs,
+                  );
+                }),
+              ]);
+            } finally {
+              clearTimeout(acquireTimer);
+            }
             await copySql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
             await copySql.unsafe(`SET TRANSACTION SNAPSHOT '${copySnapshot.replaceAll("'", "''")}'`);
             const copyCount = await copySql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`);
