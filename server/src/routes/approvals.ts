@@ -696,19 +696,41 @@ export function approvalRoutes(
 
   type AuthorizedApprovalDecision = NonNullable<Awaited<ReturnType<typeof authorizeApprovalDecision>>>;
 
-  /** The receipt in the person's For you feed, and the activity details of an agent's decision for them. */
-  async function decisionRecord(authorized: AuthorizedApprovalDecision, id: string, userId: string | null | undefined) {
-    if (!authorized.owner) return { handledFor: await approvalHandledFor(id, userId), ownerDetails: {} };
-    return {
-      handledFor: await ownerPrimaryAgentHandledFor(db, authorized.found.companyId, { sourceKind: "approval", sourceId: id },
-        { agentId: authorized.owner.agentId, forUserId: authorized.owner.forUserId }),
-      ownerDetails: {
-        answeredForUserId: authorized.owner.forUserId,
-        originCommentId: authorized.owner.originCommentId,
-        ownerAudienceReason: authorized.owner.audienceReason,
-        resolverAuthorizationReason: "allow_owner_primary_agent",
-      },
+  /** Capture the receipt before the decision. Only a person's own click logs after the decision commits. */
+  async function decisionRecord(
+    { found, owner, decider }: AuthorizedApprovalDecision,
+    userId: string | null | undefined,
+    outcome: "approved" | "rejected" | "revision_requested",
+    note?: string | null,
+  ) {
+    if (!owner) return { handledFor: await approvalHandledFor(found.id, userId), hooks: null };
+    const handledFor = await ownerPrimaryAgentHandledFor(db, found.companyId, { sourceKind: "approval", sourceId: found.id },
+      { agentId: owner.agentId, forUserId: owner.forUserId });
+    const afterWrite = async (tx: Db, decided: ApprovalRecord) => {
+      const linkedIssues = outcome === "approved"
+        ? await issueApprovalService(tx).listIssuesForApproval(decided.id, { companyId: decided.companyId })
+        : [];
+      await logActivityAfterCommit(tx, {
+        companyId: decided.companyId,
+        ...decisionActivityActor(decider),
+        action: `approval.${outcome}`,
+        entityType: "approval",
+        entityId: decided.id,
+        details: {
+          type: decided.type,
+          ...(outcome === "approved" ? {
+            requestedByAgentId: decided.requestedByAgentId,
+            linkedIssueIds: linkedIssues.map(issue => issue.id),
+          } : {}),
+          answeredForUserId: owner.forUserId,
+          originCommentId: owner.originCommentId,
+          ownerAudienceReason: owner.audienceReason,
+          resolverAuthorizationReason: "allow_owner_primary_agent",
+          ...attentionHandledDetails(handledFor, outcome, { reason: note }),
+        },
+      });
     };
+    return { handledFor, hooks: { beforeDecision: owner.beforeDecision, afterWrite } };
   }
 
   /**
@@ -728,7 +750,6 @@ export function approvalRoutes(
     const id = req.params.id as string;
     let decider: ApprovalDecisionActor;
     let handledFor: AttentionHandledFor | null;
-    let ownerDetails: Record<string, unknown> = {};
     let decided: Awaited<ReturnType<typeof svc.approve>>;
     if (takesOwnerAgentPath(req, delegation)) {
       const authorized = await authorizeApprovalDecision(req, res, id);
@@ -736,10 +757,11 @@ export function approvalRoutes(
       await refuseBudgetOverrideDecision(authorized.found, "approve");
       decider = authorized.decider;
       // Who the card was for, read before the decision (PAP-749 plan §6).
-      ({ handledFor, ownerDetails } = await decisionRecord(authorized, id, req.actor.userId));
-      decided = authorized.owner
+      const record = await decisionRecord(authorized, req.actor.userId, "approved");
+      handledFor = record.handledFor;
+      decided = record.hooks
         ? await svc.decideForPerson(authorized.found.companyId, id, "approved", authorized.decidedBy as Exclude<typeof authorized.decidedBy, string>,
-          req.body.decisionNote, authorized.owner.beforeDecision)
+          req.body.decisionNote, record.hooks)
         : await svc.approve(id, authorized.decidedBy as string, req.body.decisionNote);
     } else {
       if (delegation) {
@@ -796,8 +818,8 @@ export function approvalRoutes(
         ? approvalReviewPathContext(approval.id)
         : null;
 
-      // The grant path writes this row inside the decision transaction (delegatedDecisionHooks).
-      if (!agentDecider) {
+      // Both agent paths write their activity inside the decision transaction.
+      if (!agentDecider && decider.actorType === "user") {
         await logActivity(db, {
           companyId: approval.companyId,
           ...decisionActivityActor(decider),
@@ -808,7 +830,6 @@ export function approvalRoutes(
             type: approval.type,
             requestedByAgentId: approval.requestedByAgentId,
             linkedIssueIds,
-            ...ownerDetails,
             ...attentionHandledDetails(handledFor, "approved"),
           },
         });
@@ -909,17 +930,17 @@ export function approvalRoutes(
     const id = req.params.id as string;
     let decider: ApprovalDecisionActor;
     let handledFor: AttentionHandledFor | null;
-    let ownerDetails: Record<string, unknown> = {};
     let decided: Awaited<ReturnType<typeof svc.reject>>;
     if (takesOwnerAgentPath(req, delegation)) {
       const authorized = await authorizeApprovalDecision(req, res, id);
       if (!authorized) return;
       await refuseBudgetOverrideDecision(authorized.found, "reject");
       decider = authorized.decider;
-      ({ handledFor, ownerDetails } = await decisionRecord(authorized, id, req.actor.userId));
-      decided = authorized.owner
+      const record = await decisionRecord(authorized, req.actor.userId, "rejected", req.body.decisionNote);
+      handledFor = record.handledFor;
+      decided = record.hooks
         ? await svc.decideForPerson(authorized.found.companyId, id, "rejected", authorized.decidedBy as Exclude<typeof authorized.decidedBy, string>,
-          req.body.decisionNote, authorized.owner.beforeDecision)
+          req.body.decisionNote, record.hooks)
         : await svc.reject(id, authorized.decidedBy as string, req.body.decisionNote);
     } else {
       if (delegation) {
@@ -968,8 +989,8 @@ export function approvalRoutes(
     if (applied) {
       const linkedIssues = await issueApprovalsSvc.listIssuesForApproval(approval.id, { companyId: approval.companyId });
       const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
-      // The grant path writes this row inside the decision transaction (delegatedDecisionHooks).
-      if (!agentDecider) {
+      // Both agent paths write their activity inside the decision transaction.
+      if (!agentDecider && decider.actorType === "user") {
         await logActivity(db, {
           companyId: approval.companyId,
           ...decisionActivityActor(decider),
@@ -978,7 +999,6 @@ export function approvalRoutes(
           entityId: approval.id,
           details: {
             type: approval.type,
-            ...ownerDetails,
             ...attentionHandledDetails(handledFor, "rejected", { reason: req.body.decisionNote }),
           },
         });
@@ -1004,24 +1024,25 @@ export function approvalRoutes(
       const authorized = await authorizeApprovalDecision(req, res, id);
       if (!authorized) return;
       const { decider } = authorized;
-      const { handledFor, ownerDetails } = await decisionRecord(authorized, id, req.actor.userId);
-      const approval = authorized.owner
+      const { handledFor, hooks } = await decisionRecord(authorized, req.actor.userId, "revision_requested", req.body.decisionNote);
+      const approval = hooks
         ? await svc.requestRevision(id, authorized.decidedBy, req.body.decisionNote,
-          { beforeDecision: authorized.owner.beforeDecision, companyId: authorized.found.companyId })
+          { ...hooks, companyId: authorized.found.companyId })
         : await svc.requestRevision(id, authorized.decidedBy, req.body.decisionNote);
 
-      await logActivity(db, {
-        companyId: approval.companyId,
-        ...decisionActivityActor(decider),
-        action: "approval.revision_requested",
-        entityType: "approval",
-        entityId: approval.id,
-        details: {
-          type: approval.type,
-          ...ownerDetails,
-          ...attentionHandledDetails(handledFor, "revision_requested", { reason: req.body.decisionNote }),
-        },
-      });
+      if (!hooks) {
+        await logActivity(db, {
+          companyId: approval.companyId,
+          ...decisionActivityActor(decider),
+          action: "approval.revision_requested",
+          entityType: "approval",
+          entityId: approval.id,
+          details: {
+            type: approval.type,
+            ...attentionHandledDetails(handledFor, "revision_requested", { reason: req.body.decisionNote }),
+          },
+        });
+      }
 
       res.json(redactApprovalPayload(approval));
     },

@@ -20,6 +20,11 @@ import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { approvalFromPlainSite } from "./owner-primary-agent-answers.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
+type OwnerDecisionHooks = {
+  beforeDecision: (approval: typeof approvals.$inferSelect, database: Db) => Promise<void>;
+  afterWrite: NonNullable<ApprovalResolutionHooks["afterWrite"]>;
+};
+
 export function approvalRecords(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const { getExistingApproval, resolveApproval } = approvalResolutionRecords(db);
@@ -110,16 +115,12 @@ export function approvalRecords(db: Db) {
       id: string,
       decider: ApprovalDecider,
       decisionNote?: string | null,
-      options: {
-        beforeDecision?: (approval: typeof approvals.$inferSelect, database: Db) => Promise<void>;
-        /** The company the route checked; every read, lock and write of an agent's decision stays in it. */
-        companyId?: string;
-      } = {},
+      options?: OwnerDecisionHooks & { companyId: string },
     ) => {
       if (typeof decider !== "string") {
         // A person's own primary agent: only on the first list (never a record review), checked again under the row lock.
-        const companyId = options.companyId;
-        if (!companyId) throw unprocessable("An agent's decision needs the approval's company");
+        if (!options?.companyId) throw unprocessable("An agent's decision needs the approval's company");
+        const { companyId, beforeDecision, afterWrite } = options;
         await getExistingApproval(id, db, companyId);
         return db.transaction(async tx => {
           const txDb = tx as unknown as Db;
@@ -127,13 +128,18 @@ export function approvalRecords(db: Db) {
             .where(and(eq(approvals.companyId, companyId), eq(approvals.id, id))).for("update");
           if (locked?.status !== "pending") throw unprocessable("Only pending approvals can request revision");
           if (!approvalFromPlainSite(locked)) throw unprocessable("This approval needs a person's own decision");
-          await options.beforeDecision?.(locked, txDb);
+          await beforeDecision(locked, txDb);
           const now = new Date();
-          return writeApprovalChange(txDb, locked.companyId, database => database.update(approvals)
-            .set({ status: "revision_requested", ...approvalDeciderColumns(decider), decisionNote: decisionNote ?? null,
-              decidedAt: now, updatedAt: now })
-            .where(and(eq(approvals.companyId, companyId), eq(approvals.id, id), eq(approvals.status, "pending")))
-            .returning().then(rows => rows[0]), { approvalId: id });
+          return writeApprovalChange(txDb, locked.companyId, async database => {
+            const [updated] = await database.update(approvals)
+              .set({ status: "revision_requested", ...approvalDeciderColumns(decider), decisionNote: decisionNote ?? null,
+                decidedAt: now, updatedAt: now })
+              .where(and(eq(approvals.companyId, companyId), eq(approvals.id, id), eq(approvals.status, "pending")))
+              .returning();
+            if (!updated) throw unprocessable("Only pending approvals can request revision");
+            await afterWrite(database, updated);
+            return updated;
+          }, { approvalId: id });
         });
       }
       const decidedByUserId = decider;
@@ -266,15 +272,14 @@ export function approvalService(db: Db) {
     status: "approved" | "rejected",
     decider: Exclude<ApprovalDecider, string>,
     note: string | null | undefined,
-    beforeDecision: (approval: typeof approvals.$inferSelect, database: Db) => Promise<void>,
+    { beforeDecision, afterWrite }: OwnerDecisionHooks,
   ) {
     // The company the route checked: every read, lock and write below names it.
     const approval = await getExistingApproval(id, db, companyId);
     if (!approvalFromPlainSite(approval)) throw unprocessable("This approval needs a person's own decision");
     return db.transaction(async tx => {
       const txDb = tx as unknown as Db;
-      // No resolution hooks: those belong to a decision as the person who granted approvals:decide, never to this one.
-      return resolveApproval(id, status, decider, note, txDb, locked => beforeDecision(locked, txDb), undefined, companyId);
+      return resolveApproval(id, status, decider, note, txDb, locked => beforeDecision(locked, txDb), { afterWrite }, companyId);
     });
   }
 
