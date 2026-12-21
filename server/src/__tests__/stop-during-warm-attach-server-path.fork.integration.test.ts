@@ -23,7 +23,9 @@ import { fakeCodexAppServer, realProcessIt } from "./helpers/native-restart.js";
 // - after the claim, before any attachment: run 2 is running and that state has no `run.attach` yet;
 // - after run 2's first turn started: the provider received run 2's `turn/start`, and the provider command holds that turn
 //   open until the Runner interrupts it.
-// The hang guard for the third comment's run is far above a normal run and far below the Runner's 420 s grace.
+// The third comment's run is the run that comment started (found by the comment's id), and it counts only once claimed:
+// a record still queued behind the stopped run is not a start. The hang guard for that claim is far above a normal run
+// and far below the Runner's 420 s grace.
 
 const repoRoot = path.resolve(import.meta.dirname, "../../..");
 const terminal = ["succeeded", "failed", "cancelled", "timed_out"];
@@ -97,7 +99,7 @@ const log = (line) => appendFileSync(dir + "/provider.log", process.pid + " " + 
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", dir + "/state-" + require("node:crypto").createHash("sha256").update(process.cwd()).digest("hex").slice(0, 16) + ".json", "--durable-turn-ids",
   ...process.argv.slice(2)], { stdio: ["pipe", "pipe", "inherit"] });
 log("cwd " + process.cwd());
-let holding = false, held = [];
+let holding = false, held = [], heldMarker = "";
 createInterface({ input: child.stdout }).on("line", (line) => {
   let frame = null; try { frame = JSON.parse(line); } catch {}
   // Answers to requests pass at once; only the turn's own notifications wait.
@@ -109,7 +111,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   if (frame && frame.method) log("request " + frame.method);
   if (frame && frame.method === "turn/start" && existsSync(dir + "/HOLD")) {
     const marker = readFileSync(dir + "/HOLD", "utf8");
-    if (marker && line.includes(marker)) { rmSync(dir + "/HOLD"); holding = true; held = []; log("holding turn for " + marker); }
+    if (marker && line.includes(marker)) { rmSync(dir + "/HOLD"); holding = true; heldMarker = marker; held = []; log("holding turn for " + marker); }
   }
   if (frame && frame.method === "turn/interrupt" && holding) {
     holding = false;
@@ -120,7 +122,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       process.stdout.write((f ? JSON.stringify(f) : h) + "\\n");
     }
     held = [];
-    log("interrupted held turn");
+    log("interrupted held turn for " + heldMarker);
     return;
   }
   child.stdin.write(line + "\\n");
@@ -236,7 +238,8 @@ describe("a person's Stop during a warm Runner's pending attach does not leave t
     }
   }, 120_000);
 
-  const runsOf = async (taskId: string) => (await sam.req<Array<{ runId: string; status: string }>>("GET", `/api/issues/${taskId}/runs`));
+  type RunRow = { runId: string; status: string; createdAt: string; startedAt: string | null };
+  const runsOf = async (taskId: string) => (await sam.req<RunRow[]>("GET", `/api/issues/${taskId}/runs`));
   const run = (id: string) => sam.req("GET", `/api/heartbeat-runs/${id}`);
   const finished = (taskId: string, runId: string) => until(`run ${runId} to finish`, async () => {
     const row = (await runsOf(taskId)).find(r => r.runId === runId);
@@ -258,7 +261,11 @@ describe("a person's Stop during a warm Runner's pending attach does not leave t
     return { taskId, firstDone, before };
   }
 
-  /** The stopped run's hold settles, then the third comment: the run it starts, or none at the guard. */
+  /**
+   * The stopped run's hold settles, then the third comment: the run that comment started once it is claimed, or none
+   * at the guard. Two times, both the server's own and counted from the comment's creation: when that run's record
+   * appeared (queue admission) and when it was claimed (`startedAt`).
+   */
   async function thirdComment(taskId: string, secondRunId: string) {
     const stopped = await finished(taskId, secondRunId);
     await until("the stopped run's hold to settle", async () => {
@@ -266,16 +273,20 @@ describe("a person's Stop during a warm Runner's pending attach does not leave t
       const list: any[] = Array.isArray(actions) ? actions : actions?.actions ?? actions?.items ?? [];
       return !list.some(action => action.status === "active" || action.state === "active");
     });
-    const known = new Set((await runsOf(taskId)).map(r => r.runId));
-    const sentAt = Date.now();
-    await comment(taskId, "And the last thing.");
-    let third: { runId: string } | null = null;
+    const posted = await comment(taskId, "And the last thing.");
+    const runsOfComment = () => sam.req<RunRow[]>("GET", `/api/issues/${taskId}/runs?requestCommentIds=${posted.id}`);
+    let claimed: RunRow | null = null;
     try {
-      third = await until("a run for the third comment", async () => (await runsOf(taskId)).find(r => !known.has(r.runId)), NEXT_RUN_GUARD_MS);
-    } catch { third = null; }
-    const startedAfterMs = third ? Date.now() - sentAt : null;
-    const thirdDone = third ? await finished(taskId, third.runId) : null;
-    return { stopped, third: thirdDone, startedAfterMs, trace: await stoppedRunTrace(taskId, secondRunId) };
+      claimed = await until("the third comment's run to be claimed", async () => (await runsOfComment()).find(r => r.startedAt),
+        NEXT_RUN_GUARD_MS);
+    } catch { claimed = null; }
+    const record = claimed ?? (await runsOfComment())[0] ?? null;
+    const sentAt = Date.parse(posted.createdAt);
+    const timing = { recordAfterMs: record ? Date.parse(record.createdAt) - sentAt : null,
+      claimedAfterMs: claimed?.startedAt ? Date.parse(claimed.startedAt) - sentAt : null,
+      atGuard: claimed ? null : record?.status ?? "no record" };
+    const thirdDone = claimed ? await finished(taskId, claimed.runId) : null;
+    return { stopped, third: thirdDone, timing, trace: await stoppedRunTrace(taskId, secondRunId) };
   }
 
   /** What a person can still read about the stopped run: its run record, events, log and the task's comments. */
@@ -355,7 +366,7 @@ describe("a person's Stop during a warm Runner's pending attach does not leave t
       newAgent: await freshTaskRun(await createAgent("Relay Two", {}), "Made-up question A3") };
     const observed = { stopped: result.stopped.status, thirdRun: result.third?.status ?? "none", thirdError: result.third?.errorCode ?? null,
       runnerOfRun1: stoppedRun.processPid !== null && stoppedRun.processPid === firstDone.processPid, trace: result.trace, otherTasks };
-    observe("pending-attach", { ...observed, startedAfterMs: result.startedAfterMs });
+    observe("pending-attach", { ...observed, ...result.timing });
     expect(observed).toEqual({ stopped: "cancelled", thirdRun: "succeeded", thirdError: null, runnerOfRun1: true,
       trace: { status: "cancelled", finished: true, logRef: true, events: true, logReadable: true, personComments: 2 },
       otherTasks: { sameAgent: "succeeded", newAgent: "succeeded" } });
@@ -376,7 +387,7 @@ describe("a person's Stop during a warm Runner's pending attach does not leave t
     const result = await thirdComment(taskId, secondRunId);
     const observed = { stoppedWhile: seen, stopped: result.stopped.status, thirdRun: result.third?.status ?? "none",
       thirdError: result.third?.errorCode ?? null, trace: result.trace };
-    observe("before-claim", { ...observed, startedAfterMs: result.startedAfterMs });
+    observe("before-claim", { ...observed, ...result.timing });
     expect(observed).toEqual({ stoppedWhile: "queued", stopped: "cancelled", thirdRun: "succeeded", thirdError: null,
       trace: { status: "cancelled", finished: true, logRef: false, events: true, logReadable: false, personComments: 2 } });
   }, 600_000);
@@ -389,7 +400,7 @@ describe("a person's Stop during a warm Runner's pending attach does not leave t
     const result = await thirdComment(taskId, secondRunId);
     const observed = { attachmentQueued: attachmentQueuedFor(stateFile, secondRunId), stopped: result.stopped.status,
       thirdRun: result.third?.status ?? "none", thirdError: result.third?.errorCode ?? null, trace: result.trace };
-    observe("after-claim", { ...observed, startedAfterMs: result.startedAfterMs });
+    observe("after-claim", { ...observed, ...result.timing });
     expect(observed).toEqual({ attachmentQueued: false, stopped: "cancelled", thirdRun: "succeeded", thirdError: null,
       trace: { status: "cancelled", finished: true, logRef: false, events: true, logReadable: false, personComments: 2 } });
   }, 600_000);
@@ -402,9 +413,10 @@ describe("a person's Stop during a warm Runner's pending attach does not leave t
     const { secondRunId } = await stopSecondRunWhen(taskId, before, async () =>
       providerLog().includes(`holding turn for ${marker}`) ? "turn started" : null);
     const result = await thirdComment(taskId, secondRunId);
-    const observed = { interrupted: providerLog().includes("interrupted held turn"), stopped: result.stopped.status,
+    // This case's own held turn: the interrupt line names its marker, so another case's interrupt cannot answer for it.
+    const observed = { interrupted: providerLog().includes(`interrupted held turn for ${marker}`), stopped: result.stopped.status,
       thirdRun: result.third?.status ?? "none", thirdError: result.third?.errorCode ?? null, trace: result.trace };
-    observe("after-turn-start", { ...observed, startedAfterMs: result.startedAfterMs });
+    observe("after-turn-start", { ...observed, ...result.timing });
     expect(observed).toEqual({ interrupted: true, stopped: "cancelled", thirdRun: "succeeded", thirdError: null,
       trace: { status: "cancelled", finished: true, logRef: true, events: true, logReadable: true, personComments: 2 } });
   }, 600_000);
