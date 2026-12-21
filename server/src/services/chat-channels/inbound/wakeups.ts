@@ -593,6 +593,18 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       ...(riders.length ? { wakeCommentIds: batch.map(entry => String(entry.action.payload.commentId)) } : {}),
       attachmentOmissionReasons: action.payload.attachmentOmissionReasons as Record<string, number> | undefined,
       durableChatRequest: request, rethrowOnError: true });
+  }, async (companyId, requestId) => {
+    // Fork: authorize the saved source before reading the pull. Release all
+    // locks for the provider call; the eventual admission rechecks authority.
+    const [action] = await db.select().from(chatActions).where(and(eq(chatActions.companyId, companyId),
+      eq(chatActions.id, requestId), eq(chatActions.kind, "inbound_wakeup"), eq(chatActions.status, "processed")));
+    if (!action) return null;
+    const { delivery, endpoint } = await db.transaction(tx => authorizeInboundWorkStart(tx, action));
+    if (endpoint.provider !== "github" || delivery.state !== "processed" || !isGitHubAutomaticDelivery(delivery)) return null;
+    const { context } = delivery.normalizedEvent.githubAutomatic as { context: import("@paperclipai/shared").GitHubReviewEventContext };
+    const { githubChatReviewService } = await import("../../chat-github-reviews.js");
+    return githubChatReviewService(db, fetchImpl).heldReviewHead({ companyId, endpointId: endpoint.id,
+      repositoryId: context.repositoryId, repository: context.repository, number: context.pullNumber });
   });
   return { stageInboundWakeup, acceptInboundWakeup, settleRejectedInboundWakeups, processInboundWakeup, unregisterDeferredWakeOwner };
 }
