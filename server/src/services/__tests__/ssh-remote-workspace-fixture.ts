@@ -35,6 +35,7 @@ export interface SshWorkspaceFixture {
   sshd: SshEnvLabFixtureState | undefined;
 }
 
+// Fork design difference (Ruling C, signed): the optional sshdSetEnv option; existing callers are unchanged.
 export function useSshWorkspaceFixture(prefix: string, options: {
   /** Environment variables sshd sets in every session, such as a test-controlled TMPDIR. */
   sshdSetEnv?: (root: string) => Record<string, string>;
