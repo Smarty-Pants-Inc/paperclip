@@ -218,6 +218,52 @@ test("a live run-status update after cold open reaches the page", async ({ brows
   }
 });
 
+test("a run cancelled between the cold request-comment read and the first live connection stops on the page", async ({ browser, request }) => {
+  test.setTimeout(180_000);
+  const chat = await createHeldChat(request, "Run cancelled before connection");
+  const context = await browser.newContext({ baseURL: test.info().project.use.baseURL });
+  let releaseSocket!: () => void;
+  const released = new Promise<void>(resolve => { releaseSocket = resolve; });
+  try {
+    const page = await context.newPage();
+    const tracking = trackColdOpen(page, chat.issue.id, chat.company.id);
+    let socketHeld = false;
+    await page.routeWebSocket(`**/api/companies/${chat.company.id}/events/ws`, async socket => {
+      socketHeld = true;
+      await released;
+      socket.connectToServer();
+    });
+    const batch = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === `/api/issues/${chat.issue.id}/runs` && url.searchParams.has("requestCommentIds");
+    });
+    await page.goto(`/${chat.company.issuePrefix}/chats/${chat.agent.id}`);
+    const runs: { runId: string; status: string }[] = await (await batch).json();
+    expect(runs.find(run => run.runId === chat.liveRun.id)?.status).toBe("running");
+    const stop = page.getByRole("button", { name: "Stop", exact: true });
+    await expect(stop).toBeVisible();
+    await expect.poll(() => socketHeld).toBe(true);
+
+    // Cancel from outside the page, so no local mutation refreshes its queries.
+    const runPath = `/api/heartbeat-runs/${chat.liveRun.id}`;
+    await json(await request.post(`${runPath}/cancel`, { data: {} }));
+    await expect.poll(async () => (await json(await request.get(runPath))).status).toBe("cancelled");
+    expect(tracking.wsFrames.size).toBe(0);
+    expect(tracking.runsGets).toHaveLength(1);
+    await expect(stop).toBeVisible();
+    releaseSocket();
+
+    await waitForColdOpenIdle(page, tracking);
+    await expect(stop).toBeHidden({ timeout: 30_000 });
+    await expect(page.getByTestId("task-chat-thread")).toBeVisible();
+  } finally {
+    releaseSocket();
+    await context.close();
+    await cancelChatRuns(request, chat.company.id, chat.issue.id);
+    await archiveCompany(request, chat.company.id);
+  }
+});
+
 test("the first frame still waits on the request-comment run read when the newest message is unanswered", async ({ browser, request }) => {
   test.setTimeout(180_000);
   const chat = await createChat(request, {
