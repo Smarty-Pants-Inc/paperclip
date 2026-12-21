@@ -1,5 +1,8 @@
-import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
+import { and, eq, is, isNull, lte, or, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { agents, authUsers, agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+// Fork: retry a deadlock victim on the run-start configuration park transaction.
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { beforeCapTurn, capStart } from "../native-runtime/cap-start.fork.js";
 import { systemNoticePresentation } from "../recovery/notice-format.js";
@@ -34,75 +37,80 @@ export async function parkConfigurationSupersession(db: Db, original: Run,
     published?: (receipt: AppendHeartbeatRunEventResult) => unknown } = {}):
   Promise<ConfigurationSupersessionPark> {
   let event: AppendHeartbeatRunEventResult | undefined;
-  const parked = await db.transaction(async (transaction): Promise<ConfigurationSupersessionPark> => {
-    const tx = transaction as unknown as Db;
-    const issueId = typeof original.contextSnapshot?.issueId === "string" ? original.contextSnapshot.issueId : null;
-    const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.companyId, original.companyId), eq(nativeRunFinalizations.runId, original.id))).for("update");
-    const claim = options.claim;
-    const ownedClaim = () => and(
-      eq(nativeRunFinalizations.companyId, original.companyId), eq(nativeRunFinalizations.runId, original.id),
-      eq(nativeRunFinalizations.leaseOwner, claim!.leaseOwner), eq(nativeRunFinalizations.attempt, claim!.attempt),
-      eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId));
-    if (claim) {
-      if (!coordinator || coordinator.leaseOwner !== claim.leaseOwner || coordinator.attempt !== claim.attempt
-        || coordinator.phase !== "observed" || coordinator.resultId) return "claim_lost";
-    } else if (coordinator && (coordinator.resultId || coordinator.leaseOwner || coordinator.phase !== "observed")) return "refused";
-    // Refused while this executor still owns the claim: give it back (owner-checked) so recovery may act.
-    const refuse = async (): Promise<ConfigurationSupersessionPark> => {
-      if (!claim) return "refused";
-      const released = await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
-        updatedAt: new Date() }).where(ownedClaim()).returning({ runId: nativeRunFinalizations.runId });
-      return released.length === 1 ? "refused" : "claim_lost";
-    };
-    if (options.refuse) return refuse();
-    if (issueId) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, original.companyId), eq(issues.id, issueId))).for("update");
-    const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, original.id), eq(heartbeatRuns.companyId, original.companyId))).for("update");
-    const dispatch = parseObject(current?.usageJson?.budgetDispatch);
-    if (!current || current.status !== "running" || current.costAccountedAt || (dispatch.handedOffAt && !options.beforeRunnerLaunch) ||
-      current.resultJson?.firstTurnDispatchCommitted || current.contextSnapshot?.firstTurnQueuedInput || current.resultJson?.personStop ||
-      current.resultJson?.cancellation || current.resultJson?.startupCancellation || current.resultJson?.nativeCancellation) return refuse();
-    // A second preparation is not the original quiet turn. Stand down
-    // before parking rewrites its reason or retires the coordinator.
-    if (beforeCapTurn(current)) {
-      if (await refuse() === "claim_lost") return "claim_lost";
-      await capStart(tx, current, "refusal");
-      return "cap_withdrawn";
-    }
-    const attempt = Number(parseObject(current.resultJson?.configurationSupersession).attempt ?? 0) + 1;
-    if (attempt > 3) return refuse();
-    const receipt = { attempt, state: "cleanup_pending", reservationId: dispatch.reservationId ?? null,
-      // Recovery must never reinterpret an already-admitted native execution.
-      // This fresh run's original (legacy) profile is the re-preparation base.
-      originalProfile: original.runnerProfileJson,
-      controllerBootId: original.controllerBootId, controllerProcess: original.controllerProcess,
-      recordedAt: new Date().toISOString() };
-    // Keep the event with the park, while the coordinator still names this attempt. Across processes an
-    // attempt's run events require that coordinator; written after it is retired, the event would be lost.
-    event = await appendHeartbeatRunEvent(tx, { companyId: original.companyId, runId: original.id, agentId: original.agentId,
-      ...CONFIGURATION_SUPERSEDED_EVENT, payload: { ...CONFIGURATION_SUPERSEDED_EVENT.payload } });
-    // No native result/lease exists: retire the *unlaunched* admission under
-    // its coordinator lock. Do not manufacture a terminal native failure for
-    // finalization workers to interpret as failed provider work.
-    if (coordinator && claim) {
-      // Give the executor's claim back and retire the unlaunched admission in the same owner-checked step.
-      const retired = await tx.delete(nativeRunFinalizations).where(ownedClaim()).returning({ runId: nativeRunFinalizations.runId });
-      if (retired.length !== 1) throw new ConfigurationSupersessionClaimLost();
-    } else if (coordinator) await tx.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, original.id));
-    // Nonterminal while teardown owns the preparation: terminal delivery and
-    // accounting workers must not mistake this for an unanswered failed wake.
-    await notifyScheduledRetryDispatch(tx, { companyId: original.companyId, runId: original.id });
-    await tx.update(heartbeatRuns).set({ status: "scheduled_retry", errorCode: "configuration_superseded", error: null,
-      scheduledRetryReason: "configuration_superseded", scheduledRetryAt: new Date(Date.now() + 30_000), finishedAt: null,
-      updatedAt: new Date(),
-      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ configurationSupersession: receipt })}::jsonb`,
-    }).where(eq(heartbeatRuns.id, original.id));
-    return "parked" as const;
-  }).catch((error: unknown) => {
-    // The coordinator no longer names this attempt: another controller owns the run, and the park rolled back.
-    if (error instanceof ConfigurationSupersessionClaimLost || error instanceof RunEventOwnerLostError) return "claim_lost" as const;
-    throw error;
-  });
+  // Fork: rebuild the in-memory event for each whole-transaction attempt.
+  const runAttempt = () => {
+    event = undefined;
+    return db.transaction(async (transaction): Promise<ConfigurationSupersessionPark> => {
+      const tx = transaction as unknown as Db;
+      const issueId = typeof original.contextSnapshot?.issueId === "string" ? original.contextSnapshot.issueId : null;
+      const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
+        eq(nativeRunFinalizations.companyId, original.companyId), eq(nativeRunFinalizations.runId, original.id))).for("update");
+      const claim = options.claim;
+      const ownedClaim = () => and(
+        eq(nativeRunFinalizations.companyId, original.companyId), eq(nativeRunFinalizations.runId, original.id),
+        eq(nativeRunFinalizations.leaseOwner, claim!.leaseOwner), eq(nativeRunFinalizations.attempt, claim!.attempt),
+        eq(nativeRunFinalizations.phase, "observed"), isNull(nativeRunFinalizations.resultId));
+      if (claim) {
+        if (!coordinator || coordinator.leaseOwner !== claim.leaseOwner || coordinator.attempt !== claim.attempt
+          || coordinator.phase !== "observed" || coordinator.resultId) return "claim_lost";
+      } else if (coordinator && (coordinator.resultId || coordinator.leaseOwner || coordinator.phase !== "observed")) return "refused";
+      // Refused while this executor still owns the claim: give it back (owner-checked) so recovery may act.
+      const refuse = async (): Promise<ConfigurationSupersessionPark> => {
+        if (!claim) return "refused";
+        const released = await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null,
+          updatedAt: new Date() }).where(ownedClaim()).returning({ runId: nativeRunFinalizations.runId });
+        return released.length === 1 ? "refused" : "claim_lost";
+      };
+      if (options.refuse) return refuse();
+      if (issueId) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, original.companyId), eq(issues.id, issueId))).for("update");
+      const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, original.id), eq(heartbeatRuns.companyId, original.companyId))).for("update");
+      const dispatch = parseObject(current?.usageJson?.budgetDispatch);
+      if (!current || current.status !== "running" || current.costAccountedAt || (dispatch.handedOffAt && !options.beforeRunnerLaunch) ||
+        current.resultJson?.firstTurnDispatchCommitted || current.contextSnapshot?.firstTurnQueuedInput || current.resultJson?.personStop ||
+        current.resultJson?.cancellation || current.resultJson?.startupCancellation || current.resultJson?.nativeCancellation) return refuse();
+      // A second preparation is not the original quiet turn. Stand down
+      // before parking rewrites its reason or retires the coordinator.
+      if (beforeCapTurn(current)) {
+        if (await refuse() === "claim_lost") return "claim_lost";
+        await capStart(tx, current, "refusal");
+        return "cap_withdrawn";
+      }
+      const attempt = Number(parseObject(current.resultJson?.configurationSupersession).attempt ?? 0) + 1;
+      if (attempt > 3) return refuse();
+      const receipt = { attempt, state: "cleanup_pending", reservationId: dispatch.reservationId ?? null,
+        // Recovery must never reinterpret an already-admitted native execution.
+        // This fresh run's original (legacy) profile is the re-preparation base.
+        originalProfile: original.runnerProfileJson,
+        controllerBootId: original.controllerBootId, controllerProcess: original.controllerProcess,
+        recordedAt: new Date().toISOString() };
+      // Keep the event with the park, while the coordinator still names this attempt. Across processes an
+      // attempt's run events require that coordinator; written after it is retired, the event would be lost.
+      event = await appendHeartbeatRunEvent(tx, { companyId: original.companyId, runId: original.id, agentId: original.agentId,
+        ...CONFIGURATION_SUPERSEDED_EVENT, payload: { ...CONFIGURATION_SUPERSEDED_EVENT.payload } });
+      // No native result/lease exists: retire the *unlaunched* admission under
+      // its coordinator lock. Do not manufacture a terminal native failure for
+      // finalization workers to interpret as failed provider work.
+      if (coordinator && claim) {
+        // Give the executor's claim back and retire the unlaunched admission in the same owner-checked step.
+        const retired = await tx.delete(nativeRunFinalizations).where(ownedClaim()).returning({ runId: nativeRunFinalizations.runId });
+        if (retired.length !== 1) throw new ConfigurationSupersessionClaimLost();
+      } else if (coordinator) await tx.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, original.id));
+      // Nonterminal while teardown owns the preparation: terminal delivery and
+      // accounting workers must not mistake this for an unanswered failed wake.
+      await notifyScheduledRetryDispatch(tx, { companyId: original.companyId, runId: original.id });
+      await tx.update(heartbeatRuns).set({ status: "scheduled_retry", errorCode: "configuration_superseded", error: null,
+        scheduledRetryReason: "configuration_superseded", scheduledRetryAt: new Date(Date.now() + 30_000), finishedAt: null,
+        updatedAt: new Date(),
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ configurationSupersession: receipt })}::jsonb`,
+      }).where(eq(heartbeatRuns.id, original.id));
+      return "parked" as const;
+    }).catch((error: unknown) => {
+      // The coordinator no longer names this attempt: another controller owns the run, and the park rolled back.
+      if (error instanceof ConfigurationSupersessionClaimLost || error instanceof RunEventOwnerLostError) return "claim_lost" as const;
+      throw error;
+    });
+  };
+  const parked = is(db, PgTransaction) ? await runAttempt() : await retryTransientLockContention(runAttempt);
   if (parked === "parked" && event) {
     try { await options.published?.(event); }
     catch (error) { logger.warn({ err: error, runId: original.id }, "configuration supersession event was kept but not published live"); }
