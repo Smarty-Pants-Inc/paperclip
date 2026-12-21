@@ -5590,6 +5590,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          // Completion can settle the conversation while admission is outside
+          // the issue lock. Recheck the current state before persisting a wake.
+          if (
+            (isHumanAnnotationQuestionWake() && isConversation(issue) && issue.conversationUserId !== opts.requestedByActorId) ||
+            (isWaitingConversation(issue) && !hasIndependentConversationWakeCause())
+          ) {
+            return { kind: "skipped" as const };
+          }
+
           // Fork: PATCH emits an automatic ready-graph signal attributed to the
           // editor. It is not a person's instruction to resume a superseded
           // release. Apply the same test to the backstop under this task lock.
@@ -5603,15 +5612,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             )).limit(1);
             if (release && !await hasCurrentDependencyBlock(tx as unknown as Db, issue.companyId, issue.id))
               return { kind: "skipped" as const };
-          }
-
-          // Completion can settle the conversation while admission is outside
-          // the issue lock. Recheck the current state before persisting a wake.
-          if (
-            (isHumanAnnotationQuestionWake() && isConversation(issue) && issue.conversationUserId !== opts.requestedByActorId) ||
-            (isWaitingConversation(issue) && !hasIndependentConversationWakeCause())
-          ) {
-            return { kind: "skipped" as const };
           }
 
           if (taskRetryActorId) {
