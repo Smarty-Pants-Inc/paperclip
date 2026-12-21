@@ -252,21 +252,26 @@ describeEmbeddedPostgres("a live event flush started inside a fenced run API cal
     const checks = () => page.relay.statements.filter(statement => statement.includes("native_run_finalizations") && statement.includes("for share")).length;
     const { event: inside } = await page.startCall();
     const other = page.publishOtherRun();
-    const delivered = () => page.sent().includes(inside.id) && page.sent().includes(other.id);
     // Wait for the flush to reach the database (it needs the lease row), or to be delivered without it.
+    const delivered = () => page.sent().includes(inside.id) && page.sent().includes(other.id);
     await page.seen.until(() => delivered() || checks() >= 1, "the flush to reach the database");
     commit.resolve();
+    // The owner change is committed from here on: the call's lease is lost in the database, and the call is still open.
     await taken;
-    // With the lease gone, wait for three more tries, or for the delivery. The call is still open.
+    // An event of another run, published after the lease was lost. Only this one proves delivery without that lease.
+    const after = page.publishOtherRun();
+    const all = [inside.id, other.id, after.id];
+    const deliveredAll = () => all.every(id => page.sent().includes(id));
+    // Wait for the delivery, or for three more tries of the flush with the lease gone. The call is still open.
     const at = checks();
-    await page.seen.until(() => delivered() || checks() >= at + 3, "three more tries of the flush");
-    return { inside, other, delivered, deliveredWhileOpen: [...page.sent()] };
+    await page.seen.until(() => deliveredAll() || checks() >= at + 3, "the events, or three more tries of the flush");
+    return { all, deliveredAll, deliveredWhileOpen: [...page.sent()] };
   }
 
   it("delivers the other run's event, in order, while the call's lease is lost and the call is still open", async () => {
     const page = await scene("LOST-1");
     const lost = await leaseLostWhileTheCallIsOpen(page);
-    expect(lost.deliveredWhileOpen).toEqual([lost.inside.id, lost.other.id]);
+    expect(lost.deliveredWhileOpen).toEqual(lost.all);
     page.leaveCall();
     expect(page.resyncs()).toBe(0);
   }, 60_000);
@@ -275,8 +280,8 @@ describeEmbeddedPostgres("a live event flush started inside a fenced run API cal
     const page = await scene("LOST-2");
     const lost = await leaseLostWhileTheCallIsOpen(page);
     page.leaveCall();
-    await page.seen.until(() => lost.delivered() && page.packets.length >= 1, "both events after the call ended");
-    expect(page.sent()).toEqual([lost.inside.id, lost.other.id]);
+    await page.seen.until(() => lost.deliveredAll() && page.packets.length >= 1, "the events after the call ended");
+    expect(page.sent()).toEqual(lost.all);
     const sequences = page.packets.map(packet => packet[2]);
     expect(new Set(sequences).size).toBe(sequences.length);
     expect(page.resyncs()).toBe(0);
