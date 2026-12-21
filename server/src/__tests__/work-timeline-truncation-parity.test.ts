@@ -726,19 +726,25 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
     );
     expect(Number(toastSizeRows[0]?.toast_bytes ?? 0)).toBeGreaterThan(0);
 
-    const readRunToastBlocks = async () => {
-      await db.execute(sql`select pg_stat_clear_snapshot()`);
-      const statRows = await db.$client.unsafe(
-        `select coalesce(toast_blks_read, 0)::bigint + coalesce(toast_blks_hit, 0)::bigint as toast_blks from pg_statio_user_tables where relname = 'heartbeat_runs'`,
-      );
-      return Number(statRows[0]?.toast_blks ?? 0);
+    // Transaction-local counters isolate this transaction's TOAST buffer
+    // accesses from other sessions (ANALYZE, autovacuum) and pooled backends
+    // whose pending stats can flush into pg_statio_user_tables at any time.
+    const readRunToastBlocks = async (executor: Pick<typeof db, "execute">) => {
+      const statRows = await executor.execute(sql`
+        select coalesce(pg_stat_get_xact_blocks_fetched(c.reltoastrelid), 0)::bigint
+          + coalesce(pg_stat_get_xact_blocks_hit(c.reltoastrelid), 0)::bigint as toast_blks
+        from pg_class c
+        where c.oid = 'heartbeat_runs'::regclass
+      `);
+      return Number((statRows as Array<{ toast_blks?: unknown }>)[0]?.toast_blks ?? 0);
     };
 
     const queries: Array<{ query: string; parameters: unknown[] }> = [];
     const previousDebug = db.$client.options.debug;
-    const beforeToastBlks = await readRunToastBlocks();
     let result!: Awaited<ReturnType<ReturnType<typeof workTimelineService>["getTimeline"]>>;
+    let toastBlksDelta = 0;
     await db.transaction(async (tx) => {
+      const beforeToastBlks = await readRunToastBlocks(tx);
       db.$client.options.debug = (_connection, query, parameters) => queries.push({ query, parameters });
       try {
         result = await workTimelineService(tx as unknown as typeof db, { maxSourceRows: 5 }).getTimeline({
@@ -750,11 +756,12 @@ describeEmbeddedPostgres("work timeline truncation discovery and straddling pari
       } finally {
         db.$client.options.debug = previousDebug;
       }
+      const afterToastBlks = await readRunToastBlocks(tx);
+      toastBlksDelta = afterToastBlks - beforeToastBlks;
       await tx.execute(sql`select pg_stat_force_next_flush()`);
     });
-    const afterToastBlks = await readRunToastBlocks();
 
-    expect(afterToastBlks - beforeToastBlks).toBe(0);
+    expect(toastBlksDelta).toBe(0);
     expect(new Set(result.spans.map((span) => span.runId))).toEqual(new Set([targetNativeRunId, straddlingRunId]));
 
     const scopedRunsQuery = queries.find(
