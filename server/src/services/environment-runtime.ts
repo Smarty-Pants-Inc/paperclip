@@ -2382,6 +2382,8 @@ function createSandboxEnvironmentDriver(
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
+        let unretiredOwnerKeepCause: { cause: "committed" | "terminal_failure" | null } = { cause: null };
+        let unretiredOwner: ReturnType<typeof readReplaceBeforeReuseMarker> = null;
         let replacementReason:
           | "not_found"
           | "expired"
@@ -2410,12 +2412,13 @@ function createSandboxEnvironmentDriver(
           // A run that could not retire its predecessor's Runner on this
           // sandbox asked for a fresh one. Replace it under the same safety
           // rule as a failed resume; otherwise resume it as before.
-          const unretiredOwner = readReplaceBeforeReuseMarker(reusableLease.metadata);
+          unretiredOwner = readReplaceBeforeReuseMarker(reusableLease.metadata);
           const unretiredOwnerPlan = unretiredOwner ? await reusableSandboxReplacementPlan({
             db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
             executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType,
             cause: new Error(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE),
             unretiredOwnerRunId: unretiredOwner.predecessorRunId,
+            onKeepDecision: cause => { unretiredOwnerKeepCause = { cause }; },
           }) : null;
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
           let idleStartWaitSpent = false;
@@ -2716,6 +2719,9 @@ function createSandboxEnvironmentDriver(
             await keepReplacedReusableSandboxLease({
               db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
               replacementLeaseId: recordedLease.id,
+              ...(unretiredOwnerKeepCause.cause === "terminal_failure" && unretiredOwner?.predecessorRunId
+                ? { keepActivity: { predecessorRunId: unretiredOwner.predecessorRunId } }
+                : {}),
             });
           } else {
             await retireReplacedReusableSandboxLease({

@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
+import { persistActivity } from "./activity-log.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
@@ -164,6 +165,8 @@ export async function reusableSandboxReplacementPlan(input: {
   providerCannotStart?: boolean;
   /** The predecessor whose warm owner could not be retired on this sandbox (its replace-before-reuse marker). */
   unretiredOwnerRunId?: string | null;
+  /** Called with the proof that authorized keeping the unretired owner's sandbox. */
+  onKeepDecision?: (cause: "committed" | "terminal_failure") => void;
 }): Promise<ReusableSandboxReplacementPlan | null> {
   const { db, lease } = input;
   if (!lease.providerLeaseId || !await reusableSandboxLeaseIsIdle(input)) return null;
@@ -204,7 +207,18 @@ export async function reusableSandboxReplacementPlan(input: {
     // backup can never appear and every attempt resumed this sandbox into the same failure (#22613). When that owner's
     // result is committed, its last turn is saved; the sandbox is KEPT (never destroyed, so its Runner state stays for
     // collection) and the run starts on a fresh one restored from the committed workspace snapshot.
-    if (input.unretiredOwnerRunId && await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId)) return "keep";
+    if (input.unretiredOwnerRunId) {
+      if (await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId)) {
+        input.onKeepDecision?.("committed");
+        return "keep";
+      }
+      // A terminal_failure finalization has no committed result to lose: the owner's box is kept for custody and the
+      // run starts fresh from the committed snapshot. Without that proof the sandbox is preserved as before.
+      if (await terminalFailureNativeOwner(db, lease.companyId, input.unretiredOwnerRunId)) {
+        input.onKeepDecision?.("terminal_failure");
+        return "keep";
+      }
+    }
     return null;
   }
 
@@ -216,6 +230,13 @@ async function committedNativeOwner(db: Db, companyId: string, runId: string): P
     eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),
     eq(nativeRunFinalizations.phase, "committed"), sql`${nativeRunFinalizations.resultId} is not null`,
     sql`${nativeRunFinalizations.leaseOwner} is null`)).limit(1);
+  return Boolean(row);
+}
+
+async function terminalFailureNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
+  const [row] = await db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId),
+    eq(nativeRunFinalizations.phase, "terminal_failure"), sql`${nativeRunFinalizations.resultId} is null`)).limit(1);
   return Boolean(row);
 }
 
@@ -268,6 +289,8 @@ export async function keepReplacedReusableSandboxLease(input: {
   companyId: string;
   heartbeatRunId: string;
   replacementLeaseId: string;
+  /** For a kept terminal_failure owner, record who owns the kept box and which predecessor ended. */
+  keepActivity?: { predecessorRunId: string } | null;
 }): Promise<boolean> {
   const { db, lease } = input;
   if (!lease.providerLeaseId) return false;
@@ -275,20 +298,41 @@ export async function keepReplacedReusableSandboxLease(input: {
   const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
     runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(),
   } };
-  const [kept] = await db.update(environmentLeases).set({
-    metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(marker)}::jsonb`,
-    updatedAt: now,
-  }).where(and(
-    eq(environmentLeases.id, lease.id),
-    eq(environmentLeases.companyId, input.companyId),
-    eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
-    inArray(environmentLeases.status, ["released", "retained"]),
-    sql`NOT EXISTS (
-      SELECT 1 FROM ${heartbeatRuns}
-      WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
-        AND ${heartbeatRuns.id} <> ${input.heartbeatRunId}
-        AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
-    )`,
-  )).returning({ id: environmentLeases.id });
-  return Boolean(kept);
+  const write = async (runner: Pick<Db, "update" | "insert">) => {
+    const [kept] = await runner.update(environmentLeases).set({
+      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(marker)}::jsonb`,
+      updatedAt: now,
+    }).where(and(
+      eq(environmentLeases.id, lease.id),
+      eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+      inArray(environmentLeases.status, ["released", "retained"]),
+      sql`NOT EXISTS (
+        SELECT 1 FROM ${heartbeatRuns}
+        WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
+          AND ${heartbeatRuns.id} <> ${input.heartbeatRunId}
+          AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
+      )`,
+    )).returning({ id: environmentLeases.id });
+    if (!kept) return false;
+    if (input.keepActivity) {
+      await persistActivity(runner as unknown as Db, {
+        companyId: input.companyId,
+        actorType: "system",
+        actorId: "environment-runtime",
+        action: "environment.lease_replacement_kept",
+        entityType: "environment_lease",
+        entityId: lease.id,
+        runId: input.heartbeatRunId,
+        issueId: lease.issueId,
+        details: {
+          providerLeaseId: lease.providerLeaseId,
+          predecessorRunId: input.keepActivity.predecessorRunId,
+          replacementLeaseId: input.replacementLeaseId,
+        },
+      });
+    }
+    return true;
+  };
+  return input.keepActivity ? await db.transaction(write) : await write(db);
 }
