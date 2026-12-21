@@ -5,6 +5,7 @@ import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatGi
 import type { ChatChannelService } from "../../services/chat-channels.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
+import { idleChatHistoryChecks } from "../../services/chat-channels/idle-history-proof.js";
 import { type TestDb, FakeChatSdkRuntime, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -110,7 +111,11 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       if (waiting.length) await db.update(agentWakeupRequests).set({ status: "completed", runId: run!.id, finishedAt: new Date() })
         .where(inArray(agentWakeupRequests.id, waiting.map(row => row.id)));
     };
-    return { reviewsOf, checkActionsOf, sweepLines, sweep, deliveries, deliver, queuedWake, endRunsOf };
+    /** Moves the endpoint's sweep claims back in database time, as if that much time had passed since each. */
+    const ageSweepClaims = (ms: number) => db.update(chatActions)
+      .set({ createdAt: sql`${chatActions.createdAt} - ${`${ms} milliseconds`}::interval` })
+      .where(and(eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_sweep")));
+    return { reviewsOf, checkActionsOf, sweepLines, sweep, deliveries, deliver, queuedWake, endRunsOf, ageSweepClaims };
   }
 
   it("starts one review for an eligible head that no delivery reached, with its check queued, and none on the next tick", async () => {
@@ -169,7 +174,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     expect((await f.checkActionsOf(head)).map(row => row.payload.admitted).sort()).toEqual([false, true]);
   });
 
-  it("starts an admitted review again once its run ended with no assessment, at most three times, 15 minutes apart", async () => {
+  it("starts an admitted review again once its run ended with no assessment, at most three times, 15 minutes of database time apart", async () => {
     const f = await fixture();
     const head = "e".repeat(40);
     const value = pull(83, head);
@@ -184,13 +189,20 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
 
     for (let attempt = 1; attempt <= 3; attempt++) {
       await f.endRunsOf(issueId);
-      // Not again within 15 minutes of the last attempt.
-      if (attempt > 1) expect(await f.sweep(t0 + attempt * GRACE_MS - 60_000)).toEqual({ started: 0 });
+      if (attempt > 1) {
+        // A pass whose own clock reads 15 minutes on, seconds after the last claim by the
+        // database's clock, starts nothing: the 15 minutes count from the claim.
+        expect(await f.sweep(t0 + attempt * GRACE_MS)).toEqual({ started: 0 });
+        await f.ageSweepClaims(GRACE_MS - 60_000);
+        expect(await f.sweep(t0 + attempt * GRACE_MS)).toEqual({ started: 0 });
+        await f.ageSweepClaims(60_000);
+      }
       expect(await f.sweep(t0 + attempt * GRACE_MS)).toEqual({ started: 1 });
       await expect.poll(async () => (await f.reviewsOf(83, head)).length, { timeout: 10_000 }).toBe(1 + attempt);
       expect((await f.reviewsOf(83, head)).every(row => row.issueId === issueId)).toBe(true);
     }
     await f.endRunsOf(issueId);
+    await f.ageSweepClaims(GRACE_MS);
     expect(await f.sweep(t0 + 10 * GRACE_MS)).toEqual({ started: 0 });
     expect(await f.reviewsOf(83, head)).toHaveLength(4);
     expect((await f.sweepLines()).map(row => [row.providerActionId, row.payload.reason]).sort()).toEqual([1, 2, 3]
@@ -297,6 +309,54 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     expect(settled.map(row => [(row.payload.event as { deliveryId: string }).deliveryId, row.status])).toEqual([
       [first!.event.deliveryId, "processed"], [retried!.event.deliveryId, "processed"]]);
     expect(settled[1]!.result).toMatchObject({ code: "assessment_owns_check", reviewId: retried!.id });
+  });
+
+  /** The rows of these two kinds on one endpoint that the server's idle check still counts as unfinished. */
+  async function idleHolds(endpointId: string) {
+    const check = idleChatHistoryChecks.find(value => value.reason === "chat_actions");
+    const select = "SELECT 1 FROM chat_actions a WHERE ";
+    expect(typeof check?.query === "string" && check.query.startsWith(select)).toBe(true);
+    const unfinished = (check!.query as string).replace(select, "SELECT a.id FROM chat_actions a WHERE ");
+    const rows = await db.execute<{ id: string }>(sql`SELECT held.provider_action_id AS id FROM chat_actions held
+      WHERE held.endpoint_id = ${endpointId} AND held.kind IN ('github_review_request', 'github_review_sweep')
+        AND held.id IN (${sql.raw(unfinished)})`);
+    return [...rows].map(row => row.id).sort();
+  }
+
+  it("lets the server go idle once a request and an attempt settle, holds it while a start may run, and frees a stopped server's attempt", async () => {
+    const f = await fixture();
+    const delivered = "4".repeat(40), swept = "5".repeat(40), stopped = "6".repeat(40), running = "7".repeat(40);
+    const pulls = [pull(88, delivered), pull(89, swept), pull(90, stopped)];
+    f.setOpen(pulls);
+    // An ordinary admitted delivery: its request line is a receipt once written.
+    await f.deliver("synchronize", pulls[0]!);
+    await expect.poll(async () => (await f.reviewsOf(88, delivered)).length, { timeout: 10_000 }).toBe(1);
+    const claim = (number: number, head: string, createdAt: ReturnType<typeof sql>) => ({ companyId: f.companyId,
+      endpointId: f.endpoint.id, kind: "github_review_sweep", providerActionId: `review-sweep:97531:${number}:${head}:1`,
+      status: "processed" as const, createdAt, payload: { repositoryId: "97531", repository: REPOSITORY.full_name,
+        pullNumber: number, headSha: head, attempt: 1, reason: "no_review_started" } });
+    // A server that stopped between its claim and the claim's result, 16 minutes ago, and a
+    // start that may still be running now.
+    await db.insert(chatActions).values([claim(90, stopped, sql`clock_timestamp() - interval '16 minutes'`),
+      claim(91, running, sql`clock_timestamp()`)]);
+    expect(await idleHolds(f.endpoint.id)).toEqual([`review-sweep:97531:91:${running}:1`]);
+
+    const t0 = Date.now();
+    expect(await f.sweep(t0)).toEqual({ started: 0 });
+    // The sweep starts the head no delivery reached, and the head the stopped server never started.
+    expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 2 });
+    const [cut] = await db.select().from(chatActions).where(eq(chatActions.providerActionId, `review-sweep:97531:90:${stopped}:1`));
+    expect(cut!.result).toEqual({ started: false, code: "start_interrupted" });
+    // The stopped server's attempt never asked for a review, so it is not one of the head's three.
+    const [next] = await db.select().from(chatActions).where(eq(chatActions.providerActionId, `review-sweep:97531:90:${stopped}:2`));
+    expect(next).toMatchObject({ result: { started: true }, payload: expect.objectContaining({ attempt: 1 }) });
+    expect(await idleHolds(f.endpoint.id)).toEqual([`review-sweep:97531:91:${running}:1`]);
+    expect(await f.service.listActivity(f.endpoint.id)).toContainEqual(expect.objectContaining({ status: "not_started",
+      detail: expect.stringContaining("The server stopped before this start finished") }));
+
+    // Once the running start's grace has passed with no result, its server stopped too: it no longer holds.
+    await f.ageSweepClaims(GRACE_MS);
+    expect(await idleHolds(f.endpoint.id)).toEqual([]);
   });
 
   it("does nothing for a head that is already assessed", async () => {

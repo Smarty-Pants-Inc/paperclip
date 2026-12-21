@@ -3,7 +3,7 @@ import { providerEffectPayload } from "./provider-effects.js";
 
 import { slackSlashTaskRecoveryPayload } from "./slack/task-start.js";
 import { githubRecoveryActivity } from "./github/activity.js";
-import { GITHUB_REVIEW_SWEEP_KIND, GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS } from "./github/review-sweep.js";
+import { GITHUB_REVIEW_SWEEP_INTERRUPTED, GITHUB_REVIEW_SWEEP_KIND, GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS } from "./github/review-sweep.js";
 
 import {
   and,
@@ -616,7 +616,7 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
           status: row.result?.started === true ? "started" : row.result ? "not_started" : "pending",
           summary: "Paperclip Review started again by the review sweep",
           detail: `${payload.reason === "run_ended" ? `The review of ${target} ended with no assessment, and nothing was running it again.`
-            : `No review had started for ${target}.`} The review sweep started it again on the path a pushed commit takes (attempt ${String(payload.attempt)} of ${GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS}).${row.result?.started === false ? " It did not start: admission refused it, a review of the head was already on its way, or the connection was not ready." : ""}`,
+            : `No review had started for ${target}.`} The review sweep started it again on the path a pushed commit takes (attempt ${String(payload.attempt)} of ${GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS}).${row.result?.code === GITHUB_REVIEW_SWEEP_INTERRUPTED ? " The server stopped before this start finished, so it was closed after 15 minutes." : row.result?.started === false ? " It did not start: admission refused it, a review of the head was already on its way, or the connection was not ready." : ""}`,
           createdAt: row.createdAt.toISOString(),
           replayable: false,
           resolutionActions: [],

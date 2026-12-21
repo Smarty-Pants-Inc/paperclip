@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
   chatActions,
@@ -33,6 +33,14 @@ export const GITHUB_REVIEW_SWEEP_INTERVAL_MS = 5 * 60_000;
  */
 export const GITHUB_REVIEW_SWEEP_GRACE_MS = 15 * 60_000;
 export const GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS = 3;
+/**
+ * The result of a claim whose server stopped between the claim and its start's
+ * result. Such an attempt counts as one of the three only when its start reached
+ * the review request; ids for the rest stay free up to twice the limit.
+ */
+export const GITHUB_REVIEW_SWEEP_INTERRUPTED = "start_interrupted";
+const GITHUB_REVIEW_SWEEP_ATTEMPT_IDS = GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS * 2;
+const GRACE_INTERVAL = `${GITHUB_REVIEW_SWEEP_GRACE_MS} milliseconds`;
 /**
  * Reviews the sweep starts per endpoint in any five minutes of database time,
  * over every server sharing the database; the rest wait until fewer were
@@ -100,6 +108,9 @@ async function reviewRunEnded(db: DbOrTransaction, review: typeof chatGitHubRevi
   )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
   return Boolean(run && (FINISHED_RUN_STATUSES as readonly string[]).includes(run.status));
 }
+
+/** The delivery ids a head's attempts may take. */
+const attemptIds = (prefix: string) => Array.from({ length: GITHUB_REVIEW_SWEEP_ATTEMPT_IDS }, (_, n) => `${prefix}${n + 1}`);
 
 /** Whether a delivery id is one of the sweep's attempts. */
 export const githubReviewSweepDelivery = (deliveryId: string) => deliveryId.startsWith(SWEEP_DELIVERY_PREFIX);
@@ -235,15 +246,21 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
   async function decide(endpoint: EndpointRow, event: GitHubReviewEventContext, now: number) {
     if (await githubPreviousAssessment(db, endpoint, event.repositoryId, event.pullNumber, event.headSha)) return null;
     const prefix = `${SWEEP_DELIVERY_PREFIX}${event.repositoryId}:${event.pullNumber}:${event.headSha}:`;
-    const attempts = await db.select({ payload: chatActions.payload, createdAt: chatActions.createdAt }).from(chatActions).where(and(
+    const attempts = await db.select({ providerActionId: chatActions.providerActionId, result: chatActions.result,
+      // Claimed less than the grace period ago, by database time.
+      recent: sql<boolean>`${chatActions.createdAt} > clock_timestamp() - ${GRACE_INTERVAL}::interval`,
+    }).from(chatActions).where(and(
       eq(chatActions.endpointId, endpoint.id), eq(chatActions.companyId, endpoint.companyId),
-      inArray(chatActions.providerActionId, Array.from({ length: GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS }, (_, n) => `${prefix}${n + 1}`)),
-      eq(chatActions.kind, GITHUB_REVIEW_SWEEP_KIND),
+      inArray(chatActions.providerActionId, attemptIds(prefix)), eq(chatActions.kind, GITHUB_REVIEW_SWEEP_KIND),
     ));
-    if (attempts.length >= GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS) return null;
-    const lastAttempt = Math.max(0, ...attempts.map(row =>
-      typeof row.payload.sweptAt === "number" ? row.payload.sweptAt : row.createdAt.getTime()));
-    if (lastAttempt && now - lastAttempt < GITHUB_REVIEW_SWEEP_GRACE_MS) return null;
+    // The least time between two attempts counts from the last claim, by database time.
+    if (attempts.some(row => row.recent)) return null;
+    // An attempt a stopped server cut short before its review request is not one of the three.
+    const counted = attempts.filter(row =>
+      !(row.result?.code === GITHUB_REVIEW_SWEEP_INTERRUPTED && row.result?.started === false)).length;
+    if (counted >= GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS || attempts.length >= GITHUB_REVIEW_SWEEP_ATTEMPT_IDS) return null;
+    const attempt = { attempt: counted + 1, prefix,
+      id: Math.max(0, ...attempts.map(row => Number(row.providerActionId.slice(prefix.length)) || 0)) + 1 };
     const reviews = await db.select().from(chatGitHubReviews).where(and(
       eq(chatGitHubReviews.companyId, endpoint.companyId), eq(chatGitHubReviews.endpointId, endpoint.id),
       eq(chatGitHubReviews.repositoryId, event.repositoryId), eq(chatGitHubReviews.pullNumber, event.pullNumber),
@@ -255,25 +272,33 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     // A delivery's review request for this head is still on its way.
     if (await otherPathRequestLive(db, endpoint, { ...event, deliveryId: prefix })) return null;
     const latest = reviews.at(-1);
-    if (latest && await reviewRunEnded(db, latest)) return { reason: "run_ended" as const, attempt: attempts.length + 1, prefix };
+    if (latest && await reviewRunEnded(db, latest)) return { reason: "run_ended" as const, ...attempt };
     const key = `${endpoint.id}:${prefix}`;
     const seen = firstSeen.get(key) ?? Math.min(now, await firstDeliveryAt(endpoint, event) ?? now);
     firstSeen.set(key, seen);
     if (now - seen < GITHUB_REVIEW_SWEEP_GRACE_MS) return null;
-    return { reason: "no_review_started" as const, attempt: attempts.length + 1, prefix };
+    return { reason: "no_review_started" as const, ...attempt };
   }
 
   /**
    * The attempt's claim, in one transaction with the endpoint's start count:
    * the claims of the five minutes of database time before this one, read
    * when the claim is made. Null when another tick or server holds the
-   * attempt; throws GitHubReviewSweepWindowFull, keeping no claim, when the
-   * endpoint already started GITHUB_REVIEW_SWEEP_MAX_STARTS in that time.
+   * attempt, or claimed this head less than the grace period ago; throws
+   * GitHubReviewSweepWindowFull, keeping no claim, when the endpoint already
+   * started GITHUB_REVIEW_SWEEP_MAX_STARTS in that time.
    */
-  async function claimAttempt(endpoint: EndpointRow, event: GitHubReviewEventContext, payload: Record<string, unknown>) {
+  async function claimAttempt(endpoint: EndpointRow, event: GitHubReviewEventContext, prefix: string, payload: Record<string, unknown>) {
     return db.transaction(async tx => {
       // One claim at a time per endpoint, so the count and the claim are one step across servers.
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`github-review-sweep:${endpoint.id}`}, 0))`);
+      // The least time between two attempts of this head, read again under the lock, by database time.
+      const [spaced] = await tx.select({ id: chatActions.id }).from(chatActions).where(and(
+        eq(chatActions.companyId, endpoint.companyId), eq(chatActions.endpointId, endpoint.id),
+        eq(chatActions.kind, GITHUB_REVIEW_SWEEP_KIND), inArray(chatActions.providerActionId, attemptIds(prefix)),
+        sql`${chatActions.createdAt} > clock_timestamp() - ${GRACE_INTERVAL}::interval`,
+      )).limit(1);
+      if (spaced) return null;
       const [claim] = await tx.insert(chatActions).values({
         companyId: endpoint.companyId, endpointId: endpoint.id, kind: GITHUB_REVIEW_SWEEP_KIND,
         providerActionId: event.deliveryId, status: "processed", payload,
@@ -313,11 +338,11 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
       if (!admission?.allowed) continue;
       const decision = await decide(endpoint, event, now);
       if (!decision) continue;
-      event.deliveryId = `${decision.prefix}${decision.attempt}`;
+      event.deliveryId = `${decision.prefix}${decision.id}`;
       // The attempt's id is its claim: two ticks or two servers cannot both take it.
       let claim: Awaited<ReturnType<typeof claimAttempt>>;
       try {
-        claim = await claimAttempt(endpoint, event, { repositoryId, repository: event.repository,
+        claim = await claimAttempt(endpoint, event, decision.prefix, { repositoryId, repository: event.repository,
           pullNumber: event.pullNumber, headSha: event.headSha, attempt: decision.attempt, reason: decision.reason,
           sweptAt: now });
       } catch (error) {
@@ -339,6 +364,22 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     return { started, windowFull: false };
   }
 
+  /**
+   * A claim gets its result when its start returns. One whose server stopped in
+   * between has none; after the grace period it is closed as interrupted,
+   * started only when its start reached the review request.
+   */
+  async function closeInterruptedClaims() {
+    await db.update(chatActions).set({
+      result: sql`jsonb_build_object('started', exists (select 1 from chat_actions request
+        where request.endpoint_id = chat_actions.endpoint_id and request.kind = ${GITHUB_REVIEW_REQUEST_KIND}
+          and request.provider_action_id = 'github-review-request:' || chat_actions.provider_action_id),
+        'code', ${GITHUB_REVIEW_SWEEP_INTERRUPTED}::text)`,
+      updatedAt: new Date(),
+    }).where(and(eq(chatActions.kind, GITHUB_REVIEW_SWEEP_KIND), isNull(chatActions.result),
+      sql`${chatActions.createdAt} <= clock_timestamp() - ${GRACE_INTERVAL}::interval`));
+  }
+
   /** One period: every enabled repository of every GitHub endpoint whose review tools are on. */
   async function sweep(now: number, canRun: () => boolean) {
     const endpoints = await db.select({ endpoint: chatEndpoints, configuration: chatGitHubConfigurations.configuration })
@@ -347,6 +388,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
         eq(chatGitHubConfigurations.companyId, chatEndpoints.companyId),
       )).where(and(eq(chatEndpoints.provider, "github"), inArray(chatEndpoints.status, ["active", "verifying"]),
         isNotNull(chatEndpoints.botExternalId)));
+    if (endpoints.length) await closeInterruptedClaims();
     let started = 0;
     const failures: unknown[] = [];
     for (const { endpoint, configuration } of endpoints) {
