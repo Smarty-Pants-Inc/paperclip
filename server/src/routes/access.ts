@@ -116,6 +116,7 @@ import {
   invitePrimaryAgent,
   invitePrimaryAgentDisclosure,
   invitePrimaryAgentMessage,
+  withoutPrimaryAgentNaming,
 } from "../services/invite-primary-agent.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import {
@@ -1506,7 +1507,8 @@ async function loadCompanyInviteRecords(
 
   return {
     invites: visibleRows.map((invite) => ({
-      ...invite,
+      // Fork: which agent an invite names for its person, and who named it, are not given to the people who list invites.
+      ...withoutPrimaryAgentNaming(invite),
       companyName,
       humanRole: extractInviteHumanRole(invite),
       inviteMessage: extractInviteMessage(invite),
@@ -4406,7 +4408,7 @@ export function accessRoutes(
       await assertCompanyPermission(req, invite.companyId, "users:invite");
     }
     if (invite.acceptedAt) throw conflict("Invite already consumed");
-    if (invite.revokedAt) return res.json(invite);
+    if (invite.revokedAt) return res.json(withoutPrimaryAgentNaming(invite));
 
     const revoked = await db
       .update(invites)
@@ -4429,7 +4431,7 @@ export function accessRoutes(
       });
     }
 
-    res.json(revoked);
+    res.json(revoked ? withoutPrimaryAgentNaming(revoked) : revoked);
   });
 
   router.get("/companies/:companyId/invites", async (req, res) => {

@@ -357,6 +357,63 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect(await me(sue, c)).toMatchObject({ primaryAgentId: null });
   });
 
+  it("names its agent through no invite list, revoke answer, join request or other invite route, and a revoked or expired invite to no one", async () => {
+    const c = await company(["owner-o"]);
+    const owner = signedIn("owner-o", [c]);
+    const named = await hire(c, "Uma's assistant");
+    const names = (res: { body?: unknown }) => JSON.stringify(res.body ?? null).includes(named.id);
+    const lists = async () => [
+      await request(app(owner)).get(`/api/companies/${c}/invites`),
+      await request(app(admin(c))).get(`/api/companies/${c}/invites`),
+    ];
+    // Open: the company's invite list, for an owner who manages invites or an instance admin, carries neither field.
+    const open = await invite(admin(c), c, { primaryAgentId: named.id });
+    expect(open.status, shown(open)).toBe(201);
+    for (const listed of await lists()) {
+      expect(listed.status, shown(listed)).toBe(200);
+      expect(names(listed), "an invite list names no agent").toBe(false);
+      expect(listed.body.invites.find((row: { id: string }) => row.id === open.body.id)).not.toHaveProperty("primaryAgentNamedByUserId");
+    }
+    // The invite's other routes carry no agent either.
+    const signedOut = request(app({ type: "none", source: "none" } as Express.Request["actor"]));
+    for (const path of ["onboarding", "onboarding.txt", "logo"]) {
+      const other = await signedOut.get(`/api/invites/${open.body.token}/${path}`);
+      expect(JSON.stringify(other.body ?? null).includes(named.id) || (other.text ?? "").includes(named.id), `/${path} names no agent`).toBe(false);
+    }
+    // Revoked: the revoke answer, its repeat, the read and the accept name no agent; the read and the accept are 404.
+    const revoked = await request(app(owner)).post(`/api/invites/${open.body.id}/revoke`);
+    expect(revoked.status, shown(revoked)).toBe(200);
+    expect(names(revoked), "the revoke answer names no agent").toBe(false);
+    expect(names(await request(app(owner)).post(`/api/invites/${open.body.id}/revoke`)), "a repeated revoke names no agent").toBe(false);
+    // Expired: the same.
+    const later = await invite(admin(c), c, { primaryAgentId: named.id });
+    expect(later.status, shown(later)).toBe(201);
+    await db.update(invites).set({ expiresAt: new Date(Date.now() - 60_000) }).where(eq(invites.id, later.body.id));
+    for (const token of [open.body.token, later.body.token]) {
+      const read = await summary("owner-o", token);
+      expect(read.status, shown(read)).toBe(404);
+      expect(names(read), "a revoked or expired invite's read names no agent").toBe(false);
+      for (const reader of [signedOut, request(app(newcomer("owner-o")))]) {
+        expect(names(await reader.get(`/api/invites/${token}`)), "no reader is told").toBe(false);
+        const tried = await reader.post(`/api/invites/${token}/accept`).send({ requestType: "human" });
+        expect(tried.status, shown(tried)).toBe(404);
+        expect(names(tried), "a revoked or expired invite's accept names no agent").toBe(false);
+      }
+    }
+    // Used: the invite list and the join requests name no agent, though the person is bound to it.
+    const uma = await newPerson("uma");
+    const third = await invite(admin(c), c, { primaryAgentId: named.id });
+    expect(third.status, shown(third)).toBe(201);
+    const accepted = await accept(uma, third.body.token, named.id);
+    expect(accepted.status, shown(accepted)).toBe(202);
+    expect(await me(uma, c)).toMatchObject({ primaryAgentId: named.id, initialized: true });
+    for (const listed of await lists()) expect(names(listed), "a used invite in the list names no agent").toBe(false);
+    const joins = await request(app(admin(c))).get(`/api/companies/${c}/join-requests`);
+    expect(joins.status, shown(joins)).toBe(200);
+    expect(joins.body.length).toBeGreaterThan(0);
+    expect(names(joins), "the join requests name no agent").toBe(false);
+  });
+
   it("binds nothing when the named agent became another person's primary agent or was terminated after the invite", async () => {
     const c = await company(["owner-o"]);
     const [dee, eve] = [await newPerson("dee"), await newPerson("eve")];

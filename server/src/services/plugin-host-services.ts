@@ -1479,7 +1479,7 @@ export function buildHostServices(
   };
 
   const redactInvite = (invite: typeof invites.$inferSelect) => {
-    // Fork: which agent an invite names for its person, and who named it, stay with the people who manage invites.
+    // Fork: which agent an invite names for its person, and who named it, are not given to a plugin.
     const { tokenHash: _tokenHash, defaultsPayload, primaryAgentId: _primaryAgentId,
       primaryAgentNamedByUserId: _primaryAgentNamedByUserId, ...safeInvite } = invite;
     return {

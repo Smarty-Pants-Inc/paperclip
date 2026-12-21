@@ -56,6 +56,18 @@ export function invitePrimaryAgent(invite: {
 }
 
 /**
+ * An invite as the company's invite list and the revoke answer give it: without the agent it names for its person or who
+ * named it. Only the instance admin who names the agent is given it back (the create answer), and the invited person
+ * through the invite's own read.
+ */
+export function withoutPrimaryAgentNaming<T extends { primaryAgentId?: string | null; primaryAgentNamedByUserId?: string | null }>(
+  invite: T,
+): Omit<T, "primaryAgentId" | "primaryAgentNamedByUserId"> {
+  const { primaryAgentId: _primaryAgentId, primaryAgentNamedByUserId: _primaryAgentNamedByUserId, ...rest } = invite;
+  return rest;
+}
+
+/**
  * What the invited person is told before they accept: the agent that accepting makes their primary agent, by id and
  * name. Only the invite's token holder reads it (the invite summary and the accept refusal). Null when the invite names none.
  */
