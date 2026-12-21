@@ -797,6 +797,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     changed?: SQL },
     cursor: string | null, limit: number) {
     const at = now();
+    // Fork: send one target through the existing prepared point lookup.
+    // Keep the intersection when a caller supplies both filters.
+    if (scope.companyId && !scope.issueId && scope.issueIds?.length === 1 && scope.issueIds[0]
+      && !scope.createdAfter && !scope.changed && !cursor) {
+      scope = { ...scope, issueId: scope.issueIds[0], issueIds: undefined };
+    }
     // Fork: share the indexed live check without admitting taskId-only runs.
     const live = sql`select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
         and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') = ${issues.id}::text

@@ -206,9 +206,16 @@ const EMBEDDED_POSTGRES_START_MAX_ATTEMPTS = 5;
 export type EmbeddedPostgresTestDatabaseOptions = {
   maxConnections?: number;
   localOnly?: boolean;
+  /** Fork: preload plan counters on a private cluster, never on a shared test server. */
+  trackPlanning?: boolean;
 };
 
 function applyPostgresConfigOverrides(dataDir: string, options?: EmbeddedPostgresTestDatabaseOptions): void {
+  // Fork: enable planning counts only on this disposable cluster.
+  if (options?.trackPlanning) {
+    fs.appendFileSync(path.join(dataDir, "postgresql.conf"),
+      "\nshared_preload_libraries = 'pg_stat_statements'\npg_stat_statements.track_planning = on\n", "utf8");
+  }
   const maxConnections = options?.maxConnections;
   if (!maxConnections || !Number.isInteger(maxConnections) || maxConnections < 1) {
     return;
@@ -697,7 +704,8 @@ export async function startEmbeddedPostgresTestDatabase(
   tempDirPrefix: string,
   options?: EmbeddedPostgresTestDatabaseOptions,
 ): Promise<EmbeddedPostgresTestDatabase> {
-  const adminUrl = options?.localOnly ? undefined : testPostgresAdminUrl();
+  // Fork: preloading requires a private postmaster.
+  const adminUrl = options?.localOnly || options?.trackPlanning ? undefined : testPostgresAdminUrl();
   if (adminUrl) return startTestPostgresDatabase(adminUrl);
   const { port, dataDir, instance, mode } = await startEmbeddedPostgresClusterForSuite(tempDirPrefix, options);
   lastStartMode = mode;
