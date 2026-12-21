@@ -18,6 +18,7 @@ import {
   redactSensitiveValueOccurrences,
 } from "./redact-sensitive.js";
 import { recordResponsibleUserDenialOnActiveRun } from "../services/responsible-user-denial-run-outcomes.js";
+import { isNewPrivateRootRefusal } from "../services/new-private-root.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { isExpectedMcpConnectionFailure } from "../services/mcp-connection-failure.js";
 import { isExpectedOAuthProviderFailure } from "../services/tool-access/oauth/provider-failure-diagnostics.js";
@@ -229,6 +230,17 @@ export function errorHandler(
         ? (responseDetailsValue as Record<string, unknown>)
         : null;
     recordResponsibleUserDenialFromHttpError(req, details);
+    if (isNewPrivateRootRefusal(err)) {
+      // The tasks.privacy key's refusal, on whichever route answers it: the HTTP log keeps its status, route and code,
+      // never the request body, which may hold a title, a description, a name or a path.
+      (res as any).__errorContext = {
+        error: { name: "HttpError", message: "settings_operator_managed" },
+        method: req.method,
+        url: req.originalUrl,
+        reqBody: "[REDACTED]",
+        reqParams: req.params,
+      } satisfies ErrorContext;
+    }
     if (err.status >= 500) {
       const reportableError = sanitizeSecretSensitiveError(req, err);
       attachErrorContext(

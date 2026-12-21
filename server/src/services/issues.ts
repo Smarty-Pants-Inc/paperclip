@@ -371,6 +371,7 @@ import {
 } from "./activity-log.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
   listIssueReviewAttentionMap,
@@ -2193,6 +2194,25 @@ type IssueUserContextInput = {
 };
 type ProjectGoalReader = Pick<Db, "select">;
 type DbReader = Pick<Db, "select">;
+
+async function hasPrivateContainer(
+  db: DbReader, companyId: string, { projectId, channelId }: { projectId?: string | null; channelId?: string | null },
+  { lock = false }: { lock?: boolean } = {},
+): Promise<boolean> {
+  // `lock` keeps each row read until the transaction ends: a project publication (FOR UPDATE) then waits for it.
+  if (projectId) {
+    const query = db.select({ visibility: projects.visibility }).from(projects)
+      .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)));
+    const [project] = await (lock ? query.for("key share") : query);
+    if (project?.visibility === "private") return true;
+  }
+  if (!channelId) return false;
+  const query = db.select({ visibility: channels.visibility }).from(channels)
+    .where(and(eq(channels.id, channelId), eq(channels.companyId, companyId)));
+  const [channel] = await (lock ? query.for("key share") : query);
+  return channel?.visibility === "private";
+}
+
 /**
  * A new or moved parent edge must point at an issue in the same company. The
  * foreign key alone checks only existence, so a parent deleted or moved after
@@ -2252,6 +2272,8 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   assertCanCreateIssue?: (tx: DbTransaction) => Promise<void>;
   /** Route check for a new task only: runs in the transaction once the idempotency lookup finds no stored task, before any insert. */
   assertNewIssueAllowed?: () => Promise<void>;
+  /** Only materialize a missing named channel inside the task's transaction. */
+  materializeChannel?: (tx: DbTransaction) => Promise<string>;
   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
 };
 type IssueChildCreateInput = IssueCreateInput & {
@@ -2269,6 +2291,8 @@ type AcceptedPlanDecompositionInput = {
   actorRunId?: string | null;
   /** Route check for a new claim only: runs in the claim transaction once its lookup finds no claim, before any write. */
   assertNewClaimAllowed?: () => Promise<void>;
+  /** Set inside the one transaction that holds a whole plan with a child marked private (`tasks.privacy` set). */
+  inOneTransaction?: true;
 };
 type AcceptedPlanDocumentInteraction = {
   id: string;
@@ -11823,7 +11847,19 @@ export function issueService(db: Db) {
     decomposeAcceptedPlan: async (
       sourceIssueId: string,
       data: AcceptedPlanDecompositionInput,
-    ) => {
+    ): Promise<{
+      decomposition: ReturnType<typeof serializeAcceptedPlanDecomposition>;
+      childIssueIds: string[];
+      childIssues: Array<typeof issues.$inferSelect>;
+      newlyCreatedIssues: Array<typeof issues.$inferSelect>;
+    }> => {
+      // With tasks.privacy set, a child marked private passes only through privacy its claim checks. Each child
+      // otherwise commits on its own, so a container published between two children would refuse a later child after
+      // earlier ones had committed, unwoken, with the claim open. Such a plan commits whole or not at all.
+      if (!data.inOneTransaction && newPrivateRootsDisabled() && data.children.some(child => child.visibility === "private")) {
+        return db.transaction(tx => issueService(tx as unknown as Db)
+          .decomposeAcceptedPlan(sourceIssueId, { ...data, inOneTransaction: true }));
+      }
       const sourceIssue = await db
         .select({
           id: issues.id,
@@ -11843,9 +11879,14 @@ export function issueService(db: Db) {
         });
 
       const initialClaim = await db.transaction(async (tx) => {
-        await tx.execute(
-          sql`select ${issues.id} from ${issues} where ${issues.id} = ${sourceIssue.id} for update`,
-        );
+        // In one transaction, the company row comes first, as each child's create takes it, then the source task.
+        if (data.inOneTransaction) {
+          await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, sourceIssue.companyId)).for("no key update");
+        }
+        const [parent] = await tx.select({
+          visibility: issues.visibility, projectId: issues.projectId, channelId: issues.channelId,
+        }).from(issues).where(and(eq(issues.id, sourceIssue.id), eq(issues.companyId, sourceIssue.companyId))).for("update");
+        if (!parent) throw notFound("Source issue not found");
 
         const belongsToPlanDocument = await tx
           .select({ revisionId: documentRevisions.id })
@@ -11902,6 +11943,17 @@ export function issueService(db: Db) {
         if (!existing) {
           // An existing claim with the same request resumes or replays below without it, as a keyed replay does.
           await data.assertNewClaimAllowed?.();
+          // Check the whole set before reserving the revision, using createChild's project fallback and the
+          // requested parent even when placement flattens it. The plan runs in one transaction (above), and the
+          // containers read stay locked until it commits, so the privacy checked holds for every child.
+          if (newPrivateRootsDisabled() && data.children.some(child => child.visibility === "private") &&
+              parent.visibility !== "private" && !await hasPrivateContainer(tx, sourceIssue.companyId, parent, { lock: true })) {
+            for (const child of data.children) {
+              if (child.visibility === "private" && !await hasPrivateContainer(tx, sourceIssue.companyId, {
+                projectId: child.projectId ?? parent.projectId, channelId: child.channelId,
+              }, { lock: true })) assertNewPrivateRootAllowed("task");
+            }
+          }
           const [created] = await tx
             .insert(issuePlanDecompositions)
             .values({
@@ -12219,6 +12271,7 @@ export function issueService(db: Db) {
         assertCanReuseIssue,
         assertCanCreateIssue,
         assertNewIssueAllowed,
+        materializeChannel,
         onDeduplicated,
         parentDepthPolicy = "flatten",
         expectedParentId,
@@ -12775,13 +12828,7 @@ export function issueService(db: Db) {
           const [source] = await tx.select().from(issues)
             .where(and(eq(issues.id, privacyParentIssueId), eq(issues.companyId, companyId)));
           if (!source) privacyParentIssueId = null;
-          else if (
-            source.visibility === "private" ||
-            (source.projectId && await tx.select({ id: projects.id }).from(projects)
-              .where(and(eq(projects.id, source.projectId), eq(projects.visibility, "private"))).limit(1).then(rows => rows.length > 0)) ||
-            (source.channelId && await tx.select({ id: channels.id }).from(channels)
-              .where(and(eq(channels.id, source.channelId), eq(channels.companyId, companyId), eq(channels.visibility, "private"))).limit(1).then(rows => rows.length > 0))
-          ) {
+          else if (source.visibility === "private" || await hasPrivateContainer(tx, companyId, source)) {
             visibility = "private";
             privacyRootIssueId = source.privacyRootIssueId ?? source.id;
             inheritedPrivateSubtree = true;
@@ -12792,6 +12839,7 @@ export function issueService(db: Db) {
           privacyRootIssueId = issueData.id;
         }
 
+        let inPrivateProject = false;
         if (issueData.projectId) {
           const selectedProject = await tx
             .select({ visibility: projects.visibility })
@@ -12800,6 +12848,7 @@ export function issueService(db: Db) {
             .then((rows) => rows[0] ?? null);
           if (!selectedProject) throw notFound("Project not found");
           if (selectedProject.visibility === "private") {
+            inPrivateProject = true;
             visibility = "private";
             if (!privacyRootIssueId) {
               issueData.id ??= randomUUID();
@@ -12808,6 +12857,7 @@ export function issueService(db: Db) {
           }
         }
 
+        if (materializeChannel) issueData.channelId = await materializeChannel(tx);
         let inPrivateChannel = false;
         if (issueData.channelId) {
           const selectedChannel = await tx
@@ -12826,6 +12876,11 @@ export function issueService(db: Db) {
           }
         }
 
+        // A private root is private by its own mark; inherited privacy and the welcome chat pass.
+        if (issueData.visibility === "private" && !inheritedPrivateSubtree && !inPrivateProject && !inPrivateChannel &&
+          !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          assertNewPrivateRootAllowed("task");
+        }
         if (visibility === "private" && !issueData.projectId && !inheritedPrivateSubtree && !inPrivateChannel) {
           if (!responsibleUserId) {
             throw unprocessable("Private tasks require a responsible user");
@@ -13767,6 +13822,10 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // Plugin host updates do not pass through the HTTP route. Decide against the locked row.
+        if (issueData.visibility === "private" && receiptExisting.visibility !== "private") {
+          assertNewPrivateRootAllowed("task");
+        }
         // A descriptor-only PATCH may have validated while a release was
         // uncommitted. Its action belongs only on a still-blocked task.
         if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {
