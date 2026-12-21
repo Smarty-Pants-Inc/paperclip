@@ -1,5 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
-import { admittedProjectOf } from "./admitted-project.js";
+import { ADMITTED_PROJECT_ID_KEY, admittedProjectOf } from "./admitted-project.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { harnessCheckoutStatuses } from "./native-runtime/native-tool-call-limit.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
@@ -2978,6 +2978,21 @@ export function heartbeatService(
         : false;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
+      // A run that starts fresh is admitted under its task's project as this preparation reads it, so its checkout,
+      // environment, connection guidance and tool decisions all come from one project. A task moved while the run was
+      // queued is a move before admission and applies in full. A run resuming its saved input, or in restart recovery,
+      // keeps the project it was admitted under. Saved before setup: the tool gateway reads the stored context.
+      if (issueContext && !routerHasPersistedInput && !runOptions.nativeRestartRecovery
+        && admittedProjectOf(context) !== (taskProjectId ?? null)) {
+        const admitted = taskProjectId ?? null;
+        context[ADMITTED_PROJECT_ID_KEY] = admitted;
+        if (admitted) context.projectId = admitted;
+        else delete context.projectId;
+        await db.update(heartbeatRuns).set({
+          contextSnapshot: sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'projectId') || ${JSON.stringify(
+            admitted ? { [ADMITTED_PROJECT_ID_KEY]: admitted, projectId: admitted } : { [ADMITTED_PROJECT_ID_KEY]: null })}::jsonb`,
+        }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)));
+      }
       const taskEnvironmentId = parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null;
       const applyPlanWakeDecisionToContext = (
         decision: Awaited<ReturnType<typeof resolveAcceptedPlanWakeRoutingDecision>>,
@@ -3119,10 +3134,10 @@ export function heartbeatService(
             : executionProjectId === taskProjectId
               ? taskProjectContext
               : await loadProjectContext(executionProjectId);
-          // Workspace and placement follow the task's LIVE project (above). Project environment, secrets and gateways
-          // follow the project the run was ADMITTED under, which a move to another project must not change
-          // (admitted-project.ts). A run admitted under NO project (an explicit null key) has no project environment,
-          // whatever project the task has now; only a run that predates the key falls back to the project its task has.
+          // Project environment, secrets and gateways follow the project the run was ADMITTED under (admitted-project.ts).
+          // A fresh start was just admitted under the task's project, so they match the workspace; only a resumed run can
+          // differ. A run admitted under NO project (an explicit null key) has no project environment, whatever project
+          // the task has now; only a run that predates the key falls back to the project its task has.
           const admittedProject = admittedProjectOf(context);
           const admittedProjectContext = admittedProject === undefined ? taskProjectContext
             : admittedProject === null ? null
@@ -3152,11 +3167,6 @@ export function heartbeatService(
                 },
                 project: taskProjectContext
                   ? { companyId: agent.companyId, executionWorkspacePolicy: taskProjectContext.executionWorkspacePolicy }
-                  : null,
-                // The trust boundary is authority: every project the run has belonged to applies, each on its own. A task
-                // moved from a restricted project to an unrestricted one (or to one with no workspace) keeps the admitted boundary.
-                admittedProject: admittedProjectContext && admittedProjectContext.id !== taskProjectContext?.id
-                  ? { companyId: agent.companyId, executionWorkspacePolicy: admittedProjectContext.executionWorkspacePolicy }
                   : null,
                 workspaceSourceProject:
                   workspaceProjectContext && workspaceProjectContext.id !== taskProjectContext?.id

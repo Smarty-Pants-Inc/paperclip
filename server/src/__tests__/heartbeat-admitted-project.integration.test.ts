@@ -135,7 +135,7 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(seen.get(run!.id)?.config).toMatchObject({ env: { ADMITTED_ONLY: "admitted", SHARED_VALUE: "admitted" } });
   });
 
-  it("keeps the admitted project's environment, snapshot and tool decisions after the task moved before preparation", async () => {
+  it("admits a run whose task moved before it started under the moved-to project: checkout, environment, snapshot and tool decisions", async () => {
     const f = await seed();
     await grantLegacyPluginTools(db, f.companyId, "fixture");
     await db.insert(toolPolicies).values([
@@ -145,14 +145,14 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     ]);
     const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: fixtureDispatcher() });
     let moved = false;
-    // Move the task only once its run is admitted (its snapshot already holds the admission project): that is preparation.
+    // Move the task once its run row exists and before preparation reads the task: the run is queued, not yet started.
     beforePreparation.set(f.issueId, async runId => {
       // Once the run row exists (it is admitted), whether or not its context has an admission key.
       if (moved || !runId || (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).length === 0) return;
       moved = true; await f.moveTask();
     });
     let decision: unknown, snapshotDuringRun: Record<string, unknown> = {};
-    // Only the admitted run: the task's follow-up run is admitted after the move, under the moved-to project.
+    // Only the first run: the task's follow-up run is a new admission of its own.
     during.set(f.agentId, async input => {
       if (decision !== undefined) return;
       snapshotDuringRun = await snapshotOf(input.runId);
@@ -166,16 +166,50 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     await heartbeat.drainActiveRunExecutions();
     beforePreparation.delete(f.issueId); during.delete(f.agentId);
 
-    expect(moved, "the task moved at preparation").toBe(true);
-    // Workspace and placement follow the live project; the admission project is kept beside it.
-    expect(snapshotDuringRun).toMatchObject({ projectId: f.p2, admittedProjectId: f.p1 });
-    expect(await snapshotOf(run!.id)).toMatchObject({ projectId: f.p2, admittedProjectId: f.p1 });
-    // Environment and secrets follow the admitted project.
+    expect(moved, "the task moved before the run started").toBe(true);
+    // The run starts under the task's project as preparation reads it: one project for all of it, stored before setup.
+    expect(snapshotDuringRun).toMatchObject({ projectId: f.p2, admittedProjectId: f.p2 });
+    expect(await snapshotOf(run!.id)).toMatchObject({ projectId: f.p2, admittedProjectId: f.p2 });
+    // No environment binding of the project the task left reaches the run.
+    const env = (seen.get(run!.id)?.config as { env?: Record<string, unknown> } | undefined)?.env ?? {};
+    expect(env).toMatchObject({ MOVED_TO_ONLY: "moved-to", SHARED_VALUE: "moved-to" });
+    expect(env).not.toHaveProperty("ADMITTED_ONLY");
+    // The run's tool decisions are the moved-to project's: the block of the project the task left is not its.
+    expect(decision).toMatchObject({ pluginId: "fixture-plugin", toolName: "read_status" });
+  }, 60_000);
+
+  it("keeps a live run on the project it was admitted under when its task moves, and applies the moved-to project's blocks", async () => {
+    const f = await seed();
+    await grantLegacyPluginTools(db, f.companyId, "fixture");
+    await db.insert(toolPolicies).values([
+      { companyId: f.companyId, name: "Allow read fixture", policyType: "allow", selectors: { toolName: "fixture:read_status" } },
+      { companyId: f.companyId, name: "Blocked in the moved-to project", policyType: "block", priority: 0,
+        selectors: { toolName: "fixture:read_status", projectIds: [f.p2] } },
+    ]);
+    const gateway = createTestToolGatewayService(db, { pluginToolDispatcher: fixtureDispatcher() });
+    const call = (runId: string) => gateway.executePluginTool({ actor: { type: "agent", companyId: f.companyId, agentId: f.agentId, runId },
+      tool: "fixture:read_status", parameters: {},
+      runContext: { companyId: f.companyId, agentId: f.agentId, runId, projectId: "" } }).catch((error: unknown) => error);
+    let before: unknown, after: unknown, snapshotAfterMove: Record<string, unknown> = {};
+    during.set(f.agentId, async input => {
+      if (before !== undefined) return;
+      before = await call(input.runId);
+      await f.moveTask();
+      snapshotAfterMove = await snapshotOf(input.runId);
+      after = await call(input.runId);
+    });
+    const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+    expect(run).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    during.delete(f.agentId);
+    // The run was prepared, and keeps working, on the project it was admitted under.
+    expect(snapshotAfterMove).toMatchObject({ projectId: f.p1, admittedProjectId: f.p1 });
     const env = (seen.get(run!.id)?.config as { env?: Record<string, unknown> } | undefined)?.env ?? {};
     expect(env).toMatchObject({ ADMITTED_ONLY: "admitted", SHARED_VALUE: "admitted" });
-    expect(env).not.toHaveProperty("MOVED_TO_ONLY");
-    // The tool gateway decides on the persisted snapshot: the admitted project's block still holds.
-    expect(decision).toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    expect(before).toMatchObject({ pluginId: "fixture-plugin", toolName: "read_status" });
+    // After the move the run is not refused for its context; the moved-to project's block applies as well.
+    expect(after).toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
   }, 60_000);
 
   it("is not changed by a later wake that coalesces into the running run after the task moved", async () => {
@@ -271,17 +305,7 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(await snapshotOf(run!.id)).toMatchObject({ admittedProjectId: f.p2, projectId: f.p2 });
   }, 60_000);
 
-  it("keeps the admitted project's trust boundary when the task moves to a project with no restriction", async () => {
-    const f = await seed();
-    const boundary = { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, allowedAgentIds: [f.agentId], allowedToolClasses: ["read"] };
-    await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET, trustBoundary: boundary } } })
-      .where(eq(projects.id, f.p1));
-    const run = await runMovedAtPreparation(f);
-    // Retained for the run (authorization and operation-time GitHub credential resolution read it), not the moved-to project's none.
-    expect(await snapshotOf(run.id)).toMatchObject({ executionPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } });
-  }, 60_000);
-
-  it("tightens the trust boundary to the project the task moved INTO, even when that project has no workspace to supply it", async () => {
+  it("takes the trust boundary of the project its task moved into before it started, even when that project has no workspace to supply it", async () => {
     const f = await seed();
     const boundary = { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, allowedAgentIds: [f.agentId], allowedToolClasses: ["read"] };
     // The admitted project is unrestricted; the moved-to project is low-trust and has no workspace of its own.
@@ -291,12 +315,12 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(await snapshotOf(run.id)).toMatchObject({ executionPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } });
   }, 60_000);
 
-  it("refuses the run when the project the task moved INTO is low-trust with no boundary scope, though the admitted project names one", async () => {
+  it("refuses the run when the project its task moved into before it started is low-trust with no boundary scope", async () => {
     const f = await seed();
     const boundary = { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, allowedAgentIds: [f.agentId], allowedToolClasses: ["read"] };
     await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET, trustBoundary: boundary } } })
       .where(eq(projects.id, f.p1));
-    // Low trust with no boundary is an empty scope on its own side: the admitted project's scope must not stand in for it.
+    // The run is admitted under the moved-to project alone: the scope of the project the task left does not stand in.
     await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET } } })
       .where(eq(projects.id, f.p2));
     const run = await runMovedAtPreparation(f);
@@ -336,45 +360,7 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect((retry!.contextSnapshot as Record<string, unknown>).projectId ?? null).toBeNull();
   }, 60_000);
 
-  describe("two low-trust boundaries on one task are intersected on what each EFFECTIVELY allows", () => {
-    const lowTrust = (f: Awaited<ReturnType<typeof seed>>, lists: Record<string, string[]>) => ({ authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET,
-      trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId, ...("issueIds" in lists ? {} : { issueIds: [f.issueId] }), ...lists } } });
-    async function retainedBoundary(f: Awaited<ReturnType<typeof seed>>) {
-      const run = await runMovedAtPreparation(f);
-      const policy = (await snapshotOf(run.id)).executionPolicy as { authorizationPolicy?: { trustBoundary?: Record<string, unknown> } } | undefined;
-      return policy?.authorizationPolicy?.trustBoundary ?? {};
-    }
-
-    it("an issue and an agent only the admitted project names are not added to the run's reach after the move", async () => {
-      const f = await seed();
-      const other = randomUUID(), outsider = randomUUID();
-      const rootOnly = { authorizationPolicy: { trustPreset: LOW_TRUST_REVIEW_PRESET,
-        trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: f.issueId } } };
-      // The agent and the project the task moved INTO both name only this task's tree; the admitted project names more.
-      await db.update(agents).set({ permissions: rootOnly }).where(eq(agents.id, f.agentId));
-      await db.update(projects).set({ executionWorkspacePolicy: lowTrust(f, { issueIds: [f.issueId, other], allowedAgentIds: [outsider] }) }).where(eq(projects.id, f.p1));
-      await db.update(projects).set({ executionWorkspacePolicy: rootOnly }).where(eq(projects.id, f.p2));
-      const boundary = await retainedBoundary(f);
-      expect(boundary.issueIds ?? []).not.toContain(other);
-      expect(boundary.allowedAgentIds ?? []).not.toContain(outsider);
-    });
-
-    it("a secret binding only the admitted project names is refused when the project the task moved INTO names none", async () => {
-      const f = await seed();
-      await db.update(projects).set({ executionWorkspacePolicy: lowTrust(f, { allowedSecretBindingIds: [randomUUID()], allowedToolClasses: [] }) }).where(eq(projects.id, f.p1));
-      await db.update(projects).set({ executionWorkspacePolicy: lowTrust(f, {}) }).where(eq(projects.id, f.p2));
-      expect(await retainedBoundary(f)).toMatchObject({ allowedSecretBindingIds: [] });
-    });
-
-    it("a tool class the moved-to project names is refused when the admitted project omits its list", async () => {
-      const f = await seed();
-      await db.update(projects).set({ executionWorkspacePolicy: lowTrust(f, { allowedSecretBindingIds: [] }) }).where(eq(projects.id, f.p1));
-      await db.update(projects).set({ executionWorkspacePolicy: lowTrust(f, { allowedToolClasses: ["runner.human_input"], allowedSecretBindingIds: [] }) }).where(eq(projects.id, f.p2));
-      expect(await retainedBoundary(f)).toMatchObject({ allowedToolClasses: [] });
-    });
-  });
-
-  it("selects, and mints, the managed MCP gateway of the admitted project after the task moved", async () => {
+  it("selects, and mints, the managed MCP gateway of the project the run is admitted under: the moved-to one when the task moved before it started", async () => {
     const f = await seed();
     const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, applicationKey: `managed-${randomUUID().slice(0, 8)}`,
       name: "Managed gateway app", type: "mcp_http", status: "active" }).returning();
@@ -390,7 +376,7 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
       targetType: "agent" as const, targetId: f.agentId })));
     let managed: { gateways?: Array<{ id: string }> } | undefined;
     await runMovedAtPreparation(f, async input => { managed = (input.context as { paperclipManagedMcp?: typeof managed }).paperclipManagedMcp; });
-    expect(managed?.gateways?.map(gateway => gateway.id)).toEqual([admittedGateway!.id]);
-    expect(managed?.gateways?.some(gateway => gateway.id === movedToGateway!.id)).toBe(false);
+    expect(managed?.gateways?.map(gateway => gateway.id)).toEqual([movedToGateway!.id]);
+    expect(managed?.gateways?.some(gateway => gateway.id === admittedGateway!.id)).toBe(false);
   }, 60_000);
 });
