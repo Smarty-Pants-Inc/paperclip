@@ -26,10 +26,13 @@ import { canSwitchPiSessionModel, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXC
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
+import { isExecutionForcedToKubernetes } from "../execution-allowlist.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON } from "./session-continuity.js";
+// Fork: a Pi session is kept when its environment moves only because the instance default changed or an execution mode forced Kubernetes (carried categories gain 'environment'); no fingerprint changes.
 
 /** Session categories whose change alone keeps a saved Pi conversation. */
 const PI_SESSION_CARRIED_CATEGORIES = ["instructions"] as const;
+const PI_SESSION_ENVIRONMENT_MOVE_CARRIED_CATEGORIES = ["instructions", "environment"] as const;
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -355,7 +358,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // instructions from the run's own launch, so an instructions edit reaches the
     // saved conversation at its next turn. The native layer resumes it cold: a warm
     // process holding the old text is never reattached (its config digest differs).
-    compatibleChangedCategories: piSession ? PI_SESSION_CARRIED_CATEGORIES : undefined,
+    // A Pi conversation lives on the controller and re-attaches to a freshly selected environment. The
+    // environment category is carried only when the move comes from the inherited instance default or an
+    // executionMode-forced selection; a non-Pi run or an explicit environment change still starts over.
+    compatibleChangedCategories: piSession
+      ? (environmentResolution.source === "instance" || isExecutionForcedToKubernetes(executionPolicy)
+          ? PI_SESSION_ENVIRONMENT_MOVE_CARRIED_CATEGORIES
+          : PI_SESSION_CARRIED_CATEGORIES)
+      : undefined,
     // Every compatible candidate (a skill replay, an earlier hashing, an imported managed bundle, any combination) is also
     // compared with the saved session's categories: one that differs in the allowed category alone keeps it.
     candidateConfigMetadata: compatibleConfigMetadata,
