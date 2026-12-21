@@ -229,33 +229,34 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
 /** A pre-upgrade keep may belong to a saved message, not the delivery worker.
  * Under the task lock, pin its original writer or keep the message waiting and
  * tell the person why. Never manufacture a receiver-only pin. */
-export async function savedInputKeepRefused(tx: Db, task: Pick<typeof issues.$inferSelect,
+export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues.$inferSelect,
   "id" | "companyId" | "status" | "assigneeAgentId" | "conversationUserId" | "executionRunId" | "checkoutRunId">,
-  agentId: string, payload: Record<string, unknown> | null, path: "release" | "admission", newerOwnerCommentId?: string) {
+  agentId: string, payload: Record<string, unknown> | null, path: "release" | "admission", newerOwnerCommentId?: string):
+  Promise<"proceed" | "wait" | "fresh"> {
   const context = object(payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
-  if (context.forceFreshSession === true || !context[SAVED_INPUT_CONTINUATION_KEY]) return false;
+  if (context.forceFreshSession === true || !context[SAVED_INPUT_CONTINUATION_KEY]) return "proceed";
   const { companyId, id: issueId } = task;
   const decision = await savedInputContinuationDecision(tx, { companyId, issueId, context });
-  if (!decision || !freshContinuationKeepsSession(decision.evidence)) return false;
-  if (task.assigneeAgentId !== agentId || decision.returnOwnerAgentId !== agentId || !isUuidLike(decision.sourceRunId)) return true;
+  if (!decision || !freshContinuationKeepsSession(decision.evidence)) return "proceed";
+  if (task.assigneeAgentId !== agentId || decision.returnOwnerAgentId !== agentId || !isUuidLike(decision.sourceRunId)) return "wait";
   if (decision.evidence.continuationDelivery !== "not_requested") {
     // Only a new message from the same chat owner after the hand-back
     // can continue the waiting messages. A sweep or a race cannot.
     if (decision.evidence.continuationDelivery !== "exhausted" || decision.evidence.continuationInvalidatedReason !== "saved_session_unverified"
-        || !task.conversationUserId || !newerOwnerCommentId || !isUuidLike(newerOwnerCommentId)) return true;
+        || !task.conversationUserId || !newerOwnerCommentId || !isUuidLike(newerOwnerCommentId)) return "wait";
     const [sent] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
       eq(issueComments.id, newerOwnerCommentId), eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
       eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, task.conversationUserId), isNull(issueComments.deletedAt),
       gt(issueComments.createdAt, decision.updatedAt)));
-    return !sent;
+    return sent ? "fresh" : "wait";
   }
   const fresh = object(decision.evidence.freshContinuation);
   const pinned = Object.hasOwn(fresh, "preTurnWriter");
   // Release copies the recorded restriction directly onto its receiver. A
   // resolved wait instead goes through wakeup(), which reads the writer anew.
-  if (pinned && path === "release") return false;
+  if (pinned && path === "release") return "proceed";
   const source = { companyId, agentId, issueId, runId: decision.sourceRunId };
-  if (pinned && samePreTurnWriter(fresh.preTurnWriter, await preTurnRetrySession(tx, source, true))) return false;
+  if (pinned && samePreTurnWriter(fresh.preTurnWriter, await preTurnRetrySession(tx, source, true))) return "proceed";
   const writer = pinned ? null : await legacyPreTurnWriter(tx, source);
   const current = and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, decision.id),
     eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
@@ -265,11 +266,11 @@ export async function savedInputKeepRefused(tx: Db, task: Pick<typeof issues.$in
     const [bound] = await tx.update(issueRecoveryActions).set({ updatedAt: new Date(),
       evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{freshContinuation,preTurnWriter}', ${JSON.stringify(writer)}::jsonb)`,
     }).where(current).returning({ id: issueRecoveryActions.id });
-    return !bound;
+    return bound ? "proceed" : "wait";
   }
   if (!["todo", "in_progress", "blocked"].includes(task.status) ||
       (task.executionRunId && task.executionRunId !== decision.sourceRunId) ||
-      (task.checkoutRunId && task.checkoutRunId !== decision.sourceRunId)) return true;
+      (task.checkoutRunId && task.checkoutRunId !== decision.sourceRunId)) return "wait";
   const note = "Your message is saved, but the conversation could not be verified after the update. Send a new message to continue.";
   const [stopped] = await tx.update(issueRecoveryActions).set({ updatedAt: new Date(), outcome: "blocked", nextAction: note,
     resolutionNote: note, evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"exhausted","continuationInvalidatedReason":"saved_session_unverified"}'::jsonb`,
@@ -285,7 +286,7 @@ export async function savedInputKeepRefused(tx: Db, task: Pick<typeof issues.$in
     await svc.addComment(issueId, note, {}, { authorType: "system",
       presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
   }
-  return true;
+  return "wait";
 }
 
 export async function bindSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; wakeId: string;

@@ -24,7 +24,7 @@ import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwns
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
-import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputKeepRefused } from "../fresh-continuation-fallback.js";
+import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision } from "../fresh-continuation-fallback.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
@@ -5167,6 +5167,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let modelCorrection: PiChatModelRetrySelection | undefined;
           let restartCommentIds: string[] = [];
           let savedPerson: SavedDecision | null = null;
+          let afterSessionHandback = false;
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -5277,10 +5278,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             // The oldest-first chat callback can deliver the same receipt as
             // the resolved-hold sweep, without a queuedCommentRequestId.
-            if (lockedIssue && pending.requestedByActorType === "user" && wakeCommentId &&
-                await savedInputKeepRefused(tx as unknown as Db, lockedIssue, agentId, pending.payload, "admission",
-                  pending.requestedByActorId === lockedIssue.conversationUserId ? admission?.newerOwnerCommentId : undefined))
-              return { kind: "deferred" as const };
+            if (lockedIssue && pending.requestedByActorType === "user" && wakeCommentId) {
+              const session = await savedInputSessionDecision(tx as unknown as Db, lockedIssue, agentId, pending.payload, "admission",
+                pending.requestedByActorId === lockedIssue.conversationUserId ? admission?.newerOwnerCommentId : undefined);
+              if (session === "wait") return { kind: "deferred" as const };
+              afterSessionHandback = session === "fresh";
+            }
             if (savedPerson) {
               payload = { ...pending.payload };
               delete payload.executionWait;
@@ -7143,7 +7146,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // withdraw an implicit reset; /new and external chat isolation still win.
           const failedSource = explicitContinuation?.previousRunId ?? reconciledSourceRunId ?? continuationToDeliver?.sourceRunId
             ?? personRetryQuestionSource?.sourceRunId;
-          if (failedSource && !keptCrash && !failedChatRetry && !durableRequest && agent.adapterType === "paperclip_runner"
+          // The owner's new message authorizes a new thread, not a pointer
+          // that replaced the one the waiting comment could no longer verify.
+          if (afterSessionHandback) enrichedContextSnapshot.forceFreshSession = true;
+          else if (failedSource && !keptCrash && !failedChatRetry && !durableRequest && agent.adapterType === "paperclip_runner"
             && opts.contextSnapshot?.forceFreshSession !== true && enrichedContextSnapshot.previousRunId === failedSource) {
             const saved = await preTurnRetrySession(tx, { companyId: issue.companyId, issueId: issue.id, agentId, runId: failedSource }, true);
             if (saved) {
