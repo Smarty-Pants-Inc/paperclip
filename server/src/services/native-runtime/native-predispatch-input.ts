@@ -121,7 +121,8 @@ export function pendingParkedInputCondition(
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
     sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb`,
-    sql`${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')`,
+    sql`(${agentWakeupRequests.idempotencyKey} = 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId')
+      or starts_with(${agentWakeupRequests.idempotencyKey}, 'continuous-unanswered:' || (${agentWakeupRequests.payload}->>'preDispatchSourceRunId') || ':'))`,
     issue.conversationAgentId ? sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,conversationSessionGeneration}' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
     sql`exists (select 1 from ${heartbeatRuns} source_run
       where source_run.id::text = ${agentWakeupRequests.payload}->>'preDispatchSourceRunId'
@@ -143,8 +144,18 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
       issue.conversationAgentId && (issue.conversationAgentId !== run.agentId ||
         context.conversationSessionGeneration != null && context.conversationSessionGeneration !== issue.conversationSessionGeneration)) return null;
   await settlePassiveInput(tx, issue, { ...run, contextSnapshot: context });
-  const parked = [...new Set((await pendingParkedReceipts(tx, issue, run)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
+  const pendingParked = await pendingParkedReceipts(tx, issue, run);
+  const parked = [...new Set(pendingParked.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))]
     .filter(isUuidLike);
+  const sourceRunIds = [...new Set(pendingParked.flatMap(wake => {
+    const id = parseObject(wake.payload).preDispatchSourceRunId;
+    return typeof id === "string" && isUuidLike(id) ? [id] : [];
+  }))];
+  const refusedSource = sourceRunIds.length
+    ? (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, run.companyId), inArray(heartbeatRuns.id, sourceRunIds),
+        sql`${heartbeatRuns.resultJson} ? 'providerInputRefusal'`)).limit(1)).length > 0
+    : false;
   const copiedTake = parseObject(context.parkedInputTaken);
   const recorded = (key: string) => Array.isArray(copiedTake[key])
     ? (copiedTake[key] as unknown[]).filter((id): id is string => typeof id === "string") : [];
@@ -160,7 +171,10 @@ export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "select
   if (!parked.length) return copiedAdditions ? ownInputOnly() : null;
   const taken = (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, parked),
-    eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
+    refusedSource
+      ? and(sql`nullif(trim(${issueComments.authorUserId}), '') is not null`, directHumanCommentCondition())
+      : eq(issueComments.authorUserId, person),
+    eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
     isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
     sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
   )).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).map(row => row.id);
@@ -394,13 +408,18 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // Re-read authors/generation/boundary and chronology, never arbitrary IDs
     // copied into a run context. Stop-returned inputs were removed above.
     const person = issue.conversationUserId ?? row.run.responsibleUserId;
+    // A refused message keeps its queue entry even when another author's later
+    // message owns the failed opening: every author's input stays discardable.
+    const refusedInput = result.providerInputRefusal != null;
+    const allAuthors = stopper || refusedInput;
     if (!ids.length || (!person && !stopper)) return;
     const comments = await tx.select({ id: issueComments.id, author: issueComments.authorUserId,
       created: sql<string>`${issueComments.createdAt}::text` }).from(issueComments).where(and(
       eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
-      stopper ? and(sql`nullif(trim(${issueComments.authorUserId}), '') is not null`, directHumanCommentCondition(), isNull(issueComments.sourceTrust),
-        issue.conversationUserId ? eq(issueComments.authorUserId, issue.conversationUserId) : undefined,
-        await unansweredAtStop(tx as unknown as Db, row.run, issue.id)) : eq(issueComments.authorUserId, person!),
+      allAuthors ? and(sql`nullif(trim(${issueComments.authorUserId}), '') is not null`, directHumanCommentCondition(),
+        stopper ? isNull(issueComments.sourceTrust) : undefined,
+        stopper && issue.conversationUserId ? eq(issueComments.authorUserId, issue.conversationUserId) : undefined,
+        stopper ? await unansweredAtStop(tx as unknown as Db, row.run, issue.id) : undefined) : eq(issueComments.authorUserId, person!),
       eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
       isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
       sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),

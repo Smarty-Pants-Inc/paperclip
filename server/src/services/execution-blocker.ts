@@ -1,5 +1,6 @@
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { refusedWakeField } from "./provider-input-redaction.js";
+import { refusedWakeNextAction } from "./recovery/stranded-notice.js";
 import { clearedCommentRefusals } from "./refused-comment-retry.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
@@ -589,6 +590,9 @@ function projectExecutionBlocker(input: {
     ? { ...recoveryState, message: withoutRetryAdvice(recoveryState.message) } : recoveryState;
   let nextAction = action.status === "active" && action.cause === EXECUTION_FINALIZATION_DEADLINE_EXCEEDED
     ? EXECUTION_FINALIZATION_DEADLINE_MESSAGE : action.nextAction;
+  // The live refusal names the surviving refused entry, not a stale instruction
+  // from the message that was already discarded.
+  if (run && refusedWakeField(run) && !retryOffered) nextAction = refusedWakeNextAction(run) ?? nextAction;
   if (retryOffered && !eligibleContinuation) nextAction += ` ${EXECUTION_BLOCKER_PERSON_RETRY_ACTION}`;
   if (chatBinding && !restoreHold) {
     if (chatBinding.state === "endpoint_removed" || !chatBinding.endpointStatus || chatBinding.endpointStatus === "archived") {
