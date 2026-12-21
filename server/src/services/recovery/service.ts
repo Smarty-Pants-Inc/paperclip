@@ -4743,9 +4743,21 @@ export function recoveryService(
   }
 
   function parkedSetupInput(issue: RecoveryIssue, run: LatestIssueRun) {
-    if (issue.status !== "in_progress" || issue.conversationAgentId || issue.originKind === "chat_channel"
+    if (!["todo", "in_progress"].includes(issue.status) || issue.conversationAgentId || issue.originKind === "chat_channel"
       || run?.status !== "failed" || run.errorCode !== "setup_failed" || run.agentId !== issue.assigneeAgentId) return undefined;
     return pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId: run.agentId });
+  }
+
+  // A failed opening can leave a task in todo. Do not send an expired or
+  // refused attempt through the lost-assignment scheduler instead of handoff.
+  async function todoSetupHandoffDue(companyId: string, run: LatestIssueRun) {
+    if (!run) return false;
+    if (isProviderInputSetupRefusal(run)) return true;
+    if (!run.finishedAt || Date.now() - run.finishedAt.getTime() <= STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS) return false;
+    // Only old todo attempts need this proof, omitted by the sweep projection.
+    const [source] = await db.select({ errorCode: heartbeatRuns.errorCode, resultJson: heartbeatRuns.resultJson })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+    return !!source && isSetupFailureBeforeProviderWork(source);
   }
 
   // Dedicated preparation retries keep their own exhaustion policy. A channel
@@ -5819,6 +5831,8 @@ export function recoveryService(
         result.issueIds.push(issue.id);
         continue;
       }
+      const setupInput = parkedSetupInput(issue, latestRun);
+      const handOffAssignment = issue.status === "todo" && !!setupInput && await todoSetupHandoffDue(issue.companyId, latestRun);
       if (
         await hasActiveExecutionPath(
           issue.companyId,
@@ -5827,7 +5841,8 @@ export function recoveryService(
           // Assigned work takes parked input after its grace period, except
           // for reviews and monitored tasks that its scan does not visit.
           stranded.owed && (issue.monitorNextCheckAt || issue.status === "in_review")
-            ? pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId }) : parkedSetupInput(issue, latestRun),
+            ? pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId })
+            : issue.status === "in_progress" || handOffAssignment ? setupInput : undefined,
         )
       ) {
         result.skipped += 1;
@@ -6556,8 +6571,8 @@ export function recoveryService(
           continue;
         }
 
-        if (didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
-          if (assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
+        if (handOffAssignment || didAutomaticRecoveryFail(latestRun, "assignment_recovery")) {
+          if (!handOffAssignment && assignedWorkSweepOwnsFailedRun(issue, latestRun, agentId)) {
             result.skipped += 1;
             continue;
           }
@@ -6565,6 +6580,7 @@ export function recoveryService(
             issue,
             previousStatus: "todo",
             latestRun,
+            checkSetupContinuation: handOffAssignment,
             notice: buildNoRunningExecutionNoticeSeed({
               status: "todo",
               workspaceProviderFailure: readWorkspaceProviderFailure(latestRun?.resultJson),
