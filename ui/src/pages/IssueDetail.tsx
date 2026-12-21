@@ -16,6 +16,7 @@ import { agentChatOwnerId, useAgentChatViewer, type AgentChatViewer } from "@/ho
 import { ownerLabel, useReadOnlyPrimaryConversation } from "@/components/SidebarPrimaryAgents";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
+import { useUnverifiedSession } from "@/hooks/useUnverifiedSession";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
 import type { ExecutionBlocker, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useCompanyLiveEvent, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
@@ -8920,6 +8921,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       ) ?? null
     );
   }, [activePauseHold, issue]);
+  const sessionUnverified = useUnverifiedSession(queryClient);
+
+  // Saved task data, titles and editors stay behind the loading shell until
+  // the restored session is verified by the live identity read.
+  if (sessionUnverified)
+    return <IssueDetailLoadingState headerSeed={null} />;
 
   // The loaded task stays on screen while a refetch fails (the connection
   // banner explains the outage); the skeleton covers an outage before the
