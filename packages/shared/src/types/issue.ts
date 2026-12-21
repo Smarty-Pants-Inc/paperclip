@@ -202,7 +202,7 @@ export interface IssuePiSelectionRow {
   available: boolean;
   unavailableReason: string | null;
   notice?: string | null;
-  carries?: boolean;
+  carries: boolean;
   contextWindow?: number;
   compactAbove?: number;
   input?: readonly string[];

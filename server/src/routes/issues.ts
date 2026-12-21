@@ -42,7 +42,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, hasPiTaskModelChoice, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
-import { evaluatePiSelection, listPiSelectionRows, validatePiTaskSelection } from "../services/pi-selection-eligibility.js";
+import { evaluatePiSelection, validatePiTaskSelection } from "../services/pi-selection-eligibility.js";
 import { piSelectionEnvironment } from "../services/pi-selection-environment.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
@@ -347,7 +347,7 @@ import {
 } from "../services/runner-goals.js";
 import { ContextCompactionError, contextCompactionService } from "../services/context-compaction.js";
 import { issueContextUsage } from "../services/issue-context-usage.js";
-import { presentPiSelectionRows } from "../services/issue-pi-selection.js";
+import { listIssuePiSelections } from "../services/issue-pi-selection.js";
 import { queueLiveRunnerPrpCommand } from "../realtime/runner-prp-ws.js";
 import { questionResponseDeliveryService } from "../services/question-response-delivery.js";
 import { emitAgentTaskRunById, telemetryAdapterType } from "../services/agent-task-run-telemetry.js";
@@ -10830,11 +10830,9 @@ export function issueRoutes(
     if (!agent || agent.companyId !== issue.companyId) throw notFound("Agent not found");
     if (!isNativePiAgent(agent)) throw unprocessable("This agent does not use Pi.");
     const environmentId = await managedPiSelectionEnvironment(issue, agent);
-    const rows = await listPiSelectionRows(db, { companyId: issue.companyId, agent, responsibleUserId,
+    const rows = await listIssuePiSelections(db, { companyId: issue.companyId, agent, responsibleUserId,
       issueId: issue.id, environmentId });
-    const usage = rows.some(row => row.contextWindow != null && row.compactAbove != null)
-      ? await issueContextUsage(db, issue.companyId, issue) : null;
-    res.set("Cache-Control", "no-store").json(presentPiSelectionRows(rows, usage?.usedTokens ?? null));
+    res.set("Cache-Control", "no-store").json(rows);
   });
 
   router.post("/issues/:id/context/compact", async (req, res) => {

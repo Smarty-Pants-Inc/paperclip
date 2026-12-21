@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { agents, connectionGrantMembers, connectionGrants, environments, heartbeatRunEvents, heartbeatRuns, instanceSettings, issueComments, issues,
+import { agents, agentTaskSessions, connectionGrantMembers, connectionGrants, environments, heartbeatRunEvents, heartbeatRuns, instanceSettings, issueComments, issues,
   toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import request from "supertest";
 import { afterAll, beforeAll, expect, it } from "vitest";
@@ -155,6 +155,31 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     await f.list(randomUUID()).expect(422);
     await ctx.db.update(issues).set({ responsibleUserId: null }).where(eq(issues.id, f.issueId));
     await f.list().expect(403);
+  });
+
+  it("offers the opaque checkpoint writer only while it is still eligible", async () => {
+    const f = await fixture();
+    const dedicated = await f.install("Dedicated", "responses", ["gpt-sample"], "agent");
+    expect((await f.list().expect(200)).body[2].aiConnection).toEqual(dedicated);
+    const id = randomUUID();
+    const sessionId = randomUUID();
+    const scope = { companyId: f.companyId, agentId: f.agentId };
+    await ctx.db.insert(heartbeatRuns).values({ ...scope, id, issueId: f.issueId, nativeIssueId: f.issueId,
+      nativeSessionId: sessionId, runtimeMode: "native", status: "succeeded",
+      contextSnapshot: { aiSelection: { ...f.responses, model: open.id, protocol: "responses" } } });
+    await ctx.db.insert(agentTaskSessions).values({ ...scope, taskKey: f.issueId, adapterType: "paperclip_runner",
+      sessionParamsJson: { sessionId, paperclipPiCheckpoint: { state: "opaque", provider: "openai", api: "openai-responses",
+        model: "gpt-sample", baseUrl: gatewayUrl, reportedByRunId: id } } });
+    const bound = (await f.list().expect(200)).body;
+    expect(bound[2].aiConnection).toEqual(f.responses);
+    expect(bound[2].carries).toBe(true);
+    expect(bound[2].notice).toBeUndefined();
+    expect(bound[0]).toMatchObject({ isAgentDefault: true, aiConnection: f.own, carries: false });
+    expect(bound[0].notice).toMatch(/up to 24 KB.*not earlier tool results or files/);
+    await f.remove(f.responses.connectionId);
+    const after = (await f.list().expect(200)).body;
+    expect(after[2]).toMatchObject({ aiConnection: dedicated, carries: false, notice: bound[0].notice });
+    expect((await f.read()).body.assigneeAdapterOverrides).toBeNull();
   });
 
   it("uses reported size and separate pack thresholds for the chat list", async () => {

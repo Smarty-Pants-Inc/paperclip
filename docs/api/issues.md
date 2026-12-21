@@ -147,6 +147,9 @@ Other rows are grouped by family. A choice carries the row's shared
 `aiConnection` with its `adapterConfig.model` and `adapterConfig.piRpcThinkingLevel`
 in the task's `assigneeAdapterOverrides`. Using the agent default clears all three.
 Availability is checked again on use. A list read never changes the saved choice.
+The `carries` field reports whether the saved checkpoint is readable on the row's
+route, not a guarantee that the run can resume. The optional `notice` explains
+a new session or a size limit before the person selects the model.
 
 ## Create Issue
 
