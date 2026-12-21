@@ -40,17 +40,15 @@ vi.mock("../services/execution-workspaces.js", async importOriginal => {
   } };
 });
 
-/** Runs once, in the admission's own read of the experimental settings: after the task was sampled, before its lock. */
+/** Runs once, right after the admission's unlocked read of the task's project: after the task was sampled, before its lock. */
 const betweenSampleAndLock = vi.hoisted(() => ({ hook: null as null | (() => Promise<void>) }));
-vi.mock("../services/instance-settings.js", async importOriginal => {
-  const actual = await importOriginal<typeof import("../services/instance-settings.js")>();
-  return { ...actual, instanceSettingsService: (...args: Parameters<typeof actual.instanceSettingsService>) => {
-    const service = actual.instanceSettingsService(...args);
-    return { ...service, getExperimental: async (...input: Parameters<typeof service.getExperimental>) => {
-      const hook = betweenSampleAndLock.hook; betweenSampleAndLock.hook = null;
-      await hook?.();
-      return service.getExperimental(...input);
-    } };
+vi.mock("../services/admitted-project.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/admitted-project.js")>();
+  return { ...actual, readStoredTaskProject: async (...input: Parameters<typeof actual.readStoredTaskProject>) => {
+    const sampled = await actual.readStoredTaskProject(...input);
+    const hook = betweenSampleAndLock.hook; betweenSampleAndLock.hook = null;
+    await hook?.();
+    return sampled;
   } };
 });
 
@@ -149,7 +147,8 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     let moved = false;
     // Move the task only once its run is admitted (its snapshot already holds the admission project): that is preparation.
     beforePreparation.set(f.issueId, async runId => {
-      if (moved || !runId || !("admittedProjectId" in await snapshotOf(runId))) return;
+      // Once the run row exists (it is admitted), whether or not its context has an admission key.
+      if (moved || !runId || (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).length === 0) return;
       moved = true; await f.moveTask();
     });
     let decision: unknown, snapshotDuringRun: Record<string, unknown> = {};
@@ -200,7 +199,8 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
   async function runMovedAtPreparation(f: Awaited<ReturnType<typeof seed>>, onRun?: (input: AdapterExecutionContext) => Promise<void>) {
     let moved = false;
     beforePreparation.set(f.issueId, async runId => {
-      if (moved || !runId || !("admittedProjectId" in await snapshotOf(runId))) return;
+      // Once the run row exists (it is admitted), whether or not its context has an admission key.
+      if (moved || !runId || (await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId))).length === 0) return;
       moved = true; await f.moveTask();
     });
     let first = true;
@@ -260,12 +260,14 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
   it("mints the admission project from the task row it locks, not from a read taken before the lock", async () => {
     const f = await seed();
     // A project edit commits after the wake sampled the task and before its admission locks it.
-    betweenSampleAndLock.hook = async () => { await f.moveTask(); };
+    let sampledBeforeMove = false;
+    betweenSampleAndLock.hook = async () => { sampledBeforeMove = true; await f.moveTask(); };
     const run = await heartbeat.wakeup(f.agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
       payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
     expect(run).not.toBeNull();
     await heartbeat.drainActiveRunExecutions();
     betweenSampleAndLock.hook = null;
+    expect(sampledBeforeMove, "the task moved after the unlocked read").toBe(true);
     expect(await snapshotOf(run!.id)).toMatchObject({ admittedProjectId: f.p2, projectId: f.p2 });
   }, 60_000);
 

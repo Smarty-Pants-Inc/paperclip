@@ -36,6 +36,16 @@ export function admittedProjectIdOf(context: Record<string, unknown> | null | un
   return typeof legacy === "string" && legacy.trim() ? legacy : null;
 }
 
+/**
+ * The stored project of a task, as the admission reads it before it takes the task's lock (heartbeat/queue.ts): a project
+ * id, `null` for a task with no project, `undefined` when the company has no such task. The insert of the run re-mints it
+ * from the locked row (insertHeartbeatRun), so an edit committed in between is not lost.
+ */
+export async function readStoredTaskProject(db: Pick<Db, "select">, companyId: string, issueId: string): Promise<string | null | undefined> {
+  const [stored] = await db.select({ projectId: issues.projectId }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+  return stored ? stored.projectId ?? null : undefined;
+}
+
 type RunInsert = typeof heartbeatRuns.$inferInsert;
 type RunWriter = Pick<Db, "select" | "insert">;
 

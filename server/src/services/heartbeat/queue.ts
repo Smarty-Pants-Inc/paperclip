@@ -275,7 +275,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
-import { ADMITTED_PROJECT_ID_KEY } from "../admitted-project.js";
+import { ADMITTED_PROJECT_ID_KEY, readStoredTaskProject } from "../admitted-project.js";
 import { columnPlaceholder, preparedStatement, preparedStatements, supportsPreparedStatements } from "../prepared-statements.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -4938,11 +4938,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     let admittedProjectId = projectId;
     let storedTask = false;
     if (issueId && isUuidLike(issueId)) {
-      const [stored] = await db
-        .select({ projectId: issues.projectId })
-        .from(issues)
-        .where(and(eq(issues.companyId, agent.companyId), eq(issues.id, issueId)));
-      if (stored) { admittedProjectId = stored.projectId ?? null; storedTask = true; }
+      const stored = await readStoredTaskProject(db, agent.companyId, issueId);
+      if (stored !== undefined) { admittedProjectId = stored; storedTask = true; }
     }
     if (storedTask) {
       enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY] = admittedProjectId;
