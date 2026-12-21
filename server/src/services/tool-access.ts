@@ -4087,9 +4087,12 @@ export function toolAccessService(
             code: "mcp_remote_url_credential_mismatch",
           });
         }
-        const existing = credentialSecretRefs.find(
-          (ref) => ref.configPath === field.configPath,
-        );
+        // A ref stored at the bare name and one at the full path are at one
+        // path, as the readers match them: find the stored ref by either
+        // spelling, and replace it below rather than add a second one.
+        const atFieldPath = (ref: ToolCredentialSecretRef) =>
+          credentialRefConfigPath({ name: ref.configPath }) === credentialRefConfigPath({ name: field.configPath });
+        const existing = credentialSecretRefs.find(atFieldPath);
         // Rotating a company secret in place changes what every holder of it
         // sends. Only a secret this connection's own setup or reconnect wrote,
         // as its ref's mark records, and that nothing but the ref being
@@ -4110,7 +4113,7 @@ export function toolAccessService(
         const nextRef: ToolCredentialSecretRef = { secretId: secret.id, versionSelector: "latest" as const,
           configPath: field.configPath, required: field.required ?? true, label: field.label,
           ...(personalIdentity ? {} : { madeByConnection: true as const }) };
-        const refIndex = credentialSecretRefs.findIndex((ref) => ref.configPath === field.configPath);
+        const refIndex = credentialSecretRefs.findIndex(atFieldPath);
         if (refIndex >= 0) credentialSecretRefs[refIndex] = nextRef;
         else credentialSecretRefs.push(nextRef);
         replaced.set(field.configPath, nextRef);
