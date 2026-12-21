@@ -2,7 +2,6 @@ import { and, eq } from "drizzle-orm";
 import { agents, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
 import { logActivityAfterCommit } from "./activity-log.js";
 import { issueService } from "./issues.js";
-import { enqueueWake } from "./native-runtime/status-decision-committer.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 type ChildStopIssue = Pick<
@@ -126,7 +125,7 @@ export async function directParentReportDisabledForIssue(
  * repeated stop writes nothing. No child text is copied into the parent comment
  * or wake: the child may be a low-trust worker.
  */
-export async function relayChildStop(tx: Db, child: ChildStopIssue) {
+export async function relayChildStop(tx: Db, child: ChildStopIssue, stopVersion?: number) {
   if (
     !child.parentId ||
     (child.status !== "blocked" && child.status !== "cancelled")
@@ -135,7 +134,7 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue) {
   }
   if (!(await directParentReportDisabledForIssue(tx, child))) return null;
 
-  const relay = await issueService(tx).addStopRelayCommentIfNeeded(child, tx);
+  const relay = await issueService(tx).addStopRelayCommentIfNeeded(child, tx, undefined, child.parentId, stopVersion);
   if (!relay) return null;
   const { parent, comment, relayKey } = relay;
   await logActivityAfterCommit(tx, {
@@ -159,6 +158,7 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue) {
     parent.status !== "done" &&
     parent.status !== "cancelled"
   ) {
+    const { enqueueWake } = await import("./native-runtime/status-decision-committer.js");
     await enqueueWake({
       tx,
       companyId: child.companyId,
@@ -175,6 +175,8 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue) {
         commentId: comment.id,
         wakeCommentId: comment.id,
         source: "issue.stop_relay",
+        stopRelay: true,
+        ...(stopVersion === undefined ? {} : { stopVersion }),
         childIssueId: child.id,
         childStatus: child.status,
       },

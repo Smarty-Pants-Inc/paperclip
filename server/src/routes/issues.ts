@@ -25,10 +25,8 @@ import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-acce
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
-import {
-  directParentReportDisabledForIssue,
-  relayChildStop,
-} from "../services/child-stop-relay.js";
+import { relayChildStop } from "../services/child-stop-relay.js";
+import { retryTransientLockContention } from "../services/transient-lock-contention.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
@@ -17818,28 +17816,7 @@ export function issueRoutes(
         }
       }
 
-      const nextParentId =
-        plannedParentId === undefined
-          ? existing.parentId
-          : (plannedParentId as string | null);
-      const stopTransition = existing.status !== updateFields.status &&
-        (updateFields.status === "blocked" || updateFields.status === "cancelled");
-      const shouldRelayStop =
-        Boolean(nextParentId) && stopTransition &&
-        (await directParentReportDisabledForIssue(db, {
-          companyId: existing.companyId,
-          projectId:
-            updateFields.projectId === undefined
-              ? existing.projectId
-              : (updateFields.projectId as string | null),
-          executionPolicy:
-            updateFields.executionPolicy === undefined
-              ? existing.executionPolicy
-              : updateFields.executionPolicy,
-          assigneeAgentId: nextAssigneeAgentId,
-          checkoutRunId: existing.checkoutRunId,
-          executionRunId: existing.executionRunId,
-        }));
+      const stopRequested = updateFields.status === "blocked" || updateFields.status === "cancelled";
       const patchChannelPublications: ActivityPublication[] = [];
       if (rawChannelPatch === null) {
         updateFields.channelId = null;
@@ -18100,12 +18077,17 @@ export function issueRoutes(
         endPiHeldTurn ||
         Boolean(decision) ||
         Boolean(expectedExecutionStageId) ||
-        stopTransition ||
+        stopRequested ||
         persistTransitionActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
       try {
         if (shouldUseTransactionalIssueUpdate) {
-          issue = await db.transaction(async (tx) => {
+          const commitChange = () => db.transaction(async (tx) => {
+            // Discard publications from a rolled-back stop, not the already
+            // materialized channel's publications.
+            postCommitActivityPublications.length = patchChannelPublications.length;
+            postCommitIssueActions.length = 0;
+            transactionalComment = null;
             if (agentCommentUpdate && existing.conversationAgentId && existing.conversationAgentId !== actor.agentId) {
               // Acquire the company privacy-tree lock before assertAgentInteraction
               // locks the destination conversation row so concurrent peer PATCH and
@@ -18177,19 +18159,20 @@ export function issueRoutes(
               });
             }
 
-            if (shouldRelayStop) {
-              await relayChildStop(tx as unknown as Db, updated);
-            }
             // The locked change receipt, not the preflight, proves a stop.
             if (updated.changes?.status && (updated.status === "blocked" || updated.status === "cancelled")) {
-              const { relayDependentStops } = await import("../services/recovery/continuation-refusal-relay.js");
-              await relayDependentStops(tx as unknown as Db, updated);
+              const { lockStopDependents, relayDependentStops } = await import("../services/recovery/continuation-refusal-relay.js");
+              const recipients = await lockStopDependents(tx as unknown as Db, updated);
+              const dual = recipients.some(row => row.issueId === updated.parentId);
+              await relayChildStop(tx as unknown as Db, updated, dual ? updated.statusVersion : undefined);
+              await relayDependentStops(tx as unknown as Db, updated, undefined, recipients);
             }
 
             await persistTransitionActivity(tx, updated);
 
             return updated;
           });
+          issue = stopRequested ? await retryTransientLockContention(commitChange) : await commitChange();
         } else {
           issue = await updateIssue();
         }

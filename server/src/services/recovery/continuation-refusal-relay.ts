@@ -20,22 +20,29 @@ export function refusalEpisode(issue: Task, source: AssignedWorkFacts["latestRun
   return `${issue.assigneeAgentId}:${source?.id ?? unstarted}`;
 }
 
-/** Notify each open dependent without releasing it. The shared writer uses
- * the same key if a task is also the parent; the outbox key is company-wide. */
-export async function relayDependentStops(tx: Db,
-  blocker: Pick<typeof issues.$inferSelect, "id" | "companyId" | "parentId" | "status" | "identifier">,
-  refusal?: { episode: string; band: number; attempt: number }) {
-  const { companyId, id } = blocker;
-  const recipients = await tx.select({ issueId: issues.id, agentId: issues.assigneeAgentId })
+/** A dependency edit locks the recipient before its prerequisites. Never wait
+ * in the reverse order: roll back the whole stop and re-read the edges. */
+export function lockStopDependents(tx: Db, { companyId, id }: Pick<Task, "companyId" | "id">) {
+  return tx.select({ issueId: issues.id, agentId: issues.assigneeAgentId })
     .from(issueRelations).innerJoin(issues, eq(issues.id, issueRelations.relatedIssueId))
     .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.issueId, id), eq(issueRelations.type, "blocks"),
       eq(issues.companyId, companyId), ne(issues.id, id), isNotNull(issues.assigneeAgentId),
       notInArray(issues.status, ["done", "cancelled"])))
-    .orderBy(asc(issues.id)).for("update", { of: issues });
+    .orderBy(asc(issues.id)).for("update", { of: issues, noWait: true });
+}
+
+/** The parent shares the same comment key on a dual-role edge; wake keys
+ * are company-wide and must also distinguish each recipient. */
+export async function relayDependentStops(tx: Db,
+  blocker: Pick<typeof issues.$inferSelect, "id" | "companyId" | "parentId" | "status" | "identifier" | "statusVersion">,
+  refusal?: { episode: string; band: number; attempt: number },
+  locked?: Awaited<ReturnType<typeof lockStopDependents>>) {
+  const { companyId, id } = blocker;
+  const recipients = locked ?? await lockStopDependents(tx, blocker);
   const svc = issueService(tx);
   for (const { issueId, agentId } of recipients) {
     if (!agentId) continue;
-    const relay = await svc.addStopRelayCommentIfNeeded(blocker, tx, refusal, issueId);
+    const relay = await svc.addStopRelayCommentIfNeeded(blocker, tx, refusal, issueId, blocker.statusVersion);
     if (!relay) continue;
     const commentId = relay.comment.id;
     await logActivityAfterCommit(tx, { companyId, actorType: "system", actorId: "issue_stop_relay",
@@ -43,7 +50,7 @@ export async function relayDependentStops(tx: Db,
       details: { commentId, source: "dependency_stop_relay", blockerIssueId: id, blockerStatus: blocker.status } });
     await enqueueWake({ tx, companyId, issueId, agentId, reason: "issue_commented",
       idempotencyKey: `${relay.relayKey}:dependent:${issueId}`, payload: { mutation: "comment", commentId },
-      contextSnapshot: { commentId, wakeCommentId: commentId, blockerIssueId: id, blockerStatus: blocker.status } });
+      contextSnapshot: { commentId, wakeCommentId: commentId, stopRelay: true, blockerIssueId: id, blockerStatus: blocker.status } });
   }
 }
 
@@ -69,7 +76,7 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   if (attempt !== CONTINUATION_CAP && (capped || attempt !== 2)) return;
   const band = Math.ceil(count / CONTINUATION_CAP);
   const [current] = await tx.select({ id: issues.id, companyId: issues.companyId, identifier: issues.identifier,
-    parentId: issues.parentId, status: issues.status }).from(issues).where(and(
+    parentId: issues.parentId, status: issues.status, statusVersion: issues.statusVersion }).from(issues).where(and(
     eq(issues.companyId, companyId), eq(issues.id, id), eq(issues.status, issue.status), eq(issues.statusVersion, issue.statusVersion),
     eq(issues.assigneeAgentId, assigneeAgentId), isNull(issues.assigneeUserId), isNull(issues.hiddenAt),
     isNull(issues.executionRunId), isNull(issues.checkoutRunId),
@@ -88,7 +95,7 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   // Decide the recipient before writing. A null result from the writer can
   // mean this parent already received the episode, not that the board is next.
   const [recipient] = current.parentId ? await tx.select({ agentId: issues.assigneeAgentId, status: issues.status })
-    .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, current.parentId))).for("update") : [];
+    .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, current.parentId))).for("update", { noWait: true }) : [];
   if (recipient?.agentId && recipient.status !== "done" && recipient.status !== "cancelled") {
     const relay = await issueService(tx).addStopRelayCommentIfNeeded(current, tx, { episode, band, attempt });
     if (attempt === CONTINUATION_CAP) await relayDependentStops(tx, current, { episode, band, attempt });
@@ -100,7 +107,7 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
     await enqueueWake({ tx, companyId, issueId: parent.id, agentId: relay.parent.assigneeAgentId,
       reason: "issue_commented", idempotencyKey: relayKey,
       payload: { mutation: "comment", commentId: comment.id },
-      contextSnapshot: { commentId: comment.id, wakeCommentId: comment.id, childIssueId: id, childStatus: current.status } });
+      contextSnapshot: { commentId: comment.id, wakeCommentId: comment.id, stopRelay: true, childIssueId: id, childStatus: current.status } });
     return;
   }
   if (attempt !== CONTINUATION_CAP) return;

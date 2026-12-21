@@ -6318,7 +6318,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               dependencyReadiness.unresolvedBlockerIssueIds;
             enrichedContextSnapshot.unresolvedBlockerCount =
               dependencyReadiness.unresolvedBlockerCount;
-            enrichedContextSnapshot.unresolvedBlockerSummaries =
+            // A stop notice carries the server's identifier-only text, not
+            // the unresolved prerequisite's potentially untrusted title.
+            enrichedContextSnapshot.unresolvedBlockerSummaries = enrichedContextSnapshot.stopRelay === true ? [] :
               await listUnresolvedBlockerSummaries(
                 tx,
                 issue.companyId,
@@ -7785,8 +7787,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .returning({ id: agentWakeupRequests.id });
       if (claimed.length === 0) continue;
 
+      // A different stop comment owns its own delivery even in this batch.
       const scopeKey = issueId
-        ? `${candidate.companyId}:${candidate.agentId}:${issueId}:${readNativeReviewAssignmentContext(wakeContext)?.nativeReviewInteractionId ?? ""}`
+        ? `${candidate.companyId}:${candidate.agentId}:${issueId}:${wakeContext.stopRelay === true
+          ? `stop:${candidate.id}` : readNativeReviewAssignmentContext(wakeContext)?.nativeReviewInteractionId ?? ""}`
         : null;
       const priorDelivery = scopeKey
         ? deliveredByIssueScope.get(scopeKey)
