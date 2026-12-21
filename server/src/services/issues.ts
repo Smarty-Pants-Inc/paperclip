@@ -9533,10 +9533,12 @@ export function issueService(db: Db) {
     dbOrTx: any = db,
     refusal?: { episode: string; band: number; attempt: number },
     recipientId = child.parentId,
+    stopVersion?: number,
   ) {
     if (!recipientId || (!refusal && child.status !== "blocked" && child.status !== "cancelled")) return null;
 
-    const episode = refusal ? `refusal:${refusal.episode}:${refusal.band}:${refusal.attempt}` : child.status;
+    const episode = refusal ? `refusal:${refusal.episode}:${refusal.band}:${refusal.attempt}`
+      : stopVersion === undefined ? child.status : `${child.status}:${stopVersion}`;
     const relayKey = `issue-stop-relay:${child.id}:${episode}`;
     await dbOrTx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${relayKey}, 0))`,
@@ -9556,8 +9558,9 @@ export function issueService(db: Db) {
           eq(issueComments.companyId, child.companyId),
           eq(issueComments.issueId, recipientId),
           eq(issueComments.authorType, "system"),
-          // Older stop comments predate the stored key.
-          or(eq(issueComments.clientRequestId, relayKey), refusal ? undefined : eq(issueComments.body, body)),
+          // Only unversioned parent reports predate the stored key. The
+          // same text on a prior dependency stop cannot settle this one.
+          or(eq(issueComments.clientRequestId, relayKey), refusal || stopVersion !== undefined ? undefined : eq(issueComments.body, body)),
         ),
       )
       .limit(1)

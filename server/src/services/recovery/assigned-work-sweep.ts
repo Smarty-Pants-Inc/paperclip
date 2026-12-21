@@ -49,6 +49,7 @@ import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomati
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
@@ -1276,8 +1277,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
    */
   async function claimContinuation(issue: IssueRow, at: Date, observed: AssignedWorkFacts["latestRun"]):
     Promise<Claimed | { kind: "capped" | "spaced"; retryAt: Date } | { kind: "changed" }> {
-    const publications: ActivityPublication[] = [];
-    return db.transaction(async tx => {
+    return retryTransientLockContention(() => db.transaction(async tx => {
+      const publications: ActivityPublication[] = [];
       const [current] = await tx.select(issueColumns).from(issues)
         .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
       if (!current || current.status !== issue.status || current.statusVersion !== issue.statusVersion
@@ -1361,7 +1362,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         restoredTo, restoredStatusVersion, blockedTransitionAt: current.blockedTransitionAt, originalUpdatedAt: current.updatedAt,
         unblockDescriptor: current.unblockDescriptor, blockedOwnerNotifiedAt: current.blockedOwnerNotifiedAt, resolvedHold,
         nextCheckAt: next.allowed ? new Date(at.getTime() + 90_000) : next.retryAt };
-    });
+    }));
   }
 
   async function liftBlockBehindLiveRun(issue: IssueRow, at: Date, goneOwners: Map<string, string>): Promise<boolean> {
@@ -1458,12 +1459,12 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // Only an actual admission refusal carries the state key, never a backoff or a saved-work wait.
     if (outcome === "not_started" && extra.stateKey) {
       const { issue, source } = claimed;
-      await db.transaction(async tx => {
+      await retryTransientLockContention(() => db.transaction(async tx => {
         await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, issue.companyId),
           eq(issues.id, issue.id))).for("update");
         await settle(tx as unknown as Db, { ...update, refusalEpisode: refusalEpisode(issue, source) });
         await relayContinuationRefusal(tx as unknown as Db, issue, source);
-      });
+      }));
     } else await settle(db, update);
     for (const publication of claimed.publications) {
       const details = json(publication.payload.details);

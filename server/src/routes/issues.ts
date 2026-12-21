@@ -30,6 +30,7 @@ import { notifyDeferredExecutionWork } from "../services/deferred-execution-noti
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
+import { retryTransientLockContention } from "../services/transient-lock-contention.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
 import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-notice-notifications.js";
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
@@ -17853,10 +17854,9 @@ export function issueRoutes(
         plannedParentId === undefined
           ? existing.parentId
           : (plannedParentId as string | null);
-      const stopTransition = existing.status !== updateFields.status &&
-        (updateFields.status === "blocked" || updateFields.status === "cancelled");
+      const stopRequested = updateFields.status === "blocked" || updateFields.status === "cancelled";
       const shouldRelayStop =
-        Boolean(nextParentId) && stopTransition &&
+        Boolean(nextParentId) && stopRequested &&
         (await directParentReportDisabledForIssue({
           companyId: existing.companyId,
           projectId:
@@ -18134,12 +18134,18 @@ export function issueRoutes(
         endPiHeldTurn ||
         Boolean(decision) ||
         Boolean(expectedExecutionStageId) ||
-        stopTransition ||
+        stopRequested ||
         persistTransitionActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
       try {
         if (shouldUseTransactionalIssueUpdate) {
-          issue = await db.transaction(async (tx) => {
+          const commitChange = () => db.transaction(async (tx) => {
+            // Discard publications from a rolled-back stop, not the already
+            // materialized channel's publications.
+            postCommitActivityPublications.length = patchChannelPublications.length;
+            postCommitIssueActions.length = 0;
+            transactionalComment = null;
+            stopRelayResult.value = null;
             if (agentCommentUpdate && existing.conversationAgentId && existing.conversationAgentId !== actor.agentId) {
               // Acquire the company privacy-tree lock before assertAgentInteraction
               // locks the destination conversation row so concurrent peer PATCH and
@@ -18211,22 +18217,24 @@ export function issueRoutes(
               });
             }
 
-            if (shouldRelayStop) {
-              stopRelayResult.value = await svc.addStopRelayCommentIfNeeded(
-                updated,
-                tx,
-              );
-            }
             // The locked change receipt, not the preflight, proves a stop.
             if (updated.changes?.status && (updated.status === "blocked" || updated.status === "cancelled")) {
-              const { relayDependentStops } = await import("../services/recovery/continuation-refusal-relay.js");
-              await relayDependentStops(tx as unknown as Db, updated);
+              const { lockStopDependents, relayDependentStops } = await import("../services/recovery/continuation-refusal-relay.js");
+              const recipients = await lockStopDependents(tx as unknown as Db, updated);
+              if (shouldRelayStop) {
+                const dual = recipients.some(row => row.issueId === updated.parentId);
+                stopRelayResult.value = await svc.addStopRelayCommentIfNeeded(
+                  updated, tx, undefined, updated.parentId, dual ? updated.statusVersion : undefined,
+                );
+              }
+              await relayDependentStops(tx as unknown as Db, updated, undefined, recipients);
             }
 
             await persistTransitionActivity(tx, updated);
 
             return updated;
           });
+          issue = stopRequested ? await retryTransientLockContention(commitChange) : await commitChange();
         } else {
           issue = await updateIssue();
         }
@@ -19351,6 +19359,7 @@ export function issueRoutes(
                 commentId: stopRelay.comment.id,
                 wakeCommentId: stopRelay.comment.id,
                 source: "issue.stop_relay",
+                stopRelay: true,
                 wakeReason: "issue_commented",
                 childIssueId: issue.id,
                 childStatus: issue.status,
