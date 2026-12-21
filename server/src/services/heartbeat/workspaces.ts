@@ -96,6 +96,7 @@ import { isUnsafeSessionWorkspaceCwd } from "../session-workspace-cwd.js";
 import { assertLowTrustWorkspaceIsolation } from "../low-trust-runtime-containment.js";
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import {
+  collectSecretBindingIdentityTokens,
   createEffectiveRunConfigFingerprints,
   createEffectiveRunConfigSubcategoryFingerprints,
   EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION,
@@ -2171,9 +2172,12 @@ const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
 
 // Fork: EL-76: a second fingerprint beside the primary one, read only on a Pi primary miss; older builds ignore the key,
 // so a roll-back keeps upstream's behaviour.
-/** Second fingerprint saved by newer builds: ignores secret-bound environment entries and secret versions. */
+/** Second fingerprint saved by newer builds: keeps secret-binding identity, drops secret versions. */
 const SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY =
   "__paperclipConfigFingerprintSecretIndependent";
+// Fork: EL-76: hashed identities behind the second fingerprint; lets an added binding keep the conversation.
+const SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_BINDINGS_KEY =
+  "__paperclipConfigFingerprintSecretIndependentBindings";
 
 /** Carried categories a Compact now run could not tell the conversation about (it sends no text): owed to the next task turn. */
 const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
@@ -2189,6 +2193,7 @@ const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   SESSION_CONFIG_CATEGORIES_KEY,
   SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY,
   SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY,
+  SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_BINDINGS_KEY,
   SHARED_AUDIENCE_KEY,
 ]);
 
@@ -2234,8 +2239,10 @@ export type EffectiveRunSessionConfigMetadata = {
   sharedAudience?: SharedAudienceCarry;
   version: typeof EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION;
   fingerprint: string;
-  /** Fork (pi_rpc): fingerprint of the same inputs without secret-bound env entries or secret versions. */
+  /** Fork (pi_rpc): fingerprint of the same inputs with secret-binding identity and without secret versions. */
   secretIndependentFingerprint?: string;
+  /** Hashed secret-binding identities used by the second fingerprint. */
+  secretIndependentBindingTokens?: string[];
   categories: EffectiveRunSessionConfigCategory[];
   categoryFingerprints: Record<EffectiveRunSessionConfigCategory, string>;
   fingerprints: EffectiveRunConfigFingerprints;
@@ -2569,6 +2576,15 @@ export function readSecretIndependentFingerprintFromSessionParams(
   return readNonEmptyString(
     sessionParams?.[SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY],
   );
+}
+
+export function readSecretIndependentBindingTokensFromSessionParams(
+  sessionParams: Record<string, unknown> | null | undefined,
+): string[] | null {
+  const raw = sessionParams?.[SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_BINDINGS_KEY];
+  if (!Array.isArray(raw)) return null;
+  const tokens = raw.filter((entry): entry is string => typeof entry === "string" && entry.length > 0);
+  return tokens.length === raw.length ? tokens : null;
 }
 
 export function readConfigFingerprintFromSessionParams(
@@ -2997,6 +3013,8 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
   /** Compatibility candidate only: the saved session's skill versions by key (smarty-dev#25608). */
   previousSkillVersions?: Readonly<Record<string, string>>;
+  /** Compatibility candidate only: the saved second-fingerprint binding identities. */
+  secretIndependentAllowedBindings?: readonly string[];
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = input.managedInstructions ? {
@@ -3085,18 +3103,26 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     subcategories: EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES,
     secretManifest,
   });
-  const secretIndependentFingerprint =
+  const secretIndependentBindingTokens =
     input.adapterType === "paperclip_runner" && effectiveAdapterConfig.provider === "pi_rpc"
+      ? collectSecretBindingIdentityTokens({ session: categoryValues, secretManifest })
+      : undefined;
+  const secretIndependentFingerprint =
+    secretIndependentBindingTokens
       ? createEffectiveRunConfigFingerprints({
           session: categoryValues,
           secretManifest,
           secretIndependent: true,
+          ...(input.secretIndependentAllowedBindings
+            ? { secretIndependentAllowedBindings: input.secretIndependentAllowedBindings }
+            : {}),
         }).sessionFingerprint.fingerprint
       : undefined;
   return {
     version: EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION,
     fingerprint: fingerprints.sessionFingerprint.fingerprint,
     ...(secretIndependentFingerprint ? { secretIndependentFingerprint } : {}),
+    ...(secretIndependentBindingTokens ? { secretIndependentBindingTokens } : {}),
     categories: [...EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES],
     categoryFingerprints,
     fingerprints,
@@ -3379,6 +3405,12 @@ export function attachPaperclipSessionMetadataToSessionParams(
     } else {
       delete next[SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_KEY];
     }
+    if (configMetadata.secretIndependentBindingTokens?.length) {
+      next[SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_BINDINGS_KEY] =
+        [...configMetadata.secretIndependentBindingTokens];
+    } else {
+      delete next[SESSION_CONFIG_FINGERPRINT_SECRET_INDEPENDENT_BINDINGS_KEY];
+    }
     // Every save states what is owed: a run that is not a compaction clears it, whatever the earlier params held.
     delete next.__paperclipConnectionSources;
     delete next.__paperclipConnectionSourceRunId;
@@ -3450,6 +3482,8 @@ export function resolveTaskSessionConfigFreshness(input: {
   candidateConfigMetadata?: readonly EffectiveRunSessionConfigMetadata[];
   /** Current secret-independent session fingerprint (Pi only). */
   secretIndependentFingerprint?: string | null;
+  /** Secret-independent candidates that keep only the saved binding identities (allowed new bindings). */
+  secretIndependentCandidateFingerprints?: readonly (string | null | undefined)[];
   /** Keep a Pi session on a primary miss when the stored and current secret-independent fingerprints match. */
   allowSecretIndependentMatch?: boolean;
 }): TaskSessionConfigFreshnessDecision {
@@ -3514,14 +3548,18 @@ export function resolveTaskSessionConfigFreshness(input: {
       const storedSecretIndependent = readSecretIndependentFingerprintFromSessionParams(
         input.taskSessionParams,
       );
+      const secretIndependentCandidateFingerprints = [
+        input.secretIndependentFingerprint,
+        ...(input.secretIndependentCandidateFingerprints ?? []),
+      ];
       const secretIndependentMatches =
         input.allowSecretIndependentMatch === true &&
         storedEveryCategory &&
         changedCategories.length > 0 &&
         changedCategories.length < EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.length &&
         storedSecretIndependent !== null &&
-        typeof input.secretIndependentFingerprint === "string" &&
-        storedSecretIndependent === input.secretIndependentFingerprint;
+        secretIndependentCandidateFingerprints.some((candidate) =>
+          typeof candidate === "string" && storedSecretIndependent === candidate);
       if (secretIndependentMatches) {
         keptChangedCategories = changedCategories;
       } else if (

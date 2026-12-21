@@ -41,8 +41,11 @@ export interface EffectiveRunConfigFingerprintInput {
   secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
   // Fork: EL-76 (a rotated or added env secret keeps a kept Pi conversation). Off by default, so the primary fingerprint
   // is byte-identical to upstream's for the same inputs; only the second, saved-beside fingerprint sets it.
-  /** Also produce a secret-independent value: secret-bound env entries and the secret manifest do not contribute. */
+  // Fork: EL-76: the second, Pi-only value keeps each secret binding's identity and drops only its version.
+  /** Also produce the secret-version-independent value. */
   secretIndependent?: boolean;
+  /** When set, only these saved binding identities contribute to the secret-independent fingerprint (new bindings stay ignored). */
+  secretIndependentAllowedBindings?: readonly string[];
 }
 
 export interface EffectiveRunConfigFingerprint {
@@ -107,9 +110,20 @@ const SESSION_HOST_PATH_KEYS = new Set([
   "worktreePath",
 ]);
 
+type SecretBindingTarget = {
+  kind?: string;
+  targetType?: string;
+  targetId?: string;
+  configPath?: string;
+};
+
+type NormalizedSecretVersionMetadata = EffectiveRunConfigSecretVersionMetadata & {
+  binding?: SecretBindingTarget;
+};
+
 type SecretManifestIndex = {
-  byConfigPath: Map<string, EffectiveRunConfigSecretVersionMetadata>;
-  byEnvKey: Map<string, EffectiveRunConfigSecretVersionMetadata>;
+  byConfigPath: Map<string, NormalizedSecretVersionMetadata>;
+  byEnvKey: Map<string, NormalizedSecretVersionMetadata>;
 };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -130,13 +144,13 @@ function readVersion(value: unknown) {
 
 function normalizeSecretManifestEntry(
   entry: EffectiveRunConfigSecretManifestEntry,
-): EffectiveRunConfigSecretVersionMetadata | null {
+): NormalizedSecretVersionMetadata | null {
   const record = entry as Record<string, unknown>;
   const secretId = readString(record.secretId);
   const version = readVersion(record.version);
   if (!secretId || version === null) return null;
 
-  const normalized: EffectiveRunConfigSecretVersionMetadata = {
+  const normalized: NormalizedSecretVersionMetadata = {
     configPath: readString(record.configPath) ?? "",
     envKey: readString(record.envKey),
     secretId,
@@ -152,14 +166,24 @@ function normalizeSecretManifestEntry(
   if (provider !== null) normalized.provider = provider;
   if (providerVersionRef !== null) normalized.providerVersionRef = providerVersionRef;
   if (outcome !== null) normalized.outcome = outcome;
+  const dispatchRevision = isPlainObject(record.dispatchRevision) ? record.dispatchRevision : null;
+  const rawBinding = dispatchRevision && isPlainObject(dispatchRevision.binding) ? dispatchRevision.binding : null;
+  if (rawBinding) {
+    const binding: SecretBindingTarget = {};
+    const kind = readString(rawBinding.kind); if (kind !== null) binding.kind = kind;
+    const targetType = readString(rawBinding.targetType); if (targetType !== null) binding.targetType = targetType;
+    const targetId = readString(rawBinding.targetId); if (targetId !== null) binding.targetId = targetId;
+    const configPath = readString(rawBinding.configPath); if (configPath !== null) binding.configPath = configPath;
+    if (Object.keys(binding).length > 0) normalized.binding = binding;
+  }
   return normalized;
 }
 
 function buildSecretManifestIndex(
   manifest: readonly EffectiveRunConfigSecretManifestEntry[] | undefined,
 ): SecretManifestIndex {
-  const byConfigPath = new Map<string, EffectiveRunConfigSecretVersionMetadata>();
-  const byEnvKey = new Map<string, EffectiveRunConfigSecretVersionMetadata>();
+  const byConfigPath = new Map<string, NormalizedSecretVersionMetadata>();
+  const byEnvKey = new Map<string, NormalizedSecretVersionMetadata>();
   for (const entry of manifest ?? []) {
     const normalized = normalizeSecretManifestEntry(entry);
     if (!normalized) continue;
@@ -183,6 +207,40 @@ function canonicalSecretMetadata(
     providerVersionRef: metadata.providerVersionRef ?? undefined,
     outcome: metadata.outcome ?? undefined,
   });
+}
+
+// Fork: EL-76: the second (Pi-only) fingerprint keeps each secret binding's
+// identity and drops only its version, so a rotation or a new binding keeps the
+// conversation while a removed or rebound binding still resets it.
+function canonicalSecretIdentityMetadata(
+  metadata: NormalizedSecretVersionMetadata,
+  envKey: string | null,
+): EffectiveRunConfigCanonicalValue {
+  return omitNullish({
+    type: "secret_ref",
+    configPath: metadata.configPath || undefined,
+    envKey: envKey ?? metadata.envKey ?? undefined,
+    secretId: metadata.secretId,
+    binding: metadata.binding ? omitNullish({ ...metadata.binding }) : undefined,
+    provider: metadata.provider ?? undefined,
+    outcome: metadata.outcome ?? undefined,
+  });
+}
+
+function canonicalSecretRefIdentity(
+  value: Record<string, unknown>,
+  configPath: string,
+): EffectiveRunConfigCanonicalValue {
+  return omitNullish({
+    type: "secret_ref",
+    configPath,
+    secretId: readString(value.secretId),
+    versionSelector: readVersion(value.version) ?? "latest",
+  });
+}
+
+function secretIdentityToken(identity: EffectiveRunConfigCanonicalValue) {
+  return `sha256:${createHash("sha256").update(stableStringify(identity)).digest("hex")}`;
 }
 
 function isSecretRefBinding(value: unknown): value is Record<string, unknown> {
@@ -281,15 +339,29 @@ function canonicalizeEnvRecord(
   const canonicalEnv: Record<string, EffectiveRunConfigCanonicalValue> = {};
   for (const key of Object.keys(envValue).sort()) {
     if (GENERATED_RUNTIME_ENVIRONMENT_KEYS.has(key)) continue;
+    const rawBinding = envValue[key];
     const manifestEntry = context.secrets.byConfigPath.get(`env.${key}`) ?? context.secrets.byEnvKey.get(key);
     if (manifestEntry) {
-      if (context.secretIndependent) continue;
+      if (context.secretIndependent) {
+        const identity = canonicalSecretIdentityMetadata(manifestEntry, key);
+        const token = secretIdentityToken(identity);
+        context.secretIdentityTokens?.add(token);
+        if (context.secretIdentityAllowed && !context.secretIdentityAllowed.has(token)) continue;
+        canonicalEnv[key] = identity;
+        continue;
+      }
       canonicalEnv[key] = canonicalSecretMetadata(manifestEntry);
       continue;
     }
-    const rawBinding = envValue[key];
     if (isSecretRefBinding(rawBinding)) {
-      if (context.secretIndependent) continue;
+      if (context.secretIndependent) {
+        const identity = canonicalSecretRefIdentity(rawBinding, `env.${key}`);
+        const token = secretIdentityToken(identity);
+        context.secretIdentityTokens?.add(token);
+        if (context.secretIdentityAllowed && !context.secretIdentityAllowed.has(token)) continue;
+        canonicalEnv[key] = identity;
+        continue;
+      }
       canonicalEnv[key] = canonicalSecretRefBinding(rawBinding, `env.${key}`);
       continue;
     }
@@ -307,6 +379,8 @@ type CanonicalizeContext = {
   path: string[];
   secrets: SecretManifestIndex;
   secretIndependent?: boolean;
+  secretIdentityAllowed?: ReadonlySet<string>;
+  secretIdentityTokens?: Set<string>;
 };
 
 function canonicalizeValue(
@@ -322,6 +396,17 @@ function canonicalizeValue(
     });
   }
   if (isSecretRefBinding(value)) {
+    if (context.secretIndependent) {
+      const configPath = context.path.join(".");
+      const manifestEntry = context.secrets.byConfigPath.get(configPath);
+      const identity = manifestEntry
+        ? canonicalSecretIdentityMetadata(manifestEntry, null)
+        : canonicalSecretRefIdentity(value, configPath);
+      const token = secretIdentityToken(identity);
+      context.secretIdentityTokens?.add(token);
+      if (context.secretIdentityAllowed && !context.secretIdentityAllowed.has(token)) return OMIT;
+      return identity;
+    }
     return canonicalSecretRefBinding(value, context.path.join("."));
   }
   if (isPlainObject(value)) {
@@ -360,15 +445,32 @@ export function canonicalizeEffectiveRunConfigCategory(input: {
   value: unknown;
   secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
   secretIndependent?: boolean;
+  secretIndependentAllowedBindings?: readonly string[];
 }): EffectiveRunConfigCanonicalValue {
-  if (input.secretIndependent && input.category === "secrets") return {};
   const canonical = canonicalizeValue(input.value ?? {}, {
     category: input.category,
     path: [],
     secrets: buildSecretManifestIndex(input.secretManifest),
     secretIndependent: input.secretIndependent,
+    secretIdentityAllowed: input.secretIndependentAllowedBindings
+      ? new Set(input.secretIndependentAllowedBindings) : undefined,
   });
   return canonical === OMIT ? {} : canonical;
+}
+
+export function collectSecretBindingIdentityTokens(input: {
+  session?: unknown;
+  secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
+}): string[] {
+  const tokens = new Set<string>();
+  canonicalizeValue(input.session ?? {}, {
+    category: "session",
+    path: [],
+    secrets: buildSecretManifestIndex(input.secretManifest),
+    secretIndependent: true,
+    secretIdentityTokens: tokens,
+  });
+  return [...tokens].sort();
 }
 
 function createCategoryFingerprint(input: {
@@ -376,6 +478,7 @@ function createCategoryFingerprint(input: {
   value: unknown;
   secretManifest?: readonly EffectiveRunConfigSecretManifestEntry[];
   secretIndependent?: boolean;
+  secretIndependentAllowedBindings?: readonly string[];
 }): EffectiveRunConfigFingerprint {
   const canonicalValue = canonicalizeEffectiveRunConfigCategory(input);
   const canonicalJson = stableStringify({
@@ -459,18 +562,21 @@ export function createEffectiveRunConfigFingerprints(
       value: input.session,
       secretManifest: input.secretManifest,
       secretIndependent: input.secretIndependent,
+      secretIndependentAllowedBindings: input.secretIndependentAllowedBindings,
     }),
     workspaceFingerprint: createCategoryFingerprint({
       category: "workspace",
       value: input.workspace,
       secretManifest: input.secretManifest,
       secretIndependent: input.secretIndependent,
+      secretIndependentAllowedBindings: input.secretIndependentAllowedBindings,
     }),
     leaseFingerprint: createCategoryFingerprint({
       category: "lease",
       value: input.lease,
       secretManifest: input.secretManifest,
       secretIndependent: input.secretIndependent,
+      secretIndependentAllowedBindings: input.secretIndependentAllowedBindings,
     }),
   };
 }
