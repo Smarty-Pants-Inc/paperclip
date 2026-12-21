@@ -11,6 +11,7 @@ import { notifyNativeStatusReassessment } from "./native-status-reassessment-not
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
 import { notifyChatConfirmationResolution } from "./chat-confirmation-notifications.js";
 import { releaseDecisionHeldExecution } from "./deferred-execution-wait.js";
+import { expediteFreshContinuationPendingDecisionCheck } from "./fresh-continuation-decision-expedite.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { projectGitHubInteractionErrors } from "./tool-access/github-action-error-projection.js";
@@ -7713,6 +7714,8 @@ export function issueThreadInteractionService(
         // This answer updates conversation history only. It must not resume
         // the completed source run or enqueue new work for the closed task.
         if (!historicalAnswer) {
+          await expediteFreshContinuationPendingDecisionCheck(tx as unknown as Db, { companyId: issue.companyId,
+            issueId: issue.id, reason: "question_pending", sourceRunId: current.sourceRunId });
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
           await tx
             .insert(issueQuestionResponseDeliveries)
