@@ -82,6 +82,7 @@ import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, resolveWorkspaceValidationErrorCode, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
 import { isSecretProviderClientError } from "../../secrets/types.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRefusalCommentId, providerInputRefusalFieldPath, providerInputRefusalSource, writeUnmaskableAnswerNotice } from "../provider-input-redaction.js";
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancellation } from "../run-cancellation.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
@@ -113,7 +114,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
-import { logActivity } from "../activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { isUnresolvedWorkspaceBaseRefError, readUnresolvedWorkspaceBaseRefDiagnostic, type UnresolvedWorkspaceBaseRefError } from "../workspace-runtime.js";
 import { runnerGoalService } from "../runner-goals.js";
 import { resolveChatRunPresentationAuthorizationReason } from "../chat-run-publications.js";
@@ -2489,6 +2490,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
 
   async function failRunSetup(input: FailHeartbeatRunSetupInput) {
     const { run, runId, outerErr, signal, providerDispatchStarted, nativeDispatchMayHaveStarted, identityRedactor, readFailureReportSecrets } = input;
+    // The masker's refusal carries the safe path of the field whose value was held, never the value.
+    const providerInputRefusalPath = providerInputRefusalFieldPath(outerErr);
+    const providerInputRefusalComment = providerInputRefusalPath ? providerInputRefusalCommentId(outerErr) : null;
+    const providerInputRefusalFrom = providerInputRefusalPath ? providerInputRefusalSource(providerInputRefusalPath) : null;
     // The lease watchdog stopped preparation because this host no longer owns
     // the run. That is host infrastructure, not a defect in the agent or setup.
     // A post-dispatch error can also land here (for example a failed usage
@@ -2504,7 +2509,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const thrownFailureCause = failureCauseFromError(outerErr, providerFailure);
     // A lost controller lease takes the code below and its own retry, so only a
     // `storage_unavailable` failure carries the storage wait's text.
-    const message = storageUnavailable && !controllerLeaseLost ? storageUnavailableMessage(outerErr) : withoutSqlStatementText(redactCurrentUserText(
+    const message = providerInputRefusalPath
+      ? `${PROVIDER_INPUT_ID_HOLDS_VALUE}: ${providerInputRefusalPath}`
+      : storageUnavailable && !controllerLeaseLost ? storageUnavailableMessage(outerErr) : withoutSqlStatementText(redactCurrentUserText(
       identityRedactor.redact(outerErr instanceof Error
         ? outerErr.message
         : "Unknown setup failure"),
@@ -2679,6 +2686,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     logger.error(
       { err: identityRedactor.redact({ message: outerErr instanceof Error ? outerErr.message : String(outerErr), stack: outerErr instanceof Error ? outerErr.stack : undefined }), runId,
         errorCode: setupFailureErrorCode, failureCause: thrownFailureCause, ...(setupFailureCauseCode ? { causeCode: setupFailureCauseCode } : {}),
+        ...(providerInputRefusalPath ? { providerInputRefusal: { code: PROVIDER_INPUT_ID_HOLDS_VALUE, fieldPath: providerInputRefusalPath, ...(providerInputRefusalFrom ? { source: providerInputRefusalFrom } : {}) } } : {}),
         ...(workspaceProviderFailure ? { workspaceProviderFailure } : {}) },
       "heartbeat execution setup failed",
     );
@@ -2722,6 +2730,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const connectionFailure = findGitConnectionFailure(outerErr);
     const setupFailureResultJson = {
       ...setupFailureDetails,
+      ...(providerInputRefusalPath
+        ? { providerInputRefusal: { code: PROVIDER_INPUT_ID_HOLDS_VALUE, fieldPath: providerInputRefusalPath,
+            ...(providerInputRefusalFrom ? { source: providerInputRefusalFrom } : {}) } }
+        : {}),
       ...(nativePromptCauseFromError(outerErr) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(outerErr) } : {}),
       ...(nonRetryablePreflightCode === PI_MODEL_PROVIDER_REQUIRED && outerErr instanceof HttpError
         ? { modelSelection: { model: parseObject(outerErr.details).model, retryability: "requires_action" } } : {}),
@@ -2823,6 +2835,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         parseObject(livenessRun.contextSnapshot).issueId,
       );
       if (setupFailureIssueId) {
+        if (providerInputRefusalPath && providerInputRefusalComment) {
+          await writeProviderInputRefusalNotice(livenessRun, setupFailureIssueId, providerInputRefusalPath,
+            providerInputRefusalComment, providerInputRefusalFrom).catch((noticeError) => {
+            logger.warn({ err: noticeError, runId }, "failed to tell a comment author their message was not sent");
+          });
+        }
         if (livenessRun.errorCode === PI_MODEL_PROVIDER_REQUIRED) {
           // The terminal failure is durable authority to park the turn. Notice
           // publication is repairable and must never prevent settle/release.
@@ -2965,6 +2983,24 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         await publishDeferredRunStatus(broadcastSetupRun, setupRetryScheduled);
       }
     }
+  }
+
+  /** Tells the author of the OFFENDING comment, once per comment, that their message was not sent. */
+  async function writeProviderInputRefusalNotice(run: Run, issueId: string, fieldPath: string,
+    commentId: string, source: string | null) {
+    const [comment] = await db.select({ id: issueComments.id, authorType: issueComments.authorType, authorUserId: issueComments.authorUserId })
+      .from(issueComments).where(and(
+        eq(issueComments.companyId, run.companyId),
+        eq(issueComments.issueId, issueId),
+        eq(issueComments.id, commentId),
+      )).limit(1);
+    if (!comment || comment.authorType !== "user" || !comment.authorUserId) return;
+    const publications: ActivityPublication[] = [];
+    await writeUnmaskableAnswerNotice(db, {
+      companyId: run.companyId, issueId, commentId: comment.id, fieldPath, reason: PROVIDER_INPUT_ID_HOLDS_VALUE,
+      ...(source ? { source } : {}),
+    }, publications);
+    for (const publication of publications) publishActivity(publication);
   }
 
   return { completeRun, failRun, failRunSetup };

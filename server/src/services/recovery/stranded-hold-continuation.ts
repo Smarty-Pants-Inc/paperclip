@@ -18,6 +18,7 @@ export type StrandedHoldRun = {
   error: string | null;
   finishedAt: Date | null;
   executionRecovery: { kind?: unknown; providerWorkStarted?: unknown } | null;
+  providerInputRefusal?: unknown;
   providerFailure?: unknown;
   providerAccountRefusal?: unknown;
   configurationIncomplete?: unknown;
@@ -32,11 +33,13 @@ export type StrandedHoldRun = {
 function strandedHoldResultJson(
   run: Pick<
     StrandedHoldRun,
-    "executionRecovery" | "providerFailure" | "providerAccountRefusal" | "configurationIncomplete" | "workspaceProviderFailure" | "connectionFailure"
+    "executionRecovery" | "providerInputRefusal" | "providerFailure" | "providerAccountRefusal" | "configurationIncomplete"
+    | "workspaceProviderFailure" | "connectionFailure"
   >,
 ) {
   return {
     executionRecovery: run.executionRecovery,
+    ...(run.providerInputRefusal !== undefined ? { providerInputRefusal: run.providerInputRefusal } : {}),
     ...(run.providerFailure !== undefined ? { providerFailure: run.providerFailure } : {}),
     ...(run.providerAccountRefusal !== undefined ? { providerAccountRefusal: run.providerAccountRefusal } : {}),
     ...(run.configurationIncomplete !== undefined ? { configurationIncomplete: run.configurationIncomplete } : {}),
@@ -66,6 +69,7 @@ export function strandedRunCauseIsTemporary(
     | "errorCode"
     | "error"
     | "executionRecovery"
+    | "providerInputRefusal"
     | "providerFailure"
     | "providerAccountRefusal"
     | "configurationIncomplete"

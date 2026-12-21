@@ -3,6 +3,7 @@ import { isAssignmentRefusal } from "../project-access-denial.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { providerInputRefusalGuidance, providerInputRefusalSource } from "../provider-input-redaction.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
 import { SSH_WORKSPACE_PATH_NEXT_ACTION, SSH_WORKSPACE_PATH_UNAVAILABLE } from "../ssh-workspace-path-reason.js";
@@ -36,6 +37,41 @@ export type StrandedRecoveryNoticeSeed = {
   tone: IssueCommentPresentation["tone"];
   nextAction?: string;
 };
+
+export type ProviderInputRefusal = { code: string; fieldPath: string; source?: string };
+
+/** The safe refusal detail persisted on a run whose provider input held a registered value in a fixed field. */
+export function readProviderInputRefusal(resultJson: unknown): ProviderInputRefusal | null {
+  const result = resultJson && typeof resultJson === "object" && !Array.isArray(resultJson)
+    ? resultJson as Record<string, unknown> : null;
+  const refusal = result?.providerInputRefusal;
+  if (!refusal || typeof refusal !== "object" || Array.isArray(refusal)) return null;
+  const record = refusal as Record<string, unknown>;
+  const fieldPath = typeof record.fieldPath === "string" ? record.fieldPath.trim() : "";
+  if (!fieldPath) return null;
+  const storedSource = typeof record.source === "string" && ["comment", "server_generated", "input"].includes(record.source)
+    ? record.source : providerInputRefusalSource(fieldPath);
+  return {
+    code: typeof record.code === "string" && record.code.trim()
+      ? record.code.trim() : "provider_input_id_holds_registered_value",
+    fieldPath,
+    source: storedSource,
+  };
+}
+
+/** The person must change the field that holds a secret, or an admin must for a server-generated value; never Retry. */
+export function providerInputRefusalNextAction(fieldPath: string, source?: string | null) {
+  return providerInputRefusalGuidance(fieldPath, source).short;
+}
+
+export function buildProviderInputRefusalNoticeSeed(fieldPath: string, source?: string | null): StrandedRecoveryNoticeSeed {
+  return {
+    title: "Message not sent",
+    tone: "warning",
+    body: providerInputRefusalGuidance(fieldPath, source).body,
+    nextAction: providerInputRefusalNextAction(fieldPath, source),
+  };
+}
 
 export const SAVED_WORK_HELD_SENTENCE = "Paperclip is holding this task until its saved work is settled.";
 
@@ -81,6 +117,14 @@ export function classifiedRunFailure(run: {
   previousSessionUnconfirmed?: boolean;
   resultJson?: Record<string, unknown> | null;
 }): NonNullable<TaskInterruptionPresentation["failure"]> & { cause?: NativePromptRefusalCause } {
+  const refusal = readProviderInputRefusal(run.resultJson);
+  if (refusal) {
+    return {
+      code: refusal.code,
+      title: "Message not sent",
+      detail: providerInputRefusalGuidance(refusal.fieldPath, refusal.source).short,
+    };
+  }
   let code = run.errorCode ?? "run_failed";
   if (code === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND) {
     const cause = nativePromptRefusalCause(run.resultJson?.nativeTurnPromptRefusalCause);
@@ -606,7 +650,10 @@ export function buildStrandedRecoveryEscalationNotice(input: {
       body: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)),
       nextAction: nativePromptRefusalDetail(nativePromptRefusalCause(input.sourceRun?.resultJson?.nativeTurnPromptRefusalCause)), tone: "danger" as const }
     : null;
-  const seed = inputFailure ?? connectionFailure ?? (workspaceScan ? {
+  const providerInputRefusal = readProviderInputRefusal(input.sourceRun?.resultJson);
+  const providerInputRefusalSeed = providerInputRefusal
+    ? buildProviderInputRefusalNoticeSeed(providerInputRefusal.fieldPath, providerInputRefusal.source) : null;
+  const seed = inputFailure ?? connectionFailure ?? providerInputRefusalSeed ?? (workspaceScan ? {
     ...workspaceScan,
     body: retriesItself
       ? `Paperclip could not prepare the workspace before the agent started. ${workspaceScan.nextAction}`

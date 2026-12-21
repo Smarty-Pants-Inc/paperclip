@@ -106,7 +106,7 @@ import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
-import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, isProviderInputIdHoldsValueError, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
 import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
@@ -492,7 +492,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
   try {
     return await selectHeartbeatRuntimeOnce(db, input);
   } catch (error) {
-    const code = error instanceof Error ? error.message : "";
+    const code = isProviderInputIdHoldsValueError(error)
+      ? PROVIDER_INPUT_ID_HOLDS_VALUE : error instanceof Error ? error.message : "";
     // An id that holds a value fails only the carried answers whose own card holds it (withheld-answers.ts); values that
     // cannot be checked at all leave every carried answer unsent.
     if (code === PROVIDER_INPUT_ID_HOLDS_VALUE) {
