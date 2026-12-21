@@ -160,7 +160,7 @@ import { parseObject } from "../../adapters/utils.js";
 import { resumePreservedResultFinalization } from "../preserved-result-finalization.js";
 import { isNativeRunnerOwnershipHeld, nativeManualAdmissionOwnerColumns, nativeRunnerOwnershipNotHeldCondition,
   NativeRunnerOwnershipUnverifiedError, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE } from "../native-runtime/native-runner-ownership.js";
-import { NATIVE_STOP_ACK_WAIT_MS, waitForRecordedNativeCancellation } from "../native-runtime/native-cancellation-delivery.js";
+import { NATIVE_STOP_ACK_WAIT_MS, isAcceptedNativeStopAcknowledgement, waitForRecordedNativeCancellation } from "../native-runtime/native-cancellation-delivery.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { readNativeStartupCleanup, acknowledgeNativeStartupCleanup } from "../native-runtime/native-startup-cleanup.js";
 import { prepareNativeStartupRequeue } from "../native-runtime/native-startup-requeue.js";
@@ -1944,11 +1944,24 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       processGroupId: recorded.processGroupId, processStartedAt }) ? "local_process_exit" : null;
   }
 
-  function deliveredBudgetCancellationResult(run: typeof heartbeatRuns.$inferSelect, deliveredAt: Date) {
-    const startup = parseObject(run.resultJson?.startupCancellation);
+  function hasConfirmedStopAcknowledgement(run: typeof heartbeatRuns.$inferSelect, resultJson: unknown = run.resultJson) {
+    const result = parseObject(resultJson);
+    if (parseObject(result.executionCancellation).state === "acknowledged") return true;
+    const intent = parseObject(result.nativeCancellation);
+    return intent.schema === "paperclip.native-cancellation.v1" && intent.runId === run.id
+      && intent.companyId === run.companyId && intent.issueId === run.nativeIssueId
+      && intent.scope === "run" && intent.reasonCode === "cancellation_run_only"
+      && isAcceptedNativeStopAcknowledgement(result)
+      && typeof intent.intentAuditId === "string" && intent.intentAuditId.length > 0;
+  }
+
+  function deliveredBudgetCancellationResult(run: typeof heartbeatRuns.$inferSelect, resultJson: Record<string, unknown>, deliveredAt: Date) {
+    const startup = parseObject(resultJson.startupCancellation);
     const intent = parseObject(startup.budgetEnforcement);
-    return intent.scopeType ? { startupCancellation: { ...startup,
-      budgetEnforcement: { ...intent, deliveredAt: deliveredAt.toISOString() } } } : {};
+    if (!intent.scopeType || typeof intent.deliveredAt === "string"
+      || !hasConfirmedStopAcknowledgement(run, resultJson)) return {};
+    return { startupCancellation: { ...startup,
+      budgetEnforcement: { ...intent, deliveredAt: deliveredAt.toISOString() } } };
   }
 
   async function settleStartupCleanup(run: { id: string; companyId: string }): Promise<boolean> {
@@ -2374,10 +2387,14 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               }
             }
             // A failed run awaiting a native retry has no cancellable status for a concurrent
-            // budget fence, and its acknowledged no-op Stop has no dispatch proof to wait on.
+            // budget fence, and an acknowledged no-op Stop with no dispatch proof (such as a
+            // job still before its ownership claim) must finish now, as an ordinary Stop does.
             if (options.deferNativeAckFinish && run.runtimeMode === "native" && run.status !== "failed") {
-              throw conflict("Stop is recorded; the native session will stop before the sweep answers.",
-                { code: "native_stop_pending", runId: run.id });
+              const observed = await getRun(run.id);
+              if (observed && isAcceptedNativeStopAcknowledgement(observed.resultJson)) {
+                throw conflict("Stop is recorded; the native session will stop before the sweep answers.",
+                  { code: "native_stop_pending", runId: run.id });
+              }
             }
             if (running) {
               await terminateHeartbeatRunProcess({
@@ -2447,6 +2464,38 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             persistedCancellationRun = await getRun(run.id);
           }
           const persistedCancellationResult = parseObject(persistedCancellationRun?.resultJson);
+          // A scheduler placeholder has no process to acknowledge.
+          // Preserve its normal release policy instead of treating
+          // it as an operator stop of provider work.
+          const terminalResultBeforeReceipt = {
+            ...persistedCancellationResult,
+            ...(resultJson ?? {}),
+            ...(processCancellationSettlement && agent && running && (
+              (Number.isInteger(running.child.pid) && (running.child.pid ?? 0) > 0) ||
+              (Number.isInteger(running.processGroupId) && (running.processGroupId ?? 0) > 0)
+            )
+              ? mergeRunStopMetadataForAgent(agent, "cancelled", {
+                  resultJson: {
+                    ...resultJson,
+                    executionCancellation: { state: "acknowledged", acknowledgedAt: finishedAt.toISOString() },
+                  },
+                  errorCode, errorMessage: reason,
+                })
+              : {}),
+            // The native cancellation helper may have advanced a durable
+            // pending intent to its acknowledged state after `run` was
+            // first read. Never let that stale snapshot overwrite the
+            // authoritative post-dispatch acknowledgement.
+            ...(Object.hasOwn(
+              persistedCancellationResult,
+              "nativeCancellation",
+            )
+              ? {
+                  nativeCancellation:
+                    persistedCancellationResult.nativeCancellation,
+                }
+              : {}),
+          };
           return await setRunStatusFromLive(
             run.id,
             "cancelled",
@@ -2461,40 +2510,11 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               Object.keys(persistedCancellationResult).length > 0
                 ? {
                     resultJson: {
-                      ...persistedCancellationResult,
-                      ...(resultJson ?? {}),
-                      // A scheduler placeholder has no process to acknowledge.
-                      // Preserve its normal release policy instead of treating
-                      // it as an operator stop of provider work.
-                      ...(processCancellationSettlement && agent && running && (
-                        (Number.isInteger(running.child.pid) && (running.child.pid ?? 0) > 0) ||
-                        (Number.isInteger(running.processGroupId) && (running.processGroupId ?? 0) > 0)
-                      )
-                        ? mergeRunStopMetadataForAgent(agent, "cancelled", {
-                            resultJson: {
-                              ...resultJson,
-                              executionCancellation: { state: "acknowledged", acknowledgedAt: finishedAt.toISOString() },
-                            },
-                            errorCode, errorMessage: reason,
-                          })
-                        : {}),
-                      // Commit this receipt with the terminal transition. A
-                      // crash after provider Stop cannot strand an undispatched
-                      // queued run whose normal path needs no process receipt.
-                      ...deliveredBudgetCancellationResult(run, finishedAt),
-                      // The native cancellation helper may have advanced a durable
-                      // pending intent to its acknowledged state after `run` was
-                      // first read. Never let that stale snapshot overwrite the
-                      // authoritative post-dispatch acknowledgement.
-                      ...(Object.hasOwn(
-                        persistedCancellationResult,
-                        "nativeCancellation",
-                      )
-                        ? {
-                            nativeCancellation:
-                              persistedCancellationResult.nativeCancellation,
-                          }
-                        : {}),
+                      ...terminalResultBeforeReceipt,
+                      // Commit this receipt with the terminal transition only when
+                      // the Stop itself has a confirmed acknowledgement. Otherwise
+                      // keep the committed budget intent pending for enforcement.
+                      ...deliveredBudgetCancellationResult(run, terminalResultBeforeReceipt, finishedAt),
                       ...(Object.hasOwn(persistedCancellationResult, "nativeStartupCleanup")
                         ? { nativeStartupCleanup: persistedCancellationResult.nativeStartupCleanup } : {}),
                     },
