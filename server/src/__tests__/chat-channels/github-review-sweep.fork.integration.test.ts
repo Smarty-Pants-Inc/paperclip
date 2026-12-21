@@ -5,7 +5,7 @@ import { agentWakeupRequests, chatActions, chatDeliveries, chatEndpoints, chatGi
 import type { ChatChannelService } from "../../services/chat-channels.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
-import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
+import { type TestDb, FakeChatSdkRuntime, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
@@ -45,7 +45,8 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       const method = init?.method ?? "GET";
       if (url.pathname === "/repos/paperclipai/paperclip/pulls" && method === "GET") {
         listReads.push(url.search);
-        return Response.json(url.searchParams.get("page") === "1" ? open : []);
+        const page = Number(url.searchParams.get("page")), size = Number(url.searchParams.get("per_page"));
+        return Response.json(open.slice((page - 1) * size, page * size));
       }
       const one = /^\/repos\/paperclipai\/paperclip\/pulls\/([0-9]+)$/.exec(url.pathname);
       if (one && method === "GET") {
@@ -227,6 +228,49 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     expect({ reviews: (await reviewsOf(418, head)).length, checks: (await checkActionsOf(head)).length }).toEqual(before);
     expect(await sweepLines()).toHaveLength(0);
   });
+
+  it("starts at most ten reviews per endpoint in a window, over two servers sharing the database", async () => {
+    const f = await fixture();
+    // A second server: its own chat service on the same database.
+    const other = h.createService(new FakeChatSdkRuntime(), f.providerFetch).service;
+    const heads = Array.from({ length: 12 }, (_, i) => (i + 10).toString(16).repeat(40).slice(0, 40));
+    f.setOpen(heads.map((head, i) => pull(100 + i, head)));
+    const t0 = Date.now();
+    expect(await f.sweep(t0)).toEqual({ started: 0 });
+    expect(await other.processGitHubReviewSweep(t0)).toEqual({ started: 0 });
+
+    const both = await Promise.all([f.sweep(t0 + GRACE_MS), other.processGitHubReviewSweep(t0 + GRACE_MS)]);
+    expect(both[0].started + both[1].started).toBe(10);
+    await expect.poll(async () => (await Promise.all(heads.map((head, i) => f.reviewsOf(100 + i, head))))
+      .filter(rows => rows.length).length, { timeout: 20_000 }).toBe(10);
+    expect(await f.sweepLines()).toHaveLength(10);
+
+    // The next window starts the other two, and no head gets a second review.
+    const next = await Promise.all([f.sweep(t0 + GRACE_MS + 5 * 60_000), other.processGitHubReviewSweep(t0 + GRACE_MS + 5 * 60_000)]);
+    expect(next[0].started + next[1].started).toBe(2);
+    await expect.poll(async () => (await Promise.all(heads.map((head, i) => f.reviewsOf(100 + i, head))))
+      .map(rows => rows.length), { timeout: 20_000 }).toEqual(heads.map(() => 1));
+    expect(new Set((await f.sweepLines()).map(row => row.providerActionId)).size).toBe(12);
+  }, 120_000);
+
+  it("reaches an eligible pull request behind a thousand refused ones, over bounded ticks", async () => {
+    const f = await fixture();
+    const head = "9".repeat(40);
+    const drafts = Array.from({ length: 1000 }, (_, i) => pull(2000 + i, (i + 1).toString(16).padStart(40, "a"), { draft: true }));
+    // GitHub lists the newest first: the eligible pull request is at position 1,001, on page 11.
+    f.setOpen([...drafts, pull(1999, head)]);
+    // Ticks at 0, 15 and 30 minutes: the second one first sees it, the third starts it.
+    const t0 = Date.now();
+    const started = [];
+    for (let tick = 0; tick < 3; tick++) started.push((await f.sweep(t0 + tick * GRACE_MS)).started);
+    expect(started).toEqual([0, 0, 1]);
+    await expect.poll(async () => (await f.reviewsOf(1999, head)).length, { timeout: 10_000 }).toBe(1);
+    expect((await f.checkActionsOf(head)).map(row => row.payload.admitted)).toEqual([true]);
+    // Each tick read ten pages, and together they read all eleven.
+    expect(f.listReads).toHaveLength(30);
+    expect(new Set(f.listReads).size).toBe(11);
+    expect(await f.sweepLines()).toHaveLength(1);
+  }, 180_000);
 
   describe("a head the policy refuses", () => {
     it.each([

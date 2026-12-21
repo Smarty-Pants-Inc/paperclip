@@ -27,8 +27,14 @@ export const GITHUB_REVIEW_SWEEP_INTERVAL_MS = 5 * 60_000;
 /** How long an admitted head waits for its review before the sweep starts one. Also the least time between two attempts. */
 export const GITHUB_REVIEW_SWEEP_GRACE_MS = 15 * 60_000;
 export const GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS = 3;
-/** Reviews one period starts per endpoint at most; the rest wait for the next period. */
+/**
+ * Reviews the sweep starts per endpoint in one window of five minutes, over every
+ * server sharing the database; the rest wait for the next window.
+ */
 export const GITHUB_REVIEW_SWEEP_MAX_STARTS = 10;
+/** One start slot of an endpoint's window. Its row is reserved with the attempt's claim. */
+export const GITHUB_REVIEW_SWEEP_SLOT_KIND = "github_review_sweep_slot";
+/** Pages of open pull requests one tick reads per repository; the next tick goes on from there. */
 const MAX_PAGES = 10;
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 const PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"] as const;
@@ -46,6 +52,8 @@ type OpenPull = {
 
 type Start = (endpoint: EndpointRow, event: GitHubReviewEventContext) => Promise<boolean>;
 
+class GitHubReviewSweepWindowFull extends Error {}
+
 export const githubReviewSweepDisabled = () => process.env[GITHUB_REVIEW_SWEEP_DISABLED_ENV] === "true";
 
 /**
@@ -59,16 +67,40 @@ export const githubReviewSweepDisabled = () => process.env[GITHUB_REVIEW_SWEEP_D
 export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; start: Start }) {
   /** When this process first saw each admitted head. A restart only delays a head by one grace period. */
   const firstSeen = new Map<string, number>();
+  /**
+   * Each repository's pass over its open pull requests: the next page to read,
+   * and the heads seen so far in this pass. A tick reads at most MAX_PAGES
+   * pages from there, going on from page 1 when a pass ends, so a repository
+   * with more pages is read in turn over several ticks and no page is left out.
+   */
+  const passes = new Map<string, { page: number; heads: Set<string> }>();
 
-  async function listOpenPulls(request: Awaited<ReturnType<typeof githubBotRepositoryClient>>, repository: string) {
+  async function listOpenPulls(request: Awaited<ReturnType<typeof githubBotRepositoryClient>>, repository: string, scope: string) {
     const path = `/repos/${repository.split("/").map(encodeURIComponent).join("/")}/pulls`;
-    const pulls: OpenPull[] = [];
-    for (let page = 1; page <= MAX_PAGES; page++) {
-      const batch = await request<OpenPull[]>(`${path}?state=open&per_page=100&page=${page}`);
-      pulls.push(...batch);
-      if (batch.length < 100) break;
+    let pass = passes.get(scope) ?? { page: 1, heads: new Set<string>() };
+    passes.set(scope, pass);
+    const start = pass.page;
+    let wrapped = false;
+    const pulls = new Map<number, OpenPull>();
+    for (let read = 0; read < MAX_PAGES; read++) {
+      // Each page at most once per tick.
+      if (wrapped && pass.page >= start) break;
+      const batch = await request<OpenPull[]>(`${path}?state=open&per_page=100&page=${pass.page}`);
+      for (const pull of batch) {
+        pulls.set(pull.number, pull);
+        pass.heads.add(`${scope}${pull.number}:${pull.head.sha.toLowerCase()}:`);
+      }
+      if (batch.length === 100) { pass.page++; continue; }
+      // The pass has read every page: forget heads it did not see, so the map
+      // stays as small as the open pull requests, and start the next pass.
+      const seen = pass.heads;
+      for (const key of firstSeen.keys()) if (key.startsWith(scope) && !seen.has(key)) firstSeen.delete(key);
+      pass = { page: 1, heads: new Set<string>() };
+      passes.set(scope, pass);
+      if (start === 1) break;
+      wrapped = true;
     }
-    return pulls;
+    return [...pulls.values()];
   }
 
   /** The endpoint's first delivery for this head, from its review rows and its review checks. */
@@ -150,24 +182,45 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     return { reason: "no_review_started" as const, attempt: attempts.length + 1, prefix };
   }
 
+  /**
+   * The attempt's claim and one start slot of the endpoint's window, in one
+   * transaction. Null when another tick or server holds the attempt; throws
+   * GitHubReviewSweepWindowFull, keeping no claim, when every slot is taken.
+   */
+  async function claimAttempt(endpoint: EndpointRow, event: GitHubReviewEventContext, payload: Record<string, unknown>, now: number) {
+    const window = Math.floor(now / GITHUB_REVIEW_SWEEP_INTERVAL_MS);
+    return db.transaction(async tx => {
+      const [claim] = await tx.insert(chatActions).values({
+        companyId: endpoint.companyId, endpointId: endpoint.id, kind: GITHUB_REVIEW_SWEEP_KIND,
+        providerActionId: event.deliveryId, status: "processed", payload,
+      }).onConflictDoNothing().returning({ id: chatActions.id });
+      if (!claim) return null;
+      for (let slot = 1; slot <= GITHUB_REVIEW_SWEEP_MAX_STARTS; slot++) {
+        const [taken] = await tx.insert(chatActions).values({
+          companyId: endpoint.companyId, endpointId: endpoint.id, kind: GITHUB_REVIEW_SWEEP_SLOT_KIND,
+          providerActionId: `review-sweep-slot:${window}:${slot}`, status: "processed",
+          payload: { window, slot, attempt: event.deliveryId },
+        }).onConflictDoNothing().returning({ id: chatActions.id });
+        if (taken) return claim;
+      }
+      throw new GitHubReviewSweepWindowFull();
+    });
+  }
+
   async function sweepRepository(endpoint: EndpointRow, resource: typeof chatEndpointResources.$inferSelect,
-    repositoryId: string, now: number, canRun: () => boolean, failures: unknown[], allowance: number) {
+    repositoryId: string, now: number, canRun: () => boolean, failures: unknown[]) {
     let request: Awaited<ReturnType<typeof githubBotRepositoryClient>>;
     try {
       request = await githubBotRepositoryClient(db, endpoint.companyId, endpoint.id, repositoryId, options.fetchImpl);
     } catch (error) {
       // A connection that cannot mint a token has no reviews to start either.
-      if (error instanceof HttpError && error.status === 409) return 0;
+      if (error instanceof HttpError && error.status === 409) return { started: 0, windowFull: false };
       throw error;
     }
-    const pulls = await listOpenPulls(request, resource.providerResourceId);
-    // Forget heads that are no longer open here, so the map stays as small as the open pull requests.
-    const scope = `${endpoint.id}:review-sweep:${repositoryId}:`;
-    const open = new Set(pulls.map(pull => `${scope}${pull.number}:${pull.head.sha.toLowerCase()}:`));
-    for (const key of firstSeen.keys()) if (key.startsWith(scope) && !open.has(key)) firstSeen.delete(key);
+    const pulls = await listOpenPulls(request, resource.providerResourceId, `${endpoint.id}:review-sweep:${repositoryId}:`);
     let started = 0;
     for (const pull of pulls) {
-      if (!canRun() || started >= allowance) break;
+      if (!canRun()) break;
       // The event a `synchronize` delivery would carry for the pull request as it is now.
       const event = githubAutomaticReviewEvent({ action: "synchronize", repository: { id: repositoryId,
         full_name: resource.providerResourceId }, sender: pull.user, pull_request: { ...pull, draft: pull.draft ?? false } }, "");
@@ -179,12 +232,16 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
       if (!decision) continue;
       event.deliveryId = `${decision.prefix}${decision.attempt}`;
       // The attempt's id is its claim: two ticks or two servers cannot both take it.
-      const [claim] = await db.insert(chatActions).values({
-        companyId: endpoint.companyId, endpointId: endpoint.id, kind: GITHUB_REVIEW_SWEEP_KIND,
-        providerActionId: event.deliveryId, status: "processed",
-        payload: { repositoryId, repository: event.repository, pullNumber: event.pullNumber, headSha: event.headSha,
-          attempt: decision.attempt, reason: decision.reason, sweptAt: now },
-      }).onConflictDoNothing().returning({ id: chatActions.id });
+      let claim: Awaited<ReturnType<typeof claimAttempt>>;
+      try {
+        claim = await claimAttempt(endpoint, event, { repositoryId, repository: event.repository,
+          pullNumber: event.pullNumber, headSha: event.headSha, attempt: decision.attempt, reason: decision.reason,
+          sweptAt: now }, now);
+      } catch (error) {
+        // The endpoint's window is full: the rest waits for the next window.
+        if (error instanceof GitHubReviewSweepWindowFull) return { started, windowFull: true };
+        throw error;
+      }
       if (!claim) continue;
       let accepted = false;
       try {
@@ -196,7 +253,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
         .where(eq(chatActions.id, claim.id));
       if (accepted) started++;
     }
-    return started;
+    return { started, windowFull: false };
   }
 
   /** One period: every enabled repository of every GitHub endpoint whose review tools are on. */
@@ -212,22 +269,20 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
     const failures: unknown[] = [];
     for (const { endpoint, configuration } of endpoints) {
       if (!configuration.toolsEnabled) continue;
-      let startedHere = 0;
       const resources = await db.select().from(chatEndpointResources).where(and(
         eq(chatEndpointResources.companyId, endpoint.companyId), eq(chatEndpointResources.endpointId, endpoint.id),
         eq(chatEndpointResources.enabled, true), eq(chatEndpointResources.availability, "available"),
       ));
       for (const resource of resources) {
         if (!canRun()) return { started };
-        if (startedHere >= GITHUB_REVIEW_SWEEP_MAX_STARTS) break;
         const repositoryId = String(resource.metadata?.providerRepositoryId ?? "");
         if (!/^[1-9][0-9]*$/.test(repositoryId)) continue;
         if (effectiveGitHubReviewPolicy(configuration, repositoryId).invocation === "mentions_only") continue;
         try {
-          const count = await sweepRepository(endpoint, resource, repositoryId, now, canRun, failures,
-            GITHUB_REVIEW_SWEEP_MAX_STARTS - startedHere);
-          startedHere += count;
-          started += count;
+          const swept = await sweepRepository(endpoint, resource, repositoryId, now, canRun, failures);
+          started += swept.started;
+          // This endpoint's window is full: its other repositories wait for the next window.
+          if (swept.windowFull) break;
         } catch (error) {
           failures.push(error);
         }
