@@ -1,16 +1,16 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
 import { agents, companies, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { updateWorkspacePreferenceSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { workspacePreferenceService } from "../services/workspace-preferences.js";
-import { assertBoard, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertPersonalCompanyAccess, hasCompanyAccess, personalCompanyReadScope } from "./authz.js";
 
 export function workspacePreferenceRoutes(db: Db) {
   const router = Router();
-  const preferencesFor = (actor: Express.Request["actor"]) =>
-    workspacePreferenceService(db, actor.source === "local_implicit" ? "local_implicit" : actor.companyIds);
+  // A choice names a company's agent, so it is read only where its edit's company rule passes.
+  const preferencesFor = (req: Request) => workspacePreferenceService(db, personalCompanyReadScope(req));
   const paths = ["/workspace-preferences/me", "/companies/:companyId/workspace-preferences/me"];
   router.use(paths, (req, res, next) => {
     assertBoard(req);
@@ -19,7 +19,7 @@ export function workspacePreferenceRoutes(db: Db) {
     next();
   });
   router.get("/workspace-preferences/me", async (req, res) => {
-    res.json(await preferencesFor(req.actor).get(req.actor.userId!));
+    res.json(await preferencesFor(req).get(req.actor.userId!));
   });
   router.put("/companies/:companyId/workspace-preferences/me", validate(updateWorkspacePreferenceSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -30,15 +30,19 @@ export function workspacePreferenceRoutes(db: Db) {
       && !req.actor.memberships?.some(member => member.companyId === companyId && member.status === "active")) {
       throw forbidden("User does not have active company access");
     }
+    const requested = req.body.reasoningDisplay;
+    // A board key keeps the full company rules, including scoped-key restrictions.
+    if (requested) assertPersonalCompanyAccess(req, companyId);
     if (!await db.query.companies.findFirst({ where: eq(companies.id, companyId) })) throw notFound("Company not found");
-    const reasoningDisplay = req.body.reasoningDisplay;
-    if (reasoningDisplay && !await db.query.agents.findFirst({
-      where: and(eq(agents.id, reasoningDisplay.agentId), eq(agents.companyId, companyId)), columns: { id: true },
-    })) throw notFound("Agent not found");
-    res.json(await preferencesFor(req.actor).set(companyId, req.actor.userId!, {
+    const agent = requested && await db.query.agents.findFirst({
+      where: and(eq(agents.id, requested.agentId), eq(agents.companyId, companyId)), columns: { id: true },
+    });
+    if (requested && !agent) throw notFound("Agent not found");
+    res.json(await preferencesFor(req).set(companyId, req.actor.userId!, {
       coordinatorWorkspaceEnabled: req.body.coordinatorWorkspaceEnabled,
       timeZone: req.body.timeZone,
-      reasoningDisplay,
+      // The lookup matches the id in any letter case; keep the agent's own, so one agent has one entry.
+      reasoningDisplay: requested && agent ? { ...requested, agentId: agent.id } : undefined,
     }));
   });
   return router;

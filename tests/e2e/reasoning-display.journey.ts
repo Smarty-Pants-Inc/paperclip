@@ -6,6 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { expect, test, type Browser, type BrowserContext, type Page, type TestInfo } from "@playwright/test";
 
+type Preference = { reasoningDisplay?: Record<string, string> };
+
 // A person's Show reasoning choice for one agent holds wherever they open that
 // agent's chat again. The server here is a real authenticated instance on a
 // persistent embedded database, so it can be restarted mid-journey.
@@ -15,6 +17,7 @@ const INSTANCE = path.join(HOME, "instances", "default");
 const LOG = path.join(ROOT, "test-results", "reasoning-display-server.log");
 const OWNER = { name: "Reasoning Owner", email: "owner@reasoning.test", password: "reasoning-owner-password" };
 const OTHER = { name: "Other Person", email: "other@reasoning.test", password: "reasoning-other-password" };
+const VIEWER = { name: "Viewer Person", email: "viewer@reasoning.test", password: "reasoning-viewer-password" };
 const OWNER_KEY = "paperclip:browser-data-owner";
 // One throwaway signing secret per run, the same across restarts so sessions survive them.
 const AUTH_SECRET = randomBytes(32).toString("hex");
@@ -251,14 +254,29 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       let failed = 0;
       const countFailure = (request: { url(): string; method(): string }) => { if (isSave(request)) failed += 1; };
       page.on("requestfailed", countFailure);
+      // The first save waits for this release, so the second choice is made while both saves are outstanding.
+      let release = () => {};
+      const released = new Promise<void>(resolve => { release = resolve; });
+      const sent: string[] = [];
       await page.route("**/workspace-preferences/me", async route => {
         if (route.request().method() !== "PUT") return route.fallback();
-        await new Promise(resolve => setTimeout(resolve, 1_000));
+        sent.push(route.request().postDataJSON()?.reasoningDisplay?.display);
+        if (sent.length === 1) await released;
         await route.abort();
       });
-      await select.selectOption("inline");
-      await select.selectOption("folded");
+      try {
+        await select.selectOption("inline");
+        await expect.poll(() => sent, { message: "the first save, held" }).toEqual(["inline"]);
+        await select.selectOption("folded");
+        await expect(select, "the second choice, made while the first save is held").toHaveValue("folded");
+        // Saves run one at a time: the second waits behind the held first, so both are outstanding.
+        expect(sent, "the saves sent while the first is held").toEqual(["inline"]);
+      } finally {
+        release();
+      }
       await soft.poll(() => failed, { message: "the failed saves", timeout: 15_000 }).toBe(2);
+      soft(sent, "the two saves, in the order chosen").toEqual(["inline", "folded"]);
+      soft(await savedChoice(first.id), "the saved choice after two failed saves").toBe("folded");
       await page.unroute("**/workspace-preferences/me");
       page.off("requestfailed", countFailure);
       await soft(saveError, "the error after two failed saves").toBeVisible();
@@ -287,16 +305,26 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
 
     await test.step("a choice made while an import is on its way wins", async () => {
       await page.evaluate(key => localStorage.setItem(key, "folded"), earlierKey(racing.id));
-      let held = false;
+      // The import waits for this release, so the choice below is made while the import is held.
+      let release = () => {};
+      const released = new Promise<void>(resolve => { release = resolve; });
+      let held: unknown;
       await page.route("**/workspace-preferences/me", async route => {
         if (route.request().method() !== "PUT" || held) return route.fallback();
-        held = true;
-        await new Promise(resolve => setTimeout(resolve, 1_500));
+        held = route.request().postDataJSON();
+        await released;
         await route.fallback();
       });
-      const select = await openChat(page, racing.id);
-      await soft.poll(() => held, "the import on its way").toBe(true);
-      await select.selectOption("inline");
+      const select = page.locator('select[aria-label="Show reasoning"]');
+      try {
+        await openChat(page, racing.id);
+        await expect.poll(() => held, "the import on its way").toEqual({ reasoningDisplay: { agentId: racing.id, display: "folded", onlyIfUnset: true } });
+        await select.selectOption("inline");
+        await expect(select, "the choice made while the import is held").toHaveValue("inline");
+        expect(await savedChoice(racing.id), "the saved choice while the import is held").toBeUndefined();
+      } finally {
+        release();
+      }
       await soft.poll(() => savedChoice(racing.id), "the saved choice after an edit during the import").toBe("inline");
       await soft(select, "the row after an edit during the import").toHaveValue("inline");
       await page.unroute("**/workspace-preferences/me");
@@ -344,6 +372,25 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       await expect(await openChat(page, second.id)).toHaveValue("inline");
     });
 
+    await test.step("an agent's id in upper case changes that agent's one entry", async () => {
+      const [edited, imported] = [await agent("Edited"), await agent("Imported")];
+      const save = (agentId: string, display: string, onlyIfUnset?: true) =>
+        api(page, `/api/companies/${company.id}/workspace-preferences/me`, "PUT", { reasoningDisplay: { agentId, display, onlyIfUnset } });
+      await save(edited.id, "folded");
+      await save(edited.id.toUpperCase(), "inline");
+      await save(imported.id, "folded");
+      await save(imported.id.toUpperCase(), "inline", true);
+      const entries = (choices: Record<string, string> | undefined, agentId: string) =>
+        Object.entries(choices ?? {}).filter(([key]) => key.toLowerCase() === agentId.toLowerCase());
+      const preference = await api<Preference>(page, "/api/workspace-preferences/me");
+      const { boardBootstrap } = await api<{ boardBootstrap: { workspacePreference: Preference } }>(page, "/api/auth/get-session");
+      for (const [label, choices] of [["GET", preference.reasoningDisplay], ["bootstrap", boardBootstrap.workspacePreference.reasoningDisplay]] as const) {
+        soft(entries(choices, edited.id), `an edit in upper case: ${label}`).toEqual([[edited.id, "inline"]]);
+        soft(entries(choices, imported.id), `an import in upper case after a saved choice: ${label}`).toEqual([[imported.id, "folded"]]);
+      }
+      await soft(await openChat(page, edited.id), "the row after an edit in upper case").toHaveValue("inline");
+    });
+
     const member = await test.step("another account never sees it", async () => {
       const other = await browserAt(browser, info);
       contexts.push(other);
@@ -368,7 +415,6 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
         await api(member, `/api/invites/${invite}/accept`, "POST", { requestType: "human" });
       }
 
-      type Preference = { reasoningDisplay?: Record<string, string> };
       const read = "/api/workspace-preferences/me";
       const save = (id: string) => `/api/companies/${id}/workspace-preferences/me`;
       const choice = (agentId: string, display: string) => ({ reasoningDisplay: { agentId, display } });
@@ -412,6 +458,49 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       soft(updated.reasoningDisplay, "suspended membership: PUT").toEqual(onlyA);
       await api(page, path, "PATCH", { status: "active" });
       await sessionChoices("restored membership", { ...onlyA, [shared.id]: "folded" });
+
+      // A key restricted by channels or actions is refused every unrestricted company route, and this one's choices.
+      const before = (await api<Preference>(member, read)).reasoningDisplay;
+      expect(before, "the session's choices before the restricted keys").toEqual({ [second.id]: "folded", [shared.id]: "folded" });
+      for (const [label, scopes] of [["actions", { actions: ["issues.read"] }], ["channels", { channels: ["general"] }]] as const) {
+        const minted = await fetch(`${origin}/api/board-api-keys`, {
+          method: "POST",
+          headers: { Origin: origin, "Content-Type": "application/json", Cookie: cookies.map(c => `${c.name}=${c.value}`).join("; ") },
+          body: JSON.stringify({ name: `Restricted by ${label}`, scopes }),
+        });
+        expect(minted.status).toBe(201);
+        const restricted = await minted.json();
+        expect(restricted.scopes).toEqual(scopes);
+        const auth = { Authorization: `Bearer ${restricted.token}`, "Content-Type": "application/json", Origin: origin };
+        const own = await fetch(origin + read, { headers: auth });
+        expect(own.status).toBe(200);
+        soft((await own.json()).reasoningDisplay, `key restricted by ${label}: GET`).toBeUndefined();
+        const zone = await fetch(origin + save(a), { method: "PUT", headers: auth, body: JSON.stringify({ timeZone: "UTC" }) });
+        expect(zone.status).toBe(200);
+        soft((await zone.json()).reasoningDisplay, `key restricted by ${label}: time zone PUT`).toBeUndefined();
+        const edit = await fetch(origin + save(a), { method: "PUT", headers: auth, body: JSON.stringify(choice(second.id, "inline")) });
+        soft({ status: edit.status, code: (await edit.json()).code }, `key restricted by ${label}: choice PUT`).toEqual({ status: 403, code: "scope_denied" });
+        soft((await api<Preference>(member, read)).reasoningDisplay, `key restricted by ${label}: the session's choices after`).toEqual(before);
+      }
+    });
+
+    await test.step("a viewer's own session saves and reads back its own choice", async () => {
+      const context = await browserAt(browser, info);
+      contexts.push(context);
+      const viewer = await context.newPage();
+      await signUp(viewer, VIEWER);
+      const { inviteUrl } = await api<{ inviteUrl: string }>(page, `/api/companies/${company.id}/invites`, "POST", {
+        allowedJoinTypes: "human", humanRole: "viewer",
+      });
+      await api(viewer, `/api/invites/${new URL(inviteUrl, page.url()).pathname.split("/").at(-1)}/accept`, "POST", { requestType: "human" });
+      const { members } = await api<{ members: { membershipRole: string; status: string; user: { email: string } | null }[] }>(page, `/api/companies/${company.id}/members`);
+      const membership = members.find(row => row.user?.email === VIEWER.email);
+      expect({ role: membership?.membershipRole, status: membership?.status }, "the invited person's membership").toEqual({ role: "viewer", status: "active" });
+      const saved = await api<Preference>(viewer, `/api/companies/${company.id}/workspace-preferences/me`, "PUT", { reasoningDisplay: { agentId: second.id, display: "folded" } });
+      soft(saved.reasoningDisplay, "a viewer's own choice: PUT").toEqual({ [second.id]: "folded" });
+      soft((await api<Preference>(viewer, "/api/workspace-preferences/me")).reasoningDisplay, "a viewer's own choice: GET").toEqual({ [second.id]: "folded" });
+      const { boardBootstrap } = await api<{ boardBootstrap: { workspacePreference: Preference } }>(viewer, "/api/auth/get-session");
+      soft(boardBootstrap.workspacePreference.reasoningDisplay, "a viewer's own choice: bootstrap").toEqual({ [second.id]: "folded" });
     });
   } finally {
     for (const context of contexts) await context.close();
