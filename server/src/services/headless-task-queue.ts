@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import { and, eq, gte, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1073,6 +1074,7 @@ export async function releaseTaskClaim(
       .returning();
 
     if (finalChannel && finalChannel.id !== issue.channelId) {
+      if (issue.channelId) await recordTaskContentWithdrawn(tx, { companyId: issue.companyId, issueIds: [issue.id] });
       await tx
         .update(channels)
         .set({ lastActivityAt: now, updatedAt: now })

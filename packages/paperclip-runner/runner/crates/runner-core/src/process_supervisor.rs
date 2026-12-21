@@ -832,12 +832,18 @@ pub(crate) fn read_bounded_line<R: BufRead>(
 pub struct ProviderEventSource<'a> {
     pub(crate) fd: BorrowedFd<'a>,
     pub(crate) buffered: bool,
+    /// Buffered text becomes deliverable at this instant even if the pipe stays quiet.
+    pub(crate) wake_at: Option<Instant>,
 }
 
 #[cfg(unix)]
 impl<'a> ProviderEventSource<'a> {
     pub fn new(fd: BorrowedFd<'a>, buffered: bool) -> Self {
-        Self { fd, buffered }
+        Self {
+            fd,
+            buffered,
+            wake_at: None,
+        }
     }
 
     pub(crate) fn with_buffered(mut self, buffered: bool) -> Self {

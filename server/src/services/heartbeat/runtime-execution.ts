@@ -1,3 +1,4 @@
+import type { ConnectionReplay } from "../connection-instructions.js";
 import { needsLegacyGateway } from "../native-runtime/app-tool-contract.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
@@ -173,7 +174,7 @@ export interface HeartbeatRuntimeExecutionInput {
   };
   runtime: Pick<Selected, "nativeExecution" | "nativeRunnerInstanceId" | "pluginTaskDescription" | "toolRefreshOnResume" | "getNativeFreshSessionHandoff"> & {
     /** The checkpoint selection's authorization for a session saved with this run's availability notice (warm recovery reuses it). */
-    allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+    allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
     /** The checkpoint selection's authorization for an edited instructions entry (warm recovery reuses it). Handed over whole by resumeAuthorizationsFor. */
     allowPiInstructionChange?: boolean;
     allowPiSkillVersionChange?: boolean;

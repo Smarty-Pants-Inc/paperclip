@@ -6919,6 +6919,19 @@ function runnerEnvironment(
     }
     Object.assign(environment, githubCredentialEnvironment(explicitSource), configuredEnvironment(taskEnvironmentSource));
   }
+  // This is a runner policy, not a provider setting. Apply it after both
+  // provider filtering and the task's configured environment projection.
+  const intervalKey = "PAPERCLIP_RUN_EVENT_COALESCE_MS";
+  if (environment.PAPERCLIP_CONFIGURED_ENV_KEYS) {
+    const names: string[] = JSON.parse(environment.PAPERCLIP_CONFIGURED_ENV_KEYS);
+    const kept = names.filter(name => name.toUpperCase() !== intervalKey);
+    if (kept.length !== names.length) {
+      for (const name of names) if (name.toUpperCase() === intervalKey) delete environment[name];
+      environment.PAPERCLIP_CONFIGURED_ENV_KEYS = JSON.stringify(kept);
+    }
+  }
+  const interval = process.env[intervalKey]?.trim();
+  if (interval && /^\d+$/.test(interval)) environment[intervalKey] = interval;
   return environment;
 }
 
