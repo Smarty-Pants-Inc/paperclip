@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { nativeHarnessBackups, type Db } from "@paperclipai/db";
 import { z } from "zod";
 import { redactCurrentUserValue } from "../../log-redaction.js";
@@ -10,8 +10,8 @@ import { logActivity } from "../activity-log.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { redactRegisteredSecretValues, registeredSecretValuesForRuns } from "../run-secret-redaction.js";
-import { verifiedPiSession } from "./native-harness-session-export.js";
-import { previousSession, type SessionCaller } from "./previous-session.js";
+import { NativeHarnessSessionExportError, verifiedPiSession } from "./native-harness-session-export.js";
+import { previousSession, previousSessionRefusal, type SessionCaller } from "./previous-session.js";
 import { companyScreenValues, readableRuns, unsafeField } from "./trace-search-tool.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
 
@@ -24,8 +24,7 @@ export const PREVIOUS_SESSION_DEFINITION = {
   } },
 };
 const args = z.object({ offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(25).default(10) }).strict();
-const refusal = (code: "not_yours" | "no_previous_session" | "no_backup" | "verify_failed" | "invalid_arguments") =>
-  ({ outcome: "failed", code } as const);
+class InvalidHistory extends Error {}
 
 // Never project arbitrary JSON, tool arguments/results, thinking or provider metadata.
 function* messages(session: Buffer) {
@@ -35,8 +34,11 @@ function* messages(session: Buffer) {
     const line = session.subarray(start, newline < 0 ? session.length : newline);
     start += line.length + 1;
     if (!line.length) continue;
-    const entry = JSON.parse(decoder.decode(line));
+    let entry;
+    try { entry = JSON.parse(decoder.decode(line)); }
+    catch { throw new InvalidHistory(); }
     if (entry?.type !== "message") continue;
+    if (!entry.message || typeof entry.message !== "object") throw new InvalidHistory();
     const { role, content } = entry.message;
     if (role !== "user" && role !== "assistant") continue;
     const text = typeof content === "string" ? content : Array.isArray(content)
@@ -76,32 +78,43 @@ async function page(db: Db, companyId: string, ids: string[], session: Buffer, o
 export async function readPreviousSession(db: Db, caller: SessionCaller & { storage?: StorageService }, input: unknown,
   authorize: () => Promise<AuthorizationActor>) {
   const parsed = args.safeParse(input);
-  if (!parsed.success) return refusal(parsed.error.issues.some(issue => issue.code === "unrecognized_keys") ? "not_yours" : "invalid_arguments");
+  if (!parsed.success) return parsed.error.issues.some(issue => issue.code === "unrecognized_keys")
+    ? { outcome: "failed", code: "not_yours", message: "You cannot select a session, run, agent or task." }
+    : { outcome: "failed", code: "invalid_arguments", message: "Use a nonnegative integer offset and a limit from 1 to 25." };
   const { agentId, companyId, issueId, runId } = caller;
   try {
     const actor = await authorize();
     const prior = await previousSession(db, caller);
-    if (!prior) return refusal("no_previous_session");
-    if (!prior.nativeId) return refusal("no_backup");
-    if (!prior.allowed || (await readableRuns(db, actor, companyId, prior.ids)).size !== prior.ids.length) return refusal("not_yours");
+    if (!prior) return { outcome: "failed", code: "no_previous_session", message: "You have no previous session on this task in this conversation generation." };
+    if (prior.refusal) return prior.refusal;
+    if ((await readableRuns(db, actor, companyId, prior.ids)).size !== prior.ids.length) return previousSessionRefusal("not_yours");
     const [backup] = await db.select().from(nativeHarnessBackups).where(and(
-      eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId),
-      inArray(nativeHarnessBackups.runId, prior.ids), inArray(nativeHarnessBackups.status, ["current", "superseded"]),
-    )).orderBy(desc(nativeHarnessBackups.createdAt), desc(nativeHarnessBackups.id)).limit(1);
-    if (!backup) return refusal("no_backup");
+      eq(nativeHarnessBackups.id, prior.backupId), eq(nativeHarnessBackups.companyId, companyId),
+      eq(nativeHarnessBackups.issueId, issueId), inArray(nativeHarnessBackups.runId, prior.ids),
+    ));
+    if (!backup) return previousSessionRefusal("no_backup");
+    if (backup.reference.byteSize !== prior.byteSize) return previousSessionRefusal("verify_failed");
     const session = await verifiedPiSession({ db, backup, agentId, expectedProvider: prior.providerId,
       storage: caller.storage ?? getStorageService(), cipher: createLocalEncryptedCipher("read", { readOnly: true }),
       signal: AbortSignal.timeout(60_000) });
     const result = await page(db, companyId, prior.ids, session, parsed.data.offset, parsed.data.limit);
     const current = await previousSession(db, caller);
-    if (!current?.allowed || current.nativeId !== prior.nativeId || current.providerId !== prior.providerId || current.ids.join() !== prior.ids.join()
-      || (await readableRuns(db, await authorize(), companyId, current.ids)).size !== current.ids.length) return refusal("not_yours");
+    if (!current || current.refusal || current.backupId !== prior.backupId || current.nativeId !== prior.nativeId || current.providerId !== prior.providerId || current.ids.join() !== prior.ids.join()
+      || (await readableRuns(db, await authorize(), companyId, current.ids)).size !== current.ids.length) return previousSessionRefusal("not_yours");
     await logActivity(db, { companyId, actorType: "agent", actorId: agentId, agentId, issueId, runId,
       action: "previous_session.redacted_viewed", entityType: "heartbeat_run", entityId: backup.runId,
       details: { rawPayloadRevealed: false } });
     return result;
-  } catch {
-    // Storage, key, parser and secret registry errors can contain sensitive data.
-    return refusal("verify_failed");
+  } catch (error) {
+    // Only fixed messages leave the server. Registry and database failures do
+    // not mean the sealed object failed an integrity check.
+    if (error instanceof InvalidHistory) return previousSessionRefusal("invalid_history");
+    if (error instanceof NativeHarnessSessionExportError) {
+      if (error.code === "export_storage_unavailable" || error.code === "export_deadline") {
+        return previousSessionRefusal("storage_unavailable");
+      }
+      return previousSessionRefusal("verify_failed");
+    }
+    return previousSessionRefusal("read_unavailable");
   }
 }
