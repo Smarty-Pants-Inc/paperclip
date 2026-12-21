@@ -719,10 +719,17 @@ type Answer = { status: number; body: any };
       }
       return total;
     };
+    // The company-level rows (no half named): an owner's or an admin's switch change, one per real change.
+    const companyRows = async (server: Started, admin: string, companyId: string) => {
+      const events = (await call(server, "GET", `${links(companyId)}/audit?limit=500`, asSession(admin))).body.events as any[];
+      expect(events.length).toBeLessThan(500);
+      return events.filter((event) => event.linkId === null).length;
+    };
     const measure = async () => {
       const [h1, h2] = [await halvesOne(), await halvesTwo()];
       return {
         audit: [await auditRows(one, ids.admin1, elm, h1), await auditRows(two, ids.admin2, ids.bluebird, h2)],
+        companyRows: [await companyRows(one, ids.admin1, elm), await companyRows(two, ids.admin2, ids.bluebird)],
         confirmations: [h1, h2].map((halves) => halves.reduce((sum, half) => sum + (half.exchange?.confirmations ?? 0), 0)),
       };
     };
@@ -733,20 +740,26 @@ type Answer = { status: number; body: any };
       await vi.waitFor(async () => expect((await halvesOne()).filter((half) => half.pairConfirmed)).toHaveLength(count), { timeout: 30_000, interval: 250 });
     }
     const after = await measure();
-    // Three Off and On cycles of twelve links: no new audit row on either server; each half counts three more confirmations.
+    // Three Off and On cycles of twelve links: no new per-link audit row on either server. The server whose setting
+    // is turned writes one company-level row per real change (six), the other server none; each half counts three
+    // more confirmations.
     expect({
       audit: [after.audit[0] - before.audit[0], after.audit[1] - before.audit[1]],
+      companyRows: [after.companyRows[0] - before.companyRows[0], after.companyRows[1] - before.companyRows[1]],
       confirmations: [after.confirmations[0] - before.confirmations[0], after.confirmations[1] - before.confirmations[1]],
-    }).toEqual({ audit: [0, 0], confirmations: [3 * count, 3 * count] });
+    }).toEqual({ audit: [0, 0], companyRows: [6, 0], confirmations: [3 * count, 3 * count] });
     // The statement ids each half holds stay within its cap of 20 on both servers: the one turned and the other.
-    const held = async (server: Started, halves: any[]) => {
+    const held = async (server: Started, companyId: string, halves: any[]) => {
       const rows = await server.db.$client.unsafe(
-        "select link_id, count(*)::int as n from primary_agent_link_seen_statements where link_id = any($1::uuid[]) group by link_id",
-        [halves.map((half) => half.id)],
+        "select link_id, count(*)::int as n from primary_agent_link_seen_statements where company_id = $1 and link_id = any($2::uuid[]) group by link_id",
+        [companyId, halves.map((half) => half.id)],
       ) as unknown as Array<{ n: number }>;
       return Math.max(0, ...rows.map((row) => row.n));
     };
-    expect([await held(one, await halvesOne()), await held(two, await halvesTwo())].every((most) => most <= 20)).toBe(true);
+    // The other server holds the last cycle's hellos under its own company, so the scoped count is not empty there.
+    const most = [await held(one, elm, await halvesOne()), await held(two, ids.bluebird, await halvesTwo())];
+    expect(most[1]).toBeGreaterThan(0);
+    expect(most.every((value) => value <= 20)).toBe(true);
   }, 240_000);
   /** A second app on server one's database, from fresh module instances: as after a restart, or a second process. */
   async function startAppOn(connectionString: string, publicBase: string) {
@@ -827,7 +840,7 @@ type Answer = { status: number; body: any };
       const answers: number[] = [];
       for (let index = 0; index < 25; index += 1) answers.push((await peer.send(one, ids.acorn, kim, remoteKim, { kind: "hello", generation: 0 })).status);
       const rows = await one.db.$client.unsafe(
-        "select count(*)::int as n from primary_agent_link_seen_statements where link_id = $1", [linkId],
+        "select count(*)::int as n from primary_agent_link_seen_statements where company_id = $1 and link_id = $2", [ids.acorn, linkId],
       ) as unknown as Array<{ n: number }>;
       const audit = (await call(one, "GET", `${links(ids.acorn)}/audit?linkId=${linkId}&limit=500`, asSession(ids.admin1))).body.events.length;
       expect({ held: rows[0]?.n, limited: answers.filter((status) => status === 429).length, audit })
