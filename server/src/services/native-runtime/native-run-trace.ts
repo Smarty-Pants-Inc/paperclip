@@ -253,6 +253,7 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "operation",
   "provider",
   "reason",
+  "removedDigests",
   "runtime",
   "skipReason",
   "stateSource",
