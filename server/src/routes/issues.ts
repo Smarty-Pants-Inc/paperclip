@@ -41,7 +41,9 @@ import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../serv
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
-import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
+import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, hasPiTaskModelChoice, isNativePiAgent, normalizePiIssueModelSelection, piChatCatalogEnvironmentId, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
+import { validatePiTaskSelection } from "../services/pi-selection-eligibility.js";
+import { managedSandboxRequired } from "../services/managed-sandbox-host-floor.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -4302,18 +4304,25 @@ export function issueRoutes(
   const environmentsSvc = environmentService(db);
 
   async function managedPiSelectionEnvironment(
-    issue: Pick<IssueRouteSnapshot, "conversationAgentId" | "executionWorkspaceSettings">,
+    issue: Pick<IssueRouteSnapshot, "companyId" | "projectId" | "executionPolicy" | "executionWorkspaceSettings">,
     agent: { id: string; adapterType: string; adapterConfig: unknown; defaultEnvironmentId: string | null },
     submittedEnvironmentId?: string | null,
     readDb = db,
   ) {
-    if (issue.conversationAgentId !== agent.id || !isNativePiAgent(agent) || !agent.defaultEnvironmentId
-      || submittedEnvironmentId
-      || parseIssueExecutionWorkspaceSettings(issue.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId) return undefined;
-    const [environment, settings] = await Promise.all([
-      (readDb === db ? environmentsSvc : environmentService(readDb)).getById(agent.defaultEnvironmentId),
-      (readDb === db ? instanceSettings : instanceSettingsService(readDb)).getReadOnly(),
-    ]);
+    if (!isNativePiAgent(agent)) return undefined;
+    const settings = await (readDb === db ? instanceSettings : instanceSettingsService(readDb)).getReadOnly();
+    if (!settings || settings.general.executionMode === "kubernetes") return undefined;
+    const selected = submittedEnvironmentId !== undefined ? submittedEnvironmentId
+      : parseIssueExecutionWorkspaceSettings(issue.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId;
+    // A task may override placement only under the same trust boundary as a fresh run.
+    const trust = selected ? await resolveAgentTrustForIssue({ agentId: agent.id }, issue.companyId, issue) : null;
+    if (trust?.kind === "denied") return undefined;
+    const id = (trust?.kind === "low_trust_review" ? selected : null) ?? agent.defaultEnvironmentId ?? settings.defaultEnvironmentId;
+    const service = readDb === db ? environmentsSvc : environmentService(readDb);
+    let environment = id ? await service.getById(id) : null;
+    if ((!id || environment?.driver === "local") && managedSandboxRequired(settings.experimental)) {
+      environment = await service.findManagedSandboxEnvironment(issue.companyId);
+    }
     return piChatCatalogEnvironmentId(environment, settings);
   }
 
@@ -16860,15 +16869,18 @@ export function issueRoutes(
           await assertAgentTaskPiLevel(req, existing.companyId, resultingHolderAgentId, updateFields.assigneeAdapterOverrides, "task_reassign");
         }
       }
-      if (updateFields.assigneeAdapterOverrides !== undefined && modelAssigneeId) {
-        const modelAgent = await agentsSvc.getById(modelAssigneeId);
+      if (updateFields.assigneeAdapterOverrides !== undefined) {
+        const modelAgent = modelAssigneeId ? await agentsSvc.getById(modelAssigneeId) : null;
+        if (modelAgent?.companyId !== existing.companyId && (parseObject(updateFields.assigneeAdapterOverrides).aiConnection != null
+          || (modelAssigneeId && hasPiTaskModelChoice(updateFields.assigneeAdapterOverrides)))) {
+          throw unprocessable("Choose an agent before selecting an AI connection.", { code: "pi_selection_connection_unavailable" });
+        }
         if (modelAgent?.companyId === existing.companyId) {
-          updateFields.assigneeAdapterOverrides = normalizePiIssueModelSelection(modelAgent, updateFields.assigneeAdapterOverrides);
-          await validatePiGatewayModelSelection(db, modelAgent,
-            existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null, updateFields.assigneeAdapterOverrides,
-            req.actor.type === "board" && req.actor.userId === existing.conversationUserId
-              ? { id: existing.id, environmentId: () => managedPiSelectionEnvironment(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId) }
-              : undefined);
+          updateFields.assigneeAdapterOverrides = await validatePiTaskSelection(db, {
+            companyId: existing.companyId, issueId: existing.id, agent: modelAgent, refreshGateway: true,
+            responsibleUserId: existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null,
+            environmentId: () => managedPiSelectionEnvironment(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId),
+          }, updateFields.assigneeAdapterOverrides);
           if (modelAgent.adapterType === "paperclip_runner" && parseObject(modelAgent.adapterConfig).provider === "pi_rpc") {
             let previous = existing.assigneeAdapterOverrides;
             // Invalid old rows must remain repairable with a qualified pick.
@@ -22655,12 +22667,14 @@ export function issueRoutes(
           // An accepted request keeps its receipt even if the chat is now paused or its settings changed.
           if (!existing && sendHold) return null;
           const agent = sendState?.agent;
-          if (!existing && lockedSelection && agent && isNativePiAgent(agent)) {
-            await validatePiGatewayModelSelection(txDb, agent, userId, lockedSelection.assigneeAdapterOverrides, {
-              id: issue.id,
+          if (!existing && lockedSelection) {
+            if (!agent && parseObject(lockedSelection.assigneeAdapterOverrides).aiConnection != null) {
+              throw unprocessable("The selected AI connection is not available to this agent.", { code: "pi_selection_connection_unavailable" });
+            }
+            if (agent) await validatePiTaskSelection(txDb, {
+              companyId: issue.companyId, issueId: issue.id, agent, responsibleUserId: userId,
               environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
-              send: true,
-            });
+            }, lockedSelection.assigneeAdapterOverrides);
           }
           // The person's choice for this message wins; with none, the agent's own default applies while a reply runs.
           const agentChatDelivery = !existing && !req.body.chatDelivery ? readAgentChatDelivery(sendState?.agent?.runtimeConfig) : null;

@@ -245,6 +245,14 @@ export async function piChatCatalogModels(environmentId: string) {
   return models.size ? [...models].map(([id, row]) => ({ id: `paperclip/${id}`, label: id, ...row })) : null;
 }
 
+export function piGatewayHeaders(auth: "none" | "api_key" | "bearer", credential: () => Promise<string>) {
+  return async (): Promise<Record<string, string>> => {
+    if (auth === "none") return {};
+    const value = await credential();
+    return auth === "api_key" ? { "x-api-key": value } : { Authorization: `Bearer ${value}` };
+  };
+}
+
 async function getPiGatewaySelection(
   db: Db,
   agent: PiSelectionAgent,
@@ -257,23 +265,21 @@ async function getPiGatewaySelection(
     "pi_rpc", saved, parseObject(parseObject(overrides).adapterConfig),
   );
   if (typeof config.model !== "string" || !config.model) return;
-  const binding = aiRuntimeConnectionBindingSchema.safeParse(parseObject(agent.runtimeConfig).aiConnection).data;
+  const picked = parseObject(overrides).aiConnection;
+  const binding = aiRuntimeConnectionBindingSchema.safeParse(picked ?? parseObject(agent.runtimeConfig).aiConnection).data;
+  if (picked != null && binding?.mode !== "shared") return;
   // Router pools own their model selection; unmanaged Pi providers have no
   // server-owned gateway connection to consult.
   if (!binding || binding.mode === "router") return;
   const service = aiConnectionService(db);
   const selection = await service.select({ companyId: agent.companyId, agentId: agent.id, userId: responsibleUserId,
     adapterType: agent.adapterType, runnerProvider: "pi_rpc", model: config.model, binding,
-    allowLegacyValidation: true,
+    allowLegacyValidation: picked == null,
   }).catch(() => null);
   if (!selection) return; // Existing connection validation owns access/config errors.
   const route = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai).data?.routing;
   if (!route || !["gateway", "local"].includes(route.kind)) return;
-  const headers = async (): Promise<Record<string, string>> => {
-    if (route.auth === "none") return {};
-    const credential = await service.runtimeCredential(selection);
-    return route.auth === "api_key" ? { "x-api-key": credential } : { Authorization: `Bearer ${credential}` };
-  };
+  const headers = piGatewayHeaders(route.auth, () => service.runtimeCredential(selection));
   return { config, model: config.model, url: aiRoutingBaseUrl(route, "pi_rpc"), connectionId: selection.connection.id, headers, protocol: route.protocol };
 }
 

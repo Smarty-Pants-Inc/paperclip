@@ -1,11 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import { eq } from "drizzle-orm";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { environments, instanceSettings } from "@paperclipai/db";
+import { agents, connectionGrantMembers, connectionGrants, environments, heartbeatRuns, instanceSettings, issueComments, issues,
+  toolApplications, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import request from "supertest";
 import { afterAll, beforeAll, expect, it } from "vitest";
+import { issueRoutes } from "../routes/issues.js";
 import { agentRoutes } from "../routes/agents.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -27,10 +31,20 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
   const ctx = useEmbeddedPostgres("pi-selection-");
   const previous = process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT;
   const roots: Record<string, string> = {};
+  let gatewayUrl: string;
+  const gateway = createServer((req, res) => {
+    if (!req.url?.startsWith("/limited/")) res.writeHead(503).end();
+    else res.end(JSON.stringify({ data: [{ id: "claude-sample" }] }));
+  });
   beforeAll(async () => {
+    await new Promise<void>(done => gateway.listen(0, "127.0.0.1", done));
+    const address = gateway.address();
+    if (!address || typeof address === "string") throw new Error("No gateway address");
+    gatewayUrl = `http://127.0.0.1:${address.port}`;
     await ctx.db.insert(instanceSettings).values({}).onConflictDoNothing();
   });
   afterAll(async () => {
+    await new Promise<void>(done => gateway.close(() => done()));
     if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT;
     else process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT = previous;
     for (const root of Object.values(roots)) await rm(root, { recursive: true, force: true });
@@ -63,6 +77,152 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     expect(res.status, res.text).toBe(200);
     return res.body;
   }
+
+  async function fixture(options: { task?: boolean; known?: boolean; noChat?: boolean } = {}) {
+    const { companyId, actor, userId } = await seedCompanyWithBoardAccess(ctx.db, "Selection");
+    const environmentId = await pin(options.noChat ? { anthropic: chatModels.anthropic } : chatModels, limits);
+    const applicationId = randomUUID();
+    await ctx.db.insert(toolApplications).values({ id: applicationId, companyId, name: "Gateway", type: "mcp_http" });
+    const agentId = randomUUID();
+    async function install(name: string, protocol: string, ids: string[], target: "company" | "agent" = "company") {
+      const connectionId = randomUUID(), grantId = randomUUID();
+      const provider = protocol === "messages" ? "anthropic" : "openai";
+      const method = "api_key";
+      const routing = { kind: "gateway", protocol, auth: "none", models: ids.map(id => ({ id })),
+        baseUrl: gatewayUrl + (options.known ? "/limited" : "/unknown") };
+      await ctx.db.insert(toolConnections).values({
+        id: connectionId, companyId, applicationId, uid: connectionId, name, connectionPurpose: "ai",
+        transport: "runtime_auth", status: "active", enabled: true, healthStatus: "ok", config: { ai: { provider, method, routing } },
+      });
+      await ctx.db.insert(connectionGrants).values({ id: grantId, companyId, connectionId, kind: "organization" });
+      await ctx.db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: target,
+        targetId: target === "company" ? companyId : agentId });
+      return { mode: "shared", connectionId, grantId, provider, method };
+    }
+    const own = await install("Messages", "messages", ["claude-sample"]);
+    await ctx.db.insert(agents).values({ id: agentId, companyId, name: "Writer", role: "engineer", status: "idle",
+      adapterType: "paperclip_runner", defaultEnvironmentId: environmentId, runtimeConfig: { aiConnection: own },
+      adapterConfig: { provider: "pi_rpc", model: claude.id, piRpcThinkingLevel: "xhigh" } });
+    const responses = await install("Responses", "responses", ["gpt-sample", "gpt-unpacked"]);
+    const deep = await install("Chat gateway", "chat", ["deepseek-sample"], "agent");
+    const issueId = randomUUID();
+    await ctx.db.insert(issues).values({ id: issueId, companyId, title: "Pick a model", status: "in_progress",
+      assigneeAgentId: agentId, responsibleUserId: userId,
+      ...(!options.task ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" as const } : {}) });
+    const app = routeApp(ctx.db, actor, issueRoutes);
+    const path = `/api/issues/${issueId}`;
+    const save = (assigneeAdapterOverrides: object | null) => request(app).patch(path).send({ assigneeAdapterOverrides });
+    const read = () => request(app).get(path);
+    const send = () => request(app).post(`${path}/comments`).send({ body: "Continue", clientRequestId: randomUUID() });
+    const remove = (id: string) => ctx.db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, id));
+    return { own, responses, deep, save, send, read, remove, install, companyId, issueId, agentId };
+  }
+
+  function pick(aiConnection?: object, model?: string, piRpcThinkingLevel?: string) {
+    return { aiConnection, adapterConfig: { model, piRpcThinkingLevel } };
+  }
+
+  async function refused(response: PromiseLike<request.Response>, code: string, message: RegExp) {
+    const res = await response;
+    expect(res.status, res.body.error).toBe(422);
+    expect(res.body).toMatchObject({ code, error: expect.stringMatching(message) });
+  }
+
+  it("refuses a connection without a model", async () => {
+    const f = await fixture();
+    await refused(f.save(pick(f.deep)), "pi_selection_model_required", /choose a model/i);
+  });
+
+  it("names the eligible row instead of routing a pasted model through the wrong family", async () => {
+    const f = await fixture({ task: true });
+    await f.install("Dedicated", "responses", ["gpt-sample"], "agent");
+    await refused(f.save(pick(undefined, open.id, "high")), "pi_selection_connection_required", /gpt-sample.*Dedicated/);
+  });
+
+  it("refuses an account that is not installed for this agent", async () => {
+    const f = await fixture();
+    await f.remove(f.responses.connectionId);
+    await refused(f.save(pick(f.responses, open.id, "high")), "pi_selection_connection_unavailable", /not available/i);
+  });
+
+  it("does not offer or accept a shared connection outside the responsible person's audience", async () => {
+    const f = await fixture({ task: true });
+    await ctx.db.insert(connectionGrantMembers).values({
+      companyId: f.companyId, grantId: f.responses.grantId, subjectType: "user", subjectId: randomUUID(),
+    });
+    await refused(f.save(pick(f.responses, open.id, "high")), "pi_selection_connection_unavailable", /not available/i);
+    await refused(f.save(pick(undefined, open.id, "high")), "pi_selection_model_unavailable", /No available connection/);
+  });
+
+  it("refuses a mismatched grant instead of dropping the selection", async () => {
+    const f = await fixture({ task: true });
+    await refused(f.save(pick({ ...f.responses, grantId: f.deep.grantId }, open.id, "high")),
+      "pi_selection_connection_unavailable", /not available/i);
+  });
+
+  it("checks the selected protocol's offered levels on tasks and the inherited level in chats", async () => {
+    const task = await fixture({ task: true });
+    await refused(task.save(pick(task.responses, open.id, "medium")), "pi_selection_level_unavailable", /medium.*high, xhigh/);
+    const f = await fixture();
+    for (const level of ["xhigh", undefined]) {
+      await refused(f.save(pick(f.deep, chat.id, level)), "pi_selection_level_unavailable", /xhigh.*off, low, high, max/);
+    }
+  });
+
+  it("does not accept a declaration missing from the pack, a foreign protocol, or an unserved pasted ID", async () => {
+    const f = await fixture({ task: true });
+    await refused(f.save(pick(undefined, "paperclip/gpt-unpacked")), "pi_selection_model_unavailable", /No available connection/);
+    await refused(f.save(pick(f.responses, "paperclip/gpt-unpacked")), "pi_selection_model_unavailable", /does not serve/);
+    await refused(f.save(pick(f.deep, open.id, "high")), "pi_selection_model_unavailable", /does not serve/);
+    for (const id of ["gpt-6.2-sol", "gpt-unknown"]) {
+      await refused(f.save(pick(undefined, id)), "pi_selection_model_unavailable", /No available connection/);
+    }
+  });
+
+  it("does not accept a protocol missing from the environment pack", async () => {
+    const f = await fixture({ noChat: true });
+    await refused(f.save(pick(f.deep, chat.id, "high")), "pi_selection_model_unavailable", /does not serve/);
+  });
+
+  it("saves a listed choice, reads it back and refuses the next Send after removal even with a duplicate", async () => {
+    const f = await fixture();
+    const chosen = pick(f.deep, chat.id, "high");
+    expect((await f.save(chosen)).status).toBe(200);
+    expect((await f.read()).body.assigneeAdapterOverrides).toMatchObject(chosen);
+    await f.install("Alternate", "chat", ["deepseek-sample"]);
+    await f.remove(f.deep.connectionId);
+    await refused(f.send(), "pi_selection_connection_unavailable", /not available/i);
+    expect((await f.read()).body.assigneeAdapterOverrides).toMatchObject(chosen);
+    expect(await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).toHaveLength(0);
+  });
+
+  it("checks stored settings again on Send without requiring the agent default to be listed", async () => {
+    const f = await fixture({ noChat: true });
+    const stored = pick(f.deep, chat.id, "high");
+    await ctx.db.update(issues).set({ assigneeAdapterOverrides: stored }).where(eq(issues.id, f.issueId));
+    await refused(f.send(), "pi_selection_model_unavailable", /does not serve/);
+    await ctx.db.update(agents).set({
+      runtimeConfig: { aiConnection: f.deep },
+      adapterConfig: { provider: "pi_rpc", model: chat.id, piRpcThinkingLevel: "high" },
+    }).where(eq(agents.id, f.agentId));
+    expect((await f.save(null)).status).toBe(200);
+    expect((await f.send()).status).toBe(201);
+  });
+
+  it("uses the selected gateway's list and only retains an unchanged eligible chat choice with a prior run", async () => {
+    const f = await fixture({ known: true });
+    const chosen = pick(f.responses, open.id, "high");
+    await refused(f.save(chosen), "pi_selection_gateway_unavailable", /not offered by the gateway/);
+    await ctx.db.update(issues).set({ assigneeAdapterOverrides: chosen }).where(eq(issues.id, f.issueId));
+    await refused(f.send(), "pi_selection_gateway_unavailable", /not offered by the gateway/);
+    const runId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId,
+      issueId: f.issueId, status: "succeeded", invocationSource: "on_demand" });
+    expect((await f.save(chosen)).status).toBe(200);
+    await refused(f.save(pick(undefined, "gpt-6.2-sol", "high")), "pi_selection_model_unavailable", /No available connection/);
+    await refused(f.save(pick(f.responses, open.id, "xhigh")), "pi_selection_gateway_unavailable", /not offered by the gateway/);
+    await refused(f.save(pick(f.responses, "paperclip/gpt-unpacked", "high")), "pi_selection_model_unavailable", /does not serve/);
+  });
 
   const open = { id: "paperclip/gpt-sample", label: "gpt-sample", levels: ["high", "xhigh"] };
   const claude = { id: "paperclip/claude-sample", label: "claude-sample", levels: ["medium", "xhigh"] };

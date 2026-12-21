@@ -6,10 +6,11 @@ import {
 import { and, eq, or } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import {
-  hasPiTaskModelChoice, isNativePiAgent, piChatHasRun, piChatProvider, piModelExcluded, type PiSelectionAgent,
+  hasPiTaskModelChoice, isNativePiAgent, normalizePiIssueModelSelection, piChatHasRun, piChatProvider, piGatewayHeaders, piModelExcluded,
+  type PiSelectionAgent,
 } from "../adapters/pi-model-selection.js";
 import { parseObject } from "../adapters/utils.js";
-import { HttpError } from "../errors.js";
+import { HttpError, unprocessable } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { listGatewayModels, peekGatewayModels } from "./gateway-models.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "./native-runtime/provider-profile.js";
@@ -102,11 +103,9 @@ async function prepare(db: Db, scope: Scope) {
     const provider = piChatProvider(route.protocol);
     const pack = provider ? catalog?.get(provider) : null;
     const url = aiRoutingBaseUrl(route, "pi_rpc");
-    const offered = refresh ? await listGatewayModels(url, async (): Promise<Record<string, string>> => {
-      if (route.auth === "none") return {};
-      const credential = await service.runtimeCredential(selection);
-      return route.auth === "api_key" ? { "x-api-key": credential } : { Authorization: `Bearer ${credential}` };
-    }, connection.id) : peekGatewayModels(url, connection.id);
+    const offered = refresh
+      ? await listGatewayModels(url, piGatewayHeaders(route.auth, () => service.runtimeCredential(selection)), connection.id)
+      : peekGatewayModels(url, connection.id);
     return { aiConnection, connectionName: connection.name, protocol: route.protocol, pack, offered,
       declared: new Set(route.models.map(item => aiRoutingModel(route, "pi_rpc", item.id))) };
   }
@@ -179,7 +178,7 @@ async function candidates(db: Db, { companyId, agent }: Scope) {
 }
 
 function defaultRow(scope: Scope, reason: string): PiSelectionRow {
-  const saved = parseObject(scope.agent.adapterConfig);
+  const saved = parseObject(scope.companyId === scope.agent.companyId ? scope.agent.adapterConfig : null);
   const model = typeof saved.model === "string" && !piModelExcluded(saved.model.replace(/^paperclip\//, "")) ? saved.model : "";
   return { model, family: family(model), aiConnection: null, connectionName: null, protocol: null, harness: "pi_rpc",
     levels: [], level: null, isAgentDefault: true, available: false, unavailableReason: reason };
@@ -217,6 +216,28 @@ export async function listPiSelectionRows(db: Db, scope: Scope): Promise<PiSelec
   } catch {
     return [defaultRow(scope, lookupFailed.message)];
   }
+}
+
+/** Project exactly what the runtime consumes. A task that inherits everything
+ * does not opt its agent into picker validation. */
+export async function validatePiTaskSelection<T>(
+  db: Db,
+  scope: Omit<Scope, "environmentId"> & { environmentId: () => Promise<string | undefined>; refreshGateway?: boolean },
+  overrides: T,
+): Promise<T> {
+  const { agent } = scope;
+  const { aiConnection } = parseObject(overrides);
+  if (aiConnection == null && !isNativePiAgent(agent)) return overrides;
+  const normalized = normalizePiIssueModelSelection(agent, overrides);
+  if (aiConnection == null && !hasPiTaskModelChoice(normalized)) return normalized;
+  const config = parseObject(parseObject(normalized).adapterConfig);
+  const effective = projectPaperclipRunnerTaskConfig("pi_rpc", agent.adapterConfig, config);
+  const result = await evaluatePiSelection(db, {
+    ...scope, environmentId: await scope.environmentId(), aiConnection,
+    model: aiConnection != null ? config.model : effective.model, level: piRpcThinking(effective),
+  });
+  if (!result.ok) throw unprocessable(result.message, { code: result.code, retryability: "requires_action" });
+  return normalized;
 }
 
 export async function evaluatePiSelection(db: Db, input: PickInput): Promise<Result> {
