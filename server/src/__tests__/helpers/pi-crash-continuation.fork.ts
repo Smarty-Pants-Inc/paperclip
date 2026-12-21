@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
 import { expect } from "vitest";
-import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, executionWorkspaces, projects,
   heartbeatRuns, issueComments, issues, issueRecoveryActions } from "@paperclipai/db";
 import { fakeCodexAppServer, nativeRestartFixture, waitForCondition } from "./native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
@@ -23,7 +23,7 @@ type DuringCrash = "workspace" | "message" | "publication" | "reset" | "compact"
 
 export function piConversationFixture() {
   const fixture = nativeRestartFixture();
-  async function task(duringCrash?: DuringCrash) {
+  async function task(duringCrash?: DuringCrash, taskDirectory = false) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -88,9 +88,18 @@ child.on('exit', code => process.exit(code ?? 0));
     if (!model) throw new Error("No catalog model supports Pi compaction");
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "pi_rpc", model, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
+    const [project] = taskDirectory ? await db.insert(projects).values({ companyId, name: "Accounts" }).returning() : [];
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
       assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner,
+      ...(project ? { projectId: project.id, executionWorkspacePreference: "reuse_existing", executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "project_primary" as const } } } : {}),
       ...(duringCrash === "chat" ? { conversationAgentId: agentId, conversationUserId: owner, conversationState: "active" } : {}) });
+    if (project) {
+      const cwd = join(root, "task");
+      await mkdir(cwd);
+      const [workspace] = await db.insert(executionWorkspaces).values({ companyId, projectId: project.id, sourceIssueId: issueId,
+        mode: "isolated_workspace", strategyType: "project_primary", name: "Task directory", status: "active", cwd, providerType: "local_fs" }).returning();
+      await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, issueId));
+    }
     let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     async function driver(execution: NativeExecutionInput) {

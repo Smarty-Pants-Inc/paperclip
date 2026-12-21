@@ -4,8 +4,9 @@ import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "vitest";
+import { eq, sql } from "drizzle-orm";
 import { WebSocketServer } from "ws";
-import { environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import { DurablePrpControlPlane, type DurablePrpCheckpoint, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -147,8 +148,18 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
   }, 60_000);
   realProcessIt("a missing Runner state during authority archival does not replace a saved conversation", async () => {
     const t = await open("chat");
-    t.edits.beforeResume = async () => {
+    t.edits.beforeResume = async execution => {
       delete t.edits.beforeResume;
+      const runId = execution.binding.runId, workspaceId = randomUUID();
+      const location = { environmentId: randomUUID(), leaseId: randomUUID(), providerLeaseId: randomUUID(), remoteCwd: t.root };
+      await t.db.insert(executionWorkspaces).values({ id: workspaceId, companyId: t.companyId, sourceIssueId: t.issueId,
+        mode: "isolated", strategyType: "remote", name: "Previous sandbox", providerType: "remote", providerRef: t.root,
+        metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: null,
+          source: { kind: "empty" }, location, writerRunId: runId, dirty: true } } });
+      const remoteWorkspace = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId: location.leaseId,
+        providerLeaseId: location.providerLeaseId, remoteCwd: t.root, epoch: 1, state: "prepared", snapshotId: null };
+      await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ remoteWorkspace })}::jsonb` })
+        .where(eq(heartbeatRuns.id, runId));
       const archive = join(t.root, "empty", "archive");
       const moved = spawnSync("sh", ["-c", REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT, "paperclip-runner-authority-archive",
         join(t.root, "empty", "runner-state.json"), archive, join(archive, "runner-state.json")]);
@@ -157,13 +168,16 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     const [, failed] = await t.wake();
     expect(failed).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: t.first.nativeSessionId });
     expect(failed!.error).toContain("runner_remote_authority_archive_failed");
+    const [owner] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed!.id));
+    expect(owner).toMatchObject({ attempt: 1, resultId: null, failureDetail: { providerEventsExist: false } });
     expect(await t.opens()).toEqual(["thread/start:-"]);
     const runs = await next(t, failed!.id, "system");
+    expect(runs[2]?.contextSnapshot?.wakeReason).toBe("issue_recovery_action_restored");
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
     expect(runs[2]!.status).toBe("succeeded");
   }, 60_000);
-  realProcessIt.each(["system", "task Retry", "run Retry", "comment", "/new"])("unsettled predecessor, then %s", async carrier => {
-    const t = await open("chat");
+  realProcessIt.each(["system", "task Retry", "changed workspace", "run Retry", "comment", "/new"])("unsettled predecessor, then %s", async carrier => {
+    const t = await open("chat", carrier === "task Retry");
     t.edits.beforeResume = async execution => {
       delete t.edits.beforeResume;
       await refuseRetirement(t, execution.binding.runId);
@@ -173,9 +187,14 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
     expect(failed!.error).toContain("runner_port_holder_owner_not_settled");
     expect(await t.opens()).toEqual(["thread/start:-"]);
-    const runs = await next(t, failed!.id, carrier);
+    const runs = await next(t, failed!.id, carrier === "changed workspace" ? "task Retry" : carrier);
     const continued = runs[2];
     expect(runs).toHaveLength(3);
+    if (carrier === "changed workspace") {
+      expect(await t.opens()).toEqual(["thread/start:-"]);
+      expect(continued!.errorCode).toBe("native_checkpoint_resume_refused");
+      return;
+    }
     expect(await t.opens()).toEqual(["thread/start:-", carrier === "/new" ? "thread/start:-" : t.resume]);
     expect(continued!.status, continued!.error ?? "reply").toBe("succeeded");
     if (carrier !== "/new") expect(continued!.nativeSessionId).toBe(t.first.nativeSessionId);
