@@ -7201,8 +7201,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (savedPerson?.kind === "comment") savedPerson = null;
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
-            if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
-              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
+            const stoppedFollower = await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+              { companyId: issue.companyId, runId: explicitContinuation.previousRunId });
+            if (!stoppedFollower) {
+              // A principal's standing rule for an agent chat: the conversation is
+              // kept whenever the AI account stays the same and the kept checkpoint
+              // is usable. Only a named refusal starts fresh.
+              if (isConversation(issue)) {
+                const refusal = await (await import("../native-runtime/retry-keeps-session.js"))
+                  .chatContinuationCheckpointRefusal(tx as unknown as Db, {
+                    companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
+                    sourceRunId: explicitContinuation.previousRunId });
+                if (refusal) {
+                  enrichedContextSnapshot.forceFreshSession = true;
+                  enrichedContextSnapshot.freshSessionReason = refusal;
+                }
+              } else {
+                enrichedContextSnapshot.forceFreshSession = true;
+              }
+            }
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)

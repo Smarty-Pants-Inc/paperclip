@@ -1121,8 +1121,10 @@ export function shouldResetTaskSessionForWake(
 export function describeSessionResetReason(
   contextSnapshot: Record<string, unknown> | null | undefined,
 ) {
-  if (contextSnapshot?.forceFreshSession === true)
-    return "forceFreshSession was requested";
+  if (contextSnapshot?.forceFreshSession === true) {
+    const named = readNonEmptyString(contextSnapshot?.freshSessionReason);
+    return named ?? "forceFreshSession was requested";
+  }
 
   const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
   if (wakeReason === "issue_assigned") return "wake reason is issue_assigned";

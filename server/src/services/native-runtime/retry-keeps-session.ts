@@ -71,6 +71,31 @@ export async function retryKeepsSession(tx: Db, input: RetrySource): Promise<boo
   return await retrySessionDecision(tx, input) === true;
 }
 
+/** A person's explicit continuation of an agent chat keeps the kept conversation
+ * only while the previous run's checkpoint is usable. Returns null when usable,
+ * otherwise the named reason a fresh session is required. Account changes are
+ * named later by session preparation (credentialIdentityResetReason). */
+export async function chatContinuationCheckpointRefusal(tx: Db, input: RetrySource): Promise<string | null> {
+  const [source] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.id, input.sourceRunId), eq(heartbeatRuns.agentId, input.agentId))).limit(1);
+  if (!source) return "the previous run has no kept checkpoint";
+  if (SESSION_CANNOT_CONTINUE_CODES.has(source.errorCode ?? "")
+      || source.errorCode === "native_checkpoint_resume_refused"
+      || record(source.resultJson).nativeExactResumeRefusal !== undefined)
+    return "the previous run's checkpoint was refused";
+  const sessionId = source.nativeSessionId;
+  if (!sessionId) return "the previous run has no kept checkpoint";
+  const [saved] = await tx.select({ params: agentTaskSessions.sessionParamsJson, lastRunId: agentTaskSessions.lastRunId })
+    .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId),
+      eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.adapterType, input.adapterType),
+      eq(agentTaskSessions.taskKey, input.issueId))).limit(1);
+  if (!saved || record(saved.params).sessionId !== sessionId)
+    return "the kept checkpoint is not the chat's saved session";
+  if (saved.lastRunId !== source.id)
+    return "the kept checkpoint is waiting for the previous run to save it";
+  return null;
+}
+
 type RetrySource = { companyId: string; issueId: string; agentId: string; adapterType: string; sourceRunId: string };
 
 /** Only the crash disposition worker waits for publication. An ordinary Retry still needs a positive proof now. */

@@ -652,7 +652,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
     eq(issueRecoveryActions.sourceIssueId, issue.id),
-    or(sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${run.id}`)))
+    or(sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${run.id}`,
+      // The release may record this run's block receipt on a sibling save hold
+      // that is still active for the task. Read it wherever it sits so the save
+      // is settled with the same decision that owns the block.
+      sql`${issueRecoveryActions.evidence}->'nativeFailureBlock'->>'runId' = ${run.id}`,
+      sql`${issueRecoveryActions.evidence}->'legacyCancellationBlock'->>'runId' = ${run.id}`,
+      sql`${issueRecoveryActions.evidence}->'nativeBootstrapFailureBlock'->>'runId' = ${run.id}`)))
     .orderBy(asc(issueRecoveryActions.createdAt), asc(issueRecoveryActions.id)).for("update");
   // Both the interruption worker and the held-work sweep authorize their
   // next turn here. Retire only this attempt's automatic replay permission;
