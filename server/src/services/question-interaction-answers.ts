@@ -6,19 +6,31 @@ import { validateQuestionPatterns } from "./question-pattern-validation.js";
 export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
   if (payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:")) return payload;
   const canonical = new Map(payload.questionSet?.questions.map(question => [question.id, question]));
+  const storage = new Map(payload.questions.map(question => [question.id, question]));
+  // Stored question cards drop customAnswer {enabled:false} for rollback safety
+  // and keep an omitted legacy allowOther flag as the closed-choice marker.
+  const closedByStorageMarker = (question: PaperclipQuestionSetPayload["questions"][number]) => {
+    if (question.answerMode === "text" || question.customAnswer) return false;
+    const legacy = storage.get(question.id);
+    return legacy !== undefined && !("allowOther" in legacy);
+  };
   return {
     ...payload,
     questions: payload.questions.map(question => {
       const source = canonical.get(question.id);
-      const allowOther = source ? source.customAnswer?.enabled !== false : question.allowOther !== false;
+      const allowOther = source
+        ? closedByStorageMarker(source) ? false : source.customAnswer?.enabled !== false
+        : question.allowOther !== false;
       return { ...question, allowOther };
     }),
     ...(payload.questionSet ? { questionSet: {
       ...payload.questionSet,
-      questions: payload.questionSet.questions.map(question =>
-        question.answerMode === "text" || question.customAnswer ? question : {
-          ...question, customAnswer: { enabled: true as const },
-        }),
+      questions: payload.questionSet.questions.map(question => {
+        if (question.answerMode === "text" || question.customAnswer) return question;
+        return closedByStorageMarker(question)
+          ? { ...question, customAnswer: { enabled: false } }
+          : { ...question, customAnswer: { enabled: true as const } };
+      }),
     } } : {}),
   };
 }

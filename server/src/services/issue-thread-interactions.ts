@@ -128,6 +128,7 @@ import {
   connectionIntentResultSchema,
   createIssueThreadInteractionSchema,
   legacyIssueThreadInteractionResolverPolicyAlias,
+  normalizeAskUserQuestionsPayloadForStorage,
   normalizeIssueThreadInteractionResolverPolicy,
   rejectIssueThreadInteractionSchema,
   requestCheckboxConfirmationPayloadSchema,
@@ -7685,7 +7686,7 @@ export function issueThreadInteractionService(
         const [row] = await tx
           .update(issueThreadInteractions)
           .set({
-            payload,
+            payload: normalizeAskUserQuestionsPayloadForStorage(payload),
             status: "answered",
             result: {
               version: 1,

@@ -58,7 +58,7 @@ import {
   trustAuthorizationPolicySchema,
 } from "./trust-policy.js";
 import { objectWithoutDefaults } from "./partial.js";
-import { questionSetToAskUserQuestionsPayload } from "../question-set.js";
+import { normalizeAskUserQuestionsPayloadForStorage, questionSetToAskUserQuestionsPayload } from "../question-set.js";
 import {
   kvLabelValueSchema,
   writableKvLabelKeySchema,
@@ -2529,7 +2529,7 @@ const createAskUserQuestionsPayloadSchema = z.union([
     ...questionSetToAskUserQuestionsPayload(value.questionSet),
     ...value,
   })).pipe(createLegacyAskUserQuestionsPayloadSchema),
-]);
+]).transform(normalizeAskUserQuestionsPayloadForStorage);
 
 export const createIssueThreadInteractionSchema = z.discriminatedUnion("kind", [
   z.object({
