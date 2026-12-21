@@ -177,11 +177,42 @@ test("a queued plain message keeps external images literal and shows its screens
     expect.soft(requests).toEqual([]);
     expect(await text.textContent()).toBe(`${literal}\n\n${code}\n\n${fileLink}`);
     await expect(row.getByRole("img", { name: "example" })).toHaveCount(0);
+    const queuedGeometry = () => page.evaluate(async ({ commentId }) => {
+      const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      const read = () => {
+        const row = document.querySelector(`[data-testid="task-chat-queued-message-${commentId}"]`);
+        const text = row?.querySelector('[data-body-format="plain"]');
+        const image = [...(row?.querySelectorAll("img") ?? [])].find(img => img.getAttribute("alt") === "screen].png");
+        if (!row || !text || !image) return null;
+        const rowBox = row.getBoundingClientRect();
+        const textBox = text.getBoundingClientRect();
+        const imageBox = image.getBoundingClientRect();
+        const imageElement = image as HTMLImageElement;
+        return {
+          rowTop: rowBox.top,
+          textBottom: textBox.bottom,
+          imageTop: imageBox.top,
+          imageLoaded: imageElement.complete && imageElement.naturalWidth > 0,
+        };
+      };
+      await nextFrame();
+      const before = read();
+      await nextFrame();
+      const after = read();
+      if (!before || !after) return null;
+      return {
+        ...after,
+        settled: Math.abs(after.rowTop - before.rowTop) < 0.01,
+        belowText: after.imageTop >= after.textBottom,
+      };
+    }, { commentId: comment.id });
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 844 });
       await expect(image).toBeInViewport({ ratio: 1 });
-      const bounds = await text.boundingBox();
-      expect((await image.boundingBox())!.y).toBeGreaterThanOrEqual(bounds!.y + bounds!.height);
+      await expect.poll(async () => {
+        const geometry = await queuedGeometry();
+        return Boolean(geometry?.imageLoaded && geometry.settled && geometry.belowText);
+      }, { message: `the queued screenshot sits below the text with a settled layout at ${width}px`, timeout: 15_000 }).toBe(true);
       await row.screenshot({ path: testInfo.outputPath(`queued-${width}.png`) });
     }
     expect(requests).toEqual([]);
