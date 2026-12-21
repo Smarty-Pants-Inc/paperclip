@@ -359,6 +359,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // Every compatible candidate (a skill replay, an earlier hashing, an imported managed bundle, any combination) is also
     // compared with the saved session's categories: one that differs in the allowed category alone keeps it.
     candidateConfigMetadata: compatibleConfigMetadata,
+    // Fork: EL-76: on a primary miss only, a Pi session whose saved secret-independent fingerprint still matches is kept.
+    secretIndependentFingerprint: sessionConfigMetadata.secretIndependentFingerprint ?? null,
+    allowSecretIndependentMatch: piSession,
   });
   // What each authorization needs is decided by the candidate that kept the session: the skill versions are nominated when it
   // replays the saved versions, the notice is told when it composes the previous connection instructions. Both can hold at once
