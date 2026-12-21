@@ -25,12 +25,14 @@ import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace, Re
 import { adoptSystemRecovery } from "../services/system-recovery.js";
 import { recoverRetainedWorkspace } from "../services/workspace-recovery.js";
 import { verifiedWorkspaceRepairReceipt } from "../services/workspace-recovery-receipt.js";
-import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
+import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
+import { runExportTurn } from "./helpers/settled-export-runner.fork.js";
+import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
 
 describeEmbeddedPostgres("the first message after a sandbox file save recovers", () => {
   const fixture = nativeRestartFixture();
 
-  async function setup(monitor: boolean) {
+  async function setup(monitor: boolean, processTurn = false) {
     const seeded = await fixture.seedRun(randomUUID());
     const { db, runId, issueId, native } = seeded;
     const { companyId, agentId, runtimeRoot, temporary } = fixture.current;
@@ -80,8 +82,16 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
       return { ...prepared, target };
     };
     const first = await acquire(runId, null);
-    await writeFile(join(first.remoteRoot, "answer.txt"), "previous work\n");
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+    const root = join(runtimeRoot, runId);
+    const common = { db, runId, issueId, companyId, agentId, runtime, first, acquire, root, native, contract };
+    if (processTurn) {
+      const calls = await runExportTurn({ ...common, target: first.target, sessionId: native.normalizedSessionId,
+        runnerInstanceId: native.runnerInstanceId, workspaceId: first.workspace.id });
+      expect(calls.map(c => c.method)).toEqual(["thread/start", "turn/start"]);
+      return common;
+    }
+    await writeFile(join(first.remoteRoot, "answer.txt"), "previous work\n");
     const resultJson = {
       terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, ...(monitor ? { reportedWorkDisposition: "yielded" } : {}) },
       result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: {
@@ -95,12 +105,11 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
       serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
     await db.update(nativeRunFinalizations).set({ phase: "result_accepted", resultId: result.id }).where(eq(nativeRunFinalizations.runId, runId));
     await db.update(heartbeatRuns).set({ nativePhase: "result_accepted" }).where(eq(heartbeatRuns.id, runId));
-    const root = join(runtimeRoot, runId);
     const controller = new DurablePrpControlPlane({ stateDirectory: join(root, "control-plane"),
       identity: { ...fixture.transportOptions(seeded, root).prpIdentity, environmentLeaseId: first.lease.id },
       expectedRunnerVersion: "admitted-version", expectedRunnerDigest: `sha256:${"a".repeat(64)}` });
     await controller.stop();
-    return { db, runId, issueId, companyId, agentId, runtime, first, acquire, root, native, contract };
+    return common;
   }
 
   async function finishSource(f: Awaited<ReturnType<typeof setup>>, phase: string) {
@@ -163,6 +172,32 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
       expect(after).toMatchObject({ phase, failureCode: phase === "committed" ? null : "monitor_wait_authority_lost" });
     }
   }
+
+  realProcessIt("resumes the same provider thread with the saved file and preserves the accepted result", async () => {
+    const f = await setup(false, true);
+    const { db, companyId, agentId, issueId, runId, first, native } = f;
+    const result = async (id: string) => (await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, id)))[0];
+    const accepted = await result(runId);
+    expect(accepted.schemaStatus).toBe("accepted");
+    await finishSource(f, "terminal_failure");
+    const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
+      invocationSource: "assignment", runtimeMode: "native", status: "running", contextSnapshot: { issueId, wakeReason: "issue_commented" } }).returning();
+    const [issue] = await db.update(issues).set({ status: "in_progress", executionRunId: next.id, executionWorkspaceId: first.workspace.id })
+      .where(eq(issues.id, issueId)).returning();
+    await prepareNativeHeartbeatRun({ db, run: next, issue, environmentLeaseId: native.environmentLeaseId });
+    await db.insert(nativeRunFinalizations).values({ runId: next.id, companyId, issueId, phase: "observed" });
+    const successor = await f.acquire(next.id, first.workspace.id);
+    expect(successor.lease.providerLeaseId).not.toBe(first.lease.providerLeaseId);
+    expect(await readFile(join(successor.remoteRoot, "answer.txt"), "utf8")).toBe("previous work\n");
+    const calls = await runExportTurn({ ...f, runId: next.id, previousRunId: runId, target: successor.target,
+      sessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId, workspaceId: first.workspace.id });
+    expect(calls.map(c => c.method)).toEqual(["thread/start", "turn/start", "thread/resume", "turn/start"]);
+    expect(calls[1].thread).toBeTruthy();
+    expect(calls[2].thread).toBe(calls[1].thread);
+    expect(calls[3].thread).toBe(calls[1].thread);
+    expect(await result(runId)).toEqual(accepted);
+    expect(await result(next.id)).toMatchObject({ schemaStatus: "accepted", issueId });
+  }, 90_000);
 
   it.each(["pending", "without files", "receipt pending", "other snapshot", "committed", "terminal_failure", "retryable_failure", "monitor after direct save"])(
     "uses the saved files and only binds a committed Runner: %s", async phase => {
