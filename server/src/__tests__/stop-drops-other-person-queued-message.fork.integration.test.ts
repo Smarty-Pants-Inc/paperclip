@@ -1,0 +1,189 @@
+import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import express from "express";
+import request from "supertest";
+import { and, eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import {
+  agents, agentWakeupRequests, authUsers, companies, companyMemberships, heartbeatRuns,
+} from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
+import { issueRoutes } from "../routes/issues.js";
+import { createStorageService } from "../storage/service.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
+import { waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
+import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
+
+describeAttentionEmbeddedPostgres("a person's Stop keeps another person's queued message (fork)", () => {
+  const h = createAttentionServiceHarness();
+
+  type Person = "a" | "b" | "c";
+  async function fixture() {
+    const { companyId, workerId: agentId } = await h.seedCompany("STP");
+    const now = new Date();
+    const people = { a: randomUUID(), b: randomUUID(), c: randomUUID() };
+    for (const id of Object.values(people)) {
+      await h.db.insert(authUsers).values({ id, name: "Board", email: `${id}@example.test`, createdAt: now, updatedAt: now });
+      await h.db.insert(companyMemberships).values({ companyId, principalId: id, principalType: "user", status: "active", membershipRole: "owner" });
+    }
+    await h.db.update(companies).set({ defaultResponsibleUserId: people.a, defaultDecisionOwnerUserId: people.a }).where(eq(companies.id, companyId));
+    await h.db.update(agents).set({
+      adapterType: "paperclip_runner",
+      adapterConfig: { command: process.execPath, args: ["-e", "console.log('continued')"], cwd: process.cwd() },
+      runtimeConfig: { heartbeat: { wakeOnDemand: true } },
+    }).where(eq(agents.id, agentId));
+    const issueId = await h.insertIssue({
+      companyId, identifier: "STP-1", title: "Check the figures", status: "in_progress",
+      assigneeAgentId: agentId, responsibleUserId: people.a,
+    });
+    const heartbeat = heartbeatService(h.db);
+    const board = (userId: string) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+          memberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+        next();
+      });
+      app.use("/api", issueRoutes(h.db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))));
+      app.use(errorHandler);
+      return request(app);
+    };
+    const stopRun = (userId: string, runId: string) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId }; next(); });
+      app.use("/api", agentRoutes(h.db));
+      app.use(errorHandler);
+      return request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({}).expect(200);
+    };
+    const send = async (person: Person, body: string) =>
+      (await board(people[person]).post(`/api/issues/${issueId}/comments`).send({ body }).expect(201)).body.id as string;
+    const wakes = () => h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    const runs = () => h.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId)));
+    const queuedTurns = async () => (await runs()).filter(run => run.status === "queued");
+    const receipt = async (commentId: string) => (await wakes()).find(wake =>
+      wake.payload?.commentId === commentId && wake.status !== "cancelled");
+    return { companyId, agentId, issueId, people, heartbeat, board, stopRun, send, wakes, runs, queuedTurns, receipt };
+  }
+
+  async function deliverNext(f: Awaited<ReturnType<typeof fixture>>, expected: string[]) {
+    await waitForReal(async () => expect(await f.queuedTurns()).toHaveLength(1), { timeout: 5000 });
+    const [fresh] = await f.queuedTurns();
+    expect(fresh!.contextSnapshot?.wakeCommentIds).toEqual(expected);
+    await h.db.update(agents).set({ adapterType: "process" }).where(eq(agents.id, f.agentId));
+    resetProcessRunAdmissionForTests();
+    await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+    await f.heartbeat.drainActiveRunExecutions();
+    const ids = expected;
+    await waitForReal(async () => expect(await deliveredQueuedCommentIds(h.db, {
+      companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: ids,
+    })).toEqual(new Set(ids)), { timeout: 5000 });
+    const openings = (await f.runs()).flatMap(turn =>
+      (turn.contextSnapshot?.paperclipWake as { comments?: { id: string }[] } | undefined)?.comments ?? []);
+    expect(openings.map(comment => comment.id).filter(id => ids.includes(id))).toEqual(ids);
+    return { fresh: fresh!, openings };
+  }
+
+  it("B's Stop keeps A's queued message for the next Send, in order, and drops B's own", async () => {
+    const f = await fixture();
+    closeProcessRunAdmission();
+    try {
+      const first = await f.send("a", "A: check the figures.");
+      await waitForReal(async () => {
+        expect(await f.queuedTurns()).toMatchObject([{ status: "queued", contextSnapshot: { wakeCommentIds: [first] } }]);
+      }, { timeout: 5000 });
+      const [turn] = await f.queuedTurns();
+      const stopped = await f.send("b", "B: stop this turn.");
+      await waitForReal(async () => expect(await f.receipt(stopped)).toMatchObject({
+        status: "coalesced", runId: turn!.id,
+      }), { timeout: 5000 });
+      expect((await f.runs()).find(run => run.id === turn!.id)?.contextSnapshot?.wakeCommentIds).toEqual([first, stopped]);
+      await f.stopRun(f.people.b, turn!.id);
+      const stoppedTurn = (await f.runs()).find(run => run.id === turn!.id)!;
+      expect(stoppedTurn.status).toBe("cancelled");
+      expect(stoppedTurn.resultJson?.cancelledByUserId).toBe(f.people.b);
+      expect((stoppedTurn.resultJson?.personStop as { returned?: string[] } | undefined)?.returned ?? []).toEqual([stopped]);
+      const next = await f.send("c", "C: please continue.");
+      const { openings } = await deliverNext(f, [first, next]);
+      expect(openings.some(comment => comment.id === stopped)).toBe(false);
+      expect(await deliveredQueuedCommentIds(h.db, {
+        companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: [first, stopped, next],
+      })).toEqual(new Set([first, next]));
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  });
+
+  it("control: A's own Stop keeps B's queued message and drops A's", async () => {
+    const f = await fixture();
+    closeProcessRunAdmission();
+    try {
+      const first = await f.send("a", "A: check the figures.");
+      await waitForReal(async () => expect(await f.queuedTurns()).toHaveLength(1), { timeout: 5000 });
+      const [turn] = await f.queuedTurns();
+      const second = await f.send("b", "B: keep this message.");
+      await waitForReal(async () => expect(await f.receipt(second)).toMatchObject({
+        status: "coalesced", runId: turn!.id,
+      }), { timeout: 5000 });
+      await f.stopRun(f.people.a, turn!.id);
+      const stoppedTurn = (await f.runs()).find(run => run.id === turn!.id)!;
+      expect(stoppedTurn.status).toBe("cancelled");
+      expect((stoppedTurn.resultJson?.personStop as { returned?: string[] } | undefined)?.returned ?? []).toEqual([first]);
+      const next = await f.send("c", "C: please continue.");
+      await deliverNext(f, [second, next]);
+      expect(await deliveredQueuedCommentIds(h.db, {
+        companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: [first, second, next],
+      })).toEqual(new Set([second, next]));
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  });
+
+  it("control: one person's own Stop drops their own queued message", async () => {
+    const f = await fixture();
+    closeProcessRunAdmission();
+    try {
+      const first = await f.send("a", "A: check the figures.");
+      await waitForReal(async () => expect(await f.queuedTurns()).toHaveLength(1), { timeout: 5000 });
+      const [turn] = await f.queuedTurns();
+      expect((await f.runs()).find(run => run.id === turn!.id)?.contextSnapshot?.wakeCommentIds).toEqual([first]);
+      await f.stopRun(f.people.a, turn!.id);
+      const stoppedTurn = (await f.runs()).find(run => run.id === turn!.id)!;
+      expect(stoppedTurn.status).toBe("cancelled");
+      expect((stoppedTurn.resultJson?.personStop as { returned?: string[] } | undefined)?.returned ?? []).toEqual([first]);
+      const next = await f.send("b", "B: a new message.");
+      await deliverNext(f, [next]);
+      expect(await deliveredQueuedCommentIds(h.db, {
+        companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: [first, next],
+      })).toEqual(new Set([next]));
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  });
+
+  it("control: a system cancellation leaves the coalesced peer receipt bound to the run", async () => {
+    const f = await fixture();
+    closeProcessRunAdmission();
+    try {
+      await f.send("a", "A: check the figures.");
+      await waitForReal(async () => expect(await f.queuedTurns()).toHaveLength(1), { timeout: 5000 });
+      const [turn] = await f.queuedTurns();
+      const second = await f.send("b", "B: join this turn.");
+      await waitForReal(async () => {
+        const wake = (await f.wakes()).find(w => w.payload?.commentId === second);
+        expect(wake).toMatchObject({ status: "coalesced", runId: turn!.id });
+      }, { timeout: 5000 });
+      await f.heartbeat.cancelRun(turn!.id, "Replaced by the controller", { suppressImmediateRecovery: true });
+      const peer = (await f.wakes()).find(w => w.payload?.commentId === second);
+      expect(peer).toMatchObject({ runId: turn!.id, status: "coalesced" });
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  });
+});
