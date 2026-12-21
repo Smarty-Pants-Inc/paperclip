@@ -136,11 +136,12 @@ an edit, starts an agent run or calls a model.
 PAPERCLIP_OPEN_TIMER_ORIGIN=http://127.0.0.1:3221 \
 PAPERCLIP_OPEN_TIMER_DATABASE_URL=postgres://paperclip:paperclip@127.0.0.1:55503/fast_chat_preview_test \
 PAPERCLIP_OPEN_TIMER_FIXTURE=test-results/agent-chat/fixture-600.json \
-PAPERCLIP_OPEN_TIMER_CHAT_PATH=/<company prefix>/chats/<agent url key> \
+PAPERCLIP_OPEN_TIMER_CHAT_PATH='/<company prefix>/chats/<agent url key>' \
 PAPERCLIP_OPEN_TIMER_COOKIE_JAR=/tmp/board.jar \
 PAPERCLIP_OPEN_TIMER_UI_DIST_LINK=server/ui-dist \
-PAPERCLIP_OPEN_TIMER_VARIANTS=base=/abs/dist-<base sha>,head=/abs/dist-<head sha> \
-PAPERCLIP_OPEN_TIMER_ROUNDS=5 PAPERCLIP_OPEN_TIMER_ITALIC=0 \
+PAPERCLIP_OPEN_TIMER_VARIANTS='base=/abs/dist-<base sha>,head=/abs/dist-<head sha>' \
+PAPERCLIP_OPEN_TIMER_KINDS=afterbuild,nostore,saved \
+PAPERCLIP_OPEN_TIMER_ROUNDS=10 PAPERCLIP_OPEN_TIMER_ITALIC=0 \
 PAPERCLIP_OPEN_TIMER_PHONE=1 PAPERCLIP_OPEN_TIMER_CPU=4 PAPERCLIP_OPEN_TIMER_LATENCY_MS=90 \
 PAPERCLIP_OPEN_TIMER_DOWN_BPS=1125000 PAPERCLIP_OPEN_TIMER_UP_BPS=187500 \
 PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results/agent-chat/open-timer \
@@ -148,8 +149,8 @@ PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results/agent-chat/open-timer \
 ```
 
 - **Fixture text.** Before each open the timer adds one agent row to the chat.
-  `PAPERCLIP_OPEN_TIMER_ITALIC=1` (the default) gives that row an italic span,
-  so every open draws italic on its first screen; `0` gives it none.
+  `PAPERCLIP_OPEN_TIMER_ITALIC=1` (the default) requests an italic run in that
+  row. `PAPERCLIP_OPEN_TIMER_ITALIC=0` gives it none.
 - **Kinds of open** (`PAPERCLIP_OPEN_TIMER_KINDS`, default all three):
   `afterbuild` is a new browser profile with no cache or storage; `nostore`
   keeps the build's own profile and its HTTP cache but clears site storage and
@@ -161,12 +162,13 @@ PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results/agent-chat/open-timer \
   company's `/api/companies/<id>/events/ws` on this origin, not another socket.
   `fresh` needs both the new row painted in view and that live socket. A row
   under the loading shell or hidden while the thread settles does not count.
-  `ready` also requires a successful edit with the same socket still open.
+  For `ready`, the same socket must stay open through the edit.
   Chrome must hit a visible, enabled, non-inert field, focus it, type `x` at
   the end and verify the text changed. The clock includes the input check, not
   the subsequent Backspace and verification that the original text returned.
   The timer observes requests for two more seconds, within a 30-second open
-  window. These are open checks, not proof of sending or receiving a message.
+  window. A socket close after the verified edit does not undo `ready`. These
+  are open checks, not proof of sending or receiving a message.
 - **Validity.** An invalid sample has `valid: false`, `ready: null` and all
   applicable `invalidReasons`: `wrongArtifact`, `missingNavigation`,
   `missingSeen`, `missingNewRow`, `socket`, `composer`, `failedRequest`,
@@ -181,11 +183,17 @@ PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results/agent-chat/open-timer \
   records every request of the page and service worker with timing, bytes and
   source (with
   `PAPERCLIP_OPEN_TIMER_REQUEST_LOG`), the font files, failed requests, HTTP
-  errors, requests with no recorded end, and the face Chrome drew the new row's
-  italic run with (`italicPlatform`, read after the open, not at first paint).
+  errors and requests with no recorded end. After the open, not at first paint,
+  `italicPlatform` reports the face Chrome drew for the emphasis in the new
+  marker's paragraph only. If requested but no such face can be read, it is
+  `null` with `italicMissing: true`. With italics off it is `null` with
+  `italicMissing: false`. A face in older history never counts.
 - **Summary and exit.** For each kind and later variant, only rounds with two
-  valid opens contribute to `readyDeltaMs` (variant minus base), `medianMs`,
-  `faster` and `pairs` (the number used). The final line gives `opens`,
+  valid opens contribute to `readyDeltaMs` (variant minus base), `faster` and
+  `pairs` (the number used). `medianMs` is the middle sorted difference, or
+  the unrounded midpoint of the two middle differences for an even count
+  (the fifth and sixth for ten valid pairs). With no pairs it is `null`.
+  The final line gives `opens`,
   `invalid` and `invalidByReason`; a sample can have several reasons. The CLI
   finishes collecting the rounds, then exits 1 if any measured open was invalid,
   0 otherwise. Configuration errors also exit non-zero.

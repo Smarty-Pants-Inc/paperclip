@@ -1,6 +1,6 @@
 // Opt-in timer for opening a standing agent chat on two or more production UI builds served by one
 // disposable loopback server. It times each open from navigation start, records every request of the
-// open (page and service worker) and the face each italic run is drawn with, and checks which UI
+// open (page and service worker) and the face of the new row's italic run, and checks which UI
 // artifact was served. It sends no model calls and starts no agent run.
 //
 // Usage (see README.md, "Open timer"):
@@ -252,7 +252,7 @@ async function waitDone(b, live, maxMs = 30000) {
   const probe = async () => {
     const socket = live.open();
     input = await probeComposer(b);
-    // A close or reconnect during the edit cannot validate this sample with the old handshake.
+    // The same socket must stay open through the edit, not through the later request observation.
     wsOpenTs = socket === live.open() ? socket : null;
   };
   const start = Date.now();
@@ -270,17 +270,21 @@ async function waitDone(b, live, maxMs = 30000) {
 }
 // After the open: the face Chrome drew the new row's italic run with, and each face's load state.
 async function italicCheck(b, B) {
+  const faces = await b.evaluate(`[...document.fonts].map(f => f.family.replace(/"/g,'') + ' ' + f.style + ' ' + f.status).join('; ')`);
+  if (!italic) return { italicPlatform: null, italicMissing: false, faces };
+
+  // addRow writes one Markdown paragraph. Only its own emphasis can prove which face was drawn.
   await b.send("DOM.getDocument", { depth: 0 });
-  const q = await b.send("DOM.performSearch", { query: `//em[contains(., 'drawn in italic')][ancestor::*[contains(., '${B}')]]` });
+  const query = `//p[contains(., '${B}')]//em[contains(., 'drawn in italic')]`;
+  const q = await b.send("DOM.performSearch", { query });
   let platform = null;
-  if (q.result?.resultCount) {
-    const r = await b.send("DOM.getSearchResults", { searchId: q.result.searchId, fromIndex: q.result.resultCount - 1, toIndex: q.result.resultCount });
+  if (q.result?.resultCount === 1) {
+    const r = await b.send("DOM.getSearchResults", { searchId: q.result.searchId, fromIndex: 0, toIndex: 1 });
     const nodeId = r.result?.nodeIds?.[0];
     if (nodeId) platform = ((await b.send("CSS.getPlatformFontsForNode", { nodeId })).result?.fonts ?? [])
       .map(f => `${f.familyName}${f.postScriptName ? "/" + f.postScriptName : ""}${f.isCustomFont ? "(web)" : "(system)"}`).join(";");
   }
-  const faces = await b.evaluate(`[...document.fonts].map(f => f.family.replace(/"/g,'') + ' ' + f.style + ' ' + f.status).join('; ')`);
-  return { italicPlatform: platform, faces };
+  return { italicPlatform: platform || null, italicMissing: !platform, faces };
 }
 
 const samples = [];
@@ -389,7 +393,11 @@ for (const v of variants.slice(1)) for (const kind of kinds) {
     if (a?.valid && b?.valid) d.push(b.ready - a.ready);
   }
   const sorted = [...d].sort((x, y) => x - y);
-  console.error(JSON.stringify({ compare: `${v.name} - ${base}`, kind, readyDeltaMs: d, medianMs: sorted[Math.floor((sorted.length - 1) / 2)] ?? null, faster: d.filter(x => x < 0).length, pairs: d.length }));
+  const middle = Math.floor(sorted.length / 2);
+  const medianMs = sorted.length === 0 ? null : sorted.length % 2 === 1
+    ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  console.error(JSON.stringify({ compare: `${v.name} - ${base}`, kind, readyDeltaMs: d, medianMs,
+    faster: d.filter(x => x < 0).length, pairs: d.length }));
 }
 const invalid = samples.filter(s => !s.valid);
 const invalidByReason = {};
