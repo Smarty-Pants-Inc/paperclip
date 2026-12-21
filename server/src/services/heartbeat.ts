@@ -4995,8 +4995,12 @@ export function heartbeatService(
           suppressImmediateRecovery: true,
         });
       } else if (outerErr instanceof ChatCompletionSupersededError && !nativeDispatchMayHaveStarted()) {
+        // Only the turn's preparation raises this (prepareChatCompletionTurn), before any adapter or provider work.
+        // Without the bootstrap receipt, legacy terminalization would record an unknown outcome and raise a board
+        // recovery hold for a turn the product itself replaced.
         await cancelRunInternal(run.id, outerErr.code, {
           errorCode: outerErr.code,
+          ...(!legacyAdapterEntered ? { resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } } : {}),
           eventMessage: "superseded chat completion turn cancelled before dispatch",
           suppressImmediateRecovery: true,
         });
