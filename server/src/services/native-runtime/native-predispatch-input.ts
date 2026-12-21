@@ -112,8 +112,9 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
 // Recovery must recognize the same receipts the next opening can take. An
 // intervening failed opening does not transfer an older receipt to its run.
 export function pendingParkedInputCondition(
-  issue: Pick<typeof issues.$inferSelect, "id" | "conversationAgentId" | "conversationSessionGeneration">,
-  run: { companyId: string; agentId: string },
+  issue: Pick<typeof issues.$inferSelect, "id" | "conversationAgentId" | "conversationSessionGeneration">
+    | { id: SQL; conversationAgentId: null },
+  run: { companyId: string | SQL; agentId: string | SQL },
 ) {
   return and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),

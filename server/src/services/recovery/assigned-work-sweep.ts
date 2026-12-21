@@ -220,8 +220,12 @@ function interruptionFact(presentation: TaskInterruptionPresentation | null | un
 }
 
 function leftToRecoveryHandoff(status: string, facts: AssignedWorkFacts, verdict: AssignedWorkVerdict): boolean {
-  return status !== "blocked" && (facts.workspaceWriterRefused === true || facts.latestRun?.setupHandoffRequired === true)
-    && verdict.kind === "violation" && (verdict.reason === "retry_offered" || verdict.reason === "no_pending_path");
+  if (verdict.kind !== "violation") return false;
+  // Resolving a hold does not change the refused input on its source run.
+  if (status === "blocked") return facts.latestRun?.setupHandoffRequired === true
+    && (verdict.reason === "recovery_block" || verdict.reason === "unknown_block");
+  return (facts.workspaceWriterRefused === true || facts.latestRun?.setupHandoffRequired === true)
+    && (verdict.reason === "retry_offered" || verdict.reason === "no_pending_path");
 }
 
 /** Succeeded runs by the current assignee on open tasks are owned by their
@@ -661,7 +665,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       // An open task has no block timestamp. Recheck the failed attempt's
       // own window here and on the locked reload, even if this pass runs first.
       const setupHandoffRequired = latest?.status === "failed" && latest.agentId === issue.assigneeAgentId
-        && latest.errorCode === "setup_failed" && (isProviderInputSetupRefusal(latest) || (latestFinishedAt !== null
+        && latest.errorCode === "setup_failed" && (isProviderInputSetupRefusal(latest) || (issue.status !== "blocked" && latestFinishedAt !== null
           && at.getTime() - latestFinishedAt.getTime() > STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS
           && isSetupFailureBeforeProviderWork(latest)));
       const leaseUntil = latest?.controllerLeaseExpiresAt ? new Date(latest.controllerLeaseExpiresAt) : null;

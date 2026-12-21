@@ -4153,7 +4153,8 @@ export function recoveryService(
     const rows = await db
       .select({
         action: issueRecoveryActions,
-        issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId },
+        issue: { ...dispositionRepairIssueFields, projectWorkspaceId: issues.projectWorkspaceId,
+          conversationAgentId: issues.conversationAgentId, originKind: issues.originKind },
       })
       .from(issueRecoveryActions)
       .innerJoin(
@@ -4178,6 +4179,8 @@ export function recoveryService(
           actionId: action.id,
           companyId: action.companyId,
           issueId: issue.id,
+          failedSetupAgentId: action.kind === STRANDED_KIND && action.evidence?.latestRunErrorCode === "setup_failed"
+            && !issue.conversationAgentId && issue.originKind !== "chat_channel" ? issue.assigneeAgentId : null,
         })),
     );
 
@@ -4739,6 +4742,12 @@ export function recoveryService(
       && current.updatedAt.getTime() === observed.updatedAt.getTime();
   }
 
+  function parkedSetupInput(issue: RecoveryIssue, run: LatestIssueRun) {
+    if (issue.status !== "in_progress" || issue.conversationAgentId || issue.originKind === "chat_channel"
+      || run?.status !== "failed" || run.errorCode !== "setup_failed" || run.agentId !== issue.assigneeAgentId) return undefined;
+    return pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId: run.agentId });
+  }
+
   // Dedicated preparation retries keep their own exhaustion policy. A channel
   // task needs its blocked state for the assigned-work sweep to see it.
   async function setupFailureOwnedBySweep(tx: Db, issue: RecoveryIssue, latest: LatestIssueRun) {
@@ -4798,7 +4807,11 @@ export function recoveryService(
       )).for("update").limit(1).then((rows) => rows[0] ?? null);
       if (!current || !sameStrandedIssue(current, input.issue)) return null;
       if (input.workspaceWait && !await input.workspaceWait.stillNeeded(tx as unknown as Db)) return null;
-      if (input.checkSetupContinuation && await setupFailureOwnedBySweep(tx as unknown as Db, current, input.latestRun)) return null;
+      if (input.checkSetupContinuation) {
+        if (await setupFailureOwnedBySweep(tx as unknown as Db, current, input.latestRun)) return null;
+        const parked = parkedSetupInput(current, input.latestRun);
+        if (parked && await hasActiveExecutionPath(current.companyId, current.id, null, parked, tx as unknown as Db)) return null;
+      }
 
       if (input.latestRun && await projectGitAuthorizationService(tx as unknown as Db).hasAcceptedPreparationAuthorization(
         current.companyId, current.id, input.latestRun)) return null;
@@ -5814,7 +5827,7 @@ export function recoveryService(
           // Assigned work takes parked input after its grace period, except
           // for reviews and monitored tasks that its scan does not visit.
           stranded.owed && (issue.monitorNextCheckAt || issue.status === "in_review")
-            ? pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId }) : undefined,
+            ? pendingParkedInputCondition(issue, { companyId: issue.companyId, agentId }) : parkedSetupInput(issue, latestRun),
         )
       ) {
         result.skipped += 1;
