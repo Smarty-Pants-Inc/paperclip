@@ -446,10 +446,10 @@ export interface WakeAdmissionReader {
       durableActor?: { type: string | null; id: string | null };
       // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
       /**
-       * Keeps a person's plain comment in its own wake: true matches only
-       * person-comment wakes, false excludes them.
+       * True for a person's plain comment: skip an unstarted system
+       * follow-up so the comment keeps its own wake.
        */
-      personComment?: boolean;
+      personComment?: true;
     },
   ): Promise<ExistingDeferredWake | null>;
 }

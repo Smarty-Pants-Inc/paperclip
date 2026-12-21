@@ -65,9 +65,15 @@ const PERSON_COMMENT_WAKE_REASONS = new Set([
 ]);
 
 function isPersonCommentRun(run: Pick<RunSnapshot, "contextSnapshot">): boolean {
+  // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+  // A card answer shares the comment wake reason but keeps person priority;
+  // it is not a plain comment run and must not trigger another wake's bypass.
+  if (readNonEmptyString(run.contextSnapshot.interactionId)) return false;
+  const source = readNonEmptyString(run.contextSnapshot.source);
+  if (source === "issue.interaction.respond") return false;
   const wakeReason = readNonEmptyString(run.contextSnapshot.wakeReason);
   return (wakeReason !== null && PERSON_COMMENT_WAKE_REASONS.has(wakeReason))
-    || readNonEmptyString(run.contextSnapshot.source)?.startsWith("issue.comment") === true;
+    || source?.startsWith("issue.comment") === true;
 }
 
 function isExecutionReviewParticipantRecoveryRun(run: Pick<RunSnapshot, "contextSnapshot">): boolean {
@@ -1088,8 +1094,9 @@ export function createAdmitWakeBehindIssueExecution(deps: {
             agentId: input.agentId,
             issueId: input.issueId,
             chatConversationId: readWakeChatConversationId(input.contextSnapshot),
-            // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
-            personComment: incomingPersonComment,
+            // Fork: a person comment keeps its own wake from an unstarted
+            // system follow-up but still joins a child report or saved wake.
+            ...(incomingPersonComment ? { personComment: true } : {}),
             ...(input.durableReceipt || userCommentBehindInterruptCommentWake
               ? {
                   durableActor: {
