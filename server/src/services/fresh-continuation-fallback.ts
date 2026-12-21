@@ -702,7 +702,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     && run.errorCode === "github_review_superseded" && !isRecoveryRun(run);
   if (refused || supersededReview) {
     if (!holds.length) return { kind: "successor_exists" };
-    const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`, sourceRunId: sql`${run.id}` });
+    const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`,
+      sourceRunId: sql`${run.id}`, heldReview: supersededReview });
     const [decision] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
     personAsked = decision?.person === true;
     if (!personAsked && !gitStateRetry && decision?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
@@ -859,8 +860,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // continuation would run after it.
   // Fork: recheck and lock the independent head's receipt under the task lock.
   // Losing that receipt never grants a replay of the superseded review.
-  const [review] = supersededReview ? await tx.execute<{ id: string }>(sql`select replacement.id from ${heartbeatRuns} source
-    cross join lateral (${supersedingReviewWakeSql(sql`${issue.id}`)} for update of wake) replacement
+  const [review] = supersededReview ? await tx.execute<{ id: string; siblings: string[] }>(sql`select replacement.id, replacement.siblings
+    from ${heartbeatRuns} source cross join lateral (${supersedingReviewWakeSql(sql`${issue.id}`, true)}) replacement
     where source.company_id = ${companyId} and source.id = ${run.id}`) : [];
   if (supersededReview && !review && !personAsked) return { kind: "person_owned", reason: "retry_needed" };
   const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
@@ -1015,6 +1016,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
+  // Fork: release wakes the entire task. Retire only the other locked automatic
+  // review receipts from this pull request; never fold their input into the chosen review.
+  if (review && review.siblings.length > 1) {
+    await tx.update(agentWakeupRequests).set({ status: "skipped", error: "github_review_superseded", finishedAt: now, updatedAt: now })
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run.agentId),
+        inArray(agentWakeupRequests.id, review.siblings.filter(id => id !== review.id)),
+        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+  }
   if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId,
     sourceRunId: run.id, sessionKept, reviewWakeId: review?.id });
   if (delivery === "saved_input") {

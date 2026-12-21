@@ -652,11 +652,29 @@ export function githubChatReviewService(
         sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'pullNumber' = ${String(source.number)}`,
         sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'headSha' = ${currentCommit}`,
       ));
-    const wakeId = await findIndependentInboundChatWake(db, {
+    const wakeScope = {
       companyId: source.run.companyId, agentId: source.run.agentId, issueId: source.issue.id, runId: source.run.id,
       endpointId: source.endpoint.id, conversationId: source.conversation.id,
       sessionGeneration: source.conversation.sessionGeneration,
-    }, deliveries.map(delivery => delivery.id));
+    };
+    const deliveryIds = deliveries.map(delivery => delivery.id);
+    // Fork: remember the exact wake for the live head before issuing Stop. A
+    // withdrawal must not make an earlier, unrelated push its replacement.
+    const wakeId = !stopSupersededRun || !deliveryIds.length ? await findIndependentInboundChatWake(db, wakeScope, deliveryIds)
+      : await db.transaction(async tx => {
+        const [owner] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, wakeScope.companyId),
+          eq(issues.id, wakeScope.issueId), eq(issues.executionRunId, wakeScope.runId))).for("update");
+        if (!owner) return null;
+        const selected = await findIndependentInboundChatWake(tx as unknown as Db, wakeScope, deliveryIds);
+        if (!selected) return null;
+        const [bound] = await tx.update(heartbeatRuns).set({
+          resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('supersedingReviewWakeId', ${selected}::text)`,
+        }).where(and(eq(heartbeatRuns.id, wakeScope.runId), eq(heartbeatRuns.companyId, wakeScope.companyId),
+          eq(heartbeatRuns.agentId, wakeScope.agentId), eq(heartbeatRuns.status, "running"),
+          sql`coalesce(${heartbeatRuns.resultJson}->>'supersedingReviewWakeId', ${selected}) = ${selected}`))
+          .returning({ id: heartbeatRuns.id });
+        return bound ? selected : null;
+      });
     const newer = deliveries.length > 0;
     if (wakeId && stopSupersededRun) {
       const stopped = await stopSupersededRun(source.run.id).then(

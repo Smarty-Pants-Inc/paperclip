@@ -1,7 +1,7 @@
 import { slackDeliveryMeetsMentionRequirement } from "./chat-channels/slack/wake-authority.js";
 import { createHash } from "node:crypto";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, issues, type Db } from "@paperclipai/db";
-import { and, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from "drizzle-orm";
 import { HttpError } from "../errors.js";
 import { safeChatWakeAuthorityReason } from "./chat-channels/inbound/wakeup-authorization-error.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
@@ -378,7 +378,8 @@ export async function findIndependentInboundChatWake(db: Db, scope: {
       inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]),
       sql`${agentWakeupRequests.runId} is distinct from ${scope.runId}::uuid`,
       sql`not (coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) ? 'githubSteering')`,
-    )).limit(1);
+    // Fork: lock the chosen receipt until its id is bound to the superseded run.
+    )).orderBy(desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)).limit(1).for("update", { of: agentWakeupRequests });
   return wake?.id ?? null;
 }
 
