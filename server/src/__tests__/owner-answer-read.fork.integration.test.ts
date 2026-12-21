@@ -1,0 +1,138 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import request from "supertest";
+import { expect, it } from "vitest";
+import {
+  activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships,
+  heartbeatRuns, issueApprovals, issueComments, issues, principalPermissionGrants, runIdentityContexts, userCompanyPreferences,
+} from "@paperclipai/db";
+import { approvalRoutes } from "../routes/approvals.js";
+import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
+import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
+import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+
+describeEmbeddedPostgres("primary agent answers require the person's own read", () => {
+  const ctx = useEmbeddedPostgres("owner-answer-read-");
+  const verbs = [
+    ["approve", "approved"],
+    ["reject", "rejected"],
+    ["request-revision", "revision_requested"],
+  ] as const;
+
+  async function setup(visibility: "private" | "open") {
+    const { db } = ctx;
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(db, "Answer access");
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`,
+      emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await db.update(companies).set({ defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
+    const agentId = randomUUID();
+    const requesterId = randomUUID();
+    for (const [id, name] of [[agentId, "Primary"], [requesterId, "Requester"]] as const) {
+      await db.insert(agents).values({ id, companyId, name, role: "general", status: "idle", adapterType: "process",
+        runtimeConfig: { heartbeat: { wakeOnDemand: false } } });
+      await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: id,
+        status: "active", membershipRole: "member" });
+    }
+    await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true });
+    const routes = (who: typeof actor | Express.Request["actor"]) =>
+      routeApp(db, who as typeof actor, primaryConversationWriteGate, primaryAgentListingRoutes, approvalRoutes);
+    const person = routes(actor);
+    await request(person).put(`/api/companies/${companyId}/primary-agent/me/answers`).send({ enabled: true }).expect(200);
+
+    // Origin A: one direct message, one claimed wake and its accepted identity.
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Plan", status: "in_progress", assigneeAgentId: agentId,
+      conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", createdByUserId: userId });
+    const commentId = randomUUID();
+    await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorUserId: userId, authorType: "user",
+      clientRequestId: `chat-${randomUUID()}`, body: "Please respond to the plan." });
+    const context = { issueId, wakeCommentId: commentId, wakeCommentIds: [commentId] };
+    const runId = randomUUID();
+    const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, runId, source: "on_demand",
+      triggerDetail: "manual", reason: "issue_commented", status: "claimed", requestedByActorType: "user",
+      requestedByActorId: userId, idempotencyKey: `conversation-comment:${commentId}`,
+      payload: { issueId, commentId, _paperclipWakeContext: { ...context, source: "issue.comment" } } }).returning();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", invocationSource: "on_demand",
+      issueId, startedAt: new Date(), responsibleUserId: userId, wakeupRequestId: wake!.id,
+      contextSnapshot: { ...context, taskId: issueId, conversationSessionGeneration: 0 } });
+    const [identity] = await db.insert(runIdentityContexts).values({ companyId, runId, revision: 1, responsibleUserId: userId,
+      messageId: commentId, cause: "conversation_message", correlationId: `chat-${runId}`, status: "accepted", acceptedAt: new Date() }).returning();
+    await db.update(heartbeatRuns).set({ activeIdentityContextId: identity!.id }).where(eq(heartbeatRuns.id, runId));
+    const delegate: Express.Request["actor"] = { type: "agent", source: "agent_jwt", companyId, agentId, runId,
+      onBehalfOfUserId: userId, onBehalfOfMemberships: [{ companyId, membershipRole: "owner", status: "active" }] };
+    const taskId = randomUUID();
+    await db.insert(issues).values({ id: taskId, companyId, title: "Draft", status: "in_progress",
+      assigneeAgentId: requesterId, createdByAgentId: requesterId, visibility });
+    return { companyId, userId, agentId, runId, requesterId, taskId, person, agent: routes(delegate) };
+  }
+
+  async function approval(visibility: "private" | "open", via: "link" | "issueId" | "sourceIssueId" = "link") {
+    const w = await setup(visibility);
+    const { companyId, requesterId, taskId, userId, agentId } = w;
+    const id = randomUUID();
+    await ctx.db.insert(approvals).values({ id, companyId, type: "request_board_approval", requestedByAgentId: requesterId,
+      payload: { title: "Review the draft", ...(via === "link" ? {} : { [via]: taskId }) } });
+    if (via === "link") await ctx.db.insert(issueApprovals).values({ companyId, issueId: taskId, approvalId: id });
+    const [initial] = await ctx.db.select().from(approvals).where(eq(approvals.id, id));
+    const path = `/api/approvals/${id}`;
+    const decide = (verb: string) => request(w.agent).post(`${path}/${verb}`).send({ decisionNote: "Review the draft." });
+    async function state() {
+      const [row] = await ctx.db.select().from(approvals).where(eq(approvals.id, id));
+      const events = await ctx.db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+        eq(activityLog.entityType, "approval"), eq(activityLog.entityId, id)));
+      if (row!.status === "pending") expect(row).toEqual(initial);
+      return { status: row!.status, dated: row!.decidedAt !== null, forPerson: row!.decidedForUserId === userId,
+        byAgent: row!.decidedByAgentId === agentId, events: events.map(e => e.action).sort() };
+    }
+    return { ...w, id, path, decide, state };
+  }
+
+  const pending = { status: "pending", dated: false, forPerson: false, byAgent: false, events: [] };
+  it.each(verbs)("refuses %s when the recipient cannot read the linked task", async (verb) => {
+    const w = await approval("private");
+    await request(w.person).get(w.path).expect(404);
+    await request(w.person).post(`${w.path}/${verb}`).send({}).expect(404);
+    const result = await w.decide(verb);
+    expect({ http: result.status, code: result.body.code ?? result.body.details?.code, ...await w.state() })
+      .toEqual({ http: 403, code: "board_access_required", ...pending });
+  });
+
+  it.each(verbs)("allows %s for the same recipient with a readable linked task", async (verb, status) => {
+    const w = await approval("open");
+    await request(w.person).get(w.path).expect(200);
+    await w.decide(verb).expect(200);
+    const events = verb === "approve" ? ["approval.approved", "approval.requester_wakeup_queued"] : [`approval.${status}`];
+    expect(await w.state()).toEqual({ status, dated: true, forPerson: true, byAgent: true, events });
+  });
+
+  it.each(["issueId", "sourceIssueId"] as const)("also respects a private task named only in payload.%s", async (key) => {
+    const w = await approval("private", key);
+    await request(w.person).get(w.path).expect(404);
+    const result = await w.decide("approve");
+    expect({ http: result.status, ...await w.state() }).toEqual({ http: 403, ...pending });
+  });
+
+  it("keeps the grant's refusal on approve and also refuses a revision through the switch", async () => {
+    const w = await approval("private");
+    await ctx.db.insert(principalPermissionGrants).values({ companyId: w.companyId, principalType: "agent",
+      principalId: w.agentId, permissionKey: "approvals:decide", scope: null, grantedByUserId: w.userId });
+    await w.decide("approve").expect(404);
+    expect(await w.state()).toEqual(pending);
+    const result = await w.decide("request-revision");
+    expect({ http: result.status, ...await w.state() }).toEqual({ http: 403, ...pending });
+  });
+
+  it("checks the linked task again if it goes private while the decision waits on the approval", async () => {
+    const w = await approval("open");
+    let response!: Promise<request.Response>;
+    await ctx.db.transaction(async tx => {
+      await tx.select().from(approvals).where(eq(approvals.id, w.id)).for("update");
+      response = w.decide("approve").then(r => r);
+      await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
+        where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`)).length, { timeout: 10_000 }).toBe(1);
+      await tx.update(issues).set({ visibility: "private" }).where(eq(issues.id, w.taskId));
+    });
+    expect({ http: (await response).status, ...await w.state() }).toEqual({ http: 403, ...pending });
+    await request(w.person).get(w.path).expect(404);
+  });
+});

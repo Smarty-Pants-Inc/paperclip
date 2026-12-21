@@ -17,7 +17,7 @@ import {
 } from "@paperclipai/shared";
 import { approvalSubmittedByAgentId } from "../lib/approval-records.js";
 import { resolveAttentionCardAudience } from "./attention-receipts.js";
-import { primaryAgentOwners } from "./authorization.js";
+import { canActorReadApproval, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
 import { connectedAppQuestionLink } from "./connected-app-questions.js";
 import {
   conversationInteractionResponderAllowed,
@@ -130,16 +130,7 @@ export type OwnerPrimaryAgentAnswerOutcome =
       audienceReason: string;
     };
 
-export type OwnerPrimaryAgentActor = {
-  type: string;
-  agentId?: string | null;
-  runId?: string | null;
-  companyId?: string | null;
-  /** The person the run acts for, as the credential carries it (the run's responsible person). */
-  onBehalfOfUserId?: string | null;
-  keyScope?: { kind?: string } | null;
-  authorizingUserId?: string | null;
-};
+export type OwnerPrimaryAgentActor = AuthorizationActor;
 
 export type OwnerPrimaryAgentInteractionCard = {
   sourceKind: "issue_thread_interaction";
@@ -318,6 +309,11 @@ export async function evaluateOwnerPrimaryAgentAnswer(
   const [preference] = input.lock ? await preferenceQuery.for("share") : await preferenceQuery;
   if (!preference) return NOT_APPLICABLE;
 
+  // The agent may see more than the person. Check the person's read independently of the fresh audience.
+  const person: AuthorizationActor = {
+    type: "board", userId: forUserId, companyIds: [companyId], isInstanceAdmin: false, source: "board_key",
+  };
+
   // The card is P's, by the fresh audience, and P himself could answer it now.
   let audienceReason: string | null;
   if (card.sourceKind === "issue_thread_interaction") {
@@ -344,6 +340,9 @@ export async function evaluateOwnerPrimaryAgentAnswer(
       return refused("app_question_his_own", { forUserId, audienceReason, appQuestionSource: appQuestion.source });
     }
   } else {
+    // The route checks the agent on entry. Recheck under lock, including all linked and payload tasks.
+    if (input.lock && !await canActorReadApproval(db, actor, card.approval.id, companyId)) return NOT_APPLICABLE;
+    if (!await canActorReadApproval(db, person, card.approval.id, companyId)) return NOT_APPLICABLE;
     const fresh = await resolveAttentionCardAudience(db, companyId,
       { sourceKind: "approval", sourceId: card.approval.id }, Date.now(), { fresh: true });
     audienceReason = audienceIsPersonal(fresh?.audience, forUserId);
