@@ -223,6 +223,11 @@ function assigneePickFingerprint(agent: { adapterType: string; adapterConfig: un
     aiConnection: (agent.runtimeConfig as Record<string, unknown> | null)?.aiConnection ?? null })).digest("hex");
 }
 
+// Tools whose result is person-scoped only when the handler actually returns person-filtered content
+// (get_task_context returns the run's own task for everyone, but its children and continuations are
+// filtered through the run's responsible person). The handler marks the run when it returns any of those.
+const PERSON_SCOPED_READS_DECIDED_AFTER_READ = new Set(["get_task_context"]);
+
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
 // Stay well inside the provider MCP client's five-minute request cutoff.
 const ARTIFACT_STORAGE_READ_TIMEOUT_MS = 60_000;
@@ -935,7 +940,14 @@ export class PaperclipRunnerToolAuthority {
    * continues for another person (managed-ai-session-personal-use.ts).
    */
   async #recordPersonScopedRead(tool: string): Promise<void> {
-    if (this.#personScopedReadRecorded || PERSON_AGNOSTIC_TOOLS.has(tool)) return;
+    if (this.#personScopedReadRecorded || PERSON_AGNOSTIC_TOOLS.has(tool) || PERSON_SCOPED_READS_DECIDED_AFTER_READ.has(tool)) return;
+    await recordPersonScopedRead(this.db, { companyId: this.binding.companyId, runId: this.binding.runId, source: tool });
+    this.#personScopedReadRecorded = true;
+  }
+
+  /** Mark a read whose handler decided it was person-scoped (PERSON_SCOPED_READS_DECIDED_AFTER_READ). */
+  async #recordDecidedPersonScopedRead(tool: string): Promise<void> {
+    if (this.#personScopedReadRecorded) return;
     await recordPersonScopedRead(this.db, { companyId: this.binding.companyId, runId: this.binding.runId, source: tool });
     this.#personScopedReadRecorded = true;
   }
@@ -1370,6 +1382,10 @@ export class PaperclipRunnerToolAuthority {
           const { accessiblePaths, inaccessibleIds } = await resolveAccessibleTaskChannelPaths(
             this.db, this.binding.companyId, channelActor, [context.issue.channelId],
           );
+          if (input.view === "full" || inaccessibleIds.size > 0
+            || context.issue.visibility === "private" || context.issue.privacyRootIssueId != null) {
+            await this.#recordDecidedPersonScopedRead("get_task_context");
+          }
           const taskContext = projection.value({
             company: { id: this.binding.companyId }, actor: redactedActor(context.actor),
             activeTask: redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget), childTasks: [], childReviewOutcomes: [],
@@ -1437,6 +1453,15 @@ export class PaperclipRunnerToolAuthority {
           (task) => !task.channelId || !inaccessibleIds.has(task.channelId),
         );
         const shownChildren = channelVisibleChildren.slice(0, 100);
+        // The run's own task is the same for whoever runs it; anything filtered through the responsible
+        // person (children, questions, continuations, reviews, restricted channels or a private task) marks it.
+        const personScopedContext = input.view === "full" || inaccessibleIds.size > 0
+          || context.issue.visibility === "private" || context.issue.privacyRootIssueId != null
+          || childTasks.length > 0 || shownChildren.length > 0
+          || taskQuestionContext.questions.length > 0 || taskQuestionContext.truncated
+          || completionContinuation != null || sourcePlanApproval != null
+          || childReviewOutcomesForContext.length > 0 || assignedReview != null;
+        if (personScopedContext) await this.#recordDecidedPersonScopedRead("get_task_context");
         const activeTask = redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget);
         const redactedChildren = shownChildren.map((child) => redactedTask(child, accessiblePaths, inaccessibleIds, contextBlocksBudget));
         // Mask before excerpting child descriptions or cutting the serialized context into pages.
