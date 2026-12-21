@@ -592,6 +592,80 @@ fn send_runtime_elicitation(state: &FakeState) -> io::Result<()> {
     }))
 }
 
+/// The run-event coalescing twin (synthetic): a reasoning item, a progress
+/// message of 600 fragments, a command with two empty updates, and
+/// a message whose credential-shaped token is split across two deltas. The same
+/// stream runs with the runner's coalescing off and on.
+fn send_twin_stream(state: &FakeState, turn_id: &str) -> io::Result<()> {
+    let item = |method: &str, item: Value| {
+        send(json!({"method": method, "params": {
+            "threadId": state.thread_id, "turnId": turn_id, "item": item}}))
+    };
+    let delta = |method: &str, item_id: &str, text: &str| {
+        send(json!({"method": method, "params": {
+            "threadId": state.thread_id, "turnId": turn_id, "itemId": item_id,
+            "delta": text, "summaryIndex": 0}}))
+    };
+    item(
+        "item/started",
+        json!({"id": "twin-reasoning", "type": "reasoning", "summary": [], "content": []}),
+    )?;
+    let mut reasoning = String::new();
+    for index in 0..600 {
+        let text = format!("reasoning part {index:04} / ");
+        delta("item/reasoning/summaryTextDelta", "twin-reasoning", &text)?;
+        reasoning.push_str(&text);
+    }
+    item(
+        "item/completed",
+        json!({"id": "twin-reasoning", "type": "reasoning", "summary": [reasoning], "content": []}),
+    )?;
+    item(
+        "item/started",
+        json!({"id": "twin-progress", "type": "agentMessage", "phase": "commentary", "text": ""}),
+    )?;
+    let mut progress = String::new();
+    for index in 0..600 {
+        let text = format!("w{index} 再開\n");
+        delta("item/agentMessage/delta", "twin-progress", &text)?;
+        progress.push_str(&text);
+    }
+    item(
+        "item/completed",
+        json!({"id": "twin-progress", "type": "agentMessage", "phase": "commentary", "text": progress}),
+    )?;
+    let command = |status: &str, output: &str| {
+        json!({"id": "twin-command", "type": "commandExecution",
+        "command": "make check", "status": status, "aggregatedOutput": output})
+    };
+    item("item/started", command("inProgress", ""))?;
+    item("item/updated", command("inProgress", ""))?;
+    item("item/updated", command("inProgress", ""))?;
+    item("item/updated", command("inProgress", "checked\n"))?;
+    let mut completed = command("completed", "checked\n");
+    completed["exitCode"] = json!(0);
+    item("item/completed", completed)?;
+    item(
+        "item/started",
+        json!({"id": "twin-secret", "type": "agentMessage", "phase": "commentary", "text": ""}),
+    )?;
+    let mut secret = String::new();
+    // The first text is handed alone; the split credential then falls inside one merged delta in twin B.
+    for text in [
+        "note: ",
+        "using key sk-abcdef",
+        "ghijklmnopqrstu0123 for the check, ",
+        "then token sk-zyxwvutsrqponmlk9876 once. ",
+    ] {
+        delta("item/agentMessage/delta", "twin-secret", text)?;
+        secret.push_str(text);
+    }
+    item(
+        "item/completed",
+        json!({"id": "twin-secret", "type": "agentMessage", "phase": "commentary", "text": secret}),
+    )
+}
+
 fn send_structured_activity(state: &FakeState) -> io::Result<()> {
     let turn_id = state.active_turn_id.as_deref().unwrap_or("provider-turn-1");
     send(json!({
@@ -2115,6 +2189,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         }}),
                     )?;
                     continue;
+                }
+                if args.iter().any(|value| value == "--stream-twin") {
+                    send_twin_stream(&state, &provider_turn_id)?;
                 }
                 if args.iter().any(|value| value == "--quiet-helper-turn") {
                     send(json!({"method":"item/completed","params":{
