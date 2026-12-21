@@ -29,6 +29,19 @@ export function hasAcknowledgedNativeRunStopReceipt(run: Parameters<typeof hasAc
     (run.resultJson?.nativeCancellation as Record<string, unknown>).dispatched === true;
 }
 
+/** A person's acknowledged run-only Stop that recorded no provider turn: whether
+ * it dispatched nothing or dispatched to a session that never started a turn,
+ * there is no provider work to reconcile, so release leaves the task as a
+ * dispatched acknowledged Stop does. */
+export function isAcknowledgedNativePersonStopBeforeProviderTurn(
+  run: Parameters<typeof hasAcknowledgedNativeRunStopRequest>[0] & { status: string },
+): boolean {
+  if (run.status !== "cancelled" || !hasAcknowledgedNativeRunStopRequest(run)) return false;
+  const result = run.resultJson;
+  if (result?.cancelledByActorType !== "user" || typeof result.cancelledByUserId !== "string" || !result.cancelledByUserId) return false;
+  return (result.nativeCancellation as Record<string, unknown>).beforeProviderTurn === true;
+}
+
 export function hasAcknowledgedNativeStopIntent(run: Parameters<typeof hasAcknowledgedNativeRunStopReceipt>[0]): boolean {
   const result = run.resultJson;
   // Only the issue-comment interrupt records an agent's Stop, and it admits only the run agent's

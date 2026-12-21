@@ -1360,6 +1360,7 @@ export async function resolveIssueAudienceContextMap(
     conversationUserId: string | null;
     assigneeUserId: string | null;
     responsibleUserId: string | null;
+    stoppedOnRequestByUserId: string | null;
     issueStatus: string;
     projectOwnerUserId: string | null;
   }>();
@@ -1417,6 +1418,18 @@ export async function resolveIssueAudienceContextMap(
               and cm.principal_id = ${projects.decisionOwnerUserId}
               and cm.status = 'active'
           ) then ${projects.decisionOwnerUserId} else null end`,
+          stoppedOnRequestByUserId: sql<string | null>`(select ra.evidence->>'stoppedOnRequestByUserId'
+            from ${issueRecoveryActions} ra
+            where ra.company_id = ${companyId}
+              and ra.source_issue_id = ${issues.id}
+              and ra.evidence ? 'stoppedOnRequestByUserId'
+              and exists (select 1 from ${companyMemberships} cm
+                where cm.company_id = ${companyId}
+                  and cm.principal_type = 'user'
+                  and cm.principal_id = ra.evidence->>'stoppedOnRequestByUserId'
+                  and cm.status = 'active')
+            order by ra.updated_at desc, ra.id desc
+            limit 1)`,
           p1Id: parent1.id,
           p1ParentId: parent1.parentId,
           p1CreatedByUserId: parent1.createdByUserId,
@@ -1448,6 +1461,7 @@ export async function resolveIssueAudienceContextMap(
         conversationUserId: row.conversationUserId,
         assigneeUserId: row.assigneeUserId,
         responsibleUserId: row.responsibleUserId,
+        stoppedOnRequestByUserId: row.stoppedOnRequestByUserId,
         issueStatus: row.status,
         projectOwnerUserId: row.projectOwnerUserId,
       });
@@ -1504,6 +1518,7 @@ export async function resolveIssueAudienceContextMap(
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
       responsibleUserId: context?.responsibleUserId ?? null,
+      stoppedOnRequestByUserId: context?.stoppedOnRequestByUserId ?? null,
       issueStatus: context?.issueStatus ?? null,
       projectOwnerUserId: context?.projectOwnerUserId ?? null,
     });

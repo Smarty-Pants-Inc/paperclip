@@ -1276,6 +1276,7 @@ export async function settleUnrecoverableExecutions(
         // A preparation that never started provider work keeps its own replay
         // lane, which takes over the settled hold; the held sweep follows it.
         let freshLimitReached = false;
+        let stoppedOnRequestByUserId: string | null = null;
         if (current && !isInterruptedNativePreparationCandidate(run)) {
           const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
             trigger: "recovery_refused", now });
@@ -1287,6 +1288,23 @@ export async function settleUnrecoverableExecutions(
           }
           if (fresh.kind === "person_owned" && fresh.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
             freshLimitReached = true;
+          }
+          if (fresh.kind === "person_owned" && fresh.reason === "stopped_on_request" && run.runtimeMode === "native"
+              && !isLegacyPreparationWait(action)) {
+            const result = (run.resultJson ?? {}) as Record<string, unknown>;
+            const object = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
+              ? value as Record<string, unknown> : {};
+            const cancellation = object(result.cancellation);
+            const initiator = object(cancellation.initiator);
+            const person = object(result.personStop);
+            const retryStop = object(result.retirementRetryStop);
+            const stopPresses = Array.isArray(result.personStopPresses) ? result.personStopPresses : [];
+            const firstPress = object(stopPresses[0]);
+            const candidate = [person.userId, retryStop.userId, result.cancelledByUserId,
+              ...stopPresses.map(press => object(press).userId),
+              initiator.type === "user" ? initiator.id : null, firstPress.userId]
+              .find(value => typeof value === "string" && value.length > 0);
+            stoppedOnRequestByUserId = typeof candidate === "string" ? candidate : null;
           }
         }
         const note = executionRecoverySettlementNote({ current, cause: action.cause,
@@ -1345,6 +1363,7 @@ export async function settleUnrecoverableExecutions(
               ...(nativeFailureBlock ? { nativeFailureBlock } : {}),
               ...(nativeBootstrapFailureBlock ? { nativeBootstrapFailureBlock } : {}),
               ...(legacyCancellationBlock ? { legacyCancellationBlock } : {}),
+              ...(stoppedOnRequestByUserId ? { stoppedOnRequestByUserId } : {}),
               ...(freshLimitReached
                 ? {
                     [FRESH_CONTINUATION_CHECK_KEY]: {
