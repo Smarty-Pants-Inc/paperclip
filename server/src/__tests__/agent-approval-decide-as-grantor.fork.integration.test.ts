@@ -26,7 +26,7 @@ import { errorHandler } from "../middleware/error-handler.js";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
-import { approvalForPerson } from "./helpers/approval-for-person.fork.js";
+import { approvalForPerson, liveRunFor } from "./helpers/approval-for-person.fork.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("an agent decides approvals as the granting person (fork)", () => {
@@ -150,16 +150,19 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     return approval!;
   }
 
+  const liveRuns = new Map<string, string>();
   async function agentKey(companyId: string, agentId: string, responsibleUserId: string) {
     const token = `pcp_${randomUUID()}`;
     await ctx.db.insert(agentApiKeys).values({
       companyId, agentId, responsibleUserId, name: `Test key for ${agentId}`,
       keyHash: createHash("sha256").update(token).digest("hex"),
     });
+    liveRuns.set(token, await liveRunFor(ctx.db, companyId, agentId, responsibleUserId));
     return token;
   }
 
-  function authHeaders(token: string, runId?: string) {
+  // The agent's live run goes with its key unless a case names another one.
+  function authHeaders(token: string, runId = liveRuns.get(token)) {
     return {
       Authorization: `Bearer ${token}`,
       ...(runId ? { "X-Paperclip-Run-Id": runId } : {}),
@@ -447,7 +450,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     const statusOnlyToken = await agentKey(f.companyId, f.agent.id, f.personId);
     const runId = randomUUID();
     await ctx.db.insert(heartbeatRuns).values({
-      id: runId, companyId: f.companyId, agentId: f.agent.id, status: "running",
+      id: runId, companyId: f.companyId, agentId: f.agent.id, status: "running", responsibleUserId: f.personId,
       contextSnapshot: {
         recoveryIntent: "status_only",
         allowDeliverableWork: false,

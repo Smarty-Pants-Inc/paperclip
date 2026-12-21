@@ -4,14 +4,15 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   agentApiKeys,
   agents,
   approvals,
   companies,
   companyMemberships,
+  heartbeatRuns,
   principalPermissionGrants,
   userCompanyPreferences,
 } from "@paperclipai/db";
@@ -25,7 +26,7 @@ import { createPluginEventBus } from "../services/plugin-event-bus.js";
 import { agentPermissionGrantActor } from "../services/agent-grant-actor.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
-import { approvalForPerson } from "./helpers/approval-for-person.fork.js";
+import { approvalForPerson, liveRunFor } from "./helpers/approval-for-person.fork.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("approvals:decide across a plugin's permission replacement (fork)", () => {
@@ -103,9 +104,14 @@ describeEmbeddedPostgres("approvals:decide across a plugin's permission replacem
       companyId, agentId: mainId, name: "Fork replacement test key",
       keyHash: createHash("sha256").update(token).digest("hex"), responsibleUserId: ownerId,
     });
+    const liveRun = await liveRunFor(ctx.db, companyId, mainId, ownerId);
+    const asAgent = (path: string, runId: string | null = liveRun, bearer = token) => {
+      const req = request(app).post(path).set("Authorization", `Bearer ${bearer}`);
+      return runId === null ? req : req.set("X-Paperclip-Run-Id", runId);
+    };
 
     return {
-      companyId, ownerId, mainId,
+      companyId, ownerId, mainId, liveRun, asAgent,
       delegate: async (enabled: boolean) => {
         const res = await browser.patch(`/api/agents/${mainId}/permission-grants`)
           .send({ permissionKey: "approvals:decide", enabled });
@@ -118,10 +124,10 @@ describeEmbeddedPostgres("approvals:decide across a plugin's permission replacem
       )).orderBy(principalPermissionGrants.permissionKey))
         .map(({ permissionKey, grantedByUserId, scope }) => ({ permissionKey, grantedByUserId, scope })),
       /** The agent decides an approval one of the person's workers asked for: the person is its recipient. */
-      decide: async () => {
+      decide: async (runId?: string | null, bearer?: string, action: "approve" | "reject" = "approve") => {
         const approval = await approvalForPerson(ctx.db, companyId, ownerId);
-        const res = await request(app).post(`/api/approvals/${approval.id}/approve`)
-          .set("Authorization", `Bearer ${token}`).send({ decisionNote: "Decided by my main agent" });
+        const res = await asAgent(`/api/approvals/${approval.id}/${action}`, runId, bearer)
+          .send({ decisionNote: "Decided by my main agent" });
         return { httpStatus: res.status, ...await stored(companyId, approval.id) };
       },
       /** The person files a request through the real route; then the agent, or the person, decides it. */
@@ -133,7 +139,7 @@ describeEmbeddedPostgres("approvals:decide across a plugin's permission replacem
         const path = `/api/approvals/${approvalId}/${action}`;
         const res = by === "person"
           ? await browser.post(path).send({})
-          : await request(app).post(path).set("Authorization", `Bearer ${token}`).send({});
+          : await asAgent(path).send({});
         return { httpStatus: res.status, ...await stored(companyId, approvalId) };
       },
     };
@@ -237,5 +243,84 @@ describeEmbeddedPostgres("approvals:decide across a plugin's permission replacem
         "approvals:decide", { lockGrant: true })).toMatchObject({ userId: f.ownerId });
       expect(await free(), "the row is held for the decision").toBe(false);
     });
+  });
+
+  it("RED: only a live run of that agent, under way for that person, uses the delegation", async () => {
+    const f = await seed();
+    const other = await seed();
+    await f.delegate(true);
+    await withPlugin((services) => services.authorization.setGrants({
+      companyId: f.companyId, principalType: "agent", principalId: f.mainId, grants: [{ permissionKey: "tasks:assign" }],
+    } as never));
+
+    const anotherPerson = other.ownerId;
+    await ctx.db.insert(companyMemberships).values({
+      companyId: f.companyId, principalType: "user", principalId: anotherPerson, status: "active", membershipRole: "owner", updatedAt: new Date(),
+    });
+    const [worker] = await ctx.db.insert(agents).values({
+      companyId: f.companyId, name: "Another agent", adapterType: "process", status: "idle", createdByUserId: f.ownerId,
+    }).returning();
+    const otherPersonsKey = `pcp_${randomUUID()}`;
+    await ctx.db.insert(agentApiKeys).values({
+      companyId: f.companyId, agentId: f.mainId, name: "Key for another person",
+      keyHash: createHash("sha256").update(otherPersonsKey).digest("hex"), responsibleUserId: anotherPerson,
+    });
+    const run = (overrides: Partial<typeof heartbeatRuns.$inferInsert> = {}) =>
+      liveRunFor(ctx.db, f.companyId, f.mainId, f.ownerId, overrides);
+    const refusedOrigins: Array<[string, string | null, string?]> = [
+      ["no run", null],
+      ["an id that is no run", randomUUID()],
+      ["not an id", "not-a-run"],
+      ["a queued run", await run({ status: "queued", startedAt: null })],
+      ["a finished run", await run({ status: "succeeded", finishedAt: new Date() })],
+      ["a cancelled run", await run({ status: "cancelled", finishedAt: new Date() })],
+      ["another agent's run", await liveRunFor(ctx.db, f.companyId, worker!.id, f.ownerId)],
+      ["another company's run", other.liveRun],
+      ["a run under way for another person", await run({ responsibleUserId: anotherPerson })],
+      ["a run under way for nobody", await run({ responsibleUserId: null })],
+      ["a key held for another person", f.liveRun, otherPersonsKey],
+    ];
+    for (const [origin, runId, bearer] of refusedOrigins) {
+      for (const action of ["approve", "reject"] as const) {
+        expect.soft(await f.decide(runId, bearer, action), `${origin}: ${action}`)
+          .toEqual({ httpStatus: 403, status: "pending", decidedByUserId: null });
+      }
+    }
+    // Control: the agent's ordinary run decides, both ways.
+    expect(await f.decide()).toEqual({ httpStatus: 200, status: "approved", decidedByUserId: f.ownerId });
+    expect(await f.decide(f.liveRun, undefined, "reject")).toEqual({ httpStatus: 200, status: "rejected", decidedByUserId: f.ownerId });
+  });
+
+  it("RED: a run that ends before the decision is written decides nothing", async () => {
+    const f = await seed();
+    await f.delegate(true);
+    const approval = await approvalForPerson(ctx.db, f.companyId, f.ownerId);
+    let locked!: () => void;
+    let release!: () => void;
+    const lockedPromise = new Promise<void>((resolve) => { locked = resolve; });
+    const releasePromise = new Promise<void>((resolve) => { release = resolve; });
+    const holder = ctx.db.transaction(async (tx) => {
+      await tx.select({ id: approvals.id }).from(approvals).where(eq(approvals.id, approval.id)).for("update");
+      locked();
+      await releasePromise;
+      await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.liveRun));
+    });
+    try {
+      await lockedPromise;
+      const pending = f.asAgent(`/api/approvals/${approval.id}/approve`).send({}).then((res) => res);
+      await vi.waitFor(async () => {
+        const waiting = await ctx.db.execute(sql`
+          select pid from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`);
+        expect(waiting.length, "the decision waits on the approval row").toBeGreaterThan(0);
+      }, { timeout: 10_000, interval: 25 });
+      release();
+      await holder;
+      const res = await pending;
+      expect(res.status, res.text).toBe(403);
+      expect(await stored(f.companyId, approval.id)).toEqual({ status: "pending", decidedByUserId: null });
+    } finally {
+      release();
+      await holder.catch(() => {});
+    }
   });
 });

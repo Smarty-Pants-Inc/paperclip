@@ -34,7 +34,7 @@ import { approvalRoutes } from "../routes/approvals.js";
 import { issueRoutes } from "../routes/issues.js";
 import { companyPortabilityService } from "../services/company-portability.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
-import { approvalForPerson } from "./helpers/approval-for-person.fork.js";
+import { approvalForPerson, liveRunFor } from "./helpers/approval-for-person.fork.js";
 import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => {
@@ -139,6 +139,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     });
   }
 
+  const liveRuns = new Map<string, string>();
   async function agentKey(companyId: string, agentId: string, responsibleUserId: string) {
     const token = `pcp_${randomUUID()}`;
     await ctx.db.insert(agentApiKeys).values({
@@ -146,6 +147,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
       keyHash: createHash("sha256").update(token).digest("hex"),
       responsibleUserId,
     });
+    liveRuns.set(token, await liveRunFor(ctx.db, companyId, agentId, responsibleUserId));
     return token;
   }
 
@@ -198,7 +200,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     const token = await agentKey(f.companyId, f.main.id, f.ownerId);
     const decided = await request(app)
       .post(`/api/approvals/${approval.id}/approve`)
-      .set("Authorization", `Bearer ${token}`)
+      .set("Authorization", `Bearer ${token}`).set("X-Paperclip-Run-Id", liveRuns.get(token)!)
       .send({ decisionNote: "Approved by my main agent" });
     expect(decided.status, decided.text).toBe(200);
     expect(decided.body).toMatchObject({ id: approval.id, status: "approved", decidedByUserId: f.ownerId });
@@ -306,7 +308,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
       const token = await agentKey(f.companyId, agent.id, f.ownerId);
       const res = await request(app)
         .post(`/api/approvals/${approval.id}/approve`)
-        .set("Authorization", `Bearer ${token}`)
+        .set("Authorization", `Bearer ${token}`).set("X-Paperclip-Run-Id", liveRuns.get(token)!)
         .send({ decisionNote: `Decided by ${label}` });
       expect(res.status, `${label}: ${res.text}`).toBe(403);
       expect(await storedApproval(approval.id), label).toMatchObject({
@@ -417,7 +419,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
 
     const refused = await request(app)
       .post(`/api/approvals/${budgeted.id}/approve`)
-      .set("Authorization", `Bearer ${token}`)
+      .set("Authorization", `Bearer ${token}`).set("X-Paperclip-Run-Id", liveRuns.get(token)!)
       .send({ decisionNote: "Delegated budgeted hire" });
     expect(refused.status, refused.text).toBe(403);
     expect(refused.body.error).toMatch(/budget/i);
@@ -432,7 +434,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
 
     const allowed = await request(app)
       .post(`/api/approvals/${unbudgeted.id}/approve`)
-      .set("Authorization", `Bearer ${token}`)
+      .set("Authorization", `Bearer ${token}`).set("X-Paperclip-Run-Id", liveRuns.get(token)!)
       .send({ decisionNote: "Delegated hire with no budget" });
     expect(allowed.status, allowed.text).toBe(200);
     expect(await storedApproval(unbudgeted.id)).toMatchObject({
