@@ -1,3 +1,4 @@
+import { CONTINUATION_REFUSAL_EXHAUSTED_CAUSE } from "./dependency-stop.fork.js";
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS, SERVER_RESTART_RETRY_WINDOW_MS } from "../execution-recovery-attempt.js";
 
 /**
@@ -94,12 +95,15 @@ const PERSON_ACTIONS: Readonly<Record<string, WaitingReason>> = {
   unblock: "assignee_declared_block",
 };
 
+export { CONTINUATION_REFUSAL_EXHAUSTED_CAUSE };
+
 /** Active recovery-action causes that name a person's move. Every other cause
  * (stranded work, interrupted sessions, unknown codes) is a recovery outcome. */
 const WAITING_RECOVERY_CAUSES: Readonly<Record<string, WaitingReason>> = {
   configuration_incomplete: "credential",
   ownership_owner_unprovable: "board_confirmation",
   fresh_continuation_limit_reached: "board_confirmation",
+  [CONTINUATION_REFUSAL_EXHAUSTED_CAUSE]: "board_confirmation",
 };
 /** Provider usage limits are a wait only while a resume time is known. */
 const PROVIDER_LIMIT_CAUSES = new Set(["provider_quota", "native_provider_usage_limit"]);
