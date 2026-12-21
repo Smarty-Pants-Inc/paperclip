@@ -6,7 +6,9 @@ summary: Local disk vs S3-compatible storage
 Paperclip stores uploaded files (issue attachments, images) using a configurable storage provider.
 New run logs and explicitly requested provider traces reuse the same settings.
 S3 instances store these under `run-logs/` and `provider-traces/` within the
-existing prefix. Local-disk instances keep them local.
+existing prefix. Local-disk instances keep them local. Hiding a provider trace
+or letting it expire writes only a metadata tombstone: the trace is hidden;
+kept under the trace rules, and its files and object-store journals stay.
 
 ## Local Disk (Default)
 
