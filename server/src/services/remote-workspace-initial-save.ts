@@ -1,3 +1,4 @@
+// Fork: recipe-only restore points keep the first-save handoff and publication state.
 import { and, eq } from "drizzle-orm";
 import { executionWorkspaces, issueComments, issues, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type RemoteWorkspaceAuthority } from "@paperclipai/shared";

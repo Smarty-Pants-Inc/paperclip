@@ -1,3 +1,4 @@
+// Fork: record and verify the sealed recipe restore point without an archive for an unchanged fresh workspace.
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";

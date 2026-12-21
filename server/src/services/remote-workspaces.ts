@@ -1,3 +1,4 @@
+// Fork: recipe-only restore points clone over https with managed GitHub access, a pinned fetch and a Files scratch bound.
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
@@ -8,12 +9,11 @@ import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_RESERVATION, RECIPE
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, mkdir, readFile, rm, statfs } from "node:fs/promises";
+import { lstat, mkdtemp, mkdir, readFile, readdir, rm, statfs } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
@@ -31,7 +31,9 @@ import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { createGitRemoteAuthProvider } from "./git-credentials.js";
+import { createGitRemoteAuthProvider, gitHubRepositoryHint, isGitHubHttpsRemoteUrl, resolveGitHubApiCredential,
+  resolveManagedGitHubCredential } from "./git-credentials.js";
+import { secretService } from "./secrets.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
@@ -1576,14 +1578,82 @@ const SAVED_WORKSPACE_FILE_LIMITS: SavedWorkspaceFileLimits = {
 };
 let savedWorkspaceFileOpen = 0, savedWorkspaceFileReservedBytes = 0;
 
-const recipeGit = promisify(execFile);
+/** Fork: count files in the private clone scratch without following links. */
+async function recipeScratchBytes(root: string): Promise<number> {
+  let total = 0;
+  const pending = [root];
+  while (pending.length) {
+    const directory = pending.pop()!;
+    let entries;
+    try { entries = await readdir(directory, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory()) pending.push(full);
+      else if (entry.isFile()) {
+        try { total += (await lstat(full)).size; } catch { /* The file was replaced while counting. */ }
+      }
+    }
+  }
+  return total;
+}
 
-/** Public recipe URLs were reduced to a credential-free origin when sealed. */
+function recipeTooLarge() {
+  return unprocessable("Saved workspace is too large for Files", { code: "too_large" });
+}
+
+/** Fork: run one git step for a recipe clone and stop its whole process group when scratch grows past the bound. */
+function recipeGit(args: string[], options: { cwd: string; env: Record<string, string>; timeoutMs: number;
+  signal?: AbortSignal; scratchRoot: string; maxBytes: number }): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) { reject(options.signal.reason ?? new DOMException("Aborted", "AbortError")); return; }
+    const child = spawn("git", args, { cwd: options.cwd, env: options.env, stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32" });
+    let stdout = "", stderr = "", settled = false, failure: Error | null = null, checking = false;
+    const kill = () => {
+      try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL"); else child.kill("SIGKILL"); }
+      catch { /* Already closed. */ }
+    };
+    const stop = (error: Error) => { if (settled || failure) return; failure = error; kill(); };
+    const abort = () => stop(new Error("remote_workspace_snapshot_unavailable"));
+    const timeout = setTimeout(() => stop(new Error("remote_workspace_snapshot_unavailable")), options.timeoutMs);
+    const monitor = setInterval(() => {
+      if (settled || failure || checking) return;
+      checking = true;
+      void recipeScratchBytes(options.scratchRoot).then(bytes => {
+        if (!settled && !failure && bytes > options.maxBytes) stop(recipeTooLarge());
+      }).catch(() => {}).finally(() => { checking = false; });
+    }, 10);
+    const finish = (error: Error | null, value?: { stdout: string; stderr: string }) => {
+      if (settled) return;
+      settled = true; clearTimeout(timeout); clearInterval(monitor);
+      options.signal?.removeEventListener("abort", abort);
+      if (error) reject(error); else resolve(value!);
+    };
+    options.signal?.addEventListener("abort", abort, { once: true });
+    child.stdout.on("data", chunk => { if (stdout.length < 65_536) stdout += String(chunk); });
+    child.stderr.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-8192); });
+    child.on("error", () => stop(new Error("remote_workspace_snapshot_unavailable")));
+    child.on("close", async code => {
+      if (settled) return;
+      clearInterval(monitor);
+      if (failure) { finish(failure); return; }
+      try { if (await recipeScratchBytes(options.scratchRoot) > options.maxBytes) { finish(recipeTooLarge()); return; } }
+      catch { /* Fall through to the command result. */ }
+      if (code === 0) finish(null, { stdout, stderr });
+      else { const error = new Error("remote_workspace_snapshot_unavailable") as Error & { recipeStderr?: string };
+        error.recipeStderr = stderr; finish(error); }
+    });
+  });
+}
+
+/** Fork: public recipe URLs are reduced to a credential-free https origin when sealed. */
 function recipeCloneUrl(value: string) {
-  const url = new URL(value);
-  if (!["https:", "http:", "git:", "ssh:"].includes(url.protocol) || !url.hostname || url.password
-    || (url.username && url.protocol !== "ssh:") || url.search || url.hash) {
-    throw new Error("remote_workspace_snapshot_unavailable");
+  let url: URL;
+  try { url = new URL(value); } catch {
+    throw unprocessable("Recipe repository URL must use https", { code: "remote_workspace_url_refused" });
+  }
+  if (url.protocol !== "https:" || !url.hostname || url.username || url.password || url.search || url.hash) {
+    throw unprocessable("Recipe repository URL must use https", { code: "remote_workspace_url_refused" });
   }
   return value;
 }
@@ -1598,13 +1668,74 @@ function recipeCheckoutPath(value: string) {
   return value;
 }
 
-/** Re-clone a recipe-only restore point at its pins, in the workspace's own layout. */
-async function checkoutRecipeRestorePoint(recipe: InitialRecipe, root: string, signal?: AbortSignal) {
+function recipeGitEnv(root: string, repoUrl: string, authHeader?: string): Record<string, string> {
+  const config: Array<[string, string]> = [
+    ["http.followRedirects", "false"],
+    ["protocol.allow", "never"],
+    ["protocol.https.allow", "always"],
+    ["credential.helper", ""],
+  ];
+  if (authHeader) config.push([`http.${new URL(repoUrl).origin}/.extraHeader`, authHeader]);
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "", HOME: root, LANG: "C", LC_ALL: "C",
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "", SSH_ASKPASS: "",
+    GIT_ALLOW_PROTOCOL: "https", GIT_OPTIONAL_LOCKS: "0",
+    GIT_CONFIG_COUNT: String(config.length),
+  };
+  config.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${index}`] = key;
+    env[`GIT_CONFIG_VALUE_${index}`] = value;
+  });
+  if (process.env.GIT_SSL_CAINFO) env.GIT_SSL_CAINFO = process.env.GIT_SSL_CAINFO;
+  return env;
+}
+
+/** Fork: take the repository-aware managed GitHub read grant for one private recipe repository. */
+async function recipeGitHubToken(db: Db, recipe: InitialRecipe, repoUrl: string, signal?: AbortSignal): Promise<string | undefined> {
+  if (!isGitHubHttpsRemoteUrl(repoUrl)) return undefined;
+  const repository = gitHubRepositoryHint(repoUrl);
+  const [run] = await db.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, recipe.companyId), eq(heartbeatRuns.id, recipe.runId))).limit(1);
+  let agentId = run?.agentId ?? null;
+  let responsibleUserId = run?.responsibleUserId === "local-board" ? null : run?.responsibleUserId ?? null;
+  if (!run) {
+    const [issue] = await db.select({ assigneeAgentId: issues.assigneeAgentId, responsibleUserId: issues.responsibleUserId })
+      .from(issues).where(and(eq(issues.companyId, recipe.companyId), eq(issues.id, recipe.issueId))).limit(1);
+    agentId = issue?.assigneeAgentId ?? null;
+    responsibleUserId = issue?.responsibleUserId === "local-board" ? null : issue?.responsibleUserId ?? null;
+  }
+  signal?.throwIfAborted();
+  const managed = await resolveManagedGitHubCredential(db, secretService(db), recipe.companyId, {
+    issueId: recipe.issueId, heartbeatRunId: recipe.runId, agentId, responsibleUserId,
+    ...(repository ? { repository } : {}),
+  }).catch(() => null);
+  if (managed?.configured) return managed.credential?.token || undefined;
+  const legacy = await resolveGitHubApiCredential(db, recipe.companyId).catch(() => null);
+  return legacy?.source === "company_secret" ? legacy.token : undefined;
+}
+
+function recipeGitHubAccessError(pin: { path: string; url: string }) {
+  const repository = gitHubRepositoryHint(pin.url) ?? pin.url;
+  return unprocessable(`Repository ${repository} at ${pin.path} needs GitHub access to open this saved version`,
+    { code: "github_access_required" });
+}
+
+function recipeGitAuthFailure(error: unknown) {
+  const stderr = typeof (error as { recipeStderr?: unknown })?.recipeStderr === "string"
+    ? (error as { recipeStderr: string }).recipeStderr : "";
+  return /authentication failed|could not read username|could not read password|repository not found|permission denied|not accessible|HTTP 40[13]|returned error: 40[13]/i.test(stderr);
+}
+
+/** Fork: fetch only each pinned commit over https, with the token kept out of argv and the URL. */
+async function checkoutRecipeRestorePoint(db: Db, recipe: InitialRecipe, scratch: string, root: string,
+  maxBytes: number, signal?: AbortSignal) {
   const pins = recipe.repositories.map(pin => ({ ...pin, relative: recipeCheckoutPath(pin.path),
     url: recipeCloneUrl(pin.repoUrl) }));
   if (new Set(pins.map(pin => pin.path)).size !== pins.length) throw new Error("remote_workspace_snapshot_unavailable");
   pins.sort((a, b) => (a.relative === "" ? -1 : b.relative === "" ? 1 : a.relative.localeCompare(b.relative)));
   await mkdir(root, { recursive: true });
+  const tokens = new Map<string, string | undefined>();
   for (const pin of pins) {
     signal?.throwIfAborted();
     const target = pin.relative ? path.join(root, ...pin.relative.split("/")) : root;
@@ -1614,16 +1745,32 @@ async function checkoutRecipeRestorePoint(recipe: InitialRecipe, root: string, s
     if (pin.branch !== null && (!pin.branch || pin.branch.startsWith("-") || /[\\\u0000-\u001f\u007f]/.test(pin.branch))) {
       throw new Error("remote_workspace_snapshot_unavailable");
     }
-    const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "git:http:https:ssh", GIT_OPTIONAL_LOCKS: "0" };
-    await recipeGit("git", ["clone", "--quiet", "--no-checkout", "--", pin.url, target],
-      { cwd: root, env, timeout: 120_000, signal });
-    const checkout = pin.branch !== null
-      ? ["-C", target, "checkout", "--quiet", "-B", pin.branch, pin.commit]
-      : ["-C", target, "checkout", "--quiet", "--detach", pin.commit];
-    await recipeGit("git", checkout, { cwd: root, env, timeout: 60_000, signal });
-    const { stdout } = await recipeGit("git", ["-C", target, "rev-parse", "HEAD"], { cwd: root, env, timeout: 30_000, signal });
-    if (stdout.trim() !== pin.commit) throw new Error("remote_workspace_snapshot_unavailable");
+    const github = isGitHubHttpsRemoteUrl(pin.url);
+    let token: string | undefined;
+    if (github) {
+      const hint = gitHubRepositoryHint(pin.url) ?? pin.url;
+      if (!tokens.has(hint)) tokens.set(hint, await recipeGitHubToken(db, recipe, pin.url, signal));
+      token = tokens.get(hint);
+    }
+    const authHeader = token
+      ? `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}` : undefined;
+    const env = recipeGitEnv(root, pin.url, authHeader);
+    const options = { cwd: root, env, signal, scratchRoot: scratch, maxBytes };
+    try {
+      await recipeGit(["init", "--quiet", target], { ...options, timeoutMs: 30_000 });
+      await recipeGit(["-C", target, "remote", "add", "origin", pin.url], { ...options, timeoutMs: 30_000 });
+      await recipeGit(["-C", target, "fetch", "--depth", "1", "origin", pin.commit], { ...options, timeoutMs: 120_000 });
+      const checkout = pin.branch !== null
+        ? ["-C", target, "checkout", "--quiet", "-B", pin.branch, pin.commit]
+        : ["-C", target, "checkout", "--quiet", "--detach", pin.commit];
+      await recipeGit(checkout, { ...options, timeoutMs: 60_000 });
+      const { stdout } = await recipeGit(["-C", target, "rev-parse", "HEAD"], { ...options, timeoutMs: 30_000 });
+      if (stdout.trim() !== pin.commit) throw new Error("remote_workspace_snapshot_unavailable");
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      if (github && recipeGitAuthFailure(error)) throw recipeGitHubAccessError(pin);
+      throw new Error("remote_workspace_snapshot_unavailable");
+    }
   }
 }
 
@@ -1666,10 +1813,16 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     input.signal?.throwIfAborted();
     if (!saved && !recipe) throw new Error("remote_workspace_snapshot_unavailable");
     if (saved && saved.byteSize > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
+    // Fork: reserve maxArchiveBytes for a recipe clone too, and stop it at the same bound.
     // Decryption can hold ciphertext, plaintext, and its atomic publication at
     // once. Bound filesystem allocation overhead even for many tiny entries.
-    const reservation = (saved ? 3 * saved.byteSize : 0) + limits.maxEntries * 16 * 1024;
-    if (savedWorkspaceFileOpen >= limits.maxOpen || reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
+    const reservation = saved ? 3 * saved.byteSize + limits.maxEntries * 16 * 1024
+      : recipe ? limits.maxArchiveBytes : 0;
+    if (savedWorkspaceFileOpen >= limits.maxOpen) {
+      throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
+    }
+    if (reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
+      if (recipe) throw recipeTooLarge();
       throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
     }
     savedWorkspaceFileOpen++; savedWorkspaceFileReservedBytes += reservation;
@@ -1693,7 +1846,7 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
       scratch = await mkdtemp(path.join(os.tmpdir(), "pc-workspace-files-"));
       const root = path.join(scratch, "files");
       if (recipe) {
-        await checkoutRecipeRestorePoint(recipe, root, input.signal);
+        await checkoutRecipeRestorePoint(db, recipe, scratch, root, limits.maxArchiveBytes, input.signal);
         return { root, savedAt: row.updatedAt.toISOString(), cleanup };
       }
       const archive = path.join(scratch, "archive.pcws");
