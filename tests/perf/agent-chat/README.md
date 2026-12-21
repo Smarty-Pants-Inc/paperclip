@@ -107,13 +107,21 @@ fixtures when an external test database is used.
 ## Open timer
 
 `open-timer.mjs` times opening the standing chat on two or more production UI
-builds behind one disposable loopback server. It is opt-in and asserts nothing;
-it writes one JSON line per open and a paired summary on stderr.
+builds behind one disposable loopback server. It is opt-in. It writes one JSON
+line per measured open to stdout and paired comparisons and totals to stderr.
+Use only synthetic data, a disposable loopback database and a test board session.
+The timer inserts chat rows and types and removes a character. It never submits
+an edit, starts an agent run or calls a model.
 
 1. Build each revision's UI from a clean checkout of that commit, into its own
    directory: `git checkout <sha> && (cd ui && PAPERCLIP_BUILD_COMMIT=<sha> npx vite build --outDir /abs/dist-<sha>)`.
-   Each build's identity is the `/assets/index-*.js` entry named in its
-   `index.html`.
+   Identity is the SHA-256 of `index.html`, not the entry script. On the build
+   and served document the timer ignores only the contents of the three marked
+   blocks the server replaces (`PAPERCLIP_FAVICON`, `PAPERCLIP_RUNTIME_BRANDING`,
+   `PAPERCLIP_OPEN_GRAPH`); on the response it also removes the server's CSP
+   nonce meta insertion. A single preload line distinguishes two builds even
+   with identical JavaScript. Use unique names. The timer rejects builds with
+   indistinguishable documents before writing rows.
 2. Start a disposable loopback server from `server/` with `server/ui-dist` a
    symlink to one of the builds. The server reads `index.html` per request and
    `/assets/` names are hashed, so the timer switches builds by moving the link,
@@ -148,18 +156,49 @@ PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results/agent-chat/open-timer \
   the service worker; `saved` keeps everything. Each build gets its own kept
   profile, primed by one open before the first round. One browser runs at a
   time, and the build order rotates each round.
-- **Clocks**, from navigation start: `seen` (the previous visit's newest row
-  painted in view), `fresh` (the new row painted in view and the live socket
-  open) and `ready` (`fresh` and an editable composer). A row under the loading
-  shell or kept hidden while the thread settles does not count as painted.
-- **Per open** it records the served entry script (`servedEntry`, and
-  `artifactOk` when it matches the variant's build), every request of the page
-  and of the service worker with its timing, bytes and source (with
+- **Clocks** are milliseconds from navigation start. `seen` is the previous
+  visit's newest row painted in view. `wsOpen` is a 101 upgrade for the fixture
+  company's `/api/companies/<id>/events/ws` on this origin, not another socket.
+  `fresh` needs both the new row painted in view and that live socket. A row
+  under the loading shell or hidden while the thread settles does not count.
+  `ready` also requires a successful edit with the same socket still open.
+  Chrome must hit a visible, enabled, non-inert field, focus it, type `x` at
+  the end and verify the text changed. The clock includes the input check, not
+  the subsequent Backspace and verification that the original text returned.
+  The timer observes requests for two more seconds, within a 30-second open
+  window. These are open checks, not proof of sending or receiving a message.
+- **Validity.** An invalid sample has `valid: false`, `ready: null` and all
+  applicable `invalidReasons`: `wrongArtifact`, `missingNavigation`,
+  `missingSeen`, `missingNewRow`, `socket`, `composer`, `failedRequest`,
+  `httpError`. Rejected, missing and already closed sockets do not count.
+  Non-canceled page failures and service-worker failures invalidate the open,
+  as does any HTTP status of 400 or higher except the known 404 for
+  `GET /api/issues/<fixture issue id>/documents/plan` (the chat has no plan).
+  The exception stays in `httpErrors`. Unfinished requests are counted, not
+  assumed to have succeeded. Valid opens have `valid: true` and no reasons.
+- **Per open** it compares `servedHtmlSha256` from Chrome's main document with
+  `expectedHtmlSha256` (`artifactOk`). `servedEntry` is diagnostic only. It
+  records every request of the page and service worker with timing, bytes and
+  source (with
   `PAPERCLIP_OPEN_TIMER_REQUEST_LOG`), the font files, failed requests, HTTP
   errors, requests with no recorded end, and the face Chrome drew the new row's
   italic run with (`italicPlatform`, read after the open, not at first paint).
-- The paired summary gives, per kind, each later variant's `ready` minus the
-  base's, per round, with the median and the count of faster rounds.
+- **Summary and exit.** For each kind and later variant, only rounds with two
+  valid opens contribute to `readyDeltaMs` (variant minus base), `medianMs`,
+  `faster` and `pairs` (the number used). The final line gives `opens`,
+  `invalid` and `invalidByReason`; a sample can have several reasons. The CLI
+  finishes collecting the rounds, then exits 1 if any measured open was invalid,
+  0 otherwise. Configuration errors also exit non-zero.
+
+Run the black-box CLI check from the repo root with workspace dependencies and
+Chrome installed (`PAPERCLIP_OPEN_TIMER_CHROME` can select the binary):
+
+```sh
+node --test --test-reporter=spec tests/perf/agent-chat/open-timer.integration.test.mjs
+```
+
+The check starts its own loopback HTTP/WebSocket fixture and disposable embedded
+Postgres. It needs no Paperclip server, account or existing session.
 
 Stop builds and other suites while timing, and keep the server and Chrome on
 separate CPUs where you can (`PAPERCLIP_OPEN_TIMER_CHROME_CPUS`).

@@ -19,6 +19,7 @@
 // PAPERCLIP_OPEN_TIMER_DOWN_BPS, PAPERCLIP_OPEN_TIMER_UP_BPS, PAPERCLIP_OPEN_TIMER_REQUEST_LOG (dir),
 // PAPERCLIP_OPEN_TIMER_CHROME (binary, default google-chrome), PAPERCLIP_OPEN_TIMER_CHROME_CPUS (taskset list).
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, symlinkSync, renameSync, unlinkSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -43,13 +44,28 @@ const LAT = Number(env("LATENCY_MS", 0)), DOWN = Number(env("DOWN_BPS", -1)), UP
 const REQLOG = env("REQUEST_LOG");
 if (REQLOG) mkdirSync(REQLOG, { recursive: true });
 const entryOf = (html) => html.match(/<script[^>]+src="(\/assets\/index-[^"]+\.js)"/)?.[1] ?? null;
-// Each variant is a built UI directory; its identity is the entry script named in its index.html.
+// readBrandedStaticIndexHtml replaces the contents of these three marked blocks. Keep
+// their boundaries and every byte outside them, including whitespace and preload links.
+function htmlSha256(html) {
+  for (const block of ["FAVICON", "RUNTIME_BRANDING", "OPEN_GRAPH"]) {
+    const start = `<!-- PAPERCLIP_${block}_START -->`, end = `<!-- PAPERCLIP_${block}_END -->`;
+    const i = html.indexOf(start), j = html.indexOf(end);
+    if (i >= 0 && j > i) html = html.slice(0, i + start.length) + html.slice(j);
+  }
+  return createHash("sha256").update(html).digest("hex");
+}
+// injectUiCspNonceMeta adds exactly one tag just inside <head> (or before headless HTML).
+function servedIdentity(html) {
+  const nonce = /(?:(<head\b[^>]*>)\n    |^)<meta property="csp-nonce" nonce="[A-Za-z0-9+/]{22}==" \/>/i;
+  return htmlSha256(html.replace(nonce, "$1"));
+}
 const variants = required("VARIANTS").split(",").map(s => {
   const [name, dir] = s.split("="); const dist = realpathSync(dir);
-  return { name, dist, entry: entryOf(readFileSync(join(dist, "index.html"), "utf8")) };
+  return { name, dist, sha256: htmlSha256(readFileSync(join(dist, "index.html"), "utf8")) };
 });
-if (variants.some(v => !v.entry) || new Set(variants.map(v => v.entry)).size !== variants.length)
-  throw new Error("Each variant needs its own built index.html with a distinct /assets/index-*.js entry");
+if (new Set(variants.map(v => v.sha256)).size !== variants.length)
+  throw new Error("UI variants are indistinguishable after server transforms; use distinct index.html files");
+if (new Set(variants.map(v => v.name)).size !== variants.length) throw new Error("Use distinct variant names");
 
 const postgres = createRequire(new URL("../../../packages/db/package.json", import.meta.url))("postgres");
 const sql = postgres(databaseUrl, { max: 1 });
@@ -82,8 +98,12 @@ async function launch(userDir = mkdtempSync(join(work, "cold-"))) {
   let id = 0, pageSession = null, pageReady; const pending = new Map(), listeners = new Set(), swSessions = new Set();
   const attached = new Promise(r => { pageReady = r; });
   const raw = (method, params = {}, sessionId) => new Promise(res => {
-    const i = ++id; pending.set(i, res); ws.send(JSON.stringify(sessionId ? { id: i, method, params, sessionId } : { id: i, method, params }));
-    setTimeout(() => { if (pending.has(i)) { pending.delete(i); console.error("CDP timeout", method); res({ error: { message: "timeout" } }); } }, method === "Runtime.evaluate" ? 5000 : 20000);
+    const i = ++id;
+    const timeout = setTimeout(() => {
+      pending.delete(i); console.error("CDP timeout", method); res({ error: { message: "timeout" } });
+    }, method === "Runtime.evaluate" ? 5000 : 20000);
+    pending.set(i, result => { clearTimeout(timeout); res(result); });
+    ws.send(JSON.stringify(sessionId ? { id: i, method, params, sessionId } : { id: i, method, params }));
   });
   const throttle = (s) => (LAT || DOWN > 0 || UP > 0) && raw("Network.emulateNetworkConditions", { offline: false, latency: LAT, downloadThroughput: DOWN, uploadThroughput: UP }, s);
   ws.addEventListener("message", async ev => {
@@ -106,6 +126,7 @@ async function launch(userDir = mkdtempSync(join(work, "cold-"))) {
   }
   const send = (method, params = {}) => raw(method, params, pageSession);
   for (const d of ["Page", "Network", "Runtime", "DOM", "CSS"]) await send(`${d}.enable`);
+  await send("Runtime.addBinding", { name: "__openTimerPaint" });
   if (PHONE) {
     await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: true, screenOrientation: { type: "portraitPrimary", angle: 0 } });
     await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
@@ -123,7 +144,7 @@ async function launch(userDir = mkdtempSync(join(work, "cold-"))) {
 // page was closed painted in view, and the live socket open. Ready: Fresh and an editable composer. "Painted in view"
 // excludes rows under the loading shell and rows the thread keeps hidden until its layout settles.
 const observer = (A, B) => `
-  window.__clk = { t0: 0, aVis: null, bVis: null, input: null, A: ${JSON.stringify(A)}, B: ${JSON.stringify(B)} };
+  window.__clk = { t0: 0, aVis: null, bVis: null, mounted: null, A: ${JSON.stringify(A)}, B: ${JSON.stringify(B)} };
   const inView = (m) => {
     if (!document.body) return false;
     const n = document.evaluate("//*[contains(text(), '" + m + "')]", document.body, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
@@ -131,13 +152,12 @@ const observer = (A, B) => `
     return b.height > 0 && b.bottom > 0 && b.top < innerHeight && !document.querySelector('[data-testid="task-chat-history-loading"]') &&
       (!n.checkVisibility || n.checkVisibility({ visibilityProperty: true, opacityProperty: true }));
   };
-  let queued = false;
+  let queued = false, notified = false;
   const check = () => { queued = false; const c = __clk, now = performance.now() - c.t0;
     if (c.aVis == null && inView(c.A)) c.aVis = now;
     if (c.bVis == null && inView(c.B)) c.bVis = now;
-    if (c.input == null) { const i = document.querySelector('[data-testid="task-chat-composer-input"]');
-      if (i && !i.disabled && !i.readOnly && i.getAttribute('aria-disabled') !== 'true' && i.getAttribute('contenteditable') !== 'false' && i.getBoundingClientRect().height > 0 &&
-        (!i.checkVisibility || i.checkVisibility({ visibilityProperty: true, opacityProperty: true }))) c.input = now; }
+    if (c.mounted == null && document.querySelector('[data-testid="task-chat-composer-input"]')) c.mounted = now;
+    if (!notified && c.bVis != null && c.mounted != null) { notified = true; window.__openTimerPaint(""); }
   };
   new MutationObserver(() => { if (!queued) { queued = true; requestAnimationFrame(check); } }).observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
 `;
@@ -153,14 +173,100 @@ async function arm(b, A, B) {
   if (b.scriptId) await b.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: b.scriptId });
   b.scriptId = (await b.send("Page.addScriptToEvaluateOnNewDocument", { source: observer(A, B) })).result.identifier;
 }
-async function waitDone(b, maxMs = 30000) {
-  let v; const start = Date.now();
+// TaskChatComposer puts the test id on a wrapper around a rich editor or a textarea.
+// Run in the page. Test the real hit target, then leave the caret at the end for a reversible edit.
+function focusComposer() {
+  const root = document.querySelector('[data-testid="task-chat-composer-input"]');
+  const selector = 'textarea, input:not([type]), input[type="text"], [contenteditable]:not([contenteditable="false"])';
+  const field = root?.matches(selector) ? root : root?.querySelector(selector);
+  if (!field || field.matches(':disabled, [contenteditable="false"]') || field.readOnly ||
+      field.closest('[inert], [aria-disabled="true"], [aria-readonly="true"]') ||
+      (!field.isContentEditable && !field.matches("textarea, input")) || getComputedStyle(field).pointerEvents === "none" ||
+      !field.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
+  const box = field.getBoundingClientRect();
+  const x = (Math.max(0, box.left) + Math.min(innerWidth, box.right)) / 2;
+  const y = (Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2;
+  if (!box.width || !box.height || !field.contains(document.elementFromPoint(x, y))) return false;
+  field.focus({ preventScroll: true });
+  if (document.activeElement !== field) return false;
+  if (field.isContentEditable) {
+    const range = document.createRange();
+    range.selectNodeContents(field); range.collapse(false);
+    getSelection().removeAllRanges(); getSelection().addRange(range);
+  } else field.setSelectionRange(field.value.length, field.value.length);
+  const value = () => field.isContentEditable ? field.textContent : field.value;
+  const before = value();
+  window.__composerCheck = suffix => document.activeElement === field && root.contains(field) && value() === before + suffix;
+  return true;
+}
+
+async function probeComposer(b) {
+  if (!await b.evaluate(`(${focusComposer})()`)) return undefined; // not focusable yet
+  const press = async (key, code, windowsVirtualKeyCode, text) => {
+    const params = { key, code, windowsVirtualKeyCode };
+    await b.send("Input.dispatchKeyEvent", { ...params, type: "keyDown", text });
+    await b.send("Input.dispatchKeyEvent", { ...params, type: "keyUp" });
+  };
+  await press("x", "KeyX", 88, "x");
+  const at = await b.evaluate('window.__composerCheck("x") ? performance.now() : null');
+  if (at == null) return null; // never backspace over existing text when typing was blocked
+  await press("Backspace", "Backspace", 8);
+  return await b.evaluate('window.__composerCheck("")') ? at : null;
+}
+
+// Track only this company's live stream, not an unrelated socket or an earlier, closed connection.
+const liveUrl = new URL(`/api/companies/${encodeURIComponent(CO)}/events/ws`, origin.replace(/^http/, "ws"));
+function trackLiveSocket() {
+  const sockets = new Map();
+  return {
+    observe(method, p) {
+      if (method === "Network.webSocketCreated") {
+        const url = new URL(p.url);
+        if (url.origin === liveUrl.origin && url.pathname === liveUrl.pathname) sockets.set(p.requestId, null);
+      } else if (method === "Network.webSocketHandshakeResponseReceived" && sockets.has(p.requestId) && p.response.status === 101) {
+        sockets.set(p.requestId, p.timestamp);
+      } else if (method === "Network.webSocketClosed" || method === "Network.webSocketFrameError" ||
+          ((method === "Network.webSocketFrameSent" || method === "Network.webSocketFrameReceived") && p.response.opcode === 8)) {
+        sockets.delete(p.requestId);
+      }
+    },
+    open: () => [...sockets.values()].find(ts => ts != null) ?? null,
+  };
+}
+
+// Don't round Ready up to the next 100 ms clock read: wake on the row/field paint or handshake.
+function nextObservation(b) {
+  return new Promise(resolve => {
+    const finish = () => { clearTimeout(timer); b.listeners.delete(onMsg); resolve(); };
+    const onMsg = m => {
+      if (m.sessionId === b.page() && (m.method === "Network.webSocketHandshakeResponseReceived" ||
+          (m.method === "Runtime.bindingCalled" && m.params.name === "__openTimerPaint"))) finish();
+    };
+    const timer = setTimeout(finish, 100);
+    b.listeners.add(onMsg);
+  });
+}
+
+async function waitDone(b, live, maxMs = 30000) {
+  let v, input, wsOpenTs;
+  const probe = async () => {
+    const socket = live.open();
+    input = await probeComposer(b);
+    // A close or reconnect during the edit cannot validate this sample with the old handshake.
+    wsOpenTs = socket === live.open() ? socket : null;
+  };
+  const start = Date.now();
   while (Date.now() - start < maxMs) {
-    await sleep(100);
-    v = (await b.evaluate("window.__clk && ({...window.__clk, now: performance.now() - window.__clk.t0})")) ?? v;
-    if (v?.bVis != null && v?.input != null && v.now - Math.max(v.bVis, v.input) > 2000) break;
+    await nextObservation(b);
+    v = await b.evaluate("window.__clk && ({...window.__clk, now: performance.now() - window.__clk.t0})");
+    if (v?.bVis == null || v.mounted == null) continue;
+    // Wait for focusability but send at most one test character. Prime opens don't type.
+    if (input === undefined && live?.open() != null) await probe();
+    if (v.now - Math.max(v.bVis, v.mounted, input ?? 0) > 2000) break;
   }
-  return v;
+  // Diagnose the gates independently even when a missing row or socket prevented Ready.
+  if (live && input === undefined) await probe();
+  return { ...v, input, wsOpenTs };
 }
 // After the open: the face Chrome drew the new row's italic run with, and each face's load state.
 async function italicCheck(b, B) {
@@ -197,21 +303,23 @@ for (let round = 1; round <= rounds; round++) {
       if (kind === "nostore") await b.send("Storage.clearDataForOrigin", { origin, storageTypes: "local_storage,indexeddb,cache_storage,service_workers" });
       const A = lastB, B = await addRow();
       await arm(b, A, B);
-      const reqs = new Map(), swReqs = new Map(); let docT0 = null, wsOpenTs = null, docId = null;
+      const reqs = new Map(), swReqs = new Map(), live = trackLiveSocket();
+      const frameId = (await b.send("Page.getFrameTree")).result.frameTree.frame.id;
+      let docT0 = null, docId = null;
       const onMsg = m => {
         const p = m.params;
         if (m.sessionId && m.sessionId !== b.page()) {
           if (!b.swSessions.has(m.sessionId)) return;
           const k = p?.requestId;
-          if (m.method === "Network.requestWillBeSent") swReqs.set(k, { url: p.request.url, t0: p.timestamp, bytes: 0, status: null, src: "sw-fetch" });
+          if (m.method === "Network.requestWillBeSent") swReqs.set(k, { url: p.request.url, method: p.request.method, t0: p.timestamp, bytes: 0, status: null, src: "sw-fetch" });
           else if (m.method === "Network.responseReceived") { const r = swReqs.get(k); if (r) { r.status = p.response.status; if (p.response.fromDiskCache) r.src = "sw-fetch+disk"; } }
           else if (m.method === "Network.loadingFinished") { const r = swReqs.get(k); if (r) { r.bytes = p.encodedDataLength; r.tEnd = p.timestamp; } }
           else if (m.method === "Network.loadingFailed") { const r = swReqs.get(k); if (r) r.failed = p.errorText; }
           return;
         }
         if (m.method === "Network.requestWillBeSent") {
-          reqs.set(p.requestId, { url: p.request.url, t0: p.timestamp, type: p.type, cached: false, bytes: 0, status: null, src: null });
-          if (p.type === "Document" && p.request.url.startsWith(origin)) { docT0 = p.timestamp; docId = p.requestId; }
+          reqs.set(p.requestId, { url: p.request.url, method: p.request.method, t0: p.timestamp, type: p.type, cached: false, bytes: 0, status: null, src: null });
+          if (p.type === "Document" && p.frameId === frameId && new URL(p.request.url).origin === origin) { docT0 = p.timestamp; docId = p.requestId; }
         } else if (m.method === "Network.requestServedFromCache") { const r = reqs.get(p.requestId); if (r) { r.cached = true; r.src = "memory"; } }
         else if (m.method === "Network.responseReceived") {
           const r = reqs.get(p.requestId); if (!r) return; r.status = p.response.status;
@@ -219,28 +327,45 @@ for (let round = 1; round <= rounds; round++) {
           if (s) r.src = r.src ? `${r.src}+${s}` : s; if (s === "disk" || s === "prefetch") r.cached = true;
         } else if (m.method === "Network.loadingFinished") { const r = reqs.get(p.requestId); if (r) { r.bytes = p.encodedDataLength; r.tEnd = p.timestamp; } }
         else if (m.method === "Network.loadingFailed") { const r = reqs.get(p.requestId); if (r) { r.failed = p.errorText; r.canceled = p.canceled; } }
-        else if (m.method === "Network.webSocketHandshakeResponseReceived" && wsOpenTs == null) wsOpenTs = p.timestamp;
+        else if (m.method?.startsWith("Network.webSocket")) live.observe(m.method, p);
       };
       b.listeners.add(onMsg);
       await b.send("Page.navigate", { url: origin + chatPath });
-      const c = await waitDone(b);
+      const c = await waitDone(b, live);
       b.listeners.delete(onMsg);
-      const servedHtml = docId ? (await b.send("Network.getResponseBody", { requestId: docId })).result?.body ?? null : null;
+      const doc = docId ? (await b.send("Network.getResponseBody", { requestId: docId })).result : null;
+      const servedHtml = doc?.base64Encoded ? Buffer.from(doc.body, "base64").toString("utf8") : doc?.body;
       const servedEntry = servedHtml ? entryOf(servedHtml) : null;
+      const servedHtmlSha256 = servedHtml ? servedIdentity(servedHtml) : null;
+      const artifactOk = servedHtmlSha256 === v.sha256;
       const ital = await italicCheck(b, B);
       const ms = (t) => (t != null && docT0 != null ? Math.round((t - docT0) * 1000) : null);
-      const wsOpen = ms(wsOpenTs), fresh = c?.bVis == null ? null : Math.max(c.bVis, wsOpen ?? 0);
+      const wsOpen = ms(c.wsOpenTs), fresh = c.bVis == null || wsOpen == null ? null : Math.max(c.bVis, wsOpen);
       const path = u => { try { const x = new URL(u); return x.origin === origin ? x.pathname : x.origin + x.pathname; } catch { return u; } };
       const list = [...reqs.values()].filter(r => !r.url.startsWith("data:")), swl = [...swReqs.values()];
       const wire = [...list.filter(r => !r.cached && !(r.src ?? "").includes("sw")), ...swl.filter(r => r.src === "sw-fetch")];
-      const out = { variant: v.name, servedEntry, artifactOk: servedEntry === v.entry, kind, round, italic, phone: PHONE, cpu: CPU, latencyMs: LAT, downBps: DOWN,
-        seen: c?.aVis == null ? null : Math.round(c.aVis), wsOpen, fresh: fresh == null ? null : Math.round(fresh),
-        ready: c?.input == null || fresh == null ? null : Math.round(Math.max(c.input, fresh)),
+      const failed = [...list.filter(r => r.failed && !r.canceled), ...swl.filter(r => r.failed)].map(r => `${path(r.url)}:${r.failed}`);
+      const errors = [...list, ...swl].filter(r => r.status >= 400);
+      // This standing chat has no plan document. Keep that known 404 in the evidence.
+      const expectedPlan = `/api/issues/${encodeURIComponent(ISSUE)}/documents/plan`;
+      const invalidReasons = [];
+      if (!artifactOk) invalidReasons.push("wrongArtifact");
+      if (docT0 == null) invalidReasons.push("missingNavigation");
+      if (c.aVis == null) invalidReasons.push("missingSeen");
+      if (c.bVis == null) invalidReasons.push("missingNewRow");
+      if (c.wsOpenTs == null) invalidReasons.push("socket");
+      if (c.input == null) invalidReasons.push("composer");
+      if (failed.length) invalidReasons.push("failedRequest");
+      if (errors.some(r => r.method !== "GET" || r.status !== 404 || path(r.url) !== expectedPlan)) invalidReasons.push("httpError");
+      const valid = invalidReasons.length === 0;
+      const out = { variant: v.name, servedEntry, servedHtmlSha256, expectedHtmlSha256: v.sha256, artifactOk,
+        kind, round, italic, phone: PHONE, cpu: CPU, latencyMs: LAT, downBps: DOWN,
+        seen: c.aVis == null ? null : Math.round(c.aVis), wsOpen, fresh: fresh == null ? null : Math.round(fresh),
+        valid, invalidReasons, ready: valid ? Math.round(Math.max(c.input, fresh)) : null,
         requests: list.length, wireKB: Math.round(wire.reduce((a, r) => a + (r.bytes || 0), 0) / 1024),
         fontKB: Math.round(wire.filter(r => /\.woff2?$/.test(r.url)).reduce((a, r) => a + (r.bytes || 0), 0) / 1024),
         fonts: [...list, ...swl].filter(r => /\.woff2?$/.test(r.url)).map(r => `${path(r.url)}:${r.src ?? "net"}:${Math.round(r.bytes / 1024)}K@${ms(r.t0)}-${ms(r.tEnd)}`),
-        failed: [...list.filter(r => r.failed && !r.canceled), ...swl.filter(r => r.failed)].map(r => `${path(r.url)}:${r.failed}`),
-        httpErrors: [...list, ...swl].filter(r => r.status >= 400).map(r => `${path(r.url)}:${r.status}`),
+        failed, httpErrors: errors.map(r => `${path(r.url)}:${r.status}`),
         unfinished: [...list, ...swl].filter(r => r.tEnd == null && !r.failed && !r.cached).length, ...ital };
       console.log(JSON.stringify(out)); samples.push(out);
       if (REQLOG) writeFileSync(join(REQLOG, `${v.name}-${kind}-r${round}.json`), JSON.stringify([...list, ...swl].map(r => ({
@@ -259,12 +384,15 @@ const base = variants[0].name;
 for (const v of variants.slice(1)) for (const kind of kinds) {
   const d = [];
   for (let round = 1; round <= rounds; round++) {
-    const a = samples.find(s => s.variant === base && s.kind === kind && s.round === round)?.ready;
-    const b = samples.find(s => s.variant === v.name && s.kind === kind && s.round === round)?.ready;
-    if (a != null && b != null) d.push(b - a);
+    const a = samples.find(s => s.variant === base && s.kind === kind && s.round === round);
+    const b = samples.find(s => s.variant === v.name && s.kind === kind && s.round === round);
+    if (a?.valid && b?.valid) d.push(b.ready - a.ready);
   }
   const sorted = [...d].sort((x, y) => x - y);
   console.error(JSON.stringify({ compare: `${v.name} - ${base}`, kind, readyDeltaMs: d, medianMs: sorted[Math.floor((sorted.length - 1) / 2)] ?? null, faster: d.filter(x => x < 0).length, pairs: d.length }));
 }
-const bad = samples.filter(s => !s.artifactOk || s.ready == null);
-console.error(JSON.stringify({ opens: samples.length, wrongArtifactOrNoReady: bad.length }));
+const invalid = samples.filter(s => !s.valid);
+const invalidByReason = {};
+for (const s of invalid) for (const reason of s.invalidReasons) invalidByReason[reason] = (invalidByReason[reason] ?? 0) + 1;
+console.error(JSON.stringify({ opens: samples.length, invalid: invalid.length, invalidByReason }));
+if (invalid.length) process.exitCode = 1;
