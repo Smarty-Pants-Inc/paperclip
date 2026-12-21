@@ -183,7 +183,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     }
   });
 
-  it.each(["member", "owner", "instance_admin"] as const)("worker acting for a different %s cannot direct another person's primary agent", async role => {
+  it.each(["member", "owner", "instance_admin"] as const)("worker acting for a different %s can hand over one-time work but cannot otherwise direct another person's primary agent", async role => {
     const { call, companyId, peer, chat, agentId, runId, sender } = await conversation(role, "open", false);
     const access = authorizationService(server.db);
     for (const action of ["agent_config:update", "agent_instructions:update", "skill_config:update"] as const) {
@@ -195,7 +195,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
     expect.soft(await call(`/issues/${chat}/comments`, { body: "Not a primary agent" })).toBe(403);
     expect.soft(await call(`/agents/${peer}/wakeup`, { source: "on_demand" })).toBe(403);
     expect.soft(await call(`/agents/${peer}/heartbeat/invoke`, {})).toBe(403);
-    expect.soft(await call(`/companies/${companyId}/issues`, { title: "Not authorized to direct this peer", assigneeAgentId: peer })).toBe(403);
+    expect.soft(await call(`/companies/${companyId}/issues`, { title: "One-time work for the peer", assigneeAgentId: peer, status: "todo" })).toBe(201);
     expect.soft(await call(`/agents/${peer}/task-sessions`)).toBe(403);
     expect.soft(await call(`/agents/${peer}/runtime-state`)).toBe(403);
   });
