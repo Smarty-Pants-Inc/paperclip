@@ -108,7 +108,9 @@ export function primaryAgentService(db: Db) {
     const row = await db.query.userCompanyPreferences.findFirst({ where: preferenceWhere(companyId, userId) });
     return {
       companyId, userId, primaryAgentId: row?.primaryAgentId ?? null, initialized: row?.primaryAgentInitialized ?? false,
-      listed: row?.primaryAgentListed ?? true, answersEnabled: row?.primaryAgentAnswersEnabled ?? false,
+      listed: row?.primaryAgentListed ?? true,
+      // Present when the person's own switch is on; the switch route always states it.
+      ...(row?.primaryAgentAnswersEnabled ? { answersEnabled: true } : {}),
     };
   }
   return {
@@ -152,7 +154,7 @@ export function primaryAgentService(db: Db) {
         await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
         const [locked] = await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
         if ((locked?.primaryAgentAnswersEnabled ?? false) === enabled) {
-          return { preference: await primaryAgentService(txDb).get(companyId, userId), publication: null };
+          return { preference: { ...await primaryAgentService(txDb).get(companyId, userId), answersEnabled: enabled }, publication: null };
         }
         let grantId: string | null = null;
         let grantAgentId: string | null = null;
@@ -199,7 +201,7 @@ export function primaryAgentService(db: Db) {
           details: { enabled, inboxReadGrant: grantOutcome, ...(grantAgentId ? { grantAgentId } : {}),
             ...(grantId ? { grantId } : {}) },
         });
-        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
+        return { preference: { ...await primaryAgentService(txDb).get(companyId, userId), answersEnabled: enabled }, publication };
       });
       if (result.publication) publishActivity(result.publication);
       return result.preference;

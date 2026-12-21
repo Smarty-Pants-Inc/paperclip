@@ -703,8 +703,10 @@ export function approvalRoutes(
       if (!authorized) return;
       const { decider } = authorized;
       const { handledFor, ownerDetails } = await decisionRecord(authorized, id, req.actor.userId);
-      const approval = await svc.requestRevision(id, authorized.decidedBy, req.body.decisionNote,
-        authorized.owner ? { beforeDecision: authorized.owner.beforeDecision } : {});
+      const approval = authorized.owner
+        ? await svc.requestRevision(id, authorized.decidedBy, req.body.decisionNote,
+          { beforeDecision: authorized.owner.beforeDecision })
+        : await svc.requestRevision(id, authorized.decidedBy, req.body.decisionNote);
 
       await logActivity(db, {
         companyId: approval.companyId,

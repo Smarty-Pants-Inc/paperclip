@@ -79,6 +79,7 @@ import {
   agentAppearanceSchema,
   setAgentAvatarSchema,
   updatePrimaryAgentListingSchema,
+  updatePrimaryAgentAnswersSchema,
   createAgentSchema,
   createAgentHireSchema,
   updateAgentSchema,
@@ -7878,6 +7879,7 @@ const primaryAgentPreferenceResponse = z.object({
   primaryAgentId: z.string().uuid().nullable(),
   initialized: z.boolean(),
   listed: z.boolean(),
+  answersEnabled: z.boolean().optional(),
 });
 
 for (const method of ["get", "put"] as const) {
@@ -7974,6 +7976,25 @@ registry.registerPath({
   request: {
     params: z.object({ companyId: z.string().uuid() }),
     body: jsonBody(updatePrimaryAgentListingSchema),
+  },
+  responses: {
+    200: r.ok(primaryAgentPreferenceResponse),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agent/me/answers",
+  tags: ["agents"],
+  summary: "Let my primary agent answer my cards and approvals for me",
+  description: "The person's own switch, for their own row in this company, off by default: enabled true lets their current primary agent answer the cards and approvals that are theirs (addressed to them, or theirs by the card's fresh audience, never as requester or by a stale escalation), in a run that their own message in their own chat with that agent started, and never a card that any of their primary agents raised, a card marked ownClickRequired, a governed action, a hire, a record review or a budget override. Turning it on also gives that agent the inbox:read grant scoped to the person, as the person's own act, unless the agent already holds an inbox:read grant; turning it off removes only the grant the switch gave. Only the person, signed in (a browser session, a Cloud workspace session that is not a support login, or the implicit local board's own person), may set it, and only for themself: agents, board keys and assistant connections are refused with 403. A change is recorded as activity primary_agent.answers_updated, naming the person, the new choice and the grant. Each answer the agent gives is recorded with the agent and its run as the resolver and the person as resolvedForUserId or decidedForUserId.",
+  request: {
+    params: z.object({ companyId: z.string().uuid() }),
+    body: jsonBody(updatePrimaryAgentAnswersSchema),
   },
   responses: {
     200: r.ok(primaryAgentPreferenceResponse),
