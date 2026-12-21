@@ -9,7 +9,7 @@ import { userStopBoundaryAt } from "./run-cancellation.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { randomUUID } from "node:crypto";
 import { taskRetryRunAncestry } from "./recovery-run-ancestry.js";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatActions, chatConversations, chatEndpoints, heartbeatRuns, issues, issueComments, runIdentityContexts, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { conflict, forbidden, notFound, unprocessable, HttpError } from "../errors.js";
 import { persistActivity } from "./activity-log.js";
@@ -29,6 +29,7 @@ import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { applyPiChatModelCorrection, isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, readPiChatTerminalAttempt,
   resolvePiChatModelCorrection, type PiChatModelRetrySelection } from "./native-runtime/pi-chat-model-retry.js";
 import { normalizePiIssueModelSelection } from "../adapters/pi-model-selection.js";
@@ -318,6 +319,44 @@ function isExactChatReplayRefusal(error: unknown) {
     (error.details as Record<string, unknown> | undefined)?.code === "chat_failed_run_retry_not_authorized";
 }
 
+/** Comment ids a person's cancelled message wakes carried on this task since the
+ * observed run started. These are the input a Pause cancelled before it could
+ * run; a new Retry adopts them so their turn still carries the person's message. */
+async function cancelledPersonWakeCommentIds(tx: Db, input: {
+  companyId: string; issueId: string; agentId: string; since: Date;
+}): Promise<string[]> {
+  const wakes = await tx.select({ payload: agentWakeupRequests.payload })
+    .from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, input.companyId),
+      eq(agentWakeupRequests.agentId, input.agentId),
+      eq(agentWakeupRequests.status, "cancelled"),
+      eq(agentWakeupRequests.requestedByActorType, "user"),
+      isNotNull(agentWakeupRequests.requestedByActorId),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+      sql`coalesce(${agentWakeupRequests.finishedAt}, ${agentWakeupRequests.updatedAt}) >= ${input.since.toISOString()}::timestamptz`,
+    )).orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
+  const ordered: string[] = [];
+  for (const wake of wakes) {
+    const payload = parseObject(wake.payload);
+    const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
+    const candidates = [
+      ...queuedCommentIdsFromWakePayload(payload),
+      ...(typeof payload.commentId === "string" ? [payload.commentId] : []),
+      ...(typeof context.commentId === "string" ? [context.commentId] : []),
+      ...(typeof context.wakeCommentId === "string" ? [context.wakeCommentId] : []),
+    ];
+    for (const id of candidates) if (id && !ordered.includes(id)) ordered.push(id);
+  }
+  if (!ordered.length) return [];
+  const comments = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
+    inArray(issueComments.id, ordered), eq(issueComments.authorType, "user"),
+    isNull(issueComments.deletedAt),
+  ));
+  const live = new Set(comments.map(comment => comment.id));
+  return ordered.filter(id => live.has(id));
+}
+
 function isTaskRetryContention(error: unknown) {
   return error instanceof NativeChatReviewPresentationContentionError || isExternalChatWaitAuthorizationContention(error);
 }
@@ -563,6 +602,13 @@ function admitTaskRetry(input: TaskRetryRequest) {
       ...(input.initiatedBy ? { initiatedBy: input.initiatedBy } : {}) };
     if (intent.initiatedBy === "restart_recovery" && input.restartCommentIds?.length) {
       intent.wakeCommentIds = input.restartCommentIds;
+    }
+    if (!input.initiatedBy && !busy && !active) {
+      const adoptedCommentIds = await cancelledPersonWakeCommentIds(tx as unknown as Db, {
+        companyId: issue.companyId, issueId: issue.id, agentId: issue.assigneeAgentId,
+        since: latest.startedAt ?? latest.createdAt,
+      });
+      if (adoptedCommentIds.length) intent.wakeCommentIds = adoptedCommentIds;
     }
     // Preserve external chat authority through its existing admission owner.
     // Generic board Retry must never manufacture a chat-inbound request.
