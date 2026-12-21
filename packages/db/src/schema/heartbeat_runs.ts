@@ -372,6 +372,12 @@ export const heartbeatRuns = pgTable(
       .on(table.id)
       .where(sql`${table.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'`)
       .concurrently(),
+    // The ownership reconciler lists held interrupted preparations by id on every pass. Without this
+    // the listing walks the whole run history in id order to find the few legacy runs held in preparation.
+    heldInterruptedPreparationIdx: index("heartbeat_runs_held_interrupted_preparation_idx")
+      .on(table.id)
+      .where(sql`${table.status} in ('interrupted', 'failed') AND ${table.runtimeMode} = 'legacy' AND ${table.runtimeModeResolvedAt} IS NULL AND ${table.executionStage} = 'preparing'`)
+      .concurrently(),
     wakeCommentIdsGinIdx: index("heartbeat_runs_wake_comment_ids_gin_idx")
       .using("gin", sql`(${table.contextSnapshot} -> 'wakeCommentIds')`)
       .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'wakeCommentIds') = 'array'`)
