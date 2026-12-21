@@ -20,6 +20,11 @@ type Run = typeof heartbeatRuns.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type PersonStop = { pressedAt: string; userId: string | null };
 
+/** A message the person typed in Paperclip. A chat channel (GitHub, Slack, email...) posts its inbound message as
+ * the Paperclip user it is linked to, which can be the stopper; that message was never in their input box, so a
+ * Stop never sends it there. It is handled like another person's message (chat-channels.ts sets sourceChannel). */
+const typedInPaperclip = () => sql<boolean>`coalesce(${issueComments.metadata}->>'sourceChannel', '') = ''`;
+
 /** Keep each source's order, including explicit queue reorders. Across sources,
  * use send order, not receipt arrival order: Steer can take a later queued item.
  * The running max makes a message wait behind its own source's earlier slots.
@@ -112,7 +117,7 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   const orderedWakes = [...wakes].sort((a, b) => a.requestedAt.getTime() - b.requestedAt.getTime());
   const ids = orderedWakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(id => !received.includes(id));
   const eligible = new Set(ids.length ? (await tx.select({ id: issueComments.id }).from(issueComments)
-    .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt),
+    .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, userId), typedInPaperclip(), isNull(issueComments.deletedAt),
       // A routed press with its own record keeps its own cutoff; otherwise the run's first press's.
       sql`${issueComments.createdAt} <= coalesce(${options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : []);
   const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
@@ -239,7 +244,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     const paused = typeof stop?.requestedAt !== "string" && typeof asRecord(current?.resultJson?.pauseTurnStop)?.requestedAt === "string";
     if (!current || (typeof stop?.requestedAt !== "string" && !paused)) return;
     const ids = [...new Set(returnedIds.filter(isUuidLike))];
-    const comments = ids.length ? await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId,
+    const comments = ids.length ? await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId, typed: typedInPaperclip(),
       beforePress: paused ? sql<boolean>`false` : sql<boolean>`${issueComments.createdAt} <= ${stop?.requestedAt}::timestamptz` }).from(issueComments).where(and(inArray(issueComments.id, ids),
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "user"),
       isNull(issueComments.deletedAt))) : [];
@@ -260,10 +265,12 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         jsonb_build_object('treeHoldReturned', ${JSON.stringify(merged)}::jsonb)` }).where(eq(heartbeatRuns.id, run.id));
       return;
     }
-    const eligible = new Set(comments.filter(comment => comment.beforePress && comment.authorUserId === stop?.userId).map(comment => comment.id));
+    const eligible = new Set(comments.filter(comment => comment.beforePress && comment.typed && comment.authorUserId === stop?.userId)
+      .map(comment => comment.id));
     const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
-    // Only the stopper's own earlier messages go back to their input box. Another person's earlier
-    // message was steered into the stopped turn too: it is admitted again like a later one, never dropped.
+    // Only the stopper's own earlier messages, typed in Paperclip, go back to their input box. Another person's
+    // earlier message, or a channel's (a GitHub review request posted as the stopper's linked account), was
+    // steered into the stopped turn too: it is admitted again like a later one, never dropped.
     const readmit = comments.filter(comment => !comment.beforePress || !eligible.has(comment.id));
     // The issue lock serializes admission and replay. Lock only this issue's
     // wakes, once, in id order; never sweep an agent's other issues under it.
