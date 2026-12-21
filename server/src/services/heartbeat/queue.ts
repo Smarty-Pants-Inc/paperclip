@@ -7095,10 +7095,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
           if (explicitContinuation) {
-            // Only the verified continuation can settle the source. Re-read its
-            // named hold now, not while the controller could still own it.
-            if (settlingComment && lockedIssue) {
-              savedPerson = await heldPersonDecision(tx as unknown as Db, lockedIssue, settlingComment);
+            // Admission can settle the hold and lift its block. Read our own
+            // status and version change under the same task lock.
+            if (settlingComment) {
+              const currentIssue = await lockIssue();
+              savedPerson = currentIssue && await heldPersonDecision(tx as unknown as Db, currentIssue, settlingComment);
               if (!savedPerson) throw conflict("The saved comment's recovery changed before admission");
             }
             // The continuation gets its own primary receipt. Keep the decision
