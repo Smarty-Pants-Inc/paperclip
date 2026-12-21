@@ -10,6 +10,7 @@ import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../servic
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { taskClosedByAgentSql } from "../../../services/work-intent-outbox.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
@@ -109,6 +110,7 @@ import {
   isWorkspaceValidationFailedRun,
   parseObject,
   readNonEmptyString,
+  TERMINAL_TASK_DEFERRED_WAKE_REASON,
 } from "../domain/values.js";
 import type {
   DeferredWakeCandidate,
@@ -394,6 +396,19 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
+        // A cooldown preserves the comment, not authority over the task. Even
+        // explicit resume intent must respect a later reassignment or board close.
+        if (task && row.requestedByActorType === "agent" && parseObject(row.payload?.heartbeatSkip).reason === "issue_rewake_throttled") {
+          const reassigned = task.assigneeAgentId !== row.agentId;
+          const [close] = !reassigned && task.status === "done"
+            ? await tx.execute<{ byAgent: boolean }>(sql`select ${taskClosedByAgentSql(companyId, issueId)} as "byAgent"`)
+            : [];
+          if (reassigned || (task.status === "done" && close?.byAgent !== true)) {
+            await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId, now: now ?? new Date(),
+              reason: reassigned ? "Deferred task messages now belong to the current assignee" : TERMINAL_TASK_DEFERRED_WAKE_REASON });
+            continue;
+          }
+        }
         const candidate = toDeferredWakeCandidate(row);
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.
