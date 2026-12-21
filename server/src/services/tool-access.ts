@@ -35,7 +35,7 @@ import { actorBinding } from "./tool-access/actor.js";
 import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
-import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertDefaultOrganizationGrantKeeps, changedCredentialPaths, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
+import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertDefaultOrganizationGrantKeeps, changedCredentialPaths, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
 import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
@@ -5255,8 +5255,9 @@ export function toolAccessService(
         ].map((ref) => ref.secretId);
         const requestedCredentials = {
           credentialRefs: input.credentialRefs ?? current.credentialRefs,
+          // A sign-in token's marked ref the edit leaves out stays.
           credentialSecretRefs: input.credentialSecretRefs !== undefined
-            ? keepConnectionMadeMarks(input.credentialSecretRefs, current.credentialSecretRefs)
+            ? keepOmittedSignInTokenRefs(keepConnectionMadeMarks(input.credentialSecretRefs, current.credentialSecretRefs), current.credentialSecretRefs)
             // A header or URL credential this edit removes or moves takes the
             // secret ref at its old path with it.
             : alignsCredentials && input.credentialRefs !== undefined

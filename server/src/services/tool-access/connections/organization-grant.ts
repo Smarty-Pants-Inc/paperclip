@@ -189,6 +189,24 @@ export function keepConnectionMadeMarks(
 }
 
 /**
+ * An edit of `credentialSecretRefs` replaces the whole list. A ref the
+ * connection holds at a sign-in token path, marked as naming a token its own
+ * sign-in made, stays when the edit names no secret at that path, as it does
+ * through an edit of the headers (`dropRemovedCredentialSecretRefs`). The
+ * token stays the connection's, and the organization grant that follows the
+ * connection keeps its ref, so Remove finds it by its mark and deletes it. An
+ * unmarked ref the edit leaves out goes, as before.
+ */
+export function keepOmittedSignInTokenRefs(
+  requested: ToolCredentialSecretRef[],
+  current: ToolCredentialSecretRef[],
+): ToolCredentialSecretRef[] {
+  const named = new Set(requested.map((ref) => samePath(ref.configPath)));
+  return [...requested, ...current.filter((ref) => ref.madeByConnection === true
+    && isConnectionOAuthTokenPath(ref.configPath) && !named.has(samePath(ref.configPath)))];
+}
+
+/**
  * A shared connection's header or URL credential has a secret ref at its config
  * path naming the same secret. When an edit of `credentialRefs` removes that
  * credential or moves it to another path, the ref at the old path goes with
