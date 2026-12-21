@@ -24,7 +24,7 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
   const reviews = createGitHubReviewHarness(h, github);
 
   it.each(["superseded", "person stopped", "replacement withdrawn", "two pushes", "last push withdrawn", "assigned sweep",
-    "legacy single", "legacy competing", "out of order"])(
+    "legacy single", "legacy competing", "legacy last withdrawn", "out of order"])(
     "starts only the independently queued head after six unconfirmed stop checks: %s", async scenario => {
     const db = h.db;
     resetBacklogContinuationPacingForTests(db);
@@ -77,7 +77,7 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     await db.update(heartbeatRuns).set({ runnerProfileJson: { ...source.runnerProfileJson, remoteWorkspace: {
       schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId, providerLeaseId: location.providerLeaseId,
       remoteCwd: location.remoteCwd, epoch: 1, state: "prepared", snapshotId: null } } }).where(eq(heartbeatRuns.id, runId));
-    const twoPushes = ["two pushes", "last push withdrawn", "legacy competing", "out of order"].includes(scenario);
+    const twoPushes = ["two pushes", "last push withdrawn", "legacy competing", "legacy last withdrawn", "out of order"].includes(scenario);
     const pending = async () => (await wakes()).filter(w => w.status === "deferred_issue_execution");
     if (twoPushes) {
       head = scenario === "out of order" ? newHead : "d".repeat(40);
@@ -141,14 +141,15 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
         assigned = continueSweepTaskFromSavedWork(db, { companyId, issueId,
           latestRun: { ...refused, settlingUntil: null, operatorStopped: false } }, now).finally(() => { done = true; });
         await expect.poll(async () => done || (await tx.execute(sql`select 1 from pg_stat_activity
-          where datname = current_database() and pg_backend_pid() = any(pg_blocking_pids(pid))`)).length > 0).toBe(true);
+          where datname = current_database() and pg_backend_pid() = any(pg_blocking_pids(pid))`)).length > 0,
+          { timeout: 10_000 }).toBe(true);
         await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
           .where(eq(agentWakeupRequests.id, replacement.id));
       });
       expect((await assigned)?.kind).not.toBe("continued");
     }
     const candidates = await heldExecutionsAwaitingFreshContinuation(db, now, 10);
-    if (scenario === "replacement withdrawn" || scenario === "last push withdrawn") {
+    if (scenario.endsWith("withdrawn")) {
       // A worker can already have the run id when a receipt is withdrawn.
       await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
         .where(eq(agentWakeupRequests.id, replacement.id));
@@ -163,6 +164,7 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     if (!["superseded", "two pushes", "legacy single", "out of order"].includes(scenario)) {
       expect(outcome.continued).toBe(0);
       expect(receipts.every(w => !w.runId)).toBe(true);
+      expect((await hold()).evidence.freshContinuation).toBeUndefined();
       expect((await workspace()).metadata?.remoteWorkspace).toMatchObject({ epoch: 1, writerRunId: runId, dirty: true });
       return;
     }
@@ -176,6 +178,11 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
     expect.soft((await workspace()).metadata).toMatchObject({ remoteWorkspace: { epoch: 2, writerRunId: null, dirty: false, location: null },
       remoteWorkspaceAbandonedEpochs: [{ runId, epoch: 1, location }] });
     expect.soft(receipts.filter(w => w.runId).map(w => w.id)).toEqual([replacement.id]);
+    if (twoPushes) {
+      expect.soft(receipts.find(w => w.id !== replacement.id)).toMatchObject({
+        status: "skipped", runId: null, error: "github_review_superseded",
+      });
+    }
     expect.soft(promoted.runId).toBeTruthy();
     const actual = receipts.find(w => w.runId);
     expect(actual, "the queue must admit a review").toBeDefined();
