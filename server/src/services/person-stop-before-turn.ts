@@ -39,8 +39,13 @@ export async function parkStoppedCommentReceipts(tx: Tx, run: Run, issueId: stri
     inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment", "issue_execution_same_name"]));
   const riders = await tx.select().from(agentWakeupRequests).where(scope).orderBy(asc(agentWakeupRequests.id)).for("update");
   const returned = asRecord(result.personStop)?.returned;
+  // Lock and write in UUID order, but allocate by original receipt. The
+  // primary also lists the whole batch; it must not take its author's later
+  // messages out of their own positions between other authors' instructions.
+  const primary = riders.find(wake => wake.id === run.wakeupRequestId);
+  const originals = primary ? [...riders.filter(wake => wake !== primary), primary] : riders;
   const remaining = await unreadStoppedComments(tx, { companyId: run.companyId, issueId, agentId: run.agentId },
-    riders, userId, new Set(Array.isArray(returned) ? returned : []));
+    originals, userId, new Set(Array.isArray(returned) ? returned : []));
   for (const wake of riders) {
     const unread = remaining.get(wake.id);
     if (!unread) continue;
