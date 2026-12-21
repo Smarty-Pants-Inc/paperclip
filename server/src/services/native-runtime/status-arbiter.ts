@@ -906,10 +906,11 @@ export function arbitrateNativeStatus(input: {
       };
     }
     if (input.monitorWaitAuthorized) {
+      const returnToProgress = !input.publishedExternalReview && input.priorIssueStatus === "in_review";
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
-        statusAction: input.publishedExternalReview ? "in_review" : "preserve",
-        toStatus: input.publishedExternalReview ? "in_review" : input.priorIssueStatus,
+        statusAction: input.publishedExternalReview ? "in_review" : returnToProgress ? "in_progress" : "preserve",
+        toStatus: input.publishedExternalReview ? "in_review" : returnToProgress ? "in_progress" : input.priorIssueStatus,
         reasonCode: "scheduled_monitor_waiting", unblockDescriptor: null,
         // The persisted timer owns delivery, never enqueue an immediate wake.
         effects: [{ kind: "release_checkout" }],

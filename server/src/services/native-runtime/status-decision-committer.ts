@@ -2214,8 +2214,10 @@ export async function commitNativeStatusDecision(input: {
         publishedReviewWait = !!run && (await readInheritedGitHubReviewWait(tx as unknown as Db,
           { ...run, contextSnapshot: null }))?.kind === "published";
       }
+      const inProgressFromReview = input.priorStatus === "in_review" &&
+        input.decision.statusAction === "in_progress" && input.decision.toStatus === "in_progress";
       if (!expected || issue.workMode !== "standard" || issue.executionRunId !== input.runId ||
-          (input.decision.statusAction !== "preserve" && !publishedReviewWait) || input.decision.effects.length !== 1 ||
+          (input.decision.statusAction !== "preserve" && !publishedReviewWait && !inProgressFromReview) || input.decision.effects.length !== 1 ||
           input.decision.effects[0]?.kind !== "release_checkout" ||
           scheduledIssueMonitorWait(issue, expected.agentId) !== expected.nextCheckAt) {
         throw new NativeStatusRaceError();
