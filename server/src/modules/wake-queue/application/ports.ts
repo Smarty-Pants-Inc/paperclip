@@ -437,6 +437,8 @@ export interface WakeAdmissionReader {
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
       durableActor?: { type: string | null; id: string | null };
+      /** Matches only a wake this user requested whose saved comments are all this user's (one person's input per turn). */
+      onePersonAuthorId?: string;
     },
   ): Promise<ExistingDeferredWake | null>;
 }
