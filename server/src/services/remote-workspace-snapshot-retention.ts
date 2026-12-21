@@ -196,7 +196,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   storage: StorageService; now?: () => Date; batchSize?: number;
 }) {
   const now = options.now ?? (() => new Date()), batch = options.batchSize ?? 50;
-  const { mode = "on", excludedCompanyIds = [] } = options;
+  const { mode = "on", excludedCompanyIds = [], supersededGraceMs = REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } = options;
   const allowed = excludedCompanyIds.length ? notInArray(snapshot.companyId, excludedCompanyIds) : undefined;
   const dryRun = mode === "dry-run";
   let previewStartedAt: Date | null = null;
@@ -296,8 +296,12 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
             }
             return null;
           }
+          // An unfinished upload keeps its abandonment window from creation. A superseded or
+          // orphaned save gets the configured grace from the pass that first schedules it.
           const deadline = row.deleteAfter ?? (row.status === "superseded" ? date(row.metadata?.retentionDueAt) : null)
-            ?? new Date((row.status === "pending" || row.status === "uploaded" ? row.createdAt.getTime() : at.getTime()) + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
+            ?? (row.status === "pending" || row.status === "uploaded"
+              ? new Date(row.createdAt.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS)
+              : new Date(at.getTime() + supersededGraceMs));
           if (row.status !== "delete_requested" && deadline > at) {
             if (dryRun) return null;
             result.scheduled++;

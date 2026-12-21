@@ -503,8 +503,16 @@ exclusion policy omits runtime transport material and proven rebuildable
 dependencies; unsupported entries fail the save.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
-references pin saved data. Unreferenced superseded versions receive a seven-day
-grace. Retention uses committed producer notifications and actual deadlines;
+references pin saved data. Unreferenced superseded versions receive a grace:
+seven days unless `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_SUPERSEDED_GRACE_HOURS`
+sets a shorter whole number of hours, from 24 to 168. The setting can only
+shorten the grace. A save's deadline is written when a newer save replaces it,
+from the grace in force at that moment; an existing deadline is not rewritten.
+Switching retention on claims, on its first pass, every unpinned superseded
+version whose deadline has already passed. A superseded or orphaned version
+found with no deadline gets the grace from the pass that first schedules it.
+An unfinished upload keeps its seven-day abandonment window from creation.
+Retention uses committed producer notifications and actual deadlines;
 pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
 and winning object within the company/workspace prefix.
@@ -516,7 +524,7 @@ without changing rows or touching storage), or `off` (no retention worker).
 `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES` is a
 comma-separated list of company UUIDs to skip, including pending deletion
 retries. Omit the variable for no exclusions. Blank or invalid values for
-either setting stop startup. If a UUID matches no company, the controller
+any of these settings stop startup. If a UUID matches no company, the controller
 logs `snapshot_retention_unknown_company` with `unknownCompanyCount` and
 starts without retention for any company. Check the mode, exclusions and
 `matchedCompanyCount` on every controller after restart. An old process
