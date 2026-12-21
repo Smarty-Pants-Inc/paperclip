@@ -1,3 +1,4 @@
+import { restartContinuationOwner } from "./heartbeat/task-owner.js";
 import { readTaskRetryIntent, readTaskRetryBoardMessageOrigin } from "./task-retry.js";
 import { and, asc, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
@@ -294,7 +295,12 @@ export async function initializeRunIdentity(
         .where(eq(runIdentityContexts.id, run.activeIdentityContextId));
       return current!;
     }
-    const operatorIdentity = await explicitOperatorRunIdentity(tx, run);
+    // Fork: the queue's owner seed alone is not enough. Initializing from a carried message or a retry parent
+    // would put that person's identity back. Recheck this run's restart receipt under the task lock.
+    const operator = await explicitOperatorRunIdentity(tx, run);
+    const owner = !operator && input.issueId && input.issueId === boundRunIssueId(run) && !input.interactionId
+      ? await restartContinuationOwner(tx, run.companyId, input.issueId, run.contextSnapshot ?? {}, run) : null;
+    const operatorIdentity = operator ?? (owner ? { actorId: owner, cause: "restart_recovery" } : null);
     let retryOrigin: string | null = null;
     const retryId = run.contextSnapshot?.taskRetryRequestId;
     if (typeof retryId === "string") {
