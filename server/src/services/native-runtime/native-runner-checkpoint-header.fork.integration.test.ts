@@ -16,6 +16,7 @@ import {
   nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { uniqueIssuePrefix } from "../../__tests__/helpers/issue-prefix.js";
+import { connectSyntheticRunner } from "../../__tests__/helpers/synthetic-prp-runner.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import {
   DurablePrpControlPlane,
@@ -37,9 +38,15 @@ import {
  * cluster (its own server and database, nothing else connected). The RED test
  * adds one new event to a restored checkpoint and measures this database's
  * own WAL insert bytes with `pg_current_wal_insert_lsn()` before and after
- * only the writer call. The RELOAD tests cover a stale row deleted by a reset
- * save and an unreadable row rewritten from the snapshot, both read back
- * through `restoreNativeRunnerCheckpoint`.
+ * only the writer call, then reloads the saved checkpoint from the database.
+ * The RELOAD tests drive the shared synthetic PRP client
+ * (`__tests__/helpers/synthetic-prp-runner.ts`) over the controller's real
+ * control-plane socket, handshake proofs and encrypted frames, matching the
+ * Runner package's fork cases (`packages/paperclip-runner/src/control-plane/
+ * durable-prp-control-plane.fork-allocation.integration.test.ts` and
+ * `durable-prp-control-plane.fork-recovery-input.test.ts`), and read every
+ * saved checkpoint back through `loadNativeRunnerCheckpoint` and
+ * `restoreNativeRunnerCheckpoint`.
  */
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -545,6 +552,89 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
     };
   }
 
+  async function createSharedWarmSession(label: string, options: {
+    onTargetSave?: (checkpoint: DurablePrpCheckpoint, write: ReturnType<typeof nativeRunnerCheckpointWriter>) => Promise<void>;
+  } = {}) {
+    const fixture = await seedRun(label);
+    const root = mkdtempSync(resolve(tmpdir(), `checkpoint-header-shared-${label}-`));
+    const writer = nativeRunnerCheckpointWriter(db, fixture.owner);
+    const core = new DurablePrpControlPlane({
+      stateDirectory: resolve(root, "control-plane"),
+      identity: fixture.sourceIdentity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    core.setCheckpointPersistence(async checkpoint => {
+      if (checkpoint.runId !== fixture.binding.runId) return;
+      if (options.onTargetSave) await options.onTargetSave(checkpoint, writer);
+      else await writer(checkpoint);
+    });
+    const runnerBuild = { version: expectedRunnerVersion, digest: expectedRunnerDigest };
+    let first: Awaited<ReturnType<typeof connectSyntheticRunner>> | null = null;
+    let peer: Awaited<ReturnType<typeof connectSyntheticRunner>> | null = null;
+    try {
+      await core.start();
+      first = await connectSyntheticRunner(core.connectUrl, core.issueBootstrapTicket(), fixture.sourceIdentity, runnerBuild);
+      const template = madeUpTemplate();
+      core.queueCommand("run.attach", {
+        ...template,
+        paperclipNextAuthority: {
+          identity: fixture.targetIdentity,
+          connection: { mode: "external" },
+        },
+      }, `attach-${label}`, true);
+      const commandFrame = await first.nextCommand();
+      expect(commandFrame.kind).toBe("command");
+      first.answer(commandFrame, { attached: true });
+      let resultAck: Record<string, unknown> | null = null;
+      for (let attempts = 0; attempts < 10 && !resultAck; attempts += 1) {
+        const frame = await first.next();
+        if (frame?.kind === "command_result_ack") resultAck = frame;
+      }
+      expect(resultAck).not.toBeNull();
+      const receipt = (resultAck!.payload as Record<string, unknown>).warmTransition as Record<string, unknown>;
+      const transitionId = receipt.transitionId as string;
+      expect(core.store.state.warmTransition?.phase).toBe("prepared");
+      expect(first.leaseToken).toEqual(expect.any(String));
+      const oldLeaseToken = first.leaseToken!;
+      await first.close();
+      first = null;
+      peer = await connectSyntheticRunner(core.connectUrl, oldLeaseToken, fixture.targetIdentity, runnerBuild, 0, transitionId);
+      peer.send({
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "warm_transition_activated",
+        payload: { transitionId },
+      });
+      let activationAck: Record<string, unknown> | null = null;
+      for (let attempts = 0; attempts < 10 && !activationAck; attempts += 1) {
+        const frame = await peer.next();
+        if (frame?.kind === "warm_transition_activated_ack") activationAck = frame;
+      }
+      expect(activationAck).not.toBeNull();
+      expect(core.store.state.completedWarmTransition).toBeDefined();
+      return {
+        fixture,
+        root,
+        core,
+        peer,
+        writer,
+        templateBytes: Buffer.byteLength(JSON.stringify(template)),
+        cleanup: async () => {
+          if (peer) await peer.close().catch(() => undefined);
+          await core.stop().catch(() => undefined);
+          rmSync(root, { recursive: true, force: true });
+        },
+      };
+    } catch (error) {
+      if (first) await first.close().catch(() => undefined);
+      if (peer) await peer.close().catch(() => undefined);
+      await core.stop().catch(() => undefined);
+      rmSync(root, { recursive: true, force: true });
+      throw error;
+    }
+  }
+
   async function checkpointParts(binding: { companyId: string; issueId: string; runId: string }): Promise<string[]> {
     const rows = await db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
       .where(and(
@@ -552,6 +642,45 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
         eq(nativeRunnerCheckpoints.runId, binding.runId),
       ));
     return rows.map(row => row.part).sort();
+  }
+
+  type StoredCheckpointRow = { part: string; material: Record<string, unknown>; updatedAt: string; xmin: string };
+  async function storedCheckpointRows(binding: { companyId: string; issueId: string; runId: string }) {
+    const rows = await db.execute<StoredCheckpointRow>(sql`
+      select part, material, updated_at::text as "updatedAt", xmin::text as xmin
+      from native_runner_checkpoints
+      where company_id = ${binding.companyId}::uuid and run_id = ${binding.runId}::uuid`);
+    return new Map(rows.map(row => [row.part, row]));
+  }
+
+  function sortedRecords(records: ReadonlyMap<string, string>): Array<[string, string]> {
+    return [...records.entries()].sort(([left], [right]) => left.localeCompare(right));
+  }
+
+  async function assertReloadedCheckpoint(
+    binding: { companyId: string; issueId: string; runId: string },
+    expected: DurablePrpCheckpoint,
+    normalizedSessionId: string,
+    label: string,
+  ) {
+    const reloaded = await loadNativeRunnerCheckpoint(db, binding);
+    expect(reloaded).not.toBeNull();
+    expect(sortedRecords(reloaded!.records)).toEqual(sortedRecords(expected.records));
+    for (const [part, contents] of expected.records) {
+      expect(reloaded!.records.get(part), `reloaded record ${part}`).toBe(contents);
+    }
+    const reloadRoot = mkdtempSync(resolve(tmpdir(), `checkpoint-${label}-reloaded-`));
+    try {
+      const restoredReload = await restoreNativeRunnerCheckpoint(db, binding, reloadRoot, normalizedSessionId);
+      expect(restoredReload).not.toBeNull();
+      expect(sortedRecords(restoredReload!.records)).toEqual(sortedRecords(expected.records));
+      for (const [part, contents] of expected.records) {
+        expect(restoredReload!.records.get(part), `restored record ${part}`).toBe(contents);
+      }
+    } finally {
+      rmSync(reloadRoot, { recursive: true, force: true });
+    }
+    return reloaded!;
   }
 
   it("RED: a save whose only change is one new event writes less than 32 KB of change log", async () => {
@@ -618,6 +747,11 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
         expect.arrayContaining(["cursor", "event:1", "header", "run-attach-template"]),
       );
       expect(captured!.changedRecords.get("header")).toBe(baselineHeaderJson);
+      const reloaded = await assertReloadedCheckpoint(binding, captured!, targetIdentity.normalizedSessionId, "header-red");
+      expect(cursorAckedSourceSeq(reloaded)).toBe(1);
+      expect(reloaded.records.get("event:1")).toBe(captured!.records.get("event:1"));
+      expect(reloaded.records.get("header")).toBe(baselineHeaderJson);
+      expect(reloaded.records.get("run-attach-template")).toBe(baseline!.records.get("run-attach-template"));
       const detail = [
         `save changed only one new event but wrote ${measuredChangeLogBytes} insert-LSN bytes`,
         `(header part ${headerBytes} B, header.state.completedWarmTransition ${completedBytes} B, unchanged since the stored checkpoint)`,
@@ -631,6 +765,13 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
         thresholdBytes: 32 * KIB,
         headerBytes,
         completedBytes,
+        reloadedParts: [...reloaded.records.keys()].sort(),
+        reloadedAckedSourceSeq: cursorAckedSourceSeq(reloaded),
+        reloadedSavedEventByteEqual: reloaded.records.get("event:1") === captured!.records.get("event:1"),
+        reloadedCursorByteEqual: reloaded.records.get("cursor") === captured!.records.get("cursor"),
+        reloadedHeaderByteEqualBaseline: reloaded.records.get("header") === baselineHeaderJson,
+        reloadedAttachTemplateByteEqualBaseline: reloaded.records.get("run-attach-template") === baseline!.records.get("run-attach-template"),
+        restoredReloadByteEqual: true,
       });
       expect(measuredChangeLogBytes, detail).toBeLessThan(32 * KIB);
     } finally {
@@ -641,14 +782,14 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
   }, 120_000);
 
   it("RELOAD: a reset save deletes a stale row so it is gone after a reload", async () => {
-    const session = await createWarmSession("reload-stale");
+    const session = await createSharedWarmSession("reload-stale");
     let restored: DurablePrpControlPlane | null = null;
     const restoreRoot = mkdtempSync(resolve(tmpdir(), "checkpoint-reload-stale-"));
-    let reloadRoot: string | null = null;
     try {
       const { binding, targetIdentity, owner } = session.fixture;
       const baseline = await loadNativeRunnerCheckpoint(db, binding);
       expect(baseline).not.toBeNull();
+      await session.peer.close();
       await session.core.stop();
       await restoreNativeRunnerCheckpoint(db, binding, restoreRoot, targetIdentity.normalizedSessionId);
 
@@ -685,6 +826,8 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
       });
       const partsBefore = await checkpointParts(binding);
       expect(partsBefore).toContain(stalePart);
+      const beforeRows = await storedCheckpointRows(binding);
+      expect(beforeRows.has(stalePart)).toBe(true);
 
       const write = nativeRunnerCheckpointWriter(db, owner);
       let captured: DurablePrpCheckpoint | null = null;
@@ -698,37 +841,54 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
 
       const partsAfter = await checkpointParts(binding);
       expect(partsAfter).not.toContain(stalePart);
-      const reloaded = await loadNativeRunnerCheckpoint(db, binding);
-      expect(reloaded).not.toBeNull();
-      expect(reloaded!.records.has(stalePart)).toBe(false);
-      reloadRoot = mkdtempSync(resolve(tmpdir(), "checkpoint-reload-stale-check-"));
-      const restoredReload = await restoreNativeRunnerCheckpoint(db, binding, reloadRoot, targetIdentity.normalizedSessionId);
-      expect(restoredReload).not.toBeNull();
-      expect(restoredReload!.records.has(stalePart)).toBe(false);
+      const afterRows = await storedCheckpointRows(binding);
+      expect(afterRows.has(stalePart)).toBe(false);
+      const unchangedParts = ["header", "run-attach-template"];
+      for (const part of unchangedParts) {
+        const beforeRow = beforeRows.get(part)!;
+        const afterRow = afterRows.get(part);
+        expect(afterRow, `existing unchanged row ${part} must remain`).toBeDefined();
+        expect(afterRow!.xmin, `unchanged part ${part} must not be rewritten`).toBe(beforeRow.xmin);
+        expect(afterRow!.updatedAt, `unchanged part ${part} updated_at must not change`).toBe(beforeRow.updatedAt);
+        expect(afterRow!.material, `unchanged part ${part} material must not change`).toEqual(beforeRow.material);
+      }
+      const reloaded = await assertReloadedCheckpoint(binding, captured!, targetIdentity.normalizedSessionId, "reload-stale");
+      expect(reloaded.records.has(stalePart)).toBe(false);
+      expect(reloaded.records.get("event:1")).toBe(captured!.records.get("event:1"));
+      expect(reloaded.records.get("header")).toBe(baseline!.records.get("header"));
+      expect(reloaded.records.get("run-attach-template")).toBe(baseline!.records.get("run-attach-template"));
+      expect(cursorAckedSourceSeq(reloaded)).toBe(1);
       recordEvidence("reload-stale-evidence", {
         stalePart,
         partsBefore,
         partsAfter,
-        reloadedParts: [...reloaded!.records.keys()].sort(),
+        reloadedParts: [...reloaded.records.keys()].sort(),
+        unchangedPartRowsPreserved: unchangedParts,
+        unchangedPartXminBefore: Object.fromEntries(unchangedParts.map(part => [part, beforeRows.get(part)!.xmin])),
+        unchangedPartXminAfter: Object.fromEntries(unchangedParts.map(part => [part, afterRows.get(part)!.xmin])),
+        reloadedAckedSourceSeq: cursorAckedSourceSeq(reloaded),
+        reloadedSavedEventByteEqual: reloaded.records.get("event:1") === captured!.records.get("event:1"),
+        reloadedHeaderByteEqualBaseline: reloaded.records.get("header") === baseline!.records.get("header"),
+        reloadedAttachTemplateByteEqualBaseline: reloaded.records.get("run-attach-template") === baseline!.records.get("run-attach-template"),
+        restoredReloadByteEqual: true,
       });
     } finally {
       await restored?.stop().catch(() => undefined);
       await session.cleanup();
       rmSync(restoreRoot, { recursive: true, force: true });
-      if (reloadRoot) rmSync(reloadRoot, { recursive: true, force: true });
     }
   }, 120_000);
 
   it("RELOAD: an unreadable row falls back to a full reset rewrite and reloads", async () => {
-    const session = await createWarmSession("reload-unreadable");
+    const session = await createSharedWarmSession("reload-unreadable");
     let restored: DurablePrpControlPlane | null = null;
     const restoreRoot = mkdtempSync(resolve(tmpdir(), "checkpoint-reload-unreadable-"));
-    let reloadRoot: string | null = null;
     try {
       const { binding, targetIdentity, owner } = session.fixture;
       const baseline = await loadNativeRunnerCheckpoint(db, binding);
       expect(baseline).not.toBeNull();
       const baselineHeaderJson = baseline!.records.get("header")!;
+      await session.peer.close();
       await session.core.stop();
       await restoreNativeRunnerCheckpoint(db, binding, restoreRoot, targetIdentity.normalizedSessionId);
 
@@ -739,7 +899,7 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
         expectedRunnerDigest,
       });
       const coreStore = restored.store as unknown as {
-        readonly state: object;
+        readonly state: Record<string, unknown>;
         commit(candidate: object, checkpointRequired: boolean, eventDelta: { kind: "append"; added: unknown }): void;
       };
       const newEvent = eventRecord(targetIdentity, 1, "evt_reload_unreadable_1", { kind: "item", note: "one new made-up event" });
@@ -765,12 +925,15 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
       const write = nativeRunnerCheckpointWriter(db, owner);
       let captured: DurablePrpCheckpoint | null = null;
       let measuredChangeLogBytes = 0;
-      restored.setCheckpointPersistence(async checkpoint => {
+      let persistHandler: (checkpoint: DurablePrpCheckpoint) => Promise<void> = async checkpoint => {
         captured = checkpoint;
         const lsnBefore = await currentInsertLsn(db);
         await write(checkpoint);
         const lsnAfter = await currentInsertLsn(db);
         measuredChangeLogBytes = await lsnDeltaBytes(db, lsnBefore, lsnAfter);
+      };
+      restored.setCheckpointPersistence(async checkpoint => {
+        await persistHandler(checkpoint);
       });
       await restored.flushCheckpoint();
       expect(captured).not.toBeNull();
@@ -788,31 +951,85 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
       expect(rewrittenExistingParts).toEqual(expect.arrayContaining(["cursor", "header", "run-attach-template"]));
       expect(measuredChangeLogBytes).toBeGreaterThan(32 * KIB);
 
-      const reloaded = await loadNativeRunnerCheckpoint(db, binding);
-      expect(reloaded).not.toBeNull();
-      expect(reloaded!.records.get("header")).toBe(baselineHeaderJson);
-      expect(cursorAckedSourceSeq(reloaded!)).toBe(1);
-      expect(reloaded!.records.has("event:1")).toBe(true);
-      reloadRoot = mkdtempSync(resolve(tmpdir(), "checkpoint-reload-unreadable-check-"));
-      const restoredReload = await restoreNativeRunnerCheckpoint(db, binding, reloadRoot, targetIdentity.normalizedSessionId);
-      expect(restoredReload).not.toBeNull();
-      expect(restoredReload!.records.get("header")).toBe(baselineHeaderJson);
+      const reloaded = await assertReloadedCheckpoint(binding, captured!, targetIdentity.normalizedSessionId, "reload-unreadable");
+      expect(reloaded.records.get("header")).toBe(baselineHeaderJson);
+      expect(cursorAckedSourceSeq(reloaded)).toBe(1);
+      expect(reloaded.records.has("event:1")).toBe(true);
+      expect(reloaded.records.get("event:1")).toBe(captured!.records.get("event:1"));
+
+      // A failed write makes the controller's next checkpoint a full reset rewrite with readable rows again:
+      // unchanged parts must stay untouched and reload byte-equal.
+      const firstCaptured = captured!;
+      const committed = Array.isArray(coreStore.state.committedEvents) ? coreStore.state.committedEvents : [];
+      expect(committed).toHaveLength(1);
+      await db.update(nativeRunFinalizations).set({ leaseOwner: randomUUID() })
+        .where(eq(nativeRunFinalizations.runId, binding.runId));
+      const secondEvent = eventRecord(targetIdentity, 2, "evt_reload_unreadable_2", { kind: "item", note: "one more made-up event" });
+      coreStore.commit({
+        ...coreStore.state,
+        ackedSourceSeq: 2,
+        committedEvents: [...committed, secondEvent],
+      }, true, { kind: "append", added: secondEvent });
+      await expect(restored.flushCheckpoint()).rejects.toThrow("native_runner_checkpoint_owner_lost");
+      await db.update(nativeRunFinalizations).set({ leaseOwner: owner.leaseOwner })
+        .where(eq(nativeRunFinalizations.runId, binding.runId));
+      const beforeSecondRows = await storedCheckpointRows(binding);
+      const writeSecond = nativeRunnerCheckpointWriter(db, owner);
+      let secondCaptured: DurablePrpCheckpoint | null = null;
+      persistHandler = async checkpoint => {
+        secondCaptured = checkpoint;
+        await writeSecond(checkpoint);
+      };
+      await restored.flushCheckpoint();
+      expect(secondCaptured).not.toBeNull();
+      expect(secondCaptured!.reset).toBe(true);
+      expect(secondCaptured!.records.has("event:1")).toBe(true);
+      expect(secondCaptured!.records.has("event:2")).toBe(true);
+      const afterSecondRows = await storedCheckpointRows(binding);
+      const unchangedParts = ["header", "run-attach-template"];
+      for (const part of unchangedParts) {
+        const beforeRow = beforeSecondRows.get(part)!;
+        const afterRow = afterSecondRows.get(part);
+        expect(afterRow, `existing unchanged row ${part} must remain`).toBeDefined();
+        expect(afterRow!.xmin, `unchanged part ${part} must not be rewritten on the following reset save`).toBe(beforeRow.xmin);
+        expect(afterRow!.updatedAt, `unchanged part ${part} updated_at must not change on the following reset save`).toBe(beforeRow.updatedAt);
+        expect(afterRow!.material, `unchanged part ${part} material must not change on the following reset save`).toEqual(beforeRow.material);
+      }
+      const followingReloaded = await assertReloadedCheckpoint(
+        binding, secondCaptured!, targetIdentity.normalizedSessionId, "reload-unreadable-following");
+      expect(followingReloaded.records.get("header")).toBe(baselineHeaderJson);
+      expect(followingReloaded.records.get("run-attach-template")).toBe(baseline!.records.get("run-attach-template"));
+      expect(cursorAckedSourceSeq(followingReloaded)).toBe(2);
+      expect(followingReloaded.records.get("event:1")).toBe(secondCaptured!.records.get("event:1"));
+      expect(followingReloaded.records.get("event:2")).toBe(secondCaptured!.records.get("event:2"));
       recordEvidence("reload-unreadable-evidence", {
         corruptedPart: "header",
-        changedParts: [...captured!.changedRecords.keys()].sort(),
+        changedParts: [...firstCaptured.changedRecords.keys()].sort(),
         partsBefore: beforeRows.map(row => row.part).sort(),
         partsAfter: afterRows.map(row => row.part).sort(),
         rewrittenExistingParts,
         measuredInsertLsnDeltaBytes: measuredChangeLogBytes,
         thresholdBytes: 32 * KIB,
-        reloadedParts: [...reloaded!.records.keys()].sort(),
-        reloadedAckedSourceSeq: cursorAckedSourceSeq(reloaded!),
+        reloadedParts: [...reloaded.records.keys()].sort(),
+        reloadedAckedSourceSeq: cursorAckedSourceSeq(reloaded),
+        reloadedSavedEventByteEqual: reloaded.records.get("event:1") === firstCaptured.records.get("event:1"),
+        reloadedHeaderByteEqualBaseline: reloaded.records.get("header") === baselineHeaderJson,
+        restoredReloadByteEqual: true,
+        followingSaveChangedParts: [...secondCaptured!.changedRecords.keys()].sort(),
+        followingSaveParts: [...afterSecondRows.keys()].sort(),
+        followingSaveUnchangedPartRowsPreserved: unchangedParts,
+        followingSaveUnchangedPartXminBefore: Object.fromEntries(unchangedParts.map(part => [part, beforeSecondRows.get(part)!.xmin])),
+        followingSaveUnchangedPartXminAfter: Object.fromEntries(unchangedParts.map(part => [part, afterSecondRows.get(part)!.xmin])),
+        followingReloadedParts: [...followingReloaded.records.keys()].sort(),
+        followingReloadedAckedSourceSeq: cursorAckedSourceSeq(followingReloaded),
+        followingReloadedSavedEventByteEqual: followingReloaded.records.get("event:2") === secondCaptured!.records.get("event:2"),
+        followingReloadedHeaderByteEqualBaseline: followingReloaded.records.get("header") === baselineHeaderJson,
+        followingRestoredReloadByteEqual: true,
       });
     } finally {
       await restored?.stop().catch(() => undefined);
       await session.cleanup();
       rmSync(restoreRoot, { recursive: true, force: true });
-      if (reloadRoot) rmSync(reloadRoot, { recursive: true, force: true });
     }
   }, 120_000);
 });
