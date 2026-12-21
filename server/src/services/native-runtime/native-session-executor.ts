@@ -12079,8 +12079,8 @@ function armWarmNativeSessionIdleTimer(
     const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
       .then(async () => {
         forgetWarmNativeSession(sessionId, current);
-        if (released) return;
-        runAfterIdleClose(current);
+        // Detaching a released Runner ends local ownership, not the parked process.
+        if (!released) runAfterIdleClose(current);
         await recordProvenWarmOwnerClose(current);
       })
       .catch(error => {
