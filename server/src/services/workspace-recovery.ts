@@ -47,7 +47,7 @@ import { capturePolicyRearmDueCondition, retainedSourceFallbackDueCondition, sto
 import { rearmExhaustedCapturePolicy } from "./workspace-recovery-capture-policy.js";
 import { rearmExhaustedStopProof } from "./workspace-recovery-stop-proof.js";
 import { settleRecoveredWorkspaceRestoreHolds } from "./workspace-restore-hold-settlement.js";
-import { expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
+import { ensureFreshContinuation, expediteFreshContinuationChecks, settleHoldIntoAbandonedEpochContinuation } from "./fresh-continuation-fallback.js";
 import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 
 const exportCauses = ["native_workspace_sync_out_unrecoverable", "native_workspace_sync_out_retry_exhausted"];
@@ -908,7 +908,12 @@ async function recoverRunAction(db: Db, runtime: EnvironmentRuntimeService,
       const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
       if (current) {
         if (recovered) {
-          await resumePreservedResultFinalization(db, current.companyId, current.id);
+          const resumed = await resumePreservedResultFinalization(db, current.companyId, current.id);
+          // A cancelled (or seal-cut) turn has no committed succeeded result to
+          // resume; once its files are saved the task continues fresh from them
+          // at once, and the held recovery settles with the hand-off. Person
+          // Stops and other person-owned waits still stay stopped.
+          if (!resumed) await ensureFreshContinuation(db, { companyId: current.companyId, runId: current.id, trigger: "held_recovery" });
           await scheduleRecoveredWorkspaceCleanup(db, current);
         }
         // Only normal dispatch can consume existing authorized input. An
