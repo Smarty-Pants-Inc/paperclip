@@ -20233,7 +20233,7 @@ export function issueRoutes(
       });
       queue = { ...queue, executionWait: queue.executionWait ?? { reason: held.hold.reason, message: held.hold.message },
         entries: [...queue.entries, ...snapshot.entries.map((entry, index) => ({
-          ...entry, position: queue.entries.length + index, canEdit: false, canDiscard: false }))] };
+          ...entry, position: queue.entries.length + index, canEdit: false, canDiscard: false, heldForLaterWake: true as const }))] };
     } else if (held) {
       const snapshot = buildQueuedCommentQueueSnapshot({
         issueId: issue.id, queueId: null, state: "deferred", activeRunId: null,
@@ -20242,7 +20242,8 @@ export function issueRoutes(
         actorType: actor.actorType, actorId: actor.actorId,
       });
       // The outbox owns delivery; there is no queue to edit, send or discard.
-      queue = { ...snapshot, entries: snapshot.entries.map(entry => ({ ...entry, canEdit: false, canDiscard: false })) };
+      queue = { ...snapshot, entries: snapshot.entries.map(entry => ({
+        ...entry, canEdit: false, canDiscard: false, heldForLaterWake: true as const })) };
     }
     // Ours: whether a text-only Send with Steer chosen now would be steered, so the page offers Steer only then.
     if (issue.conversationAgentId) queue = { ...queue, sendWouldSteer: await queuedCommentQueue.sendWouldSteer(db, issue) };
