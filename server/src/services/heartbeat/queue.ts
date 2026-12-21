@@ -2850,7 +2850,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (run.wakeupRequestId) await claimTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
             )).for("update");
-            const [lockedRun] = await claimTx.select().from(heartbeatRuns).where(and(
+            // Only what the claim reads; the row's large columns stay in the database.
+            const [lockedRun] = await claimTx.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
+              .from(heartbeatRuns).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
             )).for("update");
             if (!lockedRun || lockedRun.status !== "queued") return null;
