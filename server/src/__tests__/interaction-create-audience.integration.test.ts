@@ -174,4 +174,64 @@ describeEmbeddedPostgres("asking agent sees who an interaction card reached", ()
       reason: "addressee",
     });
   }, 60_000);
+
+  it("does not show a private task's assignee or instigator to a company member who cannot read it", async () => {
+    const f = await task();
+    const nonReaderUserId = randomUUID();
+    await ctx.db.insert(authUsers).values({
+      id: nonReaderUserId,
+      name: "Company Member",
+      email: `${nonReaderUserId}@example.test`,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await ctx.db.insert(companyMemberships).values({
+      companyId: f.companyId,
+      principalType: "user",
+      principalId: nonReaderUserId,
+      status: "active",
+      membershipRole: "operator",
+      updatedAt: new Date(),
+    });
+    await ensureHumanRoleDefaultGrants(ctx.db, {
+      companyId: f.companyId,
+      principalId: nonReaderUserId,
+      membershipRole: "operator",
+      grantedByUserId: null,
+    });
+    // The task is private to its responsible user. Its assignee and instigator
+    // are people whose identities the create response's audience carries.
+    await ctx.db
+      .update(issues)
+      .set({
+        visibility: "private",
+        privacyRootIssueId: f.issueId,
+        responsibleUserId: f.decisionOwnerId,
+        createdByUserId: f.decisionOwnerId,
+        assigneeAgentId: null,
+        assigneeUserId: f.addresseeUserId,
+      })
+      .where(eq(issues.id, f.issueId));
+
+    const nonReaderApp = routeApp(
+      ctx.db,
+      {
+        ...f.board,
+        userId: nonReaderUserId,
+        memberships: [{ companyId: f.companyId, membershipRole: "operator", status: "active" }],
+      } as never,
+      issueRoutes,
+    );
+    const response = await request(nonReaderApp)
+      .post(`/api/issues/${f.issueId}/interactions`)
+      .send({
+        kind: "ask_user_questions",
+        title: "Which direction?",
+        payload: questionsPayload,
+      });
+    expect(response.status, response.text).toBe(404);
+    expect(response.body).toEqual({ error: "Issue not found" });
+    expect(response.text).not.toContain(f.addresseeUserId);
+    expect(response.text).not.toContain(f.decisionOwnerId);
+  }, 60_000);
 });
