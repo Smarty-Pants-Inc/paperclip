@@ -6,11 +6,14 @@ interface TailFixture {
   identifier: string;
 }
 
-function readFixture(): TailFixture {
-  const file = process.env.PAPERCLIP_ISSUE_PERF_FIXTURE_FILE;
-  if (!file) {
-    throw new Error("Set PAPERCLIP_ISSUE_PERF_FIXTURE_FILE to the padded task's JSON { prefix, identifier } on the disposable PAPERCLIP_ISSUE_PERF_BASE_URL server.");
-  }
+// The fault shows only on a padded task: one whose newest messages render more
+// than 500 elements in the thread (for example 260 comments, 130 runs, 17 cards
+// and 360 activity records). Without that task the case is skipped.
+const FIXTURE_FILE = process.env.PAPERCLIP_ISSUE_PERF_FIXTURE_FILE;
+
+test.skip(!FIXTURE_FILE, "The tail restyle case needs a padded task: set PAPERCLIP_ISSUE_PERF_FIXTURE_FILE to its JSON { prefix, identifier } on the disposable PAPERCLIP_ISSUE_PERF_BASE_URL server");
+
+function readFixture(file: string): TailFixture {
   const fixture = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<TailFixture>;
   if (!fixture.prefix || !fixture.identifier) throw new Error(`Task chat fixture ${file} needs prefix and identifier`);
   return { prefix: fixture.prefix, identifier: fixture.identifier };
@@ -67,7 +70,7 @@ async function readStream(session: CDPSession, stream: string) {
 }
 
 test("after the newest task message is visible, no style recalculation touches more than 500 elements", async ({ page }, testInfo) => {
-  const fixture = readFixture();
+  const fixture = readFixture(FIXTURE_FILE!);
   await observeMutations(page);
   const session = await page.context().newCDPSession(page);
   await session.send("Tracing.start", {
