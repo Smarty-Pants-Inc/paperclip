@@ -4,6 +4,7 @@
 // The waiting run must not wait out the idle bound on the controller's liveness alone.
 // The harness is the one of warm-close-admission: the real Runner, the deterministic provider, the real executor and
 // the real owner wait. The owner's Runner path is the real runnerd binary, so the cases run only where it is built.
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -18,6 +19,8 @@ import { closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession, i
   readNativeSessionIdleWork } from "./native-session-executor.js";
 import { deferNativeControllerRecovery, NativeControllerRecoveryWaitingError } from "./native-controller-recovery.js";
 import { waitForLiveWarmSessionOwner } from "./remote-warm-session-recovery.js";
+import { retireSandboxRunnerPortHolders } from "./sandbox-runner-port-holders.js";
+import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 
 const IDLE_TIMEOUT_MS = 60_000;
 
@@ -91,7 +94,7 @@ describeEmbeddedPostgres("a run waiting on its predecessor's warm owner after th
    * controller to hand the session over (a database work hint naming it and the predecessor run). Returns the first
    * close record the predecessor's row carries within the bound, or null. */
   async function askAsWaitingRun(input: { db: Db; companyId: string; agentId: string; issueId: string; runId: string;
-    execution: NativeExecutionInputV1 }) {
+    execution: NativeExecutionInputV1; boundMs?: number }) {
     const { db, companyId, agentId, issueId } = input;
     const id = randomUUID();
     await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
@@ -101,7 +104,7 @@ describeEmbeddedPostgres("a run waiting on its predecessor's warm owner after th
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: id, phase: "observed" });
     await deferNativeControllerRecovery(db, { companyId, agentId, issueId, runId: id, retryAt: new Date(Date.now() + 5_000),
       waitingForOwner: { runId: input.runId, controllerBootId: currentControllerBootId() } });
-    const deadline = Date.now() + 10_000;
+    const deadline = Date.now() + (input.boundMs ?? 10_000);
     for (;;) {
       const [row] = await db.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
         .where(eq(nativeRunFinalizations.runId, input.runId));
@@ -128,8 +131,10 @@ describeEmbeddedPostgres("a run waiting on its predecessor's warm owner after th
     return {
       finishedAt: prior!.finishedAt!,
       at,
-      restore: () => db.update(nativeRunFinalizations).set({ controllerBootId: currentControllerBootId() })
-        .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId))),
+      restore: () => db.execute(sql`update native_run_finalizations set controller_boot_id = ${currentControllerBootId()},
+        failure_detail = case when failure_detail ? 'warmSessionClosed'
+          then jsonb_set(failure_detail, '{warmSessionClosed,controllerBootId}', to_jsonb(${currentControllerBootId()}::text)) else failure_detail end
+        where company_id = ${companyId} and run_id = ${runId}`),
     };
   }
 
@@ -163,6 +168,100 @@ describeEmbeddedPostgres("a run waiting on its predecessor's warm owner after th
       }
     }, 120_000);
   }
+
+  // Review point: this process may have let go of the session (for example, it detached a released Runner) while a
+  // later run of the same session, on another controller, has it live on the box. That process answering "not held"
+  // is true, but the waiting run, which names the earlier run, must not go on that answer alone.
+  runCase("does not answer for an earlier run while a later run of the session is unfinished on another live controller", async () => {
+    const { db, companyId, agentId, issueId, runId, execution, runner, outcome } = await runWarmTurn("LATER", "succeeds without keeping the session");
+    try {
+      expect(outcome).toBe("succeeded");
+      await expect.poll(() => readNativeSessionIdleWork(), { timeout: 30_000 }).toBe("none");
+      const [earlier] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      // The later run: same session and provider session, started after the earlier one, still running, owned by
+      // another controller whose process is alive (this process's pid, start time and host under another boot id).
+      const later = randomUUID(), laterController = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: later, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
+        status: "running", invocationSource: "assignment", nativeSessionId: execution.session.normalizedSessionId,
+        runnerProfileJson: { nativeExecutionInput: { ...execution, binding: { ...execution.binding, runId: later } } } });
+      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: later, phase: "observed",
+        controllerBootId: laterController, controllerPid: earlier!.controllerPid, controllerHostHash: earlier!.controllerHostHash,
+        controllerProcessStartedAt: earlier!.controllerProcessStartedAt, controllerGeneration: 1,
+        leaseOwner: randomUUID(), leaseExpiresAt: new Date(Date.now() + 60_000) });
+      // The later run's Runner is live on the shared sandbox, idle, holding the Runner port: a real process carrying its
+      // runner id, recorded the way the sandbox records a Runner. The sandbox commands run here, as in
+      // sandbox-runner-port-holders.test.ts.
+      const sandboxRoot = join(fixture.current.runtimeRoot, `sandbox-${later}`), laterRunner = `runner-${later.slice(0, 8)}`;
+      const sessionDir = join(sandboxRoot, "sessions", "later", "runner");
+      await mkdir(sessionDir, { recursive: true });
+      const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", "--runner-id", laterRunner], { stdio: "ignore" });
+      // Asynchronous, so this process keeps reaping its own child (the holder) between sandbox commands, as the sandbox's
+      // own init would.
+      const sandbox = { execute: (request: { command: string; args?: string[] }) => new Promise<{ exitCode: number | null;
+        timedOut: boolean; stdout: string; stderr: string }>(resolve => {
+        const child = spawn(request.command, request.args ?? [], { stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "", stderr = "";
+        child.stdout.on("data", chunk => { stdout += chunk; });
+        child.stderr.on("data", chunk => { stderr += chunk; });
+        const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+        child.on("close", code => { clearTimeout(timer); resolve({ exitCode: code, timedOut: false, stdout, stderr }); });
+      }) };
+      const holderAlive = () => { try { process.kill(holder.pid!, 0); return true; } catch { return false; } };
+      try {
+        await writeFile(join(sessionDir, "runner-process.identity"), `holder-nonce\n${holder.pid}\n${new Date().toISOString()}\n${laterRunner}\n`);
+        await writeFile(join(sessionDir, "runner-state.json"), JSON.stringify({ runnerInstanceId: laterRunner, runId: later,
+          outbox: [], pendingTerminalDelivery: null }));
+        // The waiting run's own Runner-port check, as it runs before a Runner starts on a resumed sandbox.
+        const waiter = randomUUID();
+        // Only the port check's own run: it names no session, so it is not a later run of this one.
+        await db.insert(heartbeatRuns).values({ id: waiter, companyId, agentId, runtimeMode: "native", status: "running",
+          invocationSource: "assignment" });
+        const portCheck = () => retireSandboxRunnerPortHolders({ db, companyId, agentId, runId: waiter, runner: sandbox as never,
+          runtimeRoot: sandboxRoot, ownSessionRoot: join(sandboxRoot, "sessions", "own"), providerLeaseId: null,
+          retireInProcess: async () => false, waitMs: 5_000, pollMs: 100 }).then(retired => ({ retired }),
+          (error: unknown) => ({ refused: error instanceof NativePredecessorRetirementUnprovenError ? String((error as Error).cause) : String(error) }));
+
+        const unanswered = await askAsWaitingRun({ db, companyId, agentId, issueId, runId, execution, boundMs: 3_000 });
+        const view = await waitOnOwnerFromAnotherController(db, companyId, runId, execution);
+        const whileLaterRuns = describeWait(await view.at(new Date()));
+        // The base ends this same wait by time (idle timeout + 2 min) with no proof of where the session lives.
+        const endedByTime = describeWait(await view.at(new Date(view.finishedAt.getTime() + IDLE_TIMEOUT_MS + 2 * 60_000 + 1_000)));
+        await view.restore();
+        const portCheckAfterTimeEnd = await portCheck();
+        const holderAliveAfterTimeEnd = holderAlive();
+        // Once the later run has finished and its controller recorded its close, the earlier run is answered.
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, later));
+        await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null,
+          failureDetail: { warmSessionClosed: { controllerBootId: laterController, at: new Date().toISOString() } } })
+          .where(eq(nativeRunFinalizations.runId, later));
+        const answered = await askAsWaitingRun({ db, companyId, agentId, issueId, runId, execution });
+        const view2 = await waitOnOwnerFromAnotherController(db, companyId, runId, execution);
+        const afterAnswer = describeWait(await view2.at(new Date()));
+        await view2.restore();
+        const portCheckAfterAnswer = await portCheck();
+        await expect.poll(holderAlive, { timeout: 5_000 }).toBe(false);
+        console.log(`OBSERVED later run unfinished elsewhere: ${JSON.stringify({ answerWhileLaterRuns: unanswered,
+          waiterCheckWhileLaterRuns: whileLaterRuns, waiterCheckPastTheTimeBound: endedByTime, portCheckAfterTimeEnd,
+          holderAliveAfterTimeEnd, answerOnceLaterRunEnded: answered, waiterCheckAfterAnswer: afterAnswer, portCheckAfterAnswer })}`);
+        expect(unanswered).toBeNull();
+        expect(whileLaterRuns).toMatchObject({ waiting: true });
+        // Ended by time while the later run still runs: the waiting run's own port check refuses its Runner start.
+        expect(endedByTime).toEqual({ waiting: false, error: null });
+        expect(portCheckAfterTimeEnd).toMatchObject({ refused: expect.stringContaining("runner_port_holder_owner_not_settled") });
+        expect(holderAliveAfterTimeEnd).toBe(true);
+        // Ended by the answer once the later run has ended: the port check stops the settled run's idle Runner before its
+        // own starts, so the two never write at once.
+        expect(answered).toMatchObject({ controllerBootId: currentControllerBootId(), notHeld: true });
+        expect(afterAnswer).toEqual({ waiting: false, error: null });
+        expect(portCheckAfterAnswer).toEqual({ retired: [later] });
+      } finally {
+        if (holderAlive()) holder.kill("SIGKILL");
+      }
+    } finally {
+      await closeIdleWarmNativeSessionsForRestart();
+      await runner.transport.close();
+    }
+  }, 120_000);
 
   runCase("keeps waiting while the predecessor's controller still holds the session warm", async () => {
     const { db, companyId, agentId, issueId, runId, execution, runner, outcome } = await runWarmTurn("HELD", "succeeds");

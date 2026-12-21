@@ -1984,15 +1984,28 @@ function handOverIdleWarmNativeSessions(scope: object, owners: readonly { compan
  * this process knows it holds nothing, and its liveness alone keeps that run waiting out the owner's idle bound, so
  * it answers with the same record a proven close writes. A session it still holds, under that run or a later run
  * of the same session, is left to the hand-over above, and a run not yet finished is not answered.
+ *
+ * "Not held here" is not "held by no one": this process may have let the session go (a released Runner it detached)
+ * to a later run of the same session on another controller. So it answers only when no later run of the session is
+ * unfinished, other than the runs waiting on this owner (the asker is one of them).
  */
 async function answerWarmOwnerWaitsNotHeld(db: Db, owners: readonly { companyId: string; runId: string }[]) {
   for (const owner of owners) {
-    const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId, finishedAt: heartbeatRuns.finishedAt })
+    const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId, finishedAt: heartbeatRuns.finishedAt,
+      createdAt: heartbeatRuns.createdAt })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.id, owner.runId))).limit(1);
     if (!run?.nativeSessionId || !run.finishedAt) continue;
     const held = [...warmNativeSessions.values()].some(entry => entry.companyId === owner.companyId
       && (entry.runId === owner.runId || entry.normalizedSessionId === run.nativeSessionId));
     if (held) continue;
+    const [laterUnfinished] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+        eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+      .where(and(eq(heartbeatRuns.companyId, owner.companyId), eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
+        ne(heartbeatRuns.id, owner.runId), gt(heartbeatRuns.createdAt, run.createdAt), isNull(heartbeatRuns.finishedAt),
+        sql`${nativeRunFinalizations.failureDetail} #>> '{waitingForOwner,runId}' is distinct from ${owner.runId}`))
+      .limit(1);
+    if (laterUnfinished) continue;
     await recordWarmSessionOwnerClosed(db, { companyId: owner.companyId, runId: owner.runId,
       controllerBootId: currentControllerBootId(), notHeld: true });
   }
