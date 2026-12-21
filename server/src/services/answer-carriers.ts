@@ -12,6 +12,8 @@ export type AnswerCarrier = {
   itemId: string | null;
   deleted: boolean;
   masked: boolean;
+  /** True when result metadata or a native reply key positively names this comment as owner. */
+  recorded: boolean;
 };
 
 export type AnswerCarrierRun = {
@@ -152,12 +154,13 @@ function groupCarriers(
         byRecordedId.set(id, idList);
       }
     }
-    const add = (meta: RunCarrierMeta, row: CarrierRow, itemId: string | null) => {
+    const add = (meta: RunCarrierMeta, row: CarrierRow, itemId: string | null, recorded: boolean) => {
       const list = byRunId.get(meta.runId) ?? [];
       const existing = list.find(carrier => carrier.commentId === row.id);
       if (existing) {
         existing.deleted = existing.deleted || Boolean(row.deleted);
         existing.masked = existing.masked || Boolean(row.masked);
+        existing.recorded = existing.recorded || recorded;
         if (!existing.itemId && itemId) existing.itemId = itemId;
         return;
       }
@@ -166,6 +169,7 @@ function groupCarriers(
         itemId,
         deleted: Boolean(row.deleted),
         masked: Boolean(row.masked),
+        recorded,
       });
       byRunId.set(meta.runId, list);
     };
@@ -182,10 +186,10 @@ function groupCarriers(
         ]) owners.add(meta);
       }
       for (const meta of owners) {
-        if (!meta.recordedIds.has(row.id) && !(row.clientRequestId?.startsWith(meta.keyPrefix)) &&
-          !((row.deleted || row.masked) && row.agentComment &&
-            (row.createdByRunId === meta.runId || row.derivedCreatedByRunId === meta.runId))) continue;
-        add(meta, row, carrierItemId(meta.runId, row.clientRequestId));
+        const recordedOwner = meta.recordedIds.has(row.id) || Boolean(row.clientRequestId?.startsWith(meta.keyPrefix));
+        if (!recordedOwner && !((row.deleted || row.masked) && row.agentComment &&
+          (row.createdByRunId === meta.runId || row.derivedCreatedByRunId === meta.runId))) continue;
+        add(meta, row, carrierItemId(meta.runId, row.clientRequestId), recordedOwner);
       }
     }
     result.set(target.issueId, byRunId);

@@ -4454,6 +4454,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         runSavedComments(source.id, answerCommentsByRun.get(source.id) ?? [], meta?.resultJson, nativeReplyKeysByCommentId, meta?.answerCarriers),
         companyPrefix);
       const failClosedAnswers = tombstonedRunIds.has(source.id);
+      const failClosedAllAnswers = failClosedAnswers && (
+        meta?.answerCarriersComplete === false ||
+        (meta?.answerCarriers ?? []).some(carrier => (carrier.deleted || carrier.masked) && carrier.recorded === false) ||
+        Boolean((meta?.resultJson as { presentationSource?: unknown } | null | undefined)?.presentationSource)
+      );
       const replyByItem = new Map<string, typeof projectedComments[number]>();
       const sourceReplies = replyCommentsByRun.get(source.id) ?? [];
       for (const comment of sourceReplies) {
@@ -4595,7 +4600,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         });
       };
       const segmentFinalResponses = projectedSegments.map(({ parsed }, index) => settledSegmentFinalResponse(index, parsed))
-        .map((response) => failClosedAnswers && response && !messageItemsById.has(response.id) ? undefined : response);
+        .map((response) => failClosedAllAnswers && response && !messageItemsById.has(response.id) ? undefined : response);
       const completedSegmentFinals = segments.map((segment, index) =>
         messageItemsById.has(segmentFinalResponses[index]?.id ?? "") ||
         segment.entries.some(entry => entry.kind === "assistant" && entry.channel === "final" && !entry.delta));
@@ -4711,7 +4716,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           nativeStopMarkerId,
           savedStopMarkerId: slotReplies(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
           // A comment of unknown ownership (deleted, with no recorded source) may carry any final: keep them all hidden.
-          unsavedNativeFinalIds: answerMatches.unknownCarrier ? [] :
+          unsavedNativeFinalIds: failClosedAllAnswers || answerMatches.unknownCarrier ? [] :
             segmentFinals[segmentIndex]!.flatMap(final => answerMatches.commentByFinal.has(final.key) ? [] : [final.key]),
           // A saved reply drawn here leaves the standalone thread (responseIds
           // below), and with it its comment permalink; the turn keeps the
@@ -5393,7 +5398,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     yielded: paperclipRunnerTailAwaitingContinuation,
     waitSummary: acceptedSemanticResultSummary(tailRunId ? linkedRunMetaById.get(tailRunId)?.resultJson : null),
   }) : undefined;
-  const tailFinalResponse = tailRunId && tombstonedRunIds.has(tailRunId) &&
+  const tailMetaForFinal = tailRunId ? linkedRunMetaById.get(tailRunId) : undefined;
+  const tailFailClosedAllFinal = Boolean(tailRunId && tombstonedRunIds.has(tailRunId) && (
+    tailMetaForFinal?.answerCarriersComplete === false ||
+    (tailMetaForFinal?.answerCarriers ?? []).some(carrier => (carrier.deleted || carrier.masked) && carrier.recorded === false) ||
+    Boolean((tailMetaForFinal?.resultJson as { presentationSource?: unknown } | null | undefined)?.presentationSource)
+  ));
+  const tailFinalResponse = tailFailClosedAllFinal &&
     tailFinalResponseCandidate && !messageItemsById.has(tailFinalResponseCandidate.id)
     ? undefined : tailFinalResponseCandidate;
   // A final channel names the answer, not its end: a final item still streaming
@@ -5416,7 +5427,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // carries stays as prose once the run ends.
   const tailUnsavedNativeFinalIds = useMemo(() => {
     if (!tailRunId || !paperclipRunnerTail) return undefined;
-    if (tombstonedRunIds.has(tailRunId)) return [];
+    const tailMeta = linkedRunMetaById.get(tailRunId);
+    const tailFailClosedAll = tombstonedRunIds.has(tailRunId) && (
+      tailMeta?.answerCarriersComplete === false ||
+      (tailMeta?.answerCarriers ?? []).some(carrier => (carrier.deleted || carrier.masked) && carrier.recorded === false) ||
+      Boolean((tailMeta?.resultJson as { presentationSource?: unknown } | null | undefined)?.presentationSource)
+    );
+    if (tailFailClosedAll) return [];
     const finals = runFinalOccurrences(tailItems, tailEntries);
     const { commentByFinal, unknownCarrier } = matchRunAnswers(finals, runSavedComments(tailRunId, answerCommentsByRun.get(tailRunId) ?? [],
       linkedRunMetaById.get(tailRunId)?.resultJson, nativeReplyKeysByCommentId,

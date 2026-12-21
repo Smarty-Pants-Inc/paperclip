@@ -21,6 +21,8 @@ export interface RunAnswerCarrier {
   deleted: boolean;
   /** True when the carrier comment row was masked or quarantined in place. */
   masked?: boolean;
+  /** True when recorded metadata or a native reply key names this comment as owner. */
+  recorded?: boolean;
 }
 
 export interface RunForIssue {
