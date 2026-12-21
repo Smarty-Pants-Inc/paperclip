@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "../../admitted-project.js";
 import { createHmac, randomBytes } from "node:crypto";
 import { and, asc, eq, gt, inArray, or, sql, type SQL } from "drizzle-orm";
 import {
@@ -680,7 +681,7 @@ async function markTaintedContinuationRuns(
     snapshot[markerKey] = [...existing, markerValue];
     await tx
       .update(heartbeatRuns)
-      .set({ contextSnapshot: snapshot })
+      .set({ contextSnapshot: runContextKeepingAdmission(snapshot) })
       .where(and(eq(heartbeatRuns.id, row.id), eq(heartbeatRuns.companyId, scope.companyId)));
     newlyMarkedIds.push(row.id);
   }

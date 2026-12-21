@@ -291,6 +291,8 @@ import {
 } from "./remote-url-credentials.js";
 import {
   createToolAccessDecisionCache,
+  runAdmittedNoProjectSql,
+  runAdmittedProjectIdSql,
   runContextSnapshotString,
   seedToolAccessDecisionCache,
   toolAccessPolicyService,
@@ -1600,7 +1602,7 @@ interface ToolDiscoveryScope {
   agentId: string;
   runId: string;
   agentChecked: Map<string, Promise<boolean>>;
-  runContext: Map<string, Promise<{ issueId: string | null; projectId: string | null }>>;
+  runContext: Map<string, Promise<{ issueId: string | null; projectId: string | null; issueProjectId: string | null }>>;
   capturedIdentity: Map<string, Promise<{ identityContextId?: string; responsibleUserId?: string | null } | null>>;
   guestBotConnection: Map<string, Promise<string | null>>;
   connectedMcpTools: Map<string, Promise<{
@@ -2916,9 +2918,11 @@ export function createToolGatewayService(
       agentId: string;
       status: string;
       issueId: string | null;
+      /** The run's admitted project (runAdmittedProjectIdSql). */
       projectId: string | null;
+      admittedNoProject: boolean;
     };
-  }): Promise<{ issueId: string | null; projectId: string | null }> {
+  }): Promise<{ issueId: string | null; projectId: string | null; issueProjectId: string | null }> {
     const scope = matchingToolDiscoveryScope(db, {
       companyId: input.companyId,
       agentId: input.agentId,
@@ -2932,7 +2936,8 @@ export function createToolGatewayService(
           agentId: heartbeatRuns.agentId,
           status: heartbeatRuns.status,
           issueId: boundRunIssueIdSql(),
-          projectId: runContextSnapshotString("projectId"),
+          projectId: runAdmittedProjectIdSql(),
+          admittedNoProject: runAdmittedNoProjectSql(),
         })
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, input.runId))
@@ -2962,7 +2967,9 @@ export function createToolGatewayService(
         (input.issueId && snapshotIssueId && input.issueId !== snapshotIssueId) ||
         (input.projectId &&
           snapshotProjectId &&
-          input.projectId !== snapshotProjectId)
+          input.projectId !== snapshotProjectId) ||
+        // A run admitted under no project names no project.
+        (input.projectId && run.admittedNoProject)
       ) {
         throw new ToolGatewayHttpError(
           403,
@@ -2972,6 +2979,7 @@ export function createToolGatewayService(
       }
       const issueId = snapshotIssueId ?? input.issueId ?? null;
       let projectId = snapshotProjectId ?? input.projectId ?? null;
+      let issueProjectId: string | null = null;
       if (issueId) {
         const [issue] = await db
           .select({ companyId: issues.companyId, projectId: issues.projectId })
@@ -2985,14 +2993,29 @@ export function createToolGatewayService(
             "run_context_mismatch",
           );
         }
+        issueProjectId = issue.projectId;
         if (projectId && projectId !== issue.projectId) {
-          throw new ToolGatewayHttpError(
-            403,
-            "Project context does not match issue context",
-            "run_context_mismatch",
+          // The task this run was admitted on moved to another project after admission. The run keeps the project
+          // it was admitted with for context and grants; the move applies at the task's next admission. A move can
+          // only tighten: the tool-access policy also applies the blocks of the project the task is in now
+          // (tool-access-policy.ts movedToProjectId). Only the run's own saved project on its own saved issue
+          // qualifies; a different caller-supplied project was refused above.
+          const movedAfterAdmission = snapshotProjectId !== null && projectId === snapshotProjectId
+            && snapshotIssueId !== null && issueId === snapshotIssueId;
+          if (!movedAfterAdmission) {
+            throw new ToolGatewayHttpError(
+              403,
+              "Project context does not match issue context",
+              "run_context_mismatch",
+            );
+          }
+          logger.info(
+            { runId: input.runId, issueId, admittedProjectId: snapshotProjectId, currentProjectId: issue.projectId },
+            "task moved project after admission",
           );
         }
-        projectId = projectId ?? issue.projectId;
+        // A run admitted under no project stays in no project (the project its task has now only adds restrictions).
+        if (!run.admittedNoProject) projectId = projectId ?? issue.projectId;
       }
       if (projectId) {
         const [project] = await db
@@ -3011,8 +3034,25 @@ export function createToolGatewayService(
       return {
         issueId,
         projectId,
+        issueProjectId,
       };
     });
+  }
+
+  /**
+   * The project a run-bound invocation decides under when it is rebuilt (an approved action, a review): the project its
+   * run was admitted under, which a later move of the task does not change (resolveRunContext), else the task's project.
+   */
+  async function invocationRunProjectId(runId: string | null, taskProjectId: string | null): Promise<string | null> {
+    if (!runId) return taskProjectId;
+    const [run] = await db
+      .select({ projectId: runAdmittedProjectIdSql(), admittedNoProject: runAdmittedNoProjectSql() })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId))
+      .limit(1);
+    if (!run) return taskProjectId;
+    if (run.admittedNoProject) return null;
+    return stringValue(run.projectId) ?? taskProjectId;
   }
 
   // What each authenticated session already read: listing seeds and the
@@ -4506,6 +4546,7 @@ export function createToolGatewayService(
         agentId: string;
         issueId: string | null;
         projectId: string | null;
+        admittedNoProject: boolean;
         routineId: string | null;
       };
       issue?: { id: string; companyId: string; projectId: string | null };
@@ -4907,7 +4948,8 @@ export function createToolGatewayService(
         issueId: boundRunIssueIdSql(),
         responsibleUserId: heartbeatRuns.responsibleUserId,
         invocationSource: heartbeatRuns.invocationSource,
-        snapshotProjectId: runContextSnapshotString("projectId"),
+        snapshotProjectId: runAdmittedProjectIdSql(),
+        admittedNoProject: runAdmittedNoProjectSql(),
         routineId: runContextSnapshotString("routineId"),
         workMode: issues.workMode,
         projectId: issues.projectId,
@@ -4920,7 +4962,10 @@ export function createToolGatewayService(
     ]);
     if (runResult.status === "rejected") throw runResult.reason;
     const [run] = runResult.value;
-    if (!run || run.issueId !== session.issueId || (run.issueId && (!run.workMode || run.projectId !== session.projectId))) {
+    // The session's project is the run's: the project the run was admitted under (resolveRunContext), which a later
+    // move of its own task does not change. Only a run that predates the admission key follows its task's project.
+    const runProjectId = run ? stringValue(run.snapshotProjectId) ?? (run.admittedNoProject ? null : run.projectId ?? null) : null;
+    if (!run || run.issueId !== session.issueId || (run.issueId && (!run.workMode || runProjectId !== session.projectId))) {
       throw new ToolGatewayHttpError(403, "Run task changed", "run_tool_scope_mismatch");
     }
     if (!session.identityContextId) session.responsibleUserId = run.responsibleUserId;
@@ -4933,6 +4978,7 @@ export function createToolGatewayService(
         agentId: binding.agentId,
         issueId: run.issueId,
         projectId: stringValue(run.snapshotProjectId),
+        admittedNoProject: Boolean(run.admittedNoProject),
         routineId: stringValue(run.routineId),
       },
       ...(binding.issueId ? {
@@ -8165,8 +8211,9 @@ export function createToolGatewayService(
     ]);
     if (runContextResult.status === "rejected") throw runContextResult.reason;
     if (agentCheckResult.status === "rejected") throw agentCheckResult.reason;
+    const { issueId, projectId } = runContextResult.value;
     return captureSessionIdentity({
-      ...binding, ...runContextResult.value, id: randomUUID(), token: "", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
+      ...binding, issueId, projectId, id: randomUUID(), token: "", createdAt: new Date(), expiresAt: new Date(Date.now() + 60_000),
     });
   }
 
@@ -11636,7 +11683,8 @@ export function createToolGatewayService(
           status: heartbeatRuns.status,
           responsibleUserId: heartbeatRuns.responsibleUserId,
           issueId: boundRunIssueIdSql(),
-          projectId: runContextSnapshotString("projectId"),
+          projectId: runAdmittedProjectIdSql(),
+          admittedNoProject: runAdmittedNoProjectSql(),
           routineId: runContextSnapshotString("routineId"),
         })
         .from(heartbeatRuns)
@@ -11687,8 +11735,11 @@ export function createToolGatewayService(
         // are in the gateway's company and the project is the issue's.
         verifiedRunResponsibleUserId = run.responsibleUserId;
         verifiedRows = {
-          run: { id: tokenRunId, companyId: run.companyId, agentId: run.agentId, issueId: run.issueId, projectId: run.projectId, routineId: run.routineId },
-          ...(runContext.issueId ? { issue: { id: runContext.issueId, companyId: row.gateway.companyId, projectId: runContext.projectId } } : {}),
+          run: { id: tokenRunId, companyId: run.companyId, agentId: run.agentId, issueId: run.issueId, projectId: run.projectId,
+            admittedNoProject: Boolean(run.admittedNoProject), routineId: run.routineId },
+          // The issue row as the policy reads it: the task's project now, which differs from the run's project when the
+          // task moved after the run was admitted.
+          ...(runContext.issueId ? { issue: { id: runContext.issueId, companyId: row.gateway.companyId, projectId: runContext.issueProjectId } } : {}),
           ...(runContext.projectId ? { project: { id: runContext.projectId, companyId: row.gateway.companyId } } : {}),
         };
       } catch {
@@ -12754,7 +12805,7 @@ export function createToolGatewayService(
         agentId,
         runId: invocation.runId,
         issueId: invocation.issueId,
-        projectId: issue?.projectId ?? null,
+        projectId: await invocationRunProjectId(invocation.runId, issue?.projectId ?? null),
         gatewayId: invocation.gatewayId,
         gatewayPublicId: invocation.gatewayPublicId,
         gatewayTokenId: invocation.gatewayTokenId,
@@ -15181,7 +15232,7 @@ export function createToolGatewayService(
             gatewayTokenId: invocation.gatewayTokenId,
             runId: invocation.runId,
             issueId: issue.id,
-            projectId: issue.projectId,
+            projectId: await invocationRunProjectId(invocation.runId, issue.projectId),
             createdAt: new Date(),
             expiresAt: new Date(Date.now() + DEFAULT_SESSION_TTL_MS),
           };

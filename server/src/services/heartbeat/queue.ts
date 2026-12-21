@@ -277,6 +277,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
+import { ADMITTED_PROJECT_ID_KEY, readStoredTaskProject, runContextKeepingAdmission } from "../admitted-project.js";
 import { columnPlaceholder, preparedStatement, preparedStatements, supportsPreparedStatements } from "../prepared-statements.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -2739,10 +2740,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       ...legacyControllerClaim(run.runtimeMode),
                     responsibleUserId,
                     startedAt: lockedRun.startedAt ?? claimedAt,
-                    contextSnapshot: withQueuedCommentIdsInRunContext(
+                    contextSnapshot: runContextKeepingAdmission(withQueuedCommentIdsInRunContext(
                       lockedRun.contextSnapshot,
                       liveIds,
-                    ),
+                    )),
                     updatedAt: claimedAt,
                   })
                   .where(
@@ -4966,6 +4967,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       enrichedContextSnapshot.livenessContinuationAttempt,
     );
 
+    // Minted below from the stored task and nowhere else (admitted-project.ts); nothing a caller sent is trusted.
+    delete enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY];
     let projectId = readNonEmptyString(enrichedContextSnapshot.projectId);
     if (!projectId && issueId) {
       const resolvedIssue =
@@ -5020,6 +5023,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (projectId && !readNonEmptyString(enrichedContextSnapshot.projectId)) {
       enrichedContextSnapshot.projectId = projectId;
     }
+    // The admission project. A task's own project is what its run is admitted under, even when the caller sent a
+    // different projectId in the wake context (a retry copies the context of the run it retries), and a task with no
+    // project is admitted under NO project (an explicit null, with the caller's project name dropped); a run with no
+    // task has only what its caller sent. The insert re-mints it from the locked task row (insertHeartbeatRun).
+    let admittedProjectId = projectId;
+    let storedTask = false;
+    if (issueId && isUuidLike(issueId)) {
+      const stored = await readStoredTaskProject(db, agent.companyId, issueId);
+      if (stored !== undefined) { admittedProjectId = stored; storedTask = true; }
+    }
+    if (storedTask) {
+      enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY] = admittedProjectId;
+      if (admittedProjectId) enrichedContextSnapshot.projectId = admittedProjectId;
+      else delete enrichedContextSnapshot.projectId;
+      projectId = admittedProjectId;
+    } else if (admittedProjectId) enrichedContextSnapshot[ADMITTED_PROJECT_ID_KEY] = admittedProjectId;
     const experimentalSettings = issueId
       ? initialIssueId
         ? prefetchedExperimentalSettings
@@ -7552,7 +7571,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const mergedRun = await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: runContextWithRedactionHistory(mergedContextSnapshot),
+          contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(mergedContextSnapshot)),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, coalescedTargetRun.id))

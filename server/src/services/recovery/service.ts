@@ -1,6 +1,7 @@
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import { insertHeartbeatRun } from "../admitted-project.js";
 import type { RecoveryActionScope } from "../issue-recovery-notifications.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -3386,8 +3387,7 @@ export function recoveryService(
         })
         .returning()
         .then((rows) => rows[0]!);
-      const scheduledRun = await tx
-        .insert(heartbeatRuns)
+      const scheduledRun = await insertHeartbeatRun(tx)
         .values({
           companyId: input.issue.companyId,
           agentId: input.agentId,
@@ -3986,8 +3986,7 @@ export function recoveryService(
               })
               .returning()
               .then((rows) => rows[0]!);
-            const run = await tx
-              .insert(heartbeatRuns)
+            const run = await insertHeartbeatRun(tx)
               .values({
                 companyId: input.issue.companyId,
                 agentId,

@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "../../admitted-project.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, or, sql, type SQL } from "drizzle-orm";
 import {
   agentWakeupRequests,
@@ -340,7 +341,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
       }
       const cleaned = withoutActionResults(run.contextSnapshot, ids);
       if (cleaned.changed) {
-        await tx.update(heartbeatRuns).set({ contextSnapshot: cleaned.value as Record<string, unknown> }).where(eq(heartbeatRuns.id, run.id));
+        await tx.update(heartbeatRuns).set({ contextSnapshot: runContextKeepingAdmission(cleaned.value as Record<string, unknown>) }).where(eq(heartbeatRuns.id, run.id));
         await recordTaskContentWithdrawn(tx, { companyId: scope.companyId, issueIds: [run.issueId] });
       }
     }

@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "./admitted-project.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { ownCardTakingUpSql, ownPendingCardHolds } from "./steered-wake-release.js";
@@ -180,7 +181,7 @@ export async function prepareConversationTurn(
       .takeParkedInputIntoOpening(tx as unknown as Db, issue, run, from);
     const takenByTask = issue && !isConversation(issue) ? await takeParked(context) : null;
     if (takenByTask) {
-      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(takenByTask) }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(takenByTask)) }).where(eq(heartbeatRuns.id, run.id));
       return { context: takenByTask, reset: false, conversation: false };
     }
     if (!isConversation(issue))
@@ -206,7 +207,7 @@ export async function prepareConversationTurn(
     // same session-generation context into the normal native runtime.
     if (isContextCompactionRun(context)) {
       const next = { ...context, conversationSessionGeneration: generation, conversationMode: true };
-      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(next) }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(next)) }).where(eq(heartbeatRuns.id, run.id));
       return { context: next, reset: false, conversation: true };
     }
     const commentId =
@@ -346,7 +347,7 @@ export async function prepareConversationTurn(
     };
     await tx
       .update(heartbeatRuns)
-      .set({ contextSnapshot: runContextWithRedactionHistory(next) })
+      .set({ contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(next)) })
       .where(eq(heartbeatRuns.id, run.id));
     return { context: next, reset, conversation: true };
   });

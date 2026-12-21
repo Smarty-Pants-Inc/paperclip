@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "./admitted-project.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
@@ -341,7 +342,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run, restartRecover
       const children = await tx.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.parentId, source.id), eq(issues.status, "done"))).orderBy(issues.createdAt).limit(20);
       const contextSnapshot = { ...run.contextSnapshot, onboardingCompletion: true,
         chatCompletionUpdates: await Promise.all(children.map(child => taskResult(tx, child))) };
-      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(contextSnapshot) }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(contextSnapshot)) }).where(eq(heartbeatRuns.id, run.id));
       return { ...run, contextSnapshot };
     }
     const initialIds = ids(run);
@@ -372,12 +373,12 @@ export async function prepareChatCompletionTurn(db: Db, run: Run, restartRecover
     }
     if (accepted.length === 0 && reported.length > 0) {
       const contextSnapshot = { ...run.contextSnapshot, chatCompletionDeliveryIds: [], chatCompletionAlreadyReported: reported };
-      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(contextSnapshot) }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(heartbeatRuns).set({ contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(contextSnapshot)) }).where(eq(heartbeatRuns.id, run.id));
       return { ...run, contextSnapshot };
     }
     if (accepted.length === 0) throw new ChatCompletionSupersededError();
     const contextSnapshot = { ...run.contextSnapshot, chatCompletionDeliveryIds: accepted, chatCompletionUpdates: updates };
-    await tx.update(heartbeatRuns).set({ contextSnapshot: runContextWithRedactionHistory(contextSnapshot) }).where(eq(heartbeatRuns.id, run.id));
+    await tx.update(heartbeatRuns).set({ contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(contextSnapshot)) }).where(eq(heartbeatRuns.id, run.id));
     return { ...run, contextSnapshot };
   });
 }

@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "../admitted-project.js";
 import { posix } from "node:path";
 import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
@@ -402,7 +403,7 @@ async function deferNativeRunForBusyAgentDirectoryInTransaction(db: Db, input: {
     }
     if (deferrals >= input.maxDeferrals) return "refused";
     await notifyNativeFinalizationWork(tx, { companyId: input.companyId, issueId: current.issueId, runId: input.runId });
-    await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, agentDirectoryBusyDeferrals: deferrals + 1 }, updatedAt: new Date() })
+    await tx.update(heartbeatRuns).set({ contextSnapshot: runContextKeepingAdmission({ ...context, agentDirectoryBusyDeferrals: deferrals + 1 }), updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, input.runId));
     const detail = record(owner.failureDetail);
     // A same-run retry's claim cleared the coordinator's detail; what it carried from the wait it consumed (the warm

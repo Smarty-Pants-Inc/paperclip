@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "../../../services/admitted-project.js";
 import { notFound } from "../../../errors.js";
 import { notifyExecutionRunWork } from "../../../services/execution-control-notifications.js";
 import { removalForRun, settleRemovalReadiness, type RemovalWait } from "../../../services/last-blocker-removal.fork.js";
@@ -1575,7 +1576,7 @@ export function createPostgresRunDispatchAdapter(
         status: "scheduled_retry",
         scheduledRetryAt,
         updatedAt: now,
-        contextSnapshot: runContextWithRedactionHistory({ ...parseObject(run.contextSnapshot), scheduledRetryAt: scheduledRetryAt.toISOString() }),
+        contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory({ ...parseObject(run.contextSnapshot), scheduledRetryAt: scheduledRetryAt.toISOString() })),
         resultJson: { ...parseObject(run.resultJson), executionWait },
       })
       .where(and(

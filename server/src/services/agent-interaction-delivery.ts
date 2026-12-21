@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "./admitted-project.js";
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, lte, or, sql } from "drizzle-orm";
 import { activityLog, agents, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
@@ -482,7 +483,7 @@ export async function recheckQueuedRunInteractions(db: Db, run: Run): Promise<{
     const contextSnapshot = allIds.length
       ? withQueuedCommentIdsInRunContext(current.contextSnapshot, [...allowed]) : record(current.contextSnapshot);
     if (allIds.length) delete contextSnapshot.executionContinuation;
-    const [updated] = await tx.update(heartbeatRuns).set({ contextSnapshot,
+    const [updated] = await tx.update(heartbeatRuns).set({ contextSnapshot: runContextKeepingAdmission(contextSnapshot),
       resultJson: { ...record(current.resultJson), [DENIALS_KEY]: denials, ...(denied ? { interactionDeliveryDenied: true } : {}) }, updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, current.id)).returning();
     if (assignment && issueId && allowed.size) await retainAllowedMessages(tx, current, issueId, [...allowed]);

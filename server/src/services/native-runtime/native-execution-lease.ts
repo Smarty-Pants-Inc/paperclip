@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "../admitted-project.js";
 import type { Db } from "@paperclipai/db";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, livenessDb, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, gt, inArray, isNotNull, isNull, notExists, or, sql, type SQL } from "drizzle-orm";
@@ -407,7 +408,7 @@ export async function handBackFailedResumePreparation(input: {
       await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, updatedAt: new Date() })
         .where(eq(nativeRunFinalizations.runId, input.runId));
       // Every try failed in preparation, before the dispatch gate: the run's failure is not about its session.
-      if (!stopRequested) await tx.update(heartbeatRuns).set({ contextSnapshot: { ...context, [RESUME_PREPARATION_EXHAUSTED_KEY]: true } })
+      if (!stopRequested) await tx.update(heartbeatRuns).set({ contextSnapshot: runContextKeepingAdmission({ ...context, [RESUME_PREPARATION_EXHAUSTED_KEY]: true }) })
         .where(eq(heartbeatRuns.id, input.runId));
       return { outcome: "released" as const, reason: stopRequested ? "stop_requested" as const : "bound_reached" as const, count };
     }

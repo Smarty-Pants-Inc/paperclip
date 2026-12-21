@@ -1,5 +1,6 @@
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { insertHeartbeatRun, runContextKeepingAdmission } from "../admitted-project.js";
 import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
@@ -1352,8 +1353,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .returning()
           .then((rows) => rows[0]);
 
-        const scheduledRun = await tx
-          .insert(heartbeatRuns)
+        const scheduledRun = await insertHeartbeatRun(tx)
           .values({
             id: scheduledRunId,
             companyId: run.companyId,
@@ -2080,7 +2080,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
-          contextSnapshot: runContextWithRedactionHistory(contextSnapshot),
+          contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(contextSnapshot)),
           updatedAt: now,
         })
         .where(

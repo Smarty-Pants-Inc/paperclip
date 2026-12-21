@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "../../admitted-project.js";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import {
@@ -107,7 +108,7 @@ async function consumeSteeredWake(db: Db, action: Action, request: DurableChatWa
     }
     const now = new Date(), result = run.resultJson ?? {};
     await tx.update(heartbeatRuns).set({
-      contextSnapshot: context,
+      contextSnapshot: runContextKeepingAdmission(context),
       resultJson: { ...result, queuedSteeringAcknowledgements: {
         ...(result.queuedSteeringAcknowledgements as Record<string, unknown> | undefined),
         [request.commentId]: { status: "acknowledged", queueId: request.id, turnId, acknowledgedAt: now.toISOString() },

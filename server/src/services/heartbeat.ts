@@ -1,4 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
+import { ADMITTED_PROJECT_ID_KEY, admittedProjectOf, runContextKeepingAdmission } from "./admitted-project.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { harnessCheckoutStatuses } from "./native-runtime/native-tool-call-limit.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
@@ -2977,6 +2978,23 @@ export function heartbeatService(
         : false;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
+      // A run that starts fresh is admitted under its task's project as this preparation reads it: its environment,
+      // connection guidance and tool decisions come from that project. A task moved while the run was queued is a move
+      // before admission. Its checkout follows the move only when the task has no workspace yet; a task that already
+      // has one keeps it across a move (project-move-workspace-reconciliation.ts), as every run after an idle move does.
+      // A run resuming its saved input, or in restart recovery, keeps the project it was admitted under. Saved before
+      // setup: the tool gateway reads the stored context.
+      if (issueContext && !routerHasPersistedInput && !runOptions.nativeRestartRecovery
+        && admittedProjectOf(context) !== (taskProjectId ?? null)) {
+        const admitted = taskProjectId ?? null;
+        context[ADMITTED_PROJECT_ID_KEY] = admitted;
+        if (admitted) context.projectId = admitted;
+        else delete context.projectId;
+        await db.update(heartbeatRuns).set({
+          contextSnapshot: sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'projectId') || ${JSON.stringify(
+            admitted ? { [ADMITTED_PROJECT_ID_KEY]: admitted, projectId: admitted } : { [ADMITTED_PROJECT_ID_KEY]: null })}::jsonb`,
+        }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)));
+      }
       const taskEnvironmentId = parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null;
       const applyPlanWakeDecisionToContext = (
         decision: Awaited<ReturnType<typeof resolveAcceptedPlanWakeRoutingDecision>>,
@@ -3118,6 +3136,15 @@ export function heartbeatService(
             : executionProjectId === taskProjectId
               ? taskProjectContext
               : await loadProjectContext(executionProjectId);
+          // Project environment, secrets and gateways follow the project the run was ADMITTED under (admitted-project.ts).
+          // A fresh start was just admitted under the task's project. They can still differ from the workspace's project
+          // when the task already had a workspace before a move (it keeps it), and for a resumed run. A run admitted
+          // under NO project (an explicit null key) has no project environment, whatever project the task has now; only
+          // a run that predates the key falls back to the project its task has.
+          const admittedProject = admittedProjectOf(context);
+          const admittedProjectContext = admittedProject === undefined ? taskProjectContext
+            : admittedProject === null ? null
+              : admittedProject === taskProjectId ? taskProjectContext : await loadProjectContext(admittedProject);
           const workspacePolicyContext =
             workspaceProjectContext ??
             (!boundSourceWorkspace && !taskWorkspaceIntentRow?.intent && !issueContext?.projectWorkspaceId
@@ -3162,6 +3189,7 @@ export function heartbeatService(
             boundSourceWorkspace,
             selectedWorkspaceSource,
             taskProjectContext,
+            admittedProjectContext,
             executionProjectId,
             workspaceProjectContext,
             parsedProjectExecutionWorkspacePolicy,
@@ -3189,6 +3217,7 @@ export function heartbeatService(
         boundSourceWorkspace,
         selectedWorkspaceSource,
         taskProjectContext,
+        admittedProjectContext,
         executionProjectId,
         workspaceProjectContext,
         parsedProjectExecutionWorkspacePolicy,
@@ -3403,9 +3432,14 @@ export function heartbeatService(
       let { requestedExecutionWorkspaceMode, issueRef } = workspaceInputs();
       const storedLedgerScope = parseObject(parseObject(run.usageJson).ledgerScope);
       const persistLedgerScope = async () => {
-        const scope = Object.keys(storedLedgerScope).length > 0
+        // The ledger follows the project the run is admitted under (admitted-project.ts). A run prepared again under
+        // its task's new project (the launch fence, after a move) does not keep the scope its first preparation stored.
+        const ledgerProject = admittedProjectOf(context);
+        const storedScopeCurrent = Object.keys(storedLedgerScope).length > 0 && (ledgerProject === undefined
+          || (readNonEmptyString(storedLedgerScope.projectId) ?? null) === ledgerProject);
+        const scope = storedScopeCurrent
           ? storedLedgerScope
-          : await resolveLedgerScopeForRun(db, agent.companyId, run);
+          : { ...await resolveLedgerScopeForRun(db, agent.companyId, run), ...(ledgerProject === undefined ? {} : { projectId: ledgerProject }) };
         await db.update(heartbeatRuns).set({
           usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: scope })}::jsonb`,
         }).where(eq(heartbeatRuns.id, run.id));
@@ -3457,7 +3491,8 @@ export function heartbeatService(
             context,
             responsibleUserId,
             acceptedPlanContinuationWake,
-            taskProjectContext,
+            // Project environment and secrets follow the admitted project (admitted-project.ts).
+            taskProjectContext: admittedProjectContext,
             routineEnvContext,
             adoptingLiveRunner,
             sourceWorkspaceConfig: selection.sourceWorkspaceConfig,
@@ -3512,7 +3547,7 @@ export function heartbeatService(
         executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
           run, agent,
           task: { issueId, issueLaunchConfiguration: issueContext, context, responsibleUserId, acceptedPlanContinuationWake,
-            acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
+            acceptedPlanWakeRoutingDecision, taskProjectContext: admittedProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
             adoptingLiveRunner,
             liveRunnerAdoption: () => adoptsLiveRunner({ run, restartRecovery: runOptions.nativeRestartRecovery,
               leaseOwner: runOptions.nativeLeaseOwner, executionTarget: fenceExecutionTarget }),
@@ -3574,7 +3609,7 @@ export function heartbeatService(
       ];
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
         run, agent,
-        task: { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
+        task: { context, issueRef, issueContext, taskProjectContext: admittedProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
         session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec },
         config: {
           runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides,
@@ -4195,7 +4230,7 @@ export function heartbeatService(
                 startedAt,
                 sessionIdBefore:
                   runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-                contextSnapshot: runContextWithRedactionHistory(startContext),
+                contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(startContext)),
                 updatedAt: new Date(),
               })
               .where(eq(heartbeatRuns.id, run.id))
