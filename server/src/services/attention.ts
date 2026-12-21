@@ -1112,6 +1112,11 @@ export function isPersonActionableChatRecovery(
   evidence: Record<string, unknown> | null | undefined,
 ): boolean {
   if (CHAT_OPERATOR_RECOVERY_CAUSES.has(cause) || cause.startsWith("native_workspace_")) return false;
+  // Confirming an expired foreign controller stopped is a company owner or
+  // administrator action (runtime:confirm_owner_stop); this hold is not a
+  // decision the chat's person can complete.
+  if (cause === "native_restart_recovery_blocked"
+    && evidence?.reason === "controller_process_space_unverified") return false;
   const ownerRecovery = evidence?.workspaceOwnerRecovery;
   if (ownerRecovery && typeof ownerRecovery === "object" && !Array.isArray(ownerRecovery)
     && (ownerRecovery as Record<string, unknown>).state === "operator_required") return false;
