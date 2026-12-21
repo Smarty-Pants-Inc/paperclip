@@ -8,7 +8,7 @@ import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { closeProcessRunAdmission, isProcessRunAdmissionClosed } from "./services/heartbeat/run-admission.js";
 import { assertRunOwnerSchedulerEnabled, processMayOwnRuns } from "./services/server-process-role.js";
 import { registerReattachPhaseWork } from "./services/heartbeat/reattach-phase.js";
-import { serverRunLimit } from "./services/heartbeat/run-slot-admission.js";
+import { envServerRunLimit } from "./services/heartbeat/server-run-limit.js";
 import { createRunStartHandover, registerRunStartHandover } from "./services/run-start-handover.js";
 import { registerOwnershipReconciliationWork } from "./services/native-runtime/native-finalization-reconciler.js";
 import { registerPersonCommentWaitWork } from "./services/native-runtime/native-provider-turn-wait.js";
@@ -437,7 +437,8 @@ async function startServerWithDatabaseTeardown(
   // Error monitoring must be ready before the first request can fail — see
   // sentry.ts.
   await sentryReady;
-  serverRunLimit();
+  // Fork: the server-wide running-runs limit is read at runtime from instance settings (server-run-limit.ts), with the environment value as its default.
+  envServerRunLimit();
   assertRunOwnerSchedulerEnabled();
   const mayOwnRuns = processMayOwnRuns();
   if (!mayOwnRuns) closeProcessRunAdmission();

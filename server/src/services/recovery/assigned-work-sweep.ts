@@ -44,6 +44,7 @@ import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.j
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
+import { serverRunLimit } from "../heartbeat/server-run-limit.js";
 import { attributeBlock, BLOCK_ATTRIBUTION_WINDOW_MS, blockedStatusDetailsSql } from "../interruption-block-release.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomaticAttempts } from "./task-automatic-attempts.js";
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
@@ -341,6 +342,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const result = new Map<string, AssignedWorkFacts>();
     if (!issueRows.length) return result;
     const at = now();
+    // Fork: the server-wide running-runs limit is read at runtime from instance settings (server-run-limit.ts), with the environment value as its default.
+    const serverLimited = (await serverRunLimit(database)) !== null;
     const ids = issueRows.map(issue => issue.id);
     const idParam = sql`${sql.param(ids)}::text[]`;
     const runIssue = sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`;
@@ -371,7 +374,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const [activeRuns, latestRuns, wakes, issueFlags, nativePending, goals, interactions, approvalRows,
       blockerSummaryRows, childRows, actionMap, agentRows, companyRows, blockActivity, interruptions,
       savedWorkRows, resolvedRecoveryWakes] = await Promise.all([
-      database.select({ ...runColumns, createdAt: heartbeatRuns.createdAt, stalledQueued: queuedRunStalledSql(aliasedRun("heartbeat_runs"), at),
+      database.select({ ...runColumns, createdAt: heartbeatRuns.createdAt, stalledQueued: queuedRunStalledSql(aliasedRun("heartbeat_runs"), at, serverLimited),
         replacesStalledRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'replacesStalledRunId'`,
         explicitUserContinuation: sql<boolean>`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'explicitUserContinuation') = 'object'` })
         .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
@@ -416,7 +419,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
               or coalesce(${agentWakeupRequests.claimedAt}, ${agentWakeupRequests.createdAt})
                 > ${at.toISOString()}::timestamptz - ${`${DEFERRED_WAKE_PENDING_BOUND_MS} milliseconds`}::interval)))`,
           sql`not exists (select 1 from heartbeat_runs wake_run where wake_run.id = ${agentWakeupRequests.runId}
-            and ${queuedRunStalledSql(aliasedRun("wake_run"), at)})`,
+            and ${queuedRunStalledSql(aliasedRun("wake_run"), at, serverLimited)})`,
           sql`${agentWakeupRequests.payload}->>'issueId' = any(${idParam})`))
         .groupBy(sql`${agentWakeupRequests.payload}->>'issueId'`),
       database.select({
@@ -797,6 +800,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     changed?: SQL },
     cursor: string | null, limit: number) {
     const at = now();
+    const serverLimited = (await serverRunLimit(db)) !== null;
     // Fork: share the indexed live check without admitting taskId-only runs.
     const live = sql`select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
         and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') = ${issues.id}::text
@@ -805,7 +809,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
           and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz)`;
     const liveRun = sql`exists (${live})`;
-    const liveUnstalledRun = sql`exists (${live} and not ${queuedRunStalledSql(aliasedRun("r"), at)})`;
+    const liveUnstalledRun = sql`exists (${live} and not ${queuedRunStalledSql(aliasedRun("r"), at, serverLimited)})`;
     // Reserve the long-plan slot for the measured point lookup, not the paged or variable-shape scans.
     const id = scope.companyId && scope.issueId && !scope.issueIds && !scope.createdAfter && !scope.changed && !cursor
       ? sql<string>`${sql.raw(LONG_PREPARED_SELECT_HINT)} ${issues.id}`
@@ -838,7 +842,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           or (w.status = 'claimed' and (w.run_id is not null
             or coalesce(w.claimed_at, w.created_at) > ${new Date(at.getTime() - DEFERRED_WAKE_PENDING_BOUND_MS).toISOString()}::timestamptz)))
         and not exists (select 1 from heartbeat_runs wake_run where wake_run.id = w.run_id
-          and ${queuedRunStalledSql(aliasedRun("wake_run"), at)})))`,
+          and ${queuedRunStalledSql(aliasedRun("wake_run"), at, serverLimited)})))`,
       sql`not exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${issues.companyId}
         and ${issueThreadInteractions.issueId} = ${issues.id} and ${issueThreadInteractions.status} = 'pending'
         and ${activeIssueInteractionCondition()})`,
