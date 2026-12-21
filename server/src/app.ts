@@ -202,8 +202,8 @@ import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
 import { agentChatMessageRoutes, agentPrimaryAgentLinkRoutes } from "./routes/agent-chat-messages.js";
 import {
-  configurePrimaryAgentLinkActDispatch, createPrimaryAgentLinkActDispatch, expireStalePrimaryAgentLinkActs, purgeExpiredPrimaryAgentLinkActReceipts,
-  resumePrimaryAgentLinkActStatusQueries, schedulePrimaryAgentLinkActReceiptPurge,
+  configurePrimaryAgentLinkActDispatch, createPrimaryAgentLinkActDispatch, purgeExpiredPrimaryAgentLinkActReceipts,
+  recoverPrimaryAgentLinkActs, schedulePrimaryAgentLinkActReceiptPurge,
 } from "./services/primary-agent-link-acts.js";
 import { activityRoutes } from "./routes/activity.js";
 import { dashboardRoutes } from "./routes/dashboard.js";
@@ -872,13 +872,13 @@ export async function createApp(
   const api = Router();
   // An act over a primary agent link runs its one call through these same routes, as the acting primary agent.
   configurePrimaryAgentLinkActDispatch(db, createPrimaryAgentLinkActDispatch(api, app.locals));
-  // Acts a stopped process left in progress past their bound settle as outcome unknown, and never run again.
-  // Receipts past their retention are purged (their audit rows stay), now and every hour.
-  // Acts sent from here whose outcome is unknown resume their status queries.
-  void expireStalePrimaryAgentLinkActs(db).then(() => purgeExpiredPrimaryAgentLinkActReceipts(db))
-    .then(() => resumePrimaryAgentLinkActStatusQueries(db)).catch((error) => {
-      logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link act start-up sweep failed");
-    });
+  // A purge failure must never prevent recovery of unanswered acts.
+  void recoverPrimaryAgentLinkActs(db).catch((error) => {
+    logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link act recovery failed");
+  });
+  void purgeExpiredPrimaryAgentLinkActReceipts(db).catch((error) => {
+    logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link act receipt purge failed");
+  });
   const stopPrimaryAgentLinkActReceiptPurge = schedulePrimaryAgentLinkActReceiptPurge(db);
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());

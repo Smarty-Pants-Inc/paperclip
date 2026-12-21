@@ -6786,15 +6786,17 @@ registry.registerPath({
     body: jsonBody(sendPrimaryAgentLinkActSchema),
   },
   responses: { 200: r.ok(), 201: { ...r.ok(), description: "Act sent" }, 400: r.badRequest,
+    410: { description: "act_receipt_expired: a repeat past seven days returns the audit state and status in details, with no projection or new execution." },
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: r.tooManyRequests },
 });
 
 registry.registerPath({
   method: "get", path: "/api/agents/me/primary-agent-links/{linkId}/acts/{actId}", tags: ["agents"],
   summary: "Read the receipt of one of your acts over a link",
-  description: "The same live-run, person and credential checks as the act route. Returns the act's receipt here: its state, the other server's status and the projection or refusal. After the receipt is no longer kept, the act's status comes from its audit row with projectionExpired true.",
+  description: "The same live-run, person and credential checks as the act route. Returns the act's receipt here: its state, the other server's status and the projection or refusal. After seven days the receipt expires, even if it has not been purged.",
   request: { params: z.object({ linkId: z.string().uuid(), actId: z.string().uuid() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+    410: { description: "act_receipt_expired: the audit state and status remain in details, without the projection." } },
 });
 
 const agentCommentaryAcknowledgementSchema = z.object({

@@ -250,7 +250,7 @@ agent the caller is.
 | Method | Path | Body | Answers |
 |--------|------|------|---------|
 | GET | `/api/agents/me/primary-agent-links` | | `200 { links }`: each link's `linkId`, the label the admin gave the other company, its state and the person's thread here |
-| POST | `/api/agents/me/primary-agent-links/{linkId}/acts` | `{ operation, arguments, idempotencyKey }` | `201` receipt for a new act, `200` for a repeat |
+| POST | `/api/agents/me/primary-agent-links/{linkId}/acts` | `{ operation, arguments, idempotencyKey }` | `201` receipt for a new act, `200` for a repeat; `410 act_receipt_expired` for a repeat past seven days |
 | GET | `/api/agents/me/primary-agent-links/{linkId}/acts/{actId}` | | `200` the act's receipt here; `410 act_receipt_expired` past its seven days |
 
 An act is sent only on a half whose last confirmed `hello` answer listed `act`
@@ -272,7 +272,12 @@ and after the change.
 
 Every model name in a projection, `previousModel` included, is redacted as the
 agent routes redact an agent's configuration when they answer it, and each
-server redacts a projection before it writes the receipt.
+server keeps only the listed fields (also inside `unchanged`) and redacts
+them both when storing the receipt and when answering from it. A target
+outside the receiving company settles as `404 not_found` before the agent
+route runs. If the projection would exceed the 16 KiB exchange answer limit,
+the act settles as `422 act_projection_too_large`. A change reserves space
+for the full prior model before it runs; names are never truncated.
 
 A model change sends the model alone, on the same harness, provider and AI
 connection, with the configuration revision the caller read; the route's own
@@ -304,7 +309,9 @@ Both are refused with `422 operation_not_allowed` before anything runs.
 **A model change resets that agent's sessions.** As when a person changes the
 model by hand, it clears the agent's task sessions and runtime session state,
 and it may end a turn the agent holds. The saved model is used from that
-agent's next run.
+agent's next run. If the reset would also delete a session goal action,
+the remote change is refused with `409 act_goal_history_present` instead.
+This does not change the local configuration route for a person.
 
 ### What rights an act carries
 
@@ -359,7 +366,9 @@ status and projection), `in_progress`, `outcome_unknown` or `not_found`. The
 sending server asks by itself, with backoff, for up to ten minutes after an
 unanswered attempt, and a repeat of the agent's call asks too. The time of the
 first query is stored with the unknown outcome, in the same write, so a server
-that starts again resumes the queries. `not_found` makes
+that starts again resumes the queries independently of receipt purge. If it
+restarts while an unanswered send is still within the 60-second bound, it
+checks again after the bound and asks for status only. `not_found` makes
 the sender's receipt `not_executed`; a later run the person's own message
 started may then send it again with the same key. The
 receiving server lets an act stay `in_progress` for at most 60 seconds (the
@@ -378,7 +387,11 @@ not it was purged yet: the agent's read of the act and a repeat of its call are
 refused `410 act_receipt_expired`, with the act's `state` and `status` from the
 audit row in `details` and never the projection, and the act never runs again.
 A status query or a repeat that reaches the receiving server past its seven
-days is answered from its audit row there, with `projectionExpired: true`.
+days is answered from its audit row there, with `projectionExpired: true`
+and no projection or new execution. Both success and refusal return
+`result: "settled"`, the status and `replayed: true`; a refusal includes its
+code. An unknown outcome returns `result: "outcome_unknown"` with the act id
+and the same expiry flag.
 Each server purges receipts past their seven days, with their projections, when
 it starts, every hour and at a half's next act; the audit rows stay. The same
 act id with another request is refused `409 idempotency_conflict` on either

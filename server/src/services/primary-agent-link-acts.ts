@@ -3,7 +3,7 @@ import { IncomingMessage } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import express, { type Router } from "express";
 import { inject } from "light-my-request";
-import { and, desc, eq, gte, isNotNull, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, isNotNull, lt, or, sql } from "drizzle-orm";
 import {
   agents,
   authUsers,
@@ -39,7 +39,7 @@ import { DEFAULT_JSON_BODY_LIMIT } from "../http/body-limits.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { loadResponsibleUserMemberships } from "../middleware/auth.js";
 import { logger } from "../middleware/logger.js";
-import { redactAgentAdapterConfig } from "../redaction.js";
+import { projectionFits, shownModel } from "./primary-agent-link-act-projection.js";
 import { runWithPrimaryAgentLinkActOrigin } from "./primary-agent-link-act-origin.js";
 import {
   blockedRefusal,
@@ -78,7 +78,8 @@ import { postgresErrorCode, retryTransientLockContention } from "./transient-loc
  * kept because it runs every route check, permission decision and activity row exactly as for a run's call; it opens
  * its own transactions, so the change and the settlement are not one transaction. What closes the gap: a receipt
  * still `in_progress` past its bound (the exchange's 15 s plus a 45 s margin) becomes `outcome_unknown` at the next
- * repeat or status query and at server start, and never runs again; the sender then reads the agent.
+ * repeat or status query and at server start. The sender also checks after the bound if it restarted sooner.
+ * An unknown act never runs again; the sender then reads the agent.
  */
 
 const IN_FLIGHT_STALE_MS = 5 * 60_000;
@@ -180,21 +181,23 @@ const asIso = (value: unknown) => {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 };
 
-/**
- * A model name as the agent routes answer it: through the same redaction the configuration read applies to an agent's
- * adapter configuration (`redactAgentAdapterConfig`, which `routes/agents.ts` calls), never a copy of it.
- */
-function shownModel(config: Record<string, unknown>) {
-  return asString(redactAgentAdapterConfig(config).model);
-}
-
-/** A projection as it is stored and answered, on either server: its model names redacted before anything is written. */
-function redactedProjection(projection: PrimaryAgentLinkActProjection | null): PrimaryAgentLinkActProjection | null {
-  if (!projection) return null;
-  const name = (value: unknown) => typeof value === "string" ? shownModel({ model: value }) : null;
-  return "previousModel" in projection
-    ? { ...projection, model: name(projection.model), previousModel: name(projection.previousModel) }
-    : { ...projection, model: name(projection.model) };
+/** Project again at both boundaries: a peer and a receipt from an older build can contain extra fields. */
+function redactedProjection(operation: string, value: unknown): PrimaryAgentLinkActProjection | null {
+  if (!value || !isListed(operation)) return null;
+  const data = asRecord(value);
+  const agentId = asString(data.agentId);
+  const configurationRevision = asString(data.configurationRevision);
+  if (!agentId || !configurationRevision) return null;
+  const model = shownModel({ model: data.model });
+  if (operation === "agent.model.read") {
+    return { agentId, model, configurationRevision, status: asString(data.status), updatedAt: asIso(data.updatedAt) };
+  }
+  const flags = asRecord(data.unchanged);
+  return {
+    agentId, model, configurationRevision, previousModel: shownModel({ model: data.previousModel }),
+    unchanged: { provider: flags.provider === true, harness: flags.harness === true, binding: flags.binding === true },
+    revisionAt: asIso(data.revisionAt),
+  };
 }
 
 /** A route's refusal, as codes only: its machine code and reason, each a short token, never its text. */
@@ -240,7 +243,11 @@ async function revisionTime(call: PrimaryAgentLinkActCall, actor: Express.Reques
 const OPERATIONS: Record<PrimaryAgentLinkActOperation, OperationEntry> = {
   "agent.model.read": {
     method: "GET", route: "/agents/{id}/configuration", whilePausedOnSelf: false,
-    async run({ call, actor, target }) {
+    async run({ db, call, actor, target, companyId }) {
+      // The ordinary route loads by id before checking access. Never dispatch a target outside this half.
+      const [found] = await db.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, companyId), eq(agents.id, target)));
+      if (!found) return refused(404, "not_found");
       const read = await call(actor, "GET", `/agents/${target}/configuration`);
       if (!ok(read.status)) return fromRoute(read);
       const agent = asRecord(read.json);
@@ -259,14 +266,16 @@ const OPERATIONS: Record<PrimaryAgentLinkActOperation, OperationEntry> = {
       // The model only, on the same harness, provider and AI connection binding. The saved state the change applies
       // to is shown only after the route accepted the change with the caller's configuration revision, so it is the
       // state that revision names.
-      const [before] = await db.select().from(agents).where(and(eq(agents.id, target), eq(agents.companyId, companyId)));
+      const [before] = await db.select({ adapterConfig: agents.adapterConfig, adapterType: agents.adapterType,
+        runtimeConfig: agents.runtimeConfig }).from(agents).where(and(eq(agents.id, target), eq(agents.companyId, companyId)));
+      if (!before) return refused(404, "not_found");
+      const priorConfig = asRecord(before.adapterConfig);
       const changed = await call(actor, "PATCH", `/agents/${target}`, {
         adapterConfig: { model: args.model },
         expectedConfigurationRevision: args.expectedConfigurationRevision,
       });
       if (!ok(changed.status)) return fromRoute(changed);
       const after = asRecord(changed.json);
-      const priorConfig = asRecord(before?.adapterConfig);
       const nextConfig = asRecord(after.adapterConfig);
       return { status: changed.status, refusal: null, projection: {
         agentId: asString(after.id) ?? target,
@@ -274,9 +283,9 @@ const OPERATIONS: Record<PrimaryAgentLinkActOperation, OperationEntry> = {
         // The value before the change, redacted as the agent routes redact it: the reply never carries it raw.
         previousModel: shownModel(priorConfig),
         unchanged: {
-          provider: !!before && priorConfig.provider === nextConfig.provider,
-          harness: !!before && before.adapterType === after.adapterType && priorConfig.acpxAgent === nextConfig.acpxAgent,
-          binding: !!before && isDeepStrictEqual(asRecord(before.runtimeConfig).aiConnection ?? null,
+          provider: priorConfig.provider === nextConfig.provider,
+          harness: before.adapterType === after.adapterType && priorConfig.acpxAgent === nextConfig.acpxAgent,
+          binding: isDeepStrictEqual(asRecord(before.runtimeConfig).aiConnection ?? null,
             asRecord(after.runtimeConfig).aiConnection ?? null),
         },
         configurationRevision: asString(after.configurationRevision) ?? "",
@@ -341,8 +350,8 @@ function receiptOf(row: ActRow, replayed: boolean): PrimaryAgentLinkActReceipt {
   return {
     linkId: row.linkId, actId: row.actId, operation: row.operation, state: row.state,
     status: settled ? row.httpStatus : null,
-    result: settled && projection && "result" in projection ? projection.result as PrimaryAgentLinkActProjection : null,
-    refusal: settled && projection && "refusal" in projection ? projection.refusal as PrimaryAgentLinkActRefusal : null,
+    result: settled && projection && "result" in projection ? redactedProjection(row.operation, projection.result) : null,
+    refusal: settled && projection && "refusal" in projection ? refusalOf(projection.refusal) : null,
     projectionExpired: false, replayed,
   };
 }
@@ -431,7 +440,7 @@ function statusQueryDue(row: ActRow, now: Date) {
 async function settle(tx: Db, row: ActRow, outcome: Settlement) {
   const now = new Date();
   // No client body is kept beyond the projection, and the projection is redacted before it is written.
-  const stored = outcome.state === "settled" ? (outcome.refusal ? { refusal: outcome.refusal } : { result: redactedProjection(outcome.projection) }) : null;
+  const stored = outcome.state === "settled" ? (outcome.refusal ? { refusal: outcome.refusal } : { result: redactedProjection(row.operation, outcome.projection) }) : null;
   const [updated] = await tx.update(primaryAgentLinkActs).set({
     state: outcome.state, httpStatus: outcome.status, projection: stored as Record<string, unknown> | null,
     answerBytes: outcome.answerBytes, settledAt: outcome.state === "settled" ? now : null, updatedAt: now,
@@ -470,13 +479,13 @@ const EXCHANGE_REFUSALS = new Set<string>([
 ]);
 
 /** What one answer from the other server means for the sender's receipt. */
-function readAnswer(answer: PrimaryAgentLinkExchangeAnswer, actId: string): Settlement | { state: "in_progress" } {
+function readAnswer(answer: PrimaryAgentLinkExchangeAnswer, { actId, operation }: ActRow): Settlement | { state: "in_progress" } {
   const json = answer.json;
   const answerBytes = Buffer.byteLength(JSON.stringify(json), "utf8");
   if (answer.status === 200 && json.actId === actId) {
     if (json.result === "settled" && typeof json.status === "number") {
       const refusal = json.refusal ? refusalOf({ code: asRecord(json.refusal).code, reason: asRecord(json.refusal).reason }) : null;
-      const projection = json.refusal || json.projectionExpired ? null : (asRecord(json.projection) as unknown as PrimaryAgentLinkActProjection);
+      const projection = json.refusal || json.projectionExpired ? null : redactedProjection(operation, json.projection);
       return { state: "settled", status: json.status, projection, refusal, answerBytes };
     }
     if (json.result === "not_found") return { state: "not_executed", status: null, projection: null, refusal: null, answerBytes };
@@ -535,7 +544,7 @@ async function queryStatus(db: Db, row: ActRow): Promise<ActRow> {
   const evaluation = await db.transaction((tx) => evaluatePrimaryAgentLink(tx as unknown as Db, row.companyId, row.linkId, { record: false }));
   if (!evaluation?.usable || !evaluation.pairConfirmed) return row;
   const answer = await exchange(db, evaluation.link, statusEnvelope(evaluation.link, row));
-  const read = readAnswer(answer, row.actId);
+  const read = readAnswer(answer, row);
   // An exchange refusal of a status query says nothing about the act itself: the outcome stays unknown.
   if (read.state === "settled" && answer.status !== 200) return row;
   const updated = await applyAnswer(db, row, read);
@@ -554,10 +563,21 @@ function scheduleStatusQueries(db: Db, row: ActRow) {
   if (!timers) statusTimers.set(db, timers = new Map());
   if (timers.has(row.id)) return;
   const step = Math.min(row.statusQueries, PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS.length - 1);
-  const due = row.nextStatusAt ? row.nextStatusAt.getTime() : Date.now() + PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS[step]!;
+  // On a quick restart another process might still be saving the answer. Wait until strictly past the
+  // bound, then recheck the attempt under lock. Never issue another run from recovery.
+  const due = row.state === "in_progress"
+    ? (row.lastAttemptAt ?? row.createdAt).getTime() + PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS + 1
+    : row.nextStatusAt?.getTime() ?? Date.now() + PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS[step]!;
   const timer = setTimeout(() => {
     timers!.delete(row.id);
     void (async () => {
+      if (row.state === "in_progress") {
+        const checked = await recheckInProgress(db, row);
+        if (checked?.state === "in_progress" || (checked?.state === "outcome_unknown" && checked.nextStatusAt)) {
+          scheduleStatusQueries(db, checked);
+        }
+        return;
+      }
       const [current] = await db.select().from(primaryAgentLinkActs).where(receiptKey(row));
       if (!current || current.state !== "outcome_unknown") return;
       const started = current.lastAttemptAt ?? current.createdAt;
@@ -581,12 +601,37 @@ function scheduleStatusQueries(db: Db, row: ActRow) {
   timers.set(row.id, timer);
 }
 
-/** At server start: resumes the status queries still due for acts sent from here whose outcome is unknown. */
-export async function resumePrimaryAgentLinkActStatusQueries(db: Db) {
-  const due = await db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.direction, "outbound"),
-    eq(primaryAgentLinkActs.state, "outcome_unknown"), isNotNull(primaryAgentLinkActs.nextStatusAt))).limit(500);
-  for (const row of due) scheduleStatusQueries(db, row);
-  return due.length;
+/** A competing settlement wins. A newer, still-live attempt keeps its own bound. */
+async function recheckInProgress(db: Db, row: ActRow) {
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const [current] = await tx.select().from(primaryAgentLinkActs).where(receiptKey(row)).for("update");
+    if (current?.state === "in_progress" && isStale(current, new Date())) {
+      return settle(tx, current, unknownSettlement);
+    }
+    return current;
+  });
+}
+
+/** Page by immutable receipt id: timers can settle earlier rows while the next page is being read. */
+export async function recoverPrimaryAgentLinkActs(db: Db) {
+  const acts = primaryAgentLinkActs;
+  const batch = 500;
+  let cursor: string | undefined;
+  for (;;) {
+    const rows: ActRow[] = await db.select().from(acts).where(and(
+      cursor ? gt(acts.id, cursor) : undefined,
+      gt(acts.expiresAt, new Date()),
+      or(eq(acts.state, "in_progress"),
+        and(eq(acts.direction, "outbound"), eq(acts.state, "outcome_unknown"), isNotNull(acts.nextStatusAt))),
+    )).orderBy(acts.id).limit(batch);
+    for (const row of rows) {
+      if (row.direction === "outbound") scheduleStatusQueries(db, row);
+      else if (isStale(row, new Date())) await recheckInProgress(db, row);
+    }
+    if (rows.length < batch) return;
+    cursor = rows[rows.length - 1]!.id;
+  }
 }
 
 /**
@@ -727,7 +772,7 @@ export async function sendPrimaryAgentLinkAct(
     kind: "act", attempt: "run", generation: row.localGeneration, peerGeneration: row.peerGeneration ?? undefined,
     actId: row.actId, requestSha256: row.requestSha256, operation: row.operation, arguments: input.arguments,
   });
-  const settled = await applyAnswer(db, row, readAnswer(answer, row.actId));
+  const settled = await applyAnswer(db, row, readAnswer(answer, row));
   if (answer.status !== 0 && answer.status !== 200) await recordPrimaryAgentLinkPeerAnswer(db, link, row.localGeneration, answer);
   if (settled.state === "outcome_unknown") scheduleStatusQueries(db, settled);
   return { receipt: receiptOf(settled, !created), created };
@@ -774,10 +819,15 @@ function exchangeRefusal(status: number, code: string, message: string, extra: R
 }
 
 function settledAnswer(row: ActRow, replayed: boolean): PrimaryAgentLinkExchangeAnswer {
-  const stored = row.projection ?? {};
+  const { refusal, result } = receiptOf(row, replayed);
+  // A pre-upgrade receipt may itself be too large for the sender to read.
+  if (result && !projectionFits(row.actId, row.operation, row.httpStatus, result)) {
+    return { status: 200, json: { result: "settled", actId: row.actId, operation: row.operation, status: 422,
+      refusal: { code: ACT_CODES.projectionTooLarge, reason: null }, replayed } };
+  }
   return { status: 200, json: {
     result: "settled", actId: row.actId, operation: row.operation, status: row.httpStatus,
-    ...("refusal" in stored ? { refusal: stored.refusal } : { projection: stored.result ?? null }), replayed,
+    ...(refusal ? { refusal } : { projection: result }), replayed,
   } };
 }
 
@@ -789,29 +839,13 @@ function stateAnswer(actId: string, result: "outcome_unknown" | "in_progress" | 
 function auditAnswer(row: AuditRow): PrimaryAgentLinkExchangeAnswer {
   if (row.result === "settled" || row.result === "refused") {
     return { status: 200, json: { result: "settled", actId: row.actId, operation: row.operation, status: row.httpStatus,
-      ...(row.result === "refused" ? { refusal: { code: row.reason, reason: null } } : { projectionExpired: true }), replayed: true } };
+      projectionExpired: true, ...(row.result === "refused" ? { refusal: { code: row.reason, reason: null } } : {}), replayed: true } };
   }
-  return stateAnswer(row.actId!, "outcome_unknown");
+  return expiredUnknown(row.actId!);
 }
 
-/**
- * At server start: every act still `in_progress` past its bound was left by a stopped process. Its outcome is unknown on
- * this server too, its audit row says so, and it never runs again. Acts within the bound may belong to another process
- * that is still running them, and are left alone.
- */
-export async function expireStalePrimaryAgentLinkActs(db: Db) {
-  // As text with its type: next to raw SQL a parameter has no column type to serialize a Date by.
-  const cutoff = new Date(Date.now() - PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS).toISOString();
-  const stale = await db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.state, "in_progress"),
-    sql`coalesce(${primaryAgentLinkActs.lastAttemptAt}, ${primaryAgentLinkActs.createdAt}) < ${cutoff}::timestamptz`)).limit(500);
-  for (const row of stale) {
-    await db.transaction(async (rawTx) => {
-      const tx = rawTx as unknown as Db;
-      const [current] = await tx.select().from(primaryAgentLinkActs).where(receiptKey(row)).for("update");
-      if (current?.state === "in_progress" && isStale(current, new Date())) await settle(tx, current, unknownSettlement);
-    });
-  }
-  return stale.length;
+function expiredUnknown(actId: string): PrimaryAgentLinkExchangeAnswer {
+  return { status: 200, json: { result: "outcome_unknown", actId, projectionExpired: true } };
 }
 
 registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelope }) => {
@@ -854,7 +888,7 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
       // Past its retention (purged or not), a receipt answers only the status its audit row keeps, never the projection.
       if (isExpired(prior, new Date())) {
         const kept = await auditOf(tx, link, actId, "act_received");
-        return { answer: kept ? auditAnswer(kept) : stateAnswer(actId, "outcome_unknown") };
+        return { answer: kept ? auditAnswer(kept) : expiredUnknown(actId) };
       }
       if (prior.state === "settled") return { answer: settledAnswer(prior, true) };
       // Past its bound an act still in progress was left by a stopped process: its outcome is unknown, and it never runs again.
@@ -939,6 +973,9 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
       logger.warn({ linkId: link.id, actId: row.actId, err: error instanceof Error ? error.name : "Error" }, "primary agent link act failed to run");
       outcome = refused(500, "act_failed");
     }
+  }
+  if (outcome.projection && !projectionFits(row.actId, listed, outcome.status, outcome.projection)) {
+    outcome = refused(422, ACT_CODES.projectionTooLarge);
   }
   const answerBytes = Buffer.byteLength(JSON.stringify(outcome.projection ?? outcome.refusal ?? {}), "utf8");
   const settledRow = await db.transaction(async (rawTx) => {

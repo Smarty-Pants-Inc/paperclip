@@ -800,6 +800,40 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   }, 180_000);
 
+  it("refuses oversized model projections before changing the saved model, over HTTP and in process", async () => {
+    // Exercise both links before the emergency rotation retires the in-process link's trust.
+    const outcomes = [];
+    for (const [receiving, admin, link, half, target] of [
+      [b, w.adminB, w.pLinkA, w.pLinkB, w.sbP],
+      [a, w.adminA, w.localLinkA, w.localLinkA2, w.sa2P],
+    ] as const) {
+      await quietLink(2, receiving, half);
+      const original = await configuration(receiving, admin, target);
+      const saved = "large-model-" + "x".repeat(16_384);
+      const set = await request(receiving.origin).patch(`/api/agents/${target}`).set(asPerson(admin))
+        .send({ adapterConfig: { model: saved } });
+      expect(set.status).toBe(200);
+      const local = await configuration(receiving, admin, target);
+      expect(local.adapterConfig.model).toBe(saved);
+      const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+      const read = await act(a, pat, link, { operation: "agent.model.read", idempotencyKey: "large-read" });
+      const change = await act(a, pat, link, { operation: "agent.model.update", idempotencyKey: "large-change",
+        arguments: { model: M1, expectedConfigurationRevision: local.configurationRevision } });
+      for (const answer of [read, change]) {
+        const rows = (await receiptsOf(receiving, answer.body.actId)).filter((row) => row.direction === "inbound");
+        outcomes.push([answer.body.state, answer.body.status, answer.body.refusal?.code, answer.body.result,
+          rows.length, Buffer.byteLength(JSON.stringify(rows[0]?.projection ?? null))]);
+      }
+      outcomes.push((await configuration(receiving, admin, target)).adapterConfig.model === saved);
+      const restored = await request(receiving.origin).patch(`/api/agents/${target}`).set(asPerson(admin))
+        .send({ adapterConfig: { model: original.adapterConfig.model } });
+      expect(restored.status).toBe(200);
+    }
+    const size = Buffer.byteLength(JSON.stringify({ refusal: { code: "act_projection_too_large", reason: null } }));
+    const refusal = ["settled", 422, "act_projection_too_large", null, 1, size];
+    expect(outcomes).toEqual([refusal, refusal, true, refusal, refusal, true]);
+  }, 180_000);
+
   it("leaves B's act outcome_unknown when B stopped between the change and the settlement, and never applies it twice", async () => {
     await quietLink(12);
     const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
@@ -1220,6 +1254,8 @@ const support = await getEmbeddedPostgresTestSupport();
       await fresh.$client.end({ timeout: 5 });
     }
     const due = found[0]?.nextStatusAt?.getTime() ?? null;
+    const [unknown] = await receiptsOf(a, lost.body.actId);
+    expect(due! - unknown!.updatedAt.getTime()).toBe(5_000);
     // The status query then settles it from B's receipt, and the change ran once.
     await vi.waitFor(async () => {
       const [row] = await a.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.actId, lost.body.actId),

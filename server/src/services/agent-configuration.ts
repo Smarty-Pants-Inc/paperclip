@@ -15,8 +15,10 @@ import { notifySkillVersionPinChange } from "./skill-version-retention-notificat
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
 import { and, eq } from "drizzle-orm";
-import { agents, assets, agentConfigRevisions, agentTaskSessions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
-import { normalizeAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
+import { agents, assets, agentConfigRevisions, agentTaskSessions, agentSessionGoalActions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
+import { primaryAgentLinkActOriginFor } from "./primary-agent-link-act-origin.js";
+import { projectionFits, shownModel } from "./primary-agent-link-act-projection.js";
+import { normalizeAgentUrlKey, extractAgentMentionIds, PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { agentRecordQueries, type UpdateAgentOptions, type AgentConfigurationPatch, type AgentConfigurationRecord, isPlainRecord, buildConfigSnapshot,
@@ -200,7 +202,36 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     || (updated.adapterType === "paperclip_runner" && ["provider", "acpxAgent", "model"].some(
       (key) => priorAdapterConfig[key] !== afterConfig[key],
     ));
+  const actorId = options?.recordRevision?.createdByAgentId;
+  const act = actorId && primaryAgentLinkActOriginFor({ actorType: "agent", actorId });
+  // Only after the route's permission and revision checks, with the actual configs under lock. Reserve the
+  // full revision, timestamp and longest booleans. A refusal rolls the edit back before any session reset.
+  if (act && !projectionFits(act.actId, "agent.model.update", 200, {
+    agentId: id, model: shownModel(afterConfig), previousModel: shownModel(priorAdapterConfig),
+    unchanged: { provider: false, harness: false, binding: false },
+    configurationRevision: "0".repeat(64), revisionAt: new Date().toISOString(),
+  })) {
+    throw unprocessable("The model change cannot fit in an act answer.", {
+      code: PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.projectionTooLarge,
+    });
+  }
   if (changedExecution) {
+    if (act) {
+      // Lock both FK parents before checking the cascade, in the same transaction as the reset. A concurrent
+      // session or goal insert must finish first (visible to the next statement), or wait for the reset.
+      const sessions = and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id));
+      await txDb.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, existing.companyId), eq(agents.id, id))).for("update");
+      await txDb.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(sessions).for("update");
+      const [action] = await txDb.select({ id: agentSessionGoalActions.id }).from(agentTaskSessions)
+        .innerJoin(agentSessionGoalActions, eq(agentSessionGoalActions.sessionId, agentTaskSessions.id))
+        .where(and(sessions, eq(agentSessionGoalActions.companyId, existing.companyId))).limit(1);
+      if (action) {
+        throw conflict("This model change would discard session goal history.", {
+          code: PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES.goalHistoryPresent,
+        });
+      }
+    }
     await notifyExternalConversationSettlement(txDb, { companyId: existing.companyId });
     await txDb.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id)));
     await txDb.update(agentRuntimeState).set({ adapterType: updated.adapterType, sessionId: null, stateJson: {}, updatedAt: new Date() })

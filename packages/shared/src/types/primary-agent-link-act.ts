@@ -100,6 +100,10 @@ export const PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES = {
   repeatExpired: "act_repeat_expired",
   /** The act's receipt is past its retention: its projection is gone, its status stands, and it never runs again. */
   receiptExpired: "act_receipt_expired",
+  /** The receiving agent's task sessions hold durable goal actions that a reset would delete. */
+  goalHistoryPresent: "act_goal_history_present",
+  /** The model projection would not fit in the bounded exchange answer. */
+  projectionTooLarge: "act_projection_too_large",
   /** The run's task is not the person's own chat, or its start was not the person's own message in it. */
   originNotPerson: "origin_not_person",
   /** The person's message was joined in the run by input the person did not write. */
