@@ -29,7 +29,10 @@ const line = (value: unknown) => JSON.stringify(value);
 
 let embedder: Embedder;
 beforeAll(async () => {
-  embedder = createLocalEmbedder({ threads: 2, cacheDir: process.env.PAPERCLIP_TRACE_SEARCH_MODEL_CACHE || undefined });
+  const cacheDir = process.env.PAPERCLIP_TRACE_SEARCH_MODEL_CACHE || undefined;
+  // CI restores the pinned model cache from master scope; with CI set, a missing
+  // file fails the test instead of falling back to a Hugging Face download.
+  embedder = createLocalEmbedder({ threads: 2, cacheDir, localFilesOnly: Boolean(process.env.CI) });
   await embedder.countTokens("warm up");
 }, 300_000);
 
