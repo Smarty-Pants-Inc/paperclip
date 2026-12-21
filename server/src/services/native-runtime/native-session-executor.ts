@@ -422,7 +422,7 @@ import {
 import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
-  piInstructionsOnlyChanged, piSkillVersionsAndInstructionsChanged,
+  piInstructionsOnlyChanged, piSkillVersionsAndInstructionsChanged, piConnectionGuidanceMoved,
   nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piRuntimePromptRefreshMatches,
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
@@ -10111,6 +10111,8 @@ type NativeSessionContinuationMatchOptions = {
   /** The checkpoint selection's own authorizations for replay at the next launch. */
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  /** The checkpoint selection's own authorization for a changed standing connection guidance. */
+  allowPiConnectionGuidanceChange?: boolean;
 };
 
 function matchesNativeSessionContinuation(
@@ -10159,6 +10161,15 @@ function matchesNativeSessionContinuation(
     (piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
       piSkillVersionsAndInstructionsChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
+  // Fork (pi_rpc): a changed standing connection guidance, under the selection's own authorization only; every other rule then applies to
+  // the rest. The process is still not reused: its digest differs, so a warm recovery closes it and resumes the session cold.
+  if (options.allowPiConnectionGuidanceChange === true && "runtimeContext" in saved && "runtimeContext" in current && saved.provider.kind === "pi_rpc" &&
+    current.provider.kind === "pi_rpc" && previous.binding.runId !== current.binding.runId &&
+    previous.binding.issueId === current.binding.issueId) {
+    const guided = piConnectionGuidanceMoved(saved.runtimeContext, current.runtimeContext);
+    if (guided && matchesNativeSessionContinuation({ ...saved, runtimeContext: guided } as NativeExecutionInput, current,
+      { ...options, allowPiConnectionGuidanceChange: undefined }, false)) return true;
+  }
   // Match the checkpoint selector against the original provider, not the model-normalized
   // variant. Replaying a release prompt never makes the old process reusable.
   if (previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
@@ -10223,12 +10234,14 @@ export function piPackPredecessorMatches(
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>,
   codeModeEnabled = false,
   allowPiInstructionChange?: boolean,
+  allowPiConnectionGuidanceChange?: boolean,
 ): boolean {
   return previous.binding.runId === predecessorRunId && previous.binding.issueId === execution.binding.issueId &&
     previous.provider.kind === "pi_rpc" && previous.provider.model !== execution.provider.model &&
     previous.schema === execution.schema && nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) &&
     matchesNativeSessionContinuation(previous, execution,
-      { executionTargetKind: "remote", toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange });
+      { executionTargetKind: "remote", toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange,
+        allowPiConnectionGuidanceChange });
 }
 
 async function recordedPiPredecessorProviderDigest(input: {
@@ -10242,6 +10255,7 @@ async function recordedPiPredecessorProviderDigest(input: {
   allowPiInstructionChange?: boolean;
   /** Upstream's Code Mode for this run (instance enableCodeMode under the fork's switch). */
   codeModeEnabled?: boolean;
+  allowPiConnectionGuidanceChange?: boolean;
 }): Promise<string | undefined> {
   const { execution, identity } = input;
   const { binding } = execution;
@@ -10274,7 +10288,7 @@ async function recordedPiPredecessorProviderDigest(input: {
       previous = parseNativeExecutionInput(prior.execution);
     }
     if (!piPackPredecessorMatches(previous, execution, identity.runId, input.toolRefreshOnResume, input.allowPiConnectionNotice,
-      input.codeModeEnabled === true, input.allowPiInstructionChange)) return undefined;
+      input.codeModeEnabled === true, input.allowPiInstructionChange, input.allowPiConnectionGuidanceChange)) return undefined;
     // The exact source's persisted PRP header independently binds the Runner
     // and protocol lease. This bounded read does not restore or adopt state.
     const header = await loadNativeRunnerCheckpointHeader(input.db, previous.binding);
@@ -14154,6 +14168,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  allowPiConnectionGuidanceChange?: boolean;
   db: Db;
   execution: NativeExecutionInput;
   /** Private server preparation proof; never persisted or accepted from a tool. */
@@ -15328,6 +15343,7 @@ async function executePaperclipNativeSessionAttempt(
             allowPiConnectionNotice: input.allowPiConnectionNotice,
             allowPiInstructionChange: input.allowPiInstructionChange,
             allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+            allowPiConnectionGuidanceChange: input.allowPiConnectionGuidanceChange,
           },
         ),
         loadCheckpoint: (previous, previousProfile) => loadWarmNativeCheckpoint(
@@ -23071,6 +23087,7 @@ export async function createRunnerdBackend(input: {
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  allowPiConnectionGuidanceChange?: boolean;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
@@ -23829,6 +23846,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
                   allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+                  allowPiConnectionGuidanceChange: input.allowPiConnectionGuidanceChange,
                 })
               : matchesNativeSessionContinuation(previous, input.execution, {
                   executionTargetKind: target.kind,
@@ -23837,6 +23855,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
                   allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+                  allowPiConnectionGuidanceChange: input.allowPiConnectionGuidanceChange,
                 });
         },
       })
@@ -24473,7 +24492,8 @@ async function createRunnerdBackendWithinSessionClaim(
     ? await recordedPiPredecessorProviderDigest({ db: input.db, execution: input.execution,
         identity: piPackPredecessor, warmPreviousExecution: input.remoteWarmRecovery?.previousExecution,
         toolRefreshOnResume: input.toolRefreshOnResume, allowPiConnectionNotice: input.allowPiConnectionNotice,
-        allowPiInstructionChange: input.allowPiInstructionChange, codeModeEnabled: input.codeModeEnabled === true }) : undefined;
+        allowPiInstructionChange: input.allowPiInstructionChange, codeModeEnabled: input.codeModeEnabled === true,
+        allowPiConnectionGuidanceChange: input.allowPiConnectionGuidanceChange }) : undefined;
   const providerPackAuthorityBinding = () => ({
     companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
     workspaceId: providerPackWorkspaceId(input.execution.binding.executionWorkspaceId, input.execution.binding.runId, effectiveEnvironmentLeaseId), sessionId: nativeSessionKey(input.execution),
