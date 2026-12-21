@@ -1,4 +1,5 @@
 import { RepositoryUnreadableError, ifGitFails, throwIfRepositoryUnavailable } from "@paperclipai/adapter-utils/server-git";
+import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { hostCommandsRestricted, permittedHostFolder, repositorySourceAllowed } from "../managed-sandbox-host-floor.js";
 import { retainCurrentWorkspaceSource } from "../workspace-source-lock.js";
 import type { UnusedSavedFolder } from "./unused-saved-settings.js";
@@ -2978,8 +2979,8 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   retainPiEnvironmentLifecycle?: boolean;
   retainEnvironmentConfigKeys?: readonly string[];
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
-  /** Compatibility candidate only: the saved session's skill versions by key (smarty-dev#25608). */
-  previousSkillVersions?: Readonly<Record<string, string>>;
+  /** Comparison only: previous versions by changed key. Null means the saved selection lacked this skill. */
+  previousSkillVersions?: Readonly<Record<string, string | null>>;
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = input.managedInstructions ? {
@@ -3001,15 +3002,22 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   }
   // A selected immutable skill version is its identity; source is merely its
   // disposable projection. Unversioned/local skills retain their path boundary.
-  // A candidate replays the saved session's versions of the same selected skills.
-  // Only the version is replayed: key, name and every other input must still match.
+  // A candidate replays the saved session's versions of the same selected skills,
+  // and omits a newly added skill (the saved lease did not hold it; the next cold
+  // resume mounts the current selection). Key, name and every other input must
+  // still match.
   const previousSkillVersions = input.previousSkillVersions;
-  const replaySkillVersions = (value: unknown) => previousSkillVersions && Array.isArray(value) ? value.map(entry => {
-    const skill = parseObject(entry);
-    const key = readNonEmptyString(skill.key);
-    const previous = key && Object.prototype.hasOwnProperty.call(previousSkillVersions, key) ? previousSkillVersions[key] : null;
-    return previous && readNonEmptyString(skill.versionId) ? { ...skill, versionId: previous } : entry;
-  }) : value;
+  const replaySkillVersions = (value: unknown) => {
+    if (!Array.isArray(value) || !previousSkillVersions) return value;
+    return value.flatMap(entry => {
+      const skill = parseObject(entry);
+      const key = typeof entry === "string" ? entry : readNonEmptyString(skill.key);
+      if (!key || !Object.hasOwn(previousSkillVersions, key)) return [entry];
+      const previous = previousSkillVersions[key];
+      if (previous === null) return [];
+      return [readNonEmptyString(skill.versionId) ? { ...skill, versionId: previous } : entry];
+    });
+  };
   const versionedSkills = (value: unknown) => Array.isArray(value) ? value.map(entry => {
     const skill = parseObject(entry);
     return readNonEmptyString(skill.versionId)
@@ -3019,9 +3027,12 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   if (effectiveAdapterConfig.paperclipRuntimeSkills !== undefined) {
     effectiveAdapterConfig.paperclipRuntimeSkills = versionedSkills(replaySkillVersions(effectiveAdapterConfig.paperclipRuntimeSkills));
   }
-  if (previousSkillVersions && Array.isArray(parseObject(effectiveAdapterConfig.paperclipSkillSync).desiredSkills)) {
-    const sync = parseObject(effectiveAdapterConfig.paperclipSkillSync);
-    effectiveAdapterConfig.paperclipSkillSync = { ...sync, desiredSkills: replaySkillVersions(sync.desiredSkills) };
+  const sync = parseObject(effectiveAdapterConfig.paperclipSkillSync);
+  if (previousSkillVersions && Array.isArray(sync.desiredSkills)) {
+    // Removing the first versioned skill leaves an unversioned selection.
+    // Its saved preference used bare keys, not objects with a null version.
+    const prior = readPaperclipSkillSyncPreference({ paperclipSkillSync: { desiredSkills: replaySkillVersions(sync.desiredSkills) } });
+    effectiveAdapterConfig.paperclipSkillSync = writePaperclipSkillSyncPreference(effectiveAdapterConfig, prior.desiredSkillEntries).paperclipSkillSync;
   }
   const previousPi = input.adapterType === "paperclip_runner" && effectiveAdapterConfig.provider === "pi_rpc" && !input.legacyComposition
     ? input.previousPiFingerprint : undefined;

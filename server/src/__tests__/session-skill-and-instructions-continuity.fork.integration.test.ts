@@ -1,30 +1,34 @@
 // Fork integration test (real embedded Postgres, the real configuration and session preparation; the provider is never
 // started). A saved Pi task session survives a new version of a selected skill, and it survives an edit of the agent's
 // instructions. Both together must keep it too: the session reads the new skill lease and the new instructions at its next
-// turn. Anything else that differs (a skill added, an adapter setting changed) still resets it.
+// turn. Anything else that differs (a skill removed or renamed, an unversioned skill that becomes
+// versioned, an adapter setting changed) still resets it.
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
+import request from "supertest";
+import { agentRoutes } from "../routes/agents.js";
+import { routeApp } from "./helpers/route-test-harness.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, companySecretBindings, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles, type Db } from "@paperclipai/db";
 import { toolPolicies } from "@paperclipai/db";
-import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
-import { toolAccessService } from "../services/tool-access.js";
-import { mcpSkillsService } from "../services/mcp-skills.js";
 import { agentInstructionsService } from "../services/agent-instructions.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../services/connection-instructions.js";
 import { rebindNativeSessionCheckpoint, nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
-import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
+import { matchesRemoteWarmExecution, nativeControllerMigrationDescriptor, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
 import { readAgentInstructionsUpdateNotice, selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { issueService } from "../services/issues.js";
 import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry } from "../services/native-runtime/native-provider-capacity-retry.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
-import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
+import { prepareRuntimeContextSource, resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
+import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
+import { toolAccessService } from "../services/tool-access.js";
+import { mcpSkillsService } from "../services/mcp-skills.js";
 import { removeNativeHarnessBackup } from "../services/native-runtime/native-harness-backup-cleanup.js";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
 import { LIVE_APP_CONTRACT } from "../services/native-runtime/app-tool-contract.js";
@@ -112,7 +116,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   }
 
   /** One heartbeat's real configuration and session selection; the provider is never started. */
-  async function prepareRun(f: Fixture, opts: { retryId?: string; envChanged?: boolean; standing?: { text: string; digest: string } | null; omissions?: readonly ConnectionInstructionOmission[]; context?: Record<string, unknown>; save?: "delivered" | "failed" | "failed-before-the-debt-was-kept" } = {}) {
+  async function prepareRun(f: Fixture, opts: { retryId?: string; envChanged?: boolean; unversionedSkills?: boolean; standing?: { text: string; digest: string } | null; omissions?: readonly ConnectionInstructionOmission[]; context?: Record<string, unknown>; save?: "delivered" | "failed" | "failed-before-the-debt-was-kept" } = {}) {
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const [run] = opts.retryId
       ? await db.update(heartbeatRuns).set({ status: "running", issueId: f.issueId, scopeKind: "issue" }).where(eq(heartbeatRuns.id, opts.retryId)).returning()
@@ -152,7 +156,10 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
           : { ...configured.runtimeConfig, paperclipConnectionInstructions: opts.standing },
         ...(opts.omissions ? { connectionInstructionOmissions: opts.omissions } : {}), agentIdentity: configured.agentIdentity, issueAssigneeOverrides: null,
         originalAiIssueOverrides: null, managedAiRuntime: undefined, aiBinding: undefined, requestedAiBinding: undefined,
-        secretManifest: configured.secretManifest, runtimeSkillEntries: configured.runtimeSkillEntries,
+        secretManifest: configured.secretManifest,
+        runtimeSkillEntries: (opts.unversionedSkills
+          ? configured.runtimeSkillEntries.map(entry => ({ ...entry, versionId: null }))
+          : configured.runtimeSkillEntries) as typeof configured.runtimeSkillEntries,
         routineEnvContext: { env: opts.envChanged ? { REGION: "updated" } : null } },
       workspace: { requestedExecutionWorkspaceMode: "shared_workspace", effectiveExecutionWorkspaceMode: "shared_workspace",
         projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
@@ -173,6 +180,36 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     await runState.upsertTaskSession({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner", taskKey: f.issueId,
       sessionParamsJson, sessionDisplayId: f.sessionId, lastRunId: run!.id, lastError: null });
     return { run: run!, configured, session };
+  }
+
+  /** Real runtime selection for one prepared run (the provider is never started). */
+  async function selectPrepared(f: Fixture, ready: Awaited<ReturnType<typeof prepareRun>>, run: typeof heartbeatRuns.$inferSelect) {
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const now = new Date();
+    return selectHeartbeatRuntime(db, {
+      run, agent: agent!,
+      nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true, runtimeConfig: {},
+        adapterConfig: agent!.adapterConfig, agent: agent!, issue: issue!, target: null, workspaceId: null }),
+      task: { issueRef: issue!, issueContext: null, context: { ...run.contextSnapshot, paperclipTaskMarkdown: "Continue" },
+        executionContinuation: null, safeWakeComments: [], safeWakeCommentContext: null, paperclipWakePayload: null, acceptedPlanContinuationWake: false },
+      session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: ready.session.taskResumeSessionId,
+        skillVersionsReplayed: ready.session.skillVersionsReplayed, instructionsReplayed: ready.session.instructionsReplayed,
+        connectionNoticeReplayed: ready.session.connectionNoticeReplayed, authorizeSavedContext: ready.session.authorizeSavedContext,
+        isFailedChatRunRetry: false, getFreshSessionHandoff: ready.session.getFreshSessionHandoff },
+      workspace: { persistedExecutionWorkspace: null,
+        executionWorkspace: { cwd: home, repoUrl: null, repoRef: null, branchName: null }, executionTarget: null, isDotRun: false,
+        projectRepositoryPaths: [], activeEnvironmentLease: { lease: { id: randomUUID(), companyId: f.companyId,
+          environmentId: null, executionWorkspaceId: null, issueId: f.issueId, heartbeatRunId: run.id, status: "active",
+          leasePolicy: "ephemeral", provider: null, providerLeaseId: null, acquiredAt: now, lastUsedAt: now, expiresAt: null,
+          releasedAt: null, failureReason: null, cleanupStatus: null, metadata: null, createdAt: now, updatedAt: now } } },
+      config: { runtimeConfig: ready.configured.runtimeConfig, runtimeSkillEntries: ready.configured.runtimeSkillEntries,
+        runScopedMentionedSkillKeys: [], instructionCopy: null, agentIdentity: undefined, issueAssigneeOverrides: null,
+        resolvedConfig: {}, managedAiRuntime: undefined },
+      recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(db), runtimeEnv: {},
+      onAdapterEvent: async () => {}, onNativeLifecycleSelected() {}, onProviderResourceDisposition() {}, onNativeOwnershipHeld() {},
+      stopControllerLease() {},
+    } as unknown as Parameters<typeof selectHeartbeatRuntime>[1]);
   }
 
   it.each([
@@ -321,6 +358,156 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(instructionsOnly.session.sessionConfigMetadata.noticeOwed).toBeUndefined();
   }, 90_000);
 
+  it.each(["existing", "empty", "automatic-only"])("adding a skill to an %s selection keeps the Pi session and stages the new files", async starting => {
+    const f = await seed();
+    const automaticKey = starting === "automatic-only" ? await addConnectedAppSkill(f) : null;
+    const [initial] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const keys = starting === "existing" ? [f.skill.key, f.other.key] : [];
+    await db.update(agents).set({ adapterConfig: { ...initial!.adapterConfig, lifecycleMode: "warm",
+      paperclipSkillSync: { desiredSkills: keys } } }).where(eq(agents.id, f.agentId));
+    await prepareRun(f);
+    const saved = await prepareRun(f);
+    expect(saved.session.resetTaskSession, String(saved.session.sessionResetReason)).toBe(false);
+    // The saved run with a real native Pi checkpoint (the provider is never started).
+    await db.update(agents).set({ status: "running" }).where(eq(agents.id, f.agentId));
+    const [savedRunning] = await db.update(heartbeatRuns).set({ status: "running", nativeSessionId: f.sessionId })
+      .where(eq(heartbeatRuns.id, saved.run.id)).returning();
+    const savedSelected = await selectPrepared(f, saved, savedRunning!);
+    if (!savedSelected.selected || !savedSelected.nativeExecution || !("runtimeContext" in savedSelected.nativeExecution)) {
+      throw new Error("No saved Pi execution");
+    }
+    const savedExecution = savedSelected.nativeExecution;
+    if (!savedExecution.session.normalizedSessionId) throw new Error("Missing first session id");
+    f.sessionId = savedExecution.session.normalizedSessionId as typeof f.sessionId;
+    await createHeartbeatRunState(db).upsertTaskSession({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner",
+      taskKey: f.issueId, sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId: f.sessionId },
+        saved.session.configuredModel, saved.session.sessionConfigMetadata), sessionDisplayId: f.sessionId, lastRunId: saved.run.id, lastError: null });
+    expect(savedExecution.runtimeContext.skills.map(skill => skill.key)).not.toContain(f.extra.key);
+    if (automaticKey) expect(savedExecution.runtimeContext.skills).toContainEqual(expect.objectContaining({ key: automaticKey, versionId: null }));
+    const [savedRow] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, saved.run.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded", driverKind: "pi_rpc", nativeSessionId: f.sessionId,
+      runnerProfileJson: { ...savedRow!.runnerProfileJson, nativeExecutionInput: savedExecution, sessionCheckpoint: {
+        backendKind: "runner", driverKind: "pi_rpc", sessionId: "retained-thread",
+        providerSessionId: "retained-thread", identity: { ...savedExecution.binding, sessionId: f.sessionId },
+      } } }).where(eq(heartbeatRuns.id, saved.run.id));
+
+    // Skill sync requires company-wide configuration permission, not just the instruction writer's scope.
+    await db.update(principalPermissionGrants).set({ scope: null }).where(eq(principalPermissionGrants.companyId, f.companyId));
+    const app = routeApp(db, { type: "board", source: "session", companyIds: [f.companyId], userId: f.editorId,
+      memberships: [{ companyId: f.companyId, membershipRole: "operator", status: "active" }], isInstanceAdmin: false }, agentRoutes);
+    const response = await request(app).post(`/api/agents/${f.agentId}/skills/sync`)
+      .send({ mode: "add", desiredSkills: [{ key: f.extra.key, versionId: null }] });
+    expect(response.status, response.body.error).toBe(200);
+
+    const next = await prepareRun(f);
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.sessionResetReason).toBeNull();
+    expect(next.session.taskResumeSessionId).toBe(f.sessionId);
+    expect(next.configured.runtimeSkillEntries.map(entry => entry.key)).toContain(f.extra.key);
+    const extraVersion = next.configured.runtimeSkillEntries.find(entry => entry.key === f.extra.key)!.versionId;
+    expect(next.session.skillVersionsReplayed).toEqual([{ key: f.extra.key, from: null, to: extraVersion }]);
+
+    // The next run's real runtime selection resumes the SAME Pi session and mounts the new skill on that resumed run.
+    const [nextRunning] = await db.update(heartbeatRuns).set({ status: "running" })
+      .where(eq(heartbeatRuns.id, next.run.id)).returning();
+    const selected = await selectPrepared(f, next, nextRunning!);
+    if (!selected.selected || !selected.nativeExecution || !("runtimeContext" in selected.nativeExecution)) {
+      throw new Error("No resumed Pi execution");
+    }
+    expect(selected.nativeExecution.session.normalizedSessionId).toBe(f.sessionId);
+    expect(selected.allowPiSkillVersionChange).toBe(true);
+    const execution = selected.nativeExecution;
+    expect(execution.runtimeContext.skills.map(skill => skill.key)).toContain(f.extra.key);
+    if (automaticKey) expect(execution.runtimeContext.skills.map(skill => skill.key)).toContain(automaticKey);
+    const source = await prepareRuntimeContextSource(db, execution.binding, execution.runtimeContext, { deferUntilStaged: true });
+    const mounted = (await source.forStaging()).skills.find(skill => skill.key === f.extra.key)!;
+    expect(mounted.versionId).toBe(extraVersion);
+    expect(await readFile(path.join(mounted.bundle.rootPath, "SKILL.md"), "utf8")).toContain("Not selected at first.");
+    // The checkpoint is reusable, but the old process still has its original lease.
+    expect(execution.session.lifecyclePolicy.mode).toBe("warm");
+    expect(matchesRemoteWarmExecution(savedExecution, execution, { codeModeEnabled: false, toolRefreshOnResume: true,
+      allowPiSkillVersionChange: selected.allowPiSkillVersionChange })).toBe(true);
+    const contract = nativeToolContractFingerprintForTarget("remote", "pi_rpc");
+    expect(nativeControllerMigrationDescriptor(savedExecution, contract).configDigest)
+      .not.toBe(nativeControllerMigrationDescriptor(execution, contract).configDigest);
+    const [persisted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next.run.id));
+    expect((persisted!.runnerProfileJson as { sessionCheckpoint?: unknown } | null)?.sessionCheckpoint)
+      .toMatchObject({ providerSessionId: "retained-thread" });
+  }, 180_000);
+
+  async function addConnectedAppSkill(f: Fixture) {
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, f.companyId);
+    await toolAccessService(db).finishGalleryAppConnection(f.companyId, connection.id, {
+      enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [f.agentId] },
+    });
+    const skills = mcpSkillsService(db);
+    const uri = "skill://acme/billing/refunds/SKILL.md";
+    const bytes = Buffer.from("---\nname: refunds\ndescription: Process refunds\n---\n\n# refunds\n\nCheck the ledger.\n");
+    const file = { uri, digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`, size: bytes.length };
+    const skill = await skills.applyEntry(connection, { uri, frontmatter: { name: "refunds", description: "Process refunds" }, resources: [file] });
+    await skills.approve(f.companyId, skill!.id, { manifestDigest: skill!.manifestDigest! }, f.editorId);
+    await skills.cacheFile(skill!, file, bytes);
+    registerAssignedMcpGateway(db, createTestToolGatewayService(db));
+    return `mcp-skill/${skill!.id}`;
+  }
+
+  it("an unchanged connected-app skill stays in the fingerprint when a selected version changes", async () => {
+    const f = await seed();
+    const automaticKey = await addConnectedAppSkill(f);
+    const first = await prepareRun(f);
+    expect(first.configured.runtimeSkillEntries.map(entry => entry.key)).toContain(automaticKey);
+    await bumpSkill(f);
+    const next = await prepareRun(f);
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.skillVersionsReplayed.map(change => change.key)).toEqual([f.skill.key]);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig,
+      paperclipSkillSync: { desiredSkills: [f.skill.key, f.other.key, f.extra.key] } } }).where(eq(agents.id, f.agentId));
+    const added = await prepareRun(f);
+    expect(added.session.resetTaskSession, String(added.session.sessionResetReason)).toBe(false);
+    expect(added.session.skillVersionsReplayed.map(change => change.key)).toEqual([f.extra.key]);
+  });
+
+  it("controls: a removed or renamed selected skill still resets the saved Pi session", async () => {
+    const removed = await seed();
+    await prepareRun(removed);
+    await prepareRun(removed);
+    const [removedAgent] = await db.select().from(agents).where(eq(agents.id, removed.agentId));
+    await db.update(agents).set({ adapterConfig: { ...removedAgent!.adapterConfig,
+      paperclipSkillSync: { desiredSkills: [removed.skill.key] } } }).where(eq(agents.id, removed.agentId));
+    const afterRemove = await prepareRun(removed);
+    expect(afterRemove.session.resetTaskSession).toBe(true);
+    expect(afterRemove.session.sessionResetReason).toContain("runtime skills");
+    expect(afterRemove.session.skillVersionsReplayed).toEqual([]);
+
+    const renamed = await seed();
+    await prepareRun(renamed);
+    await prepareRun(renamed);
+    const [renamedAgent] = await db.select().from(agents).where(eq(agents.id, renamed.agentId));
+    await db.update(agents).set({ adapterConfig: { ...renamedAgent!.adapterConfig,
+      paperclipSkillSync: { desiredSkills: [renamed.skill.key, renamed.extra.key] } } }).where(eq(agents.id, renamed.agentId));
+    const afterRename = await prepareRun(renamed);
+    expect(afterRename.session.resetTaskSession).toBe(true);
+    expect(afterRename.session.sessionResetReason).toContain("runtime skills");
+    expect(afterRename.session.skillVersionsReplayed).toEqual([]);
+  }, 180_000);
+
+  it("controls: an unversioned selected skill becoming versioned still resets the saved Pi session", async () => {
+    const f = await seed();
+    const first = await prepareRun(f, { unversionedSkills: true });
+    expect(first.session.resetTaskSession).toBe(false);
+    // The saved run's recorded selection was unversioned (no versionId for its keys).
+    const [recorded] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, first.run.id));
+    const recordedVersions = (recorded!.contextSnapshot as { skillVersions?: Record<string, string | null> }).skillVersions ?? {};
+    await db.update(heartbeatRuns).set({ contextSnapshot: { ...recorded!.contextSnapshot,
+      skillVersions: Object.fromEntries(Object.keys(recordedVersions).map(key => [key, null])) } })
+      .where(eq(heartbeatRuns.id, first.run.id));
+    const next = await prepareRun(f);
+    expect(next.session.resetTaskSession).toBe(true);
+    expect(next.session.sessionResetReason).toContain("runtime skills");
+    expect(next.session.skillVersionsReplayed).toEqual([]);
+  }, 180_000);
+
   it("a Compact now turn, which sends no text, leaves an instructions edit owed: the next task turn is still told", async () => {
     const f = await seed();
     await prepareRun(f);
@@ -457,20 +644,30 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const now = next.configured.runtimeSkillEntries.find(entry => entry.key === f.skill.key)!;
     expect(now.versionId).not.toBe(before.versionId);
     expect(next.session.skillVersionsReplayed).toEqual([{ key: f.skill.key, from: before.versionId, to: now.versionId }]);
-    // The negative half: a skill added or an adapter setting changed, with the bump and the edit, still resets
+    // The negative half: an adapter setting changed with the bump and the edit still resets.
+    // A skill added with the bump and the edit keeps the session and mounts the added skill (skillVersionsReplayed names both changes).
     {
       const added = await seed();
       await prepareRun(added);
-      await prepareRun(added);
+      const savedAdded = await prepareRun(added);
+      const previousVersion = savedAdded.configured.runtimeSkillEntries.find(entry => entry.key === added.skill.key)!.versionId;
       await bumpSkill(added);
       await editInstructions(added);
       const [agentA] = await db.select().from(agents).where(eq(agents.id, added.agentId));
       await db.update(agents).set({ adapterConfig: { ...agentA!.adapterConfig,
         paperclipSkillSync: { desiredSkills: [added.skill.key, added.other.key, added.extra.key] } } }).where(eq(agents.id, added.agentId));
       const withAddedSkill = await prepareRun(added);
-      expect(withAddedSkill.session.resetTaskSession).toBe(true);
-      expect(withAddedSkill.session.sessionResetReason).toContain("runtime skills");
-      expect(withAddedSkill.session.skillVersionsReplayed).toEqual([]);
+      expect(withAddedSkill.session.resetTaskSession, String(withAddedSkill.session.sessionResetReason)).toBe(false);
+      expect(withAddedSkill.session.sessionResetReason).toBeNull();
+      expect(withAddedSkill.session.taskResumeSessionId).toBe(added.sessionId);
+      expect(withAddedSkill.session.instructionsReplayed).toBe(true);
+      const bumped = withAddedSkill.configured.runtimeSkillEntries.find(entry => entry.key === added.skill.key)!;
+      const extra = withAddedSkill.configured.runtimeSkillEntries.find(entry => entry.key === added.extra.key)!;
+      expect(withAddedSkill.session.skillVersionsReplayed).toEqual(expect.arrayContaining([
+        { key: added.skill.key, from: previousVersion, to: bumped.versionId },
+        { key: added.extra.key, from: null, to: extra.versionId },
+      ]));
+      expect(withAddedSkill.session.skillVersionsReplayed).toHaveLength(2);
 
       const changed = await seed();
       await prepareRun(changed);
@@ -542,7 +739,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.adapterConfig, null);
     expect(notice).toContain("Agent instructions changed");
     expect(notice).toContain(f.lastInstructions());
-    // The negative half: controls: the moved notice with an instructions edit and a skill added
+    // The control: the moved notice with an instructions edit and a skill added keeps the session under all three authorizations.
     {
       const added = await legacyNoticeFixture();
       await editInstructions(added.f);
@@ -550,9 +747,13 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       await db.update(agents).set({ adapterConfig: { ...agentA!.adapterConfig,
         paperclipSkillSync: { desiredSkills: [added.f.skill.key, added.f.other.key, added.f.extra.key] } } }).where(eq(agents.id, added.f.agentId));
       const withSkill = await prepareRun(added.f, { standing: standingBlock, omissions: added.omissions });
-      expect(withSkill.session.resetTaskSession).toBe(true);
-      expect(withSkill.session.connectionNoticeReplayed).toEqual([]);
-      expect(withSkill.session.instructionsReplayed).toBe(false);
+      expect(withSkill.session.resetTaskSession, String(withSkill.session.sessionResetReason)).toBe(false);
+      expect(withSkill.session.sessionResetReason).toBeNull();
+      expect(withSkill.session.taskResumeSessionId).toBe(added.f.sessionId);
+      expect(withSkill.session.connectionNoticeReplayed).toEqual(added.omissions);
+      expect(withSkill.session.instructionsReplayed).toBe(true);
+      expect(withSkill.session.skillVersionsReplayed).toEqual([{ key: added.f.extra.key, from: null,
+        to: withSkill.configured.runtimeSkillEntries.find(entry => entry.key === added.f.extra.key)!.versionId }]);
 
       const changed = await legacyNoticeFixture();
       await editInstructions(changed.f);
@@ -790,6 +991,31 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       bundle: { ...sameVersionOtherBytes.current.runtimeContext.skills[0]!.bundle, digest: "9".repeat(64) } }];
     sameVersionOtherBytes.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(sameVersionOtherBytes.current.runtimeContext);
     expect(resumes(sameVersionOtherBytes, authority)).toBeNull();
+    // An added key is a replayable skill change only under the skill authority; a removed or renamed key and an
+    // unversioned to versioned skill are refused even under it.
+    const addedOnly = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "one" });
+    const extraSkill = { ...addedOnly.current.runtimeContext.skills[0]!, key: "company/c/extra", runtimeName: "extra", versionId: "v1" };
+    addedOnly.current.runtimeContext.skills = [...addedOnly.current.runtimeContext.skills, extraSkill];
+    addedOnly.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(addedOnly.current.runtimeContext);
+    expect(resumes(addedOnly, {})).toBeNull();
+    expect(resumes(addedOnly, authority)).toBe("provider-thread-123");
+    // An unrelated app's runtime overlay is not an assigned version, even beside a real addition.
+    addedOnly.current.runtimeContext.skills.push({ ...extraSkill, key: "mcp-skill/refunds", runtimeName: "refunds", versionId: null });
+    addedOnly.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(addedOnly.current.runtimeContext);
+    expect(resumes(addedOnly, authority)).toBeNull();
+    const removedSkill = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "one" });
+    removedSkill.source.runnerProfileJson.nativeExecutionInput.runtimeContext.skills = [...removedSkill.source.runnerProfileJson.nativeExecutionInput.runtimeContext.skills, extraSkill];
+    removedSkill.source.runnerProfileJson.nativeExecutionInput.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(removedSkill.source.runnerProfileJson.nativeExecutionInput.runtimeContext);
+    expect(resumes(removedSkill, authority)).toBeNull();
+    const renamedSkill = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "one" });
+    renamedSkill.current.runtimeContext.skills = [{ ...renamedSkill.current.runtimeContext.skills[0]!, key: "company/c/renamed", runtimeName: "renamed" }];
+    renamedSkill.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(renamedSkill.current.runtimeContext);
+    expect(resumes(renamedSkill, authority)).toBeNull();
+    const unversionedToVersioned = nativePair({ connection: standingBlock, skill: "v1", instructions: "one" }, { connection: standingBlock, skill: "v1", instructions: "one" });
+    unversionedToVersioned.source.runnerProfileJson.nativeExecutionInput.runtimeContext.skills = [{
+      ...unversionedToVersioned.source.runnerProfileJson.nativeExecutionInput.runtimeContext.skills[0]!, versionId: null }];
+    unversionedToVersioned.source.runnerProfileJson.nativeExecutionInput.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(unversionedToVersioned.source.runnerProfileJson.nativeExecutionInput.runtimeContext);
+    expect(resumes(unversionedToVersioned, authority)).toBeNull();
   });
 
   // A remote warm Pi conversation whose owner is gone is recovered by inspecting its predecessor: the same matcher must accept what the

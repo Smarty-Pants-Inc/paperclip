@@ -1,5 +1,6 @@
 import type { ConnectionAvailability } from "../connection-instructions.js";
 import { parseObject } from "../../adapters/utils.js";
+import type { SkillVersionChange } from "./skill-version-continuity.js";
 
 /**
  * Fork: the authorizations a kept Pi session needs when its saved native context differs from this run's, taken for the run the
@@ -9,7 +10,7 @@ import { parseObject } from "../../adapters/utils.js";
 type Authorizations = {
   connectionAvailability?: ConnectionAvailability;
   connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;
-  skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
+  skillVersionsReplayed: ReadonlyArray<SkillVersionChange>;
 };
 type Session = Partial<Authorizations> & {
   authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<Authorizations>;
