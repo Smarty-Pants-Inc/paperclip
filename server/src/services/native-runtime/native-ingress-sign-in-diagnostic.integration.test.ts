@@ -27,6 +27,15 @@ import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from
 
 process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("base64");
 
+// The stand-in backend below is kept only as the caught RED for persistence of
+// the allowlisted sign-in diagnostic across same-run retries (it fails on the
+// pre-fix tree). The production sign-in path is exercised black-box over a real
+// WebSocket in server/src/realtime/runner-prp-auth-progress.integration.test.ts
+// and the production provider credential path in
+// server/src/__tests__/resumed-warm-ingress-current-run-identity.fork.integration.test.ts;
+// booting the Rust runnerd binary here would add a heavy build without changing
+// what this persistence test proves.
+
 interface HistoryEntry {
   disposition?: string;
   reason?: string;

@@ -1,6 +1,6 @@
 // test-budget:allow-standalone-db: stand-alone black-box integration case for the runner-ingress call made on a reused warm sandbox lease; it needs its own process and embedded PostgreSQL.
-import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -20,6 +20,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.ts";
 import { recordWorkerProviderSpan } from "../services/plugin-host-services.js";
 import { environmentRuntimeService } from "../services/environment-runtime.ts";
+import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -31,15 +32,25 @@ if (!embeddedPostgresSupport.supported) {
 }
 
 interface IngressReceipt {
-  runId: string | null;
-  lease: {
-    providerLeaseId?: string | null;
-    metadata?: Record<string, unknown>;
-    expiresAt?: string | null;
-  };
+  requestedRunId: string | null;
+  renewalRunId: string | null;
+  pathRunId: string | null;
+  allocation: string;
+  generationSeed: string;
+  generation: string;
+  keyName: string;
+  keySha256: string;
   port: number;
   path: string;
 }
+
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+const expectedGeneration = (allocation: string, seed: string) =>
+  sha256(`fixture-generation:${allocation}:${seed}`);
+const credentialValue = (allocation: string, seed: string) =>
+  sha256(`fixture-credential:${allocation}:${expectedGeneration(allocation, seed)}`);
+const expectedKeyHash = (allocation: string, seed: string) =>
+  sha256(credentialValue(allocation, seed));
 
 describeEmbeddedPostgres("runner ingress credential identity on a reused warm lease", () => {
   let stopDb: (() => Promise<void>) | null = null;
@@ -77,19 +88,21 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
     ],
   };
 
+  const startIngressWorker = () => manager.startWorker(pluginId, {
+    entrypointPath: join(import.meta.dirname, "fixtures", "resumed-warm-ingress.fork.mjs"),
+    manifest,
+    config: {},
+    execArgv: ["--import", import.meta.resolve("tsx")],
+    instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" },
+    apiVersion: 1,
+    hostHandlers: { "span.record": async (params, context) => recordWorkerProviderSpan(params, context) },
+  });
+
   beforeAll(async () => {
     const started = await startEmbeddedPostgresTestDatabase("resumed-warm-ingress-run-identity");
     stopDb = started.cleanup;
     connectionString = started.connectionString;
-    await manager.startWorker(pluginId, {
-      entrypointPath: join(import.meta.dirname, "fixtures", "resumed-warm-ingress.fork.mjs"),
-      manifest,
-      config: {},
-      execArgv: ["--import", import.meta.resolve("tsx")],
-      instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" },
-      apiVersion: 1,
-      hostHandlers: { "span.record": async (params, context) => recordWorkerProviderSpan(params, context) },
-    });
+    await startIngressWorker();
   });
 
   beforeEach(() => {
@@ -230,24 +243,45 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
     };
   }
 
-  async function acquireFreshLease(fixture: Awaited<ReturnType<typeof seedFixture>>) {
+  async function acquireFreshLease(fixture: Awaited<ReturnType<typeof seedFixture>>, environment = fixture.environment) {
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: manager });
-    const acquired = await runtime.acquireRunLease({ ...leaseInput(fixture, fixture.previousRunId), heartbeatRunId: fixture.currentRunId });
+    const acquired = await runtime.acquireRunLease({
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      issueId: fixture.issueId,
+      environment,
+      adapterType: "paperclip_runner",
+      persistedExecutionWorkspace: null,
+      heartbeatRunId: fixture.currentRunId,
+    });
     expect(acquired.lease.leasePolicy).toBe("reuse_by_environment");
     expect(acquired.lease.heartbeatRunId).toBe(fixture.currentRunId);
     return { runtime, lease: acquired.lease };
   }
 
-  async function acquireResumedWarmLease(fixture: Awaited<ReturnType<typeof seedFixture>>) {
+  async function acquireFirstLease(fixture: Awaited<ReturnType<typeof seedFixture>>) {
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: manager });
     const first = await runtime.acquireRunLease(leaseInput(fixture, fixture.previousRunId));
     expect(first.lease.leasePolicy).toBe("reuse_by_environment");
+    expect((first.lease.metadata?.runLeaseRenewal as { runId?: string } | undefined)?.runId)
+      .toBe(fixture.previousRunId);
+    return { runtime, lease: first.lease };
+  }
+
+  async function handoffToCurrentRun(
+    fixture: Awaited<ReturnType<typeof seedFixture>>,
+    runtime: ReturnType<typeof environmentRuntimeService>,
+    previousLeaseId: string,
+  ) {
     await db.update(heartbeatRuns)
       .set({ status: "succeeded", finishedAt: new Date() })
       .where(eq(heartbeatRuns.id, fixture.previousRunId));
     await runtime.releaseRunLeases(fixture.previousRunId);
     const resumed = await runtime.acquireRunLease(leaseInput(fixture, fixture.currentRunId));
-    expect(resumed.lease.providerLeaseId).toBe(first.lease.providerLeaseId);
+    expect(resumed.lease.providerLeaseId).toBe(
+      (await db.select({ providerLeaseId: environmentLeases.providerLeaseId }).from(environmentLeases)
+        .where(eq(environmentLeases.id, previousLeaseId)))[0]!.providerLeaseId,
+    );
     expect(resumed.lease.heartbeatRunId).toBe(fixture.currentRunId);
     const renewal = resumed.lease.metadata?.runLeaseRenewal as { runId?: string; until?: number } | undefined;
     expect(renewal?.runId).toBe(fixture.previousRunId);
@@ -257,7 +291,28 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
     expect(stored!.heartbeatRunId).toBe(fixture.currentRunId);
     expect((stored!.metadata as { runLeaseRenewal?: { runId?: string } }).runLeaseRenewal?.runId)
       .toBe(fixture.previousRunId);
-    return { runtime, lease: resumed.lease, firstLease: first.lease };
+    return resumed.lease;
+  }
+
+  async function retainedTarget(
+    fixture: Awaited<ReturnType<typeof seedFixture>>,
+    runtime: ReturnType<typeof environmentRuntimeService>,
+    lease: Awaited<ReturnType<typeof acquireFirstLease>>["lease"],
+  ) {
+    const target = await resolveEnvironmentExecutionTarget({
+      db,
+      companyId: fixture.companyId,
+      adapterType: "paperclip_runner",
+      environment: fixture.environment as never,
+      leaseId: lease.id,
+      leaseMetadata: lease.metadata as Record<string, unknown>,
+      lease,
+      environmentRuntime: runtime,
+    });
+    expect(target?.kind).toBe("remote");
+    if (!target || target.kind !== "remote" || target.transport !== "sandbox") throw new Error("sandbox target expected");
+    expect(typeof target.getRunnerIngressEndpoint).toBe("function");
+    return target;
   }
 
   function ingressReceipts(root: string): IngressReceipt[] {
@@ -268,75 +323,173 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
       .map(line => JSON.parse(line) as IngressReceipt);
   }
 
-  it("gives the provider the current run's ingress credential after a warm sandbox resume", async () => {
+  function expectCurrentRunCredential(
+    receipt: IngressReceipt,
+    allocation: string,
+    runId: string,
+    staleRunId: string,
+  ) {
+    expect(receipt.allocation).toBe(allocation);
+    expect(receipt.generationSeed).toBe(runId);
+    expect(receipt.generation).toBe(expectedGeneration(allocation, runId));
+    expect(receipt.generation).not.toBe(expectedGeneration(allocation, staleRunId));
+    expect(receipt.keyName).toBe("x-fixture-preview-token");
+    expect(receipt.keySha256).toBe(expectedKeyHash(allocation, runId));
+    expect(receipt.keySha256).not.toBe(expectedKeyHash(allocation, staleRunId));
+  }
+
+  function reportProofRow(
+    row: string,
+    receipt: IngressReceipt,
+    allocation: string,
+    currentRunId: string,
+    previousRunId: string,
+  ) {
+    const expected = expectedKeyHash(allocation, currentRunId);
+    console.log(
+      `proof row=${row} keyName=${receipt.keyName} keySha256=${receipt.keySha256} generation=${receipt.generation}`
+      + ` expectedKeySha256=${expected} matchesCurrentRun=${receipt.keySha256 === expected}`
+      + ` matchesPreviousRun=${receipt.keySha256 === expectedKeyHash(allocation, previousRunId)}`,
+    );
+  }
+
+  it("held handover: A's retained target names B's credential on the reused warm lease", async () => {
     const fixture = await seedFixture();
     try {
-      const { runtime, lease } = await acquireResumedWarmLease(fixture);
+      const { runtime, lease: leaseA } = await acquireFirstLease(fixture);
+      const targetA = await retainedTarget(fixture, runtime, leaseA);
+      const leaseB = await handoffToCurrentRun(fixture, runtime, leaseA.id);
+      const allocation = leaseB.providerLeaseId!;
+      expect(allocation).toBe(leaseA.providerLeaseId!);
 
-      const endpoint = await runtime.getRunnerIngressEndpoint({
-        environment: fixture.environment,
-        lease,
+      const endpoint = await targetA.getRunnerIngressEndpoint!({
+        leaseId: leaseA.id,
         port: 43_127,
         path: `/api/runner/v1/connect/${fixture.currentRunId}`,
+        runId: fixture.currentRunId,
       });
 
-      expect(endpoint.kind).toBe("authenticated_websocket");
-      expect(endpoint.generation).toBe(`gen:${fixture.currentRunId}`);
-      expect(endpoint.secretHeaders[0]?.value).toBe(`token:${fixture.currentRunId}`);
       const receipts = ingressReceipts(fixture.root);
       expect(receipts).toHaveLength(1);
-      expect(receipts[0]!.runId).toBe(fixture.currentRunId);
-      expect(receipts[0]!.lease.providerLeaseId).toBe(lease.providerLeaseId);
-      expect(receipts[0]!.lease.metadata?.pluginId).toBe(pluginId);
+      reportProofRow("held_handover", receipts[0]!, allocation, fixture.currentRunId, fixture.previousRunId);
+      expect(endpoint.kind).toBe("authenticated_websocket");
+      expect(endpoint.secretHeaders.map(header => header.name)).toEqual(["x-fixture-preview-token"]);
+      expect(sha256(endpoint.secretHeaders[0]!.value)).toBe(expectedKeyHash(allocation, fixture.currentRunId));
+      expectCurrentRunCredential(receipts[0]!, allocation, fixture.currentRunId, fixture.previousRunId);
+      // The retained target still carries A's renewal snapshot; only the call omits it.
+      expect((leaseA.metadata?.runLeaseRenewal as { runId?: string }).runId).toBe(fixture.previousRunId);
+      expect((leaseB.metadata?.runLeaseRenewal as { runId?: string }).runId).toBe(fixture.previousRunId);
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }, 60_000);
 
-  it("omits a predecessor run's renewal metadata from the provider ingress call", async () => {
+  it("restarted handover: A's retained target still names B's credential after the provider worker restarts", async () => {
     const fixture = await seedFixture();
     try {
-      const { runtime, lease } = await acquireResumedWarmLease(fixture);
+      const { runtime, lease: leaseA } = await acquireFirstLease(fixture);
+      const targetA = await retainedTarget(fixture, runtime, leaseA);
+      await manager.stopAll();
+      await startIngressWorker();
+      const restartedRuntime = environmentRuntimeService(db, { pluginWorkerManager: manager });
+      const leaseB = await handoffToCurrentRun(fixture, restartedRuntime, leaseA.id);
+      const allocation = leaseB.providerLeaseId!;
 
-      await runtime.getRunnerIngressEndpoint({
-        environment: fixture.environment,
-        lease,
+      const endpoint = await targetA.getRunnerIngressEndpoint!({
+        leaseId: leaseA.id,
         port: 43_127,
         path: `/api/runner/v1/connect/${fixture.currentRunId}`,
+        runId: fixture.currentRunId,
       });
 
-      const [receipt] = ingressReceipts(fixture.root);
-      expect(receipt!.runId).toBe(fixture.currentRunId);
-      expect(receipt!.lease.metadata?.runLeaseRenewal).toBeUndefined();
-      expect(receipt!.lease.metadata?.pluginId).toBe(pluginId);
-      expect(receipt!.lease.metadata?.providerMarker).toBe("provider-owned");
-      // The host's snapshot still carries the provider's stale renewal; only the call omits it.
-      expect((lease.metadata?.runLeaseRenewal as { runId?: string }).runId).toBe(fixture.previousRunId);
+      const receipts = ingressReceipts(fixture.root);
+      expect(receipts).toHaveLength(1);
+      reportProofRow("restarted_handover", receipts[0]!, allocation, fixture.currentRunId, fixture.previousRunId);
+      expect(endpoint.secretHeaders.map(header => header.name)).toEqual(["x-fixture-preview-token"]);
+      expect(sha256(endpoint.secretHeaders[0]!.value)).toBe(expectedKeyHash(allocation, fixture.currentRunId));
+      expectCurrentRunCredential(receipts[0]!, allocation, fixture.currentRunId, fixture.previousRunId);
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
     }
-  }, 60_000);
+  }, 90_000);
 
-  it("keeps a fresh lease's provider metadata and credential unchanged", async () => {
+  it("fresh control: a fresh lease keeps its own renewal metadata and credential", async () => {
     const fixture = await seedFixture();
     try {
-      const { runtime, lease } = await acquireFreshLease(fixture);
-      expect(lease.metadata?.runLeaseRenewal).toBeUndefined();
+      const freshEnvironmentId = randomUUID();
+      const freshRoot = join(fixture.root, "fresh");
+      mkdirSync(freshRoot, { recursive: true });
+      const freshConfig = { provider: driverKey, root: freshRoot, reuseLease: true };
+      const createdAt = new Date();
+      const name = `warm-ingress-fresh-${freshEnvironmentId.slice(0, 8)}`;
+      await db.insert(environments).values({
+        id: freshEnvironmentId,
+        name,
+        driver: "sandbox",
+        status: "active",
+        config: freshConfig,
+        createdAt,
+        updatedAt: createdAt,
+      });
+      const freshEnvironment: Environment = {
+        ...fixture.environment,
+        id: freshEnvironmentId,
+        name,
+        config: freshConfig,
+        createdAt,
+        updatedAt: createdAt,
+      };
+      const { runtime, lease } = await acquireFreshLease(fixture, freshEnvironment);
+      expect((lease.metadata?.runLeaseRenewal as { runId?: string } | undefined)?.runId)
+        .toBe(fixture.currentRunId);
       const originalMetadata = JSON.parse(JSON.stringify(lease.metadata)) as Record<string, unknown>;
+      const target = await retainedTarget(fixture, runtime, lease);
 
-      const endpoint = await runtime.getRunnerIngressEndpoint({
-        environment: fixture.environment,
-        lease,
+      const endpoint = await target.getRunnerIngressEndpoint!({
+        leaseId: lease.id,
         port: 43_127,
         path: `/api/runner/v1/connect/${fixture.currentRunId}`,
+        runId: fixture.currentRunId,
       });
 
-      const [receipt] = ingressReceipts(fixture.root);
-      expect(receipt!.runId).toBe(fixture.currentRunId);
-      expect(endpoint.generation).toBe(`gen:${fixture.currentRunId}`);
-      expect(endpoint.secretHeaders[0]?.value).toBe(`token:${fixture.currentRunId}`);
-      expect(receipt!.lease.metadata).toEqual(originalMetadata);
+      const receipts = ingressReceipts(freshRoot);
+      expect(receipts).toHaveLength(1);
+      reportProofRow("fresh_control", receipts[0]!, lease.providerLeaseId!, fixture.currentRunId, fixture.previousRunId);
+      expect(endpoint.secretHeaders.map(header => header.name)).toEqual(["x-fixture-preview-token"]);
+      expect(sha256(endpoint.secretHeaders[0]!.value)).toBe(expectedKeyHash(lease.providerLeaseId!, fixture.currentRunId));
+      expectCurrentRunCredential(receipts[0]!, lease.providerLeaseId!, fixture.currentRunId, fixture.previousRunId);
+      expect(receipts[0]!.renewalRunId).toBe(fixture.currentRunId);
+      expect(receipts[0]!.keyName).toBe("x-fixture-preview-token");
       expect(lease.metadata).toEqual(originalMetadata);
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("failed same-run retry: the retry after a preview failure still selects B's credential", async () => {
+    const fixture = await seedFixture();
+    try {
+      const { runtime, lease: leaseA } = await acquireFirstLease(fixture);
+      const targetA = await retainedTarget(fixture, runtime, leaseA);
+      const leaseB = await handoffToCurrentRun(fixture, runtime, leaseA.id);
+      const allocation = leaseB.providerLeaseId!;
+      mkdirSync(fixture.root, { recursive: true });
+      const failMarker = join(fixture.root, "fail-next-ingress");
+      await import("node:fs/promises").then(fs => fs.writeFile(failMarker, "1"));
+      const request = {
+        leaseId: leaseA.id,
+        port: 43_127,
+        path: `/api/runner/v1/connect/${fixture.currentRunId}`,
+        runId: fixture.currentRunId,
+      };
+      await expect(targetA.getRunnerIngressEndpoint!(request)).rejects.toThrow();
+      const endpoint = await targetA.getRunnerIngressEndpoint!(request);
+      const receipts = ingressReceipts(fixture.root);
+      expect(receipts).toHaveLength(1);
+      reportProofRow("failed_same_run_retry", receipts[0]!, allocation, fixture.currentRunId, fixture.previousRunId);
+      expect(endpoint.secretHeaders.map(header => header.name)).toEqual(["x-fixture-preview-token"]);
+      expect(sha256(endpoint.secretHeaders[0]!.value)).toBe(expectedKeyHash(allocation, fixture.currentRunId));
+      expectCurrentRunCredential(receipts[0]!, allocation, fixture.currentRunId, fixture.previousRunId);
     } finally {
       rmSync(fixture.root, { recursive: true, force: true });
     }
