@@ -240,9 +240,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     if (!catalog || config.managedAiRouting !== runtimeConfig.managedAiRouting) return candidate;
     return { ...candidate, effectiveAdapterConfig: { ...config, managedAiRouting: catalog.withoutModels } };
   };
-  const primary = catalog?.listed ? withoutCatalog(sessionConfigMetadataInput) : sessionConfigMetadataInput;
+  // Fork: older servers compare the complete catalog. Keep their exact writer;
+  // list-free fingerprints are read candidates only.
+  const primary = sessionConfigMetadataInput;
   const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(primary);
-  if (catalog?.listed && digest) sessionConfigMetadata.omittedCatalogDigest = digest;
   const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
   const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
   const differsFromPrimary = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
@@ -252,10 +253,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // A default selected outside the hints does not mean the catalog changed.
   // Only replay a list-free writer for that default if its omitted list is
   // provably unchanged. The next save includes the full list in that case.
-  const alternate = catalog?.listed ? sessionConfigMetadataInput
-    : digest && taskSession?.sessionParamsJson?.[SESSION_OMITTED_CATALOG_KEY] === digest ? withoutCatalog(sessionConfigMetadataInput) : null;
-  const priorRouting = differsFromPrimary && alternate && storedConfig?.version === sessionConfigMetadata.version
-    ? await buildEffectiveRunSessionConfigMetadata(alternate) : null;
+  // Fork: compare a list-free writer only on a same-version miss.
+  const alternate = differsFromPrimary && storedConfig?.version === sessionConfigMetadata.version &&
+    (catalog?.listed || (digest && taskSession?.sessionParamsJson?.[SESSION_OMITTED_CATALOG_KEY] === digest))
+    ? withoutCatalog(primary) : null;
+  const priorRouting = alternate ? await buildEffectiveRunSessionConfigMetadata(alternate) : null;
   // Fork: the expanded blank-key writer existed both before and after catalog
   // omission. Replay only the shapes allowed above, never a removed catalog.
   // An exact writer-only match still checks the selected checkpoint's skills.
@@ -345,11 +347,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
           configuredModel: piModelSelection ? storedModel : null,
         },
       })) : [];
-  // Keep the full-catalog candidates above; compare their list-free forms
-  // only when the same catalog rule also allows it for the primary input.
-  if (priorRouting && alternate) {
-    compatibleInputs.push(alternate, ...compatibleInputs.map(withoutCatalog));
-  }
   const compatibleCandidateInputs: SessionMetadataInput[] = [...compatibleInputs, ...legacyInputs, ...previousPiInputs];
   // Fork: a published skill can change at the same time as the writer.
   if (skillVersionChanges && expandedWriters.length) {
@@ -357,12 +354,16 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleCandidateInputs.push(...expandedWriters.map(candidate => ({ ...candidate, previousSkillVersions })));
   }
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
-    compatibleCandidateInputs.map(candidate => candidate === alternate && priorRouting
-      ? priorRouting : buildEffectiveRunSessionConfigMetadata(candidate)),
+    compatibleCandidateInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
   // Fork: keep the candidate and its metadata at the same index. Never publish a replay.
   compatibleCandidateInputs.push(...expandedWriters);
   compatibleConfigMetadata.push(...expandedMetadata);
+  if (alternate && priorRouting) {
+    const replays = compatibleInputs.map(withoutCatalog);
+    compatibleCandidateInputs.push(alternate, ...replays);
+    compatibleConfigMetadata.push(priorRouting, ...await Promise.all(replays.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate))));
+  }
   const keptByExactSkillVersionReplay = Boolean(skillVersionChanges && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
     candidate.previousSkillVersions && compatibleConfigMetadata[index]!.version === storedConfig.version
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));

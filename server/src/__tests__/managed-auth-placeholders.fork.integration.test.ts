@@ -58,7 +58,7 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
     await db.insert(issues).values({ id: issueId, companyId, assigneeAgentId: agentId, responsibleUserId: user, title: "Keep the thread", status: "in_progress" });
     const state = createHeartbeatRunState(db);
     const warmPrepareCache = new WarmTurnPrepareCache();
-    async function turn(writer: "before" | "expanded" | "current", opts: { warm?: boolean; value?: string; omitLegacy?: boolean; omitOther?: boolean } = {}) {
+    async function turn(writer: "before" | "expanded" | "expanded-listed" | "current", opts: { warm?: boolean; value?: string; omitLegacy?: boolean; omitOther?: boolean } = {}) {
       if (!opts.warm) warmPrepareCache.invalidate({ companyId, agentId, issueId });
       const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
       const context: Record<string, unknown> = { issueId };
@@ -99,6 +99,11 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
         // then give the unchanged category builder the already-normalized input.
         const reference = writer !== "current";
         const runtimeConfig = reference ? managedAiSessionFingerprintConfig(configForTurn, managed.home) : configForTurn;
+        if (writer === "expanded") {
+          // The expanded list-free writer omitted even an empty hint list.
+          const { models: _models, ...routing } = runtimeConfig.managedAiRouting as Record<string, unknown>;
+          runtimeConfig.managedAiRouting = routing;
+        }
         const taskSession = await state.getTaskSession(companyId, agentId, agent.adapterType, issueId);
         const session = await prepareHeartbeatSession(db, {
           run, agent, task: { context, issueRef: { id: issueId }, issueContext: null, taskProjectContext: null, workspaceProjectContext: null,
@@ -174,6 +179,16 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
     const next = await f.turn("current");
     expect(next.session.taskResumeSessionId).toBe(f.sessionId);
     expect(next.metadata.fingerprint).toBe(original.metadata.fingerprint);
+  });
+
+  it("also reads the expanded writer that retained its catalog", async () => {
+    const f = await fixture();
+    const publish = await f.addSkill();
+    await f.turn("expanded-listed");
+    await publish();
+    const next = await f.turn("current");
+    expect(next.session.taskResumeSessionId).toBe(f.sessionId);
+    expect(next.session.skillVersionsReplayed).toHaveLength(1);
   });
 
   it("can replay a skill version change on a session saved by the expanded writer", async () => {
