@@ -67,14 +67,15 @@ export function createAgentLifecycleEffects(_hooks: BudgetServiceHooks = {}): li
     },
     async beforeStatusChange(tx, companyId, agentId, before, after) {
       await notifyAttentionRetentionWork(tx, { companyId });
+      const becameInvokable = !isAgentStatusInvokable(before) && isAgentStatusInvokable(after);
       if (before !== after) {
         afterTransactionCommit(() => publishLiveEvent({ companyId, type: "agent.status", payload: { agentId, status: after } }));
         await notifyStrandedAgentStatus(tx, { companyId, agentId });
-        await notifyAgentStatusDispatch(tx, { companyId, agentId });
+        await notifyAgentStatusDispatch(tx, { companyId, agentId, becameInvokable });
         await notifyDeferredExecutionEligibility(tx, { companyId });
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       }
-      if (!isAgentStatusInvokable(before) && isAgentStatusInvokable(after)) {
+      if (becameInvokable) {
         await notifyNativeResponsePresentation(tx, { companyId, agentId });
         await notifyNativeReviewResponse(tx, { companyId, agentId });
         await notifyChatInboundWakeNotices(tx, { companyId });

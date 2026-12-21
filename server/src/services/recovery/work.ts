@@ -4,7 +4,7 @@ import { issueRecoveryActions, issueRelations, issues, type Db } from "@papercli
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notifications.js";
 import { decodeIssueRecoveryHint, ISSUE_RECOVERY_BACKSTOP_MS, ISSUE_RECOVERY_FULL_BACKSTOP_MS, ISSUE_RECOVERY_RELOAD_HINT, issueRecoveryBackstopHint,
-  issueRecoveryScopeMatches, resolveAgentIssues, resolveIssueGraph, type IssueRecoveryScope } from "../issue-recovery-notifications.js";
+  issueRecoveryScopeMatches, resolveAgentIssues, resolveIssueGraph, type IssueRecoveryScope, type RecoveryActionScope } from "../issue-recovery-notifications.js";
 import { setDatabaseWorkReconnectHint } from "@paperclipai/db/work-signals";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { workSignalDebug } from "@paperclipai/db/work-signal-debug";
@@ -12,6 +12,7 @@ import { hasRecentEmptyPendingRecoveryWakes, recordEmptyPendingRecoveryWakes } f
 import type { PrefetchedAssignedWork } from "./assigned-work-sweep.js";
 import { changedTaskCondition } from "./changed-tasks.js";
 import { createRecoveryPassReads, type RecoveryPassReads } from "./pass-reads.js";
+import { loadStallWaiterPage } from "./blocker-stall-wakeups.js";
 
 type Entry = { id: string; companyId: string; dueAt: number; updatedAt?: number; fromDeadline?: true;
   origin?: "reload" | "reconnect" | "backstop" | "company" | "every_task" | "agent" | "hint" };
@@ -39,7 +40,7 @@ export function registerIssueRecoveryWork(
   owner: {
     stranded(scope: Scope): Promise<unknown>;
     orphanBlockers(scope: { companyId: string }): Promise<unknown>;
-    recoveryActions(scope: { companyId: string }): Promise<{ blockerStallWakeFailures?: number; blockerStallRetryAt?: number | null } | unknown>;
+    recoveryActions(scope: RecoveryActionScope): Promise<{ blockerStallWakeFailures?: number; blockerStallRetryAt?: number | null } | unknown>;
     dependencies(scope: Scope): Promise<{ enqueueFailed: number }>;
     locks(scope: Scope): Promise<unknown>;
     watchdogs(scope: { companyId: string; watchdogId: string; onDeferredDeadline: (at: number) => void }): Promise<{ incomplete: number; failed?: number }>;
@@ -406,19 +407,34 @@ export function registerIssueRecoveryWork(
     }, canRun);
     return worker;
   }
-  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions", check: (scope: { companyId: string }) => Promise<number | null | void>) {
+  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions", check: (scope: RecoveryActionScope) => Promise<number | null | void>) {
+    type CompanyEntry = Entry & RecoveryActionScope;
+    const releaseKey = (scope: IssueRecoveryScope) => `${scope.companyId}:${JSON.stringify(scope.stallGate)}`;
     const cursors = new Map<string, string>();
     let enabled = false;
-    return registerScopedDeadlineWork<Entry, IssueRecoveryScope>(coordinator, {
+    return registerScopedDeadlineWork<CompanyEntry, IssueRecoveryScope>(coordinator, {
       queue,
-      reconstructionIntervalMs: 30_000,
+      // The same gate may reopen just after it closed. Keep the normal
+      // company scan limit, but act on that change in the next pass.
+      reconstructionIntervalMs: scope => scope?.stallGate ? 0 : 30_000,
       beforePass: async () => { enabled = !(await owner.schedulingSuppressed()); },
       decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as IssueRecoveryScope,
-      matches: (entry, scope) => !scope || entry.companyId === scope.companyId,
+      matches: (entry, scope) => scope?.stallGate ? entry.id.startsWith(`${releaseKey(scope)}:`)
+        : !entry.stallTarget && (!scope || entry.companyId === scope.companyId),
       load: async scope => {
-        const key = scope?.companyId ?? "*";
+        const key = scope?.stallGate ? releaseKey(scope) : scope?.companyId ?? "*";
         if (!enabled) { cursors.delete(key); return []; }
         const cursor = cursors.get(key);
+        // Gate changes don't invalidate the company's normal recovery scan
+        // or its deadlines. Each pair is a separate, bounded delivery check.
+        if (kind === "actions" && scope?.stallGate) {
+          const { companyId, stallGate: gate } = scope;
+          const page = await loadStallWaiterPage(db, companyId, gate, cursor);
+          if (page.next) cursors.set(key, page.next); else cursors.delete(key);
+          return { rows: page.rows.map(({ waiterId, blockerId }) => ({
+            id: `${key}:${waiterId}:${blockerId}`, companyId, dueAt: Date.now(), stallTarget: { gate, waiterId, blockerId },
+          })), complete: !page.next };
+        }
         const rows = kind === "actions"
           ? scope?.companyId
             ? await (async () => {
@@ -518,7 +534,7 @@ export function registerIssueRecoveryWork(
       },
       check: async entry => {
         if (!enabled) return null;
-        const next = await check({ companyId: entry.companyId });
+        const next = await check({ companyId: entry.companyId, ...(entry.stallTarget ? { stallTarget: entry.stallTarget } : {}) });
         return typeof next === "number" ? { ...entry, dueAt: next } : null;
       },
     }, canRun);

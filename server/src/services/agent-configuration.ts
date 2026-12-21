@@ -9,6 +9,7 @@ import { assertEphemeralAgentInstructions } from "./agent-instructions.js";
 import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyAgentConfigurationDispatch } from "./run-dispatch-notifications.js";
+import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
@@ -151,7 +152,9 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     await notifyDeliveryWork(db, DELIVERY_QUEUES.connection, existing.companyId);
   }
   await notifyStrandedAgentStatus(db, { companyId: existing.companyId, agentId: existing.id });
-  await notifyAgentConfigurationDispatch(db, { companyId: existing.companyId });
+  const wakesEnabled = normalizedPatch.runtimeConfig !== undefined && !isHeartbeatWakeOnDemandEnabled(existing) &&
+    isHeartbeatWakeOnDemandEnabled({ runtimeConfig: normalizedPatch.runtimeConfig });
+  await notifyAgentConfigurationDispatch(db, { companyId: existing.companyId, agentId: wakesEnabled ? existing.id : undefined });
   await notifyDeferredExecutionEligibility(db, { companyId: existing.companyId });
   if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.reportsTo !== undefined) {
     await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);
