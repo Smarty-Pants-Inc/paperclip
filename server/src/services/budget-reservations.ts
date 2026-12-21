@@ -120,6 +120,7 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
     }
     if (run.costAccountedAt || !["queued", "running"].includes(run.status)) throw conflict("Run can no longer start provider work");
     const [existing] = await tx.select().from(budgetReservations).where(and(eq(budgetReservations.companyId, companyId), eq(budgetReservations.runId, runId)));
+    let movedHold = false;
     if (existing) {
       // The native coordinator fences recovery ownership. Reuse the original
       // hold only for that live owner, never for an ordinary duplicate dispatch.
@@ -131,11 +132,19 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
           throw conflict("Native recovery no longer owns provider dispatch");
       };
       const supersession = parseObject(run.resultJson?.configurationSupersession);
-      const sameWakePreparation = supersession.state === "ready" && supersession.reservationId === existing.id &&
+      const preparedAgain = supersession.state === "ready" && supersession.reservationId === existing.id &&
         Number(supersession.attempt) >= 1 && Number(supersession.attempt) <= 3 && existing.state === "held" &&
-        existing.projectId === projectId && !parseObject(run.usageJson?.budgetDispatch).handedOffAt &&
-        !run.resultJson?.firstTurnDispatchCommitted;
-      if (owner || sameWakePreparation) {
+        !parseObject(run.usageJson?.budgetDispatch).handedOffAt && !run.resultJson?.firstTurnDispatchCommitted;
+      const sameWakePreparation = preparedAgain && existing.projectId === projectId;
+      // The task moved before this run's provider work started. Release the old project's hold, uncharged, and let
+      // the ordinary admission below check the new project and take its hold, even if that admission is refused.
+      movedHold = preparedAgain && !sameWakePreparation && !recoveryLeaseOwner;
+      if (movedHold) {
+        await tx.update(budgetReservations).set({ state: "released", settledAt: new Date() }).where(eq(budgetReservations.id, existing.id));
+        await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
+          '{configurationSupersession,state}', '"preparing"'::jsonb)` }).where(eq(heartbeatRuns.id, runId));
+        await queueBudgetEvaluation(tx, { companyId, agentId: run.agentId, projectId: existing.projectId });
+      } else if (owner || sameWakePreparation) {
         if (stopRecovery) {
           await keepRecoveryClaim();
           return { ...existing, reused: true };
@@ -151,10 +160,10 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
           return { admissionBlockReason: "Agent is paused and cannot start new work" };
         if (owner) await keepRecoveryClaim();
         else await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson},
-          '{configurationSupersession,state}', '"preparing"'::jsonb)` }).where(eq(heartbeatRuns.id, runId));
+          '{configurationSupersession,state}', '"preparing"'::jsonb)`,
+          usageJson: sql`${heartbeatRuns.usageJson} - 'accountingProviderWorkStarted'` }).where(eq(heartbeatRuns.id, runId));
         return { ...existing, reused: true };
-      }
-      throw conflict("Provider dispatch has already reserved this run");
+      } else throw conflict("Provider dispatch has already reserved this run");
     }
     if (stopRecovery) throw conflict("Native Stop recovery requires the original held reservation");
     const { block, policies, observations } = await budgetServiceInTransaction(tx, publications).evaluateAdmission(companyId, run.agentId, { projectId, runId });
@@ -174,11 +183,14 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
       const limit = centsToUnits(policy.amount);
       if (committed >= limit || committed + amount > limit) return { admissionBlockReason: "Available budget is reserved by unfinished runs" };
     }
-    // A zero-valued row also fences duplicate dispatch when estimates are off.
-    const [reservation] = await tx.insert(budgetReservations).values({ companyId, runId, agentId: run.agentId, projectId,
-      amountCents: unitsToCents(amount), providerStartedAt: new Date() }).returning();
+    // A zero-valued row also fences duplicate dispatch when estimates are off. A run has one row, so a moved run's
+    // new hold takes over the row whose old hold was released above.
+    const hold = { projectId, amountCents: unitsToCents(amount), providerStartedAt: new Date() };
+    const [reservation] = movedHold
+      ? await tx.update(budgetReservations).set({ ...hold, state: "held", settledAt: null }).where(eq(budgetReservations.id, existing!.id)).returning()
+      : await tx.insert(budgetReservations).values({ companyId, runId, agentId: run.agentId, ...hold }).returning();
     await tx.update(heartbeatRuns).set({ costAccountingPending: true,
-      usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ accountingReceiptReady: false, ledgerScope: { ...(run.usageJson?.ledgerScope as object ?? {}), ...ledgerScope, projectId } })}::jsonb`,
+      usageJson: sql`(coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) - 'accountingProviderWorkStarted') || ${JSON.stringify({ accountingReceiptReady: false, ledgerScope: { ...(run.usageJson?.ledgerScope as object ?? {}), ...ledgerScope, projectId } })}::jsonb`,
     }).where(eq(heartbeatRuns.id, runId));
     await queueBudgetEvaluation(tx, { companyId, agentId: run.agentId, projectId });
     if (recoveryLeaseOwner && !await extendOwnNativeRecoveryClaimInTransaction(tx, { companyId, runId, leaseOwner: recoveryLeaseOwner }))

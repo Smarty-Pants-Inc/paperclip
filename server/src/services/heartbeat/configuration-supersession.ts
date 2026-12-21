@@ -84,7 +84,10 @@ export async function requeueConfigurationSupersession(db: Db, original: Run): P
       controllerBootId: null, controllerLeaseExpiresAt: null,
       contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - array['paperclipEnvironment','paperclipSecrets','paperclipSecretIdentity','skillVersions','skillSelectionSnapshot','shadowedSkills']`,
       resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'heldNativeConfigurationEnd') || ${JSON.stringify({ configurationSupersession: { ...receipt, state: "ready" } })}::jsonb`,
-      usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) - 'budgetDispatch'`,
+      // No provider work started. If a run with a hold ends before it is prepared again, accounting releases that hold
+      // uncharged (reserveRunBudget clears this mark when the next preparation takes or reuses a hold).
+      usageJson: sql`(coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) - 'budgetDispatch')
+        || ${JSON.stringify(run.costAccountingPending ? { accountingProviderWorkStarted: false } : {})}::jsonb`,
       updatedAt: new Date(),
     }).where(eq(heartbeatRuns.id, original.id));
     return true;

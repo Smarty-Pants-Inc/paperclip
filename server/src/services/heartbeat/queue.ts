@@ -255,6 +255,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
+import { readTaskProject, runBudgetProjectId } from "../run-budget-project.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type QueuedRunCandidate = Pick<HeartbeatRun, "id" | "companyId" | "agentId" | "status" | "invocationSource" | "createdAt"
@@ -1350,12 +1351,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (!run.startedAt && !await canStartNewExternalBotWork(agent)) return null;
 
     const context = parseObject(run.contextSnapshot);
+    // The project the run would start in: its task's project now, not the one it was queued with.
+    const budgetProjectId = runBudgetProjectId(run, await readTaskProject(db, run.companyId, readNonEmptyString(context.issueId)) ?? null);
     const budgetBlock = await budgets.getInvocationBlock(
       run.companyId,
       run.agentId,
       {
         issueId: readNonEmptyString(context.issueId),
-        projectId: readNonEmptyString(context.projectId),
+        projectId: budgetProjectId,
         ...(parseObject(run.resultJson?.configurationSupersession).state === "ready" ? { runId: run.id } : {}),
       },
     );
@@ -1396,7 +1399,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         // No open incident: a resume may have just closed it and raised the
         // budget. Read the block again; resumed work stays queued.
         const current = await budgets.getInvocationBlock(run.companyId, run.agentId, {
-          issueId: readNonEmptyString(context.issueId), projectId: readNonEmptyString(context.projectId) });
+          issueId: readNonEmptyString(context.issueId), projectId: budgetProjectId });
         if (!current) return null;
         if (!run.startedAt && !(await isBoardOwnedBudgetBlock(db, run.companyId, current))) return null;
         await cancelRunInternal(run.id, current.reason);
@@ -3476,6 +3479,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Mentions only annotate comments. Ignore legacy callers before creating
     // a run or deferred request; assignment and review have their own wakes.
     if (reason === "issue_comment_mentioned" || enrichedContextSnapshot.wakeReason === "issue_comment_mentioned") return null;
+    // The woken task, whose own project the budget check below reads.
+    let wokenTask: { projectId: string | null } | null = null;
+    const preflightIssueId = issueId;
     if (issueId) {
       const preflight = await wakeQueue.preflightIssueWake({
         companyId: agent.companyId,
@@ -3491,6 +3497,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       });
       if (preflight.kind === "skipped") return null;
       if (preflight.onboardingCompletion) enrichedContextSnapshot.onboardingCompletion = true;
+      wokenTask = preflight.task ?? null;
     }
     if (agent.adapterType === "paperclip_runner") {
       const oldConfig = parseObject(agent.adapterConfig);
@@ -3917,6 +3924,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     );
 
     let projectId = readNonEmptyString(enrichedContextSnapshot.projectId);
+    // A resumed session can name another task than the one the preflight read.
+    if (projectId && issueId && issueId !== preflightIssueId) wokenTask = await readTaskProject(db, agent.companyId, issueId) ?? null;
     if (!projectId && issueId) {
       // Look up by either UUID or identifier (e.g. "ENV-13"), but always scope
       // by companyId so a row from another tenant can never be returned even
@@ -3956,6 +3965,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           return null;
         }
         projectId = resolvedIssue.projectId ?? null;
+        wokenTask = resolvedIssue;
         // Canonicalize context to the UUID so downstream lookups always use UUID
         if (resolvedIssue.id !== issueId) {
           issueId = resolvedIssue.id;
@@ -4022,7 +4032,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       agentId,
       {
         issueId,
-        projectId,
+        // The woken task's own project, whatever project the caller named.
+        projectId: wokenTask ? wokenTask.projectId : projectId,
       },
     );
     if (budgetBlock) {
