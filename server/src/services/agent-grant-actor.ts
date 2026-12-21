@@ -1,6 +1,6 @@
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { companyMemberships, principalPermissionGrants } from "@paperclipai/db";
+import { agents, companyMemberships, principalPermissionGrants } from "@paperclipai/db";
 import type { PermissionKey } from "@paperclipai/shared";
 import { APPROVALS_DECIDE_PERMISSION, isPersonsCurrentMainAgent } from "./approvals-decide-grant.js";
 // Fork: an approvals:decide grant counts only while the agent is the grantor's current main agent.
@@ -17,8 +17,16 @@ export async function agentPermissionGrantActor(
   db: Db,
   agent: { companyId: string; agentId: string; runId?: string },
   permissionKey: PermissionKey,
+  options: { lockGrant?: boolean } = {},
 ) {
-  const [grantor] = await db.select({ userId: companyMemberships.principalId, membershipRole: companyMemberships.membershipRole })
+  // Fork: a delegated decision that must hold the grant still takes the revocation route's
+  // lock order: FOR KEY SHARE on the agent row first, then FOR SHARE on the grant row.
+  // A concurrent PATCH permission-grants write must wait on the grant row until the decision commits.
+  if (options.lockGrant) {
+    await db.select({ id: agents.id }).from(agents)
+      .where(eq(agents.id, agent.agentId)).for("key share");
+  }
+  const grantQuery = db.select({ userId: companyMemberships.principalId, membershipRole: companyMemberships.membershipRole })
     .from(principalPermissionGrants)
     .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, principalPermissionGrants.companyId),
       eq(companyMemberships.principalType, "user"),
@@ -29,8 +37,10 @@ export async function agentPermissionGrantActor(
       eq(principalPermissionGrants.principalType, "agent"),
       eq(principalPermissionGrants.principalId, agent.agentId),
       eq(principalPermissionGrants.permissionKey, permissionKey),
-      sql`coalesce(${principalPermissionGrants.scope}, '{}'::jsonb) = '{}'::jsonb`))
-    .limit(1);
+      sql`coalesce(${principalPermissionGrants.scope}, '{}'::jsonb) = '{}'::jsonb`));
+  const [grantor] = await (options.lockGrant
+    ? grantQuery.for("share", { of: principalPermissionGrants }).limit(1)
+    : grantQuery.limit(1));
   if (!grantor) return null;
   // Fork: approvals:decide is a person's own delegation to their current main agent; a worker or
   // former main agent holding a stale grant no longer acts for that person.

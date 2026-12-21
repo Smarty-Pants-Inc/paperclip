@@ -374,8 +374,10 @@ export function approvalRoutes(
     decider: AgentApprovalDecider,
     req: Request,
     originalActor: Express.Request["actor"],
+    options: { lockGrant?: boolean } = {},
   ) {
-    const grantor = await agentPermissionGrantActor(database, decider, "approvals:decide");
+    // Fork: inside the decision transaction the grant read locks its row FOR SHARE after locking the agent row FOR KEY SHARE.
+    const grantor = await agentPermissionGrantActor(database, decider, "approvals:decide", options);
     if (!grantor || grantor.userId !== req.actor.userId)
       throw forbidden("The approvals:decide grant is no longer valid");
     if (!(await canActorReadApproval(database, originalActor, approval.id)) ||
@@ -392,6 +394,13 @@ export function approvalRoutes(
         "An agent cannot decide a budget override as its person. The budget owner must decide this budget override directly until the override route settles the budget incident.",
       );
     }
+    // Fork: a hire that sets or raises a monthly budget is a person's spending decision, not the agent's.
+    const monthlyBudget = approval.type === "hire_agent" ? approval.payload?.budgetMonthlyCents : undefined;
+    if (typeof monthlyBudget === "number" && monthlyBudget > 0) {
+      throw forbidden(
+        "An agent cannot decide a hire that sets or raises a monthly budget. Ask the person who requested this hire to decide it directly.",
+      );
+    }
   }
 
   function delegatedDecisionHooks(input: {
@@ -404,7 +413,7 @@ export function approvalRoutes(
   }): ApprovalResolutionHooks {
     return {
       beforeWrite: async (tx, current) => {
-        await assertDelegatedApprovalDecisionAllowed(tx, current, input.decider, input.req, input.originalActor);
+        await assertDelegatedApprovalDecisionAllowed(tx, current, input.decider, input.req, input.originalActor, { lockGrant: true });
       },
       afterWrite: async (tx, decided) => {
         const linkedIssues = input.action === "approval.approved"
@@ -578,11 +587,12 @@ export function approvalRoutes(
     const id = req.params.id as string;
     if (delegation) {
       const rawApproval = await svc.getById(id);
-      if (!rawApproval) {
+      if (!rawApproval || !hasCompanyAccess(req, rawApproval.companyId)) {
         res.status(404).json({ error: "Approval not found" });
         return;
       }
       // Fork: the original agent's responsible-user write restrictions and status-only guard apply before swapping to the grantor.
+      // Fork: missing and cross-company approvals share the 404 above; this second step keeps the write-path membership checks.
       assertCompanyAccess(req, rawApproval.companyId);
       if (!(await assertApprovalMutationAllowedByRunContext(req, res, rawApproval.companyId))) return;
       req.actor = delegation.grantor;
@@ -733,11 +743,12 @@ export function approvalRoutes(
     const id = req.params.id as string;
     if (delegation) {
       const rawApproval = await svc.getById(id);
-      if (!rawApproval) {
+      if (!rawApproval || !hasCompanyAccess(req, rawApproval.companyId)) {
         res.status(404).json({ error: "Approval not found" });
         return;
       }
       // Fork: the original agent's responsible-user write restrictions and status-only guard apply before swapping to the grantor.
+      // Fork: missing and cross-company approvals share the 404 above; this second step keeps the write-path membership checks.
       assertCompanyAccess(req, rawApproval.companyId);
       if (!(await assertApprovalMutationAllowedByRunContext(req, res, rawApproval.companyId))) return;
       req.actor = delegation.grantor;
