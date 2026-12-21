@@ -409,9 +409,10 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
 
   it.each(["run", "agent"])("honors the %s trust boundary for detached reports and overflow IDs", async source => {
     const f = await seedCompany("Restricted reader");
-    const parent = await addParentWithQueuedRecovery(f, { identifier: "TR-1", issueNumber: 1, title: "Parent" });
+    const prefix = source === "run" ? "RTR" : "ATR";
+    const parent = await addParentWithQueuedRecovery(f, { identifier: `${prefix}-1`, issueNumber: 1, title: "Parent" });
     const ids = await Promise.all(Array.from({ length: 22 }, (_, i) => createChild(f, parent.parentId, {
-      identifier: `TR-${i + 2}`, issueNumber: i + 2, title: `Child ${i + 1}`, report: `Report ${i + 1}.`,
+      identifier: `${prefix}-${i + 2}`, issueNumber: i + 2, title: `Child ${i + 1}`, report: `Report ${i + 1}.`,
     })));
     await ctx.db.update(issues).set({ status: "done" }).where(and(eq(issues.companyId, f.companyId),
       eq(issues.parentId, parent.parentId), inArray(issues.id, ids.slice(0, 21))));
