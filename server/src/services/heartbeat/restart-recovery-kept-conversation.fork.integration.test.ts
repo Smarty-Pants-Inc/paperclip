@@ -1,14 +1,27 @@
 // Fork: recovery chooses a conversation independently of the execution workspace.
 // PostgreSQL, queue, Runner, session publication and PRP are real; only the model is local.
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import express from "express";
+import request from "supertest";
+import { actorMiddleware } from "../../middleware/auth.js";
+import { errorHandler } from "../../middleware/error-handler.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { agentRoutes } from "../../routes/agents.js";
+import { boardAuthService } from "../board-auth.js";
+import { currentControllerProcessStamp } from "../controller-process-identity.js";
+import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "./retries.js";
+import { SERVER_RESTART_RETRY_MAX_ATTEMPTS } from "../execution-recovery-attempt.js";
+import { waitForCondition } from "../../__tests__/helpers/native-restart.js";
+import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
+import { scopedRunnerdStateRoot } from "../native-runtime/native-session-executor.js";
+import { materializeNativeResumeRefusedContinuation } from "../native-runtime/native-provider-capacity-retry.js";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
 import {
   activityLog, agentTaskSessions, agentWakeupRequests, agents, authUsers, companies,
   companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
-  issueRecoveryActions, issues, nativeRunFinalizations,
+  issueRecoveryActions, issues, nativeRunFinalizations, runIdentityContexts,
 } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
@@ -30,6 +43,9 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
   let db: ReturnType<typeof createDb>;
   let companyId: string, agentId: string, owner: string, commenter: string, grantId: string, calls: string;
   let heartbeat: ReturnType<typeof heartbeatService>;
+  let missingState: boolean;
+  let pi: boolean;
+  const priorStates = new Map<string, { root: string; pid: number; processGroupId: number | null; startedAt: string }>();
   const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
 
   beforeEach(async () => {
@@ -41,6 +57,8 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     companyId = randomUUID(); agentId = randomUUID(); owner = randomUUID(); commenter = randomUUID();
     const root = join(runtimeRoot, agentId), proxy = join(root, "local-provider"), reply = join(root, "result.json");
     calls = join(root, "opens");
+    missingState = false;
+    pi = false;
     await mkdir(root);
     await db.insert(authUsers).values([
       { id: owner, name: "Owner", email: `${randomUUID()}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() },
@@ -60,15 +78,38 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
       runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 }, aiConnection: { provider: "openai", method: "api_key", mode: "shared", ...grant } } });
     // Keep the test peer's generated IDs clear of the registered mask for the managed provider home.
     await writeFile(proxy, `#!${process.execPath}
-const thread = process.argv[2];
+const pi = __filename.includes('pi-peer');
+const thread = pi ? __filename.split('pi-peer-').at(-1) : process.argv[2];
 const child = require('node:child_process').spawn(${JSON.stringify(fakeCodexAppServer)},
   ['--state-file', ${JSON.stringify(root)}+'/'+thread+'.json', '--terminal-result-file', ${JSON.stringify(reply)}, '--durable-turn-ids'],
   {stdio:['pipe','pipe','inherit']});
 const {createInterface} = require('node:readline');
-createInterface({input:child.stdout}).on('line', line => process.stdout.write(line.replaceAll('codex-thread-1', thread).replaceAll('provider-', 'prv1-')+'\\n'));
+const requests = new Map();
+createInterface({input:child.stdout}).on('line', line => {
+  const frame = JSON.parse(line.replaceAll('codex-thread-1', thread).replaceAll('provider-', 'prv1-'));
+  const request = requests.get(frame.id);
+  if (pi && request && frame.result) {
+    const {method, params} = request;
+    if (method === 'initialize') frame.result = { user: { sessionId: 'pi' }, serverInfo: { name: 'pi', version: 'fixture' } };
+    if (method === 'thread/start' || method === 'thread/resume') {
+      const id = frame.result.thread.id;
+      frame.result = { thread: { id, sessionId: id, cwd: params.cwd }, model: params.model };
+    }
+    if (method === 'turn/start') frame.result = { turn: { id: frame.result.turn.id, status: 'inProgress' } };
+  }
+  process.stdout.write(JSON.stringify(frame)+'\\n');
+});
 createInterface({input:process.stdin}).on('line', line => {
-  const {method} = JSON.parse(line);
+  const {method, id, params} = JSON.parse(line);
+  if (id !== undefined) requests.set(id, {method, params});
   if (method === 'thread/start' || method === 'thread/resume') require('node:fs').appendFileSync(${JSON.stringify(calls)}, method+':'+(JSON.parse(line).params.threadId ?? thread)+'\\n');
+  if (method === 'turn/start' && require('node:fs').existsSync(${JSON.stringify(calls)}+'.refuse')) {
+    const message = 'pi_history_checkpoint_missing: session has no sealed checkpoint';
+    const providerFailure = { schema: 'paperclip.provider-failure.v1', provider: 'pi_rpc', phase: 'turn', category: 'unknown',
+      retryability: 'unknown', message, providerCode: 'pi_history_checkpoint_missing' };
+    process.stdout.write(JSON.stringify({ id, error: { code: -32000, message, data: {providerFailure} } })+'\\n');
+    return;
+  }
   child.stdin.write(line.replaceAll(thread, 'codex-thread-1').replaceAll('prv1-', 'provider-')+'\\n');
 });
 process.stdin.on('end', () => child.stdin.end());
@@ -82,10 +123,15 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
           completionClaim: { contractRevision: revision, objectiveSatisfied: true,
             criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
           evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+        const piProxyPath = join(root, `pi-peer-thread-${execution.session.normalizedSessionId}`);
+        if (pi) await cp(proxy, piProxyPath);
         return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
           const normalizedSessionId = execution.session.normalizedSessionId!;
-          const bundle = createRunnerdCodexTransport({ runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: proxy, codexArgs: [`thread-${normalizedSessionId}`],
-            stateDirectory: join(root, normalizedSessionId), lifecyclePolicy: execution.session.lifecyclePolicy,
+          const bundle = createRunnerdCodexTransport({ runnerBinary: defaultCapabilityRunnerdBinary(),
+            ...(pi ? { provider: "pi_rpc" as const, piProxyPath, piRpcModel: "example/model", codexCommand: fakeCodexAppServer, codexArgs: [] }
+              : { codexCommand: proxy, codexArgs: [`thread-${normalizedSessionId}`] }),
+            onSpawn: async meta => { priorStates.set(runId, { ...meta, root: scopedRunnerdStateRoot(execution) }); },
+            stateDirectory: join(root, missingState ? 'empty-runner' : normalizedSessionId), lifecyclePolicy: execution.session.lifecyclePolicy,
             resumeProviderSession: recovery?.persistedSession, providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
             prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: execution.binding.executionWorkspaceId!, runId,
               normalizedSessionId, turnId: `turn-${runId}`, itemId: `item-${runId}` },
@@ -134,7 +180,8 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const issueId = randomUUID();
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
     // Keep the adapter's strategy fixed so that only the workspace category changes across Retry.
-    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "test-model", lifecycleMode: "per_turn",
+    await db.update(agents).set({ ...(pi ? { runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } } : {}),
+      adapterConfig: { ...(pi ? { provider: "pi_rpc", model: "example/model" } : { provider: "codex", model: "test-model" }), lifecycleMode: "per_turn",
       workspaceStrategy: { type: "project_primary" } } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     await db.insert(issues).values({ id: issueId, companyId, title: "Check the draft", status: "in_progress", assigneeAgentId: agentId,
       responsibleUserId: owner, createdByUserId: owner });
@@ -242,7 +289,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
 
   async function occupySlot() {
     const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
-    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } }).returning();
+    return async () => db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, busy!.id)));
   }
 
   async function deliver() {
@@ -419,7 +468,77 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(await opens()).toEqual([`thread/start:thread-${first.nativeSessionId}`, `thread/start:thread-${next.nativeSessionId}`]);
   }, 60_000);
 
-  realProcessIt.each(["explicit", "ordinary", "incompatible", "different workspace"] as const)("after a forced-fresh Retry, workspace selection: %s", async choice => {
+  async function postAs(userId: string, path: string, body: Record<string, unknown>) {
+    const { token } = await boardAuthService(db).createNamedBoardApiKey({ userId, companyId, name: "Conversation" });
+    const app = express();
+    app.use(express.json(), actorMiddleware(db, { deploymentMode: "authenticated" }));
+    app.use("/api", issueRoutes(db, {} as never), agentRoutes(db));
+    app.use(errorHandler);
+    const response = await request(app).post(`/api/${path}`).set("Authorization", `Bearer ${token}`).send(body);
+    expect(response.status, JSON.stringify(response.body?.error)).toBeLessThan(300);
+    return response.body.id as string;
+  }
+
+  realProcessIt("keeps a later HTTP instruction separate from the task owner's recovered input", async () => {
+    const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
+    await saveAndRecoverComment(f);
+    const release = await occupySlot();
+    await deliver();
+    await drain();
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier).toMatchObject({ status: "queued", responsibleUserId: owner });
+    const later = await postAs(commenter, `issues/${f.issueId}/comments`, { body: "A separate instruction for the worker." });
+    const receipt = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload}->>'commentId' = ${later}`)))[0];
+    await waitForCondition("later wake", async () => Boolean(await receipt()));
+    expect.soft(await receipt()).toMatchObject({ requestedByActorId: commenter, status: "deferred_issue_execution" });
+    await release();
+    await drain();
+    const recovered = (await runs(f.issueId)).find(r => r.id === carrier.id)!;
+    expect.soft(recovered).toMatchObject({ status: "succeeded", responsibleUserId: owner });
+    expect.soft(recovered.contextSnapshot?.wakeCommentIds).toEqual([f.commentId]);
+    expect.soft((await receipt())?.runId).not.toBe(carrier.id);
+    const identities = await db.select({ runId: runIdentityContexts.runId, messageId: runIdentityContexts.messageId,
+      user: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause }).from(runIdentityContexts)
+      .where(and(eq(runIdentityContexts.companyId, companyId), sql`${runIdentityContexts.messageId} in (${f.commentId}, ${later})`));
+    expect.soft(identities.filter(i => i.runId === carrier.id)).toEqual([
+      { runId: carrier.id, messageId: f.commentId, user: owner, cause: "restart_recovery" },
+    ]);
+    expect(identities.filter(i => i.messageId === later)).toEqual([
+      { runId: (await receipt())?.runId, messageId: later, user: commenter, cause: "instruction" },
+    ]);
+  }, 60_000);
+
+  realProcessIt("Resume of a reaped pre-dispatch Runner attempt refuses without resetting the saved conversation", async () => {
+    const { first, issueId } = await start();
+    const saved = await pointer(issueId);
+    const lost = randomUUID();
+    const started = new Date(Date.now() - 120_000);
+    await db.insert(heartbeatRuns).values({ id: lost, companyId, agentId, issueId, runtimeMode: "legacy", status: "running",
+      invocationSource: "assignment", triggerDetail: "system", responsibleUserId: owner, executionStage: "preparing",
+      controllerBootId: randomUUID(), controllerProcess: { ...currentControllerProcessStamp(), processStartedAt: started.toISOString() },
+      controllerLeaseExpiresAt: started, startedAt: started, createdAt: started,
+      runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } }, sessionIdBefore: saved.sessionDisplayId,
+      contextSnapshot: { issueId, taskId: issueId, executionRetryAccounting: { version: 1,
+        failureRetries: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS, maxTurnContinuations: 0,
+        serverRestarts: SERVER_RESTART_RETRY_MAX_ATTEMPTS, serverRestartWindowStartedAt: new Date().toISOString() } } });
+    await db.update(issues).set({ executionRunId: lost, status: "blocked" }).where(taskWhere(issueId));
+    await heartbeat.reapOrphanedRuns();
+    expect((await runs(issueId)).find(r => r.id === lost)).toMatchObject({ status: "failed", errorCode: "process_lost",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    const release = await occupySlot();
+    const selected = await postAs(owner, `agents/${agentId}/wakeup`, { source: "on_demand", triggerDetail: "manual",
+      reason: "resume_process_lost_run", payload: { issueId, taskId: issueId, resumeFromRunId: lost } });
+    await release();
+    await drain();
+    expect((await runs(issueId)).find(r => r.id === selected)?.contextSnapshot?.resumeFromRunId).toBe(lost);
+    expect.soft((await runs(issueId)).find(r => r.id === selected)).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+    expect.soft((await pointer(issueId))?.lastRunId).toBe(first.id);
+    expect(await opens()).toHaveLength(1);
+  }, 60_000);
+
+  realProcessIt.each(["explicit", "ordinary", "incompatible", "different workspace", "late refusal", "missing state", "retired owner"] as const)("after a forced-fresh Retry, workspace selection: %s", async choice => {
+    pi = choice === "late refusal";
     const { first, issueId } = await start();
     const [initial] = await db.select().from(issues).where(taskWhere(issueId));
     expect(initial!.executionWorkspaceId).toBeTruthy();
@@ -444,7 +563,32 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     });
     expect(restored!.executionWorkspaceId === initial!.executionWorkspaceId).toBe(choice !== "different workspace");
     const explicit = choice !== "ordinary";
+    if (choice === "late refusal") await writeFile(`${calls}.refuse`, "refuse");
+    if (choice === "retired owner") {
+      const state = priorStates.get(first.id)!;
+      await cp(join(fixture.current.runtimeRoot, agentId, first.nativeSessionId!, "control-plane"), join(state.root, "control-plane"), { recursive: true });
+      await db.update(heartbeatRuns).set({ processPid: state.pid, processGroupId: state.processGroupId, processStartedAt: new Date(state.startedAt) })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, first.id)));
+    }
+    missingState = choice === "missing state" || choice === "retired owner";
+    const before = await pointer(issueId);
     const next = await manual(issueId, explicit ? first.id : undefined);
+    if (choice === "late refusal" || missingState) {
+      expect.soft(next, next.error ?? "no refusal").toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+      expect.soft((await pointer(issueId))?.lastRunId).toBe(retry.id);
+      expect.soft((await pointer(issueId))?.sessionParamsJson).toEqual(before.sessionParamsJson);
+      if (choice === "missing state") {
+        // The status writer must not turn a rejected attach into a force-fresh successor either.
+        const successor = await db.transaction(tx => materializeNativeResumeRefusedContinuation({
+          tx: tx as unknown as typeof db, companyId, issueId, agentId, runId: next.id,
+        }, "session_state_incompatible"));
+        expect.soft(successor).toBeNull();
+      }
+      expect.soft((await runs(issueId)).map(r => r.id)).toEqual([first.id, retry.id, next.id]);
+      expect(await opens()).toEqual([`thread/start:thread-${first.nativeSessionId}`, `thread/start:thread-${retry.nativeSessionId}`,
+        ...(choice === "late refusal" ? [`thread/resume:thread-${first.nativeSessionId}`] : [])]);
+      return;
+    }
     if (choice === "incompatible" || choice === "different workspace") {
       const reason = choice === "incompatible" ? "configuration" : "checkpoint";
       expect(next).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
