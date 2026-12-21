@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   companies,
@@ -20,6 +25,7 @@ import {
 } from "../../__tests__/helpers/embedded-postgres.js";
 import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { UNCHANGED_BASELINE_SCHEMA } from "../remote-workspace-unchanged-baseline.js";
+import { getTelemetryClient, initTelemetry, resetTelemetryForTests } from "../../telemetry.js";
 import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -239,6 +245,52 @@ const support = await getEmbeddedPostgresTestSupport();
           successorRunId: f.newerRunId,
         },
       });
+    });
+
+    it("reports the superseded run's terminal failure once, after the retirement commits", async () => {
+      // A real telemetry client sends its batches to a local collector; nothing is stubbed.
+      const received: string[] = [];
+      const collector: Server = createServer((request, response) => {
+        let body = "";
+        request.on("data", (chunk) => { body += chunk; });
+        request.on("end", () => {
+          received.push(body);
+          response.writeHead(200, { "Content-Type": "application/json" });
+          response.end("{}");
+        });
+      });
+      await new Promise<void>((resolve) => collector.listen(0, "127.0.0.1", resolve));
+      const home = await mkdtemp(join(tmpdir(), "superseded-retry-telemetry-"));
+      const ciKeys = ["CI", "CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "GITHUB_ACTIONS", "GITLAB_CI",
+        "PAPERCLIP_TELEMETRY_DISABLED", "DO_NOT_TRACK"];
+      vi.stubEnv("PAPERCLIP_TELEMETRY_ENDPOINT", `http://127.0.0.1:${(collector.address() as AddressInfo).port}/`);
+      vi.stubEnv("PAPERCLIP_HOME", home);
+      for (const key of ciKeys) vi.stubEnv(key, "");
+      resetTelemetryForTests();
+      try {
+        expect(initTelemetry({ enabled: true })).not.toBeNull();
+        const f = await seedSupersededFailedRemoteRun();
+
+        await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] });
+
+        const taskRunEvents = () => received
+          .flatMap((body) => (JSON.parse(body) as { events?: Array<{ name: string }> }).events ?? [])
+          .filter((event) => event.name === "agent.task_run");
+        await vi.waitFor(async () => {
+          await getTelemetryClient()?.flush();
+          expect(taskRunEvents()).toHaveLength(1);
+        }, { timeout: 10_000, interval: 100 });
+
+        // A second scan of the same run reports nothing more.
+        await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] });
+        await getTelemetryClient()?.flush();
+        expect(taskRunEvents()).toHaveLength(1);
+      } finally {
+        resetTelemetryForTests();
+        vi.unstubAllEnvs();
+        await new Promise<void>((resolve) => collector.close(() => resolve()));
+        await rm(home, { recursive: true, force: true });
+      }
     });
   },
 );
