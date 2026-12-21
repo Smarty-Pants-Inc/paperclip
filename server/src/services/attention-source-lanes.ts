@@ -910,7 +910,8 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         .map((row) => row.issueId)
         .filter((id) => !alreadyLoaded(id));
       const allNeededIssueIds = [...neededExecutionIssueIds, ...neededInteractionIssueIds];
-      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0;
+      // Recovery cards on chat tasks need their conversation issue row too.
+      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0 || pre.recoveryRows.length > 0;
 
       // Project/workspace context is loaded only for the final visible page in
       // `attention.ts`; keep this lookup lean (`includeContext = false`) for

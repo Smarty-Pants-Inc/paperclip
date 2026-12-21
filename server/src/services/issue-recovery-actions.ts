@@ -333,6 +333,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
   function buildInsertValues(
     input: UpsertIssueRecoveryActionInput,
     ownerType: IssueRecoveryActionOwnerType,
+    ownerUserId: string | null,
     now: Date,
   ) {
     return {
@@ -343,7 +344,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
       status: "active" as const,
       ownerType,
       ownerAgentId: input.ownerAgentId ?? null,
-      ownerUserId: input.ownerUserId ?? null,
+      ownerUserId,
       previousOwnerAgentId: input.previousOwnerAgentId ?? null,
       returnOwnerAgentId: input.returnOwnerAgentId ?? null,
       cause: input.cause,
@@ -370,6 +371,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     input: UpsertIssueRecoveryActionInput,
     priorActionId: string,
     ownerType: IssueRecoveryActionOwnerType,
+    ownerUserId: string | null,
     now: Date,
     retryCount: number,
   ): Promise<IssueRecoveryAction> {
@@ -402,7 +404,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         if (!superseded) return null;
         const [row] = await tx
           .insert(issueRecoveryActions)
-          .values(buildInsertValues(input, ownerType, now))
+          .values(buildInsertValues(input, ownerType, ownerUserId, now))
           .returning();
         if (row) await logRecoveryAssignment(tx, row);
         return row ?? null;
@@ -422,9 +424,13 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     const existing = await getActiveForIssue(input.companyId, input.sourceIssueId);
     const now = new Date();
     if (existing && input.createOnly) return existing;
+    const [source] = await db.select({
+      status: issues.status,
+      conversationAgentId: issues.conversationAgentId,
+      conversationUserId: issues.conversationUserId,
+    }).from(issues)
+      .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.sourceIssueId))).limit(1);
     if (!existing) {
-      const [source] = await db.select({ status: issues.status }).from(issues)
-        .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.sourceIssueId))).limit(1);
       if (source && (source.status === "done" || source.status === "cancelled")) {
         const [settled] = await db.select().from(issueRecoveryActions).where(and(
           eq(issueRecoveryActions.companyId, input.companyId),
@@ -437,7 +443,15 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         if (settled) return toReadModel(settled);
       }
     }
-    const ownerType = input.ownerType ?? (input.ownerAgentId ? "agent" : "board");
+    // A chat task's person is its only human owner: a hold that would go to the
+    // board belongs to the chat's person (or stays with the system if requested).
+    const chatOwnerUserId = source?.conversationAgentId != null && source.conversationUserId
+      ? source.conversationUserId : null;
+    const requestedOwnerType = input.ownerType ?? (input.ownerAgentId ? "agent" : "board");
+    const ownerType = requestedOwnerType === "board" && chatOwnerUserId ? "user" : requestedOwnerType;
+    const ownerUserId = ownerType === "user"
+      ? (requestedOwnerType === "board" && chatOwnerUserId ? chatOwnerUserId : input.ownerUserId ?? null)
+      : null;
     if (existing) {
       // A distinct failure identity must not overwrite the active action of a
       // prior identity. Resolve the prior action and insert a new one, so the
@@ -446,7 +460,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         input.supersedeOnIdentityChange &&
         (existing.cause !== input.cause || existing.fingerprint !== input.fingerprint)
       ) {
-        return supersedePriorAndInsert(input, existing.id, ownerType, now, retryCount);
+        return supersedePriorAndInsert(input, existing.id, ownerType, ownerUserId, now, retryCount);
       }
       // `maxAttempts` is an execution budget, not display metadata. Once the
       // same recovery identity consumes it, retain one inspectable board-owned
@@ -503,9 +517,12 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
             .update(issueRecoveryActions)
             .set({
               status: "escalated",
-              ownerType: existing.ownerType === "system" || input.ownerType === "system" ? "system" : "board",
+              ownerType: existing.ownerType === "system" || input.ownerType === "system"
+                ? "system"
+                : chatOwnerUserId ? "user" : "board",
               ownerAgentId: null,
-              ownerUserId: null,
+              ownerUserId: chatOwnerUserId && existing.ownerType !== "system" && input.ownerType !== "system"
+                ? chatOwnerUserId : null,
               previousOwnerAgentId:
                 existing.ownerAgentId ?? existing.previousOwnerAgentId,
               returnOwnerAgentId:
@@ -572,13 +589,15 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
               : input.recoveryIssueId ?? null,
             kind: input.preserveExistingOwner ? existing.kind : input.kind,
             status: input.preserveExistingOwner ? existing.status : "active",
-            ownerType: input.preserveExistingOwner ? existing.ownerType : ownerType,
+            ownerType: input.preserveExistingOwner
+              ? (existing.ownerType === "board" && chatOwnerUserId ? "user" : existing.ownerType)
+              : ownerType,
             ownerAgentId: input.preserveExistingOwner
               ? existing.ownerAgentId
               : input.ownerAgentId ?? null,
             ownerUserId: input.preserveExistingOwner
-              ? existing.ownerUserId
-              : input.ownerUserId ?? null,
+              ? (existing.ownerType === "board" && chatOwnerUserId ? chatOwnerUserId : existing.ownerUserId)
+              : ownerUserId,
             previousOwnerAgentId: input.preserveExistingOwner
               ? existing.previousOwnerAgentId
               : input.previousOwnerAgentId ?? existing.previousOwnerAgentId,
@@ -641,7 +660,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: input.companyId, issueId: input.sourceIssueId });
         const rows = await tx
           .insert(issueRecoveryActions)
-          .values(buildInsertValues(input, ownerType, now))
+          .values(buildInsertValues(input, ownerType, ownerUserId, now))
           .returning();
         if (rows[0]) await logRecoveryAssignment(tx, rows[0]);
         return rows;

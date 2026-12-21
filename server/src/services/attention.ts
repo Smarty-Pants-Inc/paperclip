@@ -1661,6 +1661,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       };
       const getInteractionIssue = (issueId: string): IssueSummaryRow | IssueSubjectRow | null =>
         fetchedIssues.get(issueId) ?? reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+      // Recovery holds own a person even on a chat task, so they may read the chat row.
+      const getRecoveryIssue = (issueId: string | null | undefined): IssueSummaryRow | IssueSubjectRow | null => {
+        if (!issueId) return null;
+        return fetchedIssues.get(issueId) ?? reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+      };
 
       if (includeApprovals) {
         for (const approval of pendingApprovals) {
@@ -1837,8 +1842,13 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
         for (const recovery of recoveryRows) {
           const shownNextAction = withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
-          const sourceIssue = getExecutionIssue(recovery.sourceIssueId);
+          const sourceIssue = getRecoveryIssue(recovery.sourceIssueId);
           if (!sourceIssue) continue;
+          // A chat task has one person audience: a board-owned hold on it is handed
+          // to the chat's person rather than to the Company view.
+          const chatOwnerUserId = sourceIssue.conversationAgentId != null ? sourceIssue.conversationUserId ?? null : null;
+          const effectiveOwnerType = chatOwnerUserId && recovery.ownerType === "board" ? "user" : recovery.ownerType;
+          const effectiveOwnerUserId = effectiveOwnerType === "user" ? recovery.ownerUserId ?? chatOwnerUserId : null;
           const isProviderLimit = recovery.cause === "native_provider_usage_limit";
           if (isProviderLimit && ["done", "cancelled"].includes(sourceIssue.status)) continue;
           const run = isProviderLimit ? holdRuns.get(String(recovery.evidence?.runId)) : undefined;
@@ -1850,7 +1860,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             providerLimit.state = queuedRetry.state;
             providerLimit.retryAt = queuedRetry.retryAt;
           }
-          const recoveryIssue = recovery.recoveryIssueId ? getExecutionIssue(recovery.recoveryIssueId) : null;
+          const recoveryIssue = recovery.recoveryIssueId ? getRecoveryIssue(recovery.recoveryIssueId) : null;
           const dedupKey = `recovery:${recovery.kind}:${recovery.sourceIssueId}:${recovery.cause}:${recovery.fingerprint}`;
           if (!summaryOnly) {
             contextIssueIdByDedupKey.set(dedupKey, recovery.sourceIssueId);
@@ -1871,8 +1881,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               metadata: {
                 kind: recovery.kind,
                 cause: recovery.cause,
-                ownerType: recovery.ownerType,
-                ownerUserId: recovery.ownerUserId,
+                ownerType: effectiveOwnerType,
+                ownerUserId: effectiveOwnerUserId,
                 sourceIssueId: recovery.sourceIssueId,
                 recoveryIssueId: recovery.recoveryIssueId,
               },
@@ -1899,8 +1909,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             detail: genericDetail(shownNextAction, []),
           }), {
             issueId: recovery.sourceIssueId,
-            ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
-            companyScoped: recovery.ownerType === "board" && !providerLimit,
+            ownerUserId: effectiveOwnerUserId,
+            companyScoped: effectiveOwnerType === "board" && !providerLimit,
           }, {
             // Escalation and a new next action are important; retry attempts
             // that only move `updatedAt` are not.
