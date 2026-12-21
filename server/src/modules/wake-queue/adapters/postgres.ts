@@ -1417,11 +1417,14 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
           sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`,
         ),
-        // Ours (fork): this run's own system-owned save of its files, not yet continued, is not this incident.
-        // A run that failed before provider work can record that save before this release, so whichever lands
-        // first, the run still gets its continuation (and the save is folded into it, as when the release lands first).
+        // Ours (fork): this run's own save of its files, not yet continued, is not this incident.
+        // A save can land while the run is still running, before `systemRecovery` is attached, so the
+        // run still gets its continuation whichever lands first (and the save is folded into it, as
+        // when the release lands first). Files proved not put back, or a save already continued,
+        // remain this run's incident.
         sql`not (${issueRecoveryActions.fingerprint} = ${`native-workspace:${run.id}`}
-          and ${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.evidence} ? 'systemRecovery'
+          and ${issueRecoveryActions.status} = 'resolved'
+          and coalesce(${issueRecoveryActions.evidence}->>'filesNotPutBack', 'false') <> 'true'
           and ${issueRecoveryActions.evidence}->'freshContinuation' is null
           and ${issueRecoveryActions.evidence}->'coalescedIntoRecoveryActionId' is null)`,
       ),
