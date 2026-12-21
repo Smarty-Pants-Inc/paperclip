@@ -22,7 +22,7 @@
  *
  * A wake that did not reach the agent is retried, boundedly. A refusal
  * (wake-on-demand off, agent paused) is retried when that gate changes or
- * after ten minutes. A stall whose
+ * after ten minutes; a broken reporting chain waits for its backoff. A stall whose
  * runs failed (the keyed wake's run or a resource-wait retry carrying it) is
  * retried with a doubling wait and given up after MAX_FAILED_STALL_DELIVERIES
  * failed runs; the stall stays listed on the waiter's page. A waiter whose last
@@ -39,6 +39,7 @@ import { logActivity } from "../activity-log.js";
 import { REFUSED_ASSIGNMENT_POLICY, isAssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
+import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { authorizationService } from "../authorization.js";
 import { preparedStatements } from "../prepared-statements.js";
 import { awaitingWorkspaceAdoption } from "../workspace-recovery-source.js";
@@ -449,6 +450,16 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     }
     return agentAcceptsWakes.get(agentId)!;
   };
+  // A targeted gate release names one agent, even when the scan spans pages.
+  let gateInvokable: boolean | undefined;
+  const gateAgentCanWake = async (agentId: string) => {
+    if (gateInvokable === undefined) {
+      const [agent] = await db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, opts.companyId!)));
+      gateInvokable = !!agent && parseHeartbeatPolicy(agent).wakeOnDemand && (await evaluateAgentInvokabilityFromDb(db, agent)).invokable;
+      agentAcceptsWakes.set(agentId, gateInvokable);
+    }
+    return gateInvokable;
+  };
 
   for (const stall of stalled) {
     result.stalls += 1;
@@ -476,7 +487,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         // retried after a doubling wait, and not after MAX_FAILED_STALL_DELIVERIES.
         const [prior] = await db.select({
           delivered: sql<boolean>`coalesce(bool_or(${inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES)}), false)`,
-          lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})`,
+          lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})::text`,
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
@@ -503,7 +514,9 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           const dueAt = lastAttemptAt + REFUSED_WAKE_RETRY_MS * 2 ** Math.max(0, failedRuns - 1);
           // Absence of a failed run does not prove refusal: a timeout or a
           // person's Stop also leaves no failed run. Only a matching skipped
-          // agent request that never started can use an early agent release.
+          // agent request that never started can use an early agent release,
+          // and only when the agent can take wakes now: a broken reporting
+          // chain keeps its backoff instead of skipping again on every release.
           let refused = false;
           if (dueAt > Date.now() && !failedRuns && target && "agentId" in target.gate) {
             const [last] = await db.select({ status: agentWakeupRequests.status, reason: agentWakeupRequests.reason,
@@ -512,7 +525,8 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
               sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
             )).orderBy(desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)).limit(1);
             refused = last?.agentId === target.gate.agentId && last.status === "skipped" && last.runId === null &&
-              (last.reason === "agent.not_invokable" || last.reason === "heartbeat.wakeOnDemand.disabled");
+              (last.reason === "agent.not_invokable" || last.reason === "heartbeat.wakeOnDemand.disabled") &&
+              await gateAgentCanWake(target.gate.agentId);
           }
           if (dueAt > Date.now() && !refused) {
             result.alreadyWoken += 1;
@@ -573,6 +587,21 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           });
           result.woken += 1;
         } catch {
+          // A save of the skipped request is a known refusal, not a failed
+          // enqueue. Compare database timestamps, not the worker's clock.
+          const [savedSkip] = await db.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests)
+            .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
+              eq(agentWakeupRequests.agentId, waiter.assigneeAgentId!), eq(agentWakeupRequests.status, "skipped"),
+              eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
+              isNull(agentWakeupRequests.runId), prior?.lastRequestedAt
+                ? sql`${agentWakeupRequests.requestedAt} > ${prior.lastRequestedAt}::timestamptz` : undefined))
+            .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);
+          if (savedSkip) {
+            result.deferred += 1;
+            retryAt(savedSkip.requestedAt.getTime() + REFUSED_WAKE_RETRY_MS);
+            continue;
+          }
           // The next sweep retries: no wake row with this key exists yet.
           result.failed += 1;
         }
