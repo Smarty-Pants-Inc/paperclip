@@ -101,6 +101,7 @@ import { syncRoutineRunStatusForIssue } from "../routine-run-status.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
 import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../issue-dependency-wakeups.js";
+import { buildLowTrustSourceTrust, resolveActorSourceTrustForIssue } from "../source-trust.js";
 import {
   persistActivity,
   publishActivity,
@@ -2805,10 +2806,37 @@ export async function commitNativeStatusDecision(input: {
             ? redactNativeResultText(summary.trim())
             : null;
         });
+      const completedResultSourceTrust = originRun?.agentId
+        ? await resolveActorSourceTrustForIssue({
+            db: tx as unknown as Db,
+            issue: {
+              id: issue.id,
+              companyId: issue.companyId,
+              projectId: issue.projectId,
+              executionPolicy: issue.executionPolicy,
+            },
+            actor: {
+              actorType: "agent",
+              actorId: originRun.agentId,
+              agentId: originRun.agentId,
+              runId: input.runId,
+            },
+          }).catch((error) => {
+            if (error instanceof HttpError && error.status === 403) {
+              return buildLowTrustSourceTrust({
+                issueId: issue.id,
+                runId: input.runId,
+                agentId: originRun.agentId,
+              });
+            }
+            throw error;
+          })
+        : null;
       const parent = issue.parentId
         ? await issueSvc.getWakeableParentAfterChildCompletion(issue.parentId, {
             issueId: input.issueId,
             summary: completedResultSummary,
+            sourceTrust: completedResultSourceTrust,
           })
         : null;
       const parentIsDependent = parent

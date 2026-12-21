@@ -2,7 +2,7 @@ import { recordMcpAttachmentCleanup, type McpAttachmentCleanup } from "./public-
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
+import type { IssueDisplayStatus, IssueInboxArchiveFilter, SourceTrustMetadata } from "@paperclipai/shared";
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
@@ -67,7 +67,7 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
-import { resolveActorSourceTrustForIssue } from "./source-trust.js";
+import { isLowTrustQuarantined, isPositivelyLowTrustReaderForIssue, LOW_TRUST_QUARANTINED_BODY, resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
@@ -10054,7 +10054,11 @@ export function issueService(db: Db) {
 
     getWakeableParentAfterChildCompletion: async (
       parentIssueId: string,
-      completedChildResult?: { issueId: string; summary: string | null } | null,
+      completedChildResult?: {
+        issueId: string;
+        summary: string | null;
+        sourceTrust?: SourceTrustMetadata | null;
+      } | null,
     ) => {
       const parent = await db
         .select({
@@ -10064,6 +10068,8 @@ export function issueService(db: Db) {
           assigneeAgentId: issues.assigneeAgentId,
           status: issues.status,
           companyId: issues.companyId,
+          projectId: issues.projectId,
+          executionPolicy: issues.executionPolicy,
         })
         .from(issues)
         .where(eq(issues.id, parentIssueId))
@@ -10111,6 +10117,7 @@ export function issueService(db: Db) {
               .select({
                 issueId: issueComments.issueId,
                 body: issueComments.body,
+                sourceTrust: issueComments.sourceTrust,
                 createdAt: issueComments.createdAt,
               })
               .from(issueComments)
@@ -10123,23 +10130,64 @@ export function issueService(db: Db) {
               )
               .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           : [];
-      const latestCommentByIssueId = new Map<string, string>();
+      const latestCommentByIssueId = new Map<
+        string,
+        { body: string; sourceTrust: SourceTrustMetadata | null }
+      >();
       for (const comment of commentRows) {
         if (!latestCommentByIssueId.has(comment.issueId)) {
-          latestCommentByIssueId.set(comment.issueId, comment.body);
+          latestCommentByIssueId.set(comment.issueId, {
+            body: comment.body,
+            sourceTrust: comment.sourceTrust,
+          });
         }
       }
+      // An agent parent reads raw quarantined output only when positively
+      // established as a low-trust reader of the boundary.
+      const parentReadsQuarantinedRaw = await isPositivelyLowTrustReaderForIssue({
+        db,
+        issue: {
+          id: parent.id,
+          companyId: parent.companyId,
+          projectId: parent.projectId,
+          executionPolicy: parent.executionPolicy,
+        },
+        actor: {
+          actorType: "agent",
+          actorId: parent.assigneeAgentId,
+          agentId: parent.assigneeAgentId,
+          runId: null,
+        },
+      }).catch((error) => {
+        if (error instanceof HttpError && error.status === 403) return false;
+        throw error;
+      });
       const childIssueSummaries: ChildIssueCompletionSummary[] = children
         .slice(0, MAX_CHILD_COMPLETION_SUMMARIES)
-        .map((child) => ({
-          ...child,
-          summary: truncateInlineSummary(
-            child.id === completedChildResult?.issueId
-              ? (completedChildResult.summary ??
-                  latestCommentByIssueId.get(child.id))
-              : latestCommentByIssueId.get(child.id),
-          ),
-        }));
+        .map((child) => {
+          const latestComment = latestCommentByIssueId.get(child.id) ?? null;
+          const isCompletedChild = child.id === completedChildResult?.issueId;
+          const hasCompletedSummary =
+            isCompletedChild &&
+            completedChildResult?.summary !== null &&
+            completedChildResult?.summary !== undefined;
+          const rawSummary = isCompletedChild
+            ? (completedChildResult?.summary ?? latestComment?.body ?? null)
+            : (latestComment?.body ?? null);
+          const sourceTrust = hasCompletedSummary
+            ? (completedChildResult?.sourceTrust ?? null)
+            : (latestComment?.sourceTrust ?? null);
+          const summary =
+            rawSummary !== null &&
+            !parentReadsQuarantinedRaw &&
+            isLowTrustQuarantined(sourceTrust)
+              ? LOW_TRUST_QUARANTINED_BODY
+              : rawSummary;
+          return {
+            ...child,
+            summary: truncateInlineSummary(summary),
+          };
+        });
 
       return {
         onboardingCompletion: parent.originKind === "onboarding_first_task",
