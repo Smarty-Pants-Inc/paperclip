@@ -20868,6 +20868,20 @@ done
 exit "$failed"
 `;
 
+// Fork: EL-84: late Pi manifest admission resolves the final fixed root; SSH targets skip the staged-pack prune.
+/** Resolve the fixed staged root when a persisted runner artifact admits the
+ * Pi provider pack manifest only after remote runner adoption. Inventory and
+ * verification must use this final manifest's root, never the workspace root
+ * chosen before the manifest was known. */
+export function resolveLateAdmittedPiProviderPackRoot(input: {
+  remoteRuntimeRoot: string | null;
+  providerKind: string;
+  manifest: Pick<RemoteProviderPackManifest, "digest"> | null | undefined;
+}): string | null {
+  if (!input.remoteRuntimeRoot || input.providerKind !== "pi_rpc" || !input.manifest) return null;
+  return stagedPiProviderPackRootForManifest(input.manifest);
+}
+
 export function stagedPiProviderPackRootForManifest(manifest: Pick<RemoteProviderPackManifest, "digest">): string {
   return posix.join(FIXED_PI_PROVIDER_PACK_ROOT, manifest.digest.replace(/^sha256:/, ""));
 }
@@ -20993,9 +21007,15 @@ type PrepareRemoteProviderPackOnTargetInput = {
    * this (even empty) enables pruning other staged Pi pack digests after the
    * selected pack is verified; omitted leaves the store untouched. */
   liveLeaseProviderPackDigests?: readonly string[] | (() => Promise<readonly string[]>);
+  /** A saved conversation's admitted launcher digest stays until a cold successor
+   * has rebound the conversation to its own verified launcher. */
+  keepProviderPackDigests?: readonly string[];
   /** Records the verified digest on the current lease before stale digests are
    * pruned, so a concurrent or later cleanup on this box keeps it. */
   onPiProviderPackInUse?: (digest: string) => void | Promise<void>;
+  /** A transport whose lease identity cannot be matched to this box's stored
+   * lease rows skips pruning rather than risk deleting a live pack. */
+  skipPiProviderPackPruneReason?: "ssh";
 };
 
 /** The normal remote pack installer, without run/session/DB authority. Both
@@ -21211,7 +21231,20 @@ async function prepareRemoteProviderPackOnTargetUnlocked(
       && activeRemoteProviderPackRoot === stagedPiProviderPackRootForManifest(selectedProviderPackManifest)) {
     try { await input.onPiProviderPackInUse?.(selectedProviderPackManifest.digest); } catch {}
   }
+  const piPackPruneSkipped = input.skipPiProviderPackPruneReason
+    ?? (remoteTarget.transport === "ssh" ? "ssh" : undefined);
   if (usesFixedPiProviderPackRoot(selectedProviderPackManifest, input.provider)
+      && activeRemoteProviderPackRoot === stagedPiProviderPackRootForManifest(selectedProviderPackManifest)
+      && piPackPruneSkipped !== undefined) {
+    try {
+      await input.trace?.record({
+        name: "provider_pack.prune",
+        startedAtMs: Date.now(),
+        endedAtMs: Date.now(),
+        attributes: { removedDigests: 0, pruneSkipped: piPackPruneSkipped },
+      });
+    } catch {}
+  } else if (usesFixedPiProviderPackRoot(selectedProviderPackManifest, input.provider)
       && activeRemoteProviderPackRoot === stagedPiProviderPackRootForManifest(selectedProviderPackManifest)
       && input.liveLeaseProviderPackDigests !== undefined) {
     let liveDigests: readonly string[] | null = null;
@@ -21235,7 +21268,8 @@ async function prepareRemoteProviderPackOnTargetUnlocked(
       await pruneStagedPiProviderPacks({
         runner: remoteCommandRunner,
         cwd: remoteTarget.remoteCwd,
-        keepDigests: [selectedProviderPackManifest.digest, expectedProviderPackManifest.digest, ...liveDigests],
+        keepDigests: [selectedProviderPackManifest.digest, expectedProviderPackManifest.digest,
+          ...(input.keepProviderPackDigests ?? []), ...liveDigests],
         trace: input.trace,
         onLog: input.onLog,
       });
@@ -25025,6 +25059,9 @@ async function createRunnerdBackendWithinSessionClaim(
       const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
       const sourceSignals = [startupSignal, contextSignal].filter((signal): signal is AbortSignal => !!signal);
       // Fork: the live leases on this box name the staged packs that pruning must keep.
+      // SSH stores an ssh:// URL as providerLeaseId while execution targets carry the
+      // lease UUID, so an SSH box cannot prove which staged packs are live; never prune there.
+      const sshPiPackStore = remoteTarget.transport === "ssh";
       const livePackBox = remoteTarget.transport === "sandbox"
         ? (() => {
             const providerLeaseId = remoteTarget.sandboxLeaseAcquisition?.providerLeaseId ?? remoteTarget.leaseId;
@@ -25032,9 +25069,7 @@ async function createRunnerdBackendWithinSessionClaim(
               ? { environmentId: remoteTarget.environmentId, provider: remoteTarget.providerKey ?? null, providerLeaseId }
               : null;
           })()
-        : remoteTarget.environmentId && remoteTarget.leaseId
-          ? { environmentId: remoteTarget.environmentId, provider: null, providerLeaseId: remoteTarget.leaseId }
-          : null;
+        : null;
       const prepared = await prepareRemoteProviderPackOnTarget({
         target: remoteTarget, runner: remoteCommandRunner, configuredProviderPackRoot,
         manifest: expectedProviderPackManifest, ...(packProvider ? { provider: packProvider } : {}),
@@ -25042,7 +25077,10 @@ async function createRunnerdBackendWithinSessionClaim(
         signal: sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined,
         acceptProvenanceDifferences: providerPackProvenanceReuseAllowed({ retainProviderPack, explicitProviderPackSelection,
           authoritySelectable: providerPackAuthority !== null }),
-        ...(livePackBox ? {
+        ...(coldPi?.receipt.providerPackDigest && typeof coldPi.receipt.providerPackDigest === "string"
+          ? { keepProviderPackDigests: [coldPi.receipt.providerPackDigest] } : {}),
+        ...(sshPiPackStore ? { skipPiProviderPackPruneReason: "ssh" as const } : {}),
+        ...(!sshPiPackStore && livePackBox ? {
           liveLeaseProviderPackDigests: () => livePiProviderPackDigestsOnBox({
             db: input.db,
             companyId: input.execution.binding.companyId,
@@ -27105,6 +27143,11 @@ async function createRunnerdBackendWithinSessionClaim(
         expectedProviderPackManifest = providerPackAuthority?.manifest
           ?? providerArtifacts?.manifest as RemoteProviderPackManifest
           ?? expectedProviderPackManifest;
+        // The manifest is resolved only after a persisted Runner artifact is
+        // adopted; keep inventory/verification on the final admitted pack root.
+        stagedRemoteProviderPackRoot = resolveLateAdmittedPiProviderPackRoot({
+          remoteRuntimeRoot, providerKind: input.execution.provider.kind, manifest: expectedProviderPackManifest,
+        }) ?? stagedRemoteProviderPackRoot;
       }
     }
   }
