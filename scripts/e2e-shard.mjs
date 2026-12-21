@@ -17,7 +17,8 @@ const DURATIONS_MANIFEST_LABEL = path.relative(REPO_ROOT, DURATIONS_MANIFEST).sp
 // Specs the default local_trusted Playwright project deliberately skips. Keep
 // this in sync with `testIgnore` in tests/e2e/playwright.config.ts — the unit
 // test in scripts/__tests__/e2e-shard.test.mjs fails if the two ever drift.
-export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "primary-agent-listing.fork.spec.ts", "sidebar-follows-mark.fork.spec.ts", "chat-messages-in-a-row.fork.spec.ts"];
+// A `*.fork.spec.ts` has a Playwright config of its own, so a new one changes neither list.
+export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "*.fork.spec.ts"];
 
 // Specs that mutate instance-wide state on the shared throwaway server or
 // assert strict real-time latency / focus restoration sensitive to concurrent
@@ -67,7 +68,7 @@ export function isSerialE2eSpec(file) {
 // paths so the output can be handed straight to `playwright test`.
 export function listE2eSpecs(e2eDir = E2E_DIR, repoRoot = REPO_ROOT) {
   return readdirSync(e2eDir)
-    .filter((entry) => entry.endsWith(".spec.ts") && !IGNORED_SPECS.includes(entry))
+    .filter((entry) => entry.endsWith(".spec.ts") && !IGNORED_SPECS.some((pattern) => path.posix.matchesGlob(entry, pattern)))
     .map((entry) => path.relative(repoRoot, path.join(e2eDir, entry)).split(path.sep).join("/"))
     .sort((a, b) => a.localeCompare(b));
 }

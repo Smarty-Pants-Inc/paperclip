@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// Runs the Playwright configs the e2e shards leave out, as listed in
-// tests/e2e/native-configs.json. A strict config's failure fails the run; a
-// report config's failure is a warning with its recorded reason, so a red
-// suite stays visible without blocking until it is fixed and made strict.
+// Runs the Playwright configs the e2e shards leave out: every
+// tests/e2e/playwright-*.config.ts. One runs strict unless
+// tests/e2e/native-configs.json lists it with other settings, so a new config
+// needs no entry there. A strict config's failure fails the run; a report
+// config's failure is a warning with its recorded reason, so a red suite stays
+// visible without blocking until it is fixed and made strict.
 //
-//   node scripts/native-e2e.mjs --check   only the listing guard: every
-//                                         tests/e2e/playwright-*.config.ts
-//                                         is listed, every listed one exists
+//   node scripts/native-e2e.mjs --check   only the guard: every listed config
+//                                         exists, and every *.fork.spec.ts
+//                                         has a config that runs it
 //   node scripts/native-e2e.mjs           the guard, then every config
 //
 // The job prebuilds server/ui-dist (PAPERCLIP_E2E_SKIP_UI_BUILD=1): the
@@ -22,6 +24,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const E2E = path.join(ROOT, "tests/e2e");
 const LIST = path.join(E2E, "native-configs.json");
 const SHARD_CONFIG = "playwright.config.ts";
+const present = readdirSync(E2E).filter((name) => /^playwright-.+\.config\.ts$/.test(name));
 
 function readList() {
   const list = JSON.parse(readFileSync(LIST, "utf8"));
@@ -32,14 +35,17 @@ function readList() {
     if (entry.server && !["local_trusted", "authenticated"].includes(entry.server)) throw new Error(`${entry.config}: unknown server ${entry.server}`);
     if (entry.server && !Number.isInteger(entry.port)) throw new Error(`${entry.config}: a server config needs its port`);
   }
-  return list.configs;
+  const unlisted = present.filter((name) => !list.configs.some((entry) => entry.config === name));
+  return [...list.configs, ...unlisted.map((config) => ({ config, mode: "strict" }))];
 }
 
 function check(configs) {
   const listed = configs.map((entry) => entry.config);
-  const present = readdirSync(E2E).filter((name) => /^playwright-.+\.config\.ts$/.test(name));
+  const sources = present.map((name) => readFileSync(path.join(E2E, name), "utf8"));
   const problems = [
-    ...present.filter((name) => !listed.includes(name)).map((name) => `${name} is not listed in tests/e2e/native-configs.json, so no CI job runs it`),
+    // The default config ignores *.fork.spec.ts, so one that no config names would never run.
+    ...readdirSync(E2E).filter((name) => name.endsWith(".fork.spec.ts") && !sources.some((source) => source.includes(`"${name}"`)))
+      .map((name) => `${name} is in no tests/e2e/playwright-*.config.ts, so no CI job runs it; name it *.fork.journey.ts to run it on the shared server, or give it a config`),
     ...listed.filter((name) => !present.includes(name)).map((name) => `${name} is listed but missing`),
     ...listed.filter((name, i) => listed.indexOf(name) !== i).map((name) => `${name} is listed twice`),
     ...listed.filter((name) => name === SHARD_CONFIG).map((name) => `${name} belongs to the e2e shards`),
@@ -106,7 +112,7 @@ async function runConfig(entry) {
 const configs = readList();
 if (!check(configs)) process.exit(1);
 if (process.argv.includes("--check")) {
-  console.log(`native e2e listing: ${configs.length} configs, none unlisted`);
+  console.log(`native e2e listing: ${configs.length} configs, every fork spec has one`);
   process.exit(0);
 }
 

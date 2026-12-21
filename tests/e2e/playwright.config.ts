@@ -130,8 +130,9 @@ export default defineConfig({
   testDir: ".",
   testMatch: "**/*.spec.ts",
   // These suites target dedicated multi-user configurations/ports and are
-  // intentionally not part of the default local_trusted e2e run.
-  testIgnore: ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "primary-agent-listing.fork.spec.ts", "sidebar-follows-mark.fork.spec.ts", "chat-messages-in-a-row.fork.spec.ts"],
+  // intentionally not part of the default local_trusted e2e run. Each *.fork.spec.ts
+  // runs from its own playwright-*.config.ts (scripts/native-e2e.mjs checks that).
+  testIgnore: ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts", "*.fork.spec.ts"],
   timeout: 60_000,
   expect: { timeout: 10_000 },
   retries: 0,

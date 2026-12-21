@@ -75,6 +75,9 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
 
+      - name: Every fork spec has a Playwright config
+        run: node scripts/native-e2e.mjs --check
+
       - name: Check preinstalled pnpm
         id: pnpm_preinstalled
         run: |

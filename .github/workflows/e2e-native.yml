@@ -4,8 +4,8 @@ name: e2e native
 # real runnerd with the repository's deterministic Codex fixture, the composer
 # Stop and transcript journeys, company context and the multi-user suites.
 # Strict configs fail this job; report configs warn with their recorded reason
-# until they pass and are made strict. The listing guard fails on any
-# tests/e2e/playwright-*.config.ts that is in no list. Fork-only: Fix-line CI
+# until they pass and are made strict; a config in no list runs strict. The
+# guard fails on a *.fork.spec.ts that no config runs. Fork-only: Fix-line CI
 # stays a copy of upstream's pull-request suite. A push to a ci/native-e2e/*
 # branch runs it too, to prove a change to this job or its list before it
 # lands (dispatch needs the file on the default branch).
@@ -38,7 +38,7 @@ jobs:
           node-version-file: .nvmrc
           package-manager-cache: false
 
-      - name: Every Playwright config is listed
+      - name: Every fork spec has a Playwright config
         run: node scripts/native-e2e.mjs --check
 
       - name: Check preinstalled pnpm
