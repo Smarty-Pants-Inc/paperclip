@@ -61,8 +61,14 @@ export function nativeTaskSessionPublicationHandled(profile: unknown, binding: {
     && receipt.adapterType === binding.adapterType && ["published", "suppressed_reset", "suppressed_newer", "suppressed_authority", "missing_stub"].includes(receipt.outcome);
 }
 
+/**
+ * An accepted failed result keeps its session as completeRun saves it. The status decision may schedule the task's
+ * retry from the same commit, and completeRun can run long after it (a remote sandbox's teardown comes first): publish
+ * the pointer here, before any retry can select a session.
+ */
 export function eligibleNativeTaskSessionPublication(snapshot: PersistedNativeSession): boolean {
-  return snapshot.goal == null && snapshot.semanticResult != null && snapshot.terminal?.runTerminalState === "succeeded"
+  return snapshot.goal == null && snapshot.semanticResult != null
+    && (snapshot.terminal?.runTerminalState === "succeeded" || snapshot.terminal?.runTerminalState === "failed")
     && snapshot.activeTurnId == null && !(snapshot.pendingRuntimeRequests?.length);
 }
 
