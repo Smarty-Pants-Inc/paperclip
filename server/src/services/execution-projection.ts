@@ -34,6 +34,7 @@ import {
 } from "./live-run-projection-columns.js";
 import { preparedStatement } from "./prepared-statements.js";
 import { ASKED_TURN_WAIT_LABEL, isAskedTurnWaiting } from "./native-runtime/native-asked-turn.js";
+import { nativeRunCompletionFieldsSql } from "./native-runtime/native-accepted-outcome.js";
 export type { ExecutionProjectionRunInput } from "./live-run-projection-columns.js";
 
 function supportsPreparedStatements(db: Pick<Db, "select">): boolean {
@@ -462,12 +463,10 @@ export async function executionProjectionsForRuns(
       ? read(async () => db
         .select({
           id: heartbeatRuns.id,
-          resultJson: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.resultJson} is null then null else jsonb_build_object(
+          resultJson: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.resultJson} is null then null else
+            ${nativeRunCompletionFieldsSql(heartbeatRuns.resultJson)} || jsonb_build_object(
             'stopReason', ${heartbeatRuns.resultJson}->'stopReason',
-            'prpRunTerminalState', ${heartbeatRuns.resultJson}->>'prpRunTerminalState',
-            'terminal', ${heartbeatRuns.resultJson}->'terminal',
             'nativeTerminal', ${heartbeatRuns.resultJson}->'nativeTerminal',
-            'acceptedOutcome', ${heartbeatRuns.resultJson}->'acceptedOutcome',
             'error', ${heartbeatRuns.resultJson}->'error',
             'personStop', ${heartbeatRuns.resultJson}->'personStop',
             'nativeCancellation', ${heartbeatRuns.resultJson}->'nativeCancellation',
@@ -836,7 +835,7 @@ export function projectExecution(
           : "waiting_for_answer",
         pending.some((row) => row.kind === "connection_intent")
           ? "Waiting for access"
-          : ASKED_TURN_WAIT_LABEL,
+          : "Waiting for answer",
       );
     if (responseWaitCurrent && run.resultJson?.finalizationPhase === "committed" &&
         run.resultJson.finalizationReasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON) {

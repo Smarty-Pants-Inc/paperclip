@@ -117,3 +117,22 @@ export function nativeCheckpointRunFailed(terminal: { runTerminalState?: unknown
 export const nativeRunSavedSucceeded = (resultJson: unknown) => record(resultJson).prpRunTerminalState === "succeeded";
 export const nativeTerminalEventSucceededSql = (payload: AnyColumn | SQL) =>
   sql`${payload}#>>'{prpEvent,payload,runTerminalState}' = 'succeeded'`;
+
+/** The saved PRP summary is already effective. A raw terminal needs the accepted outcome applied first. */
+export function nativeRunCompleted(resultJson: unknown): boolean {
+  if (nativeRunSavedSucceeded(resultJson)) return true;
+  const terminal = nativeEffectiveTerminal(resultJson, record(record(resultJson).terminal));
+  return terminal.runTerminalState === "succeeded" && terminal.turnTerminalState === "completed";
+}
+
+/** Keep the same completion evidence in bounded run projections, without loading the full result. */
+export function nativeRunCompletionFieldsSql(resultJson: AnyColumn | SQL) {
+  return sql`jsonb_build_object(
+    'prpRunTerminalState', ${resultJson}->'prpRunTerminalState',
+    'terminal', jsonb_build_object(
+      'runTerminalState', ${nativeEffectiveRunTerminalStateSql(resultJson)},
+      'turnTerminalState', ${nativeEffectiveRunTerminalStateSql(resultJson, "turnTerminalState")},
+      'stopReason', ${resultJson}->'terminal'->'stopReason'
+    )
+  )`;
+}

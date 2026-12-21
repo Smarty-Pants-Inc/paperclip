@@ -1,3 +1,5 @@
+import { nativeRunCompleted } from "./native-accepted-outcome.js";
+
 /**
  * Server-side twin of `ui/src/lib/asked-turn.ts`: a native turn that ENDED BY
  * ASKING THE PERSON (`request_human_input`) can record `turn.cancelled` (null
@@ -38,11 +40,7 @@ function hasSucceededStopReason(value: unknown): boolean {
 export function runResultProvesCompletion(resultJson: unknown): boolean {
   const result = record(resultJson);
   if (!result) return false;
-  const acceptedOutcome = record(result.acceptedOutcome);
-  if (acceptedOutcome?.runTerminalState === "succeeded") return true;
-  if (result.prpRunTerminalState === "succeeded") return true;
-  const terminal = record(result.terminal);
-  if (terminal?.runTerminalState === "succeeded" && terminal?.turnTerminalState === "completed") return true;
+  if (nativeRunCompleted(result)) return true;
   if (hasSucceededStopReason(result)) return true;
   for (const key of ["terminal", "nativeTerminal", "result", "nativeResult", "execution"]) {
     if (hasSucceededStopReason(result[key])) return true;
