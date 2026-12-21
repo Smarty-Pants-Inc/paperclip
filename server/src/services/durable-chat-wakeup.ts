@@ -397,19 +397,21 @@ export function isSupersededReviewUndoAuthority(value: unknown): value is Supers
 }
 
 /** Tie a provisional superseded-review stop to the in-flight replacement wake
- * whose settlement decides whether that stop stays. */
+ * whose settlement decides whether that stop stays. The caller must not stop
+ * the review unless this marker is durably written. */
 export async function markSupersededReviewStop(db: Db, scope: {
   companyId: string;
   requestId: string;
   runId: string;
 }) {
-  await db.update(agentWakeupRequests).set({
+  const changed = await db.update(agentWakeupRequests).set({
     payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ [SUPERSEDED_REVIEW_STOP_KEY]: scope.runId })}::jsonb`,
     updatedAt: new Date(),
   }).where(and(
     eq(agentWakeupRequests.companyId, scope.companyId),
     eq(agentWakeupRequests.id, scope.requestId),
-  ));
+  )).returning({ id: agentWakeupRequests.id });
+  if (changed.length !== 1) throw new Error("superseded_review_stop_marker_not_written");
 }
 
 export async function clearSupersededReviewStop(db: Db, scope: {
@@ -427,21 +429,6 @@ export async function clearSupersededReviewStop(db: Db, scope: {
   return changed.length > 0;
 }
 
-async function takeSupersededReviewStop(db: Db, scope: { companyId: string; requestId: string }) {
-  return db.transaction(async tx => {
-    const [wake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
-      .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, scope.requestId)))
-      .for("update");
-    const runId = wake?.payload?.[SUPERSEDED_REVIEW_STOP_KEY];
-    if (typeof runId !== "string") return null;
-    await tx.update(agentWakeupRequests).set({
-      payload: sql`${agentWakeupRequests.payload} - ${SUPERSEDED_REVIEW_STOP_KEY}::text`,
-      updatedAt: new Date(),
-    }).where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, scope.requestId)));
-    return runId;
-  });
-}
-
 type SupersededReviewStopUndoer = (input: { companyId: string; requestId: string; runId: string }) => Promise<void>;
 const supersededReviewStopUndoers = new WeakMap<Db, SupersededReviewStopUndoer>();
 
@@ -452,27 +439,99 @@ export function registerSupersededReviewStopUndoer(db: Db, undo: SupersededRevie
 
 /** Undo a provisional superseded-review stop once its in-flight replacement
  * wake settles as declined or failed. The wakeup idempotency key makes a
- * duplicate attempt harmless. */
+ * duplicate attempt harmless, so the marker stays durable until the undo
+ * succeeds and a later pass can retry it after a missing or failing undoer. */
 export async function undoProvisionalSupersededReviewStop(db: Db, scope: {
   companyId: string;
   requestId: string;
   onError?: (error: unknown) => void;
 }) {
-  const runId = await takeSupersededReviewStop(db, scope);
-  if (!runId) return false;
+  const [wake] = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, scope.requestId)))
+    .limit(1);
+  const runId = wake?.payload?.[SUPERSEDED_REVIEW_STOP_KEY];
+  if (typeof runId !== "string") return false;
   const undo = supersededReviewStopUndoers.get(db);
-  if (!undo) {
-    await markSupersededReviewStop(db, { ...scope, runId });
-    return false;
-  }
+  if (!undo) return false;
   try {
     await undo({ companyId: scope.companyId, requestId: scope.requestId, runId });
-    return true;
   } catch (error) {
-    await markSupersededReviewStop(db, { ...scope, runId });
     scope.onError?.(error);
+    await notifyDeferredExecutionWork(db, { companyId: scope.companyId, requestId: scope.requestId }).catch(() => undefined);
     return false;
   }
+  await clearSupersededReviewStop(db, scope);
+  return true;
+}
+
+/** Re-read durable provisional-stop markers and settle the ones whose
+ * replacement wake already settled. A declined or failed replacement loses
+ * its stop; a processed replacement keeps it and drops the marker. Re-running
+ * this pass is safe: both the undo wakeup key and marker removal are
+ * idempotent. Never use an in-memory timer for this obligation. */
+export async function reconcileSupersededReviewStops(db: Db, scope: {
+  companyId?: string;
+  requestId?: string;
+  onError?: (error: unknown) => void;
+} = {}): Promise<{ undone: number; cleared: number; pending: number }> {
+  const rows = await db.select({
+    id: agentWakeupRequests.id,
+    companyId: agentWakeupRequests.companyId,
+    agentId: agentWakeupRequests.agentId,
+    status: agentWakeupRequests.status,
+    runId: agentWakeupRequests.runId,
+    payload: agentWakeupRequests.payload,
+    actionStatus: chatActions.status,
+  }).from(agentWakeupRequests)
+    .leftJoin(chatActions, and(
+      eq(chatActions.companyId, agentWakeupRequests.companyId),
+      eq(chatActions.id, agentWakeupRequests.id),
+      eq(chatActions.kind, "inbound_wakeup"),
+    ))
+    .where(and(
+      scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
+      scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
+      sql`${agentWakeupRequests.payload} ? ${SUPERSEDED_REVIEW_STOP_KEY}`,
+      sql`jsonb_typeof(${agentWakeupRequests.payload} -> ${SUPERSEDED_REVIEW_STOP_KEY}) = 'string'`,
+    ))
+    .orderBy(agentWakeupRequests.id)
+    .limit(100);
+  let undone = 0;
+  let cleared = 0;
+  let pending = 0;
+  for (const row of rows) {
+    const declined = row.actionStatus === "failed" || row.actionStatus === "cancelled"
+      || ["skipped", "failed", "cancelled"].includes(row.status);
+    if (declined) {
+      try {
+        const done = await undoProvisionalSupersededReviewStop(db, {
+          companyId: row.companyId,
+          requestId: row.id,
+          onError: scope.onError,
+        });
+        if (done) undone += 1; else pending += 1;
+      } catch (error) {
+        scope.onError?.(error);
+        pending += 1;
+      }
+      continue;
+    }
+    if (row.actionStatus !== "processed") continue;
+    const clearedNow = await clearSupersededReviewStop(db, { companyId: row.companyId, requestId: row.id });
+    if (!clearedNow) continue;
+    cleared += 1;
+    if (row.status !== "deferred_issue_execution" || row.runId !== null) continue;
+    const issueId = typeof row.payload?.issueId === "string" ? row.payload.issueId : null;
+    if (!issueId) continue;
+    const wake = { companyId: row.companyId, requestId: row.id, agentId: row.agentId, issueId };
+    try {
+      const decline = await resumeDeferredChatWake(db, { ...wake, recoverySweep: true });
+      if (decline) await recordDeferredChatWakeDecline(db, wake, decline);
+    } catch (error) {
+      scope.onError?.(error);
+    }
+  }
+  return { undone, cleared, pending };
 }
 
 type DeferredChatWakeOwner = (input: DeferredChatWakeScope) => Promise<DeferredChatWakeDecline | void>;

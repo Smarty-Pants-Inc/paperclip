@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   agents,
@@ -260,6 +260,100 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
       } finally {
         releaseWake();
         await handling?.catch(() => undefined);
+      }
+    }, 60_000);
+
+    it("does not stop the original review when the provisional stop marker cannot be written", async () => {
+      const f = await toolReplyFixture("github:paperclipai/paperclip:418");
+      const [delivery] = await db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
+      const currentHead = "f".repeat(40);
+      const context = githubAutomaticReviewEvent({ action: "opened", repository: { id: 97531, full_name: "paperclipai/paperclip" },
+        sender: { id: 42, login: "octocat" }, pull_request: { number: 418, title: "Review", body: "", draft: false,
+          base: { sha: "a".repeat(40), ref: "master" }, head: { sha: "e".repeat(40) }, user: { id: 42, login: "octocat" }, labels: [] } },
+      randomUUID())!;
+      await db.update(chatDeliveries).set({ normalizedEvent: { ...delivery.normalizedEvent, githubAutomatic: { context } } })
+        .where(eq(chatDeliveries.id, delivery.id));
+      const heartbeat = heartbeatService(db);
+      const adapterType = `github-review-superseded-marker-test-${randomUUID()}`;
+      const execute = vi.fn(async () => ({
+        exitCode: 0, signal: null, timedOut: false, errorMessage: null, summary: "Checked the replacement head",
+      }));
+      registerServerAdapter({ type: adapterType, supportsLocalAgentJwt: false, execute,
+        testEnvironment: async () => ({ adapterType, status: "pass", checks: [], testedAt: new Date().toISOString() }) });
+      vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
+      await db.update(companies).set({ defaultResponsibleUserId: "owner-user" }).where(eq(companies.id, f.companyId));
+      await db.update(agents).set({ adapterType, runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } })
+        .where(eq(agents.id, f.assignedAgentId));
+      await db.update(heartbeatRuns).set({ runtimeMode: "legacy", startedAt: new Date(), resultJson: null })
+        .where(eq(heartbeatRuns.id, f.run.id));
+      await db.update(issues).set({ status: "in_progress", executionRunId: f.run.id,
+        executionAgentNameKey: "maya", executionLockedAt: new Date() }).where(eq(issues.id, f.session.issueId));
+      let releaseWake!: () => void;
+      const holdWake = new Promise<void>(resolve => { releaseWake = resolve; });
+      let markWakeQueued!: () => void;
+      const wakeQueued = new Promise<void>(resolve => { markWakeQueued = resolve; });
+      f.wakeup.mockImplementation(async (agentId, options) => {
+        const result = await heartbeat.wakeup(agentId, { ...options, allowRunCoalescing: false });
+        if (options?.durableChatRequest) {
+          markWakeQueued();
+          await holdWake;
+        }
+        return result;
+      });
+      const pull = { number: 418, title: "Review", body: "", state: "open", draft: false,
+        base: { sha: "a".repeat(40), ref: "master" }, head: { sha: currentHead }, user: { id: 42, login: "octocat" }, labels: [] };
+      f.setSupplementalProviderFetch(async input => String(input).endsWith("/pulls/418")
+        ? Response.json(pull)
+        : undefined);
+      const request = gh.signedGitHubWebhookRequest({ event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret,
+        payload: { action: "synchronize", installation: { id: 2468 },
+          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
+          sender: { id: 42, login: "octocat" }, pull_request: pull } });
+      const suffix = randomUUID().replaceAll("-", "");
+      const triggerName = `reject_superseded_marker_${suffix}`;
+      const functionName = `reject_superseded_marker_fn_${suffix}`;
+      let handling: Promise<unknown> | null = null;
+      try {
+        handling = f.service.handleWebhook(f.endpoint.publicId, "github", request);
+        await wakeQueued;
+        const [wake] = await db.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.agentId, f.assignedAgentId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution"),
+        ));
+        expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null });
+        const [action] = await db.select().from(chatActions).where(eq(chatActions.id, wake!.id));
+        expect(action).toMatchObject({ kind: "inbound_wakeup", status: "processing" });
+        await db.execute(sql.raw(`CREATE FUNCTION ${functionName}() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF NEW.payload ? 'supersededReviewStoppedRunId'
+              AND NOT (coalesce(OLD.payload, '{}'::jsonb) ? 'supersededReviewStoppedRunId') THEN
+              RAISE EXCEPTION 'injected provisional stop marker failure';
+            END IF;
+            RETURN NEW;
+          END $$`));
+        await db.execute(sql.raw(`CREATE TRIGGER ${triggerName} BEFORE UPDATE ON agent_wakeup_requests
+          FOR EACH ROW EXECUTE FUNCTION ${functionName}()`));
+        const stopSupersededRun = vi.fn((runId: string) => heartbeat.cancelRun(runId, "Replacement review queued", {
+          expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true,
+        }));
+        const error = await githubChatReviewService(db, f.providerFetch, stopSupersededRun)
+          .execute(f.session, "read_pull_request", { section: "metadata" })
+          .then(() => null, (caught: unknown) => caught as { message: string; details?: Record<string, unknown> });
+        expect(error?.details).toMatchObject({ reasonCode: "github_review_superseded", newerReviewQueued: false });
+        expect(error?.message).toContain("a newer automatic review request for that commit was received");
+        expect(stopSupersededRun).not.toHaveBeenCalled();
+        expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)))[0])
+          .toMatchObject({ status: "running" });
+        const [afterFailure] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake!.id));
+        expect(afterFailure?.payload).not.toHaveProperty("supersededReviewStoppedRunId");
+      } finally {
+        await db.execute(sql.raw(`DROP TRIGGER IF EXISTS ${triggerName} ON agent_wakeup_requests`));
+        await db.execute(sql.raw(`DROP FUNCTION IF EXISTS ${functionName}()`));
+        releaseWake();
+        await handling?.catch(() => undefined);
+        await heartbeat.drainActiveRunExecutions();
+        unregisterServerAdapter(adapterType);
+        vi.unstubAllEnvs();
       }
     }, 60_000);
 

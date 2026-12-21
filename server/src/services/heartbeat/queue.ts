@@ -115,6 +115,7 @@ import {
   authorizeFailedChatRunRetryWake,
   FailedChatRunRetryAuthorizationError,
   isSupersededReviewUndoAuthority,
+  reconcileSupersededReviewStops,
   unadmittedChatWakeupCondition,
 } from "../durable-chat-wakeup.js";
 import { agentService } from "../agents.js";
@@ -2335,6 +2336,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function resumeDeferredExecutionReceipts(scope: DeferredReceiptRecoveryOptions = {}) {
     if ((await getSchedulingSuppression()).suppressed) return;
+    await reconcileSupersededReviewStops(db, {
+      companyId: scope.companyId,
+      requestId: scope.requestId,
+      onError: scope.onError,
+    }).catch(error => {
+      scope.onError?.(error);
+      logger.warn({ err: error }, "Could not retry superseded GitHub review stop undo");
+    });
     await resumeExecutionWaitComments(scope);
     const cutoff = await getWorktreeExecutionCutoff();
     const pendingInterrupts = await db.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })

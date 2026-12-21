@@ -75,6 +75,38 @@ export function registerDeferredReceiptWork(
               and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
           queuedCommentInterrupt: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
         };
+        const deferredReceiptEligible = and(eq(agentWakeupRequests.status, "deferred_issue_execution"), notStopHeldAnswer,
+          kind === "task_chat" ? and(eq(agentWakeupRequests.reason, "task_retry"),
+            sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is not null`) : or(
+            eq(agentWakeupRequests.reason, "task_retry"),
+            sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
+            sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
+            sql`jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'
+              and ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
+            sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
+            sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
+            dependencyResolvedWakePayloadSql,
+            assignmentWakePayloadSql,
+            sql`exists (select 1 from heartbeat_runs r where r.company_id = ${agentWakeupRequests.companyId}
+              and r.runtime_mode = 'legacy' and r.status = 'cancelled'
+              and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
+            // A failed turn's retry saved behind its run's lock: released or closed out once the hold that run's
+            // release opened settles (resumeDeferredExecutionReceipts, the settled-hold pass).
+            sql`${agentWakeupRequests.requestedByActorId} like 'native-status-wake-dispatch:%'`,
+          ));
+        // A provisional superseded-review stop is an obligation even after its
+        // replacement wake settled outside the deferred queue. Re-read it from
+        // the database until a pass undoes the stop or clears the marker.
+        const supersededStopRetry = kind === "deferred"
+          ? sql`${agentWakeupRequests.payload} ? 'supersededReviewStoppedRunId' and (
+              ${agentWakeupRequests.status} in ('skipped', 'failed', 'cancelled')
+              or exists (select 1 from chat_actions stop_action
+                where stop_action.company_id = ${agentWakeupRequests.companyId}
+                  and stop_action.id = ${agentWakeupRequests.id}
+                  and stop_action.kind = 'inbound_wakeup'
+                  and stop_action.status in ('failed', 'cancelled', 'processed'))
+            )`
+          : undefined;
         const eligible = and(
           scope ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
           scope?.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
@@ -84,25 +116,7 @@ export function registerDeferredReceiptWork(
             eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
             inArray(agentWakeupRequests.status, ["queued", "claimed"]), isNull(agentWakeupRequests.runId),
             nativeStatusWakeNotHeldByCompanyPauseSql,
-          ) : and(eq(agentWakeupRequests.status, "deferred_issue_execution"), notStopHeldAnswer,
-            kind === "task_chat" ? and(eq(agentWakeupRequests.reason, "task_retry"),
-              sql`${agentWakeupRequests.payload}#>>'{taskRetry,chatActionId}' is not null`) : or(
-              eq(agentWakeupRequests.reason, "task_retry"),
-              sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null`,
-              sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
-              sql`jsonb_typeof(${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}') = 'array'
-                and ${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' <> '[]'::jsonb`,
-              sql`${agentWakeupRequests.payload}->>'mutation' = 'interaction'`,
-              sql`${agentWakeupRequests.payload}->>'mutation' = 'annotation_reaction'`,
-              dependencyResolvedWakePayloadSql,
-              assignmentWakePayloadSql,
-              sql`exists (select 1 from heartbeat_runs r where r.company_id = ${agentWakeupRequests.companyId}
-                and r.runtime_mode = 'legacy' and r.status = 'cancelled'
-                and r.result_json->>'queuedCommentInterruptQueueId' = ${agentWakeupRequests.id}::text)`,
-              // A failed turn's retry saved behind its run's lock: released or closed out once the hold that run's
-              // release opened settles (resumeDeferredExecutionReceipts, the settled-hold pass).
-              sql`${agentWakeupRequests.requestedByActorId} like 'native-status-wake-dispatch:%'`,
-            )),
+          ) : kind === "deferred" ? or(deferredReceiptEligible, supersededStopRetry) : deferredReceiptEligible,
         );
         const prioritized = kind === "deferred" && !cursor
           ? await db.select(columns).from(agentWakeupRequests).where(and(eligible, operatorRetry))

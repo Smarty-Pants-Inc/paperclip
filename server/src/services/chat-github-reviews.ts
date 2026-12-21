@@ -390,46 +390,60 @@ export function githubChatReviewService(
       ? await db.select({ status: chatActions.status }).from(chatActions).where(eq(chatActions.id, wakeId)).limit(1)
       : [];
     const wakeInFlight = Boolean(wakeAction && ["preparing", "issued", "processing"].includes(wakeAction.status));
+    let replacementQueued = Boolean(wakeId);
     if (wakeId && stopSupersededRun) {
       // An in-flight action may settle failed or declined after the Stop. Mark
       // the provisional Stop on its wake so that settlement can undo it.
+      let markedProvisionalStop = false;
       if (wakeInFlight) {
-        await markSupersededReviewStop(db, { companyId: source.run.companyId, requestId: wakeId, runId: source.run.id })
-          .catch(error => logger.warn({ err: error, requestId: wakeId }, "Could not mark provisional GitHub review stop"));
-      }
-      const stopped = await stopSupersededRun(source.run.id).then(
-        result => result?.status === "cancelled",
-        () => {
-          logger.warn({ runId: source.run.id }, "Superseded GitHub review stop did not settle");
-          return false;
-        },
-      );
-      if (stopped && wakeInFlight) {
-        const [current] = await db.select({ status: chatActions.status }).from(chatActions)
-          .where(eq(chatActions.id, wakeId)).limit(1);
-        if (!current || current.status === "failed") {
-          await undoProvisionalSupersededReviewStop(db, {
-            companyId: source.run.companyId, requestId: wakeId,
-            onError: error => logger.warn({ err: error, requestId: wakeId }, "Could not undo superseded GitHub review stop"),
-          });
-        } else if (current.status === "processed") {
-          await clearSupersededReviewStop(db, { companyId: source.run.companyId, requestId: wakeId })
-            .catch(error => logger.warn({ err: error, requestId: wakeId }, "Could not clear superseded GitHub review stop"));
+        try {
+          await markSupersededReviewStop(db, { companyId: source.run.companyId, requestId: wakeId, runId: source.run.id });
+          markedProvisionalStop = true;
+        } catch (error) {
+          logger.warn({ err: error, requestId: wakeId }, "Could not mark provisional GitHub review stop");
         }
-      } else if (!stopped && wakeInFlight) {
-        await clearSupersededReviewStop(db, { companyId: source.run.companyId, requestId: wakeId })
-          .catch(error => logger.warn({ err: error, requestId: wakeId }, "Could not clear provisional GitHub review stop"));
-      } else if (stopped) {
-        // The inbound owner reauthorizes the exact wake after Stop. An execution
-        // hold already carries a reason. Other refusals need a recovery receipt.
-        const wake = { requestId: wakeId, companyId: source.run.companyId,
-          agentId: source.run.agentId, issueId: source.issue.id };
-        await resumeDeferredChatWake(db, { ...wake, recoverySweep: true })
-          .catch(error => error instanceof PersistedExecutionWaitRefusal ? undefined : deferredChatWakeDeclineForError(error))
-          .then(decline => decline && recordDeferredChatWakeDecline(db, wake, decline))
-          .catch(() => {
-            logger.warn({ requestId: wakeId }, "Could not record queued GitHub review recovery");
-          });
+      }
+      if (wakeInFlight && !markedProvisionalStop) {
+        // Fail closed: without a durable marker the replacement's later
+        // failed or declined settlement could not undo the Stop. Treat the
+        // in-flight wake as not yet a queued replacement and leave this
+        // review running until the marker can be written.
+        replacementQueued = false;
+      } else {
+        const stopped = await stopSupersededRun(source.run.id).then(
+          result => result?.status === "cancelled",
+          () => {
+            logger.warn({ runId: source.run.id }, "Superseded GitHub review stop did not settle");
+            return false;
+          },
+        );
+        if (stopped && wakeInFlight) {
+          const [current] = await db.select({ status: chatActions.status }).from(chatActions)
+            .where(eq(chatActions.id, wakeId)).limit(1);
+          if (!current || current.status === "failed") {
+            await undoProvisionalSupersededReviewStop(db, {
+              companyId: source.run.companyId, requestId: wakeId,
+              onError: error => logger.warn({ err: error, requestId: wakeId }, "Could not undo superseded GitHub review stop"),
+            });
+          } else if (current.status === "processed") {
+            await clearSupersededReviewStop(db, { companyId: source.run.companyId, requestId: wakeId })
+              .catch(error => logger.warn({ err: error, requestId: wakeId }, "Could not clear superseded GitHub review stop"));
+          }
+        } else if (!stopped && wakeInFlight) {
+          await clearSupersededReviewStop(db, { companyId: source.run.companyId, requestId: wakeId })
+            .catch(error => logger.warn({ err: error, requestId: wakeId }, "Could not clear provisional GitHub review stop"));
+        } else if (stopped) {
+          // The inbound owner reauthorizes the exact wake after Stop. An execution
+          // hold already carries a reason. Other refusals need a recovery receipt.
+          const wake = { requestId: wakeId, companyId: source.run.companyId,
+            agentId: source.run.agentId, issueId: source.issue.id };
+          await resumeDeferredChatWake(db, { ...wake, recoverySweep: true })
+            .catch(error => error instanceof PersistedExecutionWaitRefusal ? undefined : deferredChatWakeDeclineForError(error))
+            .then(decline => decline && recordDeferredChatWakeDecline(db, wake, decline))
+            .catch(() => {
+              logger.warn({ requestId: wakeId }, "Could not record queued GitHub review recovery");
+            });
+        }
       }
     }
     const target = requestedCommit === currentCommit
@@ -438,7 +452,7 @@ export function githubChatReviewService(
         `The pull request now points to ${currentCommit.slice(0, 7)}, and `;
     const next = closed
       ? "the pull request is already merged or closed, so no review is needed. Stop this review and finish the task as done"
-      : wakeId
+      : replacementQueued
         ? "a newer automatic review for that commit is already queued on this task. Stop this run and leave the task " +
           "open for the queued review"
         : newer
@@ -454,7 +468,7 @@ export function githubChatReviewService(
         retryable: false,
         requestedCommit,
         currentCommit,
-        newerReviewQueued: Boolean(wakeId),
+        newerReviewQueued: replacementQueued,
         pullRequestClosed: closed,
       },
     );

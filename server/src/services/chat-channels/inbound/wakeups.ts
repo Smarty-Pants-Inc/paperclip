@@ -16,6 +16,7 @@ import {
   recordDeferredChatWakeDecline,
   registerDeferredChatWakeOwner,
   registerSupersededReviewStopUndoer,
+  reconcileSupersededReviewStops,
   resumeDeferredChatWake,
   undoProvisionalSupersededReviewStop,
   CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS,
@@ -652,6 +653,11 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
       contextSnapshot: { ...context, issueId, taskId: issueId, ...(wakeCommentId ? { wakeCommentId } : {}) },
     });
   });
+  // Registration is a durable recovery pass: a stop marker left by a
+  // declined settlement while no undoer was registered is retried now.
+  void reconcileSupersededReviewStops(db, {
+    onError: error => logger.warn({ err: error }, "Could not retry superseded GitHub review stop undo"),
+  }).catch(error => logger.warn({ err: error }, "Could not scan superseded GitHub review stops"));
   const unregisterOwners = () => {
     unregisterDeferredWakeOwner();
     unregisterSupersededReviewStopUndoer();
