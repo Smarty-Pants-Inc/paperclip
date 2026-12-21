@@ -52,7 +52,7 @@ export async function resolveAccessibleTaskChannelPaths(
   companyId: string,
   actor: HeadlessActorContext,
   channelIds: Iterable<string | null | undefined>,
-): Promise<{ accessiblePaths: Map<string, string>; inaccessibleIds: Set<string> }> {
+): Promise<{ accessiblePaths: Map<string, string>; inaccessibleIds: Set<string>; hasRestrictedChannel: boolean }> {
   const uniqueIds = Array.from(
     new Set(
       Array.from(channelIds).filter(
@@ -61,7 +61,7 @@ export async function resolveAccessibleTaskChannelPaths(
     ),
   );
   if (uniqueIds.length === 0) {
-    return { accessiblePaths: new Map(), inaccessibleIds: new Set() };
+    return { accessiblePaths: new Map(), inaccessibleIds: new Set(), hasRestrictedChannel: false };
   }
 
   const rows = await dbOrTx
@@ -89,7 +89,7 @@ export async function resolveAccessibleTaskChannelPaths(
       accessiblePaths.set(row.id, row.path);
     }
   }
-  return { accessiblePaths, inaccessibleIds };
+  return { accessiblePaths, inaccessibleIds, hasRestrictedChannel: rows.some(row => row.visibility !== "open") };
 }
 
 export type AuthorizedRunnerTaskChannel =

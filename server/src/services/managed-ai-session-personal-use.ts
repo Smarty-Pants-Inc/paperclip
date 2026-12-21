@@ -386,10 +386,10 @@ export async function nativeSessionLineage(db: Db, input: { companyId: string; a
 
 /**
  * Record, now, that content of these tasks was withdrawn (task_content_withdrawals), as the database triggers do for a deleted or edited row,
- * for a withdrawal no trigger sees: a data deletion that removes a run's copies (its results, the handoffs that carried them). A task that no
+ * for withdrawals no trigger sees: deletion of a run's copies, or an overview losing its public channel path. A task that no
  * longer exists is skipped.
  */
-export async function recordTaskContentWithdrawn(db: Db, input: { companyId: string; issueIds: readonly (string | null)[] }) {
+export async function recordTaskContentWithdrawn(db: Pick<Db, "execute">, input: { companyId: string; issueIds: readonly (string | null)[] }) {
   const ids = [...new Set(input.issueIds)].filter((id): id is string => typeof id === "string" && isUuidLike(id));
   if (ids.length === 0 || !isUuidLike(input.companyId)) return;
   await db.execute(sql`insert into task_content_withdrawals as withdrawn (company_id, issue_id, last_withdrawn_at)

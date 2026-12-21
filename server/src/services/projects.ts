@@ -1,4 +1,5 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
 import { withDefaultProjectStorage, type ProjectCreationEnvironment } from "./project-environments.js";
 import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "./project-workspace-provider.js";
@@ -1097,13 +1098,16 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         const [updated] = await tx.update(projects).set(updates).where(eq(projects.id, id)).returning();
         if (updated?.visibility === "private" && updates.visibility === "private") {
           const protectedRows = await tx.execute(sql`with recursive protected_tasks as (
-            select i.id from issues i where i.project_id = ${id} and i.company_id = ${updated.companyId}
+            select i.id, i.channel_id is not null and i.visibility <> 'private' as withdraw_path from issues i
+              where i.project_id = ${id} and i.company_id = ${updated.companyId}
             union
-            select i.id from issues i join protected_tasks p on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
+            select i.id, i.channel_id is not null and i.visibility <> 'private' from issues i join protected_tasks p on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
               where i.company_id = ${updated.companyId}
           ) update issues i set visibility = 'private', privacy_root_issue_id = coalesce(i.privacy_root_issue_id, i.id),
               privacy_parent_issue_id = coalesce(i.privacy_parent_issue_id, i.parent_id), updated_at = now()
-            from protected_tasks p where i.id = p.id returning i.id`);
+            from protected_tasks p where i.id = p.id returning i.id, p.withdraw_path`);
+          await recordTaskContentWithdrawn(tx, { companyId: updated.companyId,
+            issueIds: protectedRows.map(row => row.withdraw_path ? String(row.id) : null) });
           // Assignment access stays with the task after unassignment.
           if (protectedRows.length) await tx.execute(sql`insert into issue_access_grants (issue_id, subject_type, subject_id, source)
             select i.id, principal.kind, principal.id, 'assignment' from issues i
