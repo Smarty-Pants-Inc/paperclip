@@ -1,4 +1,4 @@
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import {
   agents,
   companies,
@@ -22,6 +22,7 @@ import {
   type IssueThreadInteractionResolverAudienceInput,
 } from "./issue-thread-interaction-resolution.js";
 import { evaluatePersonMessageOrigin, type PersonMessageOriginCode } from "./person-message-origin.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 /**
  * A person's own primary agent answers that person's cards and approvals, on its own server, when the person has
@@ -228,7 +229,11 @@ export async function evaluateOwnerPrimaryAgentAnswer(
 
   // The live run, and the person it is for.
   const [run] = await db
-    .select({ status: heartbeatRuns.status, responsibleUserId: heartbeatRuns.responsibleUserId })
+    .select({
+      status: heartbeatRuns.status,
+      responsibleUserId: heartbeatRuns.responsibleUserId,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+    })
     .from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
     .limit(1);
@@ -236,11 +241,21 @@ export async function evaluateOwnerPrimaryAgentAnswer(
   const forUserId = run.responsibleUserId;
 
   const [agent] = await db
-    .select({ status: agents.status })
+    .select({ status: agents.status, companyId: agents.companyId, permissions: agents.permissions })
     .from(agents)
     .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)))
     .limit(1);
   if (!agent || !isAgentStatusInvokable(agent.status)) return NOT_APPLICABLE;
+  // Not low trust: the agent's own policy, and the run's, must both be the standard preset.
+  const runExecutionPolicy = readObject(readObject(run.contextSnapshot).executionPolicy);
+  const trust = resolveCoreTrustPreset({
+    companyId,
+    agent,
+    project: null,
+    issue: null,
+    run: Object.keys(runExecutionPolicy).length > 0 ? { companyId, executionPolicy: runExecutionPolicy } : null,
+  });
+  if (trust.kind !== "standard") return NOT_APPLICABLE;
 
   // The binding: P's current primary agent here, with P's membership active.
   const owners = await primaryAgentOwners(db, companyId, agentId);
@@ -324,14 +339,4 @@ export async function evaluateOwnerPrimaryAgentAnswer(
   }
 
   return { kind: "eligible", forUserId, agentId, runId, originCommentId: origin.originCommentId, audienceReason };
-}
-
-/** The agents that are someone's primary agent, from a list (for readers that name "for <person>"). */
-export async function primaryAgentOwnerIds(db: Db, companyId: string, agentIds: string[]) {
-  if (agentIds.length === 0) return new Map<string, string>();
-  const rows = await db
-    .select({ agentId: userCompanyPreferences.primaryAgentId, userId: userCompanyPreferences.userId })
-    .from(userCompanyPreferences)
-    .where(and(eq(userCompanyPreferences.companyId, companyId), inArray(userCompanyPreferences.primaryAgentId, agentIds)));
-  return new Map(rows.filter((row) => row.agentId).map((row) => [row.agentId!, row.userId]));
 }

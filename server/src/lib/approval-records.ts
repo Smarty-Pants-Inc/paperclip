@@ -6,6 +6,19 @@ import { notFound, unprocessable } from "../errors.js";
 
 export const resolvableApprovalStatuses = ["pending", "revision_requested"];
 
+/**
+ * Who decides an approval: a person (their user id), or a person's own primary agent deciding for them (their own
+ * switch on). For an agent, decided_by_user_id stays empty and decided_by_agent_id, decided_by_run_id and
+ * decided_for_user_id name the agent, its run and the person.
+ */
+export type ApprovalDecider = string | { agentId: string; runId: string; forUserId: string };
+
+export function approvalDeciderColumns(decider: ApprovalDecider) {
+  return typeof decider === "string"
+    ? { decidedByUserId: decider, decidedByAgentId: null, decidedByRunId: null, decidedForUserId: null }
+    : { decidedByUserId: null, decidedByAgentId: decider.agentId, decidedByRunId: decider.runId, decidedForUserId: decider.forUserId };
+}
+
 export function approvalResolutionRecords(db: Db) {
   const canResolveStatuses = new Set(resolvableApprovalStatuses);
   const resolvableStatuses = resolvableApprovalStatuses;
@@ -24,7 +37,7 @@ export function approvalResolutionRecords(db: Db) {
   async function resolveApproval(
     id: string,
     targetStatus: "approved" | "rejected",
-    decidedByUserId: string,
+    decidedBy: ApprovalDecider,
     decisionNote: string | null | undefined,
     database: Db = db,
     beforeDecision?: (approval: ApprovalRecord) => Promise<void>,
@@ -48,7 +61,7 @@ export function approvalResolutionRecords(db: Db) {
       return tx.update(approvals)
       .set({
         status: targetStatus,
-        decidedByUserId,
+        ...approvalDeciderColumns(decidedBy),
         decisionNote: decisionNote ?? null,
         decidedAt: now,
         updatedAt: now,

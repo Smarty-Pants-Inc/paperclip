@@ -5983,6 +5983,8 @@ export function issueThreadInteractionService(
               addresseeAgentId: data.addresseeAgentId ?? null,
               addresseeUserId: data.addresseeUserId ?? null,
               createdByUserId: actor.userId ?? null,
+              // The asker's own marker: only the person's own click answers it. Nothing clears it later.
+              ownClickRequired: data.ownClickRequired === true,
               payload: data.payload,
             })
             .returning();

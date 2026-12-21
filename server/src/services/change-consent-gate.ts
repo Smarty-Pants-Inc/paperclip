@@ -1,6 +1,6 @@
 import type { Db } from "@paperclipai/db";
-import { issueThreadInteractions } from "@paperclipai/db";
-import { and, desc, eq, or, sql } from "drizzle-orm";
+import { activityLog, issueThreadInteractions } from "@paperclipai/db";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { RequestConfirmationPayload, RequestConfirmationResult } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 
@@ -119,6 +119,39 @@ function expandTargetKeysForLegacyCompatibility(targetKeys: string[]) {
   return [...expanded];
 }
 
+/**
+ * The cards among `rows` that the verified relay answered: an agent recorded the bound person's own chat reply
+ * (`resolve-from-comment`, resolution `relayed_human_decision`), with that comment's id on the card and in the
+ * activity row that recorded it.
+ */
+async function verifiedRelayInteractionIds(
+  db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0],
+  companyId: string,
+  rows: Array<{ id: string; result: unknown; resolvedByUserId: string | null; resolvedForUserId: string | null }>,
+) {
+  const candidates = rows.filter((row) => {
+    const commentId = (row.result as { commentId?: unknown } | null)?.commentId;
+    return typeof commentId === "string" && commentId.length > 0 && !row.resolvedByUserId && !row.resolvedForUserId;
+  });
+  if (candidates.length === 0) return new Set<string>();
+  const logged = await db
+    .select({ details: activityLog.details })
+    .from(activityLog)
+    .where(and(
+      eq(activityLog.companyId, companyId),
+      eq(activityLog.action, "issue.thread_interaction_accepted"),
+      sql`${activityLog.details} ->> 'resolution' = 'relayed_human_decision'`,
+      inArray(sql<string>`${activityLog.details} ->> 'interactionId'`, candidates.map((row) => row.id)),
+    ));
+  const ids = new Set<string>();
+  for (const row of logged) {
+    const details = (row.details ?? {}) as Record<string, unknown>;
+    const card = candidates.find((candidate) => candidate.id === details.interactionId);
+    if (card && details.responseCommentId === (card.result as { commentId?: unknown }).commentId) ids.add(card.id);
+  }
+  return ids;
+}
+
 export function changeConsentGateService(db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0]) {
   return {
     assertConsented: async (input: {
@@ -157,6 +190,9 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
           sourceRunId: issueThreadInteractions.sourceRunId,
           payload: issueThreadInteractions.payload,
           result: issueThreadInteractions.result,
+          resolvedByUserId: issueThreadInteractions.resolvedByUserId,
+          resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
+          resolvedForUserId: issueThreadInteractions.resolvedForUserId,
         })
         .from(issueThreadInteractions)
         .where(and(
@@ -169,9 +205,15 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
         .orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.createdAt))
         .limit(10);
 
+      // Consent is a person's own answer, or the verified relay of their own reply. An acceptance by any agent, under
+      // any policy (including a person's own primary agent answering for them), is not consent. This holds for
+      // every row, old rows too.
+      const relayedIds = await verifiedRelayInteractionIds(db, input.companyId, rows);
       const accepted = rows.find((row) => {
         const payload = row.payload as RequestConfirmationPayload;
         const result = row.result as RequestConfirmationResult | null;
+        const personAnswered = Boolean(row.resolvedByUserId) && !row.resolvedByAgentId && !row.resolvedForUserId;
+        if (!personAnswered && !relayedIds.has(row.id)) return false;
         return payload.target?.type === "custom"
           && queryTargetKeys.includes(payload.target.key)
           && result?.outcome === "accepted"

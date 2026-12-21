@@ -1,6 +1,6 @@
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
-import { approvalResolutionRecords, resolvableApprovalStatuses as resolvableStatuses } from "../lib/approval-records.js";
+import { approvalDeciderColumns, approvalResolutionRecords, resolvableApprovalStatuses as resolvableStatuses, type ApprovalDecider } from "../lib/approval-records.js";
 import { notifyHireApproved } from "./hire-hook.js";
 
 import { and, asc, eq, inArray, sql, type SQL } from "drizzle-orm";
@@ -94,7 +94,31 @@ export function approvalRecords(db: Db) {
       return updated;
     },
 
-    requestRevision: async (id: string, decidedByUserId: string, decisionNote?: string | null) => {
+    requestRevision: async (
+      id: string,
+      decider: ApprovalDecider,
+      decisionNote?: string | null,
+      options: { beforeDecision?: (approval: typeof approvals.$inferSelect, database: Db) => Promise<void> } = {},
+    ) => {
+      if (typeof decider !== "string") {
+        // A person's own primary agent: only on the first list (never a record review), checked again under the row lock.
+        const existing = await getExistingApproval(id);
+        return db.transaction(async tx => {
+          const txDb = tx as unknown as Db;
+          const [locked] = await tx.select().from(approvals)
+            .where(and(eq(approvals.companyId, existing.companyId), eq(approvals.id, id))).for("update");
+          if (locked?.status !== "pending") throw unprocessable("Only pending approvals can request revision");
+          if (locked.payload?.kind === "record_requirement_review") throw unprocessable("A record review needs its reviewer");
+          await options.beforeDecision?.(locked, txDb);
+          const now = new Date();
+          return writeApprovalChange(txDb, locked.companyId, database => database.update(approvals)
+            .set({ status: "revision_requested", ...approvalDeciderColumns(decider), decisionNote: decisionNote ?? null,
+              decidedAt: now, updatedAt: now })
+            .where(and(eq(approvals.id, id), eq(approvals.status, "pending")))
+            .returning().then(rows => rows[0]), { approvalId: id });
+        });
+      }
+      const decidedByUserId = decider;
       const existing = await getExistingApproval(id);
       if (existing.status !== "pending") {
         throw unprocessable("Only pending approvals can request revision");
@@ -112,7 +136,7 @@ export function approvalRecords(db: Db) {
         .update(approvals)
         .set({
           status: "revision_requested",
-          decidedByUserId,
+          ...approvalDeciderColumns(decidedByUserId),
           decisionNote: decisionNote ?? null,
           decidedAt: now,
           updatedAt: now,
@@ -142,7 +166,8 @@ export function approvalRecords(db: Db) {
           ? await prepareHireProposal(tx, locked.companyId, payload, locked.payload) : payload ?? locked.payload;
         return writeApprovalChange(tx, locked.companyId, database => database.update(approvals)
           .set({ status: "pending", payload: prepared,
-            decisionNote: null, decidedByUserId: null, decidedAt: null, updatedAt: new Date() })
+            decisionNote: null, decidedByUserId: null, decidedByAgentId: null, decidedByRunId: null, decidedForUserId: null,
+            decidedAt: null, updatedAt: new Date() })
           .where(and(eq(approvals.id, id), eq(approvals.status, "revision_requested")))
           .returning().then(rows => rows[0]), { approvalId: id });
       });
@@ -211,6 +236,28 @@ export function approvalService(db: Db) {
     return result;
   }
 
+  /**
+   * A person's own primary agent decides for them: only `request_board_approval` (not a record review) and
+   * `approve_ceo_strategy`. `beforeDecision` runs the whole check again under the approval's row lock.
+   */
+  async function decideForPerson(
+    id: string,
+    status: "approved" | "rejected",
+    decider: Exclude<ApprovalDecider, string>,
+    note: string | null | undefined,
+    beforeDecision: (approval: typeof approvals.$inferSelect, database: Db) => Promise<void>,
+  ) {
+    const approval = await getExistingApproval(id);
+    if ((approval.type !== "request_board_approval" && approval.type !== "approve_ceo_strategy")
+      || approval.payload?.kind === "record_requirement_review") {
+      throw unprocessable("This approval needs a person's own decision");
+    }
+    return db.transaction(async tx => {
+      const txDb = tx as unknown as Db;
+      return resolveApproval(id, status, decider, note, txDb, locked => beforeDecision(locked, txDb));
+    });
+  }
+
   async function decide(id: string, status: "approved" | "rejected", userId: string, note?: string | null) {
     const approval = await getExistingApproval(id);
     if (approval.type === "hire_agent") {
@@ -263,5 +310,6 @@ export function approvalService(db: Db) {
     rejectHire: (agentId: string, userId: string, note?: string | null) => decideHire(agentId, "rejected", userId, note),
     approve: (id: string, userId: string, note?: string | null) => decide(id, "approved", userId, note),
     reject: (id: string, userId: string, note?: string | null) => decide(id, "rejected", userId, note),
+    decideForPerson,
   };
 }
