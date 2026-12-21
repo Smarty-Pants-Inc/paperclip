@@ -9,7 +9,7 @@ import { resolve } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import { describe, expect, it } from "vitest";
 import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
-import { WsJsonWireConnection } from "./runner-prp-outbound.js";
+import { connectRunnerPrpIngress, WsJsonWireConnection } from "./runner-prp-outbound.js";
 
 const identity = {
   runnerInstanceId: "runner-auth-progress",
@@ -194,4 +194,97 @@ describe("PRP sign-in progress over the real wire", () => {
       await fixture.close();
     }
   }, 30_000);
+
+  it("reports welcome_sent, not auth_response_received, when reconnects are exhausted after the welcome was dispatched", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "prp-auth-exhausted-"));
+    const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+    const ticket = core.issueBootstrapTicket(60_000);
+    let releaseWelcomePersist!: () => void;
+    const welcomePersistGate = new Promise<void>(resolveGate => { releaseWelcomePersist = resolveGate; });
+    let welcomePersistStarted!: () => void;
+    const welcomePersist = new Promise<void>(resolveStarted => { welcomePersistStarted = resolveStarted; });
+    let persistCalls = 0;
+    core.setCheckpointPersistence(async () => {
+      persistCalls += 1;
+      if (persistCalls === 2) {
+        welcomePersistStarted();
+        await welcomePersistGate;
+      }
+    });
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    await new Promise<void>(resolveOpen => server.once("listening", () => resolveOpen()));
+    const activeSockets = new Set<WebSocket>();
+    let connectionCount = 0;
+    let resolveWelcomeReceived!: () => void;
+    const welcomeReceived = new Promise<void>(resolveFrame => { resolveWelcomeReceived = resolveFrame; });
+    server.on("connection", (socket) => {
+      activeSockets.add(socket);
+      socket.once("close", () => activeSockets.delete(socket));
+      connectionCount += 1;
+      if (connectionCount > 1) return;
+      const hello = helloFor(ticket);
+      let authResponseSent = false;
+      socket.on("message", (data) => {
+        const frame = JSON.parse(String(data)) as Record<string, unknown>;
+        if (frame.kind === "auth_challenge") {
+          const challenge = frame.payload as Record<string, unknown>;
+          const { serverProof, ...challengeFields } = challenge;
+          const canonical = Buffer.from(canonicalJson(challengeFields));
+          const clientProof = hmac(hello.authKey, "paperclip-runner-client-proof-v1", [canonical, Buffer.from(String(serverProof))]).toString("hex");
+          authResponseSent = true;
+          socket.send(JSON.stringify({
+            protocol: "paperclip.runner", version: challenge.selectedVersion, kind: "auth_response",
+            payload: {
+              credentialId: hello.credentialId, clientNonce: challenge.clientNonce,
+              serverNonce: challenge.serverNonce, clientProof,
+            },
+          }));
+          return;
+        }
+        if (authResponseSent) {
+          authResponseSent = false;
+          resolveWelcomeReceived();
+        }
+      });
+      socket.send(JSON.stringify(hello.frame));
+    });
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("exhausted fixture server missing address");
+    let authenticated!: () => void;
+    const authenticatedOnce = new Promise<void>(resolveAuthenticated => { authenticated = resolveAuthenticated; });
+    const endpoint = {
+      kind: "ssh_loopback_websocket" as const,
+      websocketUrl: `ws://127.0.0.1:${address.port}`,
+      secretHeaders: [],
+      generation: "generation-auth-exhausted",
+      refresh: async () => endpoint,
+      close: async () => undefined,
+    };
+    const handle = connectRunnerPrpIngress({
+      authority: core,
+      endpoint,
+      startupDeadlineMs: 5_000,
+      recoveryGraceMs: 500,
+      random: () => 0,
+      onStateChange: (state) => { if (state === "authenticated") authenticated(); },
+    });
+    try {
+      await authenticatedOnce;
+      await welcomePersist;
+      releaseWelcomePersist();
+      await welcomeReceived;
+      for (const socket of activeSockets) socket.close(1000);
+      await expect(handle.failure).rejects.toMatchObject({
+        signInProgress: { stage: "welcome_sent", outcome: "deadline" },
+      });
+    } finally {
+      releaseWelcomePersist();
+      await handle.close().catch(() => undefined);
+      for (const socket of activeSockets) socket.terminate();
+      await new Promise<void>(resolveClose => server.close(() => resolveClose()));
+      await core.stop().catch(() => undefined);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
 });
