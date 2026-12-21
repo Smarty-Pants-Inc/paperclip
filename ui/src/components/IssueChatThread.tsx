@@ -676,6 +676,8 @@ interface IssueChatThreadProps {
   runFinalizationActions?: readonly IssueChatRunFinalizationAction[];
   imageUploadHandler?: (file: File) => Promise<string>;
   onAttachImage?: (file: File) => Promise<IssueAttachment | void>;
+  // Fork: removing an unsent file deletes the upload this composer made (draft attachments).
+  onDiscardAttachment?: (attachmentId: string) => void | Promise<void>;
   draftKey?: string;
   enableReassign?: boolean;
   reassignOptions?: InlineEntityOption[];
