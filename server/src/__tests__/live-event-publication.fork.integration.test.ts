@@ -25,12 +25,29 @@ async function startRelay(databaseUrl: string) {
   const upstream = new URL(databaseUrl);
   const sockets = new Set<Socket>();
   const statements: string[] = [];
+  // Bind messages that carry live event packets: one for each statement that sends a batch, however many packets it holds.
+  let liveEventSends = 0;
   let cutNext = false;
   let cuts = 0;
   const cutWaiters: Array<() => void> = [];
   const server = createServer(client => {
     const target = createConnection({ host: upstream.hostname, port: Number(upstream.port) || 5432 });
     const observer = createPostgresProtocolObserver(query => statements.push(query.sql.trim()));
+    let framed = Buffer.alloc(0), starting = true;
+    // Split the stream into messages (the first one has no type byte) and count the Bind messages of live event sends,
+    // also when a large one arrives in several writes.
+    const countSends = (chunk: Buffer) => {
+      framed = Buffer.concat([framed, chunk]);
+      for (;;) {
+        const offset = starting ? 0 : 1;
+        if (framed.length < offset + 4) return;
+        const total = offset + framed.readInt32BE(starting ? 0 : 1);
+        if (framed.length < total) return;
+        if (!starting && framed[0] === 0x42 && framed.subarray(0, total).includes("live-events")) liveEventSends++;
+        framed = framed.subarray(total);
+        starting = false;
+      }
+    };
     const close = () => { client.destroy(); target.destroy(); };
     for (const socket of [client, target]) { sockets.add(socket); socket.on("error", close); socket.on("close", () => { sockets.delete(socket); close(); }); }
     client.on("data", chunk => {
@@ -43,6 +60,7 @@ async function startRelay(databaseUrl: string) {
         return;
       }
       observer.frontend(chunk);
+      countSends(chunk);
       target.write(chunk);
     });
     target.on("data", chunk => client.write(chunk));
@@ -56,6 +74,7 @@ async function startRelay(databaseUrl: string) {
   return {
     url: url.toString(),
     get cuts() { return cuts; },
+    get liveEventSends() { return liveEventSends; },
     statements,
     cutNextLiveEventSend() { cutNext = true; return new Promise<void>(resolve => { cutWaiters.push(resolve); }); },
     async stop() {
@@ -121,26 +140,28 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
   // What the publisher sent while `action` ran. A flush, and the announcement, must each be one pg_notify statement:
-  // no BEGIN before it and no COMMIT after it.
+  // no BEGIN before it and no COMMIT after it. A batch of several packets must also be one statement, not one for each packet.
   async function sentDuring(page: Awaited<ReturnType<typeof publisher>>, action: () => Promise<void>) {
-    const before = page.relay.statements.length;
+    const before = page.relay.statements.length, sendsBefore = page.relay.liveEventSends;
     await action();
-    return page.relay.statements.slice(before);
+    return { statements: page.relay.statements.slice(before), liveEventSends: page.relay.liveEventSends - sendsBefore };
   }
-  function expectOneStatementEach(sent: string[]) {
-    const publications = sent.filter(statement => statement.includes("pg_notify")).length;
+  function expectOneStatementEach(sent: { statements: string[]; liveEventSends: number }) {
+    const publications = sent.statements.filter(statement => statement.includes("pg_notify")).length;
     expect(publications).toBeGreaterThanOrEqual(1);
-    expect(sent).toHaveLength(publications);
+    expect(sent.statements).toHaveLength(publications);
+    // One flush in the window, and it is one statement. The announcement has its own topic.
+    expect(sent.liveEventSends).toBe(1);
   }
 
   it("sends a flush as one statement, and the listener gets the event", async () => {
     const page = await publisher();
     let sent!: LiveEvent;
-    const statements = await sentDuring(page, async () => {
+    const wire = await sentDuring(page, async () => {
       sent = page.log("heartbeat.run.activity", { marker: "single" });
       await page.seen.until(() => page.packets.length >= 1 && page.events.some(event => event.id === sent.id));
     });
-    expectOneStatementEach(statements);
+    expectOneStatementEach(wire);
     expect(page.packets).toHaveLength(1);
     expect(page.events.map(event => event.id)).toEqual([sent.id]);
     expect(page.resyncs()).toBe(0);
@@ -150,7 +171,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const page = await publisher();
     const big = "x".repeat(20_000);
     const sent: LiveEvent[] = [];
-    const statements = await sentDuring(page, async () => {
+    const wire = await sentDuring(page, async () => {
       // Queued together before the first tick, so they leave as one batch.
       sent.push(page.log("heartbeat.run.activity", { marker: "before" }));
       sent.push(page.log("heartbeat.run.log", { marker: "large", chunk: big }));
@@ -159,7 +180,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await page.seen.until(() => page.events.length >= sent.length && page.packets.length > 0
         && page.packets.length === page.packets[0]![4]);
     });
-    expectOneStatementEach(statements);
+    expectOneStatementEach(wire);
     // One batch: one sequence, packets 0..n-1 in order and more than one of them, each exactly once.
     const sequences = new Set(page.packets.map(packet => packet[2]));
     expect(sequences.size).toBe(1);
