@@ -382,7 +382,7 @@ describe("blocker stop relay for dependents", () => {
       .toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comment!.id } }]);
   });
 
-  it.each(["workspace_busy", "agent_directory_busy", "ai_connection_busy", "successive waits", "ready todo", "person", "wrong source"])("checks the stop's receipt chain: %s", async path => {
+  it.each(["workspace_busy", "agent_directory_busy", "ai_connection_busy", "ai_connection_pool_wait", "successive waits", "ready todo", "person", "POST retry", "wrong source"])("checks the stop's receipt chain: %s", async path => {
     const f = await seed();
     const db = ctx.db;
     const app = routeApp(db, f.actor, issueRoutes);
@@ -394,7 +394,14 @@ describe("blocker stop relay for dependents", () => {
     await heartbeatService(db).dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
     const before = await f.issue(f.cId);
     if (path !== "ready todo") {
-      const retry = await scheduleNoticeRetry(db, f.companyId, f.cId, path.endsWith("_busy") ? path : "workspace_busy");
+      const retry = await scheduleNoticeRetry(db, f.companyId, f.cId,
+        path.endsWith("_busy") || path === "ai_connection_pool_wait" ? path : "workspace_busy", path !== "POST retry");
+      if (path === "POST retry") {
+        const response = await request(app).post(`/api/issues/${f.cId}/retry`)
+          .send({ idempotencyKey: randomUUID(), observedRunId: retry.id }).expect(202);
+        expect(response.body.accepted).toBe(true);
+        expect(await f.wakes(f.cAgentId, "task_retry")).toMatchObject([{ runId: retry.id, status: "coalesced", requestedByActorType: "user" }]);
+      }
       if (path === "successive waits") await scheduleNoticeRetry(db, f.companyId, f.cId, "agent_directory_busy");
       if (path === "person") await db.update(agentWakeupRequests).set({ requestedByActorType: "user",
         requestedByActorId: f.userId, reason: "task_retry" }).where(eq(agentWakeupRequests.id, retry.wakeupRequestId!));
@@ -405,8 +412,33 @@ describe("blocker stop relay for dependents", () => {
     const [comment] = await f.comments(f.cId);
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId));
     expect(runs.filter(r => r.status === "succeeded").map(r => r.contextSnapshot?.wakeCommentId)).toEqual([comment!.id]);
-    expect(await f.issue(f.cId)).toMatchObject(["ready todo", "person", "wrong source"].includes(path)
+    expect(await f.issue(f.cId)).toMatchObject(["ready todo", "person", "POST retry", "wrong source"].includes(path)
       ? { status: "in_progress" } : { status: "blocked", unblockDescriptor, blockedTransitionAt: before!.blockedTransitionAt });
+  });
+
+  it.each(["PATCH", "board cap", "parent cap"])("delivers through AI contention with the edge still open: %s", async path => {
+    const db = ctx.db;
+    const f = await seed({ withRefusalRun: true, parent: path === "parent cap" });
+    if (path === "PATCH") await request(routeApp(db, f.actor, issueRoutes)).patch(`/api/issues/${f.wId}`)
+      .send({ status: "blocked", unblockDescriptor: { owner: "board", action: "Check the stop" } }).expect(200);
+    else {
+      await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
+      await f.check();
+    }
+    const worker = heartbeatService(db);
+    await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+    const [notice] = await f.comments(f.cId);
+    const retry = await scheduleNoticeRetry(db, f.companyId, f.cId, "ai_connection_busy");
+    await drain(f, f.cAgentId);
+    await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - HOUR) }).where(eq(agentWakeupRequests.agentId, f.cAgentId));
+    await wakeWaitersOfStalledIssues(db, worker.wakeup, { companyId: f.companyId });
+    await drain(f, f.cAgentId);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId));
+    expect(runs.filter(run => run.status === "succeeded")).toMatchObject([{ id: retry.id, contextSnapshot: {
+      wakeCommentId: notice!.id, dependencyBlockedInteraction: true } }]);
+    expect(runs).toHaveLength(2);
+    expect((await f.issue(f.cId))?.status).toBe("blocked");
+    expect(JSON.stringify(runs)).not.toContain(f.wId);
   });
 
   it.each(["checkout", "response_wake", "retry checkout", "retry response_wake"])("preserves the board's replacement instruction through %s", async path => {
@@ -438,15 +470,17 @@ describe("blocker stop relay for dependents", () => {
     for (const field of [f.wIdentifier, f.wId, f.wAgentId, raw, "childStatus", "band "]) expect(visible.includes(field), field).toBe(false);
   });
 
-  it.each(["unassigned", "denied"])("creates the first generic cap notice when a waiter becomes eligible: %s", async path => {
-    const f = await seed({ withRefusalRun: true, dependents: [{ assigned: path !== "unassigned" }] });
+  it.each(["unassigned", "denied", "parent unassigned", "parent denied"])("creates the first generic cap notice when a waiter becomes eligible: %s", async path => {
+    const parent = path.startsWith("parent");
+    const f = await seed({ parent, withRefusalRun: true, dependents: [{ assigned: !path.endsWith("unassigned") }] });
     const membership = and(eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, f.userId));
-    if (path === "denied") await ctx.db.update(companyMemberships).set({ status: "suspended" }).where(membership);
+    if (path.endsWith("denied")) await ctx.db.update(companyMemberships).set({ status: "suspended" }).where(membership);
     await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
     await f.check();
     expect(await f.wakes(f.cAgentId)).toEqual([]);
     await ctx.db.update(issues).set({ assigneeAgentId: f.cAgentId }).where(eq(issues.id, f.cId));
     await ctx.db.update(companyMemberships).set({ status: "active" }).where(membership);
+    if (parent) await f.check(new Date(Date.now() + 2 * HOUR)); // a seventh refusal is not another cap
     const sweep = () => wakeWaitersOfStalledIssues(ctx.db, heartbeatService(ctx.db).wakeup, { companyId: f.companyId });
     await Promise.all([sweep(), sweep()]);
     await drain(f, f.cAgentId);
@@ -499,7 +533,7 @@ describe("blocker stop relay for dependents", () => {
       await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.cId));
       await Promise.all([sweep(), sweep()]);
     }
-    await sweep();
+    expect((await sweep()).failed).toBe(0);
     await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId))).toHaveLength(3);
     const reports = await db.select().from(activityLog).where(and(eq(activityLog.entityId, f.cId),
@@ -508,22 +542,56 @@ describe("blocker stop relay for dependents", () => {
     expect(JSON.stringify(reports)).not.toContain(f.wId);
   });
 
-  it.each(["failed setup", "skipped"])("retries only the generic cap comment after %s", async failure => {
+  it("does not send a second notice when the same cap passes from the parent to the board", async () => {
+    const f = await seed({ parent: true, withRefusalRun: true });
+    await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
+    await f.check();
+    await drain(f, f.cAgentId);
+    await ctx.db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.parentId!));
+    await f.check(new Date(Date.now() + 6 * 60_000));
+    await wakeWaitersOfStalledIssues(ctx.db, heartbeatService(ctx.db).wakeup, { companyId: f.companyId });
+    await drain(f, f.cAgentId);
+    expect(await f.comments(f.cId)).toHaveLength(1);
+    expect(await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId))).toHaveLength(1);
+  });
+
+  it("a completed resource retry stays delivered across reassignment", async () => {
+    const db = ctx.db;
     const f = await seed({ withRefusalRun: true });
+    await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
+    await f.check();
+    const worker = heartbeatService(db);
+    await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+    await scheduleNoticeRetry(db, f.companyId, f.cId, "agent_directory_busy");
+    await drain(f, f.cAgentId);
+    await db.update(issues).set({ assigneeAgentId: f.parentAgentId }).where(eq(issues.id, f.cId));
+    await db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - HOUR) }).where(eq(agentWakeupRequests.agentId, f.cAgentId));
+    await wakeWaitersOfStalledIssues(db, worker.wakeup, { companyId: f.companyId });
+    await drain(f, f.parentAgentId);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId));
+    expect(runs.map(r => r.status).sort()).toEqual(["cancelled", "succeeded"]);
+  });
+
+  it.each(["failed setup", "skipped", "parent failed setup", "parent skipped"])("retries only the generic cap comment after %s", async failure => {
+    const parent = failure.startsWith("parent");
+    const f = await seed({ parent, withRefusalRun: true });
     const db = ctx.db;
     const agent = eq(agents.id, f.cAgentId);
     const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId));
-    const sweep = () => wakeWaitersOfStalledIssues(db, heartbeatService(db).wakeup, { companyId: f.companyId });
-    await db.update(agents).set(failure === "skipped" ? { runtimeConfig: { heartbeat: { wakeOnDemand: false } } }
+    const sweep = async () => {
+      if (parent) await f.check(new Date(Date.now() + 6 * 60_000));
+      return wakeWaitersOfStalledIssues(db, heartbeatService(db).wakeup, { companyId: f.companyId });
+    };
+    await db.update(agents).set(failure.endsWith("skipped") ? { runtimeConfig: { heartbeat: { wakeOnDemand: false } } }
       : { adapterConfig: { command: `missing-${randomUUID()}` } }).where(agent);
     await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
     await f.check();
     await drain(f, f.cAgentId);
     const [comment] = await f.comments(f.cId);
     expect(comment!.body).toBe(lockedNotice);
-    expect((await runs()).map(r => r.status)).toEqual(failure === "skipped" ? [] : ["failed"]);
+    expect((await runs()).map(r => r.status)).toEqual(failure.endsWith("skipped") ? [] : ["failed"]);
     expect((await f.wakes(f.cAgentId)).find(w => w.requestedByActorId === "native-status-committer")?.status)
-      .toBe(failure === "skipped" ? "skipped" : "coalesced");
+      .toBe(failure.endsWith("skipped") ? "skipped" : "coalesced");
     await db.update(agents).set({ adapterConfig: { command: "true" }, runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(agent);
     expect((await sweep()).woken).toBe(0);
     const past = new Date(Date.now() - 11 * 60_000);
