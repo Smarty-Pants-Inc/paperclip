@@ -21,6 +21,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { heartbeatService } from "../services/heartbeat.js";
 import { NATIVE_STARTUP_CLEANUP_PENDING, requestNativeStartupCleanup } from "../services/native-runtime/native-startup-cleanup.js";
 import { postgresErrorCode } from "../services/transient-lock-contention.js";
+import { reconcileAbandonedExecutionControl } from "../services/execution-control-reconciliation.js";
+import { EXECUTION_FINALIZATION_DEADLINE_EXCEEDED } from "../services/execution-control-deadline.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
@@ -316,6 +318,57 @@ describeEmbeddedPostgres("run-start and delivery deadlock retry (fork)", () => {
       expect(await fault.attempts()).toBe(5);
     } finally {
       await fault.drop();
+    }
+  }, 60_000);
+
+  async function seedReconciliationCandidate(deadline: Date) {
+    const { companyId, agentId } = await seedCompanyAndAgent("paperclip_runner");
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Reconciliation lock", status: "in_progress",
+      priority: "medium", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native",
+      scopeKind: "issue", issueId, nativeIssueId: issueId, invocationSource: "on_demand", triggerDetail: "system",
+      contextSnapshot: { issueId }, runnerProfileJson: {}, executionControlDeadlineAt: deadline });
+    return { companyId, agentId, issueId, runId };
+  }
+
+  it("gives up on a lock-timed-out reconciliation candidate after one lock timeout and still reconciles the next", async () => {
+    const now = new Date();
+    const locked = await seedReconciliationCandidate(new Date(now.getTime() - 20_000));
+    const next = await seedReconciliationCandidate(new Date(now.getTime() - 10_000));
+    let releaseHolder!: () => void;
+    const release = new Promise<void>(resolve => { releaseHolder = resolve; });
+    let holderLocked!: () => void;
+    const lockedAcquired = new Promise<void>(resolve => { holderLocked = resolve; });
+    // Hold the first candidate's issue row FOR UPDATE. The promise resolves only
+    // after Postgres has granted the lock, so no fixed sleep is needed.
+    const holder = db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, locked.issueId)).for("update");
+      holderLocked();
+      await release;
+    });
+    await lockedAcquired;
+    let elapsedMs = 0;
+    try {
+      const startedAt = performance.now();
+      const result = await reconcileAbandonedExecutionControl(db, now);
+      elapsedMs = performance.now() - startedAt;
+      console.log(`reconciliation with one held issue row took ${Math.round(elapsedMs)} ms`);
+      expect(elapsedMs).toBeLessThan(2_500);
+      expect(result.surfaced).toBe(1);
+      const [lockedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, locked.runId));
+      expect(lockedRun?.status).toBe("running");
+      expect(lockedRun?.executionControlDeadlineAt).not.toBeNull();
+      const [nextRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next.runId));
+      expect(nextRun?.status).toBe("failed");
+      expect(nextRun?.errorCode).toBe(EXECUTION_FINALIZATION_DEADLINE_EXCEEDED);
+      expect(nextRun?.executionControlDeadlineAt).toBeNull();
+    } finally {
+      releaseHolder();
+      await holder;
+      await db.update(heartbeatRuns).set({ executionControlDeadlineAt: null })
+        .where(eq(heartbeatRuns.id, locked.runId));
     }
   }, 60_000);
 });

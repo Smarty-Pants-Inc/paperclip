@@ -30,7 +30,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { NATIVE_STARTUP_CLEANUP_PENDING, readNativeStartupContext, promoteNativeStartupCleanup } from "./native-runtime/native-startup-cleanup.js";
 import { releaseAbandonedNativeOwners } from "./native-runtime/native-failed-run-owner-release.js";
 // Fork: retry deadlock victims on the execution-control issue-lock transactions.
-import { retryTransientLockContention } from "./transient-lock-contention.js";
+import { retryDeadlockVictim, retryTransientLockContention } from "./transient-lock-contention.js";
 
 /** Only newly recorded control deadlines are eligible. Upgrades never replay ambiguous historical runs. */
 export async function reconcileAbandonedExecutionControl(
@@ -125,9 +125,13 @@ export async function reconcileAbandonedExecutionControl(
         // commits, so a rolled-back write never reports a false failure.
         let terminalRunToReport: typeof heartbeatRuns.$inferSelect | null = null;
         let endedRunningRun = false;
-        // Fork: retry the whole reconciliation transaction and reset its post-commit
-        // reporting state each time PostgreSQL rolls it back as a deadlock victim.
-        const repaired = await retryTransientLockContention(() => {
+        // Fork: retry the whole reconciliation transaction only when PostgreSQL rolls
+        // it back as a deadlock victim, and reset its post-commit reporting state each
+        // attempt. Do not retry lock_timeout (55P03): this transaction sets lock_timeout
+        // 1000 ms on purpose so one locked task cannot consume the reconciliation
+        // window; a lock timeout goes to the per-candidate catch. Other wrapped sites
+        // do not set lock_timeout and keep retryTransientLockContention.
+        const repaired = await retryDeadlockVictim(() => {
           endedRunningRun = false;
           terminalRunToReport = null;
           return db.transaction(async (tx) => {
