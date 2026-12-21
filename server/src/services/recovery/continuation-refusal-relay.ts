@@ -70,14 +70,17 @@ function enqueueDependencyStop(tx: Db, input: { companyId: string; issueId: stri
 /** A late assignment or a refused cap dispatch uses the very same opaque
  * notice. The recipient lock serializes sweeps and orders dependency edits. */
 export async function deliverCapNotice(db: Db, input: {
-  companyId: string; blockerId: string; issueId: string; agentId: string; actionId: string; dueBefore: Date; exhausted?: boolean;
+  companyId: string; blockerId: string; issueId: string; agentId: string; episode: string; dueBefore: Date;
+  exhausted?: boolean; sourceLocked: boolean;
 }) {
-  const { companyId, blockerId, issueId, agentId, actionId } = input;
-  const idempotencyKey = dependencyStopKey(issueId, blockerId, actionId);
+  const { companyId, blockerId, issueId, agentId, episode } = input;
+  const idempotencyKey = dependencyStopKey(issueId, blockerId, episode);
   return db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
-    // No blocker lock is held here. Take the waiting task first, like an edge edit.
-    const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+    // The assigned-work path already holds the blocker. As on the initial
+    // delivery, a conflict must restart the outer transaction, not wait here.
+    const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+      .for("update", input.sourceLocked ? { noWait: true } : {});
     if (!task || !await canReceiveDependencyStop(tx, task, agentId)) return false;
     const [blocker] = await tx.select({ id: issues.id, companyId: issues.companyId, parentId: issues.parentId,
       status: issues.status, statusVersion: issues.statusVersion, identifier: issues.identifier }).from(issues)
@@ -102,7 +105,7 @@ export async function deliverCapNotice(db: Db, input: {
         action, entityType: "issue", entityId: issueId, details: { commentId: comment.id } });
       return false;
     }
-    if (!comment) await relayDependentStops(tx, blocker, [task], actionId, edge ? "dependency" : "child");
+    if (!comment) await relayDependentStops(tx, blocker, [task], episode, edge ? "dependency" : "child");
     else await enqueueDependencyStop(tx, { companyId, issueId, agentId, commentId: comment.id, idempotencyKey });
     return true;
   });
@@ -127,8 +130,12 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   ));
   const count = row?.count ?? 0;
   const attempt = (count - 1) % CONTINUATION_CAP + 1;
-  if (attempt !== CONTINUATION_CAP && (capped || attempt !== 2)) return;
+  const completedBands = Math.floor(count / CONTINUATION_CAP);
+  if (!completedBands && (capped || attempt !== 2)) return;
   const band = Math.ceil(count / CONTINUATION_CAP);
+  // Both the board and an assigned parent own the same sixth refusal. The
+  // ledger still names that completed band after the rolling cap expires.
+  const noticeEpisode = `${episode}:${completedBands}:${CONTINUATION_CAP}`;
   const [current] = await tx.select({ id: issues.id, companyId: issues.companyId, identifier: issues.identifier,
     parentId: issues.parentId, status: issues.status, statusVersion: issues.statusVersion }).from(issues).where(and(
     eq(issues.companyId, companyId), eq(issues.id, id), eq(issues.status, issue.status), eq(issues.statusVersion, issue.statusVersion),
@@ -151,11 +158,17 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   const [recipient] = current.parentId ? await tx.select()
     .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, current.parentId))).for("update", { noWait: true }) : [];
   if (recipient?.assigneeAgentId && recipient.status !== "done" && recipient.status !== "cancelled") {
-    // At two only the parent hears. It can become a dependent or gain new readers later.
-    const recipients = await lockStopDependents(tx, current, attempt === CONTINUATION_CAP ? undefined : recipient.id);
-    const key = `${episode}:${band}:${attempt}`;
-    await relayDependentStops(tx, current, recipients, key);
-    if (!recipients.some(task => task.id === recipient.id)) await relayDependentStops(tx, current, [recipient], key, "child");
+    if (attempt === CONTINUATION_CAP || (attempt === 2 && !capped)) {
+      // At two only the parent hears. It can become a dependent or gain new readers later.
+      const recipients = await lockStopDependents(tx, current, attempt === CONTINUATION_CAP ? undefined : recipient.id);
+      const key = `${episode}:${band}:${attempt}`;
+      await relayDependentStops(tx, current, recipients, key);
+      if (!recipients.some(task => task.id === recipient.id)) await relayDependentStops(tx, current, [recipient], key, "child");
+    }
+    if (completedBands) {
+      const { recheckAssignedCap } = await import("./blocker-stall-wakeups.js");
+      await recheckAssignedCap(tx, { companyId, issueId: id, parentId: recipient.id, noticeEpisode });
+    }
     return;
   }
   if (attempt !== CONTINUATION_CAP) return;
@@ -169,12 +182,12 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   const action = await issueRecoveryActionService(tx).upsertSourceScoped({ companyId, sourceIssueId: id, kind: "stranded_assigned_issue",
     ownerType: "board", returnOwnerAgentId: assigneeAgentId, createOnly: true, fingerprint,
     cause: CONTINUATION_REFUSAL_EXHAUSTED_CAUSE, attemptCount: attempt,
-    evidence: { runId: source?.id, band, attempt },
+    evidence: { runId: source?.id, band, attempt, noticeEpisode },
     nextAction: "Automatic continuation could not start. Review the task, then retry or reassign it." });
   if (action.fingerprint !== fingerprint) return;
   const stopped = { ...current, status: "blocked" };
   if (current.status !== "blocked") await issueService(tx).updateForCompany(id, companyId, { status: "blocked" }, tx);
-  await relayDependentStops(tx, stopped, await lockStopDependents(tx, stopped), action.id);
+  await relayDependentStops(tx, stopped, await lockStopDependents(tx, stopped), noticeEpisode);
   if (current.status === "blocked") return;
   await logActivityAfterCommit(tx, { companyId, actorType: "system", actorId: "execution-recovery",
     action: "issue.updated", entityType: "issue", entityId: id,

@@ -127,6 +127,7 @@ async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PA
     kind: issueRecoveryActions.kind, cause: issueRecoveryActions.cause, status: issueRecoveryActions.status,
     ownerType: issueRecoveryActions.ownerType, nextAction: issueRecoveryActions.nextAction,
     ownerAgentId: issueRecoveryActions.ownerAgentId,
+    noticeEpisode: sql<string | null>`${issueRecoveryActions.evidence}->>'noticeEpisode'`,
     makerIssueId: sql<string | null>`${issueRecoveryActions.evidence}->>'makerIssueId'`,
     makerRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'makerRunId'`,
     issueId: issues.id, identifier: issues.identifier, title: issues.title, issueStatus: issues.status, parentId: issues.parentId,
@@ -376,13 +377,27 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
   return currentMakerStall(db, current, issueId, agentId, runId);
 }
 
-export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup,
-  opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number } = {}) {
+type SweepScope = { companyId?: string | null; issueId?: string | null; maxStalls?: number };
+type AssignedCap = { companyId: string; issueId: string; parentId: string; noticeEpisode: string };
+
+export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup, opts: SweepScope = {}) {
+  return sweepWaiters(db, opts, enqueueWakeup);
+}
+
+// The assigned parent, unlike the board, owns no recovery action. The source
+// sweep reconstructs the same completed refusal band from its durable ledger.
+export function recheckAssignedCap(tx: Db, cap: AssignedCap) {
+  return sweepWaiters(tx, { companyId: cap.companyId }, null, cap);
+}
+
+async function sweepWaiters(db: Db, opts: SweepScope, enqueueWakeup: BlockerStallWakeup | null, assignedCap?: AssignedCap) {
   const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, retryAt: null as number | null };
   const retryAt = (at: number) => { result.retryAt = result.retryAt === null ? at : Math.min(result.retryAt, at); };
   const maxStalls = opts.maxStalls ?? MAX_STALLS_PER_PASS;
-  let stalled: StallRow[];
-  if (opts.issueId) {
+  let stalled: (StallRow | (AssignedCap & { actionId: string; cause: string }))[];
+  if (assignedCap) {
+    stalled = [{ ...assignedCap, actionId: assignedCap.noticeEpisode, cause: CONTINUATION_REFUSAL_EXHAUSTED_CAUSE }];
+  } else if (opts.issueId) {
     // The per-issue sweep checks the issue itself and its own children and
     // blockers, so a stalled dependency that this sweep never visits (for
     // example an unassigned blocker) still reaches the waiting issue.
@@ -431,7 +446,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           // blockers; the stalled issue's own pass covers all of its waiters.
           opts.issueId && stall.issueId !== opts.issueId ? opts.issueId : null,
       });
-      const maker = stall.ownerType === "agent" && stall.status === "active";
+      const maker = "ownerType" in stall && stall.ownerType === "agent" && stall.status === "active";
       const waiters = maker ? await makerWaiter(db, stall) : await page.statement.execute(page.values);
       for (const waiter of waiters) {
         const idempotencyKey = issueBlockerStalledWakeKey({ waiterIssueId: waiter.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId });
@@ -444,7 +459,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         // The cap outbox becomes coalesced at admission, even when setup later
         // fails. The dispatch receipt and its run, not that link, own delivery.
         const stopKey = stall.cause === CONTINUATION_REFUSAL_EXHAUSTED_CAUSE
-          ? dependencyStopKey(waiter.id, stall.issueId, stall.actionId) : null;
+          ? dependencyStopKey(waiter.id, stall.issueId, stall.noticeEpisode ?? stall.actionId) : null;
         const keys = stopKey ? [idempotencyKey, stopKey] : [idempotencyKey];
         const [prior] = await db.select({
           hasStop: stopKey ? sql<boolean>`bool_or(${agentWakeupRequests.idempotencyKey} = ${stopKey})` : sql<boolean>`false`,
@@ -476,12 +491,14 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
             carriesStall));
         const failedRuns = Number(failed?.runs ?? 0) + Number(prior?.skipped ?? 0);
         const cap = stopKey ? { companyId: stall.companyId, blockerId: stall.issueId, issueId: waiter.id,
-          agentId: waiter.assigneeAgentId!, actionId: stall.actionId, dueBefore: new Date(Date.now() - REFUSED_WAKE_RETRY_MS) } : null;
+          agentId: waiter.assigneeAgentId!, episode: stall.noticeEpisode ?? stall.actionId,
+          dueBefore: new Date(Date.now() - REFUSED_WAKE_RETRY_MS), sourceLocked: Boolean(assignedCap) } : null;
         if (failedRuns >= MAX_FAILED_STALL_DELIVERIES) {
           if (cap) {
             const { deliverCapNotice } = await import("./continuation-refusal-relay.js");
             await deliverCapNotice(db, { ...cap, exhausted: true });
-            result.failed += 1;
+            // Reported exhaustion is settled, not a failure to enqueue work.
+            result.alreadyWoken += 1;
           } else if (maker) await recheckRefusedAssignment(db, { companyId: stall.companyId, sourceIssueId: stall.issueId,
             id: stall.actionId, cause: stall.cause, ownerType: stall.ownerType }, "exhausted");
           else result.alreadyWoken += 1;
@@ -500,7 +517,9 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         // A resource wait cancels the stall wake's run and schedules a retry
         // with no idempotency key; the retry keeps the stall in its context.
         const [carried] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.companyId, stall.companyId), eq(heartbeatRuns.agentId, waiter.assigneeAgentId!),
+          .where(and(eq(heartbeatRuns.companyId, stall.companyId),
+            // A successful notice belongs to this waiting task, not its next assignee.
+            or(eq(heartbeatRuns.agentId, waiter.assigneeAgentId!), stopKey ? eq(heartbeatRuns.status, "succeeded") : undefined),
             inArray(heartbeatRuns.status, DELIVERING_RUN_STATUSES),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
             carriesStall)).limit(1);
@@ -529,6 +548,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           else result.deferred += 1;
           continue;
         }
+        if (!enqueueWakeup || !("ownerType" in stall)) continue;
         // A private stalled issue's details never reach an agent that cannot read it.
         const readable = await agentCanRead(waiter.assigneeAgentId!, waiter.responsibleUserId, stall);
         if (maker && !readable) { result.failed += 1; continue; } // Revalidate the maker on the next recovery pass.
