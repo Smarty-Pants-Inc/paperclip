@@ -12,14 +12,17 @@ export interface RemoteWorkspaceSnapshotRetentionConfig {
 
 export const DEFAULT_SUPERSEDED_SNAPSHOT_GRACE_HOURS = 7 * 24;
 const MIN_SUPERSEDED_SNAPSHOT_GRACE_HOURS = 24;
-const MAX_SUPERSEDED_SNAPSHOT_GRACE_HOURS = 365 * 24;
 
-function loadSupersededSnapshotGraceMs(env: NodeJS.ProcessEnv) {
+/**
+ * How long a save that a newer save replaced is kept. The setting can only
+ * shorten the default seven days: it never keeps paid storage longer.
+ */
+export function loadSupersededSnapshotGraceMs(env: NodeJS.ProcessEnv = process.env) {
   const raw = env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_SUPERSEDED_GRACE_HOURS;
   if (raw === undefined) return DEFAULT_SUPERSEDED_SNAPSHOT_GRACE_HOURS * 3_600_000;
   const hours = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
-  if (!Number.isSafeInteger(hours) || hours < MIN_SUPERSEDED_SNAPSHOT_GRACE_HOURS || hours > MAX_SUPERSEDED_SNAPSHOT_GRACE_HOURS) {
-    throw new Error(`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_SUPERSEDED_GRACE_HOURS must be a whole number of hours from ${MIN_SUPERSEDED_SNAPSHOT_GRACE_HOURS} to ${MAX_SUPERSEDED_SNAPSHOT_GRACE_HOURS}`);
+  if (!Number.isSafeInteger(hours) || hours < MIN_SUPERSEDED_SNAPSHOT_GRACE_HOURS || hours > DEFAULT_SUPERSEDED_SNAPSHOT_GRACE_HOURS) {
+    throw new Error(`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_SUPERSEDED_GRACE_HOURS must be a whole number of hours from ${MIN_SUPERSEDED_SNAPSHOT_GRACE_HOURS} to ${DEFAULT_SUPERSEDED_SNAPSHOT_GRACE_HOURS}`);
   }
   return hours * 3_600_000;
 }

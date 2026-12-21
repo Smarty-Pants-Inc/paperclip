@@ -503,11 +503,14 @@ exclusion policy omits runtime transport material and proven rebuildable
 dependencies; unsupported entries fail the save.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
-references pin saved data. Unreferenced superseded versions receive a grace,
+references pin saved data. Unreferenced superseded versions receive a grace:
 seven days unless `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_SUPERSEDED_GRACE_HOURS`
-sets another whole number of hours from 24 to 8760. The grace runs from the
-retention pass that first schedules the version, so a deployment that switches
-retention on keeps every existing superseded version for at least one full grace.
+sets a shorter whole number of hours, from 24 to 168. The setting can only
+shorten the grace. A save's deadline is written when a newer save replaces it,
+from the grace in force at that moment; an existing deadline is not rewritten.
+Switching retention on claims, on its first pass, every unpinned superseded
+version whose deadline has already passed. A superseded or orphaned version
+found with no deadline gets the grace from the pass that first schedules it.
 An unfinished upload keeps its seven-day abandonment window from creation.
 Retention uses committed producer notifications and actual deadlines;
 pinned history and an empty queue do not cause recurring scans. Deletion fences
