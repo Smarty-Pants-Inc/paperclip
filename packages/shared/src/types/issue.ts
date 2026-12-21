@@ -195,6 +195,7 @@ export interface IssuePiSelectionRow {
   model: string;
   family: "anthropic" | "openai" | "deepseek" | "gemini" | null;
   aiConnection: NonNullable<IssueAssigneeAdapterOverrides["aiConnection"]> | null;
+  connectionName: string | null;
   harness: "pi_rpc";
   levels: readonly string[];
   level: string | null;

@@ -185,26 +185,27 @@ function defaultRow(scope: Scope, reason: string): PiSelectionRow {
 }
 
 async function rowsFor(db: Db, scope: Scope, ctx: Context) {
-  const rows = new Map<string, PiSelectionRow>();
   const own = ctx.own && await ctx.account(ctx.own);
   const level = piRpcThinking(parseObject(scope.agent.adapterConfig));
   const result = check(ctx, own, ctx.defaultModel, level);
   const first = result.ok ? result.row : defaultRow(scope, result.message);
-  rows.set(first.model, first);
+  // Candidates are unique by grant, and each account declares a set of models.
+  // Only the exact working default is already represented by the first row.
+  const rest: PiSelectionRow[] = [];
   function add(account: Account) {
     if (!account) return;
     for (const model of account.declared) {
-      if (rows.has(model)) continue;
+      if (first.available && account === own && model === first.model) continue;
       const levels = account.pack?.models?.get(model.slice("paperclip/".length));
       const row = check(ctx, account, model, levels?.includes(level) ? level : levels?.[0]);
-      if (row.ok) rows.set(model, row.row);
+      // A working level on an otherwise disabled default is an explicit pick, not Reset.
+      if (row.ok) rest.push({ ...row.row, isAgentDefault: false });
     }
   }
   add(own);
   for (const binding of await candidates(db, scope)) {
     if (!isDeepStrictEqual(binding, ctx.own)) add(await ctx.account(binding));
   }
-  const rest = [...rows.values()].slice(1);
   return [first, ...rest.sort((a, b) => a.family!.localeCompare(b.family!) || a.model.localeCompare(b.model))];
 }
 

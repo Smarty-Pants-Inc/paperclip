@@ -131,7 +131,7 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     expect(res.body).toMatchObject({ code, error: expect.stringMatching(message) });
   }
 
-  it("lists one installed route per model and drops a family only after its last install", async () => {
+  it("lists every installed route for a model and drops a family only after its last install", async () => {
     const f = await fixture({ task: true });
     const dedicated = await f.install("Dedicated", "responses", ["gpt-sample"], "agent");
     const first = await f.list().expect(200);
@@ -139,14 +139,39 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
       { model: claude.id, aiConnection: f.own, isAgentDefault: true, available: true, family: "anthropic" },
       { model: chat.id, aiConnection: f.deep, family: "deepseek", harness: "pi_rpc", levels: chatLevels, ...chatLimits },
       { model: open.id, aiConnection: dedicated, family: "openai", levels: open.levels },
+      { model: open.id, aiConnection: f.responses, family: "openai", levels: open.levels },
+    ]);
+    await f.remove(f.own.connectionId);
+    expect((await f.list().expect(200)).body).toMatchObject([
+      { isAgentDefault: true, available: false, unavailableReason: expect.stringMatching(/not available/i) },
+      { model: chat.id, aiConnection: f.deep },
+      { model: open.id, aiConnection: dedicated },
+      { model: open.id, aiConnection: f.responses },
     ]);
     await f.remove(dedicated.connectionId);
     expect((await f.list().expect(200)).body[2].aiConnection).toEqual(f.responses);
     await f.remove(f.responses.connectionId);
-    await f.remove(f.own.connectionId);
     expect((await f.list().expect(200)).body).toMatchObject([
       { isAgentDefault: true, available: false, unavailableReason: expect.stringMatching(/not available/i) },
       { model: chat.id, available: true },
+    ]);
+  });
+
+  it("lists every working connection for the default model even when the default is unavailable", async () => {
+    const f = await fixture({ task: true });
+    const other = await f.install("Other messages", "messages", ["claude-sample"]);
+    const direct = await f.install("Team messages", "messages", ["claude-sample"], "agent");
+    await f.remove(f.own.connectionId);
+    const listed = await f.list().expect(200);
+    for (const binding of [direct, other]) {
+      const choice = pick(binding, claude.id, "xhigh");
+      await f.save(choice).expect(200);
+      expect((await f.read().expect(200)).body.assigneeAdapterOverrides).toMatchObject(choice);
+    }
+    expect(listed.body.filter((row: { model: string }) => row.model === claude.id)).toMatchObject([
+      { isAgentDefault: true, available: false, unavailableReason: expect.stringMatching(/not available/i) },
+      { isAgentDefault: false, available: true, aiConnection: direct, connectionName: "Team messages" },
+      { isAgentDefault: false, available: true, aiConnection: other, connectionName: "Other messages" },
     ]);
   });
 
