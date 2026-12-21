@@ -42,7 +42,7 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, hasPiTaskModelChoice, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
-import { evaluatePiSelection, validatePiTaskSelection } from "../services/pi-selection-eligibility.js";
+import { validatePiTaskSelection } from "../services/pi-selection-eligibility.js";
 import { piSelectionEnvironment } from "../services/pi-selection-environment.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
@@ -11822,14 +11822,10 @@ export function issueRoutes(
       prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry,
       // A model Retry offers the same choices as Send: the pinned catalog's models and their own levels.
       validateModelCorrection: async (tx, agent, overrides) => {
-        const choice = parseObject(overrides);
-        const config = projectPaperclipRunnerTaskConfig("pi_rpc", agent.adapterConfig, parseObject(choice.adapterConfig));
-        const result = await evaluatePiSelection(tx, {
+        await validatePiTaskSelection(tx, {
           companyId: issue.companyId, agent, issueId: issue.id, responsibleUserId: req.actor.userId ?? null,
-          environmentId: await managedPiSelectionEnvironment(issue, agent, undefined, tx),
-          aiConnection: choice.aiConnection, model: config.model, level: piRpcThinking(config),
-        });
-        if (!result.ok) throw unprocessable(result.message, { code: result.code });
+          environmentId: () => managedPiSelectionEnvironment(issue, agent, undefined, tx),
+        }, overrides);
       } });
     const actor = getActorInfo(req);
     const scheduledRetryRunId = "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
@@ -16912,16 +16908,20 @@ export function issueRoutes(
       }
       if (updateFields.assigneeAdapterOverrides !== undefined) {
         const modelAgent = modelAssigneeId ? await agentsSvc.getById(modelAssigneeId) : null;
-        if (modelAgent?.companyId !== existing.companyId && (parseObject(updateFields.assigneeAdapterOverrides).aiConnection != null
-          || (modelAssigneeId && hasPiTaskModelChoice(updateFields.assigneeAdapterOverrides)))) {
+        const explicitAccount = parseObject(updateFields.assigneeAdapterOverrides).aiConnection != null;
+        // A partial projection can normalize adapter fields, not decide account eligibility.
+        // A full row includes the responsible user even when the value is null.
+        const checkAccount = explicitAccount || modelAgent?.runtimeConfig != null || existing.responsibleUserId !== undefined;
+        if (modelAgent?.companyId !== existing.companyId && (explicitAccount
+          || (checkAccount && modelAssigneeId && hasPiTaskModelChoice(updateFields.assigneeAdapterOverrides)))) {
           throw unprocessable("Choose an agent before selecting an AI connection.", { code: "pi_selection_connection_unavailable" });
         }
         if (modelAgent?.companyId === existing.companyId) {
-          updateFields.assigneeAdapterOverrides = await validatePiTaskSelection(db, {
+          updateFields.assigneeAdapterOverrides = checkAccount ? await validatePiTaskSelection(db, {
             companyId: existing.companyId, issueId: existing.id, agent: modelAgent, refreshGateway: true,
             responsibleUserId: existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null,
             environmentId: () => managedPiSelectionEnvironment(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId),
-          }, updateFields.assigneeAdapterOverrides);
+          }, updateFields.assigneeAdapterOverrides) : normalizePiIssueModelSelection(modelAgent, updateFields.assigneeAdapterOverrides);
           if (modelAgent.adapterType === "paperclip_runner" && parseObject(modelAgent.adapterConfig).provider === "pi_rpc") {
             let previous = existing.assigneeAdapterOverrides;
             // Invalid old rows must remain repairable with a qualified pick.
@@ -18293,7 +18293,7 @@ export function issueRoutes(
             if (endPiHeldTurn) {
               const target = { companyId: updated.companyId, agentId: modelAssigneeId!, issueId: id };
               await requestHeldNativeConfigurationEnd(tx as unknown as Db, target);
-              if (!updated.conversationAgentId && actor.actorType === "user") {
+              if (!updated.conversationAgentId && actor.actorType === "user" && updated.assigneeAdapterOverrides?.personPick) {
                 await releaseProviderLimitWaits(tx as unknown as Db, {
                   ...target, reason: "ai_connection_changed", actor: { actorType: "user", actorId: actor.actorId },
                   publications: postCommitActivityPublications,
@@ -22728,7 +22728,7 @@ export function issueRoutes(
               throw unprocessable("The selected AI connection is not available to this agent.", { code: "pi_selection_connection_unavailable" });
             }
             if (agent) await validatePiTaskSelection(txDb, {
-              companyId: issue.companyId, issueId: issue.id, agent, responsibleUserId: userId,
+              companyId: issue.companyId, issueId: issue.id, agent, responsibleUserId: userId, send: true,
               environmentId: () => managedPiSelectionEnvironment({ ...issue, ...lockedSelection }, agent, undefined, txDb),
             }, lockedSelection.assigneeAdapterOverrides);
           }

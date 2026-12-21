@@ -7,7 +7,7 @@ import { and, eq, or } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import {
   hasPiTaskModelChoice, isNativePiAgent, normalizePiIssueModelSelection, piChatHasRun, piChatProvider, piGatewayHeaders, piModelExcluded,
-  type PiSelectionAgent,
+  validatePiGatewayModelSelection, type PiSelectionAgent,
 } from "../adapters/pi-model-selection.js";
 import { parseObject } from "../adapters/utils.js";
 import { HttpError, unprocessable } from "../errors.js";
@@ -218,22 +218,58 @@ export async function listPiSelectionRows(db: Db, scope: Scope): Promise<PiSelec
   }
 }
 
-/** Project exactly what the runtime consumes. A task that inherits everything
- * does not opt its agent into picker validation. */
+/** An inherited Send still checks the agent's effective model. It is not
+ * a new selection: never apply those checks to a settings clear or dispatch. */
 export async function validatePiTaskSelection<T>(
   db: Db,
-  scope: Omit<Scope, "environmentId"> & { environmentId: () => Promise<string | undefined>; refreshGateway?: boolean },
+  scope: Omit<Scope, "environmentId"> & {
+    environmentId: () => Promise<Scope["environmentId"]>;
+    refreshGateway?: boolean;
+    send?: true;
+  },
   overrides: T,
 ): Promise<T> {
   const { agent } = scope;
   const { aiConnection } = parseObject(overrides);
   if (aiConnection == null && !isNativePiAgent(agent)) return overrides;
   const normalized = normalizePiIssueModelSelection(agent, overrides);
-  if (aiConnection == null && !hasPiTaskModelChoice(normalized)) return normalized;
+  if (aiConnection == null && !hasPiTaskModelChoice(normalized)) {
+    if (scope.send) await validatePiGatewayModelSelection(db, agent, scope.responsibleUserId, normalized, {
+      id: scope.issueId, environmentId: scope.environmentId, send: true,
+    });
+    return normalized;
+  }
+
   const config = parseObject(parseObject(normalized).adapterConfig);
   const effective = projectPaperclipRunnerTaskConfig("pi_rpc", agent.adapterConfig, config);
+  const configured = parseObject(agent.runtimeConfig).aiConnection;
+  const binding = aiRuntimeConnectionBindingSchema.safeParse(configured).data;
+  if (aiConnection == null) {
+    if (typeof effective.model === "string" && piModelExcluded(effective.model.replace(/^[^/]+\//, ""))) {
+      throw unprocessable(noModel.message, { code: noModel.code, retryability: "requires_action" });
+    }
+    // A direct provider has no gateway catalog. Never treat a malformed binding as a direct provider.
+    if (configured == null) return normalized;
+    if (!binding || binding.mode === "router") {
+      throw unprocessable(unavailable.message, { code: unavailable.code, retryability: "requires_action" });
+    }
+  }
+  const environmentId = await scope.environmentId();
+  if (aiConnection == null && (binding?.mode !== "shared" || environmentId === null)) {
+    // Ordinary settings on the agent's own account retain the gateway preflight.
+    // Only a settings PATCH may refresh it; locked writes, Retry and admission read the cache.
+    const saved = parseObject(agent.adapterConfig).model;
+    const from = typeof saved === "string" && family(saved);
+    const to = typeof effective.model === "string" && family(effective.model);
+    if (from && to && from !== to) throw unprocessable(noModel.message, { code: noModel.code, retryability: "requires_action" });
+    await validatePiGatewayModelSelection(db, agent, scope.responsibleUserId, normalized, {
+      id: scope.issueId, environmentId: async () => environmentId, send: scope.refreshGateway ? undefined : true,
+      requireConnection: true,
+    });
+    return normalized;
+  }
   const result = await evaluatePiSelection(db, {
-    ...scope, environmentId: await scope.environmentId(), aiConnection,
+    ...scope, environmentId, aiConnection,
     model: aiConnection != null ? config.model : effective.model, level: piRpcThinking(effective),
   });
   if (!result.ok) throw unprocessable(result.message, { code: result.code, retryability: "requires_action" });

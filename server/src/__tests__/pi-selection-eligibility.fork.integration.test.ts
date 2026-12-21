@@ -290,6 +290,57 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
       .where(eq(issueComments.issueId, f.issueId))).toEqual([{ body: "Continue" }]);
   });
 
+  it("checks inherited reasoning on Send, before writing the comment", async () => {
+    const f = await fixture();
+    await ctx.db.update(agents).set({ status: "paused",
+      adapterConfig: { provider: "pi_rpc", model: claude.id, piRpcThinkingLevel: "max" },
+    }).where(eq(agents.id, f.agentId));
+    const result = await f.send();
+    expect(result.status).toBe(422);
+    expect(result.body.error).toMatch(/does not offer max reasoning/);
+    expect(await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).toHaveLength(0);
+  });
+
+  it("checks the inherited model against the cached offer after clearing a choice", async () => {
+    const f = await fixture({ known: true });
+    await ctx.db.update(agents).set({ status: "paused",
+      adapterConfig: { provider: "pi_rpc", model: "paperclip/claude-other", piRpcThinkingLevel: "xhigh" },
+    }).where(eq(agents.id, f.agentId));
+    await f.save(pick(undefined, claude.id)).expect(200);
+    await f.save(null).expect(200);
+    const result = await f.send();
+    expect(result.status).toBe(422);
+    expect(result.body.error).toMatch(/not offered by the gateway/);
+  });
+
+  it("saves and sends a direct provider model without choosing a shared connection", async () => {
+    const f = await fixture();
+    await ctx.db.update(agents).set({ status: "paused", runtimeConfig: {},
+      adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-sample", piRpcThinkingLevel: "high" },
+    }).where(eq(agents.id, f.agentId));
+    const choice = pick(undefined, "anthropic/claude-other");
+    await f.save(choice).expect(200);
+    expect((await f.read()).body.assigneeAdapterOverrides.adapterConfig.model).toBe(choice.adapterConfig.model);
+    await f.send(choice).expect(201);
+  });
+
+  it.each(["local", "kubernetes"])("keeps model-only settings without a sandbox catalog on %s", async mode => {
+    const f = await fixture();
+    await ctx.db.insert(environments).values({ name: "Local", driver: "local" }).onConflictDoNothing();
+    const [local] = await ctx.db.select().from(environments).where(eq(environments.driver, "local"));
+    await ctx.db.update(agents).set({ status: "paused", ...(mode === "local" ? { defaultEnvironmentId: local.id } : {}) })
+      .where(eq(agents.id, f.agentId));
+    if (mode === "kubernetes") await ctx.db.update(instanceSettings).set({ general: { executionMode: mode } });
+    try {
+      const choice = pick(undefined, claude.id);
+      await f.save(choice).expect(200);
+      await f.send(choice).expect(201);
+      await f.save(pick(f.responses, open.id, "high")).expect(422);
+    } finally {
+      if (mode === "kubernetes") await ctx.db.update(instanceSettings).set({ general: {} });
+    }
+  });
+
   it("uses the selected gateway's list and only retains an unchanged eligible chat choice with a prior run", async () => {
     const f = await fixture({ known: true });
     const chosen = pick(f.responses, open.id, "high");

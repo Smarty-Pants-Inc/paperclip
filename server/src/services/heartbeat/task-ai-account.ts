@@ -3,8 +3,10 @@ import { type Db, type agents, heartbeatRuns } from "@paperclipai/db";
 import { aiConnectionMetadataSchema, aiRuntimeConnectionBindingSchema, type AiConnectionBinding } from "@paperclipai/shared";
 import { hasPiTaskModelChoice, isNativePiAgent } from "../../adapters/pi-model-selection.js";
 import { parseObject } from "../../adapters/utils.js";
+import { HttpError } from "../../errors.js";
 import { readAiConnectionConfigurationFailure } from "../ai-connection-configuration-failure.js";
-import { evaluatePiSelection } from "../pi-selection-eligibility.js";
+import { validatePiTaskSelection } from "../pi-selection-eligibility.js";
+import { piSelectionEnvironment } from "../pi-selection-environment.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import type { parseIssueAssigneeAdapterOverrides } from "../execution-workspace-policy.js";
@@ -83,17 +85,24 @@ export async function admitTaskAiSelection(db: Db, input: {
     if (!written) refuse("pi_admission_changed", "This run is no longer waiting for a model choice. Start a new run.");
   }
   if (!input.pool && (pick || hasPiTaskModelChoice(overrides))) {
-    const result = await evaluatePiSelection(db, {
-      companyId: run.companyId, agent, responsibleUserId, issueId, environmentId,
-      model: pick && !overrides?.adapterConfig?.model ? null : model, level, aiConnection: pick,
-    });
-    if (!result.ok) {
-      if (needsRepair && result.code === "pi_selection_connection_unavailable") {
-        throw new ConfigurationIncompleteFailure(result.message, {
+    try {
+      await validatePiTaskSelection(db, {
+        companyId: run.companyId, agent, responsibleUserId, issueId,
+        environmentId: async () => {
+          if (!environmentId) return undefined;
+          if (pick) return environmentId;
+          return piSelectionEnvironment(db, { companyId: run.companyId }, { ...agent, defaultEnvironmentId: environmentId });
+        },
+      }, overrides);
+    } catch (error) {
+      if (!(error instanceof HttpError)) throw error;
+      const code = parseObject(error.details).code;
+      if (needsRepair && (code === "pi_selection_connection_unavailable" || code === "ai_connection_unavailable")) {
+        throw new ConfigurationIncompleteFailure(error.message, {
           configurationIncomplete: { reason: "ai_connection_unavailable", selectionFailure: "ai_connection_unavailable" },
         });
       }
-      refuse(result.code, result.message);
+      refuse(typeof code === "string" ? code : "pi_selection_model_unavailable", error.message);
     }
   }
   return resuming ? run.contextSnapshot?.aiSelection : selection;

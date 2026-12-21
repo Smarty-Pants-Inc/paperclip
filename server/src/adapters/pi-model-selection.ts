@@ -199,8 +199,9 @@ export function validatePiReasoningSelection(
 export type PiSelectionAgent = { id: string; companyId: string; adapterType: string; adapterConfig: unknown; runtimeConfig: unknown };
 
 type PiChatScope = {
-  id: string;
-  environmentId: () => Promise<string | undefined>;
+  id?: string | null;
+  environmentId: () => Promise<string | null | undefined>;
+  requireConnection?: boolean;
   // A Send makes no network call: it reads only a fresh cached gateway list.
   send?: true;
 };
@@ -258,6 +259,7 @@ async function getPiGatewaySelection(
   agent: PiSelectionAgent,
   responsibleUserId: string | null,
   overrides: unknown,
+  requireConnection = false,
 ) {
   const saved = parseObject(agent.adapterConfig);
   if (agent.adapterType !== "paperclip_runner" || saved.provider !== "pi_rpc") return;
@@ -275,7 +277,10 @@ async function getPiGatewaySelection(
   const selection = await service.select({ companyId: agent.companyId, agentId: agent.id, userId: responsibleUserId,
     adapterType: agent.adapterType, runnerProvider: "pi_rpc", model: config.model, binding,
     allowLegacyValidation: picked == null,
-  }).catch(() => null);
+  }).catch(error => {
+    if (requireConnection) throw error;
+    return null;
+  });
   if (!selection) return; // Existing connection validation owns access/config errors.
   const route = aiConnectionMetadataSchema.safeParse(selection.connection.config.ai).data?.routing;
   if (!route || !["gateway", "local"].includes(route.kind)) return;
@@ -308,7 +313,7 @@ export async function validatePiGatewayModelSelection(
 ): Promise<void> {
   const send = managedChat?.send;
   const effectiveOverrides = send ? normalizePiIssueModelSelection(agent, overrides) : overrides;
-  const selection = await getPiGatewaySelection(db, agent, responsibleUserId, effectiveOverrides);
+  const selection = await getPiGatewaySelection(db, agent, responsibleUserId, effectiveOverrides, managedChat?.requireConnection);
   if (!selection) return;
   const { config, model, protocol, url, connectionId, headers } = selection;
   // A settings write keeps the bounded gateway preflight before persistence. An unknown gateway list allows the
@@ -329,7 +334,7 @@ export async function validatePiGatewayModelSelection(
   const levels = catalog.get(id);
   if (!levels) {
     // A chat with runs may keep a model the catalog does not list; only a listed model has levels to check.
-    if (await piChatHasRun(db, agent.companyId, managedChat.id)) return;
+    if (managedChat.id && await piChatHasRun(db, agent.companyId, managedChat.id)) return;
     throw unprocessable(`Pi cannot use model ${JSON.stringify(model)}: it is not in the chat catalog for this connection.`);
   }
   const level = piRpcThinking(config);

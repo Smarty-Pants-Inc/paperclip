@@ -8,7 +8,8 @@ import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 /** Resolve the same catalog for route preflight, chat admission and direct
- * issue writes. Only a restricted assignment can override placement. */
+ * issue writes. Null means local or Kubernetes (no sandbox catalog);
+ * undefined is not evidence that a catalog is unnecessary. */
 export async function piSelectionEnvironment(
   db: Db,
   issue: { companyId: string; projectId?: string | null; executionPolicy?: unknown; executionWorkspaceSettings?: unknown },
@@ -17,7 +18,8 @@ export async function piSelectionEnvironment(
 ) {
   if (!isNativePiAgent(agent)) return undefined;
   const settings = await instanceSettingsService(db).getReadOnly();
-  if (!settings || settings.general.executionMode === "kubernetes") return undefined;
+  if (!settings) return undefined;
+  if (settings.general.executionMode === "kubernetes") return null;
   const selected = submittedEnvironmentId !== undefined ? submittedEnvironmentId
     : parseIssueExecutionWorkspaceSettings(issue.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId;
   let id = agent.defaultEnvironmentId ?? settings.defaultEnvironmentId;
@@ -35,7 +37,8 @@ export async function piSelectionEnvironment(
   }
   const service = environmentService(db);
   let environment = id ? await service.getById(id) : null;
-  if ((!id || environment?.driver === "local") && managedSandboxRequired(settings.experimental)) {
+  if (!id || environment?.driver === "local") {
+    if (!managedSandboxRequired(settings.experimental)) return !id || environment?.status === "active" ? null : undefined;
     environment = await service.findManagedSandboxEnvironment(issue.companyId);
   }
   return piChatCatalogEnvironmentId(environment, settings);
