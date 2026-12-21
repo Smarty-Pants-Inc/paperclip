@@ -44,7 +44,8 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  * - P's own switch is on, read again under the card's lock;
  * - P's inbox agent policy is not `disabled`, and an `allowlist` names the agent;
  * - the run was started by P's own message in P's own chat with this agent, and by nothing else;
- * - none of P's primary agents (in any company) raised the card or requested the approval;
+ * - none of P's primary agents raised the card or requested the approval (read in the card's company: a card's creator
+ *   is an agent of that company, and so is P's primary agent there);
  * - the card is not marked `own_click_required`;
  * - a company cap of `human_only` for that kind of card, or a quality review, keeps the card on-card (as the relay).
  *
@@ -204,12 +205,16 @@ function audienceIsPersonal(audience: AttentionAudience | null | undefined, user
   return (OWNER_PRIMARY_AGENT_AUDIENCE_REASONS as readonly string[]).includes(audience.reason) ? audience.reason : null;
 }
 
-/** Every agent that is P's primary agent in any company on this server. */
-async function personPrimaryAgentIds(db: Db, userId: string): Promise<Set<string>> {
+/**
+ * P's primary agent in the card's company. Read in that company only: a card's creator and an approval's requester are
+ * agents of the card's company, and a person's primary agent in a company is always one of that company's own agents,
+ * so P's primary agents elsewhere could never match, and no other company's rows are read.
+ */
+async function personPrimaryAgentIds(db: Db, companyId: string, userId: string): Promise<Set<string>> {
   const rows = await db
     .select({ primaryAgentId: userCompanyPreferences.primaryAgentId })
     .from(userCompanyPreferences)
-    .where(eq(userCompanyPreferences.userId, userId));
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId)));
   return new Set(rows.map((row) => row.primaryAgentId).filter((id): id is string => Boolean(id)));
 }
 
@@ -351,7 +356,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
   if (!origin.ok) return refused(origin.code, baseDetails, origin.message);
 
   // None of P's primary agents raised it.
-  const ownAgents = await personPrimaryAgentIds(db, forUserId);
+  const ownAgents = await personPrimaryAgentIds(db, companyId, forUserId);
   if (card.sourceKind === "issue_thread_interaction") {
     const interaction = card.interaction;
     // This agent, its run, or any other primary agent of the person raised it: the person's own word is needed.

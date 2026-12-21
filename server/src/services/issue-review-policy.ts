@@ -166,8 +166,10 @@ export async function assertIssueReviewVerdictActorAllowed(
 }
 
 /**
- * Whether the review was sent by the person, by this agent, or by another primary agent of the person (in any
- * company). A person's own primary agent never gives the verdict on such a review for them.
+ * Whether the review was sent by the person, by this agent, or by another primary agent of the person. A person's own
+ * primary agent never gives the verdict on such a review for them. Read in the task's company only: the requester is
+ * an agent of that company, and a person's primary agent there is always one of its own agents, so no other company's
+ * rows are read.
  */
 async function reviewSentByPersonOrTheirAgents(
   db: Db,
@@ -182,7 +184,8 @@ async function reviewSentByPersonOrTheirAgents(
   const [owned] = await db
     .select({ id: userCompanyPreferences.id })
     .from(userCompanyPreferences)
-    .where(and(eq(userCompanyPreferences.userId, personUserId), eq(userCompanyPreferences.primaryAgentId, requester.id)))
+    .where(and(eq(userCompanyPreferences.companyId, issue.companyId), eq(userCompanyPreferences.userId, personUserId),
+      eq(userCompanyPreferences.primaryAgentId, requester.id)))
     .limit(1);
   return Boolean(owned);
 }
