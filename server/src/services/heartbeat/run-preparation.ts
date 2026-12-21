@@ -3255,7 +3255,8 @@ export async function buildPaperclipWakePayload(input: {
   };
   if (payload.issue) description?.bind(payload.issue, "description");
   if (payload.continuationSummary) summary?.bind(payload.continuationSummary, "body");
-  return maskForProvider(payload);
+  // Keep the same field root here and when masking again after environment setup.
+  return maskForProvider({ paperclipWake: payload }).paperclipWake;
 }
 
 function readNonEmptyString(value: unknown): string | null {

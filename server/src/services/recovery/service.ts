@@ -225,6 +225,7 @@ import {
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
+  refusedCommentNextAction,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
@@ -3195,6 +3196,7 @@ export function recoveryService(
       issue: input.issue,
       latestRun: input.latestRun,
     });
+    const changeInput = refusedCommentNextAction(input.latestRun);
     const refusal = isAssignmentRefusal(recoveryCause) && input.latestRun?.agentId === input.issue.assigneeAgentId
       ? await refusedAssignmentRoute(database as Db, input.issue) : null;
     // The persisted failure is historical. A repaired assignment needs no corrective instruction.
@@ -3238,8 +3240,7 @@ export function recoveryService(
       evidenceOnCreate: refusal
         ? { routingPolicy: REFUSED_ASSIGNMENT_POLICY, makerIssueId: refusal.maker?.issueId ?? null, makerRunId: refusal.maker?.runId ?? null }
         : isProviderQuotaWait || isEnvironmentProviderWait ? {} : { routingPolicy: STRANDED_BOARD_ESCALATION_POLICY },
-      nextAction: refusal ? refusal.nextAction
-        : isClaudeCodeVersionFailure(input.latestRun)
+      nextAction: changeInput ?? refusal?.nextAction ?? (isClaudeCodeVersionFailure(input.latestRun)
           ? describeClaudeCodeVersionFailure(input.latestRun)
           : recoveryCause === SUCCESSFUL_RUN_MISSING_STATE_REASON
           ? "The agent finished without saying whether the task is done. Mark the task done if it is, or press Retry to let the agent continue from the saved work."
@@ -3266,7 +3267,7 @@ export function recoveryService(
                       ).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
                       ? input.notice?.nextAction ?? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
-                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
+                      : RETRY_FROM_SAVED_WORK_NEXT_ACTION),
       wakePolicy: refusal
         ? { type: refusal.maker ? "bounded_recovery_owner" : "board_escalation", reason: recoveryCause, preservesSourceAssignee: true }
         : isProviderQuotaWait

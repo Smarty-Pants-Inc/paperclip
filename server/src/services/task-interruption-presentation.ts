@@ -22,6 +22,7 @@ import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks, describeClaudeCodeV
 import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
+import { refusedCommentField } from "./provider-input-redaction.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
@@ -375,6 +376,10 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
       sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null }),
       responsibility: "user", state: "waiting_for_user", canRetry: false,
       retryRefusal: { code: "task_retry_saved_files_restored", message: GIT_STATE_RESTORED_TEXT } };
+  if (presentation && presentation.state !== "resolved" && input.run?.status === "failed"
+    && input.run.agentId === issue.assigneeAgentId && refusedCommentField(input.run)) {
+    presentation = { ...presentation, canRetry: false, failure: classifiedRunFailure(input.run) };
+  }
   if (input.question && !["done", "cancelled"].includes(issue.status) && !["running", "queued"].includes(input.run?.status ?? "")
       && presentation?.responsibility !== "user")
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",

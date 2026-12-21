@@ -1,4 +1,5 @@
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
+import { refusedCommentField } from "./provider-input-redaction.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -492,7 +493,7 @@ async function canRetryStoppedRunIds(db: Db, companyId: string, runs: readonly B
   const retryable = new Set<string>();
   const cancelledCandidates: BlockerRun[] = [];
   for (const run of runs) {
-    if (run.errorCode === "native_session_cleanup_quarantined") continue;
+    if (run.errorCode === "native_session_cleanup_quarantined" || refusedCommentField(run)) continue;
     if (["failed", "timed_out"].includes(run.status) || canContinueCancelledRun(run)) { retryable.add(run.id); continue; }
     if (run.status === "cancelled" && run.finishedAt && !run.processPid && !run.processGroupId && !run.processStartedAt && !run.sessionIdAfter) {
       cancelledCandidates.push(run);

@@ -2,7 +2,7 @@ import { and, eq, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
-import { logActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { redactionForms, redactRegisteredSecretValues, registeredSecretEdges, registeredSecretValuesForRuns } from "./run-secret-redaction.js";
 
 /**
@@ -187,6 +187,41 @@ function holdsRegisteredValue(text: string, values: string[]) {
 const ID_KEY = /^(?:id|ids|identifier|.*(?:Id|Ids))$/;
 /** A server-minted id: never derived from input, so only an eight-character value is looked for in it, as in a receipt. */
 const MINTED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Only publish schema names and array positions. A stored metadata map can
+// use arbitrary data (including a registered value) as a key at any depth.
+const COMMENT_FIELD = /^paperclipWake\.comments\[\d{1,5}\](?:\.(?:id|issueId|author\.id|authorType|metadata(?:\.sections\[\d{1,3}\]\.rows\[\d{1,3}\]\.(?:type|agentId|runId|issueId|identifier))?))?$/;
+
+export class RefusedWakeComment extends Error {
+  constructor(readonly commentId: string, readonly fieldPath: string) {
+    super(PROVIDER_INPUT_ID_HOLDS_VALUE);
+  }
+}
+
+export function refusedCommentField(run: { errorCode?: string | null; resultJson?: unknown } | null | undefined): string | null {
+  if (run?.errorCode !== "setup_failed") return null;
+  const refusal = (run.resultJson as { providerInputRefusal?: { code?: unknown; fieldPath?: unknown } } | null)?.providerInputRefusal;
+  return refusal?.code === PROVIDER_INPUT_ID_HOLDS_VALUE && typeof refusal.fieldPath === "string" && COMMENT_FIELD.test(refusal.fieldPath)
+    ? refusal.fieldPath : null;
+}
+
+function refusedField(values: string[], path: string | null, commentId?: string) {
+  if (path && commentId && MINTED_ID.test(commentId) && !holdsRegisteredValue(commentId, values)) {
+    const field = COMMENT_FIELD.test(path) ? path : path.match(/^paperclipWake\.comments\[\d{1,5}\](?:\.metadata\b)?/)?.[0];
+    if (field && !dataHoldsRegisteredValue(field, values)) return new RefusedWakeComment(commentId, field);
+  }
+  return new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+}
+
+// Track only the wake's comment array. Never construct a path from a data key.
+const COMMENT_KEYS = new Set(["id", "issueId", "author", "authorType", "metadata", "sections", "rows", "type", "agentId", "runId", "identifier"]);
+function commentPath(path: string | null, key: string): string | null {
+  if (path === null) return null;
+  if (path === "") return key === "paperclipWake" ? key : null;
+  if (path === "paperclipWake") return key === "comments" ? "paperclipWake.comments" : null;
+  return `${path}.${COMMENT_KEYS.has(key) ? key : "?"}`;
+}
+
 /** A fixed protocol field name (a schema key, a wake key): written by the code, never data, so never checked. An agent that
  * registers a value equal to one cannot block input. */
 const FIELD_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -213,28 +248,34 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
  * shape are kept exactly (an answer keyed by its question's id keeps that key and its answer). The registry redaction's
  * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
  */
-function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcerpts, key?: string, inMetadata = false): T {
+function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcerpts, key?: string, inMetadata = false,
+  path: string | null = "", commentId?: string): T {
   if (typeof value === "string") {
     if (key === undefined || !PROTOCOL_KEY.test(key)) return maskRegisteredProviderText(value, values) as T;
     // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
-    if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw refusedField(values, path, commentId);
     return value;
   }
   // Only schema fields can open a data map. Its keys (including a question named "metadata"
   // or "answers") are data, not field names. An array at the same path contains records.
   const dataMap = DATA_KEYED.has(key ?? "");
-  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, sources,
-    dataMap ? undefined : key, inMetadata)) as T;
+  if (Array.isArray(value)) return value.map((item, index) => {
+    // Use the actual projected comment, not the triggering ID: a wake may
+    // combine several authors' messages and omit some from its preview.
+    const id = path === "paperclipWake.comments" && item?.authorType === "user" && typeof item.id === "string"
+      ? item.id : commentId;
+    return maskProviderText(item, values, sources, dataMap ? undefined : key, inMetadata, path ? `${path}[${index}]` : null, id);
+  }) as T;
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
   const fields = sources?.get(value);
   const copy = Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => {
     if ((inMetadata || dataMap || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
-      throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+      throw refusedField(values, path, commentId);
     // Never treat a cut edge as the end of the source. Refresh even when this object is already a projection.
     const project = fields?.get(entryKey);
     const field = dataMap ? undefined : entryKey;
     return [entryKey, project ? project(raw => maskProviderText(raw, values))
-      : maskProviderText(entry, values, sources, field, inMetadata || field === "metadata")];
+      : maskProviderText(entry, values, sources, field, inMetadata || field === "metadata", commentPath(path, entryKey), commentId)];
   }));
   if (fields) sources!.set(copy, fields);
   return copy as T;
@@ -302,16 +343,38 @@ export function providerInputFailureCode(error: unknown) {
 /** The reason of a notice about an answer a later run leaves out (withheld-answers.ts): it may have been sent before. */
 export const PROVIDER_INPUT_ANSWER_WITHHELD = "provider_input_answer_withheld";
 
-export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: string; issueId: string; interactionId: string;
-  /** The default covers any reason the answer could not be masked safely. */
-  reason?: string }, publications: ActivityPublication[]) {
-  const key = `unmaskable-answer:${input.interactionId}`;
+export async function writeRefusedCommentNotice(db: Db, companyId: string, issueId: string, refusal: RefusedWakeComment) {
+  const publications: ActivityPublication[] = [];
+  await db.transaction(async tx => {
+    const [comment] = await tx.select({ userId: issueComments.authorUserId }).from(issueComments).where(and(
+      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, refusal.commentId),
+      eq(issueComments.authorType, "user"), sql`${issueComments.deletedAt} is null`,
+    ));
+    if (comment?.userId) await writeUnmaskableNotice(tx as unknown as Db, {
+      companyId, issueId, commentId: refusal.commentId, fieldPath: refusal.fieldPath, reason: PROVIDER_INPUT_ID_HOLDS_VALUE,
+    }, publications);
+  });
+  publications.forEach(publishActivity);
+}
+
+type UnmaskableAnswer = { companyId: string; issueId: string; interactionId: string; reason?: string };
+export function writeUnmaskableAnswerNotice(tx: Db, input: UnmaskableAnswer, publications: ActivityPublication[]) {
+  return writeUnmaskableNotice(tx, input, publications);
+}
+
+async function writeUnmaskableNotice(tx: Db, input: UnmaskableAnswer | {
+  companyId: string; issueId: string; reason: string; commentId: string; fieldPath: string;
+}, publications: ActivityPublication[]) {
+  const comment = "commentId" in input;
+  const key = comment ? `unmaskable-comment:${input.commentId}` : `unmaskable-answer:${input.interactionId}`;
   const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueComments.clientRequestId, key),
   )).limit(1);
   if (existing) return;
   const { issueService } = await import("./issues.js");
-  const body = input.reason === PROVIDER_INPUT_MASKED_TOO_LONG
+  const body = comment
+    ? `Your message was not sent to the agent. The field ${input.fieldPath} contains a secret value that Paperclip cannot hide. Change the reference and send the message again.`
+    : input.reason === PROVIDER_INPUT_MASKED_TOO_LONG
     ? "Your answer was not sent to the agent: it is too long for the agent to take, once this task's secret values are " +
       "hidden. It stays on its card. Send a shorter answer as a message."
     : input.reason === PROVIDER_INPUT_ANSWER_TOO_LARGE
@@ -328,12 +391,13 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
   const notice = await issueService(tx).addComment(input.issueId, body, {}, {
     authorType: "system", clientRequestId: key,
     presentation: { kind: "system_notice", tone: "warning", detailsDefaultOpen: true, density: "compact",
-      title: input.reason === PROVIDER_INPUT_ANSWER_WITHHELD ? "Answer not passed to the agent" : "Answer not sent" },
+      title: comment ? "Message not sent" : input.reason === PROVIDER_INPUT_ANSWER_WITHHELD ? "Answer not passed to the agent" : "Answer not sent" },
   }, tx);
   await logActivity(tx, {
-    companyId: input.companyId, actorType: "system", actorId: "question-response-delivery", action: "issue.comment_added",
+    companyId: input.companyId, actorType: "system", actorId: comment ? "heartbeat" : "question-response-delivery", action: "issue.comment_added",
     entityType: "issue", entityId: input.issueId,
-    details: { commentId: notice.id, source: input.reason ?? PROVIDER_INPUT_UNMASKABLE, interactionId: input.interactionId },
+    details: { commentId: notice.id, source: input.reason ?? PROVIDER_INPUT_UNMASKABLE,
+      ...(comment ? { wakeCommentId: input.commentId } : { interactionId: input.interactionId }) },
   }, publications);
 }
 
