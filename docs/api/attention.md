@@ -47,7 +47,9 @@ or `needs_retry`. The provider's `resetAt` and Paperclip's scheduled
 Routing uses explicit recipients, chat ownership, review participants, task
 assignees, then human instigators. If none applies, the task's responsible user
 comes before the project and company decision owners, provided that user is an
-active company member. This affects placement, not permission to act.
+active company member who can read the task. For approvals, that member must
+be able to read every linked task and task referenced in the payload.
+This affects placement, not permission to act.
 A card with no owner enters Unassigned. After seven days it moves to Company. A required
 request that waits 30 days escalates to the configured decision owner or Company.
 Task privacy still applies. Escalation keeps the request pending and its gate closed.

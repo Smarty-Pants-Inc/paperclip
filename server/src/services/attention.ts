@@ -91,6 +91,7 @@ import {
   authorizationService,
   canActorReadApproval,
   issueReadSqlCondition,
+  memberIssueReadSqlCondition,
   type AuthorizationActor,
 } from "./authorization.js";
 import { cacheInvalidationBus } from "./cache-invalidation-bus.js";
@@ -1251,13 +1252,8 @@ function resolveBlockingIssue(
   return null;
 }
 
-/**
- * Raw audience inputs a single source branch already has in hand. The resolver
- * reads these plus the per-issue context; it deliberately has no field for
- * `responsibleUserId`, the routine creator, a connected account, the agent
- * owner, or a manual routine starter, so it is structurally impossible to route
- * a card by any of them (PAP-749 plan §1, Rule 2).
- */
+/** Search ancestors for the human instigator only. The responsible member
+ * must come from the starting task and be able to read the card. */
 export const MAX_INSTIGATOR_CHAIN_DEPTH = 50;
 
 export type AttentionObligationHint = { key: string; anchor: boolean };
@@ -1412,7 +1408,8 @@ export async function resolveIssueAudienceContextMap(
               and cm.principal_type = 'user'
               and cm.principal_id = ${issues.responsibleUserId}
               and cm.status = 'active'
-          ) then ${issues.responsibleUserId} else null end`,
+          ) and ${memberIssueReadSqlCondition(sql`${issues.responsibleUserId}`)}
+            then ${issues.responsibleUserId} else null end`,
           projectOwnerUserId: sql<string | null>`case when ${projects.decisionOwnerUserId} is not null and exists (
             select 1 from ${companyMemberships} cm
             where cm.company_id = ${companyId}
@@ -1713,7 +1710,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(approval.updatedAt),
             relatedIssue: null,
             detail: approvalDetail(approval.type, approval.payload),
-          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
+          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId,
+            readableApprovalUserId: approval.readableApprovalUserId }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
             // resubmission with a revised proposal; comments do not touch it.
             content: approval.changeContent,
