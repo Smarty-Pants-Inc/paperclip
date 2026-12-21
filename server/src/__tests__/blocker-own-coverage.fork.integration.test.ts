@@ -24,7 +24,6 @@ import { failSystemRecovery, readStopProofRecovery, readSystemRecovery, reserveS
   STOP_PROOF_MAX_REARMS, SYSTEM_RECOVERY_MAX_RETRIES } from "../services/system-recovery-state.js";
 import { rearmExhaustedStopProof } from "../services/workspace-recovery-stop-proof.js";
 import { retainedWorkspaceCandidates } from "../services/workspace-recovery.js";
-import { adoptHistoricalWorkspaceRecoveries } from "../services/workspace-recovery-backfill.js";
 import { continueHeldExecutions, recordFreshContinuationCheck, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
@@ -404,24 +403,25 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     await checkSave(f, !overdue);
   });
 
-  it.each(["scheduled", "running", "awaiting_evidence", "exhausted", "not adopted", "overdue", "complete"])(
+  it.each(["scheduled", "running", "awaiting_evidence", "exhausted", "not adopted", "overdue", "complete", "ambiguous allocation"])(
     "checks a continuation hold's own file save alongside a spent save: %s", async phase => {
       const f = await fileRecovery("none", phase === "overdue"
         ? { finishedAt: Date.now() - SAVED_WORK_RECOVERY_START_BOUND_MS - 60_000 } : {});
       const { companyId, issueId, runId } = f;
       const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-      const action = await issueRecoveryActionService(h.db).upsertSourceScoped({
-        companyId, sourceIssueId: issueId, returnOwnerAgentId: run.agentId, kind: "active_run_watchdog", ownerType: "system",
-        cause: NATIVE_TERMINAL_HOLD_CAUSE, fingerprint: `native-continuation:${runId}`,
-        evidence: { runId, originalFailureCode: run.errorCode }, nextAction: "The run stopped before it finished.",
-        maxAttempts: 3, wakePolicy: null, supersedeOnIdentityChange: true,
-      });
       const [lease] = await h.db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
         provider: "daytona", providerLeaseId: randomUUID(), status: "active", leasePolicy: "retain_on_failure",
         metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } }).returning();
-      // Backfill can adopt this existing incident before the separate file writer lands.
-      // Never rely on the order in which two rows for the same run are scanned.
-      if (phase !== "not adopted") await adoptHistoricalWorkspaceRecoveries(h.db);
+      // Pin the historical backfill's source. Changing which incident a future
+      // backfill chooses cannot remove the work already adopted by this one.
+      const action = await issueRecoveryActionService(h.db).upsertSourceScoped({
+        companyId, sourceIssueId: issueId, returnOwnerAgentId: run.agentId, kind: "active_run_watchdog", ownerType: "system",
+        cause: NATIVE_TERMINAL_HOLD_CAUSE, fingerprint: `native-continuation:${runId}`,
+        evidence: { runId, originalFailureCode: run.errorCode, ...(phase === "not adopted" ? {} : {
+          historicalWorkspaceSource: { schema: "paperclip.historical-workspace-source.v1", runId, leaseIds: [lease.id] },
+        }) }, nextAction: "The run stopped before it finished.", maxAttempts: 3, wakePolicy: null, supersedeOnIdentityChange: true,
+      });
+      if (phase !== "not adopted") await adoptSystemRecovery(h.db, { companyId, issueId, runId, actionId: action.id });
       const read = async (id: string) => (await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)))[0]!;
       const continuation = await read(action.id);
       expect(continuation).toMatchObject({ status: "active", ownerType: "system", cause: NATIVE_TERMINAL_HOLD_CAUSE });
@@ -444,7 +444,13 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
         expect(next.state).toBe(target);
         expect(await updateSystemRecovery(h.db, source, running, next)).toBe(true);
       }
-      await advance(files.id, "exhausted");
+      if (phase === "ambiguous allocation") await advance(files.id, "exhausted");
+      else {
+        // An unconfirmed stop has its own re-arm coverage. Exhaust a provider
+        // failure instead, so the separate save cannot explain the result.
+        const { state } = await exhaustSave(f, files, new SystemRecoveryFailure("provider_unavailable", "retry_transient"), Date.now());
+        expect(state).toMatchObject({ attempts: 6, failure: { code: "provider_unavailable" } });
+      }
       expect(await read(files.id)).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "board" });
       if (phase === "running" || phase === "awaiting_evidence" || phase === "exhausted" || phase === "complete") await advance(action.id, phase);
       if (phase === "exhausted") {
@@ -528,14 +534,17 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
   // Exercise the recovery writer, not a fixture's guess at the remaining budget. Advance its
   // logical clock to each persisted due time; the attention reads use the ordinary wall clock.
   async function exhaustStopProof(f: Save, now: number) {
-    const hold = await readHold(f);
+    return exhaustSave(f, await readHold(f), new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"), now);
+  }
+
+  async function exhaustSave(f: Save, hold: typeof issueRecoveryActions.$inferSelect, failure: SystemRecoveryFailure, now: number) {
     const source = { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: hold.id };
     let state = readSystemRecovery(hold.evidence)!;
     for (let i = 0; i <= SYSTEM_RECOVERY_MAX_RETRIES; i++) {
       const at = state.nextAttemptAt ?? now;
       const running = reserveSystemRecoveryAttempt(state, at)!;
       expect(await updateSystemRecovery(h.db, source, state, running)).toBe(true);
-      state = failSystemRecovery(running, new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"), { now: at });
+      state = failSystemRecovery(running, failure, { now: at });
       expect(await updateSystemRecovery(h.db, source, running, state)).toBe(true);
     }
     expect(state.state).toBe("exhausted");
