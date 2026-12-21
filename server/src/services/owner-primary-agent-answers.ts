@@ -56,6 +56,7 @@ export const OWNER_PRIMARY_AGENT_AUDIENCE_REASONS = [
   "conversation",
   "reviewer",
   "instigator",
+  "responsible",
   "project_owner",
   "escalation_owner",
 ] as const;

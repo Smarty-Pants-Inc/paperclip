@@ -657,6 +657,87 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(await status(confirmation.id)).toBe("pending");
   }, 60_000);
 
+  /**
+   * A task `agentId` makes through the issues route in a run of its own for `who` (as a run woken by `who`'s work is):
+   * the server sets the task's responsible member from the run. The task is the agent's own, with no person assigned
+   * (in the backlog, so the route queues no run of its own).
+   */
+  async function taskFor(w: World, agentId: string, who: string) {
+    const runId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: w.companyId, agentId, status: "running",
+      invocationSource: "assignment", issueId: w.work, startedAt: new Date(), responsibleUserId: who,
+      contextSnapshot: { issueId: w.work } });
+    const actor = { type: "agent", source: "agent_jwt", companyId: w.companyId, agentId, runId, onBehalfOfUserId: who,
+      onBehalfOfMemberships: [{ companyId: w.companyId, membershipRole: who === w.P ? "owner" : "member", status: "active" }] };
+    const made = await request(app(actor)).post(`/api/companies/${w.companyId}/issues`)
+      .send({ title: "Check the launch note", status: "backlog", assigneeAgentId: agentId });
+    expect(made.status, made.text).toBe(201);
+    expect(made.body).toMatchObject({ responsibleUserId: who, createdByAgentId: agentId, assigneeUserId: null });
+    return { issueId: made.body.id as string, runId, http: app(actor) };
+  }
+
+  /** The card's audience in the signed-in person's For you list, as the Inbox computes it. */
+  const inboxAudience = async (w: World, actor: unknown, cardId: string) => {
+    const feed = await request(app(actor)).get(`/api/companies/${w.companyId}/attention`).query({ view: "mine" });
+    expect(feed.status, feed.text).toBe(200);
+    return (feed.body.items as Array<{ subject: { id: string }; audience: unknown }>).find(item => item.subject.id === cardId)?.audience;
+  };
+
+  it("A24a: an unaddressed card on a task P is responsible for is P's by `responsible`: SP answers it, for P", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const forP = await taskFor(w, w.X, w.P);
+    const confirmation = await card(w, { issueId: forP.issueId, addresseeUserId: null, sourceRunId: forP.runId });
+    expect(await inboxAudience(w, w.asP, confirmation.id)).toEqual({ kind: "user", userId: w.P, reason: "responsible" });
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const res = await acceptCard(sp.http, confirmation);
+    expect(res.status, res.text).toBe(200);
+    expect(res.body).toMatchObject({ status: "accepted", resolvedByAgentId: w.SP, resolvedForUserId: w.P });
+    expect(await resolvedFor(confirmation.id)).toEqual({ resolved_by_agent_id: w.SP, resolved_by_run_id: sp.runId,
+      resolved_by_user_id: null, resolved_for_user_id: w.P });
+    const [logged] = await activityFor(w, "issue.thread_interaction_accepted");
+    expect(logged!.details).toMatchObject({ answeredForUserId: w.P, originCommentId: sp.commentId,
+      resolverAuthorizationReason: "allow_owner_primary_agent", ownerAudienceReason: "responsible", handledForUserId: w.P });
+  }, 60_000);
+
+  it("A24b: the same card with P's switch turned off is refused with delegation_not_enabled and stays pending", async () => {
+    const w = await world();
+    expect((await switchFor(w, w.asP, true)).status).toBe(200);
+    expect((await switchFor(w, w.asP, false)).status).toBe(200);
+    const forP = await taskFor(w, w.X, w.P);
+    const confirmation = await card(w, { issueId: forP.issueId, addresseeUserId: null, sourceRunId: forP.runId });
+    expect(await inboxAudience(w, w.asP, confirmation.id)).toEqual({ kind: "user", userId: w.P, reason: "responsible" });
+    const res = await acceptCard((await runFrom(w, w.SP, w.P, w.pChat)).http, confirmation);
+    expect([res.status, codeOf(res)]).toEqual([403, "delegation_not_enabled"]);
+    expect(await status(confirmation.id)).toBe("pending");
+  }, 60_000);
+
+  it("A24c: a card on a task K is responsible for is K's: refused to SP with today's code, and stays pending", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const forK = await taskFor(w, w.X, w.K);
+    const confirmation = await card(w, { issueId: forK.issueId, addresseeUserId: null, sourceRunId: forK.runId });
+    expect(await inboxAudience(w, w.asK, confirmation.id)).toEqual({ kind: "user", userId: w.K, reason: "responsible" });
+    const res = await acceptCard((await runFrom(w, w.SP, w.P, w.pChat)).http, confirmation);
+    expect([res.status, codeOf(res)]).toEqual([403, "interaction_human_only"]);
+    expect(await status(confirmation.id)).toBe("pending");
+  }, 60_000);
+
+  it("A24d: SP raises a card on a task P is responsible for; SP may not answer it (card_raised_by_owner_agent)", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    // SP, in a run for P, makes its own task (responsible P) and raises a plain human-only confirmation there.
+    const own = await taskFor(w, w.SP, w.P);
+    const made = await request(own.http).post(`/api/issues/${own.issueId}/interactions`).send({ kind: "request_confirmation",
+      resolverPolicy: "human_only", sourceRunId: own.runId, title: "Ship the draft?", payload: CONFIRMATION });
+    expect(made.status, made.text).toBe(201);
+    expect(made.body).toMatchObject({ createdByAgentId: w.SP, addresseeUserId: null });
+    expect(await inboxAudience(w, w.asP, made.body.id)).toEqual({ kind: "user", userId: w.P, reason: "responsible" });
+    const res = await accept((await runFrom(w, w.SP, w.P, w.pChat)).http, own.issueId, made.body.id);
+    expect([res.status, codeOf(res)]).toEqual([403, "card_raised_by_owner_agent"]);
+    expect(await status(made.body.id)).toBe("pending");
+  }, 60_000);
+
   it("the switch: only P signed in sets it, it writes and touches no grant, and agents cannot set it", async () => {
     const w = await world();
     const sp = await runFrom(w, w.SP, w.P, w.pChat);
