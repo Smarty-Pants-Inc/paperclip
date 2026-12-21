@@ -33,6 +33,7 @@ async function seedSplitTurn(
     deletedSaved?: boolean;
     deletedUnkeyedReuse?: boolean;
     savedReceipt?: boolean;
+    savedClientRequestId?: boolean;
     note?: string;
     notes?: readonly string[];
     ordinaryTask?: boolean;
@@ -52,6 +53,7 @@ async function seedSplitTurn(
     const turnId = randomUUID();
     const openingId = randomUUID();
     const savedCommentId = randomUUID();
+    const savedCommentKey = input.savedClientRequestId ? `native-final:${runId}:${turnId}:answer-2` : null;
     const secondSavedCommentId = randomUUID();
     const now = Date.now();
     const startedAt = new Date(now - 50_000);
@@ -152,10 +154,10 @@ async function seedSplitTurn(
     }
 
     await sql`insert into issue_comments
-      (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body,
+      (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body, client_request_id,
        conversation_session_generation, created_at, updated_at, deleted_at)
       values (${savedCommentId}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId},
-        ${input.deletedSaved || input.deletedUnkeyedReuse ? "" : input.savedBody},
+        ${input.deletedSaved || input.deletedUnkeyedReuse ? "" : input.savedBody}, ${savedCommentKey},
         ${generation}, ${savedAt}, ${savedAt}, ${input.deletedSaved || input.deletedUnkeyedReuse ? new Date(now - 9_000) : null})`;
     if (input.secondSavedBody) {
       await sql`insert into issue_comments
@@ -370,6 +372,48 @@ test("one reused comment holding both split answers keeps each answer once", asy
       "the first answer in the reused comment is drawn once").toHaveCount(1, { timeout: 10_000 });
     await expect(scroller.getByText(second, { exact: false }),
       "the second answer in the reused comment is drawn once").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a live row just before a deleted reply past the conversation window still loads", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const notes = Array.from({ length: 21 }, (_, index) => `Live row ${index + 1}: the greenhouse tray is labelled.`);
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody: second, deletedSaved: true, notes });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(notes[20]!, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await scroller.hover();
+    for (let step = 0; step < 30; step++) {
+      await page.mouse.wheel(0, -1000);
+      if (await scroller.evaluate((el) => el.scrollTop <= 192)) break;
+      await page.waitForTimeout(50);
+    }
+    await expect(scroller.getByText(notes[0]!, { exact: false }), "the live row just past the window loads").toBeVisible({ timeout: 15_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("ten later notes do not bring a deleted legacy-keyed answer back", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const notes = Array.from({ length: 10 }, (_, index) => `Note ${index + 1}: the greenhouse door was open.`);
+  try {
+    const route = await seedSplitTurn(request, f, { first, second, savedBody: second, deletedSaved: true, savedReceipt: false, savedClientRequestId: true, notes, ordinaryTask: true });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(notes[9]!, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }), "the earlier answer stays visible").toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted legacy-keyed answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
   } finally {
     await f.restore();
   }
