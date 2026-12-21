@@ -29,7 +29,11 @@ export async function retryNativeWorkspaceExport(input: {
     const one = async <T>(query: PromiseLike<T[]> & { for(mode: "update"): PromiseLike<T[]> }): Promise<T | null> =>
       (await (lock ? query.for("update") : query))[0] ?? null;
     // Keep the same issue -> coordinator -> run order as status commitment.
-    const issue = await one(db.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).limit(1));
+    // Fork: inspect(true) locks the issue row before coordinator and run rows.
+    const issueCondition = and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId));
+    const issue = lock
+      ? await db.select().from(issues).where(issueCondition).for("update").limit(1).then((rows) => rows[0] ?? null)
+      : await db.select().from(issues).where(issueCondition).limit(1).then((rows) => rows[0] ?? null);
     const coordinator = await one(db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId), eq(nativeRunFinalizations.issueId, input.issueId))).limit(1));
     const run = await one(db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.nativeIssueId, input.issueId))).limit(1));
     const action = await one(db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.id, input.actionId))).limit(1));
@@ -134,6 +138,7 @@ export async function retryNativeWorkspaceExport(input: {
       }
       await ownership.assertHeld();
       const admitted = await input.db.transaction(async tx => {
+        // Fork: inspect(tx, true) locks the issue row before the coordinator and run rows.
         const current = await inspect(tx as unknown as Db, true, resumeRequestId);
         if (current.result.id !== initial.result.id || current.lease.id !== initial.lease.id
           || current.reference.descriptorSha256 !== initial.reference.descriptorSha256) throw changed();

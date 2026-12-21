@@ -460,9 +460,24 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     // The fold's lifecycle event and activity entry, which carry its cleanup as the run does.
     const foldRecords: { eventId?: number; activityId?: string } = {};
     const transactionResult = await db.transaction(async (tx) => {
+      // Global row-lock order: issues -> native_run_finalizations -> heartbeat_runs.
+      // Take the source issue row before any run lock so a concurrent writer that
+      // already holds the issue and wants the run cannot form a lock cycle.
+      // Fork: take the issue row lock before run rows (order issues -> native_run_finalizations -> heartbeat_runs).
+      await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.id, input.sourceIssue.id), eq(issues.companyId, companyId)))
+        .for("update");
+      // Fork: lock the evaluation issue before any run row too. The evaluation updates
+      // below lock that issue row; locking it after heartbeat_runs would invert
+      // issues -> native_run_finalizations -> heartbeat_runs.
+      if (input.existingEvaluation && !isTerminalIssueStatus(input.existingEvaluation.status)) {
+        await tx.select({ id: issues.id }).from(issues)
+          .where(and(eq(issues.id, input.existingEvaluation.id), eq(issues.companyId, companyId)))
+          .for("update");
+      }
       let resultJson: ReturnType<typeof foldResult>;
       if (input.admission) {
-        // Lock the run first, then decide on the locked row by the database clock:
+        // The issue is locked above; lock the run next, then decide on the locked row by the database clock:
         // the owner and process the scan saw are unchanged and the owner is away
         // (or is this controller), and the run is still quiet. The process cleanup
         // is sent only after this fold commits, so no lock is held across it.

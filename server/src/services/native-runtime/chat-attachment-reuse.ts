@@ -1888,6 +1888,12 @@ export async function listAuthorizedChatAttachments(input: {
   limit: number;
 }): Promise<ListedChatAttachmentPage> {
   return input.db.transaction(async (tx) => {
+    // Global row-lock order: take the issue row before the run row.
+    // Fork: prelock the issue FOR NO KEY UPDATE so same-run FK KEY SHARE checks
+    // still pass, then lock only the run and agent rows in the join.
+    await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.id, input.binding.issueId), eq(issues.companyId, input.binding.companyId)))
+      .for("no key update");
     const [current] = await tx
       .select({ run: heartbeatRuns, actorStatus: agents.status })
       .from(heartbeatRuns)
@@ -1917,7 +1923,7 @@ export async function listAuthorizedChatAttachments(input: {
           eq(issues.executionRunId, input.binding.runId),
         ),
       )
-      .for("update")
+      .for("update", { of: [heartbeatRuns, agents] })
       .limit(1);
     if (
       !current ||
