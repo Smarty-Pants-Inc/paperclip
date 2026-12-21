@@ -34,6 +34,7 @@ import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
+import { relayChildStop } from "../child-stop-relay.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
 import { readLegacyDispositionSource } from "./legacy-disposition-read.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -2282,6 +2283,7 @@ export function recoveryService(
         postCommitActions,
       );
       if (!updated) return false;
+      await relayChildStop(tx as unknown as Db, updated);
       await issuesSvc.addComment(
         current.id,
         `The native run reported a blocker. The original request and assignee are preserved; no automatic continuation was started.\n\nUnblock request: ${proof.action}`,
@@ -3475,85 +3477,109 @@ export function recoveryService(
     publications: ActivityPublication[];
     postCommitActions: IssuePostCommitAction[];
   }) {
-    const database = transaction?.tx ?? db;
-    const mutationIssuesSvc = transaction ? issueService(database as Db) : issuesSvc;
-    const updated = await mutationIssuesSvc.update(input.issue.id, {
-      status: "blocked",
-    }, database, transaction?.publications, transaction?.postCommitActions);
-    if (!updated) return null;
-
-    const prefix = await getCompanyIssuePrefix(input.issue.companyId, database);
-    await mutationIssuesSvc.addComment(
-      input.issue.id,
-      buildRecoveryIssueInPlaceEscalationComment({
-        issue: input.issue,
-        previousStatus: input.previousStatus,
-        latestRun: input.latestRun,
-        prefix,
-      }),
-      {},
-      {
-        authorType: "system",
-        presentation: compactRecoveryPresentation(
-          "Recovery: recovery attempt failed — remains blocked",
-        ),
-        metadata: {
-          version: 1,
-          sourceRunId: input.latestRun?.id ?? null,
-          sections: [
-            {
-              title: "Recovery",
-              rows: [
-                {
-                  type: "key_value",
-                  label: "Cause",
-                  value: "recovery_issue_failed",
-                },
-                {
-                  type: "key_value",
-                  label: "Previous status",
-                  value: input.previousStatus,
-                },
-                ...(input.latestRun
-                  ? [
-                      {
-                        type: "run_link" as const,
-                        label: "Latest run",
-                        runId: input.latestRun.id,
-                        title: input.latestRun.status,
-                      },
-                    ]
-                  : []),
-              ],
-            },
-          ],
-        },
-      },
-      database,
-    );
-
-    await logActivity(database as Db, {
-      companyId: input.issue.companyId,
-      actorType: "system",
-      actorId: "system",
-      agentId: null,
-      runId: null,
-      action: "issue.updated",
-      entityType: "issue",
-      entityId: input.issue.id,
-      details: {
-        identifier: input.issue.identifier,
+    const applyEscalation = async (
+      tx: DbTransaction,
+      publications?: ActivityPublication[],
+      postCommitActions?: IssuePostCommitAction[],
+    ) => {
+      const database = tx as unknown as Db;
+      const mutationIssuesSvc = issueService(database);
+      const updated = await mutationIssuesSvc.update(input.issue.id, {
         status: "blocked",
-        previousStatus: input.previousStatus,
-        source: "recovery.reconcile_stranded_recovery_issue",
-        latestRunId: input.latestRun?.id ?? null,
-        latestRunStatus: input.latestRun?.status ?? null,
-        latestRunErrorCode: input.latestRun?.errorCode ?? null,
-        originKind: input.issue.originKind,
-        originId: input.issue.originId,
-      },
-    }, transaction?.publications);
+      }, database, publications, postCommitActions);
+      if (!updated) return null;
+      await relayChildStop(database, updated);
 
+      const prefix = await getCompanyIssuePrefix(input.issue.companyId, database);
+      await mutationIssuesSvc.addComment(
+        input.issue.id,
+        buildRecoveryIssueInPlaceEscalationComment({
+          issue: input.issue,
+          previousStatus: input.previousStatus,
+          latestRun: input.latestRun,
+          prefix,
+        }),
+        {},
+        {
+          authorType: "system",
+          presentation: compactRecoveryPresentation(
+            "Recovery: recovery attempt failed — remains blocked",
+          ),
+          metadata: {
+            version: 1,
+            sourceRunId: input.latestRun?.id ?? null,
+            sections: [
+              {
+                title: "Recovery",
+                rows: [
+                  {
+                    type: "key_value",
+                    label: "Cause",
+                    value: "recovery_issue_failed",
+                  },
+                  {
+                    type: "key_value",
+                    label: "Previous status",
+                    value: input.previousStatus,
+                  },
+                  ...(input.latestRun
+                    ? [
+                        {
+                          type: "run_link" as const,
+                          label: "Latest run",
+                          runId: input.latestRun.id,
+                          title: input.latestRun.status,
+                        },
+                      ]
+                    : []),
+                ],
+              },
+            ],
+          },
+        },
+        database,
+      );
+
+      await logActivity(database, {
+        companyId: input.issue.companyId,
+        actorType: "system",
+        actorId: "system",
+        agentId: null,
+        runId: null,
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: input.issue.id,
+        details: {
+          identifier: input.issue.identifier,
+          status: "blocked",
+          previousStatus: input.previousStatus,
+          source: "recovery.reconcile_stranded_recovery_issue",
+          latestRunId: input.latestRun?.id ?? null,
+          latestRunStatus: input.latestRun?.status ?? null,
+          latestRunErrorCode: input.latestRun?.errorCode ?? null,
+          originKind: input.issue.originKind,
+          originId: input.issue.originId,
+        },
+      }, publications);
+
+      return updated;
+    };
+    if (transaction) {
+      return applyEscalation(
+        transaction.tx,
+        transaction.publications,
+        transaction.postCommitActions,
+      );
+    }
+    const publications: ActivityPublication[] = [];
+    const postCommitActions: IssuePostCommitAction[] = [];
+    const updated = await db.transaction((tx) =>
+      applyEscalation(tx, publications, postCommitActions),
+    );
+    if (updated) {
+      for (const publication of publications) publishActivity(publication);
+      await executeIssuePostCommitActions(db, postCommitActions);
+    }
     return updated;
   }
 

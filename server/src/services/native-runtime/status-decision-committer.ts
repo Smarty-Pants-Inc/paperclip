@@ -101,6 +101,7 @@ import {
   resolveExternalChatResponseWaitAuthorizationInTransaction,
 } from "./chat-attachment-reuse.js";
 import { issueService } from "../issues.js";
+import { relayChildStop } from "../child-stop-relay.js";
 import { issueTreeControlService } from "../issue-tree-control.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, completionReviewStageEntry } from "../issue-execution-policy.js";
 import { companySkillService } from "../company-skills.js";
@@ -506,6 +507,7 @@ export async function enqueueWake(input: {
   contextSnapshot?: Record<string, unknown>;
   originRunId?: string;
   originOperation?: "assign" | "comment";
+  requestedByActorId?: "issue_stop_relay";
 }) {
   const existing = await input.tx
     .select({ id: agentWakeupRequests.id })
@@ -528,7 +530,8 @@ export async function enqueueWake(input: {
   const [origin] = input.originRunId ? await input.tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, input.originRunId), eq(heartbeatRuns.companyId, input.companyId))) : [];
   const actorType = origin ? "agent" : "system";
-  const actorId = origin?.agentId ?? "native-status-committer";
+  const requestedByActorId = input.requestedByActorId ?? "native-status-committer";
+  const actorId = origin?.agentId ?? requestedByActorId;
   const originPayload = withInteractionDeliveryOrigin({}, actorType, actorId, { actorType, actorId });
   if (originPayload.interactionOrigin) {
     originPayload.interactionOrigin = { ...record(originPayload.interactionOrigin), operation: input.originOperation ?? "assign" };
@@ -570,7 +573,7 @@ export async function enqueueWake(input: {
         },
       },
       requestedByActorType: "system",
-      requestedByActorId: "native-status-committer",
+      requestedByActorId,
       idempotencyKey: input.idempotencyKey,
     })
     .returning({ id: agentWakeupRequests.id })
@@ -2869,6 +2872,9 @@ export async function commitNativeStatusDecision(input: {
           reasonCode,
         },
       });
+      // A contained/low-trust child's own native stop is relayed to its parent
+      // in this status transaction, exactly like a board route PATCH.
+      await relayChildStop(tx as unknown as Db, { ...updated, executionRunId: input.runId });
     }
 
     if (input.decision.statusAction === "done" && issue.status !== "done") {

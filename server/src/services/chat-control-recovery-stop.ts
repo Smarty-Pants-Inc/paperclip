@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
+import { nativeStatusWakeSourceSql } from "./deferred-execution-notifications.js";
 import { runTaskContextColumn } from "./run-task-binding.js";
 import { supportsPreparedStatements } from "./prepared-statements.js";
 import {
@@ -140,6 +141,7 @@ export async function readChatControlNativeParent(
         .from(agentWakeupRequests)
         .where(
           and(
+            nativeStatusWakeSourceSql,
             eq(agentWakeupRequests.id, intentId),
             eq(agentWakeupRequests.companyId, scope.companyId),
             eq(agentWakeupRequests.agentId, scope.agentId),
@@ -149,10 +151,14 @@ export async function readChatControlNativeParent(
   if (
     !intent ||
     intent.source !== "automation" ||
-    intent.requestedByActorType !== "system" ||
-    intent.requestedByActorId !== "native-status-committer"
+    intent.requestedByActorType !== "system"
   )
     return { kind: "unresolved" };
+  // Both queries bind the dispatch id, company, agent and exact outbox
+  // source. A stop relay is a comment on this task, never a retry proof.
+  if (intent.requestedByActorId !== "native-status-committer") {
+    return record(intent.payload).issueId === scope.issueId ? { kind: "clear" } : { kind: "unresolved" };
+  }
   if (!["issue_status_changed", "monitor_due"].includes(intent.reason ?? ""))
     return { kind: "clear" };
   const payload = record(intent.payload);
