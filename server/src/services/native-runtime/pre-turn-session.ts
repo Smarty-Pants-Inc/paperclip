@@ -44,6 +44,9 @@ export async function preTurnFailure(db: Reader, input: Source) {
       input.issueId ? eq(boundRunIssueIdSql(), input.issueId) : undefined,
       input.agentId ? eq(heartbeatRuns.agentId, input.agentId) : undefined));
   if (!row || row.worked || row.resultId || row.sessionIdAfter || row.detail?.providerEventsExist === true) return null;
+  // An inconclusive remote check cannot prove this run's outcome, even on a first attempt.
+  if (row.errorCode === "runner_remote_provider_verification_unavailable"
+    || row.detail?.originalFailureCode === "runner_remote_provider_verification_unavailable") return null;
   const result = record(row.resultJson), bootstrap = record(result.executionRecovery);
   if (bootstrap.providerWorkStarted === true || result.firstTurnDispatchCommitted || result.nativeResult != null
     || result.personStop || result.personStopHeld || result.cancellation || result.nativeCancellation || result.retirementRetryStop
