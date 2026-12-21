@@ -495,6 +495,33 @@ describePostgres("low-trust child stop relay on every path", () => {
     }
   });
 
+  it("checks out ordinary work even when its context names a real stop intent for the same parent", async () => {
+    const f = await seedRelayFixture();
+    await db.update(issues).set({ status: "todo", monitorNextCheckAt: new Date(Date.now() + 3_600_000) })
+      .where(eq(issues.id, f.parentId));
+    await request(routeApp(f.boardActor)).patch(`/api/issues/${f.childId}`).send({
+      status: "blocked", unblockDescriptor: { owner: "board", action: "Inspect" },
+    }).expect(200);
+    const { commentWakes: [intent], comments: [comment] } = await expectOneRelay(f, "blocked");
+    // Leave the real outbox pending. The same agent, task, comment and intent
+    // id do not turn an independent wake into that intent's dispatch.
+    const worker = heartbeatService(db);
+    const ordinary = await worker.wakeup(f.parentAgentId, {
+      source: "automation", triggerDetail: "system", reason: "issue_commented",
+      requestedByActorType: "system", requestedByActorId: "independent-comment",
+      payload: { issueId: f.parentId, commentId: comment!.id, mutation: "comment" },
+      contextSnapshot: { issueId: f.parentId, wakeReason: "issue_commented", wakeCommentId: comment!.id,
+        stopRelay: true, nativeStatusWakeIntentId: intent!.id },
+    });
+    await worker.resumeQueuedRunsForAgent(f.companyId, f.parentAgentId);
+    await worker.drainActiveRunExecutions();
+    const [turn] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, ordinary!.id));
+    expect(turn).toMatchObject({ status: "succeeded", contextSnapshot: { stopRelay: true, nativeStatusWakeIntentId: intent!.id } });
+    expect(turn!.wakeupRequestId).not.toBe(intent!.id);
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.parentId)))
+      .toEqual([{ status: "in_progress" }]);
+  });
+
   it.each(["route", "native", "recovery"])("keeps a person's unrelated parent block during a %s stop notice", async path => {
     const f = await seedRelayFixture({ nativeRun: path === "native" });
     const app = routeApp(f.boardActor);
