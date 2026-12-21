@@ -2549,7 +2549,8 @@ export function heartbeatService(
         await finalizeAgentStatus(agent.id, "succeeded");
         return;
       }
-      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity);
+      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity)
+        && !conversationIdentity.hasParkedInput && !run.contextSnapshot?.parkedInputTaken;
       const preparedConversation = skipNonConversationPrepare
         ? { context: { ...(run.contextSnapshot ?? {}) }, reset: false, conversation: false }
         : await timePreparation("conversation", () => prepareConversationTurn(db, run));
