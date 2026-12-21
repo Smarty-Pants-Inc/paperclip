@@ -1381,7 +1381,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
         ));
         if (!comment?.body.trim()) continue;
-        if (stoppedNativeContinuation) await liftSavedStopBlock(run, issueId, payload, comment.createdAt, wake.id);
+        if (stoppedNativeContinuation && fencedBeforeProviderTurn)
+          await liftSavedStopBlock(run, issueId, payload, comment.createdAt, wake.id);
       } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
         && await gitStateRestoredWait(run.companyId, issueId))) {
         let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
@@ -1417,11 +1418,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     }
   }
 
-  /** A person's new message saved while the stopped run's files were being saved waited only for that
-   * save: the comment route does not reopen a task whose workspace repair is unverified. Once the save is
-   * verified, lift the block that the run's own no-replay hold still owns, as the route would have, so
-   * ordinary admission takes the message with every gate. Only a message written after the Stop and after
-   * that hold was resolved; the hold keeps refusing replay of the stopped work. */
+  /** A person's new message saved while the files of a run whose Stop was fenced before any provider turn
+   * were being saved waited only for that save: the comment route does not reopen a task whose workspace
+   * repair is unverified. Once the save is verified, lift the block that the run's own no-replay hold still
+   * owns, as the route would have, so ordinary admission takes the message with every gate. Only a message
+   * written after the Stop and after that hold was resolved; the hold keeps refusing replay of the stopped
+   * work. A dispatched Stop keeps its earlier path: no fault is shown for it. */
   async function liftSavedStopBlock(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "finishedAt">,
     issueId: string, payload: Record<string, unknown>, commentAt: Date, requestId: string) {
     const holdId = readNonEmptyString(parseObject(payload.executionWait).recoveryActionId);
