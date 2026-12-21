@@ -709,10 +709,12 @@ export function aiConnectionService(db: Db) {
     const existingUsePaidCredits = reconnect
       ? (reconnect.connection.config.ai as AiConnectionMetadata).usePaidCredits
       : undefined;
+    // A Google sign-in always saves an explicit choice: paid credits stay off unless the person turned them on. An
+    // unset choice would read as paid to the billing guard once the company chooses Subscription only.
     const effectiveUsePaidCredits = isGoogleSubscription
       ? agy || (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
         ? false
-        : existingUsePaidCredits
+        : existingUsePaidCredits ?? false
       : "usePaidCredits" in input
         ? (input as { usePaidCredits?: boolean }).usePaidCredits
         : undefined;

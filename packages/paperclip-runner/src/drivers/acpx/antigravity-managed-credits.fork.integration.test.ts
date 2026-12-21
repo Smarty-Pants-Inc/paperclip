@@ -21,6 +21,12 @@ const signIn = {
   client_secret: "fixture-client-secret",
   refresh_token: "fixture-refresh-token",
   token_uri: "https://oauth2.googleapis.com/token",
+  // The scopes a Google sign-in for Antigravity must carry (antigravity-auth.ts).
+  scopes: [
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/aicode",
+  ],
 };
 
 /** The credits settings a managed sign-in run's home holds after the real preparation, for this secret. */
