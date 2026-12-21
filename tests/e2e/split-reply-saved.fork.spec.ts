@@ -126,6 +126,8 @@ async function seedSplitTurn(
     deletedSaved?: boolean;
     deletedUnkeyedReuse?: boolean;
     maskedUnkeyedReuse?: boolean;
+    maskedSaved?: boolean;
+    redactedSavedBody?: boolean;
     separateUnkeyedPair?: boolean;
     deletedByNonAuthor?: boolean;
     deletedLegacySteered?: boolean;
@@ -326,7 +328,7 @@ async function seedSplitTurn(
        conversation_session_generation, created_at, updated_at, deleted_at)
       values (${savedCommentId}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId},
         ${input.deletedSaved || input.deletedUnkeyedReuse || input.separateUnkeyedPair ? ""
-          : input.maskedUnkeyedReuse ? MASKED_COMMENT_BODY : input.savedBody}, ${savedCommentKey},
+          : input.maskedUnkeyedReuse || input.redactedSavedBody ? MASKED_COMMENT_BODY : input.savedBody}, ${savedCommentKey},
         ${generation}, ${savedAt}, ${savedAt}, ${input.deletedSaved || input.deletedUnkeyedReuse || input.separateUnkeyedPair
           ? new Date(now - (input.separateUnkeyedPair ? 22_000 : 9_000)) : null})`;
     if (input.deletedByNonAuthor) {
@@ -337,7 +339,7 @@ async function seedSplitTurn(
       await sql`update issue_comments set deleted_by_type = 'agent', deleted_by_agent_id = ${f.agent.id}
         where id = ${savedCommentId}`;
     }
-    if (input.maskedUnkeyedReuse) {
+    if (input.maskedUnkeyedReuse || input.maskedSaved) {
       await sql`update issue_comments set source_trust = ${sql.json({
         preset: "low_trust_review",
         disposition: "quarantined",
@@ -1471,6 +1473,146 @@ test("deleting a legacy unkeyed reused answer after a heard steer keeps the inde
     await expect(firstPart.locator('xpath=ancestor::*[@data-work-disclosure]')).toHaveCount(0);
     await expect(scroller.getByText(second, { exact: false }),
       "the deleted legacy reused answer stays hidden").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a reader-masked billing reply does not show the deleted original text before or after reload", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the soil is ready.";
+  const original = "Second part: the billing contact is Dana at dana@example.test.";
+  const maskedBody = "Second part: the billing contact is masked for this reader.";
+  const reasoning = "Checking the two parts of the reply.";
+  let savedCommentId = "";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second: original, savedBody: maskedBody, maskedSaved: true,
+      onSeed: (ids) => { savedCommentId = ids.savedCommentId; },
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(maskedBody, { exact: false }),
+      "the reader sees the masked reply text").toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(original, { exact: false }),
+      "the original billing text is not shown").toHaveCount(0, { timeout: 10_000 });
+    await screenshot(page, "masked-billing-1440x900");
+
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(maskedBody, { exact: false })).toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(original, { exact: false }),
+      "the original billing text stays hidden after reload").toHaveCount(0, { timeout: 10_000 });
+    await screenshot(page, "masked-billing-reloaded-1440x900");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated on mobile").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(maskedBody, { exact: false })).toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(original, { exact: false }),
+      "the original billing text stays hidden on mobile").toHaveCount(0, { timeout: 10_000 });
+    await screenshot(page, "masked-billing-reloaded-390x844");
+
+    const sql = database();
+    try {
+      await sql`update issue_comments set deleted_at = now(), deleted_by_type = 'user',
+        deleted_by_user_id = 'local-board', body = '' where id = ${savedCommentId}`;
+    } finally {
+      await sql.end();
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated after deletion").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "deleted-masked-billing-1440x900");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated after deletion on mobile").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "deleted-masked-billing-390x844");
+    await expect(scroller.getByText(maskedBody, { exact: false }),
+      "the deleted masked reply is gone").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(original, { exact: false }),
+      "the deleted original billing text is not shown").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the earlier answer stays visible after the masked reply is deleted").toBeVisible({ timeout: 10_000 });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated after deletion at desktop").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(original, { exact: false }),
+      "the deleted original billing text stays hidden at desktop").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the earlier answer stays visible after the masked reply is deleted at desktop").toBeVisible({ timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a masked combined reuse with both a decision source and held ids hides both originals and keeps an independent answer after reload", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const independent = "Third part: the watering timer runs at six every evening.";
+  const savedBody = `${first}\n\n${second}`;
+  const reasoning = "Checking the two parts of the reply.";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, third: independent, savedBody, secondSavedBody: independent,
+      heldReuse: true, heldSourceEventIds: [2, 4], reuseDecisionSource: true,
+      maskedSaved: true, redactedSavedBody: true,
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the first masked original is not shown").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the second masked original is not shown").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(independent, { exact: true }),
+      "the independent answer is drawn once").toHaveCount(1, { timeout: 10_000 });
+    await screenshot(page, "masked-combined-reuse-1440x900");
+
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the first masked original stays hidden after reload").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the second masked original stays hidden after reload").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(independent, { exact: true }),
+      "the independent answer stays once after reload").toHaveCount(1, { timeout: 10_000 });
+    await screenshot(page, "masked-combined-reuse-reloaded-1440x900");
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated on mobile").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the first masked original stays hidden on mobile").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the second masked original stays hidden on mobile").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(independent, { exact: true }),
+      "the independent answer stays once on mobile").toHaveCount(1, { timeout: 10_000 });
+    await screenshot(page, "masked-combined-reuse-reloaded-390x844");
   } finally {
     await f.restore();
   }
