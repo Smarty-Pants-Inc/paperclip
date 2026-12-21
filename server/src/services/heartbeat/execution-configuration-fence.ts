@@ -12,6 +12,7 @@ import { resolveFreshHeartbeatEnvironmentId, type HeartbeatEnvironmentSelectionS
 import { environmentService } from "../environments.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
+import { environmentAccessNarrowed } from "../environment-access.js";
 
 /** A fresh preparation lost to a configuration write; no provider work is owed. */
 export class ConfigurationSupersededFailure extends Error {
@@ -171,9 +172,10 @@ export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awai
     // A run start pins the environment settings it read. A settings edit after
     // that read applies to later starts without refusing this one; a deleted or
     // inactive environment still refuses it.
-    const [row] = await tx.select({ id: environments.id, status: environments.status }).from(environments)
+    const [row] = await tx.select({ id: environments.id, status: environments.status, driver: environments.driver,
+      config: environments.config }).from(environments)
       .where(eq(environments.id, snapshot.environmentId)).for("share");
-    if (!row || row.status !== "active") changed();
+    if (!row || row.status !== "active" || (snapshot.environment && environmentAccessNarrowed(snapshot.environment, row))) changed();
   }
   if (snapshot.projectId) {
     const [row] = await tx.select({ env: projects.env }).from(projects)
@@ -252,7 +254,8 @@ export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awai
       });
     } catch { return changed(); }
     const row = id ? await svc.getById(id) : null;
-    if (id !== snapshot.environmentId || !row || row.status !== "active") changed();
+    if (id !== snapshot.environmentId || !row || row.status !== "active"
+      || (snapshot.environment && environmentAccessNarrowed(snapshot.environment, row))) changed();
   }
 }
 

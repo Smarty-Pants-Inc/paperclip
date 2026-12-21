@@ -33,6 +33,8 @@ import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { findPluginRunnerTaskCleanupPendingError } from "./plugin-runner-task-cleanup-pending-error.js";
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
+import { ConfigurationSupersededFailure } from "./heartbeat/execution-configuration-fence.js";
+import { environmentAccessNarrowed } from "./environment-access.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
 import type {
@@ -317,21 +319,12 @@ export function environmentRunOrchestrator(
     environmentSnapshot?: Environment;
   }): Promise<Environment> {
     const environmentId = input.selectedEnvironmentId || input.localEnvironmentId;
-
-    // Fork: a run start keeps the environment snapshot it selected; a later settings edit applies to later starts.
-    if (input.environmentSnapshot && input.environmentSnapshot.id === environmentId) {
-      const environment = input.environmentSnapshot;
-      if (environment.status !== "active") {
-        throw new EnvironmentRunError("environment_inactive", `Environment "${environment.name}" is not active (status: ${environment.status}).`, {
-          environmentId: environment.id,
-          driver: environment.driver,
-        });
-      }
-      await assertEnvironmentCompanyBinding(db, environment.id, input.companyId);
-      return environment;
-    }
+    const snapshot = input.environmentSnapshot?.id === environmentId ? input.environmentSnapshot : undefined;
 
     if (environmentId === input.localEnvironmentId) {
+      // Fork: a local id always resolves to the canonical local row. A caller
+      // that only projected another driver onto the local id keeps upstream's
+      // local placement; a matching snapshot still pins its settings.
       const environment = await environmentsSvc.ensureLocalEnvironment(input.companyId);
       if (!environment) {
         throw new EnvironmentRunError("environment_not_found", `Environment "${environmentId}" not found.`, {
@@ -345,7 +338,9 @@ export function environmentRunOrchestrator(
         });
       }
       await assertEnvironmentCompanyBinding(db, environment.id, input.companyId);
-      return environment;
+      if (!snapshot) return environment;
+      if (environmentAccessNarrowed(snapshot, environment)) throw new ConfigurationSupersededFailure();
+      return snapshot.driver === environment.driver ? snapshot : environment;
     }
 
     const [environmentResult, bindingResult] = await Promise.allSettled([
@@ -353,20 +348,24 @@ export function environmentRunOrchestrator(
       assertEnvironmentCompanyBinding(db, environmentId, input.companyId),
     ]);
     if (environmentResult.status === "rejected") throw environmentResult.reason;
-    const environment = environmentResult.value;
-    if (!environment) {
+    const live = environmentResult.value;
+    if (!live) {
       throw new EnvironmentRunError("environment_not_found", `Environment "${environmentId}" not found.`, {
         environmentId,
       });
     }
-    if (environment.status !== "active") {
-      throw new EnvironmentRunError("environment_inactive", `Environment "${environment.name}" is not active (status: ${environment.status}).`, {
-        environmentId: environment.id,
-        driver: environment.driver,
+    if (live.status !== "active") {
+      throw new EnvironmentRunError("environment_inactive", `Environment "${live.name}" is not active (status: ${live.status}).`, {
+        environmentId: live.id,
+        driver: live.driver,
       });
     }
     if (bindingResult.status === "rejected") throw bindingResult.reason;
-    return environment;
+    if (!snapshot) return live;
+    // Fork: a run start keeps the settings it selected, but the live row still
+    // decides status, company binding and any narrowed access permission.
+    if (environmentAccessNarrowed(snapshot, live)) throw new ConfigurationSupersededFailure();
+    return snapshot;
   }
 
   /**
