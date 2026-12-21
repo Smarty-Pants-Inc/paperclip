@@ -3,12 +3,13 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import {
-  agentWakeupRequests, connectionGrants, heartbeatRuns, issueThreadInteractions, toolActionRequests, toolCallEvents, toolCatalogEntries, toolConnections,
+  agents, agentWakeupRequests, connectionGrants, heartbeatRuns, issueThreadInteractions, toolActionRequests, toolCallEvents, toolCatalogEntries, toolConnections,
   toolInvocations, toolPolicies,
 } from "@paperclipai/db";
 import { agentService } from "../services/agents.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { toolActionDeliveryService } from "../services/tool-action-delivery.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { CALL_TOOL, SEARCH_TOOL, getAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
 
@@ -27,8 +28,8 @@ import { createConnectionManagementHarness } from "./helpers/connection-manageme
 // - An agent that does not hold a connection reads no argument, result or error text of it, in any of the three logs.
 // - The holder still reads its connection's text.
 // - A connection that holds another party's data (another Paperclip, a client's org; or one each person signs in to)
-//   keeps no result text at all: only its hash, size and outcome. An approved call of it hands its result once to the
-//   agent that made it, when that agent makes the same call again, without running it again.
+//   keeps no result text in the connection log: only its hash, size and outcome. An approved call of it hands its result
+//   once to the agent that made it, when that agent makes the same call again, without running it again.
 
 const CLIENT_TEXT = `Client roadmap ${randomUUID()}: launch plan for the spring season`;
 const OWN_TEXT = `Own workspace note ${randomUUID()}`;
@@ -104,13 +105,15 @@ describe("a connection's call text is read only by the agents that hold it", () 
       };
     };
     const call = await openSession(f.jwt);
-    /** Another run of the holder on the same task, started by `wakeupRequestId` when given, and a gateway session of it. */
-    const runCall = async (wakeupRequestId: string | null) => {
+    /** A gateway session of the holder's run `runId`, opened as its Runner opens one. */
+    const runSession = (runId: string) => openSession(createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", runId, f.userId)!);
+    /** Another run of the holder on the same task, which no wake started, and a gateway session of it. */
+    const runCall = async () => {
       const runId = randomUUID();
       await server.db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, status: "running",
         responsibleUserId: f.userId, runtimeMode: "native", nativeIssueId: f.issueId, invocationSource: "assignment", triggerDetail: "system",
-        wakeupRequestId, contextSnapshot: { issueId: f.issueId } });
-      return openSession(createLocalAgentJwt(f.agentId, f.companyId, "paperclip_runner", runId, f.userId)!);
+        wakeupRequestId: null, contextSnapshot: { issueId: f.issueId } });
+      return runSession(runId);
     };
     // The stored record of a connection's calls: invocations, events, approval requests and their cards.
     const stored = async (connectionId: string) => {
@@ -122,7 +125,7 @@ describe("a connection's call text is read only by the agents that hold it", () 
       const cards = await server.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.companyId, f.companyId));
       return { invocations, events, requests, cards };
     };
-    return { server, f, cookie, otherKey, connect, call, runCall, stored };
+    return { server, f, cookie, otherKey, connect, call, runCall, runSession, stored };
   }
 
   it("withholds a connection's argument and result text from an agent that does not hold it, and keeps none for another Paperclip", async () => {
@@ -254,7 +257,7 @@ describe("a connection's call text is read only by the agents that hold it", () 
   }, 180_000);
 
   it("tells the agent to collect an unkept approved result when its wake carries it past the first eight outcomes", async () => {
-    const { server, f, cookie, connect, call, runCall } = await setUp();
+    const { server, f, cookie, connect, call, runCall, runSession } = await setUp();
     const client = await startMcpServer("/mcp/paperclip", CLIENT_TEXT);
     const own = await startMcpServer("/mcp", OWN_TEXT);
     try {
@@ -280,17 +283,21 @@ describe("a connection's call text is read only by the agents that hold it", () 
       expect(client.calls()).toBe(1);
 
       // The run ends, and its nine outcomes go to the agent in one wake. The ninth is past the wake's inline results.
+      // The delivery is the one a run's end makes (heartbeat.ts), through the heartbeat's own wakeup, as app.ts wires it.
+      // That wakeup queues and claims the run the wake asks for. Its executor waits at its entry, because this test has no
+      // Runner; the test makes that run's calls as its Runner would.
+      await server.db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } } }).where(eq(agents.id, f.agentId));
       await server.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
-      const wakes: Array<{ id: string; payload: Record<string, any> }> = [];
-      const deliveries = toolActionDeliveryService(server.db, { wakeup: async (agentId: string, input: any) => {
-        const [wake] = await server.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId, source: input.source,
-          idempotencyKey: input.idempotencyKey, payload: input.payload }).returning();
-        wakes.push({ id: wake!.id, payload: input.payload });
-        return wake as any;
-      } });
-      await deliveries.deliverForRun({ companyId: f.companyId, runId: f.runId });
+      let wokenRunId: string | undefined;
+      const heartbeat = heartbeatService(server.db, { beforeRunAttempt: async runId => { wokenRunId = runId; await new Promise(() => undefined); } });
+      await toolActionDeliveryService(server.db, heartbeat).deliverForRun({ companyId: f.companyId, runId: f.runId });
+      const wakes = await server.db.select().from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, f.agentId)));
       expect(wakes).toHaveLength(1);
-      const wake = wakes[0]!.payload;
+      await vi.waitFor(() => expect(wokenRunId).toBeTruthy(), { timeout: 10_000 });
+      const [woken] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wokenRunId!));
+      expect(woken, JSON.stringify(woken)).toMatchObject({ status: "running", wakeupRequestId: wakes[0]!.id });
+      const wake = wakes[0]!.payload as Record<string, any>;
       expect(wake.toolActionOutcomeCount).toBe(9);
       expect(wake.toolActionRequestIds).not.toContain(clientRequestId);
       expect(JSON.stringify(wake)).not.toContain(CLIENT_TEXT);
@@ -299,11 +306,11 @@ describe("a connection's call text is read only by the agents that hold it", () 
       expect(text).toContain(clientRequestId);
       expect(text).toMatch(/make the same call once more, with the same arguments/);
       // Another run of the same agent on the same task, not woken for these outcomes, gets the notice, not the result.
-      const unrelated = await (await runCall(null))(clientConnection, note);
+      const unrelated = await (await runCall())(clientConnection, note);
       expect(unrelated, JSON.stringify(unrelated)).toMatchObject({ status: 200 });
       expect(JSON.stringify(unrelated.body)).not.toContain(CLIENT_TEXT);
-      // The run that the wake starts makes the same call and gets the result, once; the tool still ran once.
-      const delivered = await (await runCall(wakes[0]!.id))(clientConnection, note);
+      // The run that the wake started makes the same call and gets the result, once; the tool still ran once.
+      const delivered = await (await runSession(woken!.id))(clientConnection, note);
       expect(delivered, JSON.stringify(delivered)).toMatchObject({ status: 200 });
       expect(JSON.stringify(delivered.body)).toContain(CLIENT_TEXT);
       expect(client.calls()).toBe(1);
