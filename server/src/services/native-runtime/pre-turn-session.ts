@@ -4,7 +4,7 @@ import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { agentTaskSessions, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
-import { failedOnlyOnControllerLease, RESUME_PREPARATION_EXHAUSTED_KEY } from "../continuation-cause.js";
+import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
@@ -23,8 +23,7 @@ export async function preTurnFailure(db: Reader, input: Source) {
     mode: heartbeatRuns.runtimeMode, createdAt: heartbeatRuns.createdAt, sessionIdBefore: heartbeatRuns.sessionIdBefore,
     adapter: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{adapterDispatch,adapterType}'`,
     errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
-    reset: sql<boolean>`${heartbeatRuns.contextSnapshot}->'forceFreshSession' = 'true'::jsonb`,
-    exhausted: sql<boolean>`${heartbeatRuns.contextSnapshot}->${RESUME_PREPARATION_EXHAUSTED_KEY}::text = 'true'::jsonb`,
+    contextSnapshot: heartbeatRuns.contextSnapshot,
     adopted: sql<boolean>`${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery' is not null`,
     resultJson: heartbeatRuns.resultJson, sessionIdAfter: heartbeatRuns.sessionIdAfter,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
@@ -44,9 +43,11 @@ export async function preTurnFailure(db: Reader, input: Source) {
       inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted"]),
       input.issueId ? eq(boundRunIssueIdSql(), input.issueId) : undefined,
       input.agentId ? eq(heartbeatRuns.agentId, input.agentId) : undefined));
-  // A reset requested by the source is not Retry’s implicit reset. Setup
-  // can fail before clearing the old pointer; that does not restore consent.
-  if (!row || row.reset || row.worked || row.resultId || row.sessionIdAfter || row.detail?.providerEventsExist === true) return null;
+  if (!row || row.worked || row.resultId || row.sessionIdAfter || row.detail?.providerEventsExist === true) return null;
+  // Setup can fail before clearing the previous pointer. Retry cannot undo
+  // the source wake's reset, whether explicit or required by wake policy.
+  const { shouldResetTaskSessionForWake } = await import("../heartbeat/run-state.js");
+  if (shouldResetTaskSessionForWake(row.contextSnapshot)) return null;
   // An inconclusive remote check cannot prove this run's outcome, even on a first attempt.
   if (row.errorCode === "runner_remote_provider_verification_unavailable"
     || row.detail?.originalFailureCode === "runner_remote_provider_verification_unavailable") return null;
@@ -68,7 +69,7 @@ export async function preTurnFailure(db: Reader, input: Source) {
     return { ...row, sessionId: saved.sessionId };
   }
   if (row.mode !== "native") return null;
-  if (failedOnlyOnControllerLease({ ...row, contextSnapshot: { [RESUME_PREPARATION_EXHAUSTED_KEY]: row.exhausted } })) return row;
+  if (failedOnlyOnControllerLease(row)) return row;
   if (!row.issueId || !row.sessionId || !row.runnerInstanceId || row.lease || row.adopted
     || (row.phase !== "terminal_failure" && row.phase !== "retryable_failure")) return null;
   // This module is also loaded from the queue's startup graph.
