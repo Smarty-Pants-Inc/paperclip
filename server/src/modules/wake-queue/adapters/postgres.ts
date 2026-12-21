@@ -365,7 +365,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         paused: !invokability.invokable && invokability.reason === "paused" };
     },
 
-    async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+    async findNextDeferredWake({ companyId, issueId, excludedWakeIds, now }) {
+      const nowIso = (now ?? new Date()).toISOString();
       while (true) {
         const row = await tx
           .select()
@@ -377,6 +378,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+              // Release can precede the scheduled check. Compare the server's
+              // canonical UTC timestamps without casting caller payloads.
+              sql`(${agentWakeupRequests.payload}#>>'{heartbeatSkip,reason}' = 'issue_rewake_throttled'
+                and ${agentWakeupRequests.payload}#>>'{heartbeatSkip,nextAllowedAt}' > ${nowIso}) is not true`,
               excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
@@ -1507,6 +1512,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             eq(agentWakeupRequests.agentId, agentId),
             eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+            // An independent request must not inherit an agent comment's cooldown.
+            sql`${agentWakeupRequests.payload}#>>'{heartbeatSkip,reason}' is distinct from 'issue_rewake_throttled'`,
             // A run-detail Retry cannot absorb other requests or change sources.
             sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' is null`,
             // A passive handback cannot absorb a newly authorized request:

@@ -3369,6 +3369,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const releasedNativeSources = new Set<string>();
     for (const { wake } of strandedQueues) {
+      const cooldown = parseObject(wake.payload?.heartbeatSkip);
+      if (cooldown.reason === "issue_rewake_throttled" && typeof cooldown.nextAllowedAt === "string" &&
+          Date.parse(cooldown.nextAllowedAt) > Date.now()) continue;
       if (!wake.idempotencyKey?.startsWith("chat-inbound:") &&
           resolvedPersonQueues.has(`${wake.companyId}:${String(wake.payload?.issueId)}:${wake.agentId}`)) continue;
       // A wake that gave held messages back after their card was cancelled or withdrawn keeps the card's close when the person discards its last
@@ -4281,6 +4284,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
       delete payload.queuedCommentInterrupt;
+      delete payload.heartbeatSkip;
       delete payload.manualUserWake;
       delete payload.taskRetry;
       delete payload.runDetailRetryOfRunId;
@@ -6973,6 +6977,45 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               });
 
               if (throttleDecision.blocked) {
+                const heartbeatSkip = {
+                  reason: "issue_rewake_throttled", requestedReason: reason,
+                  noProgressStreak: throttleDecision.noProgressStreak, cooldownMs: throttleDecision.cooldownMs,
+                  lastRunFinishedAt: throttleDecision.lastRunFinishedAt.toISOString(),
+                  nextAllowedAt: throttleDecision.nextAllowedAt.toISOString(),
+                };
+                // Only a real comment owes delivery. A poll or an automatic
+                // continuation must not turn its throttle skip into a new run.
+                if (wakeCommentId && opts.requestedByActorType === "agent" && opts.requestedByActorId &&
+                    (reason === "issue_commented" || reason === "issue_reopened_via_comment" || reason === "issue_comment_mentioned")) {
+                  // Admission holds the task lock. Keep separate authors and
+                  // delivery kinds separate, even with the same deadline.
+                  const [pending] = await tx.select().from(agentWakeupRequests).where(and(
+                    eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
+                    eq(agentWakeupRequests.requestedByActorType, "agent"), eq(agentWakeupRequests.requestedByActorId, opts.requestedByActorId),
+                    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+                    sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                    sql`${agentWakeupRequests.payload}#>>'{heartbeatSkip,reason}' = 'issue_rewake_throttled'`,
+                    sql`${agentWakeupRequests.payload}#>>'{heartbeatSkip,requestedReason}' = ${reason}`,
+                    sql`${agentWakeupRequests.payload}#>>'{heartbeatSkip,nextAllowedAt}' = ${heartbeatSkip.nextAllowedAt}`,
+                  )).orderBy(...wakeDispatchOrder).limit(1).for("update");
+                  const ids = [...new Set([...queuedCommentIdsFromWakePayload(pending?.payload),
+                    ...queuedCommentIdsFromRunContext(enrichedContextSnapshot), wakeCommentId])];
+                  const saved = withQueuedCommentIdsInWakePayload({ ...pending?.payload, ...payload, issueId,
+                    [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot, heartbeatSkip }, ids);
+                  const requestId = pending?.id ?? randomUUID();
+                  await notifyDeferredExecutionWork(tx, { companyId: agent.companyId, requestId });
+                  if (pending) {
+                    await tx.update(agentWakeupRequests).set({ payload: saved, coalescedCount: pending.coalescedCount + 1,
+                      updatedAt: throttleNow }).where(and(eq(agentWakeupRequests.companyId, agent.companyId),
+                      eq(agentWakeupRequests.id, pending.id)));
+                  } else {
+                    await tx.insert(agentWakeupRequests).values({ id: requestId, companyId: agent.companyId, agentId,
+                      source, triggerDetail, reason: "issue_execution_deferred", status: "deferred_issue_execution", payload: saved,
+                      requestedByActorType: "agent", requestedByActorId: opts.requestedByActorId,
+                      idempotencyKey: opts.idempotencyKey ?? null });
+                  }
+                  return { kind: "deferred" as const };
+                }
                 await tx.insert(agentWakeupRequests).values({
                   ...durableReceiptFields,
                   companyId: agent.companyId,
@@ -6980,20 +7023,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   source,
                   triggerDetail,
                   reason: "issue_rewake_throttled",
-                  payload: {
-                    ...(payload ?? {}),
-                    issueId,
-                    heartbeatSkip: {
-                      reason: "issue_rewake_throttled",
-                      requestedReason: reason,
-                      noProgressStreak: throttleDecision.noProgressStreak,
-                      cooldownMs: throttleDecision.cooldownMs,
-                      lastRunFinishedAt:
-                        throttleDecision.lastRunFinishedAt.toISOString(),
-                      nextAllowedAt:
-                        throttleDecision.nextAllowedAt.toISOString(),
-                    },
-                  },
+                  payload: { ...payload, issueId, heartbeatSkip },
                   status: "skipped",
                   requestedByActorType: opts.requestedByActorType ?? null,
                   requestedByActorId: opts.requestedByActorId ?? null,

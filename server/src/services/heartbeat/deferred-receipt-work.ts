@@ -68,6 +68,8 @@ export function registerDeferredReceiptWork(
           claimedAt: agentWakeupRequests.claimedAt, error: agentWakeupRequests.error,
           operatorRetry: sql<boolean>`${operatorRetry}`,
           chatRetryAt: sql<string | null>`${agentWakeupRequests.payload} #>> ${`{${DEFERRED_CHAT_WAKE_RETRY_KEY},nextAttemptAt}`}`,
+          throttleNextAllowedAt: sql<string | null>`case when ${agentWakeupRequests.payload}#>>'{heartbeatSkip,reason}' = 'issue_rewake_throttled'
+            then ${agentWakeupRequests.payload}#>>'{heartbeatSkip,nextAllowedAt}' end`,
           delayed: sql<boolean>`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is not null
             or ${agentWakeupRequests.payload}->'executionWait' is not null`,
           executionWait: sql<unknown>`${agentWakeupRequests.payload}->'executionWait'`,
@@ -125,12 +127,15 @@ export function registerDeferredReceiptWork(
           const forced = kind === "deferred" && scope?.requestId === row.id;
           const gateCleared = forced && scope?.immediate === true;
           const chatRetryAt = kind === "deferred" && !forced && row.chatRetryAt ? Date.parse(row.chatRetryAt) : NaN;
+          const throttleAt = kind === "deferred" && row.throttleNextAllowedAt ? Date.parse(row.throttleNextAllowedAt) : NaN;
+          const retryAt = Math.max(Number.isFinite(chatRetryAt) ? chatRetryAt : 0, Number.isFinite(throttleAt) ? throttleAt : 0);
+          const hasRetryAt = Number.isFinite(chatRetryAt) || Number.isFinite(throttleAt);
           const deadline = kind === "native" && row.status === "claimed" && row.claimedAt ? row.claimedAt.getTime() + 60_000
             : kind === "native" && row.error ? row.updatedAt.getTime() + 30_000
             : kind === "deferred" && !gateCleared && row.delayed && !row.interruptedLegacy
               && !(!row.queuedCommentInterrupt && expeditedSinceLastUpdate(row.executionWait, row.updatedAt))
-              ? Math.max(row.updatedAt.getTime() + 30_000, chatRetryAt || 0)
-            : Number.isFinite(chatRetryAt) ? chatRetryAt
+              ? Math.max(row.updatedAt.getTime() + 30_000, hasRetryAt ? retryAt : 0)
+            : hasRetryAt ? retryAt
             : null;
           const immediate = deadline === null || deadline <= now;
           return { id: row.id, companyId: row.companyId, dueAt: immediate ? now : deadline, immediate,
@@ -156,6 +161,9 @@ export function registerDeferredReceiptWork(
           if (!current) return null;
           const chatRetryAt = kind === "deferred" && !entry.forced && current.status === "deferred_issue_execution"
             ? deferredChatWakeNextAttemptAt(current.payload) : null;
+          const skip = current.payload?.heartbeatSkip as { reason?: unknown; nextAllowedAt?: unknown } | undefined;
+          const throttleAt = kind === "deferred" && current.status === "deferred_issue_execution" &&
+            skip?.reason === "issue_rewake_throttled" && typeof skip.nextAllowedAt === "string" ? Date.parse(skip.nextAllowedAt) : null;
           const delayedDue = kind === "native" && current.status === "claimed" && current.claimedAt
             ? current.claimedAt.getTime() + 60_000
             : kind === "native" && current.status === "queued" && current.error ? current.updatedAt.getTime() + 30_000
@@ -163,7 +171,8 @@ export function registerDeferredReceiptWork(
                 && (current.payload?.queuedCommentInterrupt
                   || (current.payload?.executionWait && !expeditedSinceLastUpdate(current.payload.executionWait, current.updatedAt)))
                 ? current.updatedAt.getTime() + 30_000 : null;
-          const due = chatRetryAt === null ? delayedDue : Math.max(delayedDue ?? 0, chatRetryAt);
+          const dueCandidates = [chatRetryAt, delayedDue, throttleAt].filter((at): at is number => at !== null && Number.isFinite(at));
+          const due = dueCandidates.length > 0 ? Math.max(...dueCandidates) : null;
           if (due !== null && due > Date.now()) return { ...entry, dueAt: due, immediate: false };
         }
         const errors: unknown[] = [];
