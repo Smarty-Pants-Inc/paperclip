@@ -28,6 +28,7 @@ import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -273,6 +274,26 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     } finally {
       unsubscribe();
     }
+  });
+
+  it("withholds an unpromoted native result when the last child supplies report 21", async () => {
+    const { companyId, issueId, blockerId, childCompletion, patch } = await fixture();
+    const completion = await childCompletion();
+    await patch({ blockedByIssueIds: [] });
+    await h.db.insert(issues).values(Array.from({ length: 20 }, (_, index) => ({ companyId, parentId: issueId,
+      title: `Finished child ${index + 1}`, issueNumber: 100 + index, status: "done" })));
+    await h.db.update(issues).set({ issueNumber: 121 }).where(and(eq(issues.companyId, companyId), eq(issues.id, blockerId)));
+    await h.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: blockerId, executionPolicy: {
+      authorizationPolicy: { trustBoundary: { mode: "low_trust_review", companyId, rootIssueId: blockerId } },
+    } } }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, completion.runId)));
+    await commitNativeStatusDecision(completion);
+    const [intent] = await h.db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.reason, "issue_children_completed"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+    expect(intent?.payload?.childIssueSummaryTruncated).toBe(true);
+    const reports = intent!.payload!.childIssueSummaries as Array<{ id: string; summary: string }>;
+    expect(reports).toHaveLength(20);
+    expect(reports.at(-1)).toMatchObject({ id: blockerId, summary: LOW_TRUST_QUARANTINED_BODY });
   });
 
   it.each(["one batch", "individual requests", "report at claim"])("delivers the child's summary when its report follows the removal: %s", async mode => {
