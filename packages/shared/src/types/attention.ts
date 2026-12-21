@@ -802,6 +802,8 @@ export interface DecisionHistoryItem {
   resolvedByAgentId: string | null;
   /** The person a primary agent answered or decided this for (their own switch on); resolvedByUserId is empty then. */
   resolvedForUserId?: string | null;
+  /** The name of the agent that answered or decided for the person, when resolvedForUserId is set. */
+  resolvedByAgentName?: string | null;
   /**
    * The person the card was for, when a different person answered, withdrew
    * or transferred it ("Answered by @x for @y"; PAP-749 plan §6).

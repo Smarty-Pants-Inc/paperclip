@@ -866,8 +866,11 @@ export function decisionHistoryService(db: Db) {
           const target = decisionHistoryTarget({ target: payloadTarget });
           return { ...row, title: row.title ?? row.issueTitle, resolvedAt: new Date(row.resolvedAt!).toISOString(),
             id: `issue_thread_interaction:${row.sourceId}`, sourceKind: "issue_thread_interaction",
-            label: interactionHistoryLabel({ kind, status: row.outcome, result, resolvedByUserId: row.resolvedByUserId }),
-            action: interactionHistoryAction({ kind, status: row.outcome, result, resolvedByUserId: row.resolvedByUserId }),
+            // A person's own primary agent answered for them: the action is theirs, recorded as the agent's for them.
+            label: interactionHistoryLabel({ kind, status: row.outcome, result,
+              resolvedByUserId: row.resolvedByUserId ?? row.resolvedForUserId }),
+            action: interactionHistoryAction({ kind, status: row.outcome, result,
+              resolvedByUserId: row.resolvedByUserId ?? row.resolvedForUserId }),
             resultOutcome: interactionHistoryResultOutcome(result),
             reason: interactionHistoryReason(result), target,
             href: decisionHistoryHref(resolvedCompany.prefix, row.issueIdentifier ?? row.issueId, "issue_thread_interaction", row.sourceId, target) };
@@ -890,8 +893,8 @@ export function decisionHistoryService(db: Db) {
           return {
             ...row, id: `approval:${row.sourceId}`, sourceKind: "approval",
             title: approvalTitle(type, payload), resolvedAt: new Date(row.resolvedAt).toISOString(), target: null,
-            label: approvalHistoryLabel({ status: row.outcome, decidedByUserId: row.resolvedByUserId, type }),
-            action: approvalHistoryAction({ status: row.outcome, decidedByUserId: row.resolvedByUserId, type }),
+            label: approvalHistoryLabel({ status: row.outcome, decidedByUserId: row.resolvedByUserId ?? row.resolvedForUserId, type }),
+            action: approvalHistoryAction({ status: row.outcome, decidedByUserId: row.resolvedByUserId ?? row.resolvedForUserId, type }),
             resultOutcome: withdrawn ? "withdrawn" : null,
             // The decision note is the withdraw reason only for a cancel.
             reason: row.outcome === "cancelled" ? interactionHistoryReason({ reason: decisionNote }) : null,
@@ -902,6 +905,16 @@ export function decisionHistoryService(db: Db) {
         const page = pageDecisionHistory([...interactionItems, ...decisionItems, ...approvalItems], limit, sort);
         const handledFor = await timing.time("handled_for", () => handledForBySource(db, companyId, page.items));
         for (const item of page.items) item.handledForUserId = handledFor.get(item.id) ?? item.resolvedForUserId ?? null;
+        // Name the agent that answered or decided for the person ("Answered by <agent>, for <person>").
+        const answeringAgentIds = [...new Set(page.items.filter((item) => item.resolvedForUserId && item.resolvedByAgentId)
+          .map((item) => item.resolvedByAgentId!))];
+        if (answeringAgentIds.length > 0) {
+          const names = new Map((await db.select({ id: agents.id, name: agents.name }).from(agents)
+            .where(and(eq(agents.companyId, companyId), inArray(agents.id, answeringAgentIds)))).map((row) => [row.id, row.name]));
+          for (const item of page.items) {
+            if (item.resolvedForUserId && item.resolvedByAgentId) item.resolvedByAgentName = names.get(item.resolvedByAgentId) ?? null;
+          }
+        }
         setRootAttrs({ "attention.history.item_count": page.items.length });
         return page;
       },

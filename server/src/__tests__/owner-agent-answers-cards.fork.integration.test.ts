@@ -450,7 +450,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const history = await request(app(w.asP)).get(`/api/companies/${w.companyId}/attention/history`);
     expect(history.status, history.text).toBe(200);
     const item = (history.body.items as Array<Record<string, unknown>>).find(row => row.sourceId === question.id);
-    expect(item).toMatchObject({ resolvedByAgentId: w.SP, resolvedByUserId: null, handledForUserId: w.P });
+    expect(item).toMatchObject({ resolvedByAgentId: w.SP, resolvedByUserId: null, handledForUserId: w.P,
+      resolvedForUserId: w.P, resolvedByAgentName: "Pat's agent", action: { outcome: "answered" } });
     const thread = await request(app(w.asP)).get(`/api/issues/${w.work}/interactions`);
     expect(thread.body.find((row: { id: string }) => row.id === question.id))
       .toMatchObject({ resolvedByAgentId: w.SP, resolvedForUserId: w.P, resolvedByUserId: null });
