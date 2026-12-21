@@ -127,12 +127,13 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     return { runId, commentId: comment!.id, actor, http: app(actor) };
   }
 
-  async function card(w: World, values: Partial<typeof issueThreadInteractions.$inferInsert> = {}) {
+  /** A card X raised on its work task; `values` overrides any column (payloads are stored as given). */
+  async function card(w: World, values: Record<string, unknown> = {}) {
     const [row] = await ctx.db.insert(issueThreadInteractions).values({ companyId: w.companyId, issueId: w.work,
       kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee", createdByAgentId: w.X,
       sourceRunId: w.xRun, requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only",
       resolverPolicyProvenance: "explicit", effectiveResolverPolicySource: "requested", addresseeUserId: w.P,
-      title: "Pick a color", payload: QUESTION, ...values } as typeof issueThreadInteractions.$inferInsert).returning();
+      title: "Pick a color", payload: QUESTION, ...values } as never).returning();
     return row!;
   }
 
