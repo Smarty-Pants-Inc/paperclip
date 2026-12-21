@@ -1368,7 +1368,10 @@ describe("what is kept while connection content deletion is off, and its limit, 
       // The row is in verification's own COPY section, which ends at its terminator line.
       const start = archive.indexOf(`COPY "public"."verification" (`);
       expect(start).toBeGreaterThanOrEqual(0);
-      const section = archive.slice(start, archive.indexOf("\n\\.\n", start));
+      const end = archive.indexOf("\n\\.\n", start);
+      expect(end, "verification's COPY section ends with its terminator line").toBeGreaterThan(start);
+      expect(archive.indexOf("\nCOPY ", start + 1) === -1 || archive.indexOf("\nCOPY ", start + 1) > end).toBe(true);
+      const section = archive.slice(start, end);
       expect(section).toContain(`\n${verificationId}\tkept-storage-large-row\t${large}\t`);
       // The backup went on past the row: its last statement is the COMMIT written after every table and sequence.
       const statements = archive.split(/\n-- paperclip statement breakpoint [0-9a-f-]+\n/).map((part) => part.trim()).filter(Boolean);
