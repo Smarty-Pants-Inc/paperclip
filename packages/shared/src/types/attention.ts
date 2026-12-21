@@ -256,9 +256,9 @@ export interface AttentionResolverAudience {
  * {@link AttentionResolverAudience}, which says who may *act*. The server
  * computes this once per item from participation facts (an explicit addressee,
  * the chat user, the review participant or human assignee, or the instigator
- * who created the originating human work) and never from `responsibleUserId`,
- * the routine creator, a connected account, the agent owner, or a manual
- * routine starter. `kind` drives the three-view switch: `user` belongs in that
+ * who created the originating human work). If none applies, the task's active
+ * responsible user precedes the project and company decision owners.
+ * `kind` drives the three-view switch: `user` belongs in that
  * user's "For you" list, `pool` belongs in the claimable "Unassigned" pool, and
  * `company` belongs in the operator "Company" view. Audience governs placement
  * only; the resolver policy still gates every action.
@@ -271,6 +271,7 @@ export type AttentionAudienceReason =
   | "reviewer"
   | "assignee"
   | "instigator"
+  | "responsible"
   | "requester"
   /** The company's default decision owner (task 1d-lite). */
   | "escalation_owner"
