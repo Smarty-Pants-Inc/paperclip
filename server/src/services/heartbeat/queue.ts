@@ -5599,18 +5599,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
-          // Fork: PATCH emits an automatic ready-graph signal attributed to the
-          // editor. It is not a person's instruction to resume a superseded
-          // release. Apply the same test to the backstop under this task lock.
-          if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && source === "automation" &&
-              (payload?.mutation === "blocked_dependency_restored" || payload?.backstop) &&
-              issue.status === "blocked" && issue.lastStatusDecisionId && issue.assigneeAgentId === agentId) {
-            const [release] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-              eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
-              eq(issueRecoveryActions.returnOwnerAgentId, agentId), eq(issueRecoveryActions.status, "resolved"),
-              sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,dependencyRelease,lastStatusDecisionId}' = ${issue.lastStatusDecisionId}`,
-            )).limit(1);
-            if (release && !await hasCurrentDependencyBlock(tx as unknown as Db, issue.companyId, issue.id))
+          // Fork: even when PATCH attributes it to an editor, graph readiness is
+          // not a person's instruction. Never let it take a released dependency's
+          // pending delivery (and bypass the outbox's approval and launch checks).
+          if (source === "automation" && (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || reason === "issue_children_completed") &&
+              issue.lastStatusDecisionId && issue.assigneeAgentId === agentId) {
+            const [release] = await tx.select({ pending: sql<boolean>`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'` })
+              .from(issueRecoveryActions).where(and(
+                eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+                eq(issueRecoveryActions.returnOwnerAgentId, agentId), eq(issueRecoveryActions.status, "resolved"),
+                sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,dependencyRelease,lastStatusDecisionId}' = ${issue.lastStatusDecisionId}`,
+              )).limit(1);
+            if (release && (release.pending || await dependencyHumanWait(tx as unknown as Db, issue.companyId, issue.id) ||
+                (issue.status === "blocked" && !await hasCurrentDependencyBlock(tx as unknown as Db, issue.companyId, issue.id))))
               return { kind: "skipped" as const };
           }
 

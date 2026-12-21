@@ -1,5 +1,6 @@
 import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
+import { isUuidLike } from "@paperclipai/shared";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
@@ -18,6 +19,8 @@ export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusD
   wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency";
   wait?: Record<string, unknown>;
   originalReason?: string | null;
+  /** Fork: a released dependency's saved comment still waits on human decisions. */
+  dependencyRelease?: true;
   explicitRetryRunId?: string;
   explicitRetryAt?: string;
 };
@@ -35,6 +38,7 @@ export async function heldPersonDecision(tx: Db, task: Task, wake: Wake): Promis
   const holdId = wait.recoveryActionId;
   if (typeof holdId !== "string" || wait.reason !== "execution_recovery" || wake.requestedByActorType !== "user") return null;
   const [source] = await tx.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt,
+    dependencyRelease: sql<boolean>`${issueRecoveryActions.evidence}#>'{freshContinuation,dependencyRelease}' is not null`,
     named: sql<boolean>`${issueRecoveryActions.evidence} ?| array['runId', 'sourceRunId']` })
     .from(issueRecoveryActions).leftJoin(heartbeatRuns, and(
       eq(heartbeatRuns.companyId, wake.companyId), eq(boundRunIssueIdSql(), task.id),
@@ -45,6 +49,7 @@ export async function heldPersonDecision(tx: Db, task: Task, wake: Wake): Promis
   // source, or a typed answer, as that legacy case.
   if (!source || (!source.finishedAt && (source.named || wake.payload?.interactionId || !wake.payload?.commentId))) return null;
   return { wakeId: wake.id, sourceRunId: source.id, kind: wake.payload?.interactionId ? "answer" : "comment", wait,
+    ...(source.dependencyRelease && !wake.payload?.interactionId ? { dependencyRelease: true } : {}),
     originalReason: wake.reason, ...await returnedPersonRetry(tx, task.id, wake),
     status: task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
 }
@@ -120,6 +125,7 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true
       && !await dependencyHumanWait(tx, task.companyId, task.id);
   }
+  if (decision.dependencyRelease && await dependencyHumanWait(tx, task.companyId, task.id)) return false;
   if (task.status !== "blocked") return true;
   return Boolean((decision.kind === "answer" && await agentBlockingQuestionState(tx, {
     companyId: task.companyId, issueId: task.id, agentId, context: wake.payload,
@@ -158,9 +164,25 @@ export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checko
 export async function restoreSavedReceipt(tx: Db, run: typeof heartbeatRuns.$inferSelect, now: Date) {
   const decision = savedDecision(run);
   if (!decision || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
-  // Fork: the execution-recovery receipt was never a saved input. A newer
-  // decision retires it; never turn it into another deferred execution.
-  if (decision.kind === "dependency" && run.contextSnapshot?.source === "execution.reconciled") return null;
+  // Fork: retire the automatic receipt. Return only this unstarted run's
+  // adopted personal messages, on their original receipts. The named hold
+  // makes both drains check the current board decision, not just pause lift.
+  if (decision.kind === "dependency" && run.contextSnapshot?.source === "execution.reconciled") {
+    const ids = run.contextSnapshot.queuedCommentSourceWakeIds;
+    const recoveryActionId = run.contextSnapshot.recoveryActionId;
+    if (!Array.isArray(ids) || !ids.length || !ids.every(isUuidLike) ||
+        typeof recoveryActionId !== "string" || !isUuidLike(recoveryActionId)) return null;
+    const wait = { reason: "execution_recovery", recoveryActionId, message: "Waiting for the task to resume. Your message is saved." };
+    const returned = await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null,
+      claimedAt: null, finishedAt: null, updatedAt: now, error: null,
+      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}', ${JSON.stringify(wait)}::jsonb)`,
+    }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+      eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "coalesced"), inArray(agentWakeupRequests.id, ids),
+      eq(agentWakeupRequests.requestedByActorType, "user"),
+      sql`${agentWakeupRequests.payload}->>'issueId' = ${String(run.contextSnapshot.issueId)}`,
+    )).returning({ id: agentWakeupRequests.id });
+    return returned[0]?.id ?? null;
+  }
   // Retain only this run's own checkout transition. A later board edit must
   // not become a fresh grant just because we are returning the wake.
   const [owned] = decision.kind === "dependency" ? await tx.select({ version: issues.statusVersion }).from(issues).where(and(

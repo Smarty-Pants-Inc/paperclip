@@ -1008,7 +1008,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     // The blocked → todo transition below increments statusVersion once. A
     // delayed delivery must never adopt a later board decision as its own.
-    ...(releasedDependency && delivery === "recorded" ? { dependencyRelease: {
+    // Fork: saved input releases the same block, even without an outbox delivery.
+    ...(releasedDependency && delivery !== "restore_only" ? { dependencyRelease: {
       statusVersion: issue.statusVersion + 1, lastStatusDecisionId: issue.lastStatusDecisionId,
     } } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
