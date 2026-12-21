@@ -249,10 +249,14 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ki
   const required = repairPath === undefined ? undefined : expectedManifest.find(file => file.path === repairPath);
   if (repairPath !== undefined && !required) throw new Error("runner_skill_file_not_pinned");
 
+  // Selection needs only the installation receipt; a tool read checks its requested file.
+  // A Runner copying an admitted directory consumes every file, including nested ones
+  // whose contents can change without changing the root or the manifest.
+  const verifyTree = kind === "asset" || (admitted !== undefined && !required);
   return withRuntimeAssetUse(digest, async function publishOrReuse(locked): Promise<NativeRuntimeAssetReference> {
-    if (kind === "skill") {
+    if (!verifyTree) {
       if (await installedSkillAvailable(bundle) && (!required || await matchesRequiredFile(rootPath, required))) return bundle;
-    } else {
+    } else if (kind === "asset" || await installedSkillAvailable(bundle)) {
       const cached = await verifyCachedPublishedAsset(digest, manifestDigest);
       if (cached) return cached.bundle;
       const signature = await measureRunPhase("runtime_context.asset_cache", () => verifyAndCaptureManifestSignature(manifest, manifestDigest));
@@ -332,10 +336,10 @@ async function materializeAssetInternal(files: AssetFile[] | SkillProjection, ki
         await fs.rename(stagingRoot, rootPath);
         if (kind === "asset") relocateFileManifestVerification(stagingRoot, rootPath, expectedManifest);
         await fs.chmod(rootPath, 0o555);
-        const snapshot = kind === "skill" ? null : await measureRunPhase("runtime_context.asset_verify", () =>
+        const snapshot = !verifyTree ? null : await measureRunPhase("runtime_context.asset_verify", () =>
           measureRunPhase("runtime_context.asset_read", () => verifyAndCaptureTreeSnapshot(rootPath, expectedManifest)),
           { fileCount, bytes: totalBytes });
-        if (kind !== "skill" && !snapshot) throw new Error("runtime context asset digest mismatch");
+        if (verifyTree && !snapshot) throw new Error("runtime context asset digest mismatch");
         await fs.rename(index, manifest);
         const [rootStat, manifestStat] = await Promise.all([
           fs.lstat(rootPath, { bigint: true }), fs.lstat(manifest, { bigint: true }),
