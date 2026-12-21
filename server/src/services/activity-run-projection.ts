@@ -150,14 +150,17 @@ function summarizedResultBundle(viewerUserId: string | null) {
               then jsonb_build_object(
                 'commentId', r."presentationDecision"->'commentId',
                 'sourceEventId', r."presentationDecision"->'sourceEventId')
-              -- A reused reply has no source event of its own; the resolver recorded the final it holds.
+              -- A reused reply has no source event of its own; the resolver recorded every final it holds.
               when r."presentationDecision" @> '{"schema":"paperclip.run_presentation_decision.v1","commentAction":"reuse"}'::jsonb
                 and jsonb_typeof(r."presentationDecision"->'commentId') = 'string'
                 and r."presentationHeldFinal"->'commentId' = r."presentationDecision"->'commentId'
-                and jsonb_typeof(r."presentationHeldFinal"->'sourceEventId') = 'string'
+                and (jsonb_typeof(r."presentationHeldFinal"->'sourceEventId') = 'string'
+                  or jsonb_typeof(r."presentationHeldFinal"->'sourceEventIds') = 'array')
               then jsonb_build_object(
                 'commentId', r."presentationDecision"->'commentId',
-                'sourceEventId', r."presentationHeldFinal"->'sourceEventId') end,
+                'sourceEventId', r."presentationHeldFinal"->'sourceEventId',
+                'sourceEventIds', case when jsonb_typeof(r."presentationHeldFinal"->'sourceEventIds') = 'array'
+                  then r."presentationHeldFinal"->'sourceEventIds' end) end,
             'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
               and r.cancellation->>'source' = 'operator' and r.cancellation#>>'{initiator,type}' = 'user'
               then '{"source":"operator","initiator":{"type":"user"}}'::jsonb end,

@@ -2648,7 +2648,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   async function findLatestCompletedFinalAgentMessage(
     runId: string,
     companyId: string,
-  ) {
+  ): Promise<(CompletedFinalAgentMessageCandidate & {
+    reasonCode: string;
+    completedFinalCandidates?: CompletedFinalAgentMessageCandidate[];
+  }) | null> {
     const rows = await db
       .select({
         seq: heartbeatRunEvents.seq,
@@ -2711,10 +2714,15 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               "semantic_result_missing",
           )?.seq ?? null,
       );
-    return selectHeartbeatRunFinalAgentMessage({
+    const selected = selectHeartbeatRunFinalAgentMessage({
       candidates,
       semanticResultRecoveryAfterSeq: recoveryBoundary,
     });
+    return selected ? {
+      ...selected,
+      completedFinalCandidates: candidates.filter(candidate =>
+        candidate.channel === "final" && !candidate.bounded && Boolean(candidate.sourceEventId)),
+    } : null;
   }
 
   async function refreshContinuationSummaryForRun(

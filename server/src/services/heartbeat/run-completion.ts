@@ -563,8 +563,8 @@ function controllerLeaseLossResultJson(signal: AbortSignal) {
 
 type RunPresentationWrite = {
   companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision;
-  /** The final a reused reply holds (resolver-proven, ids only); saved only for that same reply. */
-  heldFinal?: { commentId: string; sourceEventId: string };
+  /** The finals a reused reply holds (resolver-proven, ids only); saved only for that same reply. */
+  heldFinal?: { commentId: string; sourceEventId: string; sourceEventIds?: string[] };
 };
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -1216,6 +1216,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             : null,
           existingComment: existingRunComment,
           finalAgentMessage,
+          runFinalMessages: finalAgentMessage?.completedFinalCandidates,
           preferFinalResponseOverExistingComment:
             externalChatPresentationContext,
           externalChatReviewResponseSummaryAuthorized:

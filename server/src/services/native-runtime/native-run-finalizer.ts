@@ -1463,11 +1463,12 @@ async function recoverCommittedNativeChatResponseInScope(
             eq(heartbeatRunEvents.runId, run.id),
             eq(heartbeatRunEvents.eventType, "plan.proposed"),
           )).limit(200));
+        const completedFinalMessages = rows.flatMap((row) => {
+          const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
+          return candidate ? [candidate] : [];
+        });
         let finalAgentMessage = selectHeartbeatRunFinalAgentMessage({
-          candidates: rows.flatMap((row) => {
-            const candidate = readCompletedAssistantMessageCandidate({ seq: row.seq, prpEvent: record(row.payload).prpEvent, proposedItemIds });
-            return candidate ? [candidate] : [];
-          }),
+          candidates: completedFinalMessages,
         });
         // A parked turn has no final. Only the accepted chat turn can supply display text for its own card.
         if (!finalAgentMessage && !input.steeredRepliesOnly && currentConversation && accepted.turnId && run.nativeSessionId &&
@@ -1502,6 +1503,7 @@ async function recoverCommittedNativeChatResponseInScope(
           interactionOwnsResponse: conversation && await hasChatRunOwnedProviderInteraction(tx, input),
           existingComment,
           finalAgentMessage,
+          runFinalMessages: completedFinalMessages,
         };
         // An external-chat reply presents its final answer, as on the live
         // path, over an earlier run comment such as a progress note. A saved

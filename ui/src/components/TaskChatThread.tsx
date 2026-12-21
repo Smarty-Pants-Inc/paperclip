@@ -635,6 +635,10 @@ function runSavedComments(
   const add = (values: string[], value: unknown) => {
     if (typeof value === "string" && value && !values.includes(value)) values.push(value);
   };
+  const addSourceEvents = (saved: MutableSavedComment, value: Record<string, unknown>) => {
+    add(saved.sourceEventIds, value.sourceEventId);
+    if (Array.isArray(value.sourceEventIds)) for (const id of value.sourceEventIds) add(saved.sourceEventIds, id);
+  };
   for (const comment of comments) {
     if (progress.has(comment.id)) continue;
     const saved: MutableSavedComment = {
@@ -676,7 +680,7 @@ function runSavedComments(
     const value = record(result[key]);
     if (typeof value.commentId !== "string") continue;
     const saved = ensure(value.commentId);
-    if (saved) add(saved.sourceEventIds, value.sourceEventId);
+    if (saved) addSourceEvents(saved, value);
   }
   for (const [itemId, receiptValue] of Object.entries(receipts)) {
     const receipt = record(receiptValue);
@@ -684,7 +688,7 @@ function runSavedComments(
     const saved = ensure(receipt.commentId);
     if (!saved) continue;
     add(saved.itemIds, itemId);
-    add(saved.sourceEventIds, receipt.sourceEventId);
+    addSourceEvents(saved, receipt);
   }
   return order.map((id) => byId.get(id)!).filter(Boolean);
 }
