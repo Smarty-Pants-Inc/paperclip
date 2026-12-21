@@ -959,6 +959,58 @@ type Answer = { status: number; body: any };
     }
   }, 120_000);
 
+  it("a verified refusal answered after this half's generation moved still ends a run of refused statements", async () => {
+    // Each of these the other server sends only after the statement verified.
+    const verifiedRefusals: PeerAnswer[] = [
+      { status: 409, json: { code: "stopped", error: "This link is stopped." } },
+      { status: 409, json: { code: "paused", error: "This link is paused." } },
+      { status: 409, json: { code: "stale_generation", error: "This statement is older than one already seen." } },
+    ];
+    const outcomes: Array<{ code: unknown; hellos: number; reissueNeeded: boolean; reissuesNeeded: number }> = [];
+    for (const late of verifiedRefusals) {
+      let release!: () => void;
+      let arrived!: () => void;
+      const pending = new Promise<void>((resolve) => { release = resolve; });
+      const sent = new Promise<void>((resolve) => { arrived = resolve; });
+      let hellos = 0;
+      // The first and third hello are refused statements; the second is held, then refused after it verified.
+      const peer = await fakePeer(async (kind) => {
+        if (kind !== "hello") return openAnswer;
+        hellos += 1;
+        if (hellos !== 2) return { status: 401, json: { code: "assertion_invalid", error: "The signed statement was refused." } };
+        arrived();
+        await pending;
+        return late;
+      });
+      try {
+        const user = randomUUID();
+        await person(one.db, user);
+        await member(one.db, ids.acorn, user);
+        await primary(one.db, ids.acorn, user, agentIds.sharedAcorn);
+        const made = await make(one, ids.admin1, ids.acorn, {
+          userId: user, peer: { server: peer.base, companyId: peer.companyId, userId: randomUUID() }, checkedAt: checked,
+        });
+        expect(made.status).toBe(201);
+        const act = (name: string) => call(one, "POST", `${links(ids.acorn)}/me/${made.body.link.id}/${name}`, asSession(user), {});
+        expect((await act("stop")).status).toBe(200);
+        const restarted = act("restart");
+        await sent;
+        // This half's generation moves on while the other server holds its answer to the second hello.
+        expect((await act("stop")).status).toBe(200);
+        release();
+        expect((await restarted).status).toBe(200);
+        expect((await act("restart")).status).toBe(200);
+        const after = await halfOf(one, ids.admin1, ids.acorn, user);
+        outcomes.push({ code: late.json.code, hellos, reissueNeeded: after.reissueNeeded, reissuesNeeded: after.exchange.reissuesNeeded });
+      } finally {
+        release();
+        await peer.close();
+      }
+    }
+    // The two refused statements were not in a row, so the half needs no re-issue.
+    expect(outcomes).toEqual(verifiedRefusals.map((late) => ({ code: late.json.code, hellos: 3, reissueNeeded: false, reissuesNeeded: 0 })));
+  }, 120_000);
+
   it("a newer stop supersedes older statements without admitting their replay after re-issue", async () => {
     const peer = await fakePeer();
     try {

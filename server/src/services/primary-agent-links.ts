@@ -561,9 +561,11 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
       const now = new Date();
       const refusal: PrimaryAgentLinkPeerRefusal = code === CODES.stopped ? "stopped" : "paused";
       const [row] = await tx.select().from(primaryAgentLinks).where(halfIn(link.companyId, link.id)).for("update");
-      // An old answer cannot undo a newer confirmation or replace a newer refusal.
-      if (!row || row.stopGeneration !== sentGeneration) return;
-      if (row.peerRefusal === refusal && row.peerRefusalGeneration === sentGeneration && row.confirmedGeneration === null) {
+      if (!row) return;
+      // The other server verified the statement: that ends a run of refused statements, even for an older
+      // generation. An old answer stores nothing else: it cannot undo a newer confirmation or replace a newer refusal.
+      if (row.stopGeneration !== sentGeneration
+        || (row.peerRefusal === refusal && row.peerRefusalGeneration === sentGeneration && row.confirmedGeneration === null)) {
         if (row.assertionRefusalCount !== 0) {
           await tx.update(primaryAgentLinks).set({ assertionRefusalCount: 0, updatedAt: now }).where(halfIn(row.companyId, row.id));
         }
