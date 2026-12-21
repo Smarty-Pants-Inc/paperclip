@@ -9,7 +9,7 @@ import { handedBackDecision } from "../../../services/native-runtime/refused-wai
 import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
-import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { isStopRelayDelivery, notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
@@ -366,6 +366,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
+      const excluded = [...(excludedWakeIds ?? [])];
       while (true) {
         const row = await tx
           .select()
@@ -377,7 +378,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
-              excludedWakeIds?.length ? notInArray(agentWakeupRequests.id, excludedWakeIds) : undefined,
+              excluded.length ? notInArray(agentWakeupRequests.id, excluded) : undefined,
               sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
               interruptQueueId ? eq(agentWakeupRequests.id, interruptQueueId) : undefined,
               // A release on behalf of a settled hold promotes only the wakes that waited behind that hold.
@@ -389,6 +390,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
+        // A click saved behind a notice belongs to resumeTaskRetry. Generic
+        // promotion would start it without its task gates. Keep draining siblings.
+        const source = row.reason === "task_retry" && row.requestedByActorType === "user"
+          ? readNonEmptyString(parseObject(row.payload?.taskRetry).sourceRunId) : null;
+        if (source && isUuidLike(source) && await isStopRelayDelivery(tx, { companyId, issueId, agentId: row.agentId, runId: source })) {
+          excluded.push(row.id);
+          continue;
+        }
         const candidate = toDeferredWakeCandidate(row);
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.

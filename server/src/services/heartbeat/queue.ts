@@ -42,7 +42,7 @@ import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
-import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
+import { assignmentWakePayloadSql, isAssignmentWakePayload, isStopRelayDelivery, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
@@ -2155,6 +2155,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             issueId, agentId: run.agentId, context }),
           monitorWakeVerified,
         ) &&
+        // A setup wait changed the reason on this reply-only comment. The
+        // dispatch receipt, not the copied marker, must still prove it.
+        !((context.stopRelay === true || run.retryOfRunId) && await isStopRelayDelivery(db, {
+          companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id,
+        })) &&
         // A removal has to restore the new wait, not just drop the run.
         // Its locked claim below rechecks the entire dependency graph.
         !savedDecision(run) && !await removalForRun(db, run)
@@ -2162,7 +2167,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         await cancelQueuedRunForBlockedDependencies(
           run,
           issueId,
-          readiness?.unresolvedBlockerIssueIds ?? [],
+          context.stopRelay === true ? [] : readiness?.unresolvedBlockerIssueIds ?? [],
         );
         logger.info(
           { runId: run.id, issueId, unresolvedBlockerCount },
@@ -4286,6 +4291,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       delete payload.runDetailRetryOfRunId;
       delete payload[WAKE_DISPATCH_SLOT];
       delete payload.dependencyWait;
+      if (payload.deliveryMode === "notice_only" && (opts.requestedByActorType !== "system" ||
+          opts.requestedByActorId !== `native-status-wake-dispatch:${contextSnapshot.nativeStatusWakeIntentId}`)) delete payload.deliveryMode;
+      delete payload.noticeSourceRunId;
     }
     if (opts.manualUserWake) {
       if (opts.requestedByActorType !== "user" || !opts.requestedByActorId || opts.failedRunId) {
@@ -5296,6 +5304,29 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               nativeParent.kind === "parent"
                 ? nativeParent.runId
                 : genericParent;
+            // The assigned-work and immediate repair writers name their
+            // source in context, not in a scheduled retry. Persist a real link
+            // for a replacement, never for new work after a completed notice.
+            const repair = !opts.requestedByActorId && triggerDetail === "system" &&
+              enrichedContextSnapshot.source === "issue.deliberate_wait_disposition_repair" &&
+              payload?.retryOfRunId === enrichedContextSnapshot.retryOfRunId;
+            const sweep = !opts.requestedByActorId && triggerDetail === "system" &&
+              enrichedContextSnapshot.source === "issue.assigned_work_invariant" && payload?.mutation === "assigned_work_invariant";
+            const predecessor = readNonEmptyString(repair ? payload?.retryOfRunId : sweep ?
+              enrichedContextSnapshot.replacesStalledRunId ?? enrichedContextSnapshot.previousRunId : null);
+            if (!automaticParentRunId && predecessor && isUuidLike(predecessor) &&
+                await isStopRelayDelivery(tx as unknown as Db, { companyId: agent.companyId, issueId, agentId, runId: predecessor })) {
+              const [failed] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.id, predecessor), eq(heartbeatRuns.companyId, agent.companyId),
+                inArray(heartbeatRuns.status, ["failed", "cancelled", "timed_out", "interrupted"])));
+              if (failed) {
+                automaticParentRunId = failed.id;
+                // Promotion rebuilds the run from context. Retain the hint
+                // there too; only the bound system receipt proves the scope.
+                enrichedContextSnapshot.stopRelay = true;
+                payload = { ...payload, deliveryMode: "notice_only", noticeSourceRunId: failed.id };
+              }
+            }
             if (automaticParentRunId) {
               const [parent] = await tx
                 .select({
@@ -5507,6 +5538,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               { reason: "retry_source_changed", message: "The chat or its provider changed before Retry could start." },
               { replace: true, publications: issueActivityPublications });
             return { kind: "deferred" as const };
+          }
+          const dependencyStop = enrichedContextSnapshot.dependencyStop === true;
+          if (dependencyStop) {
+            const { canReceiveDependencyStop } = await import("../recovery/dependency-stop.fork.js");
+            if (!await canReceiveDependencyStop(tx as unknown as Db, issue, agentId)) {
+              await tx.insert(agentWakeupRequests).values({ companyId: issue.companyId, agentId, source, triggerDetail,
+                reason: "issue_state_guard_mismatch", status: "skipped", payload: { issueId: issue.id },
+                requestedByActorType: opts.requestedByActorType, requestedByActorId: opts.requestedByActorId,
+                idempotencyKey: opts.idempotencyKey, finishedAt: new Date() });
+              return { kind: "skipped" as const };
+            }
           }
           const issueStateGuard = opts.issueStateGuard;
           const workspaceWait = issueStateGuard?.workspaceWait;
@@ -6315,10 +6357,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (blockedInteractionWake) {
             enrichedContextSnapshot.dependencyBlockedInteraction = true;
             enrichedContextSnapshot.unresolvedBlockerIssueIds =
-              dependencyReadiness.unresolvedBlockerIssueIds;
+              dependencyStop ? [] : dependencyReadiness.unresolvedBlockerIssueIds;
             enrichedContextSnapshot.unresolvedBlockerCount =
               dependencyReadiness.unresolvedBlockerCount;
-            enrichedContextSnapshot.unresolvedBlockerSummaries =
+            // A stop notice carries the server's identifier-only text, not
+            // the unresolved prerequisite's potentially untrusted title.
+            enrichedContextSnapshot.unresolvedBlockerSummaries = enrichedContextSnapshot.stopRelay === true ? [] :
               await listUnresolvedBlockerSummaries(
                 tx,
                 issue.companyId,
@@ -7785,8 +7829,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .returning({ id: agentWakeupRequests.id });
       if (claimed.length === 0) continue;
 
+      // A different stop comment owns its own delivery even in this batch.
       const scopeKey = issueId
-        ? `${candidate.companyId}:${candidate.agentId}:${issueId}:${readNativeReviewAssignmentContext(wakeContext)?.nativeReviewInteractionId ?? ""}`
+        ? `${candidate.companyId}:${candidate.agentId}:${issueId}:${wakeContext.stopRelay === true
+          ? `stop:${candidate.id}` : readNativeReviewAssignmentContext(wakeContext)?.nativeReviewInteractionId ?? ""}`
         : null;
       const priorDelivery = scopeKey
         ? deliveredByIssueScope.get(scopeKey)
@@ -7911,7 +7957,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           triggerDetail: (candidate.triggerDetail ??
             "system") as WakeupOptions["triggerDetail"],
           reason: candidate.reason,
-          payload,
+          // Only a claimed system outbox gets this scope. The reader also
+          // checks the actual dispatch, intent and recipient under the lock.
+          payload: wakeContext.stopRelay === true ? { ...payload, deliveryMode: "notice_only" } : payload,
           idempotencyKey: candidate.idempotencyKey,
           requestedByActorType: "system",
           requestedByActorId: dispatchActorId,

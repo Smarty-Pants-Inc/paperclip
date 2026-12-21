@@ -1,6 +1,7 @@
 import { agents, agentWakeupRequests, companies, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 
 export type DeferredExecutionScope = { companyId: string; requestId?: string; immediate?: boolean };
 export type DeferredReceiptRecoveryOptions = {
@@ -25,6 +26,47 @@ const NATIVE_REVIEW_REPAIR_KEY_PREFIX = "native-review:";
 const NATIVE_REVIEW_REPAIR_KEY_SUFFIX = ":repair";
 export const nativeReviewRepairKey = (interactionId: string) =>
   `${NATIVE_REVIEW_REPAIR_KEY_PREFIX}${interactionId}${NATIVE_REVIEW_REPAIR_KEY_SUFFIX}`;
+
+const relayContext = sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'`;
+const nativeStatusWakeSourceSql = eq(agentWakeupRequests.requestedByActorId, "native-status-committer");
+
+/** A retry inherits the original system dispatch, not a reason code. UNION
+ * terminates even on a circular link. A different owner, person's wake or
+ * mixed turn cannot use the notice's permission to reply through a dependency. */
+export async function isStopRelayDelivery(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; runId: string;
+}, ancestorId?: string) {
+  const w = agentWakeupRequests;
+  const member = sql`r.company_id = ${input.companyId} and r.issue_id = ${input.issueId} and r.agent_id = ${input.agentId}
+    and receipt.company_id = r.company_id and receipt.agent_id = r.agent_id and receipt.run_id = r.id
+    and receipt.requested_by_actor_type = 'system'`;
+  // Deferred promotion reuses the receipt but does not copy the retry FK.
+  const parent = sql`coalesce(r.retry_of_run_id, case when receipt.payload->>'deliveryMode' = 'notice_only'
+    then ${canonicalExecutionUuid(sql`receipt.payload->>'noticeSourceRunId'`)} end)`;
+  const [intent] = await db.execute(sql`
+    with recursive lineage(id, retry_of_run_id) as (
+      select r.id, ${parent} from heartbeat_runs r join agent_wakeup_requests receipt on receipt.id = r.wakeup_request_id
+      where r.id = ${input.runId} and ${member}
+      union
+      select r.id, ${parent} from lineage child join heartbeat_runs r on r.id = child.retry_of_run_id
+      join agent_wakeup_requests receipt on receipt.id = r.wakeup_request_id where ${member}
+    )
+    select ${w.id} from lineage base join heartbeat_runs root on root.id = base.id
+      join agent_wakeup_requests dispatch on dispatch.id = root.wakeup_request_id
+      join ${w} on ${w.id} = ${canonicalExecutionUuid(sql`root.context_snapshot->>'nativeStatusWakeIntentId'`)}
+        and ${w.companyId} = root.company_id
+    where base.retry_of_run_id is null and ${w.agentId} = root.agent_id
+      and ${w.requestedByActorType} = 'system' and ${w.reason} = 'issue_commented' and ${nativeStatusWakeSourceSql}
+      and ${w.payload}->>'issueId' = ${input.issueId} and ${relayContext}->'stopRelay' = 'true'::jsonb
+      and dispatch.requested_by_actor_id = 'native-status-wake-dispatch:' || ${w.id}::text
+      and dispatch.payload->>'deliveryMode' = 'notice_only' and dispatch.payload->>'issueId' = ${input.issueId}
+      and dispatch.payload->>'commentId' = ${w.payload}->>'commentId'
+      and not exists (select 1 from lineage l join heartbeat_runs turn on turn.id = l.id
+        where not (coalesce(turn.context_snapshot->'wakeCommentIds', '[]'::jsonb) <@ jsonb_build_array(${w.payload}->>'commentId')))
+      ${ancestorId ? sql`and exists (select 1 from lineage where id = ${ancestorId})` : sql``}
+    limit 1`);
+  return Boolean(intent);
+}
 
 const nativeReviewInteractionIdSql = sql`${agentWakeupRequests.payload}->>'nativeReviewInteractionId'`;
 export const nativeReviewRepairIntentSql = sql<boolean>`coalesce(
