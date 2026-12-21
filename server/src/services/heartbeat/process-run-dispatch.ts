@@ -204,12 +204,12 @@ function createProcessRunDispatch(db: Db) {
         // Fork: the ramp bounds starts since boot against start + step*k, not
         // running rows, so a run that finishes early cannot free another start
         // in the same step.
-        const full = binding
-          ? startsSinceBoot >= rampEffectiveLimit(step!)
-          : await atCapacity(cap);
-        if (full) {
+        const rampFull = binding && startsSinceBoot >= rampEffectiveLimit(step!);
+        // Fork: the ramp never widens the owned cap. Runs this boot took over fill it without a start of
+        // their own; a member-own run passes the cap, as it does without a ramp.
+        if (rampFull || (!memberOwn && await atCapacity(cap))) {
           if (settlements !== generation) wakeScope(hint);
-          else if (binding) {
+          else if (rampFull) {
             // Fork: a step that passes while this check is in flight must wake
             // now, not wait for the next step.
             if (rampStep() > step!) wakeScope(hint);
