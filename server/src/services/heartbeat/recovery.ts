@@ -119,7 +119,7 @@ import { proveRunProcessGone } from "../run-process-owner.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { runAsRunAttemptOwner } from "../run-attempt-owner.js";
-import { LEGACY_HOST_FALLBACK_EVENT } from "../native-runtime/native-restart-recovery.js";
+import { LEGACY_HOST_FALLBACK_EVENT, providerNeedsRestartOwner } from "../native-runtime/native-restart-recovery.js";
 import { releaseRuntimeServicesForRun } from "../workspace-runtime.js";
 import { isProcessGroupAlive } from "../local-service-supervisor.js";
 import {
@@ -1135,6 +1135,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
       if (options?.trigger !== "same_run_retry") noteReattachRunsClaimed(claims.map(claim => claim.runId));
       for (const disposition of dispositions) {
+        if (disposition.kind === "ordinary_retry") {
+          // The due sweep hands these back to the ordinary claimant below. Startup has no such sweep.
+          if (options?.trigger !== "same_run_retry") scheduleNativeSessionResumeDispatch(disposition.runId, now);
+          continue;
+        }
         if ((disposition.kind === "awaiting_evidence" || disposition.kind === "blocked") && disposition.retryAt) {
           scheduleNativeSessionResumeDispatch(disposition.runId, disposition.retryAt, "restart");
         }
@@ -2471,6 +2476,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         run: heartbeatRuns,
         nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
         failureDetail: nativeRunFinalizations.failureDetail,
+        controllerHostHash: nativeRunFinalizations.controllerHostHash,
       })
       .from(heartbeatRuns)
       .innerJoin(
@@ -2491,7 +2497,15 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     const claimableNativeRunIds = new Set<string>();
     const remoteRetryRunIds: string[] = [];
-    for (const { run, nextAttemptAt, failureDetail } of retryableNativeProcesses) {
+    const routeLocalRetry = async (
+      run: HeartbeatRun,
+      controllerHostHash: string | null,
+      failureDetail: Record<string, unknown> | null,
+    ) => {
+      if (await providerNeedsRestartOwner(run, controllerHostHash, failureDetail)) remoteRetryRunIds.push(run.id);
+      else claimableNativeRunIds.add(run.id);
+    };
+    for (const { run, nextAttemptAt, failureDetail, controllerHostHash } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
       // Runs routed to restart-only while waiting on a live warm predecessor belong
       // exclusively to restart recovery, even when they have no PID/PGID.
@@ -2506,7 +2520,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         continue;
       }
       if (!run.processPid && !run.processGroupId) {
-        claimableNativeRunIds.add(run.id);
+        await routeLocalRetry(run, controllerHostHash, failureDetail);
         continue;
       }
       if (!await nativeProcessIsLocal(run)) {
@@ -2573,7 +2587,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if (cleared) await recordNativeLocalProcessStopInTransaction(tx as unknown as Db, run);
         return cleared;
       });
-      if (cleared) claimableNativeRunIds.add(cleared.id);
+      if (cleared) await routeLocalRetry(run, controllerHostHash, failureDetail);
     }
 
     await beforeDispatch?.();
@@ -2582,9 +2596,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       return new Set<string>();
     }
 
-    const remoteRetryClaims = remoteRetryRunIds.length
-      ? (await recoverNativeRunsAfterRestart(now, remoteRetryRunIds, { skipDelegatedWork: true, trigger: "same_run_retry" })).claims
-      : [];
+    const restart = remoteRetryRunIds.length
+      ? await recoverNativeRunsAfterRestart(now, remoteRetryRunIds, { skipDelegatedWork: true, trigger: "same_run_retry" })
+      : null;
+    for (const disposition of restart?.dispositions ?? []) {
+      if (disposition.kind === "ordinary_retry") claimableNativeRunIds.add(disposition.runId);
+    }
 
     // An explicit result-less retryable failure resumes on the original run.
     // The database lease is claimed before dispatch so concurrent service
@@ -2625,7 +2642,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             return [];
           });
     const resumedRunIds = new Set(
-      [...nativeResumeClaims, ...remoteRetryClaims].map((claim) => claim.runId),
+      [...nativeResumeClaims, ...(restart?.claims ?? [])].map((claim) => claim.runId),
     );
 
     return resumedRunIds;

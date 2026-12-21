@@ -963,6 +963,7 @@ pub struct CodexProvider {
     provider_session_id: Option<String>,
     observed_model: Option<String>,
     active_provider_turn_id: Option<String>,
+    restored_restart_lost_turn_id: Option<String>,
     pending_messages: VecDeque<BufferedProviderMessage>,
     deferred_ambiguous_messages: VecDeque<BufferedProviderMessage>,
     pending_message_bytes: usize,
@@ -1428,6 +1429,7 @@ impl CodexProvider {
             provider_session_id: None,
             observed_model: None,
             active_provider_turn_id: None,
+            restored_restart_lost_turn_id: None,
             pending_messages: VecDeque::new(),
             deferred_ambiguous_messages: VecDeque::new(),
             pending_message_bytes: 0,
@@ -1598,6 +1600,11 @@ impl CodexProvider {
                 provider.active_provider_turn_id = latest_active_turn_id(&snapshot)
                     .map(|provider_turn_id| bounded_provider_turn_id(Some(&provider_turn_id)))
                     .transpose()?;
+                provider.restored_restart_lost_turn_id = if config.provider == "pi_rpc" {
+                    latest_recoverable_restored_lost_turn_id(&snapshot)
+                } else {
+                    None
+                };
             }
             Ok(())
         })();
@@ -1677,6 +1684,10 @@ impl CodexProvider {
 
     pub fn active_provider_turn_id(&self) -> Option<&str> {
         self.active_provider_turn_id.as_deref()
+    }
+
+    pub(crate) fn restored_restart_lost_turn_id(&self) -> Option<&str> {
+        self.restored_restart_lost_turn_id.as_deref()
     }
 
     pub(crate) fn ambiguous_turn_start_pending(&self) -> bool {
@@ -4945,6 +4956,28 @@ fn latest_active_turn_id(snapshot: &Value) -> Option<String> {
         })
         .and_then(|turn| turn.get("id").and_then(Value::as_str))
         .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Pi's own contract reports the in-progress turn a restored process no longer
+/// owns as failed with this typed, recoverable cause. Only that exact evidence
+/// can prove the turn was lost to a restart rather than rejected by the provider.
+fn latest_recoverable_restored_lost_turn_id(snapshot: &Value) -> Option<String> {
+    snapshot
+        .pointer("/thread/turns")
+        .and_then(Value::as_array)
+        // Never look past a newer provider verdict for a prior loss.
+        .and_then(|turns| turns.last())
+        .filter(|turn| {
+            turn.get("status").and_then(Value::as_str) == Some("failed")
+                && turn.pointer("/error/code").and_then(Value::as_str)
+                    == Some("provider_turn_lost_on_restore")
+                && turn.pointer("/error/recoverable").and_then(Value::as_bool) == Some(true)
+        })
+        .and_then(|turn| turn.get("id").and_then(Value::as_str))
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 240 && !value.chars().any(char::is_control)
+        })
         .map(str::to_owned)
 }
 

@@ -257,7 +257,8 @@ export {
   DECISION_HISTORY_OUTCOME_FILTERS,
   DECISION_HISTORY_SCOPES,
 } from "./types/attention.js";
-export { onboardingWelcomeQuestionPayload, questionSetToAskUserQuestionsPayload } from "./question-set.js";
+// Fork: export the stored-only closed stamp for switched-off custom answers.
+export { DISABLED_CUSTOM_ANSWER_STORAGE_STAMP, normalizeAskUserQuestionsPayloadForStorage, onboardingWelcomeQuestionPayload, questionSetToAskUserQuestionsPayload } from "./question-set.js";
 export type {
   DecisionQueue,
   DecisionQueueItem,
