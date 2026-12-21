@@ -61,6 +61,35 @@ async function select(page: Page, task: boolean, route: Route, reset: boolean, r
   const exact = new RegExp("(^|[^a-zA-Z0-9_.-])" + bare.replaceAll(".", "\\.") + "($|[^a-zA-Z0-9_.-])");
   const option = reset ? rows.first() : models.getByRole("option", { name: exact });
   if (await option.count() !== 1) fail("model_not_offered");
+  if (task) {
+    // Properties saves the model and the level separately, unlike the composer.
+    const save = async (action: () => Promise<unknown>) => {
+      const [response] = await Promise.all([
+        page.waitForResponse(r => r.request().method() === "PATCH" && /^\/api\/issues\/[^/]+$/.test(new URL(r.url()).pathname)
+          && Object.hasOwn(r.request().postDataJSON() ?? {}, "assigneeAdapterOverrides"), { timeout: remaining() }),
+        action(),
+      ]);
+      if (!response.ok()) fail("task_selection_refused");
+      return (await response.json()).assigneeAdapterOverrides;
+    };
+    const saved = await save(() => option.click());
+    if (reset) {
+      if (saved?.aiConnection || saved?.adapterConfig?.model || saved?.adapterConfig?.piRpcThinkingLevel
+        || saved?.personPick?.act !== "reset") fail("task_default_not_restored");
+    } else {
+      if (saved?.adapterConfig?.model !== route.model || saved?.aiConnection?.connectionId !== route.connectionId) {
+        fail("task_model_not_saved");
+      }
+      await expect(option).toHaveAttribute("aria-selected", "true");
+      const level = page.getByRole("combobox", { name: "Reasoning level" });
+      const updated = await save(() => level.selectOption(route.level));
+      if (updated?.adapterConfig?.piRpcThinkingLevel !== route.level
+        || updated?.aiConnection?.grantId !== route.grantId) fail("task_level_not_saved");
+      await expect(level).toHaveValue(route.level);
+    }
+    await page.keyboard.press("Escape");
+    return;
+  }
   await option.click();
   if (!reset) {
     const slider = page.getByRole("slider", { name: "Reasoning level" });
@@ -193,10 +222,21 @@ export async function runChatModelSwitch(context: JourneyContext, session: Targe
       const run = await pollUntil({ label: "switch completion", deadlineAt, load: detail,
         accept: r => !["running", "queued"].includes(r.status) });
       Object.assign(receipt, { status: run.status, errorCode: run.errorCode });
-      if (run.status !== "succeeded" || run.id !== runId || run.companyId !== companyId || run.agentId !== agentId) fail("run_failed");
-      await step("reply-" + (index + 1));
+      if (run.id !== runId || run.companyId !== companyId || run.agentId !== agentId) fail("run_scope");
       const events = await collectRunEvents<Row>((afterSeq, limit) =>
         reader.get(`/api/heartbeat-runs/${runId}/events?afterSeq=${afterSeq}&limit=${limit}`));
+      if (run.status !== "succeeded") {
+        const selection = run.contextSnapshot?.aiSelection;
+        Object.assign(receipt, {
+          nativeSessionId: run.nativeSessionId, sessionIdBefore: run.sessionIdBefore,
+          connectionId: selection?.connectionId, grantId: selection?.grantId, protocol: selection?.protocol,
+          model: selection?.model, level: selection?.level, receiptReady: run.usageJson?.accountingReceiptReady,
+          incompatible: events.filter(e => e.runId === runId && e.eventType === "runner.harness_backup.incompatible")
+            .map(e => e.payload?.mismatchedFields),
+        });
+        fail("run_failed");
+      }
+      await step("reply-" + (index + 1));
       const reply = await readBoundTaskFinalReply({ page, runId: run.id, agentId, deadlineAt,
         knownCompanyPrefixes: [context.company.issuePrefix], load: async () => ({ run: await detail(), comments: await comments(), events }) });
       turns.push(turnReceipt(run, events, sentAt, reply));
