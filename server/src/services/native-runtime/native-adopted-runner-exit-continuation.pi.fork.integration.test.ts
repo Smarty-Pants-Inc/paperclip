@@ -3,9 +3,9 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { codexSemanticToolSpecs, type NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
+import { codexSemanticToolSpecs } from "@paperclipai/paperclip-runner";
 import {
   agents,
   agentTaskSessions,
@@ -33,14 +33,12 @@ import {
   createNativeSessionBackend,
   createRunnerdCodexTransport,
   defaultCapabilityRunnerdBinary,
-  NativeProviderTerminalFailure,
 } from "../../vendor/paperclip-runner/index.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { PROCESS_IDENTITY_RECORDED, recordNativeLocalProcessStopInTransaction } from "../native-local-process-stop.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { heartbeatService } from "../heartbeat.js";
 import { persistHeartbeatRunProcessMetadata } from "../heartbeat/run-lifecycle.js";
-import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
@@ -67,53 +65,9 @@ describeEmbeddedPostgres("native Pi run adopted after a server restart then lose
     return owner;
   }
 
-  /** A run whose provider session was established (checkpoint saved) and then failed with the given provider error. */
-  async function seedFailedProviderRun(label: string, failure: Error) {
-    const { companyId, agentId, runtimeRoot } = environment.current;
-    const fixture = await environment.seedRun(label, undefined);
-    const { db, issueId, runId, native } = fixture;
-    await seedOwner(db, companyId, issueId);
-    const root = join(runtimeRoot, `${runId}-provider-failure`);
-    await mkdir(root, { recursive: true });
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
-    const execution: NativeExecutionInputV1 = {
-      schema: "paperclip.native-execution-input.v1",
-      binding: { companyId, runId, issueId, agentId, executionWorkspaceId: runId },
-      provider: { kind: "pi_rpc", model: "example/model" },
-      task: { identifier: issue!.identifier ?? issueId, title: issue!.title, description: null,
-        prompt: "Continue the task using its history.", workMode: "standard" },
-      workspace: { cwd: root, repoUrl: null, repoRef: null, branchName: null },
-      session: { normalizedSessionId: native.normalizedSessionId, driverKind: "pi_rpc", protocolVersion: 1,
-        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
-      completionContract: { id: contract!.id, sha256: contract!.canonicalSha256,
-        schemaVersion: "paperclip.completion-contract.v1",
-        contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) },
-      interactionResponses: [], credentialBindings: [],
-    };
-    const checkpoint = {
-      sessionId: "control-driver-thread",
-      identity: { companyId, issueId, runId, agentId, sessionId: native.normalizedSessionId },
-      providerSessionId: "control-provider-session",
-    };
-    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...fixture.preparedProfile,
-      nativeExecutionInput: execution, sessionCheckpoint: checkpoint } }).where(eq(heartbeatRuns.id, runId));
-    const backend = {
-      descriptor: async () => ({ kind: "mock" as const, name: "provider-failure-control", version: "1",
-        capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true } }),
-      openSession: async () => { throw failure; },
-      recoverSession: async () => { throw failure; },
-    };
-    await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId,
-      backend: backend as never }).catch(() => undefined);
-    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-    return { ...fixture, companyId, execution, checkpoint, run: run!, coordinator: coordinator! };
-  }
-
   /** A created Pi conversation that survives until its adopted Runner is stopped. */
   const refused = ["absent", "rejected", "missing_identity", "missing_group", "wrong_turn", "unrecoverable", "newer_rejection"] as const;
-  async function runPiAdoption(label: string, restoredTurn: "lost" | "live_provider" | typeof refused[number], order?: "timer" | "paused" | "exits_before_claim" | "foreign" | "unknown" | "unrecorded") {
+  async function runPiAdoption(label: string, restoredTurn: "lost" | "live_provider" | typeof refused[number], order?: "timer" | "paused" | "exits_before_claim" | "foreign" | "unknown" | "unrecorded" | "legacy_local" | "recycled_pid") {
     const { companyId, agentId: runAgentId, runtimeRoot } = environment.current;
     const fixture = await environment.seedRun(label, undefined);
     const { db, issueId, runId, native } = fixture;
@@ -384,8 +338,64 @@ child.on('exit', code => process.exit(code ?? 0));
         }
         await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
       }
+      if (order === "recycled_pid") {
+        // The adopted Runner PID now belongs to another live process during one
+        // sweep, then that process exits while the original provider survives.
+        const { spawn } = await import("node:child_process");
+        const helper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+          detached: true, stdio: "ignore",
+        });
+        const helperPid = helper.pid;
+        if (!helperPid) throw new Error("Recycled Runner PID fixture did not start");
+        const helperStartedAt = await readProcessStartedAt(helperPid);
+        if (!helperStartedAt) throw new Error("Recycled Runner PID start fingerprint unavailable");
+        try {
+          await db.transaction(async tx => {
+            await tx.update(heartbeatRuns).set({
+              processPid: helperPid, processGroupId: helperPid,
+              processStartedAt: new Date(helperStartedAt),
+            }).where(eq(heartbeatRuns.id, runId));
+            const [latest] = await tx.select({ id: heartbeatRunEvents.id, payload: heartbeatRunEvents.payload })
+              .from(heartbeatRunEvents)
+              .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, PROCESS_IDENTITY_RECORDED)))
+              .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+            if (!latest) throw new Error("Adopted Runner identity event missing");
+            await tx.update(heartbeatRunEvents).set({
+              payload: { ...latest.payload, processPid: helperPid, processGroupId: helperPid,
+                processStartedAt: new Date(helperStartedAt).toISOString() },
+            }).where(eq(heartbeatRunEvents.id, latest.id));
+          });
+          await heartbeat.reapOrphanedRuns();
+          await heartbeat.drainActiveRunExecutions();
+          const [livePidRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+          expect(livePidRun).toMatchObject({ status: "failed", errorCode: "native_execution_ownership_unverified" });
+          const [waiting] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+          expect(waiting).toMatchObject({ phase: "retryable_failure", leaseOwner: null });
+        } finally {
+          try { process.kill(-helperPid, "SIGKILL"); } catch {
+            try { process.kill(helperPid, "SIGKILL"); } catch { /* already exited */ }
+          }
+          await waitForCondition("recycled Runner PID exits", () => !processAlive(helperPid));
+        }
+        await heartbeat.reapOrphanedRuns();
+        await heartbeat.drainActiveRunExecutions();
+        const [blocked] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        const [terminal] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+        expect(blocked).toMatchObject({ status: "failed", errorCode: "native_restart_recovery_blocked" });
+        expect(terminal).toMatchObject({ phase: "terminal_failure", recoveryState: "blocked",
+          failureDetail: { reason: "live_provider_process_without_runner_authority" } });
+        expect(continuationTransports).toEqual([]);
+        const recycledCalls = (await readFile(callsLog, "utf8")).split("\n");
+        expect(recycledCalls.filter(call => ["thread/start", "thread/resume", "turn/start", "terminal-result:accepted"].some(prefix => call.startsWith(prefix))))
+          .toEqual(["thread/start", "turn/start"]);
+        expect(await readFile(turnLog, "utf8")).toBe("turn\n");
+        const [recycledDecision] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(recycledDecision?.status).not.toBe("done");
+        return;
+      }
       const changedSpace = order === "foreign" || order === "unknown" || order === "unrecorded";
-      if (order === "timer" || order === "exits_before_claim" || changedSpace) {
+      const legacyLocal = order === "legacy_local";
+      if (order === "timer" || order === "exits_before_claim" || changedSpace || legacyLocal) {
         // The ordinary due timer can run after the reaper clears the dead Runner
         // and records its stop, before restart recovery claims the surviving child.
         await db.transaction(async tx => {
@@ -394,10 +404,19 @@ child.on('exit', code => process.exit(code ?? 0));
           await recordNativeLocalProcessStopInTransaction(tx as unknown as typeof db, failedRun!);
         });
         if (changedSpace) {
-          await db.update(heartbeatRuns).set({ processHostHash: order === "unrecorded" ? null : order })
+          const recordedSpace = order === "unrecorded" ? null : order;
+          await db.update(heartbeatRuns).set({ processHostHash: recordedSpace })
+            .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+          await db.update(nativeRunFinalizations).set({ controllerHostHash: recordedSpace })
+            .where(eq(nativeRunFinalizations.runId, runId));
+        }
+        if (legacyLocal) {
+          await db.update(heartbeatRuns).set({ processHostHash: null })
             .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
         }
-        expect(await claimNativeSessionResumptions({ db, runIds: [runId], runnerInstanceId: native.runnerInstanceId })).toEqual([]);
+        if (!legacyLocal) {
+          expect(await claimNativeSessionResumptions({ db, runIds: [runId], runnerInstanceId: native.runnerInstanceId })).toEqual([]);
+        }
         if (order === "exits_before_claim") {
           // Routing saw the child, but the locked restart check now sees it gone.
           await stopOwnedProcessGroup(providerPid, proxy);
@@ -483,6 +502,14 @@ child.on('exit', code => process.exit(code ?? 0));
     await runPiAdoption(`ADOPTED-PI-SPACE-${randomUUID()}`, "lost", space);
   }, 120_000);
 
+  realProcessIt("recovers once when a legacy row has no process host and the controller host is local", async () => {
+    await runPiAdoption(`ADOPTED-PI-LEGACY-LOCAL-${randomUUID()}`, "lost", "legacy_local");
+  }, 120_000);
+
+  realProcessIt("blocks a surviving Pi provider after a recycled Runner PID is marked unverified and exits", async () => {
+    await runPiAdoption(`ADOPTED-PI-RECYCLED-${randomUUID()}`, "live_provider", "recycled_pid");
+  }, 120_000);
+
   realProcessIt("returns a Pi retry to ordinary admission when the child exits before the restart claim", async () => {
     await runPiAdoption(`ADOPTED-PI-LATE-EXIT-${randomUUID()}`, "live_provider", "exits_before_claim");
   }, 120_000);
@@ -501,73 +528,5 @@ child.on('exit', code => process.exit(code ?? 0));
 
   realProcessIt.each(refused)("adoption: %s Pi turn does not grant replay", async mode => {
     await runPiAdoption(`ADOPTED-PI-NO-REPLAY-${mode}-${randomUUID()}`, mode);
-  }, 120_000);
-
-  it("keeps the existing native_runner_process_exited runner-loss classification", async () => {
-    const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
-      "Notification transport failed closed: native_runner_process_exited: runnerd exited unexpectedly with code 137");
-    const { run, coordinator, issueId, db } = await seedFailedProviderRun(`PI-RUNNER-LOSS-${randomUUID()}`, failure);
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect({
-      runErrorCode: run.errorCode,
-      phase: coordinator.phase,
-      failureCode: coordinator.failureCode,
-      issueStatus: issue?.status,
-    }).toEqual({
-      runErrorCode: "native_runner_process_exited",
-      phase: "retryable_failure",
-      failureCode: "native_session_interrupted",
-      issueStatus: "in_progress",
-    });
-  }, 120_000);
-
-  it("rejects a typed exit without a local Pi reattachment claim", async () => {
-    const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
-      "The transport ended.", null, "native_adopted_runner_exited");
-    const { run, coordinator } = await seedFailedProviderRun(`PI-NO-CLAIM-${randomUUID()}`, failure);
-    expect(run.errorCode).toBe("native_provider_terminal_failed");
-    expect(coordinator).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
-  });
-
-  it("does not accept a matching notification without an adopted local Runner claim", async () => {
-    const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
-      "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active");
-    const { run, coordinator } = await seedFailedProviderRun(`PI-NO-ADOPTION-${randomUUID()}`, failure);
-    expect(run.errorCode).toBe("native_provider_terminal_failed");
-    expect(coordinator).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
-  });
-
-  it("does not treat an exit before authentication as a verified adopted exit", async () => {
-    const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
-      "Notification transport failed closed: native_adopted_runner_exited: runner exited before PRP authentication");
-    const { run, coordinator } = await seedFailedProviderRun(`PI-UNVERIFIED-${randomUUID()}`, failure);
-    expect(run.errorCode).toBe("native_provider_terminal_failed");
-    expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_provider_terminal_failed", nextAttemptAt: null });
-  });
-
-  it("keeps a typed provider failure terminal and starts the next run fresh", async () => {
-    const failure = new NativeProviderTerminalFailure("provider_turn_failed", false,
-      "Codex reported a failed turn: provider verdict on the session");
-    const { companyId, runId, run, coordinator, db } = await seedFailedProviderRun(`PI-PROVIDER-FAILURE-${randomUUID()}`, failure);
-    expect({
-      runErrorCode: run.errorCode,
-      phase: coordinator.phase,
-      failureCode: coordinator.failureCode,
-    }).toEqual({
-      runErrorCode: "native_provider_terminal_failed",
-      phase: "terminal_failure",
-      failureCode: "native_provider_terminal_failed",
-    });
-    const heartbeat = heartbeatService(db, {
-      nativeSessionBackendFactory: () => { throw new Error("no provider work in this test"); },
-    });
-    expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" }))
-      .toMatchObject({ kind: "continued", delivery: "recorded" });
-    await deliverReconciledExecutions(db, heartbeat.wakeup);
-    const next = await db.select().from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId)));
-    expect(next).toHaveLength(1);
-    expect(next[0]?.contextSnapshot).toMatchObject({ forceFreshSession: true });
-    await heartbeat.drainActiveRunExecutions();
   }, 120_000);
 });

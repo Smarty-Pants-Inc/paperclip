@@ -2497,8 +2497,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     const claimableNativeRunIds = new Set<string>();
     const remoteRetryRunIds: string[] = [];
-    const routeLocalRetry = async (run: HeartbeatRun, controllerHostHash: string | null) => {
-      if (await providerNeedsRestartOwner(run, controllerHostHash)) remoteRetryRunIds.push(run.id);
+    const routeLocalRetry = async (
+      run: HeartbeatRun,
+      controllerHostHash: string | null,
+      failureDetail: Record<string, unknown> | null,
+    ) => {
+      if (await providerNeedsRestartOwner(run, controllerHostHash, failureDetail)) remoteRetryRunIds.push(run.id);
       else claimableNativeRunIds.add(run.id);
     };
     for (const { run, nextAttemptAt, failureDetail, controllerHostHash } of retryableNativeProcesses) {
@@ -2516,7 +2520,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         continue;
       }
       if (!run.processPid && !run.processGroupId) {
-        await routeLocalRetry(run, controllerHostHash);
+        await routeLocalRetry(run, controllerHostHash, failureDetail);
         continue;
       }
       if (!await nativeProcessIsLocal(run)) {
@@ -2583,7 +2587,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if (cleared) await recordNativeLocalProcessStopInTransaction(tx as unknown as Db, run);
         return cleared;
       });
-      if (cleared) await routeLocalRetry(run, controllerHostHash);
+      if (cleared) await routeLocalRetry(run, controllerHostHash, failureDetail);
     }
 
     await beforeDispatch?.();

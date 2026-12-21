@@ -316,7 +316,7 @@ export async function claimNativeSessionResumptions(input: {
       // The timer can race the reaper after it clears the Runner PID. Leave a
       // surviving provider or deferred predecessor exclusively to restart recovery.
       if (failureDetail.restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING
-        || await providerNeedsRestartOwner(run, coordinator.controllerHostHash)) {
+        || await providerNeedsRestartOwner(run, coordinator.controllerHostHash, failureDetail)) {
         restartOnlyRouted = true;
         return false;
       }

@@ -19194,6 +19194,9 @@ async function executePaperclipNativeSessionAttempt(
                 error instanceof NativeProviderTerminalFailure
                   ? error.providerCode
                   : sourceFailureCode,
+              // Stable failure cause for routing and admission. Process-ownership
+              // diagnostics may later overwrite heartbeatRuns.errorCode.
+              recoveryCause: sourceFailureCode,
               // A closed notification stream cannot recover, but the verified checkpoint can.
               recoverable: error instanceof NativeProviderTerminalFailure
                 ? lostAdoption || error.recoverable : phase === "retryable_failure",

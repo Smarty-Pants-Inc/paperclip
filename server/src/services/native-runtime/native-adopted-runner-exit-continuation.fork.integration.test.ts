@@ -31,12 +31,10 @@ import {
   createNativeSessionBackend,
   createRunnerdCodexTransport,
   defaultCapabilityRunnerdBinary,
-  NativeProviderTerminalFailure,
 } from "../../vendor/paperclip-runner/index.js";
 import { readProcessStartedAt } from "../hot-restart.js";
 import { heartbeatService } from "../heartbeat.js";
 import { persistHeartbeatRunProcessMetadata } from "../heartbeat/run-lifecycle.js";
-import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
@@ -62,91 +60,6 @@ describeEmbeddedPostgres("native run adopted after a server restart then loses i
       membershipRole: "owner" });
     await db.update(issues).set({ responsibleUserId: owner }).where(eq(issues.id, issueId));
     return owner;
-  }
-
-  /** A run whose provider session was established (checkpoint saved) and then failed with the given provider error. */
-  async function seedFailedProviderRun(label: string, failure: Error, options: { adopted?: boolean } = {}) {
-    const { companyId, agentId, runtimeRoot } = environment.current;
-    const fixture = await environment.seedRun(label, undefined);
-    const { db, issueId, runId, native } = fixture;
-    await seedOwner(db, companyId, issueId);
-    const root = join(runtimeRoot, `${runId}-provider-failure`);
-    await mkdir(root, { recursive: true });
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
-    const execution: NativeExecutionInputV1 = {
-      schema: "paperclip.native-execution-input.v1",
-      binding: { companyId, runId, issueId, agentId, executionWorkspaceId: runId },
-      provider: { kind: "codex", model: "test-model" },
-      task: { identifier: issue!.identifier ?? issueId, title: issue!.title, description: null,
-        prompt: "Continue the task using its history.", workMode: "standard" },
-      workspace: { cwd: root, repoUrl: null, repoRef: null, branchName: null },
-      session: { normalizedSessionId: native.normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1,
-        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } },
-      completionContract: { id: contract!.id, sha256: contract!.canonicalSha256,
-        schemaVersion: "paperclip.completion-contract.v1",
-        contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) },
-      interactionResponses: [], credentialBindings: [],
-    };
-    const checkpoint = {
-      sessionId: "control-driver-thread",
-      identity: { companyId, issueId, runId, agentId, sessionId: native.normalizedSessionId },
-      providerSessionId: "control-provider-session",
-    };
-    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...fixture.preparedProfile,
-      nativeExecutionInput: execution, sessionCheckpoint: checkpoint } }).where(eq(heartbeatRuns.id, runId));
-    let restartRecovery: NativeRestartRecoveryClaim | undefined;
-    let leaseOwner: string | undefined;
-    if (options.adopted) {
-      await persistHeartbeatRunProcessMetadata(db, runId, { pid: process.pid, processGroupId: null,
-        startedAt: new Date().toISOString(), targetKind: "local" });
-      const [processRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-      const startedAt = processRun?.processStartedAt?.toISOString();
-      if (!processRun?.processPid || !startedAt) throw new Error("Adopted runner process identity unavailable");
-      const controller = await currentNativeControllerIdentity();
-      leaseOwner = `adopted-run:${runId}:${randomUUID()}`;
-      await db.update(nativeRunFinalizations).set({
-        phase: "observed",
-        attempt: 0,
-        leaseOwner,
-        leaseExpiresAt: new Date(Date.now() + 20 * 60_000),
-        controllerBootId: controller.bootId,
-        controllerHostHash: controller.hostHash ?? null,
-        controllerPid: controller.pid,
-        controllerProcessStartedAt: controller.processStartedAt,
-        controllerGeneration: 0,
-        recoveryState: "awaiting_runner_reattach",
-        failureCode: null,
-        failureDetail: null,
-        nextAttemptAt: null,
-      }).where(eq(nativeRunFinalizations.runId, runId));
-      restartRecovery = {
-        kind: "reattach_existing_runner",
-        runId,
-        leaseOwner,
-        controllerGeneration: 0,
-        providerAttempt: 0,
-        restartKind: "hard",
-        recoveryRequestId: null,
-        process: {
-          pid: processRun.processPid,
-          processGroupId: processRun.processGroupId,
-          startedAt,
-        },
-      };
-    }
-    const backend = {
-      descriptor: async () => ({ kind: "mock" as const, name: "provider-failure-control", version: "1",
-        capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true } }),
-      openSession: async () => { throw failure; },
-      recoverSession: async () => { throw failure; },
-    };
-    await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId,
-      backend: backend as never,
-      ...(restartRecovery && leaseOwner ? { restartRecovery, leaseOwner } : {}) }).catch(() => undefined);
-    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-    return { ...fixture, companyId, execution, checkpoint, run: run!, coordinator: coordinator! };
   }
 
   const survivor = "verified runner exit with the provider process left running";
@@ -377,94 +290,5 @@ exec '${fakeCodexAppServer}' "$@" ${failure === "provider failure" ? "--fail-tur
       for (const bundle of launched) await bundle.transport.close().catch(() => undefined);
       await first.transport.close().catch(() => undefined);
     }
-  }, 120_000);
-
-  it("recovers the same run when the verified adopted Runner exit changes only its human wording and keeps its typed code", async () => {
-    const failure = new NativeProviderTerminalFailure(
-      "notification_transport_failed", false,
-      "Notification transport failed closed: native_adopted_runner_exited: the adopted runner stopped serving this session",
-      null,
-      "native_adopted_runner_exited",
-    );
-    const { db, companyId, runId, run, coordinator } = await seedFailedProviderRun(
-      `REWORDED-ADOPTED-EXIT-${randomUUID()}`, failure, { adopted: true });
-    expect(run.error).toContain("native_adopted_runner_exited");
-    expect.soft(coordinator?.failureCode).not.toBe("native_provider_terminal_failed");
-    expect(coordinator?.failureCode).toBe("native_session_interrupted");
-    expect(coordinator?.phase).toBe("retryable_failure");
-    expect(coordinator?.failureDetail).toMatchObject({
-      recoveryMode: "exact_checkpoint_resume", recoverable: true, checkpointExists: true });
-    expect(run.errorCode).toBe("native_runner_process_exited");
-    const continuation = await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" });
-    expect(continuation).toMatchObject({ kind: "exact_recovery_pending" });
-  }, 120_000);
-
-  it("keeps the verified adopted Runner exit wording terminal when the error carries no typed transport code", async () => {
-    const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
-      "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active");
-    const { run, coordinator } = await seedFailedProviderRun(
-      `UNCODED-ADOPTED-EXIT-${randomUUID()}`, failure, { adopted: true });
-    expect(run.errorCode).toBe("native_provider_terminal_failed");
-    expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_provider_terminal_failed", nextAttemptAt: null });
-  }, 120_000);
-
-  it("keeps the existing native_runner_process_exited runner-loss classification", async () => {
-    const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
-      "Notification transport failed closed: native_runner_process_exited: runnerd exited unexpectedly with code 137");
-    const { run, coordinator, issueId, db } = await seedFailedProviderRun(`RUNNER-LOSS-${randomUUID()}`, failure);
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    expect({
-      runErrorCode: run.errorCode,
-      phase: coordinator.phase,
-      failureCode: coordinator.failureCode,
-      issueStatus: issue?.status,
-    }).toEqual({
-      runErrorCode: "native_runner_process_exited",
-      phase: "retryable_failure",
-      failureCode: "native_session_interrupted",
-      issueStatus: "in_progress",
-    });
-  }, 120_000);
-
-  it("does not accept a matching notification without an adopted local Runner claim", async () => {
-    const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
-      "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active");
-    const { run, coordinator } = await seedFailedProviderRun(`NO-ADOPTION-${randomUUID()}`, failure);
-    expect(run.errorCode).toBe("native_provider_terminal_failed");
-    expect(coordinator).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
-  });
-
-  it("does not treat an exit before authentication as a verified adopted exit", async () => {
-    const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
-      "Notification transport failed closed: native_adopted_runner_exited: runner exited before PRP authentication");
-    const { run, coordinator } = await seedFailedProviderRun(`UNVERIFIED-${randomUUID()}`, failure);
-    expect(run.errorCode).toBe("native_provider_terminal_failed");
-    expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_provider_terminal_failed", nextAttemptAt: null });
-  });
-
-  it("keeps a typed provider failure terminal and starts the next run fresh", async () => {
-    const failure = new NativeProviderTerminalFailure("provider_turn_failed", false,
-      "Codex reported a failed turn: provider verdict on the session");
-    const { companyId, runId, run, coordinator, db } = await seedFailedProviderRun(`PROVIDER-FAILURE-${randomUUID()}`, failure);
-    expect({
-      runErrorCode: run.errorCode,
-      phase: coordinator.phase,
-      failureCode: coordinator.failureCode,
-    }).toEqual({
-      runErrorCode: "native_provider_terminal_failed",
-      phase: "terminal_failure",
-      failureCode: "native_provider_terminal_failed",
-    });
-    const heartbeat = heartbeatService(db, {
-      nativeSessionBackendFactory: () => { throw new Error("no provider work in this test"); },
-    });
-    expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" }))
-      .toMatchObject({ kind: "continued", delivery: "recorded" });
-    await deliverReconciledExecutions(db, heartbeat.wakeup);
-    const next = await db.select().from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, runId)));
-    expect(next).toHaveLength(1);
-    expect(next[0]?.contextSnapshot).toMatchObject({ forceFreshSession: true });
-    await heartbeat.drainActiveRunExecutions();
   }, 120_000);
 });

@@ -891,13 +891,25 @@ function runRecordedProcessHostHash(
   return run.processHostHash ?? controllerHostHash ?? null;
 }
 
+/** The stable cause of a native run failure, kept apart from mutable
+ * process-ownership diagnostics in heartbeatRuns.errorCode. Legacy rows
+ * without the recorded cause fall back to that error code. */
+export function nativeFailureRecoveryCause(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode">,
+  failureDetail?: Record<string, unknown> | null,
+): string | null {
+  const cause = failureDetail?.recoveryCause;
+  return typeof cause === "string" && cause.length > 0 ? cause : run.errorCode;
+}
+
 /** A local Runner stop is not proof its provider stopped. Only a live or
  * ambiguous child needs the restart owner's verdict; a dead or recycled PID
  * stays on the ordinary retry path with all its admission checks. */
 export async function providerNeedsRestartOwner(run: Pick<typeof heartbeatRuns.$inferSelect,
   "errorCode" | "runnerProfileJson" | "processHostHash">,
-  controllerHostHash?: string | null): Promise<boolean> {
-  if (run.errorCode !== "native_runner_process_exited") return false;
+  controllerHostHash?: string | null,
+  failureDetail?: Record<string, unknown> | null): Promise<boolean> {
+  if (nativeFailureRecoveryCause(run, failureDetail) !== "native_runner_process_exited") return false;
   const profile = run.runnerProfileJson;
   const checkpoint = profile?.sessionCheckpoint;
   if (profile?.nativeWorkspaceSync != null || profile?.remoteWorkspace != null || !checkpoint || typeof checkpoint !== "object") return false;
@@ -2137,7 +2149,8 @@ export async function claimNativeRestartRecoveries(input: {
       const checkpointProviderIdentities = nativeProviderProcessIdentities(checkpointRecord, []);
       const providerProcessIdentities = nativeProviderProcessIdentities(checkpointRecord, providerEvents);
       const localProviderRetry = !remoteProcess && row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
-        && row.run.errorCode === "native_runner_process_exited" && checkpointProviderIdentities.length > 0;
+        && nativeFailureRecoveryCause(row.run, row.coordinator.failureDetail) === "native_runner_process_exited"
+        && checkpointProviderIdentities.length > 0;
       // A checkpointed provider PID recorded in another process space is
       // unverifiable here, never proven alive or dead by a local probe.
       const providerSpaceUnknown = !remoteProcess && checkpointProviderIdentities.length > 0
