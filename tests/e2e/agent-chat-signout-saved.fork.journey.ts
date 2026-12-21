@@ -4,7 +4,6 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { createRequire } from "node:module";
 import path from "node:path";
 import { expect, test, type APIRequestContext, type Browser, type BrowserContext, type Page } from "@playwright/test";
 
@@ -142,7 +141,6 @@ test("agent-only saved chat clears and never shows saved text after server-side 
   };
   const accept = (request: APIRequestContext, url: string) =>
     post(request, `invites/${new URL(url, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
-  let db: { (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>; end: () => Promise<void> } | null = null;
   let contexts: BrowserContext[] = [];
   try {
     await expect.poll(async () => {
@@ -150,9 +148,6 @@ test("agent-only saved chat clears and never shows saved text after server-side 
       const response = await fetch(`${origin}/api/health`).catch(() => null);
       return response?.ok && (await response.json()).deploymentMode;
     }, { timeout: 90_000 }).toBe("authenticated");
-    const parsedConfig = JSON.parse(await (await import("node:fs/promises")).readFile(config, "utf8"));
-    const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
-    db = postgres(parsedConfig.database.connectionString, { max: 1 });
 
     const ownerContext = await browser.newContext({ serviceWorkers: "block" });
     contexts.push(ownerContext);
@@ -180,8 +175,7 @@ test("agent-only saved chat clears and never shows saved text after server-side 
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
     const text = `Saved agent-only chat ${randomUUID()}`;
-    const comment = await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
-    await db!`UPDATE issue_comments SET author_type = 'agent', author_user_id = NULL, author_agent_id = ${agent.id} WHERE id = ${comment.id}`;
+    await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
@@ -277,7 +271,6 @@ test("agent-only saved chat clears and never shows saved text after server-side 
     }
   } finally {
     for (const context of contexts) await context.close().catch(() => {});
-    if (db) await db.end().catch(() => {});
     await stop();
   }
 });
@@ -298,7 +291,6 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
   };
   const accept = (request: APIRequestContext, url: string) =>
     post(request, `invites/${new URL(url, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
-  let db: { (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>; end: () => Promise<void> } | null = null;
   let contexts: BrowserContext[] = [];
   try {
     await expect.poll(async () => {
@@ -306,9 +298,6 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
       const response = await fetch(`${origin}/api/health`).catch(() => null);
       return response?.ok && (await response.json()).deploymentMode;
     }, { timeout: 90_000 }).toBe("authenticated");
-    const parsedConfig = JSON.parse(await (await import("node:fs/promises")).readFile(config, "utf8"));
-    const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
-    db = postgres(parsedConfig.database.connectionString, { max: 1 });
 
     const ownerContext = await browser.newContext({ serviceWorkers: "block" });
     contexts.push(ownerContext);
@@ -335,8 +324,7 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
     const text = `Saved agent-only chat ${randomUUID()}`;
-    const comment = await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
-    await db!`UPDATE issue_comments SET author_type = 'agent', author_user_id = NULL, author_agent_id = ${agent.id} WHERE id = ${comment.id}`;
+    await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
@@ -396,7 +384,6 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
     }
   } finally {
     for (const context of contexts) await context.close().catch(() => {});
-    if (db) await db.end().catch(() => {});
     await stop();
   }
 });
@@ -417,7 +404,6 @@ test("explicit sign-out removes the agent-only saved chat records from browser s
   };
   const accept = (request: APIRequestContext, url: string) =>
     post(request, `invites/${new URL(url, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
-  let db: { (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>; end: () => Promise<void> } | null = null;
   let contexts: BrowserContext[] = [];
   try {
     await expect.poll(async () => {
@@ -425,9 +411,6 @@ test("explicit sign-out removes the agent-only saved chat records from browser s
       const response = await fetch(`${origin}/api/health`).catch(() => null);
       return response?.ok && (await response.json()).deploymentMode;
     }, { timeout: 90_000 }).toBe("authenticated");
-    const parsedConfig = JSON.parse(await (await import("node:fs/promises")).readFile(config, "utf8"));
-    const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
-    db = postgres(parsedConfig.database.connectionString, { max: 1 });
 
     const ownerContext = await browser.newContext({ serviceWorkers: "block" });
     contexts.push(ownerContext);
@@ -455,8 +438,7 @@ test("explicit sign-out removes the agent-only saved chat records from browser s
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
     const text = `Saved agent-only chat ${randomUUID()}`;
-    const comment = await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
-    await db!`UPDATE issue_comments SET author_type = 'agent', author_user_id = NULL, author_agent_id = ${agent.id} WHERE id = ${comment.id}`;
+    await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
@@ -486,7 +468,6 @@ test("explicit sign-out removes the agent-only saved chat records from browser s
     expect(audit.textRecords, "saved conversation text remains in browser storage after sign-out").toEqual([]);
   } finally {
     for (const context of contexts) await context.close().catch(() => {});
-    if (db) await db.end().catch(() => {});
     await stop();
   }
 });
@@ -507,7 +488,6 @@ test("account switch never shows the previous account's saved agent-only chat", 
   };
   const accept = (request: APIRequestContext, url: string) =>
     post(request, `invites/${new URL(url, origin).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
-  let db: { (strings: TemplateStringsArray, ...values: unknown[]): Promise<unknown>; end: () => Promise<void> } | null = null;
   let contexts: BrowserContext[] = [];
   try {
     await expect.poll(async () => {
@@ -515,9 +495,6 @@ test("account switch never shows the previous account's saved agent-only chat", 
       const response = await fetch(`${origin}/api/health`).catch(() => null);
       return response?.ok && (await response.json()).deploymentMode;
     }, { timeout: 90_000 }).toBe("authenticated");
-    const parsedConfig = JSON.parse(await (await import("node:fs/promises")).readFile(config, "utf8"));
-    const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
-    db = postgres(parsedConfig.database.connectionString, { max: 1 });
 
     const ownerContext = await browser.newContext({ serviceWorkers: "block" });
     contexts.push(ownerContext);
@@ -545,8 +522,7 @@ test("account switch never shows the previous account's saved agent-only chat", 
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
     const text = `Saved agent-only chat ${randomUUID()}`;
-    const comment = await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
-    await db!`UPDATE issue_comments SET author_type = 'agent', author_user_id = NULL, author_agent_id = ${agent.id} WHERE id = ${comment.id}`;
+    await post(memberPage.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
@@ -629,7 +605,6 @@ test("account switch never shows the previous account's saved agent-only chat", 
     }
   } finally {
     for (const context of contexts) await context.close().catch(() => {});
-    if (db) await db.end().catch(() => {});
     await stop();
   }
 });
