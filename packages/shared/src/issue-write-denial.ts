@@ -260,7 +260,8 @@ export function describeIssueWriteDenial(
           `${attempt !== null ? `; this was attempt ${attempt}` : ""}. Comments and updates on ` +
           `tasks assigned to ${actor}, and on tasks nobody holds up to ` +
           `${CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT} levels under the task the run is working on, ` +
-          `are free; handing a task to someone else counts. The ` +
+          `are free; handing such a task to someone else or changing its status counts. Every ` +
+          `write to the task the run is working on is free. The ` +
           `cap bounds runaway comment sprays and loops — it is a rate backstop, not a ` +
           `permission decision, so ${actor} is still allowed to write to ${issue}.`,
         whoCanAct:

@@ -545,7 +545,7 @@
     "packages/shared/src/issue-references.ts": "22e85ab585102f785dc62d75799a53c62256df97",
     "packages/shared/src/issue-thread-interactions.test.ts": "1053213b5d035425942f125072086ab27d275cbe",
     "packages/shared/src/issue-write-denial.test.ts": "8f2e9d66e9f255b6eec71f3ee60ae23aaed22810",
-    "packages/shared/src/issue-write-denial.ts": "c42e5e1a234e5a062d6cb0498b7fc97a938f9b10",
+    "packages/shared/src/issue-write-denial.ts": "d289e1e268e2992ba31d8a645a3f44956fee32be",
     "packages/shared/src/leading-user-command.test.ts": "3990464c95e6f7e1de078b817f3a296a50e53f78",
     "packages/shared/src/leading-user-command.ts": "d4bea3d1d76fcbf721f846f5adb47a58004a0497",
     "packages/shared/src/link-preview.test.ts": "136041c928343ad6272f43701b39cf95be255f3e",

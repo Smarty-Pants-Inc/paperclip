@@ -137,9 +137,12 @@ counts once, as an update with `withComment: true`. Comments, issue updates and
 recovery-action resolves on a task assigned to the acting agent, or on a task
 that nobody holds up to three parent links under the run's source issue, are
 not counted. A task under the source issue that another agent or a person holds
-is theirs and counts, and so does an update that hands the acting agent's own
-task to someone else, since both may wake them. Interaction resolutions, chat
-deliveries and any write to a chat count wherever they land.
+is theirs and counts. On the acting agent's own work, an update that can move
+the task to someone else counts too: a new assignee, a status change (which can
+hand the task to a reviewer), an execution policy or a review request, and a
+recovery-action resolve that changes the status. All of these may wake someone
+else. Every write to the run's own source issue stays free. Interaction
+resolutions, chat deliveries and any write to a chat count wherever they land.
 The server records each counted attempt with its source issue, target issue,
 run, count, and rollout mode, and fails closed with the cap in the error once
 enforcement is active. Writes to the run's own source issue are not counted.

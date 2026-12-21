@@ -11995,7 +11995,9 @@ export function issueRoutes(
             res,
             existing,
             "update",
-            { exemptOwnWork: true },
+            // Free on the agent's own work only while the task keeps its
+            // status: a status change can hand it to someone else.
+            { exemptOwnWork: req.body.sourceIssueStatus === existing.status },
           ))
         )
           return;
@@ -17181,8 +17183,11 @@ export function issueRoutes(
           hiddenAtRaw !== undefined);
 
       // One PATCH is one act: an update that also carries a comment spends one
-      // slot, recorded on the update. Writes to the agent's own work are free,
-      // but handing a task to another agent or a person reaches them and counts.
+      // slot, recorded on the update. Comments and field edits on the agent's
+      // own work are free. A PATCH that can move the work to someone else counts:
+      // handing it to another agent or a person, or changing its status, its
+      // execution policy or its review request (a status change can hand the
+      // task to a reviewer and wake them, after this check).
       const crossIssueKind = isAgentWorkUpdate ? "update" : commentBody ? "comment" : null;
       const handsTaskToSomeoneElse =
         (normalizedAssigneeAgentId != null &&
@@ -17190,6 +17195,11 @@ export function issueRoutes(
           normalizedAssigneeAgentId !== req.actor.agentId) ||
         (typeof req.body.assigneeUserId === "string" &&
           req.body.assigneeUserId !== existing.assigneeUserId);
+      const mayMoveTaskToSomeoneElse =
+        handsTaskToSomeoneElse ||
+        (updateFields.status !== undefined && updateFields.status !== existing.status) ||
+        req.body.executionPolicy !== undefined ||
+        reviewRequest !== undefined;
       if (
         crossIssueKind &&
         !(await assertCrossIssueInfluenceWithinRunCap(
@@ -17199,7 +17209,7 @@ export function issueRoutes(
           crossIssueKind,
           {
             withComment: crossIssueKind === "update" && Boolean(commentBody),
-            exemptOwnWork: !handsTaskToSomeoneElse,
+            exemptOwnWork: !mayMoveTaskToSomeoneElse,
           },
         ))
       )
