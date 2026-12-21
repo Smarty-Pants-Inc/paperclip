@@ -628,20 +628,55 @@ function runSavedComments(
   const receipts = record(result.continuousReplies);
   const keyPrefix = `native-final:${runId}:`;
   const progress = semanticProgressCommentIds(resultJson);
-  return comments.filter(comment => !progress.has(comment.id)).map(comment => ({
-    id: comment.id,
-    body: comment.body,
-    sourceEventIds: ["presentationDecision", "presentationSource", "stoppedFinalReceipt", "boardResponseReply"].flatMap(key => {
-      const value = record(result[key]);
-      return value.commentId === comment.id && typeof value.sourceEventId === "string" ? [value.sourceEventId] : [];
-    }),
-    itemIds: [
-      // A key with its question suffix parses as a native reply key; an older unsuffixed key names the item.
-      ...(nativeReplyKeysByCommentId.has(comment.id) ? [nativeReplyKeysByCommentId.get(comment.id)!.itemId]
-        : comment.clientRequestId?.startsWith(keyPrefix) ? [comment.clientRequestId.slice(keyPrefix.length)] : []),
-      ...Object.entries(receipts).flatMap(([itemId, receipt]) => record(receipt).commentId === comment.id ? [itemId] : []),
-    ],
-  }));
+  type MutableSavedComment = { id: string; body: string; sourceEventIds: string[]; itemIds: string[] };
+  const byId = new Map<string, MutableSavedComment>();
+  const order: string[] = [];
+  const add = (values: string[], value: unknown) => {
+    if (typeof value === "string" && value && !values.includes(value)) values.push(value);
+  };
+  for (const comment of comments) {
+    if (progress.has(comment.id)) continue;
+    const saved: MutableSavedComment = {
+      id: comment.id,
+      body: comment.body,
+      sourceEventIds: [],
+      itemIds: [
+        // A key with its question suffix parses as a native reply key; an older unsuffixed key names the item.
+        ...(nativeReplyKeysByCommentId.has(comment.id) ? [nativeReplyKeysByCommentId.get(comment.id)!.itemId]
+          : comment.clientRequestId?.startsWith(keyPrefix) ? [comment.clientRequestId.slice(keyPrefix.length)] : []),
+      ],
+    };
+    byId.set(comment.id, saved);
+    order.push(comment.id);
+  }
+  const ensure = (commentId: string): MutableSavedComment | undefined => {
+    if (!commentId || progress.has(commentId)) return undefined;
+    let saved = byId.get(commentId);
+    if (!saved) {
+      // A recorded reply can be outside the loaded comment window (a deleted
+      // placeholder pushed out by later notes, or a bounded history slice).
+      // Keep its ownership so its final is neither lost nor drawn twice.
+      saved = { id: commentId, body: "", sourceEventIds: [], itemIds: [] };
+      byId.set(commentId, saved);
+      order.push(commentId);
+    }
+    return saved;
+  };
+  for (const key of ["presentationDecision", "presentationSource", "stoppedFinalReceipt", "boardResponseReply"]) {
+    const value = record(result[key]);
+    if (typeof value.commentId !== "string") continue;
+    const saved = ensure(value.commentId);
+    if (saved) add(saved.sourceEventIds, value.sourceEventId);
+  }
+  for (const [itemId, receiptValue] of Object.entries(receipts)) {
+    const receipt = record(receiptValue);
+    if (typeof receipt.commentId !== "string") continue;
+    const saved = ensure(receipt.commentId);
+    if (!saved) continue;
+    add(saved.itemIds, itemId);
+    add(saved.sourceEventIds, receipt.sourceEventId);
+  }
+  return order.map((id) => byId.get(id)!).filter(Boolean);
 }
 
 function hasConflictingStopMarkerOwner(
@@ -4453,7 +4488,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // comment. With no final, a saved reply that carries none of the run's finals ends the segment.
           const carrier = final ? answerMatches.commentByFinal.get(final.id) : undefined;
           // A deleted comment still owns the final it carried: never draw that prose again as the native fallback.
-          if (carrier && commentsById.get(carrier)?.deletedAt) return undefined;
+          // A recorded owner outside the loaded comment window still owns it too, so its prose is not redrawn.
+          if (carrier && (!commentsById.has(carrier) || commentsById.get(carrier)?.deletedAt)) return undefined;
+          // A deleted comment of unknown ownership may carry any final: draw no final as unsaved prose.
+          if (final && !carrier && answerMatches.unknownCarrier) return undefined;
           const reply = sourceReplies.filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
             comment.presentation?.kind !== "system_notice" && replyRunId(comment) === source.id &&
             !progressCommentIds.has(comment.id) &&
@@ -4481,6 +4519,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         }
         if (sourceHasPresentationComment) return lastSegment && sourcePresentationItem
           ? { ...sourcePresentationItem, ...savedAnswerEnd(sourceIsPaperclipRunner, sourcePresentationItem.id) } : undefined;
+        // A deleted comment of unknown ownership may carry any final: never
+        // redraw a whole-run final as unsaved prose either.
+        if (answerMatches.unknownCarrier) return undefined;
         // A steering anchor may split acceptance from its terminal. Keep the
         // whole-run proof and render its answer exactly once.
         if (sourceAcceptedResponseWake) {

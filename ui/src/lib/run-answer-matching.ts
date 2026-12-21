@@ -59,12 +59,28 @@ function looseText(text: string): string {
 /**
  * The text holds every line of `part`, as whole lines in order (spacing
  * ignored). This is the server's `holdsWholeLines` rule for a reused comment
- * that carries a final answer within longer prose.
+ * that carries a final answer within longer prose. A saved comment must also
+ * render the same link destinations as the final it carries: a link to a
+ * different destination is a different answer, not a longer copy of this one.
  */
-function holdsWholeLines(text: string, part: string): boolean {
+function holdsWholeLines(text: string, part: string, companyPrefix?: string | null): boolean {
   const lines = (value: string) => value.split(/\r?\n/).map(line => line.trim().replace(/\s+/g, " ")).filter(Boolean).join("\n");
   const whole = lines(part);
-  return whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`);
+  if (!(whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`))) return false;
+  const destinations = (value: string) => {
+    const normalized = exactText(relativizeInventedHostLinks(value, { companyPrefix: companyPrefix ?? null, ownOrigin: null }))
+      .replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
+    const found: string[] = [];
+    const pattern = /!?\[[^\]\n]*\]\(\s*(<[^>\n]*>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)|<([a-z][a-z0-9+.-]*:[^>\s]+)>|(https?:\/\/[^\s<>()[\]\"'`]+)|(?:^|\n)\s{0,3}\[[^\]\n]+\]:\s*(<[^>\n]*>|\S+)/gi;
+    for (const match of normalized.matchAll(pattern)) {
+      const raw = (match[1] ?? match[2] ?? match[3] ?? match[4] ?? "").trim().replace(/^<|>$/g, "");
+      if (raw && !raw.startsWith("#")) found.push(raw);
+    }
+    return found;
+  };
+  const expected = destinations(part);
+  const actual = destinations(text);
+  return expected.length === actual.length && expected.every((destination, index) => destination === actual[index]);
 }
 
 /**
@@ -81,41 +97,60 @@ export function matchRunAnswers(
 ): RunAnswerMatches {
   const commentByFinal = new Map<string, string>();
   const finalsByComment = new Map<string, string[]>();
+  const ownedByComment = new Map<string, string[]>();
   const pair = (finalKey: string, commentId: string) => {
+    // Each final occurrence has at most one owning comment.
+    if (commentByFinal.has(finalKey)) return;
     commentByFinal.set(finalKey, commentId);
-    finalsByComment.set(commentId, [finalKey]);
+    const owned = ownedByComment.get(commentId) ?? [];
+    owned.push(finalKey);
+    ownedByComment.set(commentId, owned);
   };
   const open = (final: RunFinalOccurrence) => !commentByFinal.has(final.key);
   for (const comment of comments) {
     const events = new Set(comment.sourceEventIds ?? []);
     const items = new Set(comment.itemIds ?? []);
-    const final = finals.find(candidate => open(candidate) && Boolean(candidate.sourceEventId) && events.has(candidate.sourceEventId!)) ??
-      finals.find(candidate => open(candidate) && Boolean(candidate.itemId) && items.has(candidate.itemId!));
-    if (final) pair(final.key, comment.id);
+    const byEvent = finals.filter(candidate => open(candidate) && Boolean(candidate.sourceEventId) && events.has(candidate.sourceEventId!));
+    const recorded = byEvent.length > 0 ? byEvent
+      : finals.filter(candidate => open(candidate) && Boolean(candidate.itemId) && items.has(candidate.itemId!));
+    for (const final of recorded) pair(final.key, comment.id);
   }
   const exact = new Map(finals.map(final => [final.key, savedFormText(final.text, companyPrefix)]));
+  const textOwned = new Set<string>();
   for (const [form, text] of [[exactText, (key: string) => exact.get(key)!], [looseText, (key: string) => looseText(exact.get(key)!)]] as const) {
     for (const comment of comments) {
-      if (finalsByComment.has(comment.id)) continue;
+      if (ownedByComment.has(comment.id)) continue;
       // A comment is already in saved form.
       const body = form(comment.body);
       if (!body) continue;
       const final = finals.find(candidate => open(candidate) && text(candidate.key) === body);
-      if (final) pair(final.key, comment.id);
+      if (final) {
+        pair(final.key, comment.id);
+        textOwned.add(comment.id);
+      }
     }
   }
-  // A reused comment can hold a final within longer prose with no recorded
-  // source. Pair it only when exactly one pending final and one pending
-  // comment fit, so an ambiguous quote stays unsaved rather than stealing.
+  // A reused comment can hold several finals within longer prose, in order.
+  // Pair each final only when exactly one comment holds it whole-line, so an
+  // ambiguous quote stays unsaved rather than stealing; a comment owns every
+  // final assigned to it and no final is paired twice.
+  const heldByComment = new Map<string, string[]>();
   for (const comment of comments) {
-    if (finalsByComment.has(comment.id) || !exactText(comment.body)) continue;
+    if (textOwned.has(comment.id) || !exactText(comment.body)) continue;
     const held = finals.filter(final => open(final) &&
-      holdsWholeLines(comment.body, savedFormText(final.text, companyPrefix)));
-    if (held.length !== 1) continue;
-    const final = held[0]!;
-    const holders = comments.filter(other => !finalsByComment.has(other.id) && exactText(other.body) &&
-      holdsWholeLines(other.body, savedFormText(final.text, companyPrefix)));
-    if (holders.length === 1) pair(final.key, comment.id);
+      holdsWholeLines(comment.body, savedFormText(final.text, companyPrefix), companyPrefix));
+    if (held.length) heldByComment.set(comment.id, held.map(final => final.key));
+  }
+  for (const final of finals) {
+    if (!open(final)) continue;
+    const holders = [...heldByComment.entries()].filter(([, keys]) => keys.includes(final.key)).map(([id]) => id);
+    if (holders.length === 1) pair(final.key, holders[0]!);
+  }
+  const order = new Map(finals.map((final, index) => [final.key, index]));
+  for (const comment of comments) {
+    const owned = ownedByComment.get(comment.id);
+    if (!owned?.length) continue;
+    finalsByComment.set(comment.id, [...owned].sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0)));
   }
   const unknownCarrier = comments.some(comment => !finalsByComment.has(comment.id) && !exactText(comment.body) &&
     !(comment.sourceEventIds?.length || comment.itemIds?.length));
