@@ -800,6 +800,7 @@ export function aiConnectionService(db: Db) {
         )
           throw forbidden("Login target mismatch");
       }
+      let lockedGrant: typeof connectionGrants.$inferSelect | undefined;
       if (reconnect) {
         const [current] = await tx
           .select()
@@ -812,6 +813,7 @@ export function aiConnectionService(db: Db) {
           current.updatedAt.getTime() > attemptStartedAt.getTime()
         )
           throw unprocessable("The connection changed. Start reconnect again.");
+        lockedGrant = current;
       }
       let secretId = reconnect?.grant.credentialSecretRefs.find(
         (r) => r.configPath === "ai.credential",
@@ -839,7 +841,11 @@ export function aiConnectionService(db: Db) {
           .where(and(eq(companySecrets.companyId, companyId), eq(companySecrets.id, secretId)))
           .for("update");
         const [version] = secret
-          ? await tx.select({ fingerprintSha256: companySecretVersions.fingerprintSha256 })
+          ? await tx.select({
+              status: companySecretVersions.status,
+              fingerprintSha256: companySecretVersions.fingerprintSha256,
+              revokedAt: companySecretVersions.revokedAt,
+            })
             .from(companySecretVersions)
             .where(and(
               eq(companySecretVersions.secretId, secretId),
@@ -847,7 +853,11 @@ export function aiConnectionService(db: Db) {
             ))
           : [];
         const fingerprint = createHash("sha256").update(verifiedCredential).digest("hex");
-        if (secret?.status !== "active" || version?.fingerprintSha256 !== fingerprint)
+        const currentVersionUsable = version?.status === "current"
+          && version.revokedAt === null
+          && version.fingerprintSha256 === fingerprint;
+        const activeUnrevokedGrant = lockedGrant?.status === "active" && lockedGrant.revokedAt === null;
+        if (!activeUnrevokedGrant || secret?.status !== "active" || !currentVersionUsable)
           await secrets.rotate(
             secretId,
             { value: verifiedCredential },
