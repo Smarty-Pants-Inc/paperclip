@@ -35,7 +35,7 @@ import { actorBinding } from "./tool-access/actor.js";
 import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
-import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, assertSignInTokensOnlyAtTheirPaths, changedCredentialPaths, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
+import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertCredentialListsAgree, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, assertSignInTokensOnlyAtTheirPaths, changedCredentialPaths, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
 import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
@@ -5258,6 +5258,9 @@ export function toolAccessService(
         // A sign-in token is named only at its own path: read from the lists
         // this edit sends, before either is applied.
         await assertSignInTokensOnlyAtTheirPaths(database, existing.companyId, current, input);
+        // Both lists sent must agree where both name one credential.
+        if (alignsCredentials && input.credentialRefs !== undefined && input.credentialSecretRefs !== undefined)
+          assertCredentialListsAgree(current, input.credentialRefs, input.credentialSecretRefs);
         const requestedCredentials = {
           credentialRefs: input.credentialRefs ?? current.credentialRefs,
           // A sign-in token's marked ref the edit leaves out stays.
@@ -5272,7 +5275,8 @@ export function toolAccessService(
         // The list this edit names decides which secret is current at a path.
         const credentials = alignsCredentials
           ? await alignSharedCredentialRefs(database, existing.companyId, requestedCredentials,
-            input.credentialSecretRefs !== undefined ? "credentialSecretRefs" : "credentialRefs", current.credentialSecretRefs)
+            input.credentialSecretRefs !== undefined ? "credentialSecretRefs" : "credentialRefs", current.credentialSecretRefs,
+            current.credentialRefs)
           : requestedCredentials;
         // Another secret at a path where the connection's own sign-in token is named is refused.
         assertSignInTokenRefsKept(current.credentialSecretRefs, credentials.credentialSecretRefs);
@@ -5283,16 +5287,19 @@ export function toolAccessService(
         return database
           .update(toolConnections)
           .set({
-            name: input.name ?? existing.name,
-            status: input.status ?? existing.status,
-            enabled: input.enabled ?? existing.enabled,
+            // A field this edit does not name is not written: the row may have
+            // changed since `existing` was read, as by a rename that committed
+            // while this edit waited for the row's lock.
+            ...(input.name !== undefined ? { name: input.name } : {}),
+            ...(input.status !== undefined ? { status: input.status } : {}),
+            ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
             config,
             transportConfig: isGoogleSheetsConnectionConfig(config)
               ? config
               : (input.transportConfig ?? config),
             ...credentials,
-            credentialPolicy: input.credentialPolicy ?? existing.credentialPolicy,
+            ...(input.credentialPolicy !== undefined ? { credentialPolicy: input.credentialPolicy } : {}),
             updatedAt: new Date(),
           })
           .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId)))

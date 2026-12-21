@@ -53,12 +53,19 @@ function samePath(configPath: string) {
   return connectionCredentialConfigPath({ name: configPath });
 }
 
+/** What a binding takes from a secret ref besides its secret and version. */
+function bindingFields(ref: ToolCredentialSecretRef) {
+  return JSON.stringify([ref.label ?? null, ref.required ?? true, ref.projectionClass ?? null, ref.projectionAllowlistKey ?? null]);
+}
+
 /**
  * The config paths at which `next` names another secret or version than
- * `previous`, stores its ref under another spelling of the path, or names
- * none: each mapped to the ref `next` holds there, or to null where `next`
- * holds none. A grant ref left at a bare name no reader matches against a
- * header named by its full path, so a change of spelling is a change too.
+ * `previous`, stores its ref under another spelling of the path, gives it
+ * another label, `required`, or projection, or names none: each mapped to the
+ * ref `next` holds there, or to null where `next` holds none. A grant ref left
+ * at a bare name no reader matches against a header named by its full path,
+ * so a change of spelling is a change too. The bindings take a path's label
+ * and the rest from the grant's ref, so a change of those is one as well.
  */
 export function changedCredentialPaths(
   previous: ToolCredentialSecretRef[],
@@ -71,7 +78,8 @@ export function changedCredentialPaths(
     const left = before.get(path);
     const right = after.get(path);
     if (left && right && left.configPath === right.configPath && left.secretId === right.secretId
-      && (left.versionSelector ?? "latest") === (right.versionSelector ?? "latest")) continue;
+      && (left.versionSelector ?? "latest") === (right.versionSelector ?? "latest")
+      && bindingFields(left) === bindingFields(right)) continue;
     changes.set(path, right ?? null);
   }
   return changes;
@@ -282,6 +290,38 @@ export async function assertSignInTokensOnlyAtTheirPaths(
   }
 }
 
+const versionOf = (version: unknown) => String(version ?? "latest");
+
+/**
+ * An edit that sends both lists asks for both. Where they name another secret
+ * or another version at one header or URL credential's path, both cannot be
+ * stored, and the alignment would keep one and drop the other: refuse the edit
+ * before anything is written. Lists that name what the row already holds at
+ * that path, sent back as they are, are not refused, so the lists `GET`
+ * returns can be sent again.
+ */
+export function assertCredentialListsAgree(
+  current: Pick<typeof toolConnections.$inferSelect, "credentialRefs" | "credentialSecretRefs">,
+  credentialRefs: McpConnectionCredentialRef[],
+  credentialSecretRefs: ToolCredentialSecretRef[],
+) {
+  credentialRefs.forEach((ref, index) => {
+    if (ref.placement !== "header" && ref.placement !== "url") return;
+    const path = connectionCredentialConfigPath(ref);
+    const secretRef = credentialSecretRefs.find((candidate) => samePath(candidate.configPath) === path);
+    if (!secretRef) return;
+    if (secretRef.secretId === ref.secretId && versionOf(secretRef.versionSelector) === versionOf(ref.version)) return;
+    const heldHeader = current.credentialRefs.some((held) => connectionCredentialConfigPath(held) === path
+      && held.secretId === ref.secretId && versionOf(held.version) === versionOf(ref.version));
+    const heldRef = current.credentialSecretRefs.some((held) => samePath(held.configPath) === path
+      && held.secretId === secretRef.secretId && versionOf(held.versionSelector) === versionOf(secretRef.versionSelector));
+    if (heldHeader && heldRef) return;
+    throw unprocessable("The headers and the secret refs this edit sends name different secrets or versions for one credential. Send the same secret and version in both, or send one list.", {
+      code: "credential_lists_disagree", field: "credentialRefs", index,
+    });
+  });
+}
+
 /**
  * A shared connection's header or URL credential has a secret ref at its config
  * path naming the same secret. When an edit of `credentialRefs` removes that
@@ -336,9 +376,11 @@ type SharedCredentialRefs = {
  * matches. A header or URL credential whose path has no secret ref gets one:
  * the ref `locked` (the connection's secret refs as the write read them) holds
  * at that path for the same secret, so a pinned version an edit left out
- * stays pinned, or else one at the credential's own version. Only a company
- * secret is made current here: an organization grant never carries a personal
- * one.
+ * stays pinned, or else one at the credential's own version. Where the edit
+ * changed that header credential's version (`lockedCredentialRefs`, the
+ * row's headers as the write read them, hold it at another one), the version
+ * it sent is what it asked for, and the ref takes it. Only a company secret
+ * is made current here: an organization grant never carries a personal one.
  */
 export async function alignSharedCredentialRefs(
   dbClient: Pick<Db, "select">,
@@ -346,6 +388,7 @@ export async function alignSharedCredentialRefs(
   refs: SharedCredentialRefs,
   chosen: keyof SharedCredentialRefs,
   locked: ToolCredentialSecretRef[] = [],
+  lockedCredentialRefs?: McpConnectionCredentialRef[],
 ): Promise<SharedCredentialRefs> {
   const placed = refs.credentialRefs.filter((ref) => ref.placement === "header" || ref.placement === "url");
   if (placed.length === 0) return refs;
@@ -370,6 +413,12 @@ export async function alignSharedCredentialRefs(
     if (!secretRef) {
       if (!companyScoped.has(ref.secretId)) return ref;
       const kept = locked.find((candidate) => samePath(candidate.configPath) === configPath && candidate.secretId === ref.secretId);
+      const versionChanged = lockedCredentialRefs !== undefined && !lockedCredentialRefs.some((held) =>
+        connectionCredentialConfigPath(held) === configPath && held.secretId === ref.secretId && versionOf(held.version) === versionOf(ref.version));
+      if (kept && versionChanged) {
+        credentialSecretRefs.push({ ...kept, configPath, versionSelector: ref.version ?? "latest" });
+        return ref;
+      }
       if (kept) {
         credentialSecretRefs.push({ ...kept, configPath });
         return { ...ref, version: kept.versionSelector ?? "latest" };
