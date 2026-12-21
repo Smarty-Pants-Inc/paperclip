@@ -276,6 +276,8 @@ export function arbitrateNativeStatus(input: {
   /** The saved timer already admitted another run and this run no longer owns checkout. */
   monitorWaitDispatched?: boolean;
   monitorWaitPreserved?: boolean;
+  // Fork: only for the recovered result that owns this workspace block.
+  monitorRestoreStatus?: "in_progress" | "in_review";
   monitorWaitSuperseded?: boolean;
   boardResponseWaitAuthorized?: boolean;
   boardResponseWaitOrigin?: boolean;
@@ -916,7 +918,7 @@ export function arbitrateNativeStatus(input: {
     if (input.monitorWaitPreserved) {
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
-        statusAction: "preserve", toStatus: input.priorIssueStatus,
+        statusAction: input.monitorRestoreStatus ?? "preserve", toStatus: input.monitorRestoreStatus ?? input.priorIssueStatus,
         reasonCode: "scheduled_monitor_preserved", unblockDescriptor: null, effects: [],
       };
     }

@@ -1,0 +1,213 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdir, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { and, eq, inArray } from "drizzle-orm";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, heartbeatRuns, issueRecoveryActions,
+  issues, nativeRunFinalizations, nativeRunResults, plugins, statusDecisions } from "@paperclipai/db";
+import type { Environment, EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import { getStorageService } from "../storage/index.js";
+import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
+import { prepareIssueMonitorUpdate, setTaskMonitorSchema } from "../services/issue-monitors.js";
+import { nativeSha256 } from "../services/native-runtime/canonical.js";
+import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { resumePreservedResultFinalization } from "../services/preserved-result-finalization.js";
+import { finalizeNativeRun, recordNativeFinalizationFailure } from "../services/native-runtime/native-run-finalizer.js";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace } from "../services/remote-workspaces.js";
+import { recoverRetainedWorkspace } from "../services/workspace-recovery.js";
+import { verifiedWorkspaceRepairReceipt } from "../services/workspace-recovery-receipt.js";
+import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
+
+describeEmbeddedPostgres("a monitor saved before the run's workspace export failed", () => {
+  const fixture = nativeRestartFixture();
+
+  async function recover(status: "in_progress" | "in_review", scenario: string) {
+    const { db, runId, issueId, native } = await fixture.seedRun(randomUUID());
+    const { companyId, agentId, runtimeRoot, temporary } = fixture.current;
+    vi.stubEnv("DATABASE_URL", temporary.connectionString);
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(runtimeRoot, "objects"));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const pluginId = randomUUID(), provider = `test-${pluginId}`, worker = "stopped-box-copyback-provider.fork.mjs";
+    const manifest: PaperclipPluginManifestV1 = {
+      id: `test.${pluginId}`, apiVersion: 1, version: "1.0.0", displayName: "Directory sandbox",
+      description: "Recover a workspace", author: "Paperclip", categories: ["automation"],
+      capabilities: ["environment.drivers.register"], entrypoints: { worker },
+      environmentDrivers: [{ driverKey: provider, kind: "sandbox_provider", displayName: "Directory", supportsReusableLeases: true,
+        configSchema: { type: "object", properties: { reuseLease: { type: "boolean" } } } }],
+    };
+    await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: "directory-sandbox",
+      version: manifest.version, apiVersion: 1, categories: manifest.categories, status: "ready", manifestJson: manifest });
+    const manager = createPluginWorkerManager();
+    onTestFinished(() => manager.stopAll());
+    await manager.startWorker(pluginId, { entrypointPath: join(import.meta.dirname, "fixtures", worker), manifest, config: {},
+      execArgv: ["--import", import.meta.resolve("tsx")], env: { STOPPED_BOX_PROVIDER_STATE_DIR: join(runtimeRoot, pluginId) },
+      instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" }, apiVersion: 1, hostHandlers: {} });
+    const [env] = await db.insert(environments).values({ name: runId, driver: "sandbox", status: "active",
+      config: { provider, reuseLease: true } }).returning();
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: manager });
+    const binding = { companyId, issueId, agentId, runId };
+    const workspace = await reserveRemoteWorkspace({ db, ...binding, environmentId: env.id, existingWorkspaceId: null,
+      projectId: null, projectWorkspaceId: null, source: { kind: "empty" }, storage: { ...getStorageService(), provider: "s3" } });
+    const acquired = await runtime.acquireRunLease({ companyId, agentId, issueId, environment: env as Environment,
+      heartbeatRunId: runId, adapterType: "paperclip_runner", persistedExecutionWorkspace: { id: workspace.id, mode: "isolated_workspace" } });
+    const remoteCwd = join(runtimeRoot, acquired.lease.providerLeaseId!);
+    await mkdir(remoteCwd);
+    const [lease] = await db.update(environmentLeases).set({ metadata: { ...acquired.lease.metadata, remoteCwd } })
+      .where(eq(environmentLeases.id, acquired.lease.id)).returning();
+    const target = await resolveEnvironmentExecutionTarget({ db, companyId, adapterType: "paperclip_runner", environment: env,
+      leaseId: lease.id, leaseMetadata: lease.metadata, lease: lease as EnvironmentLease, environmentRuntime: runtime });
+    const prepared = await prepareRemoteWorkspace({ db, workspace, runId, lease: lease as EnvironmentLease, target });
+    await writeFile(join(prepared.remoteRoot, "work.txt"), "finished work\n");
+    const userId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Member", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
+    await db.update(agents).set({ status: "idle", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    await db.update(issues).set({ status, responsibleUserId: userId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    const monitor = { nextCheckAt: new Date(Date.now() + 8 * 60_000).toISOString(), notes: "Check the result" };
+    const response = scenario === "response_wake";
+    if (!response && scenario !== "no monitor") await new PaperclipRunnerToolAuthority(db, binding).execute({
+      tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: "schedule", monitor },
+    });
+    if (scenario === "different schedule") {
+      await db.transaction(async tx => {
+        const [task] = await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+        const replacement = setTaskMonitorSchema.parse({ idempotencyKey: "replacement", monitor: { ...monitor,
+          nextCheckAt: new Date(Date.now() + 16 * 60_000).toISOString() } });
+        const patch = prepareIssueMonitorUpdate(task, replacement.monitor, { type: "board", userId });
+        await tx.update(issues).set(patch).where(eq(issues.id, issueId));
+      });
+    }
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const resultJson = {
+      terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" },
+      result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: "Waiting for the check.",
+        completionClaim: { contractRevision: native.completionContract.revision, objectiveSatisfied: false, criteria: [],
+          remainingWork: response ? [] : [{ description: "Check the result", blocksCompletion: true }] },
+        continuation: { kind: response ? "response_wake" : "monitor", summary: "Wait for the check", idempotencyKey: "check" },
+        evidence: [], verification: [], attentionRequests: [], artifacts: [] },
+    };
+    const canonicalSha256 = `sha256:${nativeSha256({ ...resultJson, turnId: null })}`;
+    const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: run.completionContractSha256, canonicalSha256 })}`;
+    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: run.completionContractId!,
+      serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
+    await db.update(nativeRunFinalizations).set({ phase: "result_accepted", resultId: result.id }).where(eq(nativeRunFinalizations.runId, runId));
+    await db.update(heartbeatRuns).set({ nativePhase: "result_accepted" }).where(eq(heartbeatRuns.id, runId));
+    const offline = prepared.remoteRoot + ".offline";
+    await rename(prepared.remoteRoot, offline);
+    for (let pass = 0; pass < 3; pass++) {
+      const attempt = await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId, liveHeartbeat: true },
+        ownership => saveRemoteWorkspace({ db, workspace: prepared.workspace, lease: prepared.lease, target,
+          runId, assertOwned: ownership.assertHeld }).catch((error: unknown) => error));
+      if (!attempt.acquired) throw new Error(attempt.reason);
+      expect(attempt.value).toBeInstanceOf(Error);
+      await recordNativeFinalizationFailure({ db, runId, error: attempt.value, failureScope: "workspace", projectRunStatus: true });
+    }
+    await rename(offline, prepared.remoteRoot);
+    const [action] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted")));
+    expect(action.evidence).toMatchObject({ workspaceFinalizeAttempt: 3, workspaceFinalizationBlock: { runId } });
+    const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
+    expect((await task()).status).toBe("blocked");
+    await runtime.releaseRunLeases(runId, "released", undefined, "stop_and_retain");
+    await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+    if (scenario === "person reopens" || scenario === "person blocks") {
+      await issueService(db).update(issueId, { status: "in_progress", actorUserId: userId });
+      if (scenario === "person blocks") await issueService(db).update(issueId, { status: "blocked", actorUserId: userId });
+    }
+    await recoverRetainedWorkspace({ db, companyId, issueId, runId, actionId: action.id, environmentRuntime: runtime });
+    const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(await verifiedWorkspaceRepairReceipt(db, saved)).toBeTruthy();
+    expect(await resumePreservedResultFinalization(db, companyId, runId)).toBe(true);
+    if (scenario === "due") {
+      // The schedule elapsed during recovery. Advance only the clock, not the receipt or monitor.
+      vi.setSystemTime(new Date(Date.parse(monitor.nextCheckAt) + 1));
+      onTestFinished(() => { vi.useRealTimers(); });
+    }
+    const settle = () => finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    await settle();
+    const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+    const decisions = () => db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+    const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.cause, "monitor_wait_authority_lost"), inArray(issueRecoveryActions.status, ["active", "escalated"])));
+    return { db, issueId, agentId, userId, companyId, monitor, owner, task, settle, decisions, holds, resultJson, run };
+  }
+
+  it.each([["in_review", "due"], ["in_progress", "future"], ["in_review", "person reopens"]] as const)(
+    "settles the preserved %s schedule once: %s", async (status, scenario) => {
+      const f = await recover(status, scenario);
+      expect.soft(f.owner).toMatchObject({ phase: "committed", failureCode: null });
+      expect.soft(await f.task()).toMatchObject({ status: scenario === "person reopens" ? "in_progress" : status,
+        monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
+      expect.soft(await f.holds()).toHaveLength(0);
+      const decisions = await f.decisions();
+      expect.soft(decisions).toMatchObject([{ reasonCode: "scheduled_monitor_preserved" }]);
+      await f.settle();
+      expect(await f.decisions()).toEqual(decisions);
+      if (scenario === "person reopens") {
+        // The next run of the assignee completes. A further settlement of the
+        // original result must not judge the old wait again or open a hold.
+        const { db, companyId, issueId, agentId, run } = f;
+        const runId = randomUUID();
+        await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
+          status: "running", completionContractId: run.completionContractId, completionContractSha256: run.completionContractSha256 });
+        await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+        const resultJson = { terminal: f.resultJson.terminal, result: { ...f.resultJson.result, summary: "Here is the answer.",
+          completionClaim: { ...f.resultJson.result.completionClaim, remainingWork: [] },
+          continuation: { kind: "response_wake", summary: "Wait for input", idempotencyKey: "input" } } };
+        const canonicalSha256 = `sha256:${nativeSha256({ ...resultJson, turnId: null })}`;
+        const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: run.completionContractSha256, canonicalSha256 })}`;
+        const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: run.completionContractId!,
+          serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
+        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "result_accepted", resultId: result.id });
+        await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+        const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        expect(next.status).toBe("succeeded");
+        await f.settle();
+        expect(await f.decisions()).toEqual(decisions);
+        expect(await f.holds()).toHaveLength(0);
+      } else {
+        // Hold capacity so the durable wake can be counted before a provider runs.
+        const [busy] = await f.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
+        const heartbeat = heartbeatService(f.db);
+        const tick = await heartbeat.tickIssueMonitors();
+        expect.soft(tick.triggered).toBe(scenario === "due" ? 1 : 0);
+        await heartbeat.tickIssueMonitors();
+        const wakes = await f.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+          eq(agentWakeupRequests.reason, "issue_monitor_due"), eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${f.issueId}:${f.monitor.nextCheckAt}`)));
+        expect(wakes).toHaveLength(scenario === "due" ? 1 : 0);
+        await f.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
+      }
+    }, 60_000);
+
+  it("still settles a saved response wake without scheduling a monitor", async () => {
+    const f = await recover("in_progress", "response_wake");
+    expect(f.owner.phase).toBe("committed");
+    expect(await f.task()).toMatchObject({ status: "in_progress", monitorNextCheckAt: null });
+    expect(await f.decisions()).toMatchObject([{ reasonCode: "response_wake_waiting_for_input" }]);
+  }, 60_000);
+
+  it("settles an earlier refusal after a person reopens without creating another hold", async () => {
+    const f = await recover("in_progress", "person blocks");
+    expect(f.owner.failureCode).toBe("monitor_wait_authority_lost");
+    await issueService(f.db).update(f.issueId, { status: "in_progress", actorUserId: f.userId });
+    await f.settle();
+    const settled = await f.decisions();
+    expect(settled.filter(d => d.reasonCode === "scheduled_monitor_preserved")).toHaveLength(1);
+    await f.settle();
+    expect(await f.decisions()).toEqual(settled);
+    expect(await f.holds()).toHaveLength(0);
+  }, 60_000);
+
+  it.each(["person blocks", "different schedule", "no monitor"])("does not lift an unowned or unscheduled block: %s", async scenario => {
+    const f = await recover("in_progress", scenario);
+    expect((await f.task()).status).toBe("blocked");
+    expect(f.owner).toMatchObject({ phase: "retryable_failure", failureCode: "monitor_wait_authority_lost" });
+  }, 60_000);
+});
