@@ -1,0 +1,216 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { eq } from "drizzle-orm";
+import { createDb, agents, agentTaskSessions, authUsers, companies, companyMemberships, heartbeatRuns, issues } from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
+import { aiConnectionService } from "../services/ai-connections.js";
+import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
+import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
+import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
+import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
+import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import {
+  recordRunPromptSources, sharedAudienceForSave, stampReadTrackedRun,
+} from "../services/managed-ai-session-personal-use.js";
+
+// Real PostgreSQL, real managed AI runtime/connection service, real task-session save shape and the
+// real heartbeat session preparation. Nothing here calls the session decision directly.
+
+let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+let db: ReturnType<typeof createDb>;
+let home: string;
+type Runtime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
+
+beforeAll(async () => {
+  home = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-org-shared-wake-")));
+  vi.stubEnv("PAPERCLIP_HOME", home);
+  vi.stubEnv("PAPERCLIP_INSTANCE_ID", "org-shared-wake");
+  database = await startEmbeddedPostgresTestDatabase("paperclip-org-shared-wake-");
+  db = createDb(database.connectionString);
+}, 90_000);
+afterAll(async () => {
+  await database?.cleanup();
+  vi.unstubAllEnvs();
+  if (home) await rm(home, { recursive: true, force: true });
+});
+
+type Fixture = { companyId: string; agentId: string; issueId: string; alice: string; bob: string };
+/** One settled test company with two made-up active users and an assigned task on a Runner agent. */
+async function companyFixture(label: string): Promise<Fixture> {
+  const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+  const alice = `alice-${label}-${companyId.slice(0, 8)}`, bob = `bob-${label}-${companyId.slice(0, 8)}`;
+  await db.insert(companies).values({ id: companyId, name: `Shared wake ${label}`, issuePrefix: `SW${companyId.slice(0, 6)}` });
+  await db.insert(authUsers).values([alice, bob].map(id => ({ id, name: id, email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() })));
+  await db.insert(companyMemberships).values([alice, bob].map(principalId => ({
+    companyId, principalId, principalType: "user", status: "active", membershipRole: "operator",
+  })));
+  await db.insert(agents).values({ id: agentId, companyId, name: "Lyra", adapterType: "paperclip_runner",
+    adapterConfig: { provider: "claude" }, status: "active" });
+  await db.insert(issues).values({ id: issueId, companyId, title: "Task", status: "in_progress", workMode: "standard",
+    assigneeAgentId: agentId });
+  return { companyId, agentId, issueId, alice, bob };
+}
+
+async function preparationFor(fixture: Fixture, input: {
+  runId: string; createdAt: Date; responsibleUserId: string; runtime: Runtime; binding: Record<string, unknown>;
+  taskSession: unknown; runState: ReturnType<typeof createHeartbeatRunState>;
+}) {
+  const { agentId, issueId } = fixture;
+  const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+  const codec = getAdapterSessionCodec("paperclip_runner");
+  const taskSession = input.taskSession as { sessionParamsJson?: Record<string, unknown> | null } | null;
+  return {
+    run: { id: input.runId, createdAt: input.createdAt },
+    agent: agent!,
+    task: {
+      context: { issueId }, issueRef: { id: issueId }, issueContext: { updatedAt: new Date(input.createdAt.getTime() - 1000) },
+      taskProjectContext: null, workspaceProjectContext: null, wakeCommentId: null,
+      acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
+    },
+    session: {
+      taskSession: taskSession as never,
+      taskSessionDecodedParams: taskSession?.sessionParamsJson ?? null,
+      explicitResumeSessionParams: null, explicitResumeSessionDisplayId: null, sessionCodec: codec,
+    },
+    config: {
+      runtimeConfig: { ...agent!.adapterConfig, ...input.runtime.config } as Record<string, unknown>,
+      agentIdentity: undefined, issueAssigneeOverrides: null, originalAiIssueOverrides: null,
+      managedAiRuntime: input.runtime, responsibleUserId: input.responsibleUserId,
+      aiBinding: input.binding as never, requestedAiBinding: undefined, secretManifest: [],
+      runtimeSkillEntries: [], routineEnvContext: { env: null },
+    },
+    workspace: {
+      requestedExecutionWorkspaceMode: "shared_workspace", effectiveExecutionWorkspaceMode: "shared_workspace",
+      projectExecutionWorkspacePolicy: null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
+      requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null,
+    },
+    environment: { environmentResolution: { source: "instance_default" }, selectedEnvironmentId: null, selectedEnvironmentForConfig: null },
+    getLatestAgentConfigRevision: input.runState.getLatestAgentConfigRevision,
+  };
+}
+
+/** Run 1: an automation run of A that starts a conversation and publishes its prepared session row. */
+async function publishFirstAutomationRun(fixture: Fixture, runtime: Runtime, binding: Record<string, unknown>, runState: ReturnType<typeof createHeartbeatRunState>) {
+  const { companyId, agentId, issueId, alice } = fixture;
+  const runId = randomUUID(), sessionId = randomUUID(), now = new Date();
+  const contextSnapshot = { issueId, wakeReason: "routine_execution" };
+  await db.insert(heartbeatRuns).values({
+    id: runId, companyId, agentId, status: "running", runtimeMode: "native", invocationSource: "automation",
+    triggerDetail: "system", responsibleUserId: alice, issueId, nativeIssueId: issueId, nativeSessionId: sessionId,
+    contextSnapshot, startedAt: new Date(now.getTime() - 20_000), createdAt: new Date(now.getTime() - 60_000),
+  });
+  await stampReadTrackedRun(db, { companyId, runId });
+  // Runtime selection records what the real wake prompt carries before building it.
+  const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId, contextSnapshot });
+  await recordRunPromptSources(db, { companyId, runId, context: { paperclipWake: wake } });
+  // A normal automation turn refreshes its own task context through the Runner's active-task tool.
+  await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+  await new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId })
+    .execute({ tool: "get_task_context", callId: randomUUID(), arguments: {} });
+  const prepared = await prepareHeartbeatSession(db, await preparationFor(fixture, {
+    runId, createdAt: new Date(now.getTime() - 60_000), responsibleUserId: alice, runtime, binding, taskSession: null, runState,
+  }) as never);
+  const carry = (prepared.sessionConfigMetadata as Record<string, unknown>).sharedAudience as
+    { continued: boolean; previous: unknown } | undefined;
+  const record = await sharedAudienceForSave(db, { companyId, runId, carry: carry ?? { continued: false, previous: null } as never });
+  const params = attachPaperclipSessionMetadataToSessionParams(
+    { sessionId },
+    prepared.configuredModel,
+    { ...prepared.sessionConfigMetadata, aiCredentialIdentity: runtime.sessionIdentity },
+    record,
+  );
+  const [saved] = await db.insert(agentTaskSessions).values({
+    companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId, sessionParamsJson: params,
+    sessionDisplayId: sessionId, lastRunId: runId, lastError: null,
+  }).returning();
+  await db.update(heartbeatRuns).set({
+    status: "succeeded", finishedAt: new Date(now.getTime() - 10_000),
+  }).where(eq(heartbeatRuns.id, runId));
+  return { runId, sessionId, saved: saved! };
+}
+
+async function prepareSecondOnDemandRun(fixture: Fixture, input: {
+  responsibleUserId: string; runtime: Runtime; binding: Record<string, unknown>;
+  taskSession: unknown; runState: ReturnType<typeof createHeartbeatRunState>;
+}) {
+  const { companyId, agentId, issueId } = fixture;
+  const runId = randomUUID(), now = new Date();
+  await db.insert(heartbeatRuns).values({
+    id: runId, companyId, agentId, status: "running", runtimeMode: "native", invocationSource: "on_demand",
+    triggerDetail: "manual", responsibleUserId: input.responsibleUserId, issueId, nativeIssueId: issueId,
+    contextSnapshot: { issueId, wakeReason: "manual_user_wake" }, startedAt: new Date(now.getTime() - 5_000),
+    createdAt: new Date(now.getTime() - 10_000),
+  });
+  return prepareHeartbeatSession(db, await preparationFor(fixture, {
+    runId, createdAt: new Date(now.getTime() - 10_000), responsibleUserId: input.responsibleUserId,
+    runtime: input.runtime, binding: input.binding, taskSession: input.taskSession, runState: input.runState,
+  }) as never);
+}
+
+async function prepareRuntime(fixture: Fixture, person: string, binding: Record<string, unknown>) {
+  return prepareManagedAiRuntime(db, {
+    companyId: fixture.companyId, agentId: fixture.agentId, responsibleUserId: person,
+    adapterType: "paperclip_runner", binding: binding as never, config: { provider: "claude" },
+  });
+}
+
+describe("a second person's on-demand wake on a managed AI grant", () => {
+  const runtimes: Runtime[] = [];
+  const runState = () => createHeartbeatRunState(db);
+  let fixture: Fixture;
+  const shared = async () => {
+    const connection = await aiConnectionService(db).save(fixture.companyId, fixture.alice, {
+      provider: "anthropic", method: "api_key", ownership: "shared", name: "Company key",
+      apiKey: "fixture-org-shared", agentIds: [], allAgents: true,
+    }, `shared-${fixture.companyId}`);
+    return { provider: "anthropic", method: "api_key", mode: "shared", ...connection } as Record<string, unknown>;
+  };
+  const personal = async () => {
+    const connection = await aiConnectionService(db).save(fixture.companyId, fixture.alice, {
+      provider: "anthropic", method: "api_key", ownership: "personal", name: "Alice's own key",
+      apiKey: "fixture-personal", agentIds: [], allAgents: true,
+    }, `personal-${fixture.companyId}`);
+    return { provider: "anthropic", method: "api_key", mode: "delegated", ...connection } as Record<string, unknown>;
+  };
+  beforeAll(() => { fixture = undefined as never; });
+  afterEach(async () => { for (const runtime of runtimes.splice(0)) await runtime.cleanup(); });
+
+  it("RED: user A's automation run, then user B's on-demand wake keeps the conversation on an organization grant", async () => {
+    fixture = await companyFixture("org");
+    const binding = await shared();
+    const runtimeA = await prepareRuntime(fixture, fixture.alice, binding);
+    const runtimeB = await prepareRuntime(fixture, fixture.bob, binding);
+    runtimes.push(runtimeA, runtimeB);
+    const first = await publishFirstAutomationRun(fixture, runtimeA, binding, runState());
+    const second = await prepareSecondOnDemandRun(fixture, {
+      responsibleUserId: fixture.bob, runtime: runtimeB, binding, taskSession: first.saved, runState: runState(),
+    });
+    expect(second.credentialIdentityResetRunId).toBeNull();
+    expect(second.resetTaskSession).toBe(false);
+    expect(second.taskResumeSessionId).toBe(first.sessionId);
+  }, 120_000);
+
+  it("CONTROL: on a personal grant, user B's on-demand wake does not continue on user A's credential", async () => {
+    fixture = await companyFixture("personal");
+    const binding = await personal();
+    const runtimeA = await prepareRuntime(fixture, fixture.alice, binding);
+    runtimes.push(runtimeA);
+    const first = await publishFirstAutomationRun(fixture, runtimeA, binding, runState());
+    let refusal: unknown = null;
+    let second: Awaited<ReturnType<typeof prepareSecondOnDemandRun>> | null = null;
+    try {
+      const runtimeB = await prepareRuntime(fixture, fixture.bob, binding);
+      runtimes.push(runtimeB);
+      second = await prepareSecondOnDemandRun(fixture, {
+        responsibleUserId: fixture.bob, runtime: runtimeB, binding, taskSession: first.saved, runState: runState(),
+      });
+    } catch (error) {
+      refusal = error;
+    }
+    expect(refusal !== null || (second !== null && (second.credentialIdentityResetRunId !== null || second.taskResumeSessionId !== first.sessionId))).toBe(true);
+  }, 120_000);
+});
