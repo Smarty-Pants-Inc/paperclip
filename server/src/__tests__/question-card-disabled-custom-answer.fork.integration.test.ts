@@ -106,6 +106,30 @@ describe("question cards store disabled custom answers safely for rollback", () 
     };
   }
 
+  function historicalOpenQuestionPayload() {
+    const options = [{ id: "stable", label: "Stable" }, { id: "beta", label: "Beta" }];
+    return {
+      version: 1,
+      questions: [{
+        id: "release_channel",
+        prompt: "Which release channel?",
+        selectionMode: "single",
+        required: true,
+        options,
+      }],
+      questionSet: {
+        schema: "paperclip.question_set.v1",
+        questions: [{
+          id: "release_channel",
+          prompt: "Which release channel?",
+          required: true,
+          answerMode: "single_select",
+          options,
+        }],
+      },
+    };
+  }
+
   async function storedPayload(interactionId: string) {
     const row = await db
       .select({ payload: issueThreadInteractions.payload })
@@ -137,6 +161,33 @@ describe("question cards store disabled custom answers safely for rollback", () 
       }).questionSet?.questions?.[0];
       expect(storedQuestion?.customAnswer).not.toEqual(expect.objectContaining({ enabled: false }));
     }
+  });
+
+  it("keeps a historical dual-form card open on review and accepts a written answer", async () => {
+    const f = await seed();
+    const [stored] = await db.insert(issueThreadInteractions).values({
+      companyId: f.companyId,
+      issueId: f.issueId,
+      kind: "ask_user_questions",
+      status: "pending",
+      continuationPolicy: "none",
+      payload: historicalOpenQuestionPayload(),
+    }).returning();
+
+    const listed = await request(f.app)
+      .get(`/api/issues/${f.issueId}/interactions`)
+      .expect(200);
+    const card = listed.body.find((item: { id: string }) => item.id === stored.id);
+    expect(card).toBeDefined();
+    const question = card.payload.questions.find((item: { id: string }) => item.id === "release_channel");
+    const canonical = card.payload.questionSet.questions.find((item: { id: string }) => item.id === "release_channel");
+    expect(question.allowOther).toBe(true);
+    expect(canonical.customAnswer).toEqual({ enabled: true });
+
+    await request(f.app)
+      .post(`/api/issues/${f.issueId}/interactions/${stored.id}/respond`)
+      .send({ answers: [{ questionId: "release_channel", optionIds: [], otherText: "Canary channel" }] })
+      .expect(200);
   });
 
   it("keeps the stored payload rollback-safe when the card is answered", async () => {
