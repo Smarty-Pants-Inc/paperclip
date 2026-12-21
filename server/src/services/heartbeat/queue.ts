@@ -4743,7 +4743,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       skipReason: string,
       patch: Partial<typeof agentWakeupRequests.$inferInsert> = {},
       waitCondition?: Record<string, unknown>,
-    ): Promise<{ created: boolean; waitSaved?: boolean }> => {
+    ): Promise<{ created: boolean; waitSaved?: boolean; requestId?: string }> => {
       opts.onSkip?.(skipReason);
       if (executionWaitRequestId) {
         const waitSaved = await writeDeferredExecutionWait(db, { companyId: agent.companyId, requestId: executionWaitRequestId }, {
@@ -4781,16 +4781,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         });
       }
       if (durableRequest) {
-        await db.transaction(async tx => {
+        const [inserted] = await db.transaction(async tx => {
           await notifyChatInboundWakeNotices(tx, {
             companyId: durableRequest.companyId, issueId: durableRequest.issueId,
           });
-          await tx.insert(agentWakeupRequests).values(request);
+          return tx.insert(agentWakeupRequests).values(request).returning({ id: agentWakeupRequests.id });
         });
-      } else {
-        await db.insert(agentWakeupRequests).values(request);
+        return { created: true, requestId: inserted!.id };
       }
-      return { created: true };
+      const [inserted] = await db.insert(agentWakeupRequests).values(request).returning({ id: agentWakeupRequests.id });
+      return { created: true, requestId: inserted!.id };
     };
     const writeSkippedHeartbeatRequest = async (
       skipReason: string,
@@ -5096,7 +5096,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const wait = await writeSkippedRequest("budget.blocked", { error: budgetBlock.reason }, {
         scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId,
       });
-      const details = { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId };
+      const details = { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId,
+        ...(wait.requestId ? { requestId: wait.requestId } : {}) };
       throw wait.waitSaved ? new PersistedExecutionWaitRefusal(budgetBlock.reason, details)
         : conflict(budgetBlock.reason, details);
     }
@@ -5109,14 +5110,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         throw await saveDeferredMessage("agent.not_invokable", invokability.message,
           { status: agent.status, reason: invokability.reason });
       let waitSaved = false;
+      let refusalRequestId: string | undefined;
       if (opts.requestedByActorType !== "user" || executionWaitRequestId) {
         const wait = await writeSkippedRequest("agent.not_invokable", {
           error: invokability.message,
         }, { status: agent.status, reason: invokability.reason });
         waitSaved = wait.waitSaved === true;
+        refusalRequestId = wait.requestId;
       }
       const details = { status: agent.status, reason: invokability.reason,
-        invalidOrgChain: invokability.invalidOrgChain, ...invokability.details };
+        invalidOrgChain: invokability.invalidOrgChain, ...invokability.details,
+        ...(refusalRequestId ? { requestId: refusalRequestId } : {}) };
       throw waitSaved ? new PersistedExecutionWaitRefusal(invokability.message, details)
         : conflict(invokability.message, details);
     }
