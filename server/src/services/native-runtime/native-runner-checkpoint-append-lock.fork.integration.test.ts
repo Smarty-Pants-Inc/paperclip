@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { and, eq, sql } from "drizzle-orm";
-import { agents, closeCheckpointDb, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations,
+import { agents, checkpointDb, closeCheckpointDb, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations,
   nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { nativeRunnerCheckpointWriter } from "./native-runner-checkpoint.js";
@@ -55,6 +55,14 @@ const support = await getEmbeddedPostgresTestSupport();
     return { runId, write, checkpoint, event };
   };
 
+  /** The statements the checkpoint connection sends while `action` runs, whitespace collapsed. */
+  const sentStatements = async (action: () => Promise<unknown>) => {
+    const statements: string[] = [];
+    const options = checkpointDb(db).$client.options as { debug?: unknown };
+    options.debug = (_connection: number, text: string) => { statements.push(text.trim().replace(/\s+/g, " ")); };
+    try { await action(); return statements; } finally { options.debug = undefined; }
+  };
+
   const parts = async (runId: string) => (await db.select({ part: nativeRunnerCheckpoints.part })
     .from(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, runId))).map(row => row.part).sort();
 
@@ -71,6 +79,7 @@ const support = await getEmbeddedPostgresTestSupport();
     return { inside, release, done };
   };
 
+  /** A bounded check: "waiting" means the work had not settled within `ms`, not that it never would. */
   const settledWithin = async (work: Promise<unknown>, ms: number) => {
     let timer: NodeJS.Timeout | undefined;
     const outcome = await Promise.race([work.then(() => "settled" as const),
@@ -78,6 +87,15 @@ const support = await getEmbeddedPostgresTestSupport();
     clearTimeout(timer);
     return outcome;
   };
+
+  it("saves a routine checkpoint in one statement that locks the coordinator FOR NO KEY UPDATE", async () => {
+    const f = await fixture();
+    const statements = await sentStatements(() => f.write(f.checkpoint(new Map([["event:1", "{}"], ["cursor", "{\"ackedSourceSeq\":1}"]]), false)));
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).toMatch(/^with locked_owner as .* for no key update .* lease_expires_at > clock_timestamp\(\) .* insert into "native_runner_checkpoints"/);
+    expect(statements[0]).not.toMatch(/ for update /);
+    expect(await parts(f.runId)).toEqual(["cursor", "event:1", "header"]);
+  });
 
   it("saves a routine checkpoint while an owned append of the same run holds its transaction open", async () => {
     const f = await fixture();

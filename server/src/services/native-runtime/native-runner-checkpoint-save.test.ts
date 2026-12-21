@@ -89,7 +89,7 @@ const support = await getEmbeddedPostgresTestSupport();
       statements = await sentStatements(() => f.write(f.checkpoint(new Map([["event:1", "{}"], ["cursor", "{\"ackedSourceSeq\":1}"]]), false)));
     } finally { wakes.unsubscribe(); }
     expect(statements).toHaveLength(1);
-    expect(statements[0]).toMatch(/^with locked_owner as .* for no key update .* lease_expires_at > clock_timestamp\(\) .* insert into "native_runner_checkpoints"/);
+    expect(statements[0]).toMatch(/^with locked_owner as .* for update .* lease_expires_at > clock_timestamp\(\) .* insert into "native_runner_checkpoints"/);
     expect(wakes.events).toEqual([]);
     expect(await parts(f.runId)).toEqual(["cursor", "event:1", "header"]);
   });

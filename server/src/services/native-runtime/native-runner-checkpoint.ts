@@ -464,7 +464,7 @@ export async function assertNativeRunnerCheckpointOwner(tx: CheckpointTransactio
   await validateNativeRunnerCheckpointOwner(tx, owner, locked, newWork);
 }
 
-// A routine save changes neither the boot nor the generation, so it locks the coordinator
+// Fork: a routine save changes neither the boot nor the generation, so it locks the coordinator
 // FOR NO KEY UPDATE. That still waits for a takeover or renewal and keeps saves in order, but
 // not for an owned event append of the same run, which only pins the row FOR KEY SHARE.
 const ROUTINE_CHECKPOINT_SAVE_SQL = `
