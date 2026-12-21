@@ -144,7 +144,13 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
         return { session, metadata, execution, previousRun, golden, envKeys: Object.keys(managed.config.env) };
       } finally { await managed?.cleanup(); }
     }
-    return { turn, sessionId, changeModel: () => db.update(agents).set({ adapterConfig: { ...config, model: "paperclip/changed" } }).where(eq(agents.id, agentId)) };
+    const addSkill = async () => {
+      const skills = companySkillService(db);
+      const skill = await skills.createLocalSkill(companyId, { name: "Checking", markdown: "# Checking\nFirst.\n" });
+      await db.update(agents).set({ adapterConfig: { ...config, paperclipSkillSync: { desiredSkills: [skill.key] } } }).where(eq(agents.id, agentId));
+      return () => skills.updateFile(companyId, skill.id, "SKILL.md", "# Checking\nSecond.\n");
+    };
+    return { turn, sessionId, addSkill, changeModel: () => db.update(agents).set({ adapterConfig: { ...config, model: "paperclip/changed" } }).where(eq(agents.id, agentId)) };
   }
 
   it.each([false, true])("keeps the prior session and saves its rollback fingerprint (warm: %s)", async warm => {
@@ -168,6 +174,16 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
     const next = await f.turn("current");
     expect(next.session.taskResumeSessionId).toBe(f.sessionId);
     expect(next.metadata.fingerprint).toBe(original.metadata.fingerprint);
+  });
+
+  it("can replay a skill version change on a session saved by the expanded writer", async () => {
+    const f = await fixture();
+    const bump = await f.addSkill();
+    await f.turn("expanded");
+    await bump();
+    const next = await f.turn("current");
+    expect(next.session.taskResumeSessionId, next.session.sessionResetReason ?? "kept").toBe(f.sessionId);
+    expect(next.session.skillVersionsReplayed).toHaveLength(1);
   });
 
   it.each([{ value: "1" }, { omitLegacy: true }])("keeps nonblank and legacy entries binding: %j", async change => {
