@@ -2476,6 +2476,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         run: heartbeatRuns,
         nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
         failureDetail: nativeRunFinalizations.failureDetail,
+        controllerHostHash: nativeRunFinalizations.controllerHostHash,
       })
       .from(heartbeatRuns)
       .innerJoin(
@@ -2496,11 +2497,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     const claimableNativeRunIds = new Set<string>();
     const remoteRetryRunIds: string[] = [];
-    const routeLocalRetry = async (run: HeartbeatRun) => {
-      if (await providerNeedsRestartOwner(run)) remoteRetryRunIds.push(run.id);
+    const routeLocalRetry = async (run: HeartbeatRun, controllerHostHash: string | null) => {
+      if (await providerNeedsRestartOwner(run, controllerHostHash)) remoteRetryRunIds.push(run.id);
       else claimableNativeRunIds.add(run.id);
     };
-    for (const { run, nextAttemptAt, failureDetail } of retryableNativeProcesses) {
+    for (const { run, nextAttemptAt, failureDetail, controllerHostHash } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
       // Runs routed to restart-only while waiting on a live warm predecessor belong
       // exclusively to restart recovery, even when they have no PID/PGID.
@@ -2515,7 +2516,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         continue;
       }
       if (!run.processPid && !run.processGroupId) {
-        await routeLocalRetry(run);
+        await routeLocalRetry(run, controllerHostHash);
         continue;
       }
       if (!await nativeProcessIsLocal(run)) {
@@ -2582,7 +2583,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if (cleared) await recordNativeLocalProcessStopInTransaction(tx as unknown as Db, run);
         return cleared;
       });
-      if (cleared) await routeLocalRetry(run);
+      if (cleared) await routeLocalRetry(run, controllerHostHash);
     }
 
     await beforeDispatch?.();

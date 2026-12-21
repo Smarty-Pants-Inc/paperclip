@@ -881,18 +881,29 @@ export function nativeProviderProcessIdentities(
   return identities;
 }
 
+/** The PID space that recorded a run's local process. A legacy row with no
+ * processHostHash is judged in its controller's recorded host; with neither
+ * recorded the space is unverifiable. */
+function runRecordedProcessHostHash(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "processHostHash">,
+  controllerHostHash: string | null | undefined,
+): string | null {
+  return run.processHostHash ?? controllerHostHash ?? null;
+}
+
 /** A local Runner stop is not proof its provider stopped. Only a live or
  * ambiguous child needs the restart owner's verdict; a dead or recycled PID
  * stays on the ordinary retry path with all its admission checks. */
 export async function providerNeedsRestartOwner(run: Pick<typeof heartbeatRuns.$inferSelect,
-  "errorCode" | "runnerProfileJson" | "processHostHash">): Promise<boolean> {
+  "errorCode" | "runnerProfileJson" | "processHostHash">,
+  controllerHostHash?: string | null): Promise<boolean> {
   if (run.errorCode !== "native_runner_process_exited") return false;
   const profile = run.runnerProfileJson;
   const checkpoint = profile?.sessionCheckpoint;
   if (profile?.nativeWorkspaceSync != null || profile?.remoteWorkspace != null || !checkpoint || typeof checkpoint !== "object") return false;
   const identities = nativeProviderProcessIdentities(checkpoint as Record<string, unknown>, []);
   if (!identities.length) return false;
-  if (!sameProcessSpace(run.processHostHash)) return true;
+  if (!sameProcessSpace(runRecordedProcessHostHash(run, controllerHostHash))) return true;
   const observed = await evaluateNativeProviderProcesses({ identities });
   return observed.livePids.length > 0 || observed.ambiguousLivePids.length > 0;
 }
@@ -2130,7 +2141,7 @@ export async function claimNativeRestartRecoveries(input: {
       // A checkpointed provider PID recorded in another process space is
       // unverifiable here, never proven alive or dead by a local probe.
       const providerSpaceUnknown = !remoteProcess && checkpointProviderIdentities.length > 0
-        && !sameProcessSpace(row.run.processHostHash);
+        && !sameProcessSpace(runRecordedProcessHostHash(row.run, row.coordinator.controllerHostHash));
       const providerProcesses = await evaluateNativeProviderProcesses({
         identities: (remoteProcess || providerSpaceUnknown ? [] : providerProcessIdentities).filter(
           (identity) => identity.pid !== row.run.processPid,
