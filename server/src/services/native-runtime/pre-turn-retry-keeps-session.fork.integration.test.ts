@@ -53,9 +53,9 @@ async function refuseRetirement(t: Task, runId: string) {
 
 // The earlier controller still owns the journal when ingress to the follow-up fails.
 // Use the real checkpoint codec, authentication deadline and the previous turn's actual Pi snapshot.
-async function neverAttached(t: Task) {
+async function neverAttached(t: Task, activeRunId?: string) {
   const { first, companyId, agentId, issueId, db } = t;
-  const id = randomUUID();
+  const id = activeRunId ?? randomUUID();
   const previous = parseNativeExecutionInput(first.runnerProfileJson!.nativeExecutionInput);
   const execution = { ...previous, binding: { ...previous.binding, runId: id,
     executionWorkspaceId: previous.binding.executionWorkspaceId === first.id ? id : previous.binding.executionWorkspaceId } };
@@ -82,6 +82,9 @@ async function neverAttached(t: Task) {
     const code = nativeSessionFailureSourceCode(failure);
     expect(code).toBe("runner_ingress_startup_failed");
     expect(saved?.predecessor?.runId).toBe(first.id);
+    // A live startup writes its own failure receipt. The historical case below
+    // predates that receipt and depends on the staged attachment instead.
+    if (activeRunId) throw failure;
     // Restore a terminal failed run at the recovery boundary, not a second provider turn.
     await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
       status: "failed", driverKind: first.driverKind, runnerInstanceId: first.runnerInstanceId, nativeSessionId: first.nativeSessionId,
@@ -107,6 +110,19 @@ async function neverAttached(t: Task) {
     socket.close();
     await core.stop();
   }
+}
+
+async function remoteWriter(t: Task, runId: string) {
+  const workspaceId = randomUUID();
+  const location = { environmentId: randomUUID(), leaseId: randomUUID(), providerLeaseId: randomUUID(), remoteCwd: t.root };
+  await t.db.insert(executionWorkspaces).values({ id: workspaceId, companyId: t.companyId, sourceIssueId: t.issueId,
+    mode: "isolated", strategyType: "remote", name: "Previous sandbox", providerType: "remote", providerRef: t.root,
+    metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: null,
+      source: { kind: "empty" }, location, writerRunId: runId, dirty: true } } });
+  const remoteWorkspace = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId: location.leaseId,
+    providerLeaseId: location.providerLeaseId, remoteCwd: t.root, epoch: 1, state: "prepared", snapshotId: null };
+  await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ remoteWorkspace })}::jsonb` })
+    .where(eq(heartbeatRuns.id, runId));
 }
 
 async function next(t: Task, failedId: string, carrier: string) {
@@ -151,6 +167,37 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(continued!.status, continued!.error ?? "continued").toBe("succeeded");
     expect(continued!.nativeSessionId).toBe(t.first.nativeSessionId);
   }, 60_000);
+  realProcessIt.each(["startup receipt", "staged journal", "changed workspace"])("system recovery after ingress timed out: %s", async proof => {
+    const t = await open(proof === "startup receipt" ? "chat" : undefined, proof !== "startup receipt");
+    let id: string;
+    if (proof !== "staged journal") {
+      t.edits.beforeResume = async execution => {
+        delete t.edits.beforeResume;
+        if (proof === "startup receipt") await remoteWriter(t, execution.binding.runId);
+        await neverAttached(t, execution.binding.runId);
+      };
+      const [, failed] = await t.wake();
+      id = failed!.id;
+      const [owner] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id));
+      expect(owner).toMatchObject({ failureDetail: { originalFailureCode: "runner_ingress_startup_failed", beforeFirstTurn: true } });
+    } else id = await neverAttached(t);
+    const [, , resumed] = await next(t, id, "system");
+    expect(resumed?.contextSnapshot?.wakeReason).toBe("issue_recovery_action_restored");
+    expect(resumed?.contextSnapshot?.forceFreshSession).not.toBe(true);
+    if (proof === "changed workspace") {
+      const saved = parseNativeExecutionInput(t.first.runnerProfileJson!.nativeExecutionInput);
+      const selected = parseNativeExecutionInput(resumed!.runnerProfileJson!.nativeExecutionInput);
+      expect(selected.binding.executionWorkspaceId).not.toBe(saved.binding.executionWorkspaceId);
+      expect(resumed?.errorCode).toBe("native_checkpoint_resume_refused");
+      expect(await t.opens()).toEqual(["thread/start:-"]);
+      return;
+    }
+    expect(resumed?.status, resumed?.error ?? "reconciled turn").toBe("succeeded");
+    expect(resumed?.nativeSessionId).toBe(t.first.nativeSessionId);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+    expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
+  }, 60_000);
+
   realProcessIt.each(["missing", "replaced"])("Reset between a recovery decision and delivery: %s writer", async change => {
     const t = await open(undefined, true);
     const id = await neverAttached(t);
@@ -275,16 +322,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     }
     t.edits.beforeResume = async execution => {
       delete t.edits.beforeResume;
-      const runId = execution.binding.runId, workspaceId = randomUUID();
-      const location = { environmentId: randomUUID(), leaseId: randomUUID(), providerLeaseId: randomUUID(), remoteCwd: t.root };
-      await t.db.insert(executionWorkspaces).values({ id: workspaceId, companyId: t.companyId, sourceIssueId: t.issueId,
-        mode: "isolated", strategyType: "remote", name: "Previous sandbox", providerType: "remote", providerRef: t.root,
-        metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: null,
-          source: { kind: "empty" }, location, writerRunId: runId, dirty: true } } });
-      const remoteWorkspace = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId: location.leaseId,
-        providerLeaseId: location.providerLeaseId, remoteCwd: t.root, epoch: 1, state: "prepared", snapshotId: null };
-      await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ remoteWorkspace })}::jsonb` })
-        .where(eq(heartbeatRuns.id, runId));
+      await remoteWriter(t, execution.binding.runId);
       const archive = join(t.root, "empty", "archive");
       const moved = spawnSync("sh", ["-c", REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT, "paperclip-runner-authority-archive",
         join(t.root, "empty", "runner-state.json"), archive, join(archive, "runner-state.json")]);
