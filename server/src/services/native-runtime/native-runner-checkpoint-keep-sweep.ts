@@ -263,9 +263,18 @@ async function assertDeletable(db: Db | Tx, candidate: Candidate, input: {
           and coalesce(s.runner_profile_json, '{}'::jsonb) ? 'nativeHarnessFilesystemIndependence') as "independence",
       exists (select 1 from agent_task_sessions t
         where t.company_id = ${candidate.companyId}::uuid and t.last_run_id = ${candidate.runId}::uuid) as "lastRunPointer",
+      -- A run that took over this run's process reads this run's rows only while it is live or not yet settled
+      -- (executor reattachment, controller recovery, successor admission). It is also held while it is one of the
+      -- session's newest two, as a margin. An inheritor settled behind two newer complete runs protects nothing.
       exists (select 1 from heartbeat_runs s
+        left join native_run_finalizations sf on sf.run_id = s.id and sf.company_id = s.company_id
         where s.company_id = ${candidate.companyId}::uuid and s.native_session_id = ${candidate.sessionId}::uuid
-          and s.runner_profile_json->>'inheritedProcessIdentityRunId' = ${candidate.runId}::text) as "inheritedIdentity",
+          and s.runner_profile_json->>'inheritedProcessIdentityRunId' = ${candidate.runId}::text
+          and (s.status not in (${list(SETTLED_RUN_STATUSES)}) or s.finished_at is null
+            or sf.run_id is null or sf.phase not in (${list(SETTLED_FINALIZATION_PHASES)})
+            or sf.lease_owner is not null or sf.recovery_state is not null
+            or (select count(*) from ${sessionCompleteRuns(candidate)} and (r.created_at, r.id) > (s.created_at, s.id))
+              < ${NATIVE_CHECKPOINT_KEEP_NEWEST_COMPLETE_RUNS})) as "inheritedIdentity",
       exists (select 1 from environment_leases l
         where l.company_id = ${candidate.companyId}::uuid and l.heartbeat_run_id = ${candidate.runId}::uuid
           and (l.status in (${list(HELD_LEASE_STATUSES)})

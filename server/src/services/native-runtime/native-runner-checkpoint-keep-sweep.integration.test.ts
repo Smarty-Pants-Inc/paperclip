@@ -85,7 +85,7 @@ type StoredRow = { part: string; material: string };
 
   /** A run of the session with a real Runner checkpoint (made-up content), stored by the migration writer. */
   const addRun = async (task: Task, sessionId: string, createdAt: Date, options: {
-    status?: string; phase?: string; neverOpened?: boolean; storeCheckpoint?: boolean;
+    status?: string; phase?: string; neverOpened?: boolean; storeCheckpoint?: boolean; inheritsFrom?: string;
   } = {}): Promise<Run> => {
     const runId = randomUUID(), runnerInstanceId = randomUUID();
     const status = options.status ?? (options.neverOpened ? "failed" : "succeeded");
@@ -98,7 +98,7 @@ type StoredRow = { part: string; material: string };
         identity: { companyId: task.companyId, agentId: task.agentId, issueId: task.issueId, runId, sessionId },
         backendKind: "native", driverKind: "made-up", sessionId: "made-up-provider-session",
         providerSessionId: "made-up-provider-session", cursor: null,
-      } },
+      }, ...(options.inheritsFrom ? { inheritedProcessIdentityRunId: options.inheritsFrom } : {}) },
     });
     await db.insert(nativeRunFinalizations).values({
       runId, companyId: task.companyId, issueId: task.issueId, attempt: 0, controllerGeneration: 1,
@@ -451,6 +451,35 @@ type StoredRow = { part: string; material: string };
     expect(await snapshot([beforeSource, source, ...neverOpened])).toEqual(before);
     expect(await rows(oldest.runId)).toEqual([]);
     expect(await loadNativeRunnerCheckpoint(db, source)).not.toBeNull();
+  });
+
+  /** A warm chain: each run after the first took over the previous run's process. */
+  const warmChain = async (length: number, options: (index: number) => { status?: string; phase?: string } = () => ({})) => {
+    const owner = await newTask();
+    const sessionId = randomUUID();
+    const start = Date.now() - 10 * HOUR;
+    const runs: Run[] = [];
+    for (let index = 0; index < length; index += 1) {
+      runs.push(await addRun(owner, sessionId, new Date(start + index * HOUR), { ...options(index), inheritsFrom: runs.at(-1)?.runId }));
+    }
+    return runs;
+  };
+
+  it("sweeps a settled warm chain past the newest two, and keeps a run whose inheritor is one of them or is not settled", async () => {
+    const chain = await warmChain(5);
+    const unsettled = await warmChain(4, index => index === 1 ? { status: "failed", phase: "retryable_failure" } : {});
+    const before = await snapshot([...chain, ...unsettled]);
+    const { storage } = localStore();
+
+    const result = await sweep("on", storage);
+
+    expect(await rows(chain[0]!.runId)).toEqual([]);
+    expect(await rows(chain[1]!.runId)).toEqual([]);
+    for (const run of chain.slice(2)) expect(await rows(run.runId)).toEqual(before[run.runId]);
+    for (const run of unsettled) expect(await rows(run.runId)).toEqual(before[run.runId]);
+    // chain[2] is held by chain[3], one of the newest two; unsettled[0] by unsettled[1], whose finalization is open.
+    expect(result.kept).toMatchObject({ inherited_process_identity: 2 });
+    expect(result.deletedRuns).toBe(2);
   });
 
   it("keeps every run of a session with a live run, and a task session's last run", async () => {

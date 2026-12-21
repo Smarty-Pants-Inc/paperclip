@@ -171,7 +171,8 @@ retirement header does not count) and any run that:
 - shares its session with a live run;
 - is the run the resume selector would resume from, or the newest complete run before it;
 - is the newest committed run of its session, or a task session's last run;
-- has a later run that inherits its process identity, or holds a live or reusable environment lease;
+- has a later run that inherits its process identity while that run is live, not yet settled, or one of the
+  session's newest two, or holds a live or reusable environment lease;
 - belongs to a session with a filesystem-independence receipt.
 
 A retired run is left to checkpoint expiration.
