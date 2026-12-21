@@ -1,4 +1,4 @@
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, hash as hashOneShot, timingSafeEqual } from "node:crypto";
 
 /**
  * The secret values the product registered for the runs of a company (heartbeat_runs.context_snapshot's
@@ -135,6 +135,75 @@ export function parseRegisteredExport(fileText: string, keyHex: string, expect: 
     forms: lengths(c.forms), prefixes: lengths(c.prefixes), suffixes: lengths(c.suffixes), anyGrams: new Set(c.any_grams as string[]) };
 }
 
+type KeyedHasher = {
+  /** HMAC-SHA256 of a UTF-8 string under the form key. */
+  hmac: (s: string) => string;
+  /** HMAC-SHA256 of an 8-character string, memoized for repeated windows across passages. */
+  hmac8: (s: string) => string;
+};
+
+const HASH8_CACHE_LIMIT = 65536;
+const SCRATCH_BYTES = 4096;
+const keyedHashers = new WeakMap<Buffer, KeyedHasher>();
+
+/**
+ * A reusable HMAC-SHA256 keyed state: the ipad/opad blocks are built once and every digest uses two
+ * one-shot SHA-256 calls (inner over ipad || message, outer over opad || inner digest) with reused buffers,
+ * instead of building a keyed Hmac object for every window.
+ */
+function makeKeyedHasher(formKey: Buffer): KeyedHasher {
+  const key = formKey.length > 64 ? createHash("sha256").update(formKey).digest() : formKey;
+  const ipad = Buffer.alloc(64, 0x36);
+  const opad = Buffer.alloc(64, 0x5c);
+  for (let i = 0; i < key.length; i++) { ipad[i]! ^= key[i]!; opad[i]! ^= key[i]!; }
+  const innerScratch = Buffer.alloc(64 + SCRATCH_BYTES);
+  ipad.copy(innerScratch, 0);
+  const innerView8 = innerScratch.subarray(0, 64 + MIN);
+  const outerScratch = Buffer.alloc(64 + 32);
+  opad.copy(outerScratch, 0);
+  const outerView = outerScratch.subarray(0, 64 + 32);
+  const hmac = (s: string): string => {
+    let input: Buffer | undefined;
+    // ASCII is common and maps one code unit to one byte: write it straight into the inner block.
+    if (s.length <= SCRATCH_BYTES) {
+      let ascii = true;
+      for (let i = 0; i < s.length; i++) {
+        const code = s.charCodeAt(i);
+        if (code > 0x7f) { ascii = false; break; }
+        innerScratch[64 + i] = code;
+      }
+      if (ascii) input = s.length === MIN ? innerView8 : innerScratch.subarray(0, 64 + s.length);
+    }
+    if (input === undefined) {
+      const bytes = Buffer.from(s, "utf8");
+      if (bytes.length <= SCRATCH_BYTES) {
+        bytes.copy(innerScratch, 64);
+        input = innerScratch.subarray(0, 64 + bytes.length);
+      } else {
+        input = Buffer.concat([ipad, bytes]);
+      }
+    }
+    const inner = hashOneShot("sha256", input, "binary") as string;
+    outerScratch.write(inner, 64, 32, "binary");
+    return hashOneShot("sha256", outerView, "hex") as string;
+  };
+  const cache8 = new Map<string, string>();
+  const hmac8 = (s: string): string => {
+    const cached = cache8.get(s);
+    if (cached !== undefined) return cached;
+    const value = hmac(s);
+    if (cache8.size < HASH8_CACHE_LIMIT) cache8.set(s, value);
+    return value;
+  };
+  return { hmac, hmac8 };
+}
+
+function keyedHasher(formKey: Buffer): KeyedHasher {
+  let hasher = keyedHashers.get(formKey);
+  if (!hasher) { hasher = makeKeyedHasher(formKey); keyedHashers.set(formKey, hasher); }
+  return hasher;
+}
+
 /**
  * Why a passage may not be stored, by name only (never the text or a digest), or null. Company-wide: a value
  * registered for ANY run of the company. Every string field is checked: a whole form anywhere, a form cut at the end,
@@ -145,19 +214,40 @@ export function registeredValueRefusal(reg: RegisteredExport, passage: { company
   if (passage.company_id !== reg.companyId) return "registered_forms_company_mismatch";
   if (!reg.runs.has(passage.run_id)) return "registered_forms_missing_run";
   if (!reg.forms.size) return null;
-  const h = (s: string) => digest(reg.formKey, s);
+  const { hmac: h, hmac8 } = keyedHasher(reg.formKey);
   for (const field of fields) {
+    if (field.length < MIN) continue;
     for (let i = 0; i + MIN <= field.length; i++) {
-      const lens = reg.startGrams.get(h(field.slice(i, i + MIN)));
-      if (lens) for (const n of lens) if (i + n <= field.length && reg.forms.get(n)?.has(h(field.slice(i, i + n)))) return "registered_secret_value";
+      const gram = hmac8(field.slice(i, i + MIN));
+      const lens = reg.startGrams.get(gram);
+      if (lens) for (const n of lens) if (i + n <= field.length && reg.forms.get(n)?.has(n === MIN ? gram : h(field.slice(i, i + n)))) return "registered_secret_value";
     }
-    for (const [n, set] of reg.prefixes) if (n <= field.length && set.has(h(field.slice(field.length - n)))) return "registered_secret_value_edge";
+    // A prefix of a form (cut at the end of the field) must start with that form's registered first 8 characters.
+    for (const [n, set] of reg.prefixes) {
+      if (n > field.length) continue;
+      const start = field.length - n;
+      const firstGram = hmac8(field.slice(start, start + MIN));
+      const lens = reg.startGrams.get(firstGram);
+      if (!lens || !lens.some(length => length > n)) continue;
+      if (set.has(n === MIN ? firstGram : h(field.slice(start)))) return "registered_secret_value_edge";
+    }
     const starts = [0];
     if (field.startsWith("[seq ") && field.includes("\n")) starts.push(field.indexOf("\n") + 1);
+    const endGrams = reg.suffixes.get(MIN);
     for (const s of starts) {
-      for (const [n, set] of reg.suffixes) if (s + n <= field.length && set.has(h(field.slice(s, s + n)))) return "registered_secret_value_edge";
+      if (field.length - s < MIN) continue;
+      // A suffix of a form (cut at the start of the field or body) must end with a registered form suffix of 8 characters.
+      for (const [n, set] of reg.suffixes) {
+        if (s + n > field.length) continue;
+        if (n === MIN) {
+          if (set.has(hmac8(field.slice(s, s + MIN)))) return "registered_secret_value_edge";
+          continue;
+        }
+        if (endGrams && !endGrams.has(hmac8(field.slice(s + n - MIN, s + n)))) continue;
+        if (set.has(h(field.slice(s, s + n)))) return "registered_secret_value_edge";
+      }
       const part = field.slice(s);
-      if (part.length >= MIN && reg.anyGrams.has(h(part.slice(0, MIN))) && reg.anyGrams.has(h(part.slice(-MIN)))) return "registered_secret_value_inside";
+      if (part.length >= MIN && reg.anyGrams.has(hmac8(part.slice(0, MIN))) && reg.anyGrams.has(hmac8(part.slice(-MIN)))) return "registered_secret_value_inside";
     }
   }
   return null;
