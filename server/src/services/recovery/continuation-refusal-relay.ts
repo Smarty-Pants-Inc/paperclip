@@ -168,7 +168,8 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   // mean this parent already received the episode, not that the board is next.
   const [recipient] = current.parentId ? await tx.select()
     .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, current.parentId))).for("update", { noWait: true }) : [];
-  if (recipient?.assigneeAgentId && recipient.status !== "done" && recipient.status !== "cancelled") {
+  const parentOwns = recipient?.assigneeAgentId && recipient.status !== "done" && recipient.status !== "cancelled";
+  if (parentOwns) {
     if (attempt === CONTINUATION_CAP || (attempt === 2 && !capped)) {
       // At two only the parent hears. It can become a dependent or gain new readers later.
       const recipients = await lockStopDependents(tx, current, attempt === CONTINUATION_CAP ? undefined : recipient.id);
@@ -176,13 +177,14 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
       await relayDependentStops(tx, current, recipients, key);
       if (!recipients.some(task => task.id === recipient.id)) await relayDependentStops(tx, current, [recipient], key, "child");
     }
-    if (completedBands) {
-      const { recheckAssignedCap } = await import("./blocker-stall-wakeups.js");
-      await recheckAssignedCap(tx, { companyId, issueId: id, parentId: recipient.id, noticeEpisode });
-    }
-    return;
   }
-  if (attempt !== CONTINUATION_CAP) return;
+  // The parent can disappear during the hourly backoff. A waiter is still
+  // owed its notice at seven, independently of who now owns the handoff.
+  if (completedBands && (parentOwns || attempt !== CONTINUATION_CAP)) {
+    const { recheckAssignedCap } = await import("./blocker-stall-wakeups.js");
+    await recheckAssignedCap(tx, { companyId, issueId: id, parentId: current.parentId, noticeEpisode });
+  }
+  if (parentOwns || attempt !== CONTINUATION_CAP) return;
   const fingerprint = `issue-continuation-refusal:${id}:${episode}:${band}`;
   // Neither another open hold nor a person's resolution of this band is ours to replace.
   const [handled] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
