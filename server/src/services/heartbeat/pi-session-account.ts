@@ -1,4 +1,4 @@
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, lt, sql } from "drizzle-orm";
 import { companySecrets, heartbeatRuns, type Db, type agents } from "@paperclipai/db";
 import { aiConnectionMetadataSchema, issueAssigneePersonPickSchema } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
@@ -65,6 +65,7 @@ export type PiAccountDecision =
 export async function piSessionAccount(db: Db, input: Scope & {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "createdAt">;
   sessionId: string;
+  pointerRunId: string;
   storedIdentity: unknown;
   selection: Account;
   destinationIdentity: string;
@@ -87,9 +88,10 @@ export async function piSessionAccount(db: Db, input: Scope & {
   const account = parseObject(writer?.account);
   // Preserve the exact-account rules, including old sessions without a
   // selection record. A newer pointer cannot attest a different account.
-  if (!writer || account.connectionId === selection.connectionId || !account.connectionId) {
-    return account.sessionIdentity != null && account.sessionIdentity !== input.storedIdentity
-      ? fresh : { kind: "same", sourceRunId: source.id };
+  if (!writer) return fresh;
+  if (!account.connectionId || account.connectionId === selection.connectionId) {
+    if (source.id !== input.pointerRunId && (!account.sessionIdentity || account.sessionIdentity !== input.storedIdentity)) return fresh;
+    return { kind: "same", sourceRunId: source.id };
   }
 
   const act = issueAssigneePersonPickSchema.safeParse(selection.personPick).data;
@@ -99,8 +101,9 @@ export async function piSessionAccount(db: Db, input: Scope & {
       previous.connectionId !== account.connectionId || previous.grantId !== account.grantId ||
       previous.grantId === selection.grantId || source.supersededByFreshContinuation) return fresh;
   if (previous.source === "person_pick" && (priorAct?.act !== "pick" || priorAct.userId !== responsibleUserId)) return fresh;
-  if (selection.source === "person_pick" ? act.act !== "pick"
-    : selection.source !== "agent_default" || act.act !== "reset" || previous.source !== "person_pick") return fresh;
+  const picked = selection.source === "person_pick" && act.act === "pick";
+  const reset = selection.source === "agent_default" && act.act === "reset" && previous.source === "person_pick";
+  if (!picked && !reset) return fresh;
 
   const scope = { agent, issueId, environmentId: input.environmentId, responsibleUserId };
   const [from, to] = await Promise.all([
@@ -112,7 +115,7 @@ export async function piSessionAccount(db: Db, input: Scope & {
   // Coming back to an account used earlier in this very conversation must
   // not carry through a rotation that occurred during the visit.
   const [changed] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    session, ne(heartbeatRuns.id, run.id),
+    session, lt(heartbeatRuns.createdAt, source.createdAt),
     sql`${heartbeatRuns.contextSnapshot}#>>'{aiConnection,connectionId}' = ${to.attribution.connectionId}`,
     sql`${heartbeatRuns.contextSnapshot}#>>'{aiConnection,sessionIdentity}' is distinct from ${to.identity}`,
   )).limit(1);

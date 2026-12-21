@@ -159,7 +159,8 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     selection.grantId === managedAiRuntime.attribution.grantId
     ? await piSessionAccount(db, {
       agent, run, issueId: issueRef.id, environmentId: selectedEnvironmentId, responsibleUserId,
-      sessionId: taskSessionId, storedIdentity: taskSession.sessionParamsJson?.paperclipAiCredentialIdentity,
+      sessionId: taskSessionId, pointerRunId: taskSession.lastRunId,
+      storedIdentity: taskSession.sessionParamsJson?.paperclipAiCredentialIdentity,
       selection, destinationIdentity: managedAiRuntime.sessionIdentity,
     }) : undefined;
   // A portable plug-in task (the Runner in a plugin environment) never continues for another person: decided here, before placement.
@@ -484,7 +485,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   }
   // Upstream (run content deletion): a run whose content was deleted never hands its session on, for any provider.
   // The lookup started early (upstream overlap); it reads false when an earlier reset already applies.
-  if (!resetTaskSession && await runContentDeletedPromise) {
+  if (!resetTaskSession && (await runContentDeletedPromise ||
+      (piAccount?.kind === "carry" && piAccount.sourceRunId !== taskSession?.lastRunId &&
+        await runContentDeleted(db, agent.companyId, piAccount.sourceRunId)))) {
     resetTaskSession = true;
     sessionResetReasons.push(DELETED_RUN_CONTENT_RESET_REASON);
   }
@@ -493,11 +496,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const act = parseObjectValue(selection.personPick).act;
   if (piSession && issueRef && taskSession && taskSession.lastRunId !== run.id && !explicitResume &&
       context.requireSameSession !== true && !resetForWake && !workspaceSelectionChanged &&
-      !runsAsPortableTask(agent.adapterType, selectedEnvironmentForConfig?.driver) &&
+      !portableTask &&
       isNativeSessionId(taskSessionId) && (act === "pick" || act === "reset")) {
     const state = await piSessionCarryState(db, { companyId: agent.companyId, agentId: agent.id,
       issueId: issueRef.id, sessionParamsJson: taskSession.sessionParamsJson, sourceRunId: piAccount?.sourceRunId, currentRunId: run.id });
-    if (!piCheckpointAllowsCarry(state, { connectionId: readNonEmptyString(selection.connectionId),
+    if ((piAccount?.kind === "carry" && taskSession.sessionParamsJson?.sessionId !== taskSessionId) ||
+      !piCheckpointAllowsCarry(state, { connectionId: readNonEmptyString(selection.connectionId),
       model: readNonEmptyString(selection.model) })) {
       resetTaskSession = true;
       sessionResetReasons.unshift(PI_NEW_SESSION_REASON);

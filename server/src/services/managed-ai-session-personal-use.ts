@@ -533,7 +533,8 @@ export async function managedAiTaskSessionCompatible(db: Db, input: {
   if (input.piAccount?.kind === "fresh") return { compatible: false, sharedGrantMigration: false };
   if (input.piAccount?.kind === "carry") {
     const compatible = runtime.sharedIdentity === true && !!input.responsibleUserId && !input.explicitResume &&
-      input.portableTask === false && input.readsCounted && await writerMayResume(db, input);
+      input.portableTask === false && input.readsCounted && !!input.agentId && !!input.nativeSessionId &&
+      isUuidLike(input.nativeSessionId) && await writerMayResume(db, input);
     return { compatible, sharedGrantMigration: false };
   }
   if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)) {
