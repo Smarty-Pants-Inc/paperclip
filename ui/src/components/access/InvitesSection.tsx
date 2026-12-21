@@ -25,12 +25,12 @@ const inviteRoleOptions = [
     value: "operator",
     label: "Operator",
     description: "Can edit organization work and invite people.",
-    gets: "Full editing and audit access. Cannot approve join requests or manage member permissions.",
+    gets: "Full editing and audit access, and can create agents. Cannot approve join requests or manage member permissions.",
   },
   {
     value: "admin",
     label: "Admin",
-    description: "Recommended for operators who need to invite people, create agents, and approve joins.",
+    description: "Recommended for operators who need to approve join requests.",
     gets: "Can create agents, invite users, assign tasks, and approve join requests.",
   },
   {
