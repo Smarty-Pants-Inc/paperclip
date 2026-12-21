@@ -153,6 +153,10 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
   // per conversation. The literal predicates let a generic plan prove
   // chat_actions_wake_notice_created_idx.
   function noticeCandidateSource(cursor: InboundWakeNoticeCursor | null, scope?: InboundWakeNoticeScope) {
+    // Fork: a scope naming one task keeps the direct chat_actions read, which the
+    // literal issue predicate drives through chat_actions_company_issue_kind_idx;
+    // materializing every company candidate first would only add work there.
+    if (scope?.issueId) return chatActions;
     const companyFilter = scope ? sql`and ${chatActions.companyId} = ${scope.companyId}` : sql``;
     const cursorFilter = cursor
       ? sql`and (${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
@@ -177,7 +181,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
   function noticeCandidateQuery(
     cursor: InboundWakeNoticeCursor | null,
     scope?: InboundWakeNoticeScope,
-    source: SQL = noticeCandidateSource(cursor, scope),
+    source: SQL | typeof chatActions = noticeCandidateSource(cursor, scope),
   ) {
     const owner = alias(agentWakeupRequests, "chat_notice_owner");
     const removedCommentState = db
