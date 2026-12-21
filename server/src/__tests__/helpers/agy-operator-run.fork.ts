@@ -3,10 +3,11 @@
 // The Runner launches an operator's agy only as the OS user whose account home the operator assigned: it compares
 // the assignment with the account database (os.userInfo). A test cannot give itself another account or a private
 // account database here, so the harness runs only on a disposable hosted CI machine, and there it uses that
-// machine's own account and home. It writes only the account's agy settings under ~/.gemini (and refuses if
-// ~/.gemini already exists) and its own temporary directory, and it removes both when it closes. Anywhere else it
-// refuses. The worker (agy-operator-run.fork.test-worker.ts) runs the real server stack and one wake of the agent;
-// the caller reads the run back through the board's HTTP routes.
+// machine's own account and home. Under that home it writes only ~/.gemini (the two credits-off settings; the
+// stand-in adds its launch log) and refuses if ~/.gemini already exists. Everything else, the server stack's HOME
+// included, is in its own temporary directory. It removes both when it closes. Anywhere else it refuses. The
+// worker (agy-operator-run.fork.test-worker.ts) runs the real server stack and one wake of the agent; the caller
+// reads the run back through the board's HTTP routes.
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -97,6 +98,13 @@ async function unsealAndRemove(root: string) {
   await rm(root, { recursive: true, force: true });
 }
 
+/** This process's environment without the XDG base directories, which follow the stack's own HOME instead. */
+function stackEnvironment(): NodeJS.ProcessEnv {
+  const environment = { ...process.env };
+  for (const name of ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) delete environment[name];
+  return environment;
+}
+
 /** The Runner's sidecar bundle, built by the Runner's own bundler when this checkout has not built it. */
 function ensureRunnerSidecarBundle() {
   if (existsSync(join(runnerPackage, "dist/cli/acpx-runtime-sidecar.cjs"))) return;
@@ -138,6 +146,10 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
     await writeFile(join(store, "config", "config.json"), '{"userSettings":{"useAiCredits":false}}', { mode: 0o600 });
     const bin = join(root, "bin");
     await mkdir(bin, { mode: 0o700 });
+    // The stack's own HOME, so that git, Node and the server read nothing under the account's home. The Runner
+    // still finds the account home by the OS account, and gives it to agy itself.
+    const stackHome = join(root, "stack-home");
+    await mkdir(stackHome, { mode: 0o700 });
     const agyPath = join(bin, options.executableName ?? "agy");
     await writeFile(agyPath, standInAgy(), { mode: 0o500 });
 
@@ -147,7 +159,7 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
       operatorKey: operatorKey.toString("hex") };
     const started = spawn(process.execPath, ["--import", createRequire(import.meta.url).resolve("tsx"),
       resolve(import.meta.dirname, "agy-operator-run.fork.test-worker.ts")],
-    { cwd: resolve(import.meta.dirname, "../../.."), env: { ...process.env, HOME: home, PAPERCLIP_AGY_OPERATOR_RUN: JSON.stringify(input) },
+    { cwd: resolve(import.meta.dirname, "../../.."), env: { ...stackEnvironment(), HOME: stackHome, PAPERCLIP_AGY_OPERATOR_RUN: JSON.stringify(input) },
       stdio: ["pipe", "pipe", "pipe"] });
     child = started;
     let stdout = "", stderr = "";
