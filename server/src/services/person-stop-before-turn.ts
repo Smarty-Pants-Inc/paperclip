@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
+import { readRunCancellation } from "./run-cancellation.js";
 import { claimedAdapterType } from "./conversation-continuation.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
@@ -223,11 +224,19 @@ export async function settleStartupStop(db: Db, existing: Run, stop: PersonStop,
   const { pressedAt } = stop, runId = existing.id;
   return db.transaction(async tx => {
     const issueId = existing.nativeIssueId ?? existing.issueId ?? asRecord(existing.contextSnapshot)?.issueId;
-    const [task] = typeof issueId === "string" ? await tx.select({ id: issues.id, executionRunId: issues.executionRunId, assigneeAgentId: issues.assigneeAgentId }).from(issues)
+    const [task] = typeof issueId === "string" ? await tx.select({ id: issues.id, executionRunId: issues.executionRunId,
+      assigneeAgentId: issues.assigneeAgentId, conversationAgentId: issues.conversationAgentId }).from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, existing.companyId))).for("no key update") : [];
     const [current] = await tx.select().from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, existing.companyId), eq(heartbeatRuns.id, runId))).for("update");
     if (!current || current.status === "queued") return null;
+    // A queued task Stop already settled its inputs with the cancellation.
+    // The old context still lists them, even after another Send took them.
+    // A second press must not reclaim them or change the original presser.
+    if (task && !task.conversationAgentId && current.runtimeMode === "legacy" && current.status === "cancelled" &&
+        current.errorCode === "cancelled" && !current.startedAt && current.resultJson?.cancelledByActorType === "user" &&
+        readRunCancellation(current.resultJson)?.source === "operator" &&
+        asRecord(current.resultJson.executionRecovery)?.providerWorkStarted === false) return current;
     if (recordRetryStop) await recordRetirementRetryStop(tx, task, current, stop);
     const terminal = ["failed", "cancelled", "timed_out", "interrupted", "succeeded"].includes(current.status);
     // A running native Pi process/session is not delivery of its first input.
