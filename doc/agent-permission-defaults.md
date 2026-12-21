@@ -133,15 +133,17 @@ resolves and chat deliveries) across one shared counter; a `low_trust_review`
 agent may make 20. `PAPERCLIP_CROSS_ISSUE_INFLUENCE_LIMIT` replaces the ordinary
 number and can only lower the low-trust one; an unset, `0` or invalid value
 keeps the defaults. A PATCH that changes fields and also carries a comment
-counts once, as an update with `withComment: true`. Comments, issue updates and
-recovery-action resolves on a task assigned to the acting agent, or on a task
-that nobody holds up to three parent links under the run's source issue, are
-not counted. A task under the source issue that another agent or a person holds
-is theirs and counts. On the acting agent's own work, an update that can move
-the task to someone else counts too: a new assignee, a status change (which can
-hand the task to a reviewer), an execution policy or a review request, and a
-recovery-action resolve that changes the status. All of these may wake someone
-else. Every write to the run's own source issue stays free. Interaction
+counts once, as an update with `withComment: true`. Every write to the run's own
+source issue is free. On other work of the acting agent (a task assigned to it,
+or a task that nobody holds up to three parent links under the run's source
+issue), only plain writes are free: a comment, or a PATCH that sends only a
+title, a description, a priority or a comment. Everything else there counts,
+because it may move the task to someone else and wake them: a status, an
+assignee, an execution policy, a review request, a comment that approves a
+review stage or asks to reopen, resume or interrupt, a recovery-action resolve,
+and any PATCH while a review is under way. The free fields are allowlists in
+`server/src/routes/issues.ts`, so a new field counts until it is added there. A
+task that another agent or a person holds is theirs and counts. Interaction
 resolutions, chat deliveries and any write to a chat count wherever they land.
 The server records each counted attempt with its source issue, target issue,
 run, count, and rollout mode, and fails closed with the cap in the error once

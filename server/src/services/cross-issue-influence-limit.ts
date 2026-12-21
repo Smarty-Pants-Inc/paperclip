@@ -77,9 +77,8 @@ function matchesSourceIssue(sourceIssueId: string, issue: { id: string; identifi
  * agent itself, or a task that nobody holds under the run's source task. Read
  * inside the counter transaction, before the write. A task held by another
  * agent or a person is their work and still counts, wherever it sits: a write
- * there may wake them. So does a write that can move the agent's own task to
- * someone else (the callers decide that and do not ask for the exemption), and
- * a chat: a message there reaches a person, like a chat delivery.
+ * there may wake them. So does a chat: a message there reaches a person, like
+ * a chat delivery. A write that is more than a plain note or edit never asks.
  */
 async function isActingAgentsOwnWork(
   tx: CrossIssueInfluenceTx,
@@ -187,12 +186,10 @@ export async function observeCrossIssueInfluence(
     /** An update that also carries a comment: one act, one slot, recorded on the update. */
     withComment?: boolean;
     /**
-     * Leave writes to the agent's own work uncounted: a task assigned to the
-     * agent, or a task that nobody holds under the run's source task. Issue
-     * comments and updates pass it; card answers and chat deliveries count
-     * wherever they land. An update that can move the task to someone else
-     * (a new assignee, a status, an execution policy or a review request) does
-     * not pass it: that write may reach them, so it counts.
+     * Leave this write uncounted when it lands on the agent's own work: a task
+     * assigned to the agent, or a task that nobody holds under the run's source
+     * task. Callers pass it only for a plain note or a plain edit, which cannot
+     * reach anyone else; every other write counts wherever it lands.
      */
     exemptOwnWork?: boolean;
     now?: Date;
