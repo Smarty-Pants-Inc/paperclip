@@ -226,6 +226,22 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
 }
 
+/** Called at comment creation under the task lock, after comparing the author
+ * with the task's responsible person. Only pending saved messages qualify. */
+export async function recordSavedInputReply(tx: Db, comment: typeof issueComments.$inferSelect) {
+  await tx.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+    '{savedSessionReplyCommentId}', to_jsonb(${comment.id}::text))` }).where(and(
+    eq(issueRecoveryActions.companyId, comment.companyId), eq(issueRecoveryActions.sourceIssueId, comment.issueId),
+    eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
+    sql`${issueRecoveryActions.updatedAt} < ${comment.createdAt.toISOString()}::timestamptz`,
+    sql`${issueRecoveryActions.evidence}->>'continuationInvalidatedReason' = 'saved_session_unverified'`,
+    sql`exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${comment.companyId} and w.run_id is null
+      and w.status = 'deferred_issue_execution' and w.payload->>'issueId' = ${comment.issueId}
+      and w.agent_id = ${issueRecoveryActions.returnOwnerAgentId}
+      and w.payload#>>'{_paperclipWakeContext,savedInputFreshContinuation,sourceRunId}' =
+        ${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}')`));
+}
+
 function isHandedBackSession(evidence: Record<string, unknown>) {
   return evidence.continuationDelivery === "exhausted" && evidence.continuationInvalidatedReason === "saved_session_unverified"
     && object(evidence.freshContinuation).delivery === "saved_input" && freshContinuationKeepsSession(evidence);
@@ -242,9 +258,9 @@ export async function savedCommentHandedBack(tx: Db, companyId: string, issueId:
  * Under the task lock, pin its original writer or keep the message waiting and
  * tell the person why. Never manufacture a receiver-only pin. */
 export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues.$inferSelect,
-  "id" | "companyId" | "status" | "assigneeAgentId" | "conversationUserId" | "executionRunId" | "checkoutRunId">,
+  "id" | "companyId" | "status" | "assigneeAgentId" | "conversationAgentId" | "conversationUserId" | "responsibleUserId" | "executionRunId" | "checkoutRunId">,
   agentId: string, payload: Record<string, unknown> | null, path: "release" | "admission" | "retry", wakeId: string):
-  Promise<"proceed" | "wait" | "fresh"> {
+  Promise<"proceed" | "wait" | "fresh" | NonNullable<Awaited<ReturnType<typeof preTurnRetrySession>>>> {
   const context = object(payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
   if (context.forceFreshSession === true || !context[SAVED_INPUT_CONTINUATION_KEY]) return "proceed";
   const { companyId, id: issueId } = task;
@@ -255,18 +271,22 @@ export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues
     // The later message and its committed, unclaimed receipt are the release
     // signal, not an argument to a post-commit callback. Reread both under
     // the task lock, including when a restart made the sweep the first reader.
-    if (path === "retry" || !isHandedBackSession(decision.evidence) || !task.conversationUserId) return "wait";
+    const owner = task.conversationAgentId ? task.conversationUserId : task.responsibleUserId;
+    const reply = decision.evidence.savedSessionReplyCommentId;
+    if (path === "retry" || !isHandedBackSession(decision.evidence) || !owner ||
+        (!task.conversationAgentId && (typeof reply !== "string" || !isUuidLike(reply)))) return "wait";
     const { currentConversationCommentCondition } = await import("./agent-conversations.js");
     const [sent] = await tx.select({ id: issueComments.id }).from(agentWakeupRequests)
       .innerJoin(issueComments, and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
         sql`${issueComments.id}::text = ${agentWakeupRequests.payload}->>'commentId'`))
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-        eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, task.conversationUserId),
+        eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, owner),
         personOwnWake(), eq(agentWakeupRequests.reason, "issue_commented"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
         sql`${agentWakeupRequests.id} <> ${wakeId} and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,source}' = 'issue.comment'`,
         sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text`,
-        eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, task.conversationUserId),
+        task.conversationAgentId ? undefined : eq(issueComments.id, String(reply)),
+        eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, owner), isNull(issueComments.authorAgentId),
         isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId), isNull(issueComments.conversationSessionGeneration),
         gt(issueComments.createdAt, decision.updatedAt), sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition()))
       .limit(1).for("share");
@@ -278,22 +298,24 @@ export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues
   // resolved wait instead goes through wakeup(), which reads the writer anew.
   if (pinned && path === "release") return "proceed";
   const source = { companyId, agentId, issueId, runId: decision.sourceRunId };
-  if (pinned && samePreTurnWriter(fresh.preTurnWriter, await preTurnRetrySession(tx, source, true))) return "proceed";
-  const writer = pinned ? null : await legacyPreTurnWriter(tx, source);
+  const writer = pinned ? await preTurnRetrySession(tx, source, true) : await legacyPreTurnWriter(tx, source);
+  if (writer && pinned && samePreTurnWriter(fresh.preTurnWriter, writer)) return writer;
   const current = and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, decision.id),
     eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
     sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'not_requested'`,
     sql`${issueRecoveryActions.evidence}->'freshContinuation' = ${JSON.stringify(decision.evidence.freshContinuation)}::jsonb`);
-  if (writer) {
+  if (writer && !pinned) {
     const [bound] = await tx.update(issueRecoveryActions).set({ updatedAt: new Date(),
       evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{freshContinuation,preTurnWriter}', ${JSON.stringify(writer)}::jsonb)`,
     }).where(current).returning({ id: issueRecoveryActions.id });
-    return bound ? "proceed" : "wait";
+    return bound ? writer : "wait";
   }
   if (!["todo", "in_progress", "blocked"].includes(task.status) ||
       (task.executionRunId && task.executionRunId !== decision.sourceRunId) ||
       (task.checkoutRunId && task.checkoutRunId !== decision.sourceRunId)) return "wait";
-  const note = "Your message is saved, but the conversation could not be verified after the update. Send a new message to continue.";
+  const note = task.conversationAgentId
+    ? "Your message is saved, but the conversation could not be verified after the update. Send a new message to continue."
+    : "The person responsible for this task must send a new message to continue.";
   const [stopped] = await tx.update(issueRecoveryActions).set({ updatedAt: new Date(), outcome: "blocked", nextAction: note,
     resolutionNote: note, evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"exhausted","continuationInvalidatedReason":"saved_session_unverified"}'::jsonb`,
   }).where(current).returning({ id: issueRecoveryActions.id });
@@ -309,20 +331,6 @@ export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues
       presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
   }
   return "wait";
-}
-
-/** A task Retry can adopt all ordinary comments, even with no comment of
- * its own. Recheck every saved keep under the same task lock before adoption. */
-export async function retryCanAdoptSavedInput(tx: Db, task: Parameters<typeof savedInputSessionDecision>[1], agentId: string) {
-  const pending = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
-    .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, task.companyId), eq(agentWakeupRequests.agentId, agentId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`,
-      sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,savedInputFreshContinuation}' is not null`));
-  for (const wake of pending) {
-    if (await savedInputSessionDecision(tx, task, agentId, wake.payload, "retry", wake.id) !== "proceed") return false;
-  }
-  return true;
 }
 
 export async function bindSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; wakeId: string;

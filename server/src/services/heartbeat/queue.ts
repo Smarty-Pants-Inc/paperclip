@@ -24,7 +24,7 @@ import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwns
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
-import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, retryCanAdoptSavedInput, savedCommentHandedBack } from "../fresh-continuation-fallback.js";
+import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, savedCommentHandedBack } from "../fresh-continuation-fallback.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
@@ -5250,12 +5250,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 // Carry provenance, not a second delivery or an exact-run retry.
                 if (origin) enrichedContextSnapshot.originIdentityContextId = origin.identityContextId;
               }
-              if (lockedIssue && !retry.modelCorrection && !await retryCanAdoptSavedInput(tx as unknown as Db, lockedIssue, agentId)) {
-                await tx.update(agentWakeupRequests).set({ status: "failed", error: "saved_session_unverified",
-                  finishedAt: new Date(), updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, pending.id),
-                  eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
-                return { kind: "skipped" as const };
-              }
               modelCorrection = retry.modelCorrection;
               if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
               if (retry.boardMessageOrigin) {
@@ -7245,6 +7239,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
           const authorizedRetryRunId = failedChatRetry ? durableRequest!.failedRunRetry!.failedRunId : opts.failedRunId;
+          const runContext = savedPerson ? { ...enrichedContextSnapshot, savedPersonDecision: savedPerson }
+            : workspaceWait ? { ...enrichedContextSnapshot, ...workspaceWaitContext(workspaceWait) } : enrichedContextSnapshot;
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -7275,8 +7271,34 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             retryOfRunId: authorizedRetryRunId ?? automaticParentRunId,
             authorizedRetryRunId,
             reconciledActionId: reconciledRecoveryActionId,
-            contextSnapshot: savedPerson ? { ...enrichedContextSnapshot, savedPersonDecision: savedPerson }
-              : workspaceWait ? { ...enrichedContextSnapshot, ...workspaceWaitContext(workspaceWait) } : enrichedContextSnapshot,
+            contextSnapshot: runContext,
+            async authorizeAdoption(adopted) {
+              // A Retry can take comments without naming any. Ordinary task
+              // wakes can also take more than the one that triggered them.
+              for (const wake of adopted) {
+                const session = await savedInputSessionDecision(tx as unknown as Db, issue, agentId,
+                  parseObject(wake.payload), opts.taskRetryRequestId ? "retry" : "admission", wake.id);
+                if (session === "proceed") continue;
+                if (session === "fresh" && !runContext.preTurnRetrySession) {
+                  runContext.forceFreshSession = true;
+                  continue;
+                }
+                if (typeof session === "object" && runContext.forceFreshSession !== true &&
+                    (!runContext.preTurnRetrySession || samePreTurnWriter(runContext.preTurnRetrySession, session))) {
+                  runContext.preTurnRetrySession = session;
+                  continue;
+                }
+                if (opts.taskRetryRequestId) {
+                  await tx.update(agentWakeupRequests).set({ status: "failed", error: "saved_session_unverified",
+                    finishedAt: new Date(), updatedAt: new Date() }).where(and(eq(agentWakeupRequests.id, opts.taskRetryRequestId),
+                    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+                } else if (wakeCommentId && !executionWaitRequestId) {
+                  await deferBlockedExecution(continuationHold());
+                }
+                return false;
+              }
+              return true;
+            },
             resolveSessionIdBefore: () => resolveSessionBefore(tx),
             continuationAttempt,
             reconciledSourceRunId,
@@ -7306,7 +7328,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
-          if (enrichedContextSnapshot.preTurnRetrySession != null) {
+          if (runContext.preTurnRetrySession != null) {
             // The receiver ID exists now. No child may inherit this run's writer.
             await tx.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(${heartbeatRuns.contextSnapshot},
               '{preTurnRetrySession,receivingRunId}', to_jsonb(${newRun.id}::text))` })
