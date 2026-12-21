@@ -9317,7 +9317,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           if (providerTurnStarted()) break;
           throwIfRunnerFailedStart();
           extendOnProgress();
-          if (await this.#runnerHasExited())
+          if (await this.#runnerProvenExited())
             throw new Error("runnerd exited before provider turn startup");
           if (this.#waitNow() >= deadline - adoptionReserveMs && adoptionCheckedFor !== deadline) {
             adoptionCheckedFor = deadline;
@@ -9521,7 +9521,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#providerIdentityEventType === expectedEventType)
       )
         return;
-      if (await this.#runnerHasExited())
+      if (await this.#runnerProvenExited())
         throw new Error("runnerd exited before provider startup");
       if (this.#waitNow() >= deadline) break;
       await new Promise((resolveWait) => setTimeout(resolveWait, 10));
@@ -9569,7 +9569,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       command: () => commandId === undefined
         ? this.#core?.store.state.commands.find((candidate) => candidate.type === type)
         : this.#core?.getCommand(commandId),
-      runnerHasExited: () => this.#runnerHasExited(),
+      runnerHasExited: () => this.#runnerProvenExited(),
       failureCode: () => this.#startupComplete ? "provider_transport_failed" : this.#startupFailureCode,
       answeredProgressAt: () => {
         const core = this.#core;
@@ -10623,6 +10623,20 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const adoptedRunner = this.options.adoptExistingRunner;
     if (!adoptedRunner) return true;
     return !(await adoptedRunner.isAlive());
+  }
+
+  /**
+   * Fork: a probe error on an adopted Runner proves neither exit nor life. While its monitor runs, that monitor alone
+   * ends the transport, at the reconnect grace or on a proven exit. A wait goes on until then instead of telling its
+   * caller that a queued request failed when the reconnect may still deliver it.
+   */
+  async #runnerProvenExited(): Promise<boolean> {
+    try {
+      return await this.#runnerHasExited();
+    } catch (error) {
+      if (this.#handle || !this.options.adoptExistingRunner || this.#adoptedRunnerMonitor === null) throw error;
+      return false;
+    }
   }
 
   #watchAdoptedRunner(
