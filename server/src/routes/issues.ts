@@ -25,6 +25,10 @@ import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-acce
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
+import {
+  directParentReportDisabledForIssue,
+  relayChildStop,
+} from "../services/child-stop-relay.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
@@ -4720,41 +4724,6 @@ export function issueRoutes(
         trustBoundary: trust.boundary,
       },
     });
-  }
-
-  async function directParentReportDisabledForIssue(issue: {
-    companyId: string;
-    projectId?: string | null;
-    executionPolicy?: unknown;
-    assigneeAgentId?: string | null;
-    checkoutRunId?: string | null;
-    executionRunId?: string | null;
-  }) {
-    const resolution = issue.assigneeAgentId
-      ? await resolveAgentTrustForIssue(
-          {
-            agentId: issue.assigneeAgentId,
-            runId: issue.checkoutRunId ?? issue.executionRunId,
-          },
-          issue.companyId,
-          issue,
-        )
-      : null;
-    if (resolution) return resolution.kind !== "standard";
-
-    const project = issue.projectId
-      ? await projectsSvc.getById(issue.projectId)
-      : null;
-    return (
-      resolveCoreTrustPreset({
-        companyId: issue.companyId,
-        project: project?.companyId === issue.companyId ? project : null,
-        issue: {
-          companyId: issue.companyId,
-          executionPolicy: issue.executionPolicy,
-        },
-      }).kind !== "standard"
-    );
   }
 
   async function assertLowTrustControlPlaneDenied(
@@ -17857,7 +17826,7 @@ export function issueRoutes(
         (updateFields.status === "blocked" || updateFields.status === "cancelled");
       const shouldRelayStop =
         Boolean(nextParentId) && stopTransition &&
-        (await directParentReportDisabledForIssue({
+        (await directParentReportDisabledForIssue(db, {
           companyId: existing.companyId,
           projectId:
             updateFields.projectId === undefined
@@ -17871,9 +17840,6 @@ export function issueRoutes(
           checkoutRunId: existing.checkoutRunId,
           executionRunId: existing.executionRunId,
         }));
-      const stopRelayResult: {
-        value: Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>;
-      } = { value: null };
       const patchChannelPublications: ActivityPublication[] = [];
       if (rawChannelPatch === null) {
         updateFields.channelId = null;
@@ -18212,10 +18178,7 @@ export function issueRoutes(
             }
 
             if (shouldRelayStop) {
-              stopRelayResult.value = await svc.addStopRelayCommentIfNeeded(
-                updated,
-                tx,
-              );
+              await relayChildStop(tx as unknown as Db, updated);
             }
             // The locked change receipt, not the preflight, proves a stop.
             if (updated.changes?.status && (updated.status === "blocked" || updated.status === "cancelled")) {
@@ -19306,55 +19269,6 @@ export function issueRoutes(
               blockedTransitionAt: issue.blockedTransitionAt,
               source: "issue.blockers_restored",
               mutation: "blocked_dependency_restored",
-            });
-          }
-        }
-
-        const stopRelay = stopRelayResult.value;
-        if (stopRelay) {
-          await logActivity(db, {
-            companyId: issue.companyId,
-            actorType: "system",
-            actorId: "issue_stop_relay",
-            agentId: null,
-            runId: actor.runId,
-            agentApiKeyId: actor.agentApiKeyId,
-            action: "issue.comment_added",
-            entityType: "issue",
-            entityId: stopRelay.parent.id,
-            details: {
-              commentId: stopRelay.comment.id,
-              source: "child_stop_relay",
-              childIssueId: issue.id,
-              childIdentifier: issue.identifier,
-              childStatus: issue.status,
-            },
-          });
-          if (
-            stopRelay.parent.assigneeAgentId &&
-            !isClosedIssueStatus(stopRelay.parent.status)
-          ) {
-            addWakeup(stopRelay.parent.assigneeAgentId, {
-              source: "automation",
-              triggerDetail: "system",
-              reason: "issue_commented",
-              payload: {
-                issueId: stopRelay.parent.id,
-                commentId: stopRelay.comment.id,
-                mutation: "comment",
-              },
-              requestedByActorType: "system",
-              requestedByActorId: "issue_stop_relay",
-              contextSnapshot: {
-                issueId: stopRelay.parent.id,
-                taskId: stopRelay.parent.id,
-                commentId: stopRelay.comment.id,
-                wakeCommentId: stopRelay.comment.id,
-                source: "issue.stop_relay",
-                wakeReason: "issue_commented",
-                childIssueId: issue.id,
-                childStatus: issue.status,
-              },
             });
           }
         }

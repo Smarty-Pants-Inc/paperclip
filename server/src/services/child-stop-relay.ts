@@ -1,0 +1,184 @@
+import { and, eq } from "drizzle-orm";
+import { agents, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
+import { logActivityAfterCommit } from "./activity-log.js";
+import { issueService } from "./issues.js";
+import { enqueueWake } from "./native-runtime/status-decision-committer.js";
+import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
+
+type ChildStopIssue = Pick<
+  typeof issues.$inferSelect,
+  | "id"
+  | "companyId"
+  | "parentId"
+  | "status"
+  | "identifier"
+  | "projectId"
+  | "executionPolicy"
+  | "assigneeAgentId"
+  | "checkoutRunId"
+  | "executionRunId"
+>;
+
+/**
+ * Non-standard (contained/low-trust) assignees do not report directly to their
+ * parent, so a stop must be relayed by the server. Mirrors the issue route's
+ * child->parent reporting predicate.
+ */
+export async function directParentReportDisabledForIssue(
+  db: Db,
+  issue: Pick<
+    ChildStopIssue,
+    | "companyId"
+    | "projectId"
+    | "executionPolicy"
+    | "assigneeAgentId"
+    | "checkoutRunId"
+    | "executionRunId"
+  >,
+): Promise<boolean> {
+  const agent = issue.assigneeAgentId
+    ? await db
+        .select()
+        .from(agents)
+        .where(eq(agents.id, issue.assigneeAgentId))
+        .limit(1)
+        .then((rows) => rows[0] ?? null)
+    : null;
+
+  if (agent?.companyId === issue.companyId) {
+    const runId = issue.checkoutRunId ?? issue.executionRunId;
+    const run = runId
+      ? await db
+          .select({
+            companyId: heartbeatRuns.companyId,
+            agentId: heartbeatRuns.agentId,
+            contextSnapshot: heartbeatRuns.contextSnapshot,
+          })
+          .from(heartbeatRuns)
+          .where(
+            and(
+              eq(heartbeatRuns.id, runId),
+              eq(heartbeatRuns.companyId, issue.companyId),
+            ),
+          )
+          .then((rows) => rows[0] ?? null)
+      : null;
+    const runContext =
+      run?.agentId === agent.id &&
+      run.contextSnapshot &&
+      typeof run.contextSnapshot === "object"
+        ? (run.contextSnapshot as Record<string, unknown>)
+        : null;
+    const runExecutionPolicy =
+      runContext?.executionPolicy &&
+      typeof runContext.executionPolicy === "object"
+        ? (runContext.executionPolicy as Record<string, unknown>)
+        : null;
+    const project = issue.projectId
+      ? await db
+          .select()
+          .from(projects)
+          .where(eq(projects.id, issue.projectId))
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+      : null;
+    return (
+      resolveCoreTrustPreset({
+        companyId: issue.companyId,
+        agent,
+        project: project?.companyId === issue.companyId ? project : null,
+        issue: {
+          companyId: issue.companyId,
+          executionPolicy: issue.executionPolicy,
+        },
+        run: runExecutionPolicy
+          ? { companyId: issue.companyId, executionPolicy: runExecutionPolicy }
+          : null,
+      }).kind !== "standard"
+    );
+  }
+
+  const project = issue.projectId
+    ? await db
+        .select()
+        .from(projects)
+        .where(eq(projects.id, issue.projectId))
+        .limit(1)
+        .then((rows) => rows[0] ?? null)
+    : null;
+  return (
+    resolveCoreTrustPreset({
+      companyId: issue.companyId,
+      project: project?.companyId === issue.companyId ? project : null,
+      issue: {
+        companyId: issue.companyId,
+        executionPolicy: issue.executionPolicy,
+      },
+    }).kind !== "standard"
+  );
+}
+
+/**
+ * The one writer for a child's stop relay to its parent. It runs inside the
+ * transaction that wrote the child's blocked/cancelled status, so the parent
+ * comment, activity and durable parent-assignee wake commit (or roll back) with
+ * that status write. The idempotency key is the relay comment's own key, so a
+ * repeated stop writes nothing. No child text is copied into the parent comment
+ * or wake: the child may be a low-trust worker.
+ */
+export async function relayChildStop(tx: Db, child: ChildStopIssue) {
+  if (
+    !child.parentId ||
+    (child.status !== "blocked" && child.status !== "cancelled")
+  ) {
+    return null;
+  }
+  if (!(await directParentReportDisabledForIssue(tx, child))) return null;
+
+  const relay = await issueService(tx).addStopRelayCommentIfNeeded(child, tx);
+  if (!relay) return null;
+  const { parent, comment, relayKey } = relay;
+  await logActivityAfterCommit(tx, {
+    companyId: child.companyId,
+    actorType: "system",
+    actorId: "issue_stop_relay",
+    action: "issue.comment_added",
+    entityType: "issue",
+    entityId: parent.id,
+    issueId: parent.id,
+    details: {
+      commentId: comment.id,
+      source: "child_stop_relay",
+      childIssueId: child.id,
+      childIdentifier: child.identifier,
+      childStatus: child.status,
+    },
+  });
+  if (
+    parent.assigneeAgentId &&
+    parent.status !== "done" &&
+    parent.status !== "cancelled"
+  ) {
+    await enqueueWake({
+      tx,
+      companyId: child.companyId,
+      issueId: parent.id,
+      agentId: parent.assigneeAgentId,
+      reason: "issue_commented",
+      idempotencyKey: relayKey,
+      requestedByActorId: "issue_stop_relay",
+      payload: {
+        commentId: comment.id,
+        mutation: "comment",
+      },
+      contextSnapshot: {
+        commentId: comment.id,
+        wakeCommentId: comment.id,
+        source: "issue.stop_relay",
+        childIssueId: child.id,
+        childStatus: child.status,
+      },
+    });
+  }
+  return relay;
+}
