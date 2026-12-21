@@ -504,6 +504,7 @@ function recoveryPin(recipe: InitialRecipe, repository: NonNullable<RemoteWorksp
   return recipe.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath);
 }
 
+// Fork: a fresh workspace's independent repositories are prepared up to four at a time.
 const REMOTE_REPOSITORY_PREPARE_CONCURRENCY = 4;
 
 /**
