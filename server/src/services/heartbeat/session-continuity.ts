@@ -45,10 +45,33 @@ export interface FreshSessionContinuity {
   reason: string;
   previousProviderSessionId: string | null;
   previousNativeSessionId: string | null;
+  /** The native check that refused the kept checkpoint before this fresh session started. */
+  checkpointRejectedCheck?: string;
   /** Filled by either writer under the shared confirmed-start marker lock. */
   noticeId?: string;
   /** Durable best-effort notice loss; naming itself still committed on the run. */
   noticeDropped?: { at: string; reason: "issue_lock_unavailable" };
+}
+
+/** Record the native layer's refusal on the run's session-reuse metadata; never changes selection. */
+export function recordNativeCheckpointRejection(configFreshness: Record<string, unknown> | undefined, check: string): void {
+  if (!configFreshness) return;
+  const session = parseObject(configFreshness.session);
+  const resetReasons = Array.isArray(session.resetReasons)
+    ? session.resetReasons.filter((reason): reason is string => typeof reason === "string")
+    : [];
+  for (const reason of ["checkpoint_rejected", check]) {
+    if (!resetReasons.includes(reason)) resetReasons.push(reason);
+  }
+  configFreshness.session = {
+    ...session,
+    reset: true,
+    taskSessionReused: false,
+    resetReasons,
+    checkpointRejected: true,
+    checkpointRejectedReason: "checkpoint_rejected",
+    checkpointRejectedCheck: check,
+  };
 }
 
 /** Runs after admission, outside the run lock; never changes session selection. */
@@ -72,11 +95,14 @@ export async function describeFreshSessionSelection(db: Db, input: {
   // existing fingerprint reasons on their original path. Without a task pointer,
   // the receipt can only contain explicit workspace or wake reasons.
   const reasons: unknown = admission.resetReasons;
+  const checkpointRejected = !input.persistedInput && admission.reset === true
+    && admission.checkpointRejected === true && admission.checkpointRejectedReason === "checkpoint_rejected"
+    && typeof admission.checkpointRejectedCheck === "string" ? admission.checkpointRejectedCheck : null;
   const reportedResetReason = !input.persistedInput && admission.reset === true && Array.isArray(reasons)
     ? reasons.find((reason): reason is string => typeof reason === "string" && (
         reason === WORKSPACE_SELECTION_RESET_REASON || reason === DELETED_RUN_CONTENT_RESET_REASON ||
         admission.taskSessionAvailable === false
-      ))
+      )) ?? (checkpointRejected !== null ? "checkpoint_rejected" : undefined)
     : undefined;
   const recorded = [admission, parseObject(parseObject(result.configFreshness).session)];
   // A credential reset names its own reason. A record without one (an older run) stays unnamed.
@@ -180,7 +206,10 @@ export async function describeFreshSessionSelection(db: Db, input: {
   } else if (!input.previousNativeRunFound) reason = "resume_source_unavailable";
   else reason = "checkpoint_rejected";
 
-  return { freshWithPriorConversation: true, reason: reportedResetReason ?? credentialResetReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
+  const finalReason = reportedResetReason ?? credentialResetReason ?? reason;
+  return { freshWithPriorConversation: true, reason: finalReason,
+    ...(finalReason === "checkpoint_rejected" && checkpointRejected !== null ? { checkpointRejectedCheck: checkpointRejected } : {}),
+    previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 
