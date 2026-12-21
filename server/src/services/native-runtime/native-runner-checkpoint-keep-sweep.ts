@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
@@ -37,7 +37,11 @@ export {
 
 export const NATIVE_CHECKPOINT_KEEP_NEWEST_COMPLETE_RUNS = 2;
 export const NATIVE_CHECKPOINT_ARCHIVE_SCHEMA = "paperclip.native-runner-checkpoint-archive.v1";
-/** Versioned key prefix under the company prefix: `<companyId>/<prefix>/<nativeSessionId>/<runId>.json`. */
+/**
+ * Versioned key prefix under the company prefix: `<companyId>/<prefix>/<nativeSessionId>/<runId>/<attemptId>.json`.
+ * Each export attempt has its own key, so a failed upload, which the storage service cleans up, can never remove a
+ * copy that another attempt (for example another server during a deploy) wrote and verified.
+ */
 export const NATIVE_CHECKPOINT_ARCHIVE_PREFIX = "native-runner-checkpoint-archive/v1";
 
 const SETTLED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out"] as const;
@@ -54,11 +58,13 @@ const DEFAULT_MAX_RUN_BYTES = 128 * 1024 * 1024;
 const STORAGE_TIMEOUT_MS = 120_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function nativeCheckpointArchiveObjectKey(binding: { companyId: string; nativeSessionId: string; runId: string }) {
-  for (const id of [binding.companyId, binding.nativeSessionId, binding.runId]) {
+export function nativeCheckpointArchiveObjectKey(binding: {
+  companyId: string; nativeSessionId: string; runId: string; attemptId: string;
+}) {
+  for (const id of [binding.companyId, binding.nativeSessionId, binding.runId, binding.attemptId]) {
     if (!UUID.test(id)) throw new Error("native_checkpoint_archive_key_invalid");
   }
-  return `${binding.companyId}/${NATIVE_CHECKPOINT_ARCHIVE_PREFIX}/${binding.nativeSessionId}/${binding.runId}.json`;
+  return `${binding.companyId}/${NATIVE_CHECKPOINT_ARCHIVE_PREFIX}/${binding.nativeSessionId}/${binding.runId}/${binding.attemptId}.json`;
 }
 
 export type NativeCheckpointArchivePart = { part: string; bytes: number; sha256: string };
@@ -109,6 +115,10 @@ export type NativeCheckpointKeepSweepResult = {
   /** Runs left in place because their export was not written or not verified, by reason. */
   notDeleted: Record<string, number>;
   nextCursor: string | null;
+  /** The page reached the end of the backlog: no candidate after it, and every candidate on it was looked at. */
+  walked: boolean;
+  /** The page stopped at its time budget or signal before it looked at every candidate. */
+  truncated: boolean;
   /** The existing settled-checkpoint compaction, run after the deletes in `on`; its bytes are its own. */
   compaction: NativeRunnerCheckpointCompactionResult | null;
 };
@@ -129,6 +139,17 @@ function count(target: Record<string, number>, key: string) {
 
 function sha256(value: string | Buffer) {
   return createHash("sha256").update(value).digest("hex");
+}
+
+/** A short code that names a failure without its message, which may carry query text or storage details. */
+function safeCode(error: unknown): string {
+  if (error instanceof KeptRun) return error.reason;
+  if (error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string") {
+    const code = (error as { code: string }).code;
+    if (/^[a-z0-9_:.-]{1,80}$/i.test(code)) return code;
+  }
+  if (error instanceof Error && /^[a-z0-9_:-]{1,80}$/i.test(error.message)) return error.message;
+  return error instanceof Error && /^[A-Za-z]{1,60}$/.test(error.name) ? error.name : "unknown";
 }
 
 const list = (values: readonly string[]) => sql.join(values.map(value => sql`${value}`), sql`, `);
@@ -364,6 +385,59 @@ async function verifyExport(input: {
   }
 }
 
+export type NativeCheckpointArchiveRestoreResult = { runId: string; parts: number; bytes: number };
+
+/**
+ * Puts one exported run's rows back exactly as they were stored, from its archive object. It refuses an archive
+ * whose manifest does not match the parts it carries, a run that no longer exists, and a run that has rows now, and
+ * it reads the restored rows back and compares them with the manifest before it commits. Set the sweep to `off`
+ * first; otherwise the next server start may export and delete the restored run again.
+ */
+export async function restoreNativeRunnerCheckpointArchive(db: Db, storage: StorageService, input: {
+  companyId: string; objectKey: string; signal?: AbortSignal;
+}): Promise<NativeCheckpointArchiveRestoreResult> {
+  if (!UUID.test(input.companyId) || !input.objectKey.startsWith(`${input.companyId}/${NATIVE_CHECKPOINT_ARCHIVE_PREFIX}/`)) {
+    throw new Error("native_checkpoint_archive_key_invalid");
+  }
+  const signal = storageSignal(input.signal ?? new AbortController().signal);
+  const head = await storage.headObject(input.companyId, input.objectKey, { signal });
+  if (!head.exists) throw new Error("native_checkpoint_archive_missing");
+  const body = await readObject(storage, input.companyId, input.objectKey, head.contentLength ?? 2 * DEFAULT_MAX_RUN_BYTES, signal);
+  let archive: NativeCheckpointArchive;
+  try { archive = JSON.parse(body.toString("utf8")) as NativeCheckpointArchive; }
+  catch { throw new Error("native_checkpoint_archive_invalid"); }
+  const carried = Array.isArray(archive.parts) && archive.parts.every(part => typeof part?.part === "string"
+    && typeof part.material === "string" && typeof part.updatedAt === "string") ? archive.parts : null;
+  if (archive.schema !== NATIVE_CHECKPOINT_ARCHIVE_SCHEMA || archive.companyId !== input.companyId || !carried
+    || ![archive.agentId, archive.issueId, archive.runId, archive.nativeSessionId].every(id => typeof id === "string" && UUID.test(id))
+    || !sameManifest(manifestOf(carried), archive.manifest)) {
+    throw new Error("native_checkpoint_archive_invalid");
+  }
+  const run: Candidate = { runId: archive.runId, companyId: archive.companyId, agentId: archive.agentId,
+    issueId: archive.issueId, sessionId: archive.nativeSessionId };
+  await db.transaction(async (tx: Tx) => {
+    const [owner] = await tx.execute<{ id: string }>(sql`
+      select id from heartbeat_runs
+      where id = ${run.runId}::uuid and company_id = ${run.companyId}::uuid and agent_id = ${run.agentId}::uuid
+        and native_issue_id = ${run.issueId}::uuid and native_session_id = ${run.sessionId}::uuid
+      for share`);
+    if (!owner) throw new Error("native_checkpoint_archive_run_missing");
+    const [present] = await tx.execute<{ rows: number }>(sql`
+      select count(*)::int as rows from native_runner_checkpoints where run_id = ${run.runId}::uuid`);
+    if ((present?.rows ?? 0) > 0) throw new Error("native_checkpoint_archive_restore_conflict");
+    for (const part of carried) {
+      await tx.execute(sql`
+        insert into native_runner_checkpoints (company_id, issue_id, run_id, part, material, updated_at)
+        values (${run.companyId}::uuid, ${run.issueId}::uuid, ${run.runId}::uuid, ${part.part}, ${part.material}::jsonb,
+          ${part.updatedAt}::timestamptz)`);
+    }
+    const restored = [...await tx.execute<{ part: string; material: string }>(sql`
+      select part, material::text as material from native_runner_checkpoints where run_id = ${run.runId}::uuid order by part`)];
+    if (!sameManifest(manifestOf(restored), archive.manifest)) throw new Error("native_checkpoint_archive_restore_mismatch");
+  });
+  return { runId: run.runId, parts: carried.length, bytes: archive.manifest.totalBytes };
+}
+
 function archiveBody(candidate: Candidate, rows: readonly StoredRow[], exportedAt: Date): Buffer {
   const archive: NativeCheckpointArchive = {
     schema: NATIVE_CHECKPOINT_ARCHIVE_SCHEMA,
@@ -395,10 +469,11 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
   } catch (error) {
     if (error instanceof KeptRun) { count(result.kept, error.reason); return; }
     count(result.notDeleted, "assessment_failed");
-    logger.warn({ err: error, runId: candidate.runId }, "native checkpoint keep sweep could not assess a run; it is kept");
+    logger.warn({ code: safeCode(error), runId: candidate.runId }, "native checkpoint keep sweep could not assess a run; it is kept");
     return;
   }
   const storedBytes = sizes.reduce((sum, row) => sum + row.storedBytes, 0);
+  if (storedBytes > options.maxRunBytes) { count(result.notDeleted, "export_too_large"); return; }
   if (options.mode === "dry") {
     result.eligibleRuns += 1;
     result.eligibleRows += sizes.length;
@@ -406,7 +481,6 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
     return;
   }
   if (!options.storage) { count(result.notDeleted, "export_store_unavailable"); return; }
-  if (storedBytes > options.maxRunBytes) { count(result.notDeleted, "export_too_large"); return; }
   let rows: StoredRow[];
   try { rows = await readStoredRows(db, candidate, false); }
   catch (error) {
@@ -414,7 +488,8 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
     count(result.notDeleted, "assessment_failed");
     return;
   }
-  const objectKey = nativeCheckpointArchiveObjectKey({ companyId: candidate.companyId, nativeSessionId: candidate.sessionId, runId: candidate.runId });
+  const objectKey = nativeCheckpointArchiveObjectKey({ companyId: candidate.companyId, nativeSessionId: candidate.sessionId,
+    runId: candidate.runId, attemptId: randomUUID() });
   const body = archiveBody(candidate, rows, options.now);
   if (body.length > options.maxRunBytes) { count(result.notDeleted, "export_too_large"); return; }
 
@@ -431,7 +506,7 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
     put = { byteSize: written.byteSize, sha256: written.sha256 };
   } catch (error) {
     count(result.notDeleted, "export_put_failed");
-    logger.warn({ err: error, runId: candidate.runId }, "native checkpoint keep sweep could not export a run; it is kept");
+    logger.warn({ code: safeCode(error), runId: candidate.runId }, "native checkpoint keep sweep could not export a run; it is kept");
     return;
   }
   result.exportedRuns += 1;
@@ -458,7 +533,7 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
     const reason = error instanceof Error && /^(export_[a-z_]+|delete_count_mismatch)$/.test(error.message)
       ? error.message : "export_verification_failed";
     count(result.notDeleted, reason);
-    logger.warn({ err: error, runId: candidate.runId }, "native checkpoint keep sweep did not verify a run's export; it is kept");
+    logger.warn({ code: safeCode(error), runId: candidate.runId }, "native checkpoint keep sweep did not verify a run's export; it is kept");
   }
 }
 
@@ -473,7 +548,7 @@ export async function sweepNativeRunnerCheckpointsKeepNewest(
   const result: NativeCheckpointKeepSweepResult = {
     mode: options.mode, inspectedRuns: 0, eligibleRuns: 0, eligibleRows: 0, eligibleBytes: 0,
     exportedRuns: 0, exportedBytes: 0, deletedRuns: 0, deletedRows: 0, deletedBytes: 0,
-    kept: {}, notDeleted: {}, nextCursor: null, compaction: null,
+    kept: {}, notDeleted: {}, nextCursor: null, walked: false, truncated: false, compaction: null,
   };
   if (options.mode !== "dry" && options.mode !== "on") return result;
   const mode = options.mode;
@@ -485,11 +560,15 @@ export async function sweepNativeRunnerCheckpointsKeepNewest(
   const candidates = options.compactionOnly ? [] : await selectCandidates(db, options.afterRunId, maxRuns + 1);
   const page = candidates.slice(0, maxRuns);
   result.nextCursor = candidates.length > maxRuns ? page.at(-1)?.runId ?? null : null;
+  result.walked = candidates.length <= maxRuns;
   let lastProcessed: string | null = options.afterRunId ?? null;
   const resumeCache = new Map<string, Promise<ResumeProtection>>();
   for (const candidate of page) {
     if (signal.aborted) {
+      // Not walked: the next page starts after the last run looked at, or from the start if none was.
       result.nextCursor = lastProcessed;
+      result.walked = false;
+      result.truncated = true;
       break;
     }
     result.inspectedRuns += 1;
@@ -507,7 +586,7 @@ export async function sweepNativeRunnerCheckpointsKeepNewest(
   return result;
 }
 
-export type NativeCheckpointKeepSweepWalkTotals = Omit<NativeCheckpointKeepSweepResult, "nextCursor" | "compaction"> & {
+export type NativeCheckpointKeepSweepWalkTotals = Omit<NativeCheckpointKeepSweepResult, "nextCursor" | "walked" | "truncated" | "compaction"> & {
   pages: number;
   failedPages: number;
   /** False when the walk stopped after failed pages, before the end of the backlog. */
@@ -555,6 +634,7 @@ export function registerNativeCheckpointKeepSweepWork(
   let compactionCursor: string | undefined;
   let sweepWalked = false;
   let failedPasses = 0;
+  let stalledPages = 0;
   const totals = emptyWalkTotals(options.mode);
   const finish = (complete: boolean) => {
     totals.complete = complete;
@@ -573,9 +653,11 @@ export function registerNativeCheckpointKeepSweepWork(
           compactionAfterRunId: compactionCursor, compactionOnly: sweepWalked, signal,
         });
         cursor = result.nextCursor ?? undefined;
-        sweepWalked ||= cursor === undefined;
+        sweepWalked ||= result.walked;
         compactionCursor = result.compaction?.nextCursor ?? undefined;
-        pending = cursor !== undefined || compactionCursor !== undefined;
+        // A page that ran out of time before it looked at one run made no progress; three in a row end the walk.
+        stalledPages = result.truncated && result.inspectedRuns === 0 ? stalledPages + 1 : 0;
+        pending = (!sweepWalked || compactionCursor !== undefined) && stalledPages < 3;
         addPage(totals, result);
         logger.info({
           ...result,
@@ -584,11 +666,11 @@ export function registerNativeCheckpointKeepSweepWork(
             failedRuns: result.compaction.failedRuns, beforeBytes: result.compaction.beforeBytes, afterBytes: result.compaction.afterBytes,
           },
         }, options.mode === "dry" ? "native checkpoint keep sweep, dry run: nothing changed" : "native checkpoint keep sweep");
-        if (!pending) finish(true);
+        if (!pending) finish(stalledPages < 3 && sweepWalked);
       } catch (err) {
         totals.failedPages += 1;
         pending = ++failedPasses < 3;
-        logger.warn({ err, failedPasses }, "native checkpoint keep sweep pass failed");
+        logger.warn({ code: safeCode(err), failedPasses }, "native checkpoint keep sweep pass failed");
         if (!pending) finish(false);
       }
     },

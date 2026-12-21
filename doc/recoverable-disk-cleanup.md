@@ -178,7 +178,8 @@ A retired run is left to checkpoint expiration.
 
 Before deleting a run, the sweep writes all of its rows, as stored and still
 encrypted, to the durable object store as one object:
-`<companyId>/native-runner-checkpoint-archive/v1/<nativeSessionId>/<runId>.json`.
+`<companyId>/native-runner-checkpoint-archive/v1/<nativeSessionId>/<runId>/<attemptId>.json`. Each
+export attempt has its own key, so a failed upload's clean-up never removes a copy another attempt verified.
 The object holds a manifest with the part names and the byte size and SHA-256 of
 each part. The sweep then locks the run's finalization row and checkpoint rows with
 `FOR UPDATE SKIP LOCKED` and re-checks every keep condition. It reads the object
@@ -188,9 +189,17 @@ transaction. A run that is locked, kept, or not verified is not deleted, and the
 reason is counted. With `on`, the settled-checkpoint compaction then runs over what
 remains, and its before and after bytes are logged separately.
 
-The sweep runs once after each server start, in pages of 25 runs with a
+The sweep runs once after each server start, in pages of 100 runs with a
 one-minute budget per page, until it has walked the backlog. Each page logs the runs
-it inspected, exported and deleted, and its byte counts and reasons.
+it inspected, exported and deleted, and its byte counts and reasons. When the walk
+ends, one line, `native checkpoint keep sweep finished`, logs the totals of every page.
+If three pages in a row run out of time before they look at a run, the walk stops
+and that line says `complete: false`.
+
+`restoreNativeRunnerCheckpointArchive` puts one exported run's rows back exactly as
+they were stored. It checks the archive's manifest first, refuses a run that has rows
+now, and compares the restored rows with the manifest before it commits. Set the sweep
+to `off` before a restore, or the next start may export and delete the run again.
 
 | Environment variable | Default | Effect |
 | --- | --- | --- |

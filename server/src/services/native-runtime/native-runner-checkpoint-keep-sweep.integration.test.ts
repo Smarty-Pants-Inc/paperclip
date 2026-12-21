@@ -22,6 +22,7 @@ import {
   NATIVE_CHECKPOINT_ARCHIVE_SCHEMA,
   readNativeCheckpointKeepSweepMode,
   registerNativeCheckpointKeepSweepWork,
+  restoreNativeRunnerCheckpointArchive,
   sweepNativeRunnerCheckpointsKeepNewest,
   type NativeCheckpointArchive,
   type NativeCheckpointKeepSweepMode,
@@ -146,12 +147,16 @@ type StoredRow = { part: string; material: string };
     const root = tempDir("checkpoint-keep-store-");
     return { root, storage: createStorageService(createLocalDiskStorageProvider(root)) };
   };
-  /** Every object the sweep wrote for a session, by run id. */
-  const archives = (root: string, run: Pick<Run, "companyId" | "sessionId">): Record<string, NativeCheckpointArchive> => {
-    const dir = join(root, run.companyId, ...NATIVE_CHECKPOINT_ARCHIVE_PREFIX.split("/"), run.sessionId);
+  type Exported = { objectKey: string; archive: NativeCheckpointArchive };
+  /** Every object the sweep wrote for a session, by run id: `<session>/<runId>/<attemptId>.json`. */
+  const archives = (root: string, run: Pick<Run, "companyId" | "sessionId">): Record<string, Exported[]> => {
+    const prefix = [run.companyId, ...NATIVE_CHECKPOINT_ARCHIVE_PREFIX.split("/"), run.sessionId];
+    const dir = join(root, ...prefix);
     if (!existsSync(dir)) return {};
-    return Object.fromEntries(readdirSync(dir).map(name => [name.replace(/\.json$/, ""),
-      JSON.parse(readFileSync(join(dir, name), "utf8")) as NativeCheckpointArchive]));
+    return Object.fromEntries(readdirSync(dir).map(runId => [runId, readdirSync(join(dir, runId)).map(name => ({
+      objectKey: [...prefix, runId, name].join("/"),
+      archive: JSON.parse(readFileSync(join(dir, runId, name), "utf8")) as NativeCheckpointArchive,
+    }))]));
   };
   const sweep = (mode: NativeCheckpointKeepSweepMode, storage: StorageService | null) =>
     sweepNativeRunnerCheckpointsKeepNewest(db, { mode, storage, maxRuns: 200 });
@@ -185,7 +190,8 @@ type StoredRow = { part: string; material: string };
     expect(Object.keys(exported).sort()).toEqual([runs[0]!.runId, runs[1]!.runId].sort());
     const cipher = createLocalEncryptedCipher("read");
     for (const run of runs.slice(0, 2)) {
-      const archive = exported[run.runId]!;
+      expect(exported[run.runId]).toHaveLength(1);
+      const archive = exported[run.runId]![0]!.archive;
       const deleted = before[run.runId]!;
       expect(archive).toMatchObject({ schema: NATIVE_CHECKPOINT_ARCHIVE_SCHEMA, companyId: run.companyId, agentId: run.agentId,
         issueId: run.issueId, runId: run.runId, nativeSessionId: run.sessionId });
@@ -445,6 +451,79 @@ type StoredRow = { part: string; material: string };
     } finally { info.mockRestore(); }
     for (const run of oldest) expect(await rows(run.runId)).toEqual([]);
     expect(await snapshot(runs.slice(4))).toEqual(Object.fromEntries(runs.slice(4).map(run => [run.runId, before[run.runId]!])));
-    expect(Object.keys(archives(root, runs[0]!)).sort()).toEqual(oldest.map(run => run.runId).sort());
+    const exported = archives(root, runs[0]!);
+    expect(Object.keys(exported).sort()).toEqual(oldest.map(run => run.runId).sort());
+    for (const run of oldest) expect(exported[run.runId]).toHaveLength(1);
+  });
+
+  it("does not call a page walked when it stops before it looks at a run, and counts a run too large to copy, also in dry", async () => {
+    const runs = await fourSettledRuns();
+    const before = await snapshot(runs);
+    const stopped = new AbortController();
+    stopped.abort();
+    const cut = await sweepNativeRunnerCheckpointsKeepNewest(db, { mode: "dry", maxRuns: 200, signal: stopped.signal });
+    expect(cut).toMatchObject({ inspectedRuns: 0, walked: false, truncated: true, nextCursor: null, eligibleRuns: 0 });
+    const whole = await sweepNativeRunnerCheckpointsKeepNewest(db, { mode: "dry", maxRuns: 200 });
+    expect(whole).toMatchObject({ inspectedRuns: 2, walked: true, truncated: false, eligibleRuns: 2 });
+    const tooLarge = await sweepNativeRunnerCheckpointsKeepNewest(db, { mode: "dry", maxRuns: 200, maxRunBytes: 1 });
+    expect(tooLarge).toMatchObject({ eligibleRuns: 0, notDeleted: { export_too_large: 2 } });
+    expect(await snapshot(runs)).toEqual(before);
+  });
+
+  it("restores a deleted run from its export, byte for byte, and the restore path decodes it", async () => {
+    const runs = await fourSettledRuns();
+    const before = await snapshot(runs);
+    const [oldest, second] = [runs[0]!, runs[1]!];
+    const original = await loadNativeRunnerCheckpoint(db, oldest);
+    const { root, storage } = localStore();
+    expect(await sweep("on", storage)).toMatchObject({ deletedRuns: 2 });
+    const exported = archives(root, oldest);
+
+    const restored = await restoreNativeRunnerCheckpointArchive(db, storage, {
+      companyId: oldest.companyId, objectKey: exported[oldest.runId]![0]!.objectKey });
+    expect(restored).toMatchObject({ runId: oldest.runId, parts: before[oldest.runId]!.length });
+    expect(await rows(oldest.runId)).toEqual(before[oldest.runId]);
+    const checkpoint = await restoreNativeRunnerCheckpoint(db, oldest, tempDir(), oldest.sessionId);
+    expect([...checkpoint!.records].sort()).toEqual([...original!.records].sort());
+    await expect(restoreNativeRunnerCheckpointArchive(db, storage, {
+      companyId: oldest.companyId, objectKey: exported[oldest.runId]![0]!.objectKey })).rejects.toThrow("native_checkpoint_archive_restore_conflict");
+
+    // A copy whose carried parts no longer match its manifest is refused, and nothing is written.
+    const changedKey = exported[second.runId]![0]!.objectKey;
+    const changed = JSON.parse(readFileSync(join(root, changedKey), "utf8")) as NativeCheckpointArchive;
+    changed.parts[0]!.material = JSON.stringify({ changed: true });
+    writeFileSync(join(root, changedKey), JSON.stringify(changed));
+    await expect(restoreNativeRunnerCheckpointArchive(db, storage, { companyId: second.companyId, objectKey: changedKey }))
+      .rejects.toThrow("native_checkpoint_archive_invalid");
+    expect(await rows(second.runId)).toEqual([]);
+  });
+
+  it("a failed upload by an overlapping sweep cannot remove the copy another sweep verified", async () => {
+    const runs = await fourSettledRuns();
+    const before = await snapshot(runs);
+    const { root, storage } = localStore();
+    // A second server's sweep reads the same run, and its upload to the same store fails only after the first
+    // sweep has exported, verified and deleted. The storage service then cleans up the failed upload's key.
+    let release!: () => void, waiting = false;
+    const firstDone = new Promise<void>(done => { release = done; });
+    const provider = createLocalDiskStorageProvider(root);
+    const late = createStorageService({ ...provider, async putObject() {
+      waiting = true;
+      await firstDone;
+      throw new Error("upload_cut");
+    } });
+    const overlapping = sweepNativeRunnerCheckpointsKeepNewest(db, { mode: "on", storage: late, maxRuns: 200 });
+    await vi.waitFor(() => expect(waiting).toBe(true), { timeout: 10_000, interval: 10 });
+    expect(await sweep("on", storage)).toMatchObject({ deletedRuns: 2 });
+    release();
+    expect((await overlapping).notDeleted).toMatchObject({ export_put_failed: 1 });
+
+    const exported = archives(root, runs[0]!);
+    for (const run of runs.slice(0, 2)) {
+      expect(await rows(run.runId)).toEqual([]);
+      expect(exported[run.runId]).toHaveLength(1);
+      expect(exported[run.runId]![0]!.archive.parts.map(part => ({ part: part.part, material: part.material })))
+        .toEqual(before[run.runId]);
+    }
   });
 });
