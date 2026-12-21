@@ -5553,14 +5553,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           // A board update sends its original request after commit. Recovery
           // may already have delivered it, even if that run has since ended.
-          if (reviewStageId && source === "assignment" && !savedReviewId) {
+          // A saved board request must honour that same stage-attempt repair
+          // key on Resume, whichever of the repair and the late request came first.
+          if (reviewStageId && source === "assignment") {
             const attempt = readNonEmptyString(parseObject(payload?.executionStage).stageAttemptId);
-            if (attempt && await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+            const priorRepair = attempt ? await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.agentId, agentId),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
               eq(agentWakeupRequests.idempotencyKey, executionReviewRepairKey(issue.id, reviewStageId, attempt)),
               ne(agentWakeupRequests.status, "skipped"),
-            )).limit(1).then(rows => rows.length > 0)) return { kind: "skipped" as const };
+              savedReviewId ? ne(agentWakeupRequests.id, savedReviewId) : undefined,
+            )).limit(1).then(rows => rows[0] ?? null) : null;
+            if (priorRepair) {
+              if (savedReviewId) {
+                const now = new Date();
+                await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now,
+                  updatedAt: now, error: "The pending review already has a start for this stage attempt." }).where(and(
+                  eq(agentWakeupRequests.companyId, agent.companyId), eq(agentWakeupRequests.id, savedReviewId),
+                  eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+              }
+              return { kind: "skipped" as const };
+            }
           }
           const workspaceWait = issueStateGuard?.workspaceWait;
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
