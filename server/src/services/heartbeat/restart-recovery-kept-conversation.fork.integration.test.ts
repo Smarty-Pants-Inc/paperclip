@@ -1,14 +1,16 @@
 // Fork: recovery chooses a conversation independently of the execution workspace.
 // PostgreSQL, queue, Runner, session publication and PRP are real; only the model is local.
 import { randomUUID } from "node:crypto";
-import express from "express";
+import { hashPassword } from "better-auth/crypto";
 import request from "supertest";
-import { actorMiddleware } from "../../middleware/auth.js";
-import { errorHandler } from "../../middleware/error-handler.js";
-import { issueRoutes } from "../../routes/issues.js";
-import { agentRoutes } from "../../routes/agents.js";
-import { boardAuthService } from "../board-auth.js";
+import { createApp } from "../../app.js";
+import { createBetterAuthInstance, createBetterAuthHandler, resolveBetterAuthSession } from "../../auth/better-auth.js";
+import type { Config } from "../../config.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
+import { createDecisionWakeOriginAgent } from "../decision-wakeup.js";
+import { findAutomaticSteeringHead } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "./retries.js";
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS } from "../execution-recovery-attempt.js";
 import { waitForCondition } from "../../__tests__/helpers/native-restart.js";
@@ -17,9 +19,9 @@ import { scopedRunnerdStateRoot } from "../native-runtime/native-session-executo
 import { materializeNativeResumeRefusedContinuation } from "../native-runtime/native-provider-capacity-retry.js";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
-import { afterEach, beforeEach, expect } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 import {
-  activityLog, agentTaskSessions, agentWakeupRequests, agents, authUsers, companies,
+  activityLog, agentTaskSessions, agentWakeupRequests, agents, authAccounts, authUsers, companies,
   companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
   issueRecoveryActions, issues, nativeRunFinalizations, runIdentityContexts,
 } from "@paperclipai/db";
@@ -43,6 +45,9 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
   let db: ReturnType<typeof createDb>;
   let companyId: string, agentId: string, owner: string, commenter: string, grantId: string, calls: string;
   let heartbeat: ReturnType<typeof heartbeatService>;
+  let api: Awaited<ReturnType<typeof createApp>> | undefined;
+  let inspectSteeringFor: string | undefined;
+  let steerable: { automatic?: string; manual?: string } | undefined;
   let missingState: boolean;
   let pi: boolean;
   const priorStates = new Map<string, { root: string; pid: number; processGroupId: number | null; startedAt: string }>();
@@ -57,6 +62,8 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     companyId = randomUUID(); agentId = randomUUID(); owner = randomUUID(); commenter = randomUUID();
     const root = join(runtimeRoot, agentId), proxy = join(root, "local-provider"), reply = join(root, "result.json");
     calls = join(root, "opens");
+    inspectSteeringFor = undefined;
+    steerable = undefined;
     missingState = false;
     pi = false;
     await mkdir(root);
@@ -118,6 +125,11 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       const { runId } = execution.binding;
       const opened = (async () => {
         const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+        if (runId === inspectSteeringFor) {
+          const [issue] = await db.select().from(issues).where(taskWhere(execution.binding.issueId));
+          steerable = { automatic: (await findAutomaticSteeringHead(db, issue!, run!, false))?.commentId,
+            manual: (await findAutomaticSteeringHead(db, issue!, run!, false, "manual"))?.commentId };
+        }
         const { revision, criteria } = execution.completionContract.contract;
         await writeFile(reply, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Checked.",
           completionClaim: { contractRevision: revision, objectiveSatisfied: true,
@@ -148,6 +160,12 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
   afterEach(async () => {
     await heartbeat.drainActiveRunExecutions();
     for (const bundle of transports.splice(0)) await bundle.transport.close();
+    if (api) {
+      await api.locals.paperclipShutdown();
+      api = undefined;
+    }
+    vi.unstubAllEnvs();
+    priorStates.clear();
   });
 
   async function drain() {
@@ -176,13 +194,13 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(run.id).toBe(queued?.id);
     return run;
   }
-  async function start() {
+  async function start(workspace: "project_primary" | "default" = "project_primary") {
     const issueId = randomUUID();
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
     // Keep the adapter's strategy fixed so that only the workspace category changes across Retry.
     await db.update(agents).set({ ...(pi ? { runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } } : {}),
       adapterConfig: { ...(pi ? { provider: "pi_rpc", model: "example/model" } : { provider: "codex", model: "test-model" }), lifecycleMode: "per_turn",
-      workspaceStrategy: { type: "project_primary" } } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+      ...(workspace === "project_primary" ? { workspaceStrategy: { type: workspace } } : {}) } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     await db.insert(issues).values({ id: issueId, companyId, title: "Check the draft", status: "in_progress", assigneeAgentId: agentId,
       responsibleUserId: owner, createdByUserId: owner });
     const first = await manual(issueId);
@@ -468,56 +486,90 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(await opens()).toEqual([`thread/start:thread-${first.nativeSessionId}`, `thread/start:thread-${next.nativeSessionId}`]);
   }, 60_000);
 
-  async function postAs(userId: string, path: string, body: Record<string, unknown>) {
-    const { token } = await boardAuthService(db).createNamedBoardApiKey({ userId, companyId, name: "Conversation" });
-    const app = express();
-    app.use(express.json(), actorMiddleware(db, { deploymentMode: "authenticated" }));
-    app.use("/api", issueRoutes(db, {} as never), agentRoutes(db));
-    app.use(errorHandler);
-    const response = await request(app).post(`/api/${path}`).set("Authorization", `Bearer ${token}`).send(body);
-    expect(response.status, JSON.stringify(response.body?.error)).toBeLessThan(300);
-    return response.body.id as string;
+  async function openBoard() {
+    vi.stubEnv("BETTER_AUTH_SECRET", randomUUID());
+    const root = join(fixture.current.runtimeRoot, agentId);
+    const origin = "http://127.0.0.1:3100";
+    const auth = createBetterAuthInstance(db, { deploymentMode: "authenticated", deploymentExposure: "private",
+      authBaseUrlMode: "explicit", authPublicBaseUrl: origin, authDisableSignUp: true } as Config, [origin]);
+    api = await createApp(db, { uiMode: "none", serverPort: 3100, storageService: createStorageService(createLocalDiskStorageProvider(join(root, "storage"))),
+      deploymentMode: "authenticated", deploymentExposure: "private", allowedHostnames: ["127.0.0.1"], bindHost: "127.0.0.1",
+      authReady: true, authPublicBaseUrl: origin, companyDeletionEnabled: false, instanceId: randomUUID(),
+      localPluginDir: join(root, "plugins"), managedPluginAutoInstall: [], decisionServiceOptions: { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat.wakeup) },
+      betterAuthHandler: createBetterAuthHandler(auth), resolveSession: req => resolveBetterAuthSession(auth, req) });
+    return async (userId: string, path: string, body: Record<string, unknown>) => {
+      const [user] = await db.select().from(authUsers).where(eq(authUsers.id, userId));
+      const password = randomUUID();
+      await db.insert(authAccounts).values({ id: randomUUID(), issuer: "local:credential", accountId: userId, providerId: "credential",
+        userId, password: await hashPassword(password), createdAt: new Date(), updatedAt: new Date() });
+      const browser = request.agent(api!).set("Origin", origin);
+      await browser.post("/api/auth/sign-in/email").send({ email: user!.email, password }).expect(200);
+      const response = await browser.post(`/api/${path}`).send(body);
+      expect(response.status).toBeLessThan(300);
+      expect(response.body.id).toBeTruthy();
+      return response.body.id as string;
+    };
   }
 
   realProcessIt("keeps a later HTTP instruction separate from the task owner's recovered input", async () => {
+    const postAs = await openBoard();
     const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
     await saveAndRecoverComment(f);
     const release = await occupySlot();
     await deliver();
     await drain();
     const carrier = (await runs(f.issueId)).at(-1)!;
-    expect(carrier).toMatchObject({ status: "queued", responsibleUserId: owner });
+    expect.soft(carrier).toMatchObject({ status: "queued", responsibleUserId: owner });
     const later = await postAs(commenter, `issues/${f.issueId}/comments`, { body: "A separate instruction for the worker." });
     const receipt = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload}->>'commentId' = ${later}`)))[0];
     await waitForCondition("later wake", async () => Boolean(await receipt()));
     expect.soft(await receipt()).toMatchObject({ requestedByActorId: commenter, status: "deferred_issue_execution" });
+    inspectSteeringFor = carrier.id;
     await release();
     await drain();
-    const recovered = (await runs(f.issueId)).find(r => r.id === carrier.id)!;
-    expect.soft(recovered).toMatchObject({ status: "succeeded", responsibleUserId: owner });
+    expect.soft(steerable).toEqual({ automatic: undefined, manual: later });
+    const completed = await runs(f.issueId);
+    const recovered = completed.find(r => r.id === carrier.id)!;
+    expect.soft(recovered, recovered.error ?? "recovered input").toMatchObject({ status: "succeeded", responsibleUserId: owner });
     expect.soft(recovered.contextSnapshot?.wakeCommentIds).toEqual([f.commentId]);
-    expect.soft((await receipt())?.runId).not.toBe(carrier.id);
+    const followupId = (await receipt())?.runId;
+    expect.soft(followupId).not.toBe(carrier.id);
+    const followup = completed.find(r => r.id === followupId);
+    expect.soft(followup).toMatchObject({ status: "succeeded", responsibleUserId: commenter, contextSnapshot: { wakeCommentIds: [later] } });
+    for (const [run, person] of [[recovered, owner], [followup, commenter]] as const) {
+      const account = run?.contextSnapshot?.aiConnection as { sessionIdentity?: string } | undefined;
+      expect.soft(account?.sessionIdentity?.split(":").slice(0, 2)).toEqual([grantId, person]);
+    }
+    const submitted = await db.select({ runId: heartbeatRunEvents.runId,
+      later: sql<boolean>`position('A separate instruction' in ${heartbeatRunEvents.payload}::text) > 0` })
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+        sql`${heartbeatRunEvents.runId} in (${carrier.id}, ${followupId ?? null})`));
+    expect.soft(submitted).toHaveLength(2);
+    expect.soft(submitted).toEqual(expect.arrayContaining([{ runId: carrier.id, later: false }, { runId: followupId, later: true }]));
     const identities = await db.select({ runId: runIdentityContexts.runId, messageId: runIdentityContexts.messageId,
       user: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause }).from(runIdentityContexts)
-      .where(and(eq(runIdentityContexts.companyId, companyId), sql`${runIdentityContexts.messageId} in (${f.commentId}, ${later})`));
+      .where(and(eq(runIdentityContexts.companyId, companyId), eq(runIdentityContexts.status, "accepted"),
+        sql`${runIdentityContexts.messageId} in (${f.commentId}, ${later})`));
     expect.soft(identities.filter(i => i.runId === carrier.id)).toEqual([
       { runId: carrier.id, messageId: f.commentId, user: owner, cause: "restart_recovery" },
     ]);
     expect(identities.filter(i => i.messageId === later)).toEqual([
-      { runId: (await receipt())?.runId, messageId: later, user: commenter, cause: "instruction" },
+      { runId: followupId, messageId: later, user: commenter, cause: "instruction" },
     ]);
   }, 60_000);
 
   realProcessIt("Resume of a reaped pre-dispatch Runner attempt refuses without resetting the saved conversation", async () => {
-    const { first, issueId } = await start();
+    const postAs = await openBoard();
+    // No workspace change: the subsequent ordinary Resume must still use this writer.
+    const { first, issueId } = await start("default");
     const saved = await pointer(issueId);
     const lost = randomUUID();
-    const started = new Date(Date.now() - 120_000);
+    const controllerStarted = new Date(Date.now() - 120_000);
     await db.insert(heartbeatRuns).values({ id: lost, companyId, agentId, issueId, runtimeMode: "legacy", status: "running",
       invocationSource: "assignment", triggerDetail: "system", responsibleUserId: owner, executionStage: "preparing",
-      controllerBootId: randomUUID(), controllerProcess: { ...currentControllerProcessStamp(), processStartedAt: started.toISOString() },
-      controllerLeaseExpiresAt: started, startedAt: started, createdAt: started,
+      controllerBootId: randomUUID(), controllerProcess: { ...currentControllerProcessStamp(), processStartedAt: controllerStarted.toISOString() },
+      controllerLeaseExpiresAt: sql`clock_timestamp() - interval '1 millisecond'`, startedAt: new Date(),
       runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } }, sessionIdBefore: saved.sessionDisplayId,
       contextSnapshot: { issueId, taskId: issueId, executionRetryAccounting: { version: 1,
         failureRetries: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS, maxTurnContinuations: 0,
@@ -534,7 +586,10 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect((await runs(issueId)).find(r => r.id === selected)?.contextSnapshot?.resumeFromRunId).toBe(lost);
     expect.soft((await runs(issueId)).find(r => r.id === selected)).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
     expect.soft((await pointer(issueId))?.lastRunId).toBe(first.id);
-    expect(await opens()).toHaveLength(1);
+    expect.soft(await opens()).toHaveLength(1);
+    const usable = await manual(issueId);
+    expect(usable).toMatchObject({ status: "succeeded", nativeSessionId: first.nativeSessionId });
+    expect((await opens()).at(-1)).toBe(`thread/resume:thread-${first.nativeSessionId}`);
   }, 60_000);
 
   realProcessIt.each(["explicit", "ordinary", "incompatible", "different workspace", "late refusal", "missing state", "retired owner"] as const)("after a forced-fresh Retry, workspace selection: %s", async choice => {
@@ -565,6 +620,8 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const explicit = choice !== "ordinary";
     if (choice === "late refusal") await writeFile(`${calls}.refuse`, "refuse");
     if (choice === "retired owner") {
+      // A's real process and committed journal prove it ended. Only the journal
+      // reaches the new host: the old Runner files are intact but unavailable.
       const state = priorStates.get(first.id)!;
       await cp(join(fixture.current.runtimeRoot, agentId, first.nativeSessionId!, "control-plane"), join(state.root, "control-plane"), { recursive: true });
       await db.update(heartbeatRuns).set({ processPid: state.pid, processGroupId: state.processGroupId, processStartedAt: new Date(state.startedAt) })
