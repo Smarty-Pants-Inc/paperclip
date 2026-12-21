@@ -5,6 +5,7 @@ import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRu
   nativeRunFinalizations } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { isAiAuthenticationActionRequired } from "../ai-auth-failure.js";
 import { heartbeatService } from "../heartbeat.js";
 
 // An Antigravity launch that refuses for an account setting (credits not off
@@ -178,6 +179,26 @@ describe("Google Antigravity account refusal at session.open", () => {
       attempt: { ...received, message: String(received.message).replace(CANARY, "***REDACTED***") },
     });
     expect(JSON.stringify({ runs: result.runs, coordinator: result.coordinator, holds: result.holds })).not.toContain(CANARY);
+  }, 120_000);
+
+  it("stores the typed sign-in refusal when an earlier attempt failed untyped", async () => {
+    const { issueId } = await newAgentAndIssue("typed-after-untyped");
+    const typedSent = typedFailure("AGY_SIGN_IN_REQUIRED", "authentication",
+      "Google Antigravity sign-in is required on this host.");
+    const result = await runToRest(issueId, open => open === 1
+      ? refusalError("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in status check gave no answer.")
+      : refusalError("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.", { sent: typedSent }));
+    const run = result.runs[0]!;
+    const resultJson = run.resultJson as Record<string, unknown> | null;
+    expect(result.opens).toBe(2);
+    expect(run.errorCode).toBe("native_provider_startup_rejected");
+    expect(resultJson?.providerFailure).toMatchObject({
+      schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "startup",
+      category: "authentication", retryability: "requires_action", providerCode: "AGY_SIGN_IN_REQUIRED",
+      message: expect.stringMatching(/sign-in is required/),
+    });
+    expect(resultJson?.receivedProviderFailure).toEqual(typedSent);
+    expect(isAiAuthenticationActionRequired(run)).toBe(true);
   }, 120_000);
 
   it("retries an older Runner's sign-in refusal that has no typed evidence, as a timeout may have caused it", async () => {

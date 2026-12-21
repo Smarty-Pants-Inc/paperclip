@@ -183,7 +183,7 @@ import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
-import { antigravityAccountRefusalCode, createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, withAntigravityAccountRefusal, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { antigravityAccountRefusalCode, createNativeProviderFailureObservation, isAntigravityAccountRefusalFailure, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, withAntigravityAccountRefusal, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { nativeToolCatalogFallbackMode, openWithNativeToolCatalog, type NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
@@ -18988,6 +18988,12 @@ async function executePaperclipNativeSessionAttempt(
           remoteRunnerRecovery.reason === "process_not_running";
         const [exitedRun] = exited ? await tx.select().from(heartbeatRuns).where(boundFailureRun) : [];
         const capExit = exitedRun && beforeCapTurn(exitedRun);
+        // A typed Antigravity account refusal is the run's providerFailure even
+        // when an earlier attempt stored an untyped one: it names the account
+        // fix that ended the run. Two untyped failures keep the first, and an
+        // earlier typed failure is not overwritten by a later untyped one.
+        const replaceEarlierProviderFailure = isAntigravityAccountRefusalFailure(providerFailure)
+          && readProviderFailure(record(runBeforeWrite?.resultJson)?.providerFailure)?.category === "unknown";
         const phase = capExit ? "terminal_failure" : plannedPhase;
         const nextAttemptAt = capExit ? null : plannedRetryAt;
         const recoveryProjection = nativeSessionRecoveryProjection({
@@ -19026,7 +19032,11 @@ async function executePaperclipNativeSessionAttempt(
                 ...(pluginTaskError ? { pluginTaskError } : {}),
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
-              || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
+              || ${providerFailure ? sql`jsonb_build_object('providerFailure', ${
+                replaceEarlierProviderFailure
+                  ? sql`${JSON.stringify(providerFailure)}::jsonb`
+                  : sql`coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb)`
+              })` : sql`'{}'::jsonb`}
               || ${receivedProviderFailure ? sql`jsonb_build_object('receivedProviderFailure', coalesce(${heartbeatRuns.resultJson}->'receivedProviderFailure', ${JSON.stringify(outputRedactor.redact(receivedProviderFailure))}::jsonb))` : sql`'{}'::jsonb`}
               || ${startupProviderLimit && phase === "terminal_failure"
                 // providerFailure keeps an earlier attempt's failure; this names the limit that ended the run.
