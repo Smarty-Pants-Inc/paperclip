@@ -11,6 +11,7 @@ import { resolveEnvironmentExecutionTarget } from "../services/environment-execu
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
+import { prepareIssueMonitorUpdate, setTaskMonitorSchema } from "../services/issue-monitors.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resumePreservedResultFinalization } from "../services/preserved-result-finalization.js";
@@ -73,6 +74,15 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     if (!response && scenario !== "no monitor") await new PaperclipRunnerToolAuthority(db, binding).execute({
       tool: "set_task_monitor", callId: randomUUID(), arguments: { idempotencyKey: "schedule", monitor },
     });
+    if (scenario === "different schedule") {
+      await db.transaction(async tx => {
+        const [task] = await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+        const replacement = setTaskMonitorSchema.parse({ idempotencyKey: "replacement", monitor: { ...monitor,
+          nextCheckAt: new Date(Date.now() + 16 * 60_000).toISOString() } });
+        const patch = prepareIssueMonitorUpdate(task, replacement.monitor, { type: "board", userId });
+        await tx.update(issues).set(patch).where(eq(issues.id, issueId));
+      });
+    }
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const resultJson = {
       terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" },
@@ -123,7 +133,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const decisions = () => db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.cause, "monitor_wait_authority_lost"), inArray(issueRecoveryActions.status, ["active", "escalated"])));
-    return { db, issueId, agentId, companyId, monitor, owner, task, settle, decisions, holds, resultJson, run };
+    return { db, issueId, agentId, userId, companyId, monitor, owner, task, settle, decisions, holds, resultJson, run };
   }
 
   it.each([["in_review", "due"], ["in_progress", "future"], ["in_review", "person reopens"]] as const)(
@@ -180,7 +190,19 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     expect(await f.decisions()).toMatchObject([{ reasonCode: "response_wake_waiting_for_input" }]);
   }, 60_000);
 
-  it.each(["person blocks", "no monitor"])("does not lift an unowned or unscheduled block: %s", async scenario => {
+  it("settles an earlier refusal after a person reopens without creating another hold", async () => {
+    const f = await recover("in_progress", "person blocks");
+    expect(f.owner.failureCode).toBe("monitor_wait_authority_lost");
+    await issueService(f.db).update(f.issueId, { status: "in_progress", actorUserId: f.userId });
+    await f.settle();
+    const settled = await f.decisions();
+    expect(settled.filter(d => d.reasonCode === "scheduled_monitor_preserved")).toHaveLength(1);
+    await f.settle();
+    expect(await f.decisions()).toEqual(settled);
+    expect(await f.holds()).toHaveLength(0);
+  }, 60_000);
+
+  it.each(["person blocks", "different schedule", "no monitor"])("does not lift an unowned or unscheduled block: %s", async scenario => {
     const f = await recover("in_progress", scenario);
     expect((await f.task()).status).toBe("blocked");
     expect(f.owner).toMatchObject({ phase: "retryable_failure", failureCode: "monitor_wait_authority_lost" });
