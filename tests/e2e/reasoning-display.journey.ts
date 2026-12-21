@@ -14,7 +14,10 @@ type Preference = { reasoningDisplay?: Record<string, string> };
 const ROOT = path.resolve(import.meta.dirname, "../..");
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-reasoning-display-"));
 const INSTANCE = path.join(HOME, "instances", "default");
-const LOG = path.join(ROOT, "test-results", "reasoning-display-server.log");
+// The server prints its first invitation here, token included, so this file goes away with HOME. The copy kept with the
+// test results has no tokens.
+const LOG = path.join(HOME, "server.log");
+const KEPT_LOG = path.join(ROOT, "test-results", "reasoning-display-server.log");
 const OWNER = { name: "Reasoning Owner", email: "owner@reasoning.test", password: "reasoning-owner-password" };
 const OTHER = { name: "Other Person", email: "other@reasoning.test", password: "reasoning-other-password" };
 const VIEWER = { name: "Viewer Person", email: "viewer@reasoning.test", password: "reasoning-viewer-password" };
@@ -43,7 +46,6 @@ const listening = (target: number) => new Promise<boolean>(resolve => {
 async function startServer() {
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([key]) => !key.startsWith("PAPERCLIP_") && !["PORT", "HOST", "DATABASE_URL", "BETTER_AUTH_URL", "BETTER_AUTH_BASE_URL"].includes(key)));
-  fs.mkdirSync(path.dirname(LOG), { recursive: true });
   const out = fs.openSync(LOG, "a");
   server = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "cli/src/index.ts", "run", "--data-dir", HOME], {
     cwd: ROOT, detached: true, stdio: ["ignore", out, out],
@@ -87,6 +89,10 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await stopServer();
+  if (fs.existsSync(LOG)) {
+    fs.mkdirSync(path.dirname(KEPT_LOG), { recursive: true });
+    fs.writeFileSync(KEPT_LOG, fs.readFileSync(LOG, "utf8").replace(/pcp_[A-Za-z0-9_-]+/g, "pcp_removed"));
+  }
   fs.rmSync(HOME, { recursive: true, force: true });
 });
 
@@ -115,8 +121,31 @@ async function signIn(page: Page) {
 async function api<T>(page: Page, url: string, method = "GET", data?: unknown): Promise<T> {
   const origin = new URL(page.url()).origin;
   const response = await page.request.fetch(new URL(url, origin).href, { method, data, headers: { Origin: origin } });
-  expect(response.ok(), `${method} ${url}: ${response.status()} ${await response.text()}`).toBe(true);
+  // The message is a step title even when the check passes, so it names the call and its status, never a body.
+  expect(response.ok(), `${method} ${url.replace(/[0-9a-f-]{36}/gi, ":id")}: ${response.status()}`).toBe(true);
   return response.json();
+}
+
+/** An invitation's path and answer carry its token. Send them with Node's own fetch, as the page's signed-in person, so
+ * they reach no step title, trace or video; an error names only the operation and its status. */
+async function sendInvitation<T>(page: Page, operation: string, url: string, data: unknown): Promise<T> {
+  const origin = new URL(page.url()).origin;
+  const cookie = (await page.context().cookies(origin)).map(({ name, value }) => `${name}=${value}`).join("; ");
+  const response = await fetch(new URL(url, origin), {
+    method: "POST", headers: { "Content-Type": "application/json", Origin: origin, Cookie: cookie }, body: JSON.stringify(data),
+  });
+  if (!response.ok) throw new Error(`${operation}: ${response.status}`);
+  return response.json() as Promise<T>;
+}
+
+const acceptInvitation = (page: Page, inviteUrl: string) => sendInvitation(page, "accept an invitation",
+  `/api/invites/${new URL(inviteUrl, page.url()).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
+
+async function inviteToCompany(from: Page, to: Page, companyId: string, humanRole: string) {
+  const { inviteUrl } = await sendInvitation<{ inviteUrl: string }>(from, "create an invitation", `/api/companies/${companyId}/invites`, {
+    allowedJoinTypes: "human", humanRole,
+  });
+  await acceptInvitation(to, inviteUrl);
 }
 
 /** Opens the composer's settings on the page already showing a chat. */
@@ -138,8 +167,7 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
   await signUp(page, OWNER);
   const invite = fs.readFileSync(LOG, "utf8").match(/http:\/\/\S+\/invite\/pcp_bootstrap_\w+/g)?.at(-1);
   if (!invite) throw new Error("The server printed no bootstrap invite");
-  await page.goto(new URL(invite).pathname);
-  await page.getByRole("button", { name: /^Accept (bootstrap )?invite$/ }).last().click();
+  await acceptInvitation(page, invite);
   await expect.poll(async () => (await api<{ bootstrapStatus: string }>(page, "/api/health")).bootstrapStatus).toBe("ready");
   await api(page, "/api/instance/settings/experimental", "PATCH", { enableAgentChat: true, enableClassicTaskInterface: false, enableNativeRunner: true });
   const company = await api<{ id: string; issuePrefix: string }>(page, "/api/companies", "POST", { name: "Reasoning journey" });
@@ -407,13 +435,7 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       const { id: b } = await api<{ id: string }>(page, "/api/companies", "POST", { name: "Other workspace" });
       await agent("Primary", b);
       const shared = await agent("Shared", b);
-      for (const id of [a, b]) {
-        const { inviteUrl } = await api<{ inviteUrl: string }>(page, `/api/companies/${id}/invites`, "POST", {
-          allowedJoinTypes: "human", humanRole: "operator",
-        });
-        const invite = new URL(inviteUrl, page.url()).pathname.split("/").at(-1);
-        await api(member, `/api/invites/${invite}/accept`, "POST", { requestType: "human" });
-      }
+      for (const id of [a, b]) await inviteToCompany(page, member, id, "operator");
 
       const read = "/api/workspace-preferences/me";
       const save = (id: string) => `/api/companies/${id}/workspace-preferences/me`;
@@ -489,10 +511,7 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       contexts.push(context);
       const viewer = await context.newPage();
       await signUp(viewer, VIEWER);
-      const { inviteUrl } = await api<{ inviteUrl: string }>(page, `/api/companies/${company.id}/invites`, "POST", {
-        allowedJoinTypes: "human", humanRole: "viewer",
-      });
-      await api(viewer, `/api/invites/${new URL(inviteUrl, page.url()).pathname.split("/").at(-1)}/accept`, "POST", { requestType: "human" });
+      await inviteToCompany(page, viewer, company.id, "viewer");
       const { members } = await api<{ members: { membershipRole: string; status: string; user: { email: string } | null }[] }>(page, `/api/companies/${company.id}/members`);
       const membership = members.find(row => row.user?.email === VIEWER.email);
       expect({ role: membership?.membershipRole, status: membership?.status }, "the invited person's membership").toEqual({ role: "viewer", status: "active" });
