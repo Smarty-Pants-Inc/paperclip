@@ -7,10 +7,16 @@
  * so the run works in the moved-to project's workspace. That live value must not carry authority: P2's grants and
  * secrets would replace P1's, and P1's blocks would vanish.
  *
- * So the admission project is its own key. It is minted from the stored task at admission (heartbeat/queue.ts) and
- * nowhere else: a caller-supplied value is dropped, and a later wake coalescing into the run never replaces it
- * (mergeCoalescedContextSnapshot). The live project only ADDS restrictions (tool-access-policy `movedToProjectId`).
- * A run admitted before this key existed has none and keeps its saved `projectId`.
+ * So the admission project is its own key. It is minted from the stored task in three places, and only there:
+ *  - when a run is queued (heartbeat/queue.ts), where a caller-supplied value is dropped;
+ *  - when a run row is inserted from an earlier run's or wake's context (`insertHeartbeatRun` below);
+ *  - when a run starts fresh: preparation admits it again under the task's project as it reads it, and saves that
+ *    with an SQL merge before setup (heartbeat.ts), so a run whose task moved while it was queued runs in that project.
+ * Every other write of a run's whole context goes through `runContextKeepingAdmission`, which keeps the admission the
+ * row stores when the write lands: a wake coalescing into the run (mergeCoalescedContextSnapshot) or any writer that
+ * read the context before the start's save cannot put the old admission back. The live project only ADDS
+ * restrictions (tool-access-policy `movedToProjectId`). A run admitted before this key existed has none and keeps its
+ * saved `projectId`.
  */
 import { and, eq, is, sql, SQL } from "drizzle-orm";
 import type { PgInsertValue } from "drizzle-orm/pg-core";
