@@ -1,4 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
+import { withActedVia } from "./activity-origin.js";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -490,7 +491,7 @@ export async function mutateTaskDependencies(
       });
     }
 
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       ...activityActorFields(actor),
       action: "issue.dependencies_changed",
@@ -501,7 +502,7 @@ export async function mutateTaskDependencies(
         removed: removeIds,
         releasedLease: Boolean(input.releaseLease && issue.claimTokenHash !== null),
       },
-    });
+    }));
 
     const event = await appendBoardEvent(tx, {
       companyId: issue.companyId,

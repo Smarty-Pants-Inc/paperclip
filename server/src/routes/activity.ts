@@ -23,6 +23,7 @@ import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
+import { withoutActedVia } from "../services/activity-origin.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -184,6 +185,7 @@ export function activityRoutes(db: Db) {
       runId: string | null;
       responsibleUserId: string | null;
       details: unknown;
+      actedVia?: unknown;
     }>;
   }>(result: T): T {
     return {
@@ -194,6 +196,8 @@ export function activityRoutes(db: Db) {
         runId: null,
         responsibleUserId: null,
         details: null,
+        // How the change arrived is attribution too.
+        actedVia: null,
       })),
     };
   }
@@ -416,7 +420,11 @@ export function activityRoutes(db: Db) {
     const event = await svc.create({
       companyId,
       ...req.body,
-      details: req.body.details ? sanitizeRecord(req.body.details) : null,
+      // How a change arrived (the row's `acted_via` column) is set only by the server, from the verified request; the
+      // body schema has no such field. A row posted here is the caller's own statement (its actor, action and details
+      // are the caller's), so it carries none, and a supplied `details.actedVia` is dropped.
+      details: req.body.details ? withoutActedVia(sanitizeRecord(req.body.details)) : null,
+      actedVia: null,
     });
     res.status(201).json(event);
   });

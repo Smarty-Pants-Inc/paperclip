@@ -49,7 +49,18 @@ Each entry includes:
 | `entityType` | What type of entity was affected |
 | `entityId` | ID of the affected entity |
 | `details` | Specifics of the change |
+| `actedVia` | How a person's change arrived (see below), or `null` |
 | `createdAt` | When the action occurred |
+
+### How a person's change arrived
+
+For a change made through the API with a person's key or dispatched to the API by a connected assistant (`/mcp/paperclip`), the server can label activity rows written as that person. This does not cover MCP's own tool-call, subscription or file-transfer logging outside the API router. The top-level `actedVia` is `{ "kind": "user_key", "keyId", "keyName" }` for a key, or `{ "kind": "assistant_grant", "grantId", "clientId", "clientName" }` for an assistant. The company activity list, a task's activity and the audit feed return it, and the activity page shows it beside the person, for example "Ada Example via key “Build bot”". These names are labels, never authority: a key's name is what its owner typed, and an assistant's name is the name the assistant registered for itself. Rows written in the same request by an agent, a run or the system have `actedVia: null`, and so does a change made in a signed-in browser session.
+
+The row's company must be one of the person's active memberships verified for the request. A company-limited key can label rows only in that company. A personal assistant grant can label rows only in the company the person approved. For example, revoking a key can write rows in several companies, but copies outside the key's scope carry `actedVia: null`. Plugin events and plugin audit searches omit the field entirely.
+
+Only the server sets `actedVia`, from the request it verified; it is stored apart from `details`, and no request can write it. It is there only when it is certain: a row names the key or the assistant of the request that made that row, or nothing. When the server writes several requests' changes together (for example many chat comments in one commit), each row takes its own request's origin. Work the server does later on its own schedule, or after the request's response has been sent, carries none. A row a caller posts through `POST /companies/{companyId}/activity` is written by the caller and has `actedVia: null`; a `details.actedVia` in such a post is dropped. The audit feed's basic tier, and a row whose `details` are hidden from a reader without access to its task or record, show `actedVia: null`.
+
+Rows written before the server recorded `actedVia` have `actedVia: null`. Their `details` are kept as they were stored. A `details.actedVia` on such a row is data its caller supplied, not an origin, and no activity view shows it.
 
 ## What Gets Logged
 

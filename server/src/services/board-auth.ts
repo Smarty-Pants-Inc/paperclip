@@ -45,6 +45,8 @@ type Bound<Value> = Value | Placeholder;
 export type AuthenticatedBoardApiKey = {
   key: {
     id: string;
+    /** The name the key's owner gave it: a label, never authority. */
+    name?: string | null;
     userId: string;
     companyId: string | null;
     lockedProfile: string | null;
@@ -112,6 +114,7 @@ export function boardApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
   return db
     .select({
       id: boardApiKeys.id,
+      name: boardApiKeys.name,
       userId: boardApiKeys.userId,
       companyId: boardApiKeys.companyId,
       lockedProfile: boardApiKeys.lockedProfile,
@@ -398,6 +401,7 @@ export function boardAuthService(db: Db) {
     return {
       key: {
         id: row.id,
+        name: row.name ?? null,
         userId: row.userId,
         companyId: row.companyId ?? null,
         lockedProfile: row.lockedProfile ?? null,

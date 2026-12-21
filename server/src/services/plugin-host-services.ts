@@ -86,6 +86,7 @@ import {
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
 import { logActivity } from "./activity-log.js";
+import { withoutActedVia } from "./activity-origin.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
@@ -3608,8 +3609,23 @@ export function buildHostServices(
           params.entityId ? eq(activityLog.entityId, params.entityId) : undefined,
           decisionFilter ? authorizationAuditDecisionCondition(decisionFilter) : undefined,
         ].filter((condition): condition is NonNullable<typeof condition> => Boolean(condition));
+        // A plugin's audit capability does not grant access to the origin. Select only the existing
+        // plugin fields, not the whole row, and omit caller-supplied labels from older details too.
         const rows = await db
-          .select()
+          .select({
+            id: activityLog.id,
+            companyId: activityLog.companyId,
+            actorType: activityLog.actorType,
+            actorId: activityLog.actorId,
+            action: activityLog.action,
+            entityType: activityLog.entityType,
+            entityId: activityLog.entityId,
+            agentId: activityLog.agentId,
+            runId: activityLog.runId,
+            responsibleUserId: activityLog.responsibleUserId,
+            details: activityLog.details,
+            createdAt: activityLog.createdAt,
+          })
           .from(activityLog)
           .where(and(...conditions))
           .orderBy(desc(activityLog.createdAt))
@@ -3618,7 +3634,7 @@ export function buildHostServices(
         return rows.map((row) => ({
           ...row,
           details: row.details && typeof row.details === "object"
-            ? sanitizeRecord(row.details)
+            ? sanitizeRecord(withoutActedVia(row.details))
             : row.details ?? null,
         }));
       },
