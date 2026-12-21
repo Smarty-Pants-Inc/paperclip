@@ -2253,11 +2253,25 @@ export async function commitNativeStatusDecision(input: {
     }
     if (reasonCode === "scheduled_monitor_preserved") {
       const expected = input.requirePreservedMonitorWait;
-      const actual = expected ? await readNativePreservedMonitorWait(tx as unknown as Db, {
-        companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: expected.agentId,
-      }, issue) : null;
+      // Fork: re-prove the exact recovered block before restoring a monitor's prior status.
+      let actual: NativePreservedMonitorWait | null;
+      try {
+        actual = expected ? await readNativePreservedMonitorWait(tx as unknown as Db, {
+          companyId: input.companyId, issueId: input.issueId, runId: input.runId, agentId: expected.agentId,
+        }, issue, true) : null;
+        // Fork: a prerequisite can reopen after arbitration. Lock its sources
+        // before lifting a block, including when restoring an in-review task.
+        if (actual?.restore) {
+          const readiness = await issueService(tx as unknown as Db).getDependencyReadiness(input.issueId, tx, { lockSources: true });
+          if (readiness.unresolvedBlockerCount > 0) throw new NativeStatusRaceError();
+        }
+      } catch (error) {
+        if (isExternalChatWaitAuthorizationContention(error)) throw new NativeStatusRaceError();
+        throw error;
+      }
       if (!expected || !actual || actual.nextCheckAt !== expected.nextCheckAt || actual.resultId !== expected.resultId ||
-          input.decision.statusAction !== "preserve" || input.decision.toStatus !== issue.status ||
+          actual.restore?.fingerprint !== expected.restore?.fingerprint || actual.restore?.status !== expected.restore?.status ||
+          input.decision.statusAction !== (actual.restore?.status ?? "preserve") || input.decision.toStatus !== (actual.restore?.status ?? issue.status) ||
           input.decision.effects.length !== 0 || await pendingNativeGovernance({ db: tx as unknown as Db,
             companyId: input.companyId, issueId: input.issueId, runId: input.runId, executionState: record(issue.executionState),
           })) throw new NativeStatusRaceError();
