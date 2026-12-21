@@ -352,7 +352,9 @@ function receiptOf(row: ActRow, replayed: boolean): PrimaryAgentLinkActReceipt {
     status: settled ? row.httpStatus : null,
     result: settled && projection && "result" in projection ? redactedProjection(row.operation, projection.result) : null,
     refusal: settled && projection && "refusal" in projection ? refusalOf(projection.refusal) : null,
-    projectionExpired: false, replayed,
+    projectionExpired: false,
+    projectionOmitted: settled && projection?.projectionOmitted === true,
+    replayed,
   };
 }
 
@@ -423,7 +425,9 @@ async function actsInLastHour(tx: Db, link: PrimaryAgentLinkRow, direction: "out
 }
 
 type Settlement = { state: "settled" | "outcome_unknown" | "not_executed"; status: number | null;
-  projection: PrimaryAgentLinkActProjection | null; refusal: PrimaryAgentLinkActRefusal | null; answerBytes: number | null };
+  projection: PrimaryAgentLinkActProjection | null; refusal: PrimaryAgentLinkActRefusal | null; answerBytes: number | null;
+  /** A success the other server answered without its projection: the projection is too large to send. */
+  projectionOmitted?: boolean };
 
 /**
  * When the sender next asks what became of an act whose outcome is unknown here: its stored due time, or the first
@@ -440,7 +444,9 @@ function statusQueryDue(row: ActRow, now: Date) {
 async function settle(tx: Db, row: ActRow, outcome: Settlement) {
   const now = new Date();
   // No client body is kept beyond the projection, and the projection is redacted before it is written.
-  const stored = outcome.state === "settled" ? (outcome.refusal ? { refusal: outcome.refusal } : { result: redactedProjection(row.operation, outcome.projection) }) : null;
+  const stored = outcome.state !== "settled" ? null : outcome.refusal ? { refusal: outcome.refusal }
+    : outcome.projectionOmitted ? { result: null, projectionOmitted: true }
+    : { result: redactedProjection(row.operation, outcome.projection) };
   const [updated] = await tx.update(primaryAgentLinkActs).set({
     state: outcome.state, httpStatus: outcome.status, projection: stored as Record<string, unknown> | null,
     answerBytes: outcome.answerBytes, settledAt: outcome.state === "settled" ? now : null, updatedAt: now,
@@ -483,6 +489,11 @@ function readAnswer(answer: PrimaryAgentLinkExchangeAnswer, { actId, operation }
   const json = answer.json;
   const answerBytes = Buffer.byteLength(JSON.stringify(json), "utf8");
   if (answer.status === 200 && json.actId === actId) {
+    if (json.result === "settled" && typeof json.status === "number" && json.projectionOmitted === true) {
+      // A success answered without its projection. Anything else with this flag cannot be read as success or refusal.
+      if (json.refusal || json.status < 200 || json.status >= 300) return { ...unknownSettlement, answerBytes };
+      return { state: "settled", status: json.status, projection: null, refusal: null, answerBytes, projectionOmitted: true };
+    }
     if (json.result === "settled" && typeof json.status === "number") {
       const refusal = json.refusal ? refusalOf({ code: asRecord(json.refusal).code, reason: asRecord(json.refusal).reason }) : null;
       const projection = json.refusal || json.projectionExpired ? null : redactedProjection(operation, json.projection);
@@ -820,10 +831,11 @@ function exchangeRefusal(status: number, code: string, message: string, extra: R
 
 function settledAnswer(row: ActRow, replayed: boolean): PrimaryAgentLinkExchangeAnswer {
   const { refusal, result } = receiptOf(row, replayed);
-  // A pre-upgrade receipt may itself be too large for the sender to read.
+  // A receipt written before the bound may hold a result too large for the answer. The act ran: answer its own
+  // status with no projection, never a refusal.
   if (result && !projectionFits(row.actId, row.operation, row.httpStatus, result)) {
-    return { status: 200, json: { result: "settled", actId: row.actId, operation: row.operation, status: 422,
-      refusal: { code: ACT_CODES.projectionTooLarge, reason: null }, replayed } };
+    return { status: 200, json: { result: "settled", actId: row.actId, operation: row.operation, status: row.httpStatus,
+      projectionOmitted: true, replayed } };
   }
   return { status: 200, json: {
     result: "settled", actId: row.actId, operation: row.operation, status: row.httpStatus,

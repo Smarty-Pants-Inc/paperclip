@@ -2571,7 +2571,7 @@ for (const [action, summary] of [
 registry.registerPath({
   method: "post", path: "/api/primary-agent-link-exchange", tags: ["primary-agent-links"],
   summary: "A call from the other server of a primary agent link",
-  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation. 401 assertion_invalid, 404 no_link, 409 stopped, paused, stale_generation or statement_replayed, 413 body_too_large, 422 envelope_invalid, 429 statement_limit (more current statements for one half than its cap of 20).",
+  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation. 401 assertion_invalid, 404 no_link, 409 stopped, paused, stale_generation or statement_replayed, 413 body_too_large, 422 envelope_invalid, 429 statement_limit (more current statements for one half than its cap of 20). For act, 200 { result: settled, actId, operation, status, projection or refusal, replayed }: past the receipt's seven days with projectionExpired true and no projection; for a success whose kept projection does not fit the 16 KiB answer (a receipt from an earlier build), with projectionOmitted true and no projection.",
   request: { body: jsonBody(primaryAgentLinkExchangeEnvelopeSchema) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound, 409: r.conflict, 413: r.payloadTooLarge, 422: r.unprocessable },
 });
@@ -6793,7 +6793,7 @@ registry.registerPath({
 registry.registerPath({
   method: "get", path: "/api/agents/me/primary-agent-links/{linkId}/acts/{actId}", tags: ["agents"],
   summary: "Read the receipt of one of your acts over a link",
-  description: "The same live-run, person and credential checks as the act route. Returns the act's receipt here: its state, the other server's status and the projection or refusal. After seven days the receipt expires, even if it has not been purged.",
+  description: "The same live-run, person and credential checks as the act route. Returns the act's receipt here: its state, the other server's status and the projection or refusal; projectionOmitted true, with no projection, when the other server answered a success without it. After seven days the receipt expires, even if it has not been purged.",
   request: { params: z.object({ linkId: z.string().uuid(), actId: z.string().uuid() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
     410: { description: "act_receipt_expired: the audit state and status remain in details, without the projection." } },

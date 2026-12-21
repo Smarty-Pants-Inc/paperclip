@@ -154,6 +154,11 @@ export interface PrimaryAgentLinkActReceipt {
   refusal: PrimaryAgentLinkActRefusal | null;
   /** True when the projection is no longer kept (the receipt outlived it); the status still stands. */
   projectionExpired: boolean;
+  /**
+   * True when the act succeeded but its projection was left out: a receipt kept from an earlier build holds one too
+   * large to answer. The status still stands.
+   */
+  projectionOmitted: boolean;
   /** True when this call made nothing new: the answer comes from the act's receipt. */
   replayed: boolean;
 }

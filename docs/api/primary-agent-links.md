@@ -392,6 +392,11 @@ and no projection or new execution. Both success and refusal return
 `result: "settled"`, the status and `replayed: true`; a refusal includes its
 code. An unknown outcome returns `result: "outcome_unknown"` with the act id
 and the same expiry flag.
+A success whose kept projection does not fit the 16 KiB answer (a receipt
+written by an earlier build) is answered with `result: "settled"`, its own
+status, `projectionOmitted: true` and no projection: the act ran, and it is
+never answered as a refusal. The sending server stores it that way and its
+receipt answers the same status with `projectionOmitted: true` and no model.
 Each server purges receipts past their seven days, with their projections, when
 it starts, every hour and at a half's next act; the audit rows stay. The same
 act id with another request is refused `409 idempotency_conflict` on either
