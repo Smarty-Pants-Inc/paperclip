@@ -1366,6 +1366,35 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   }, 180_000);
 
+  it("purges a receipt past its seven days at server start, with no act on its half, and keeps its audit row", async () => {
+    await quietLink(2);
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const read = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "purge-read" });
+    expect(read.body.state).toBe("settled");
+    const actId = read.body.actId as string;
+    const kept = [(await receiptsOf(a, actId)).length, (await receiptsOf(b, actId)).length];
+    // Seven days pass for this receipt on both servers (its stored expiry dated back; the clock-move run moves the
+    // servers' clocks instead). Then each server starts again on its database, and no act is sent on the half.
+    for (const s of [a, b]) {
+      await s.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 60_000) }).where(eq(primaryAgentLinkActs.actId, actId));
+    }
+    const stops: Array<() => Promise<void>> = [];
+    try {
+      for (const s of [a, b]) stops.push(await s.restart());
+      await vi.waitFor(async () => {
+        expect([(await receiptsOf(a, actId)).length, (await receiptsOf(b, actId)).length]).toEqual([0, 0]);
+      }, { timeout: 30_000, interval: 250 });
+    } finally {
+      for (const stop of stops) await stop();
+    }
+    expect({ kept, gone: [(await receiptsOf(a, actId)).length, (await receiptsOf(b, actId)).length],
+      audit: [await auditRowsOf(a, actId), await auditRowsOf(b, actId)],
+      read: (await readAct(pat, w.pLinkA, actId)).body.code,
+    }).toEqual({ kept: [1, 1], gone: [0, 0],
+      audit: [[["act_sent", "settled", 200]], [["act_received", "settled", 200]]],
+      read: "act_receipt_expired" });
+  }, 120_000);
+
   it("ends the half when SB-P is replaced as Pat's primary agent, and refuses an act after", async () => {
     await quietLink(3);
     const next = await agent(b, w.ob, "Pat's next primary agent", undefined, true);

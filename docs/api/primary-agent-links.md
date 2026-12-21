@@ -375,7 +375,9 @@ not it was purged yet: the agent's read of the act and a repeat of its call are
 refused `410 act_receipt_expired`, with the act's `state` and `status` from the
 audit row in `details` and never the projection, and the act never runs again.
 A status query or a repeat that reaches the receiving server past its seven
-days is answered from its audit row there, with `projectionExpired: true`. The same
+days is answered from its audit row there, with `projectionExpired: true`.
+Each server purges receipts past their seven days, with their projections, when
+it starts, every hour and at a half's next act; the audit rows stay. The same
 act id with another request is refused `409 idempotency_conflict` on either
 server. Receipts hold no request or answer body beyond the projection.
 

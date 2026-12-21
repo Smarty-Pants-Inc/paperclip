@@ -10,7 +10,8 @@ export type PrimaryAgentLinkActRowState = "in_progress" | "settled" | "outcome_u
  * The receipt of one act over a primary agent link, on each server: one row per link, direction and act id. The act's
  * identity is the link, the act id and the hash of its request; the same id with another request is refused. A receipt
  * holds the status and the projection the act settled with, never a request or an answer body, and it is kept for a
- * bounded time (`expires_at`), after which the half's next act removes it.
+ * bounded time (`expires_at`). Past it the receipt is expired, and it is purged at server start, every hour and at the
+ * half's next act; the act's audit row stays.
  */
 export const primaryAgentLinkActs = pgTable("primary_agent_link_acts", {
   id: uuid("id").primaryKey().defaultRandom(),

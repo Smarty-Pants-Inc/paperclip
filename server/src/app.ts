@@ -202,7 +202,8 @@ import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
 import { agentChatMessageRoutes, agentPrimaryAgentLinkRoutes } from "./routes/agent-chat-messages.js";
 import {
-  configurePrimaryAgentLinkActDispatch, createPrimaryAgentLinkActDispatch, expireStalePrimaryAgentLinkActs, resumePrimaryAgentLinkActStatusQueries,
+  configurePrimaryAgentLinkActDispatch, createPrimaryAgentLinkActDispatch, expireStalePrimaryAgentLinkActs, purgeExpiredPrimaryAgentLinkActReceipts,
+  resumePrimaryAgentLinkActStatusQueries, schedulePrimaryAgentLinkActReceiptPurge,
 } from "./services/primary-agent-link-acts.js";
 import { activityRoutes } from "./routes/activity.js";
 import { dashboardRoutes } from "./routes/dashboard.js";
@@ -869,10 +870,13 @@ export async function createApp(
   // An act over a primary agent link runs its one call through these same routes, as the acting primary agent.
   configurePrimaryAgentLinkActDispatch(db, createPrimaryAgentLinkActDispatch(api, app.locals));
   // Acts a stopped process left in progress past their bound settle as outcome unknown, and never run again.
+  // Receipts past their retention are purged (their audit rows stay), now and every hour.
   // Acts sent from here whose outcome is unknown resume their status queries.
-  void expireStalePrimaryAgentLinkActs(db).then(() => resumePrimaryAgentLinkActStatusQueries(db)).catch((error) => {
-    logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link act start-up sweep failed");
-  });
+  void expireStalePrimaryAgentLinkActs(db).then(() => purgeExpiredPrimaryAgentLinkActReceipts(db))
+    .then(() => resumePrimaryAgentLinkActStatusQueries(db)).catch((error) => {
+      logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link act start-up sweep failed");
+    });
+  const stopPrimaryAgentLinkActReceiptPurge = schedulePrimaryAgentLinkActReceiptPurge(db);
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
   // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
@@ -1697,6 +1701,7 @@ export async function createApp(
   const shutdownAppServices = (): Promise<void> => {
     if (appServicesShutdown) return appServicesShutdown;
     appServicesShutdown = finishServiceShutdown(() => scheduler.stop(), async () => {
+      stopPrimaryAgentLinkActReceiptPurge();
       stopPluginWorkerSync?.();
       await loader.stopActivationTimeoutRecovery();
       await agentLifecycle.stop();

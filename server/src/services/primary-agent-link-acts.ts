@@ -15,6 +15,7 @@ import {
 import {
   PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS,
   PRIMARY_AGENT_LINK_ACT_OPERATIONS,
+  PRIMARY_AGENT_LINK_ACT_RECEIPT_PURGE_INTERVAL_MS,
   PRIMARY_AGENT_LINK_ACT_RECEIPT_RETENTION_MS,
   PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES as ACT_CODES,
   PRIMARY_AGENT_LINK_ACT_REPEAT_WINDOW_MS,
@@ -375,6 +376,27 @@ async function auditOf(tx: Db, link: PrimaryAgentLinkRow, actId: string, event: 
     eq(primaryAgentLinkAuditEvents.actId, actId), eq(primaryAgentLinkAuditEvents.event, event),
   )).orderBy(desc(primaryAgentLinkAuditEvents.createdAt)).limit(1);
   return row ?? null;
+}
+
+/**
+ * Purges every receipt on this server past its retention, with its projection, at server start and every hour. The
+ * act's identity and status stay in its audit row, which is never purged with it.
+ */
+export async function purgeExpiredPrimaryAgentLinkActReceipts(db: Db) {
+  const purged = await db.delete(primaryAgentLinkActs).where(lt(primaryAgentLinkActs.expiresAt, new Date()))
+    .returning({ id: primaryAgentLinkActs.id });
+  return purged.length;
+}
+
+/** Purges expired receipts every hour in this process, without holding it open; returns how to stop. */
+export function schedulePrimaryAgentLinkActReceiptPurge(db: Db) {
+  const timer = setInterval(() => {
+    void purgeExpiredPrimaryAgentLinkActReceipts(db).catch((error) => {
+      logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link act receipt purge failed");
+    });
+  }, PRIMARY_AGENT_LINK_ACT_RECEIPT_PURGE_INTERVAL_MS);
+  timer.unref?.();
+  return () => clearInterval(timer);
 }
 
 /** Drops this half's receipts whose time is up, scoped by its company. Their audit rows stay. */

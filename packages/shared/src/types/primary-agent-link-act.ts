@@ -51,6 +51,11 @@ export const PRIMARY_AGENT_LINK_ACT_STATEMENTS_PER_HALF = 20;
  * stays for the audit's life, and the act never runs again.
  */
 export const PRIMARY_AGENT_LINK_ACT_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * How often each server purges every receipt past its retention, with its projection. It also purges at start, and a
+ * half prunes its own at each new act. The act's audit row is never purged with it.
+ */
+export const PRIMARY_AGENT_LINK_ACT_RECEIPT_PURGE_INTERVAL_MS = 60 * 60 * 1000;
 /** The sender repeats an unsettled act only within this long of sending it. */
 export const PRIMARY_AGENT_LINK_ACT_REPEAT_WINDOW_MS = 24 * 60 * 60 * 1000;
 /**
