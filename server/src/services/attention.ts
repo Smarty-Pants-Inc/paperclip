@@ -1091,10 +1091,15 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
  */
 /**
  * A recovery hold on a chat task is routed to the chat's person only when the
- * cause asks a person to decide, not when it is an operator workspace recovery
- * or a legacy execution reconciliation. The hold itself stays board-owned.
+ * cause asks a person to decide, not when it needs an operator/admin workspace
+ * recovery or a legacy execution reconciliation. The hold itself stays
+ * board-owned. The exclusion list is closed and shorter than listing every
+ * person-actionable recovery cause produced by the heartbeat and recovery
+ * services.
  */
 const CHAT_OPERATOR_RECOVERY_CAUSES: ReadonlySet<string> = new Set([
+  "ownership_owner_unprovable",
+  "native_controller_host_unverified",
   "native_workspace_finalization_owner_unverified",
   "native_workspace_sync_out_unrecoverable",
   "native_workspace_sync_out_retry_exhausted",
@@ -1885,7 +1890,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           }
         }
 
-        const chatMembershipStatuses = await timing.time("recovery_chat_membership", () =>
+        const chatMembershipStatuses = await timing.time("lane_recovery", () =>
           loadUserMembershipStatuses(
             readDb,
             companyId,

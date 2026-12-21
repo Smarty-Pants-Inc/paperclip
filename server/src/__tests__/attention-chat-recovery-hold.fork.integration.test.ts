@@ -262,7 +262,7 @@ describeAttentionEmbeddedPostgres("attention: a hold on a chat task stays board-
     expect(recoveryCards(before)).toContain(action.id);
 
     const archived = await accessService(db).archiveMember(companyId, chatMembership.id);
-    expect(archived.member.status).toBe("archived");
+    expect(archived?.member.status).toBe("archived");
 
     const archivedMine = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
     expect(recoveryCards(archivedMine)).not.toContain(action.id);
@@ -419,5 +419,38 @@ describeAttentionEmbeddedPostgres("attention: a hold on a chat task stays board-
     expect(action).toMatchObject({ ownerType: "user", ownerUserId: CHAT_PERSON });
     const personMine = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
     expect(recoveryCards(personMine)).toContain(action.id);
+  });
+
+  it.each([
+    ["ownership_owner_unprovable", "OWN", { kind: "environment_run_lease_active", recordId: randomUUID(), proof: "no_owner_stamp" }],
+    ["native_controller_host_unverified", "NCH", { controller: { bootId: randomUUID(), pid: 4321, hostHash: null, processStartedAt: "2026-10-10T00:02:55.560Z" } }],
+  ])("keeps the admin-only %s recovery on a chat in the Company view, not the chat person's Mine", async (cause, prefix, extraEvidence) => {
+    const { companyId, workerId } = await seedCompany(prefix);
+    await seedMembership(companyId, CHAT_PERSON, "active", "operator");
+    await seedMembership(companyId, BYSTANDER, "active", "operator");
+    const chatIssueId = await insertChatIssue({ companyId, identifier: `${prefix}-1`, assigneeAgentId: workerId });
+
+    const action = await insertBoardHold({
+      companyId,
+      sourceIssueId: chatIssueId,
+      cause,
+      ownerAgentId: workerId,
+      evidence: { runId: randomUUID(), ...extraEvidence },
+    });
+    expect(action).toMatchObject({ ownerType: "board", ownerUserId: null });
+    expect(await storedOwner(action.id)).toEqual({ ownerType: "board", ownerUserId: null });
+
+    const personMine = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
+    expect(recoveryCards(personMine)).not.toContain(action.id);
+    const bystanderMine = await attentionService(db).list(companyId, { userId: BYSTANDER, view: "mine" });
+    expect(recoveryCards(bystanderMine)).not.toContain(action.id);
+
+    const company = await attentionService(db).list(companyId, { userId: BYSTANDER, view: "company" });
+    const card = company.items.find((item) => item.sourceKind === "recovery_action" && item.subject.id === action.id);
+    expect(card).toMatchObject({
+      audience: { kind: "company" },
+      relatedIssue: { id: chatIssueId, identifier: `${prefix}-1` },
+      subject: { metadata: { cause, ownerType: "board", ownerUserId: null } },
+    });
   });
 });
