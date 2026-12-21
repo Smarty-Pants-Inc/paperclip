@@ -24,6 +24,10 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-sidebar-follows-mark.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-invite-binds-primary.config.ts",
       "mode": "strict"
     },
