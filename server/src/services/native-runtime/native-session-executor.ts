@@ -19243,10 +19243,8 @@ async function executePaperclipNativeSessionAttempt(
           if (!stillWritable) rejectStaleFailureOwner();
           throw unsettledFailure;
         }
-        if (identityRefused && executionStatusDeliveryId && updatedRun.nativeSessionId && updatedRun.nativeIssueId) {
-          await bindRefusedPiSession(tx, { companyId: updatedRun.companyId, agentId: updatedRun.agentId,
-            issueId: updatedRun.nativeIssueId, sessionId: updatedRun.nativeSessionId, runId: updatedRun.id });
-        }
+        const piCheckpointBinding = identityRefused && executionStatusDeliveryId
+          ? await bindRefusedPiSession(tx, updatedRun, failureTask) : null;
         // A run that left running wakes its workspace-busy waiters once this
         // transaction commits, never under its run lock.
         if (runBeforeWrite?.status === "running" && executionStatusDeliveryId !== null)
@@ -19301,6 +19299,7 @@ async function executePaperclipNativeSessionAttempt(
             failureCode,
             failureDetail: outputRedactor.redact({
               message,
+              ...(piCheckpointBinding ? { piCheckpointBinding } : {}),
               ...(providerFailure ? { providerFailure } : {}),
               ...(receivedProviderFailure ? { receivedProviderFailure } : {}),
               ...(recoveryProviderFailure ? { recoveryProviderFailure } : {}),

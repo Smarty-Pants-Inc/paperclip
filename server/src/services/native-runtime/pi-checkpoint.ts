@@ -1,5 +1,5 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
-import { agentTaskSessions, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentTaskSessions, heartbeatRunEvents, heartbeatRuns, type Db, type issues } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { validatePrpEvent } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
@@ -82,13 +82,32 @@ export async function withPiCheckpoint(db: Reader, input: {
   return saved ? { ...params, paperclipPiCheckpoint: saved } : params;
 }
 
-// A refused resume supplies no verified writer identity. Preserve the pointer,
-// the audience and the last writer. No destination may resume on this evidence.
-export async function bindRefusedPiSession(tx: Pick<Db, "update">, input: Session) {
-  const mark = { state: "opaque", reportedByRunId: input.runId };
-  await tx.update(agentTaskSessions).set({
-    sessionParamsJson: sql`jsonb_set(${agentTaskSessions.sessionParamsJson}, '{paperclipPiCheckpoint}', ${JSON.stringify(mark)}::jsonb)`,
-  }).where(and(eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId),
-    eq(agentTaskSessions.taskKey, input.issueId), eq(agentTaskSessions.adapterType, "paperclip_runner"),
-    sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${input.sessionId}`));
+// Failure settlement already holds the issue lock. Check its generation there,
+// then compare the writer in the UPDATE itself: a session can span many turns.
+export async function bindRefusedPiSession(
+  tx: Pick<Db, "update">,
+  run: typeof heartbeatRuns.$inferSelect,
+  issue: typeof issues.$inferSelect | undefined,
+) {
+  if (!issue || issue.companyId !== run.companyId || issue.id !== run.nativeIssueId || !run.nativeSessionId ||
+      (issue.conversationAgentId && issue.conversationAgentId !== run.agentId)) return "session_changed";
+  if (issue.conversationAgentId && run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) {
+    return "generation_changed";
+  }
+  const writer = run.runnerProfileJson?.piResumeSourceRunId;
+  if (typeof writer !== "string" || !isUuidLike(writer) || writer === run.id) return "writer_unknown";
+
+  const params = agentTaskSessions.sessionParamsJson;
+  const mark = { state: "opaque", reportedByRunId: run.id };
+  const [bound] = await tx.update(agentTaskSessions).set({
+    sessionParamsJson: sql`jsonb_set(${params}, '{paperclipPiCheckpoint}', ${JSON.stringify(mark)}::jsonb)`,
+  }).where(and(
+    eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
+    eq(agentTaskSessions.taskKey, issue.id), eq(agentTaskSessions.adapterType, "paperclip_runner"),
+    sql`${params}->>'sessionId' = ${run.nativeSessionId}`,
+    eq(agentTaskSessions.lastRunId, writer),
+    // A legacy row may have no report. Never replace a different report, even if the pointer did not move.
+    sql`(${params}->'paperclipPiCheckpoint' is null or ${params}#>>'{paperclipPiCheckpoint,reportedByRunId}' = ${writer})`,
+  )).returning({ id: agentTaskSessions.id });
+  return bound ? "bound" : "checkpoint_changed";
 }

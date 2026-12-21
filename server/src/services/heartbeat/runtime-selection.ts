@@ -1677,6 +1677,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                 ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
                 : nativeResumeCheckpoint
                   ? {
+                      // Rebinding gives the checkpoint this run's identity. Keep its source for a refused resume.
+                      ...(nativeResumeCheckpoint.driverKind === "pi_rpc" && previousNativeRun
+                        ? { piResumeSourceRunId: previousNativeRun.id } : {}),
                       sessionCheckpoint:
                         nativeResumeCheckpoint as unknown as Record<
                           string,
