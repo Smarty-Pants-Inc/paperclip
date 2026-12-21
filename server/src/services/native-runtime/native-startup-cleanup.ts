@@ -1,6 +1,9 @@
 import { notifyQueuedRunDispatch } from "../run-dispatch-notifications.js";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, is, isNull, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, sandboxCreationOperations, type Db } from "@paperclipai/db";
+// Fork: retry deadlock victims on the run-start issue-lock cleanup transactions.
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { conflict } from "../../errors.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -77,50 +80,56 @@ export async function requestNativeStartupCleanup(db: Db, input: {
   const [binding] = await db.select({ issueId: nativeRunFinalizations.issueId }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)));
   if (!binding) return false;
-  const requested = await db.transaction(async tx => {
-    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, binding.issueId))).for("update");
-    const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
-      eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId))).for("update");
-    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
-      eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.agentId, input.agentId))).for("update");
-    if (!run || !coordinator || run.runtimeMode !== "native" || run.status !== "running" || run.sessionIdAfter || coordinator.resultId ||
-        isNativeRunnerOwnershipHeld(run)) return false;
-    const existing = readNativeStartupCleanup(run);
-    if (existing) return existing.contextId === input.contextId;
-    if (coordinator.leaseOwner !== input.leaseOwner) return false;
-    const leases = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
-      eq(environmentLeases.heartbeatRunId, input.runId), input.leaseId ? eq(environmentLeases.id, input.leaseId) : undefined,
-      sql`${environmentLeases.metadata}->>'runnerTaskLease' = 'true'`)).for("update");
-    if (leases.length !== 1 || !leases[0]!.providerLeaseId) throw new Error("Native startup cleanup lease unavailable");
-    const lease = leases[0]!;
-    const activity = await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system",
-      actorId: "native-startup-cleanup", action: "native.startup_cleanup_requested", entityType: "heartbeat_run", entityId: run.id,
-      agentId: run.agentId, runId: run.id, issueId: run.nativeIssueId ?? undefined,
-      details: { contextId: input.contextId, deadlineAtMs: input.deadlineAtMs, leaseId: lease.id,
-        controllerGeneration: coordinator.controllerGeneration, reason: "startup_worker_unsettled" } });
-    if (!activity.activity?.id) throw new Error("Native startup cleanup audit unavailable");
-    publication = activity.publication;
-    const preparation = lease.metadata?.runnerTaskStartup as { contextId?: unknown; runId?: unknown } | undefined;
-    const marker: NativeStartupCleanup = { schema: "paperclip.native-startup-cleanup.v1", companyId: run.companyId, agentId: run.agentId,
-      runId: run.id, contextId: input.contextId, deadlineAtMs: input.deadlineAtMs, leaseOwner: input.leaseOwner,
-      controllerGeneration: coordinator.controllerGeneration, attempt: coordinator.attempt, leaseId: lease.id,
-      taskId: lease.providerLeaseId!, requiresPreparationStop: input.requiresPreparationStop ||
-        (preparation?.contextId === input.contextId && preparation.runId === run.id), state: "pending", auditId: activity.activity.id };
-    await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionFinalization);
-    await notifyDeliveryWork(tx, DELIVERY_QUEUES.environmentCleanup);
-    await tx.update(heartbeatRuns).set({ errorCode: NATIVE_STARTUP_CLEANUP_PENDING,
-      error: "Native startup timed out. Cancellation and verified cleanup are pending.",
-      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ nativeStartupCleanup: marker,
-        startupCancellation: { ...run.resultJson?.startupCancellation as object, requestedAt: new Date().toISOString() } })}::jsonb`,
-      updatedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
-    await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: NATIVE_STARTUP_CLEANUP_PENDING,
-      nextAttemptAt: null, controlDeadlineAt: new Date(), recoveryState: "blocked", updatedAt: new Date() })
-      .where(eq(nativeRunFinalizations.runId, run.id));
-    await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
-      runnerTaskRetiring: true, runnerTaskStartupCleanup: { contextId: marker.contextId, requiresPreparationStop: marker.requiresPreparationStop },
-    })}::jsonb`, updatedAt: new Date() }).where(eq(environmentLeases.id, lease.id));
-    return true;
-  });
+  // Fork: retry the whole cleanup transaction when this caller owns it, resetting
+  // the post-commit activity publication for each attempt.
+  const runAttempt = () => {
+    publication = null;
+    return db.transaction(async tx => {
+      await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, binding.issueId))).for("update");
+      const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
+        eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId))).for("update");
+      const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.agentId, input.agentId))).for("update");
+      if (!run || !coordinator || run.runtimeMode !== "native" || run.status !== "running" || run.sessionIdAfter || coordinator.resultId ||
+          isNativeRunnerOwnershipHeld(run)) return false;
+      const existing = readNativeStartupCleanup(run);
+      if (existing) return existing.contextId === input.contextId;
+      if (coordinator.leaseOwner !== input.leaseOwner) return false;
+      const leases = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
+        eq(environmentLeases.heartbeatRunId, input.runId), input.leaseId ? eq(environmentLeases.id, input.leaseId) : undefined,
+        sql`${environmentLeases.metadata}->>'runnerTaskLease' = 'true'`)).for("update");
+      if (leases.length !== 1 || !leases[0]!.providerLeaseId) throw new Error("Native startup cleanup lease unavailable");
+      const lease = leases[0]!;
+      const activity = await persistActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system",
+        actorId: "native-startup-cleanup", action: "native.startup_cleanup_requested", entityType: "heartbeat_run", entityId: run.id,
+        agentId: run.agentId, runId: run.id, issueId: run.nativeIssueId ?? undefined,
+        details: { contextId: input.contextId, deadlineAtMs: input.deadlineAtMs, leaseId: lease.id,
+          controllerGeneration: coordinator.controllerGeneration, reason: "startup_worker_unsettled" } });
+      if (!activity.activity?.id) throw new Error("Native startup cleanup audit unavailable");
+      publication = activity.publication;
+      const preparation = lease.metadata?.runnerTaskStartup as { contextId?: unknown; runId?: unknown } | undefined;
+      const marker: NativeStartupCleanup = { schema: "paperclip.native-startup-cleanup.v1", companyId: run.companyId, agentId: run.agentId,
+        runId: run.id, contextId: input.contextId, deadlineAtMs: input.deadlineAtMs, leaseOwner: input.leaseOwner,
+        controllerGeneration: coordinator.controllerGeneration, attempt: coordinator.attempt, leaseId: lease.id,
+        taskId: lease.providerLeaseId!, requiresPreparationStop: input.requiresPreparationStop ||
+          (preparation?.contextId === input.contextId && preparation.runId === run.id), state: "pending", auditId: activity.activity.id };
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionFinalization);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.environmentCleanup);
+      await tx.update(heartbeatRuns).set({ errorCode: NATIVE_STARTUP_CLEANUP_PENDING,
+        error: "Native startup timed out. Cancellation and verified cleanup are pending.",
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ nativeStartupCleanup: marker,
+          startupCancellation: { ...run.resultJson?.startupCancellation as object, requestedAt: new Date().toISOString() } })}::jsonb`,
+        updatedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      await tx.update(nativeRunFinalizations).set({ phase: "terminal_failure", failureCode: NATIVE_STARTUP_CLEANUP_PENDING,
+        nextAttemptAt: null, controlDeadlineAt: new Date(), recoveryState: "blocked", updatedAt: new Date() })
+        .where(eq(nativeRunFinalizations.runId, run.id));
+      await tx.update(environmentLeases).set({ metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({
+        runnerTaskRetiring: true, runnerTaskStartupCleanup: { contextId: marker.contextId, requiresPreparationStop: marker.requiresPreparationStop },
+      })}::jsonb`, updatedAt: new Date() }).where(eq(environmentLeases.id, lease.id));
+      return true;
+    });
+  };
+  const requested = is(db, PgTransaction) ? await runAttempt() : await retryTransientLockContention(runAttempt);
   if (publication && options.publish !== false) publishActivity(publication);
   return requested;
 }
@@ -154,7 +163,8 @@ export async function verifyNativeStartupCleanup(db: Db, run: Run, release: () =
   if (!stopped(lease)) { await release(); lease = await read(); }
   if (!stopped(lease)) throw conflict("Task cleanup is still pending", { code: NATIVE_STARTUP_CLEANUP_PENDING });
   await assertStartupCreationsStopped(db, marker);
-  await db.transaction(async tx => {
+  // Fork: retry a deadlock victim on the verification issue-lock transaction.
+  await retryTransientLockContention(() => db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, run.nativeIssueId!))).for("update");
     const [coordinator] = await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id)).for("update");
     const [current] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)).for("update");
@@ -168,14 +178,15 @@ export async function verifyNativeStartupCleanup(db: Db, run: Run, release: () =
     await assertStartupCreationsStopped(tx as unknown as Db, marker);
     await tx.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{nativeStartupCleanup,state}', '"complete"'::jsonb)`, updatedAt: new Date() })
       .where(eq(heartbeatRuns.id, run.id));
-  });
+  }));
 }
 
 export async function acknowledgeNativeStartupCleanup(db: Db, input: { companyId: string; runId: string }): Promise<boolean> {
   const [binding] = await db.select({ issueId: nativeRunFinalizations.issueId }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId)));
   if (!binding) return false;
-  return db.transaction(async tx => {
+  // Fork: retry a deadlock victim on the acknowledgement issue-lock transaction.
+  return retryTransientLockContention(() => db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, binding.issueId))).for("update");
     const [owner] = await tx.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, input.runId)).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)).for("update");
@@ -193,5 +204,5 @@ export async function acknowledgeNativeStartupCleanup(db: Db, input: { companyId
     await tx.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null, controlDeadlineAt: null, recoveryState: null,
       failureCode: "native_retry_cancelled", updatedAt: new Date() }).where(and(eq(nativeRunFinalizations.runId, input.runId), isNull(nativeRunFinalizations.resultId)));
     return true;
-  });
+  }));
 }
