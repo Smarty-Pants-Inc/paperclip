@@ -35,6 +35,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { seedCompanyWithBoardAccess } from "./helpers/route-test-harness.js";
+import { acknowledgeBlockedNotice } from "./helpers/stop-relay.fork.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -520,6 +522,64 @@ describePostgres("low-trust child stop relay on every path", () => {
     expect(turn!.wakeupRequestId).not.toBe(intent!.id);
     expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.parentId)))
       .toEqual([{ status: "in_progress" }]);
+  });
+
+  it.each(["native", "recovery"])("keeps a private %s stop out of a wider parent thread without an eligible recipient", async path => {
+    const f = await seedRelayFixture({ nativeRun: path === "native" });
+    await db.update(issues).set({ visibility: "private", privacyRootIssueId: f.childId }).where(eq(issues.id, f.childId));
+    await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.parentId));
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: f.childId, relatedIssueId: f.parentId, type: "blocks" });
+    if (path === "native") await commitNativeStatus(f as NativeRelayFixture, "blocked");
+    else {
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.childId));
+      await recoveryService(db, { enqueueWakeup: heartbeatService(db).wakeup }).escalateStrandedRecoveryIssueInPlace({
+        issue: issue!, previousStatus: "in_progress", latestRun: null,
+      });
+    }
+    expect(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.childId))).toEqual([{ status: "blocked" }]);
+    const state = await parentRelayState(f.parentId, f.parentAgentId, f.childId);
+    expect([state.comments.length, state.activities.length, state.wakes.length]).toEqual([0, 0, 0]);
+  });
+
+  it.each(["open", "private"])("checks child privacy (%s) on a wider, unassigned parent without a dependency", async visibility => {
+    const f = await seedRelayFixture({ nativeRun: true }) as NativeRelayFixture;
+    if (visibility === "private") await db.update(issues).set({ visibility, privacyRootIssueId: f.childId }).where(eq(issues.id, f.childId));
+    await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.parentId));
+    await commitNativeStatus(f, "blocked");
+    const state = await parentRelayState(f.parentId, f.parentAgentId, f.childId);
+    expect(state.wakes).toEqual([]);
+    if (visibility === "open") expect(state.comments).toMatchObject([{ body: expect.stringContaining(f.childIdentifier) }]);
+    else expect([state.comments.length, state.activities.length]).toEqual([0, 0]);
+  });
+
+  it.each(["native", "last child cancelled"])("only the safe child notice reaches a wider assigned parent: %s", async path => {
+    const f = await seedRelayFixture({ nativeRun: path === "native" });
+    await db.update(issues).set({ visibility: "private", privacyRootIssueId: f.childId,
+      createdByUserId: f.boardActor.userId }).where(eq(issues.id, f.childId));
+    await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 3_600_000) }).where(eq(issues.id, f.parentId));
+    if (path === "native") await commitNativeStatus(f as NativeRelayFixture, "blocked");
+    else await request(routeApp(f.boardActor)).patch(`/api/issues/${f.childId}`).send({ status: "cancelled" }).expect(200);
+    await dispatch(f);
+    const { comments, activities, wakes } = await parentRelayState(f.parentId, f.parentAgentId, f.childId);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId));
+    expect(comments).toMatchObject([{ body: "A child task needs attention. Check this task's children." }]);
+    expect(runs).toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comments[0]!.id } }]);
+    const visible = JSON.stringify([comments, activities, wakes, runs]);
+    for (const field of [f.childId, f.childIdentifier, f.childAgentId, "childStatus", "Contained child task"]) expect(visible).not.toContain(field);
+  });
+
+  it.each(["checkout", "response_wake"])("a parent notice cannot release a manual block through %s", async path => {
+    const f = await seedRelayFixture({ nativeRun: true }) as NativeRelayFixture;
+    await request(routeApp(f.boardActor)).patch(`/api/issues/${f.parentId}`).send({
+      status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the signed form" },
+    }).expect(200);
+    await commitNativeStatus(f, "blocked");
+    closeProcessRunAdmission();
+    try {
+      await acknowledgeBlockedNotice(db, f.companyId, f.parentId, path);
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
   });
 
   it.each(["route", "native", "recovery"])("keeps a person's unrelated parent block during a %s stop notice", async path => {
