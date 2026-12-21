@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { userWorkspacePreferences, type Db } from "@paperclipai/db";
 import type { UpdateWorkspacePreference, WorkspacePreference } from "@paperclipai/shared";
 import { persistActivity, publishActivity } from "./activity-log.js";
@@ -13,6 +13,8 @@ export function workspacePreferenceService(db: Db) {
       userId,
       coordinatorWorkspaceEnabled: !(row?.classicWorkspaceEnabled ?? false),
       timeZone: row?.timeZone ?? null,
+      // Left out until the person makes a first choice, so a preference without one reads as before.
+      ...(row && Object.keys(row.reasoningDisplay).length > 0 ? { reasoningDisplay: row.reasoningDisplay } : {}),
       updatedAt: row?.updatedAt.toISOString() ?? null,
     };
   }
@@ -27,12 +29,17 @@ export function workspacePreferenceService(db: Db) {
         }),
         ...(update.timeZone === undefined ? {} : { timeZone: update.timeZone }),
       };
+      const entry = update.reasoningDisplay && { [update.reasoningDisplay.agentId]: update.reasoningDisplay.display };
       const result = await db.transaction(async tx => {
         const txDb = tx as unknown as Db;
-        await tx.insert(userWorkspacePreferences).values({ userId, ...changes })
+        await tx.insert(userWorkspacePreferences).values({ userId, ...changes, ...(entry && { reasoningDisplay: entry }) })
           .onConflictDoUpdate({
             target: userWorkspacePreferences.userId,
-            set: { ...changes, updatedAt: new Date() },
+            // Merge one agent's entry: another browser's choice for another agent stays.
+            // An import from browser storage goes first, so a choice already saved wins.
+            set: { ...changes, ...(entry && { reasoningDisplay: update.reasoningDisplay?.onlyIfUnset
+              ? sql`${JSON.stringify(entry)}::jsonb || ${userWorkspacePreferences.reasoningDisplay}`
+              : sql`${userWorkspacePreferences.reasoningDisplay} || ${JSON.stringify(entry)}::jsonb` }), updatedAt: new Date() },
           });
         const { publication } = await persistActivity(txDb, {
           companyId, actorType: "user", actorId: userId,
