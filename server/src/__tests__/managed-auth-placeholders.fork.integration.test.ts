@@ -7,7 +7,7 @@ import { managedAiSessionFingerprintConfig } from "@paperclipai/adapter-utils/ma
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { aiConnectionService } from "../services/ai-connections.js";
-import type { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
+import { AI_AUTH_ENV_KEYS, type prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { companySkillService } from "../services/company-skills.js";
 import { secretService } from "../services/secrets.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -15,7 +15,7 @@ import { prepareHeartbeatExecutionConfiguration } from "../services/heartbeat/ex
 import { WarmTurnPrepareCache } from "../services/heartbeat/warm-turn-prepare-cache.js";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
 import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
-import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
+import { attachPaperclipSessionMetadataToSessionParams, buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
@@ -42,10 +42,10 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
     home?.cleanup();
   });
 
-  async function fixture(pi = true) {
+  async function fixture(pi = true, storedEnv: Record<string, string> = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), sessionId = randomUUID(), user = randomUUID();
     const config = { ...(pi ? { provider: "pi_rpc" } : { provider: "acpx", acpxAgent: "claude" }),
-      model: "paperclip/test-model", paperclipSkillSync: { desiredSkills: [] } };
+      model: "paperclip/test-model", env: storedEnv, paperclipSkillSync: { desiredSkills: [] } };
     await db.insert(companies).values({ id: companyId, name: "Managed AI", issuePrefix: `K${companyId.slice(0, 6)}` });
     await db.insert(authUsers).values({ id: user, name: "Member", email: `${user}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalId: user, principalType: "user", status: "active", membershipRole: "member" });
@@ -58,7 +58,7 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
     await db.insert(issues).values({ id: issueId, companyId, assigneeAgentId: agentId, responsibleUserId: user, title: "Keep the thread", status: "in_progress" });
     const state = createHeartbeatRunState(db);
     const warmPrepareCache = new WarmTurnPrepareCache();
-    async function turn(writer: "before" | "expanded" | "current", opts: { warm?: boolean; value?: string; omitLegacy?: boolean } = {}) {
+    async function turn(writer: "before" | "expanded" | "current", opts: { warm?: boolean; value?: string; omitLegacy?: boolean; omitOther?: boolean } = {}) {
       if (!opts.warm) warmPrepareCache.invalidate({ companyId, agentId, issueId });
       const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
       const context: Record<string, unknown> = { issueId };
@@ -86,9 +86,13 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
         const runtimeEnv = configured.runtimeConfig.env as Record<string, unknown>;
         for (const key of [...additions, "OPENAI_API_KEY"]) expect(runtimeEnv[key] === "").toBe(true);
         const env = { ...runtimeEnv };
-        if (writer === "before") for (const key of additions) delete env[key];
+        if (writer === "before") {
+          for (const key of additions) delete env[key];
+          Object.assign(env, storedEnv);
+        }
         if (opts.value) env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT = opts.value;
         if (opts.omitLegacy) delete env.OPENAI_API_KEY;
+        if (opts.omitOther) delete env.OTHER_BLANK;
         const configForTurn = { ...configured.runtimeConfig, env };
         // The two historical writers used the stock home/credential normalization
         // and hashed every supplied key. Run that step once for those references,
@@ -129,7 +133,15 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
         const metadata = { ...session.sessionConfigMetadata, aiCredentialIdentity: managed.sessionIdentity };
         await state.upsertTaskSession({ companyId, agentId, adapterType: agent.adapterType, taskKey: issueId, lastRunId: run.id,
           sessionDisplayId: "kept-thread", lastError: null, sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId }, session.configuredModel, metadata) });
-        return { session, metadata, execution, previousRun };
+        // Keep the real gateway's assembled env and normalize only the random
+        // fixture identities so this hash is reproducible across databases.
+        const golden = await buildEffectiveRunSessionConfigMetadata({ adapterType: "paperclip_runner", managedAiHome: managed.home,
+          effectiveAdapterConfig: { provider: "pi_rpc", model: "paperclip/test-model",
+            managedAiConnection: { provider: "anthropic", method: "api_key", mode: "delegated", sessionIdentity: "fixture-session" },
+            env: managed.config.env },
+          agentRuntimeConfig: {}, issueOverrides: null, workspaceConfig: {}, environment: null,
+          environmentEnv: null, projectEnv: null, routineEnv: null, runtimeSkills: [] });
+        return { session, metadata, execution, previousRun, golden, envKeys: Object.keys(managed.config.env) };
       } finally { await managed?.cleanup(); }
     }
     return { turn, sessionId, changeModel: () => db.update(agents).set({ adapterConfig: { ...config, model: "paperclip/changed" } }).where(eq(agents.id, agentId)) };
@@ -141,6 +153,7 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
     const next = await f.turn("current", { warm });
     expect.soft(next.session.resetTaskSession, next.session.sessionResetReason ?? "kept").toBe(false);
     expect.soft(next.session.taskResumeSessionId).toBe(f.sessionId);
+    expect.soft(next.session.sessionConfigFreshness.keptCandidateIndex).toBeUndefined();
     expect.soft(next.metadata.fingerprint).toBe(prior.metadata.fingerprint);
     expect.soft(rebindNativeSessionCheckpoint({ previousRun: prior.previousRun, currentExecution: next.execution })?.sessionId).toBe("kept-thread");
     const rollback = await f.turn("before");
@@ -163,6 +176,47 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
     const next = await f.turn("current", change);
     expect(next.metadata.fingerprint).not.toBe(prior.metadata.fingerprint);
     expect(next.session.resetTaskSession).toBe(true);
+  });
+
+  it("matches the managed gateway writer on 8b07c495, including every current auth placeholder", async () => {
+    const f = await fixture();
+    const { golden, envKeys } = await f.turn("current");
+    expect(AI_AUTH_ENV_KEYS.every(key => envKeys.includes(key))).toBe(true);
+    expect(golden.categoryFingerprints.adapterConfig).toBe("v1:sha256:96b6eae08fad2a260827403d01af2659413d0768ccb1a4d14d43c44a417ef700");
+    expect(golden.fingerprint).toBe("v1:sha256:6e2ba174c9944ccee1e8a84f68cebde701ba58f37a706344f414d12826bde366");
+  });
+
+  it("adding another blank auth placeholder does not change the saved session", async () => {
+    const f = await fixture();
+    const original = await f.turn("current");
+    // Exercise a future addition through the real env builder in this isolated suite.
+    const future = "FUTURE_MANAGED_PROVIDER_TOKEN";
+    const keys: string[] = AI_AUTH_ENV_KEYS as unknown as string[];
+    keys.push(future);
+    try {
+      const next = await f.turn("current");
+      expect(next.envKeys).toContain(future);
+      expect(next.metadata.fingerprint).toBe(original.metadata.fingerprint);
+    } finally { keys.pop(); }
+  });
+
+  it("does not mask a stored setting that the new runtime actually blanks", async () => {
+    const f = await fixture(true, { CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT: "1" });
+    await f.turn("before");
+    expect((await f.turn("current")).session.resetTaskSession).toBe(true);
+  });
+
+  it("keeps ordinary user blanks binding", async () => {
+    const f = await fixture(true, { OTHER_BLANK: "" });
+    await f.turn("current");
+    expect((await f.turn("current", { omitOther: true })).session.resetTaskSession).toBe(true);
+  });
+
+  it("allows the existing qualified Pi model switch", async () => {
+    const f = await fixture();
+    await f.turn("current");
+    await f.changeModel();
+    expect((await f.turn("current")).session.taskResumeSessionId).toBe(f.sessionId);
   });
 
   it("still resets on a binding model change", async () => {
