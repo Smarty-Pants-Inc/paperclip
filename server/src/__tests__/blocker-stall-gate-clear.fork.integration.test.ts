@@ -523,6 +523,60 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { stop(); }
   }, 60_000);
 
+  it("keeps a broken-manager waiter without a new refusal on the real stop release and wakes it once on the real chain repair", async () => {
+    const { coordinator: work } = await startWorker();
+    const f = await baseFixture("blocked");
+    const waiter = { agentId: f.agentId, issueId: f.waiterId };
+    const managerId = randomUUID();
+    await db.insert(agents).values({ id: managerId, companyId: f.companyId, name: "Terminated manager", status: "terminated", role: "manager",
+      adapterType: "process", adapterConfig: { command: "true" } });
+    await db.update(agents).set({ reportsTo: managerId }).where(eq(agents.id, f.agentId));
+    const held = await holdWorkspaceForEndedWriter(f, waiter, "main");
+    await markWaiterSetupRefused(f, waiter);
+    // A runnable waiter on the same held workspace makes the release pass's
+    // completion observable before we assert the broken waiter has no refusal.
+    const witness = { agentId: randomUUID(), issueId: "ffffffff-ffff-4fff-8fff-ffffffffffff" };
+    await db.insert(agents).values({ id: witness.agentId, companyId: f.companyId, name: "Witness waiter", status: "idle", role: "engineer",
+      adapterType: "process", adapterConfig: { command: "true" } });
+    await db.insert(issues).values({ id: witness.issueId, companyId: f.companyId, title: "Waiting task witness", status: "blocked",
+      assigneeAgentId: witness.agentId, responsibleUserId: f.userId });
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: f.blockerId, relatedIssueId: witness.issueId, type: "blocks" });
+    await db.update(issues).set({ executionWorkspaceId: held.workspaceId }).where(eq(issues.id, witness.issueId));
+    await markWaiterSetupRefused(f, witness);
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, held.leaseId));
+    const prepared = await prepareSandboxStopAndRetain(db, lease!);
+    expect(prepared).toMatchObject({ status: "pending_cleanup", failureReason: "sandbox_stop_pending" });
+    await db.transaction(tx => notifyCompanyRecovery(tx, f.companyId));
+    await expectDeadline(work, 60);
+    expect(await stalledWakes(f.companyId, f.waiterId)).toEqual([]);
+    const skipped = () => db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, f.agentId),
+      eq(agentWakeupRequests.status, "skipped"), sql`${agentWakeupRequests.payload}->>'issueId' = ${f.waiterId}`));
+    expect(await skipped()).toEqual([]);
+    const settled = await settleStopOnlyCleanup(db, prepared!, {
+      attemptId: String(prepared!.metadata!.pendingCleanupAttemptId),
+      receipt: { providerLeaseId: held.providerLeaseId, state: "stopped" },
+    });
+    expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
+    // The release pass finishes both waiters: the witness wakes, and the broken
+    // manager chain saves no refusal for the other waiter.
+    await vi.waitFor(async () => expect(await stalledWakes(f.companyId, witness.issueId)).toHaveLength(1),
+      { timeout: 5_000, interval: 100 });
+    expect(await skipped()).toEqual([]);
+    expect(await stalledWakes(f.companyId, f.waiterId)).toEqual([]);
+    // The real agent configuration route repairs reportsTo within the refusal wait.
+    const repaired = await patchAgent(f.companyId, f.userId, f.agentId, { reportsTo: null });
+    expect(repaired.status, JSON.stringify(repaired.body)).toBe(200);
+    await vi.waitFor(async () => expect(await stalledWakes(f.companyId, f.waiterId)).toHaveLength(1),
+      { timeout: 5_000, interval: 100 });
+    expect(await stalledWakes(f.companyId, f.waiterId)).toMatchObject([{ agentId: f.agentId, reason: "issue_blocker_stalled" }]);
+    expect(await skipped()).toEqual([]);
+    await heartbeat!.drainActiveRunExecutions();
+    await recoveryService(db, { enqueueWakeup: heartbeat!.wakeup }).reconcileActiveRecoveryActions({ companyId: f.companyId });
+    expect(await stalledWakes(f.companyId, f.waiterId)).toHaveLength(1);
+    expect(errors).toEqual([]);
+  }, 60_000);
+
   it("does not signal on a failed or partial stop receipt, another workspace, or a paused waiter", async () => {
     const { coordinator: work } = await startWorker();
     const f = await baseFixture("blocked");

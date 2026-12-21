@@ -10,7 +10,8 @@ import { notifyStrandedAgentStatus } from "./live-run-recovery-notifications.js"
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyAgentConfigurationDispatch } from "./run-dispatch-notifications.js";
 import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
-import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
+import { notifyIssueRecovery, notifyStallGateRelease } from "./issue-recovery-notifications.js";
+import { listInvalidOrgChainDescendantIds } from "./agent-invokability.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -81,7 +82,17 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     // A new manager can make this agent's reports invokable again (or not)
     // without writing any of their tasks, so recovery re-checks every task:
     // a chat message held for a broken reporting chain is then delivered.
-    if (data.reportsTo !== existing.reportsTo) await notifyIssueRecovery(db, { companyId: existing.companyId, everyTask: true });
+    if (data.reportsTo !== existing.reportsTo) {
+      await notifyIssueRecovery(db, { companyId: existing.companyId, everyTask: true });
+      // Signal the repaired agent and its reports as a stall gate release, so
+      // a saved refusal backoff does not keep their waiters asleep.
+      const companyAgents = await db.select({ id: agents.id, companyId: agents.companyId, name: agents.name,
+        status: agents.status, reportsTo: agents.reportsTo }).from(agents).where(eq(agents.companyId, existing.companyId));
+      const affected = [existing.id, ...listInvalidOrgChainDescendantIds(existing.id, companyAgents)];
+      for (const agentId of new Set(affected)) {
+        await notifyStallGateRelease(db, existing.companyId, { agentId });
+      }
+    }
   }
 
   if (data.name !== undefined) {

@@ -450,15 +450,15 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     }
     return agentAcceptsWakes.get(agentId)!;
   };
-  // A targeted gate release names one agent, even when the scan spans pages.
-  let gateInvokable: boolean | undefined;
+  // A targeted gate release may scan several waiters (for example one workspace),
+  // so check invokability per agent.
+  const gateInvokable = new Map<string, boolean>();
   const gateAgentCanWake = async (agentId: string) => {
-    if (gateInvokable === undefined) {
+    if (!gateInvokable.has(agentId)) {
       const [agent] = await db.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, opts.companyId!)));
-      gateInvokable = !!agent && parseHeartbeatPolicy(agent).wakeOnDemand && (await evaluateAgentInvokabilityFromDb(db, agent)).invokable;
-      agentAcceptsWakes.set(agentId, gateInvokable);
+      gateInvokable.set(agentId, !!agent && parseHeartbeatPolicy(agent).wakeOnDemand && (await evaluateAgentInvokabilityFromDb(db, agent)).invokable);
     }
-    return gateInvokable;
+    return gateInvokable.get(agentId)!;
   };
 
   for (const stall of stalled) {
@@ -553,6 +553,13 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
           continue;
         }
+        // A targeted release is not a new refusal: when the reporting chain
+        // cannot run, defer before admission so no refusal is saved for it.
+        if (target && !(await gateAgentCanWake(waiter.assigneeAgentId!))) {
+          result.deferred += 1;
+          retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
+          continue;
+        }
         // A private stalled issue's details never reach an agent that cannot read it.
         const readable = await agentCanRead(waiter.assigneeAgentId!, waiter.responsibleUserId, stall);
         if (maker && !readable) { result.failed += 1; continue; } // Revalidate the maker on the next recovery pass.
@@ -601,7 +608,9 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
               eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
               isNull(agentWakeupRequests.runId),
-              refusalRequestId ? eq(agentWakeupRequests.id, refusalRequestId) : undefined,
+              // Keep the exact receipt predicate: without an id, never attribute
+              // another skipped request to this failed enqueue.
+              refusalRequestId ? eq(agentWakeupRequests.id, refusalRequestId) : sql`false`,
               prior?.lastRequestedAt
                 ? sql`${agentWakeupRequests.requestedAt} > ${prior.lastRequestedAt}::timestamptz` : undefined))
             .orderBy(desc(agentWakeupRequests.requestedAt)).limit(1);

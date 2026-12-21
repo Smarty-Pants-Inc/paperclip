@@ -157,6 +157,24 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect((await due(tx)).map(claim => claim.runId)).toEqual([runId]);
   }));
 
+  it("refuses a stalled notification receipt recorded for another agent or another task", async () => {
+    await withWaiter(async tx => {
+      const otherAgentId = randomUUID();
+      await tx.insert(agents).values({ id: otherAgentId, companyId, name: "Other agent", status: "idle", role: "engineer",
+        adapterType: "process", adapterConfig: { command: "true" } });
+      await tx.update(agentWakeupRequests).set({ agentId: otherAgentId }).where(eq(agentWakeupRequests.id, requestId));
+      expect(await due(tx)).toEqual([]);
+      expect((await read(tx)).run.status).toBe("running");
+    });
+    await withWaiter(async tx => {
+      await tx.update(agentWakeupRequests).set({
+        payload: { issueId: coBlocker, stalledIssueId: blocker, recoveryAction: { id: action } },
+      }).where(eq(agentWakeupRequests.id, requestId));
+      expect(await due(tx)).toEqual([]);
+      expect((await read(tx)).run.status).toBe("running");
+    });
+  });
+
   it("checks the saved notification again when access changes after claim but before dispatch", () => withWaiter(async tx => {
     const [claim] = await due(tx);
     expect(claim?.runId).toBe(runId);
