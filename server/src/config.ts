@@ -32,7 +32,7 @@ import {
   resolveDefaultSecretsKeyFilePath,
   resolveHomeAwarePath,
 } from "./home-paths.js";
-import { loadRemoteWorkspaceSnapshotRetention, loadStorageConfig, type RemoteWorkspaceSnapshotRetentionConfig, type StorageConfig } from "./storage/config.js";
+import { loadObjectJournalFlushMs, loadRemoteWorkspaceSnapshotRetention, loadStorageConfig, type RemoteWorkspaceSnapshotRetentionConfig, type StorageConfig } from "./storage/config.js";
 
 if (!isCloudManagedInstance()) {
   const PAPERCLIP_ENV_FILE_PATH = resolvePaperclipEnvPath();
@@ -101,6 +101,8 @@ export interface Config extends StorageConfig {
   nativeHarnessBackupExpirationDays: number;
   nativeRunnerEvidenceRetentionDays: number;
   remoteWorkspaceSnapshotRetention: RemoteWorkspaceSnapshotRetentionConfig;
+  /** Validated at startup; the run-log and provider-trace stores read the same setting. */
+  objectJournalFlushMs: number;
   nativeWorkspaceSyncRetentionEnabled: boolean;
   nativeWorkspaceSyncRetentionDryRun: boolean;
   nativeWorkspaceSyncRetentionDays: number;
@@ -435,6 +437,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     nativeHarnessBackupExpirationDays,
     nativeRunnerEvidenceRetentionDays,
     remoteWorkspaceSnapshotRetention: loadRemoteWorkspaceSnapshotRetention(),
+    objectJournalFlushMs: loadObjectJournalFlushMs(),
     nativeWorkspaceSyncRetentionEnabled: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_ENABLED !== "false",
     nativeWorkspaceSyncRetentionDryRun: process.env.PAPERCLIP_NATIVE_WORKSPACE_SYNC_RETENTION_DRY_RUN === "true",
     nativeWorkspaceSyncRetentionDays,

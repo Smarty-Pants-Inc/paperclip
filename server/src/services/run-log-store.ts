@@ -5,6 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { addAbortSignal } from "node:stream";
 import { notFound } from "../errors.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { loadObjectJournalFlushMs } from "../storage/config.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import type { StorageProvider } from "../storage/types.js";
 import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
@@ -734,7 +735,7 @@ export function getRunLogStore() {
   const local = createDurableRunLogStore({ basePath, s3: resolveRunLogS3() });
   const s3 = resolveRunEvidenceStorage();
   const external = s3 ? createObjectRunLogStore({
-    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
+    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs", flushMs: loadObjectJournalFlushMs(),
     assertWriterAuthority: async input => {
       if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
       await input.assertWriterAuthority();

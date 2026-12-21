@@ -21,6 +21,20 @@ export function loadRemoteWorkspaceSnapshotRetention(env: NodeJS.ProcessEnv = pr
   return { mode, excludedCompanyIds };
 }
 
+/** How often an open run log or provider trace publishes its pending bytes to the object store. */
+export const DEFAULT_OBJECT_JOURNAL_FLUSH_MS = 1_000;
+const MAX_OBJECT_JOURNAL_FLUSH_MS = 30_000;
+
+export function loadObjectJournalFlushMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.PAPERCLIP_OBJECT_JOURNAL_FLUSH_MS;
+  if (raw === undefined) return DEFAULT_OBJECT_JOURNAL_FLUSH_MS;
+  const ms = /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : Number.NaN;
+  if (!Number.isSafeInteger(ms) || ms < DEFAULT_OBJECT_JOURNAL_FLUSH_MS || ms > MAX_OBJECT_JOURNAL_FLUSH_MS) {
+    throw new Error(`PAPERCLIP_OBJECT_JOURNAL_FLUSH_MS must be a whole number of milliseconds from ${DEFAULT_OBJECT_JOURNAL_FLUSH_MS} to ${MAX_OBJECT_JOURNAL_FLUSH_MS}`);
+  }
+  return ms;
+}
+
 export interface StorageConfig {
   storageProvider: StorageProvider;
   storageLocalDiskBaseDir: string;

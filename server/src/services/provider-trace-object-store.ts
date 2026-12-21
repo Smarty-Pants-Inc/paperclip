@@ -9,6 +9,7 @@ import {
   type ObjectJournalWriter,
 } from "./object-byte-journal.js";
 import { deriveLocalEncryptedInstanceSecret } from "../secrets/local-encrypted-provider.js";
+import { loadObjectJournalFlushMs } from "../storage/config.js";
 import type { StorageProvider } from "../storage/types.js";
 
 const CHUNK_BYTES = 1024 * 1024;
@@ -56,13 +57,14 @@ export function createProviderTraceObjectStore(
   });
   const captures = new Map<string, Capture>();
   const openings = new Map<string, Promise<void>>();
+  const flushMs = loadObjectJournalFlushMs();
   function schedule(capture: Capture) {
     if (capture.stopped || !capture.dirty || capture.timer || capture.flush || capture.error)
       return;
     capture.timer = setTimeout(() => {
       capture.timer = undefined;
       void sync(capture).catch(() => undefined);
-    }, 1000);
+    }, flushMs);
     capture.timer.unref();
   }
   function channelsFor(ref: string, filePath = "", readPriority?: ObjectJournalIOPriority) {

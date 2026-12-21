@@ -125,11 +125,20 @@ reports incomplete persistence and leaves the final size/digest unknown rather
 than claiming a complete snapshot. The original progress projection remains
 coarsely throttled; concurrent batch completions share a single progress write.
 
+Each published batch writes a payload segment, about one index node on average,
+and a new version of the head object, so the batch deadline sets most of an open
+journal's object writes. A longer deadline means fewer writes and objects for a
+streaming run, and a longer wait before durable readers (the log route, finalize)
+see new bytes. A running run's live transcript arrives on the live event stream,
+not from these reads. A segment still publishes as soon as it reaches its target
+size, and finalize, explicit flushes and shutdown flush every pending byte.
+An invalid value stops startup.
+
 Defaults and fixed safeguards:
 
 | Limit | Value |
 | --- | --- |
-| Dirty batch deadline | 1 second, configurable from 1 ms to 30 seconds |
+| Dirty batch deadline | 1 second; `PAPERCLIP_OBJECT_JOURNAL_FLUSH_MS` sets 1,000 to 30,000 ms for run logs and provider traces |
 | Segment target | 1 MiB |
 | Pending bytes per writer | 8 MiB |
 | Pending run-log bytes per process | 64 MiB |
