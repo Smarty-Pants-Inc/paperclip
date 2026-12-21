@@ -51,6 +51,41 @@ export function questionSetToAskUserQuestionsPayload(
 }
 
 
+/**
+ * Normalize a question interaction payload before it is stored. `enabled: false`
+ * has the same meaning as an omitted custom answer, and older builds only read
+ * `{ enabled: true }` when customAnswer is present. Drop the disabled object and
+ * keep the legacy closed-marker (omitted allowOther) so reads still reject
+ * written answers for the same question.
+ */
+export function normalizeAskUserQuestionsPayloadForStorage(
+  payload: AskUserQuestionsPayload,
+): AskUserQuestionsPayload {
+  if (!payload.questionSet) return payload;
+  const disabledQuestionIds = new Set(
+    payload.questionSet.questions
+      .filter((question) => question.customAnswer?.enabled === false)
+      .map((question) => question.id),
+  );
+  if (disabledQuestionIds.size === 0) return payload;
+  return {
+    ...payload,
+    questions: payload.questions.map((question) => {
+      if (!disabledQuestionIds.has(question.id)) return question;
+      const { allowOther: _allowOther, ...rest } = question;
+      return rest;
+    }),
+    questionSet: {
+      ...payload.questionSet,
+      questions: payload.questionSet.questions.map((question) => {
+        if (!disabledQuestionIds.has(question.id)) return question;
+        const { customAnswer: _customAnswer, ...rest } = question;
+        return rest;
+      }),
+    },
+  };
+}
+
 export function onboardingWelcomeQuestionPayload(): AskUserQuestionsPayload {
   return questionSetToAskUserQuestionsPayload({
     schema: "paperclip.question_set.v1",
