@@ -25,6 +25,10 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base = fix-line
+      # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
+      # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
+      - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+      - check-success = ci-count
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -51,6 +55,10 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base = fix-line
+      # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
+      # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
+      - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+      - check-success = ci-count
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -96,6 +104,10 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base = fix-line
+      # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
+      # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
+      - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+      - check-success = ci-count
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -146,6 +158,10 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base = fix-line
+      # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
+      # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
+      - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+      - check-success = ci-count
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
@@ -192,6 +208,10 @@ queue_rules:
     merge_method: merge
     queue_conditions:
       - base = future-line
+      # Every rule (ORG 19:16Z Dec 21): the exact head's finished Paperclip Review has passed and ci-lead's count on
+      # that head reads 0 own (commit status ci-count, posted by the count). The labelled early path below is moot.
+      - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
+      - check-success = ci-count
       - -draft
       - -label = hold
       - '-title ~= (?i)^\s*\[?wip\b'
