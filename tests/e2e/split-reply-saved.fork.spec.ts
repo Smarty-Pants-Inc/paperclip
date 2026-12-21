@@ -28,6 +28,16 @@ function database() {
   return postgres(config.database.connectionString, { max: 1 });
 }
 
+async function settleSeededRun(runId: string | undefined) {
+  if (!runId) return;
+  const sql = database();
+  try {
+    await sql`update heartbeat_runs set status = 'succeeded', finished_at = now() where id = ${runId}`;
+  } finally {
+    await sql.end();
+  }
+}
+
 async function seedSplitTurn(
   request: Parameters<typeof setup>[0],
   f: Awaited<ReturnType<typeof setup>>,
@@ -56,7 +66,10 @@ async function seedSplitTurn(
     secondSteer?: { body: string };
     third?: string;
     recordedDeletedSaved?: boolean;
-    onSeed?: (ids: { savedCommentId: string; steerCommentId?: string; secondSteerCommentId?: string }) => void;
+    secondBeforeSteerRead?: boolean;
+    unrecordedSavedReply?: boolean;
+    liveTail?: boolean;
+    onSeed?: (ids: { runId: string; savedCommentId: string; steerCommentId?: string; secondSteerCommentId?: string }) => void;
   },
 ) {
   const chat = input.ordinaryTask
@@ -78,11 +91,15 @@ async function seedSplitTurn(
     const steerCommentId = input.steer ? randomUUID() : undefined;
     const secondSteerCommentId = input.secondSteer ? randomUUID() : undefined;
     const now = Date.now();
-    const steerAt = new Date(now - 35_000);
+    const steerAt = new Date(now - (input.secondBeforeSteerRead ? 37_000 : 35_000));
     const secondSteerAt = new Date(now - 32_500);
     const startedAt = new Date(now - 50_000);
     const finishedAt = new Date(now - 10_000);
-    const savedAt = input.separateUnkeyedPair ? new Date(now - 25_000) : new Date(now - 12_000);
+    const savedAt = input.separateUnkeyedPair
+      ? new Date(now - 25_000)
+      : input.secondBeforeSteerRead
+        ? new Date(now - 35_000)
+        : new Date(now - 12_000);
     const generation = chat.conversationSessionGeneration ?? 1;
 
     await sql`update agents set adapter_type = 'paperclip_runner' where id = ${f.agent.id}`;
@@ -106,24 +123,27 @@ async function seedSplitTurn(
       { seq: 3, type: "item.completed", itemId: `${turnId}:reasoning-1`, payload: { kind: "reasoning", channel: "summary", text: "Checking the two parts of the reply." } },
     ];
     let nextSeq = 4;
-    if (input.steer && steerCommentId) {
+    const pushSteer = (commentId: string, body: string) => {
       events.push(
-        { seq: nextSeq++, type: "item.completed", itemId: `${turnId}:steer:${steerCommentId}`, payload: { kind: "steeringacknowledgement" } },
-        { seq: nextSeq++, type: "item.completed", itemId: `${turnId}:input:${steerCommentId}`, payload: { kind: "userMessage", text: input.steer.body } },
+        { seq: nextSeq++, type: "item.completed", itemId: `${turnId}:steer:${commentId}`, payload: { kind: "steeringacknowledgement" } },
+        { seq: nextSeq++, type: "item.completed", itemId: `${turnId}:input:${commentId}`, payload: { kind: "userMessage", text: body } },
       );
+    };
+    if (input.steer && steerCommentId && !input.secondBeforeSteerRead) {
+      pushSteer(steerCommentId, input.steer.body);
     }
     const secondSeq = nextSeq++;
     events.push({ seq: secondSeq, type: "item.completed", itemId: `${turnId}:answer-2`, payload: { kind: "agentMessage", channel: "final", text: input.second } });
+    if (input.steer && steerCommentId && input.secondBeforeSteerRead) {
+      pushSteer(steerCommentId, input.steer.body);
+    }
     if (input.secondSteer && secondSteerCommentId) {
-      events.push(
-        { seq: nextSeq++, type: "item.completed", itemId: `${turnId}:steer:${secondSteerCommentId}`, payload: { kind: "steeringacknowledgement" } },
-        { seq: nextSeq++, type: "item.completed", itemId: `${turnId}:input:${secondSteerCommentId}`, payload: { kind: "userMessage", text: input.secondSteer.body } },
-      );
+      pushSteer(secondSteerCommentId, input.secondSteer.body);
     }
     if (input.third) {
       events.push({ seq: nextSeq++, type: "item.completed", itemId: `${turnId}:answer-3`, payload: { kind: "agentMessage", channel: "final", text: input.third } });
     }
-    const resultJson = (input.deletedUnkeyedReuse || input.maskedUnkeyedReuse) ? {
+    const resultJson = input.unrecordedSavedReply ? {} : (input.deletedUnkeyedReuse || input.maskedUnkeyedReuse) ? {
       // An older unkeyed reused answer whose comment the person deleted, with no
       // recorded source event for it; another note of the same run stays.
       presentationDecision: {
@@ -193,8 +213,9 @@ async function seedSplitTurn(
       (id, company_id, agent_id, scope_kind, issue_id, native_issue_id, invocation_source, status,
        responsible_user_id, started_at, finished_at, runtime_mode, native_session_id,
        context_snapshot, result_json, created_at, updated_at)
-      values (${runId}, ${f.company.id}, ${f.agent.id}, 'issue', ${chat.id}, ${chat.id}, 'on_demand', 'succeeded',
-        ${userId}, ${startedAt}, ${finishedAt}, 'native', ${sessionId},
+      values (${runId}, ${f.company.id}, ${f.agent.id}, 'issue', ${chat.id}, ${chat.id}, 'on_demand',
+        ${input.liveTail ? "running" : "succeeded"},
+        ${userId}, ${startedAt}, ${input.liveTail ? null : finishedAt}, 'native', ${sessionId},
         ${sql.json({ issueId: chat.id, conversationSessionGeneration: generation, wakeCommentId: openingId, wakeReason: "issue_commented" })},
         ${sql.json(resultJson)}, ${startedAt}, ${finishedAt})`;
 
@@ -281,7 +302,7 @@ async function seedSplitTurn(
     } else {
       await sql`update issues set updated_at = ${finishedAt} where id = ${chat.id}`;
     }
-    input.onSeed?.({ savedCommentId,
+    input.onSeed?.({ runId, savedCommentId,
       ...(steerCommentId ? { steerCommentId } : {}),
       ...(secondSteerCommentId ? { secondSteerCommentId } : {}) });
   } finally {
@@ -910,6 +931,116 @@ test("two answers sharing a line each show once in a saved combined reply", asyn
     await expect(scroller.getByText("Tests", { exact: false }),
       "the combined reply is drawn once").toHaveCount(1, { timeout: 10_000 });
   } finally {
+    await f.restore();
+  }
+});
+
+test("an unkeyed saved reply written after a steer was sent but before the run read it shows once after reload", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "The garden beds need full sun in the morning.";
+  const second = "The seeds arrive on Monday morning.";
+  const steer = "Please answer the seed part too.";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody: second, steer: { body: steer },
+      secondBeforeSteerRead: true, unrecordedSavedReply: true,
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "unkeyed-before-steer-read");
+    await expect(scroller.getByText(first, { exact: false }),
+      "the earlier answer stays visible").toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the steer-bound unkeyed answer appears once").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("deleting a reused steered answer while its run is the live tail keeps the earlier answer", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "The garden beds need full sun in the morning.";
+  const second = "The seeds arrive on Monday morning.";
+  const steer = "Please answer the seed part too.";
+  let runId: string | undefined;
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody: second, steer: { body: steer },
+      heldReuse: true, deletedSaved: true, liveTail: true,
+      onSeed: (ids) => { runId = ids.runId; },
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "reused-deleted-live-tail");
+    const firstPart = scroller.getByText(first, { exact: false });
+    await expect(firstPart, "the earlier answer stays visible on the live tail").toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted reused answer is not drawn on the live tail").toHaveCount(0, { timeout: 10_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    const firstAfterReload = scroller.getByText(first, { exact: false });
+    await expect(firstAfterReload, "the earlier answer stays visible after reload").toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted reused answer is not drawn after reload").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await settleSeededRun(runId);
+    await f.restore();
+  }
+});
+
+test("a failed carrier read with no carriers closes an unkeyed deleted reply on the live tail", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "The garden beds need full sun in the morning.";
+  const second = "The seeds arrive on Monday morning.";
+  let runId: string | undefined;
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody: second, deletedUnkeyedReuse: true, liveTail: true,
+      onSeed: (ids) => { runId = ids.runId; },
+    });
+    const stripCarrierRead = async (r: Parameters<Parameters<typeof page.route>[1]>[0]) => {
+      const response = await r.fetch();
+      const body = await response.json();
+      const rows = Array.isArray(body) ? body : body.runs ?? [];
+      for (const run of rows) {
+        if (!run || typeof run !== "object") continue;
+        run.answerCarriersComplete = false;
+        delete run.answerCarriers;
+      }
+      await r.fulfill({ response, json: body });
+    };
+    await page.route(/\/api\/issues\/[^/]+\/runs(?:\?|$)/, stripCarrierRead);
+    await page.route(/\/api\/issues\/[^/]+\/chat-bootstrap(?:\?|$)/, async (r) => {
+      const response = await r.fetch();
+      const body = await response.json();
+      for (const run of body.recentRuns ?? []) {
+        run.answerCarriersComplete = false;
+        delete run.answerCarriers;
+      }
+      await r.fulfill({ response, json: body });
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "no unpaired transcript final is drawn when the carrier read fails on the live tail").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await settleSeededRun(runId);
     await f.restore();
   }
 });
