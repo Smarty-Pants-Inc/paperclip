@@ -21218,8 +21218,27 @@ export async function retryTransientRemoteCheckpointRead<T>(
 }
 
 const REMOTE_CHECKPOINT_RESTORE_WAIT_MS = 120_000;
+// Fork: FUSE mount evidence gates one bounded in-box wait and one snapshot retry on source_changed.
+const REMOTE_CHECKPOINT_RESTORE_WAIT_BOUND_EXIT = 3;
+const CHECKPOINT_SOURCE_MOUNT_PREFIX = "__PAPERCLIP_SOURCE_MOUNT__=";
+/** In-box: the file-system type of the longest /proc/self/mountinfo mount point that holds $real. */
+const REMOTE_CHECKPOINT_MOUNT_TYPE =
+  String.raw`awk -v root="$real" 'BEGIN{best="";bestlen=-1}{sep=0;for(i=1;i<=NF;i++)if($i=="-"){sep=i;break}if(sep<=4)next;point=$5;gsub(/\\040/," ",point);prefix=(point=="/")?"/":point"/";if((root==point||index(root,prefix)==1)&&length(point)>=bestlen){best=point;bestlen=length(point);type=$(sep+1)}}END{if(best!="")print type}' /proc/self/mountinfo 2>/dev/null || true`;
 
-/** In-box: wait for a moved box's lazy FUSE restore layer to leave this path's mount. */
+function parseCheckpointSourceMountType(stdout: string): string {
+  const matches = [...stdout.matchAll(/__PAPERCLIP_SOURCE_MOUNT__=([^\r\n]*)/g)];
+  return matches.at(-1)?.[1]?.trim() ?? "";
+}
+
+function isFuseRestoreMountType(mountType: string): boolean {
+  return /^fuse(?:blk|\.|$)/.test(mountType);
+}
+
+/**
+ * In-box: wait for a moved box's lazy FUSE restore layer to leave this path's mount.
+ * Exit 3 when the bound passes with the path still on FUSE (or its mount unreadable),
+ * so the caller retries only after the box itself reports a non-FUSE mount.
+ */
 function remoteCheckpointRestoreWaitScript(sourcePath: string): string {
   const escapedSource = sourcePath.replaceAll("'", "'\\''");
   return [
@@ -21228,10 +21247,10 @@ function remoteCheckpointRestoreWaitScript(sourcePath: string): string {
     `real=$(cd "$source" 2>/dev/null && pwd -P || printf '%s' "$source")`,
     "started=$(date +%s)",
     "while :; do",
-    String.raw`type=$(awk -v root="$real" 'BEGIN{best="";bestlen=-1}{sep=0;for(i=1;i<=NF;i++)if($i=="-"){sep=i;break}if(sep<=4)next;point=$5;gsub(/\\040/," ",point);prefix=(point=="/")?"/":point"/";if((root==point||index(root,prefix)==1)&&length(point)>=bestlen){best=point;bestlen=length(point);type=$(sep+1)}}END{if(best!="")print type}' /proc/self/mountinfo 2>/dev/null || true)`,
-    'case "$type" in fuse|fuseblk|fuse.*) ;; *) exit 0 ;; esac',
+    `mount_type=$(${REMOTE_CHECKPOINT_MOUNT_TYPE})`,
+    'case "$mount_type" in fuse|fuseblk|fuse.*) ;; "") exit ' + REMOTE_CHECKPOINT_RESTORE_WAIT_BOUND_EXIT + ' ;; *) exit 0 ;; esac',
     "now=$(date +%s)",
-    `[ $((now - started)) -lt ${REMOTE_CHECKPOINT_RESTORE_WAIT_MS / 1000} ] || exit 0`,
+    `[ $((now - started)) -lt ${REMOTE_CHECKPOINT_RESTORE_WAIT_MS / 1000} ] || exit ${REMOTE_CHECKPOINT_RESTORE_WAIT_BOUND_EXIT}`,
     "sleep 1",
     "done",
   ].join("\n");
@@ -21302,6 +21321,9 @@ export async function syncRemoteRunnerDirectoryOut(input: {
             "-c",
             `set -e; umask 077; mkdir -p '${escapedSnapshot}'; ` +
               `trap "rm -f '${escapedArchive}'" EXIT; ` +
+              `real=$(cd '${escapedSource}' 2>/dev/null && pwd -P || printf '%s' '${escapedSource}'); ` +
+              `mount_type=$(${REMOTE_CHECKPOINT_MOUNT_TYPE}); ` +
+              `printf '\\n${CHECKPOINT_SOURCE_MOUNT_PREFIX}%s\\n' "$mount_type"; ` +
               `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
               `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
               // Preserve child modes for comparison, but never widen the 0700 staging root.
@@ -21333,17 +21355,25 @@ export async function syncRemoteRunnerDirectoryOut(input: {
           : first.includes("file changed as we read it") ? "source_changed"
           : first.includes("Permission denied") ? "permission_denied"
           : first.includes("Read-only file system") ? "read_only" : "unknown";
-        if (reason === "source_changed" && attempt === 1) {
-          // A moved box can serve its files from a lazy FUSE restore layer until
-          // the provider swaps in the real disk. Wait for that swap, then read
-          // the source once more; a real change still refuses on the retry.
-          await input.runner.execute({
-            command: "sh",
-            args: ["-c", remoteCheckpointRestoreWaitScript(input.sourcePath)],
-            bypassSession: true,
-            timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
-          }).catch(() => undefined);
-          continue;
+        if (
+          reason === "source_changed" &&
+          attempt === 1 &&
+          isFuseRestoreMountType(parseCheckpointSourceMountType(snapshotResult.stdout))
+        ) {
+          // Only the box's own mount table saying this path is on a lazy FUSE
+          // restore layer is positive evidence of hydration. Wait, bounded, for
+          // the provider to swap in the real disk, then read the source once
+          // more. Without that evidence, after hydration finished, or past the
+          // bound, fail exactly as before.
+          const waitResult = await input.runner
+            .execute({
+              command: "sh",
+              args: ["-c", remoteCheckpointRestoreWaitScript(input.sourcePath)],
+              bypassSession: true,
+              timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+            })
+            .catch(() => null);
+          if (waitResult && waitResult.exitCode === 0 && !waitResult.timedOut) continue;
         }
         throw new Error(`runner_remote_checkpoint_snapshot_failed: ${reason}`);
       }
