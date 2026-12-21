@@ -1,7 +1,7 @@
 import { notifyToolReviewChange } from "../services/tool-review-work-notifications.js";
 import { writeApprovalChange } from "../services/approval-work-notifications.js";
 import { and, eq, inArray, type SQL } from "drizzle-orm";
-import { approvals, type Db } from "@paperclipai/db";
+import { activityLog, approvals, type Db } from "@paperclipai/db";
 import { notFound, unprocessable } from "../errors.js";
 
 export const resolvableApprovalStatuses = ["pending", "revision_requested"];
@@ -24,6 +24,22 @@ export type ApprovalResolutionHooks = {
   beforeWrite?: (database: Db, approval: typeof approvals.$inferSelect) => Promise<void>;
   afterWrite?: (database: Db, approval: typeof approvals.$inferSelect) => Promise<void>;
 };
+
+// Fork: the immutable submitting agent comes from the approval.created activity row.
+export async function approvalSubmittedByAgentId(database: Db, approval: { companyId: string; id: string }) {
+  const [row] = await database.select({
+    actorType: activityLog.actorType,
+    actorId: activityLog.actorId,
+    agentId: activityLog.agentId,
+  }).from(activityLog).where(and(
+    eq(activityLog.companyId, approval.companyId),
+    eq(activityLog.entityType, "approval"),
+    eq(activityLog.entityId, approval.id),
+    eq(activityLog.action, "approval.created"),
+  )).limit(1);
+  if (!row || row.actorType !== "agent") return null;
+  return row.agentId ?? row.actorId;
+}
 
 export function approvalResolutionRecords(db: Db) {
   const canResolveStatuses = new Set(resolvableApprovalStatuses);

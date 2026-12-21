@@ -32,7 +32,8 @@ describeEmbeddedPostgres("primary agent approval activity", () => {
     await db.update(companies).set({ defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
     const agentId = randomUUID();
     const requesterId = randomUUID();
-    for (const [id, name] of [[agentId, "Primary"], [requesterId, "Requester"]] as const) {
+    const otherId = randomUUID();
+    for (const [id, name] of [[agentId, "Primary"], [requesterId, "Requester"], [otherId, "Other primary"]] as const) {
       await db.insert(agents).values({ id, companyId, name, role: "general", status: "idle", adapterType: "process",
         runtimeConfig: { heartbeat: { wakeOnDemand: false } } });
       await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: id,
@@ -74,7 +75,7 @@ describeEmbeddedPostgres("primary agent approval activity", () => {
     const read = async () => (await request(person).get(path).expect(200)).body;
     const events = (status: string) => db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
       eq(activityLog.entityType, "approval"), eq(activityLog.entityId, id), eq(activityLog.action, `approval.${status}`)));
-    return { companyId, userId, agentId, requesterId, runId, commentId, id, decide, read, events };
+    return { companyId, userId, agentId, requesterId, otherId, runId, commentId, id, decide, read, events };
   }
 
   it.each(verbs)("rolls back %s when its activity insert fails, then records one decision on retry", async (verb, status) => {
@@ -114,4 +115,43 @@ describeEmbeddedPostgres("primary agent approval activity", () => {
       },
     });
   });
+
+  for (const other of [false, true]) {
+    const submitter = other ? "another primary agent of the person" : "the deciding agent";
+    it.each(verbs)(`refuses %s when ${submitter} submitted a different requester's approval`, async (verb, status) => {
+      const { db } = ctx;
+      const { id, companyId, userId, agentId, otherId, decide, read, events } = await setup();
+      // Older approvals can name a different requester. Some creation events have only the actor id.
+      await db.insert(activityLog).values({ companyId, entityId: id, entityType: "approval", action: "approval.created",
+        actorType: "agent", actorId: other ? otherId : agentId, agentId: other ? null : agentId });
+
+      async function decideDuringReassignment() {
+        // Only one primary per company and person. Change it after the initial binding read, before
+        // the check of who raised the approval, then restore it before the locked recheck.
+        const binding = and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId));
+        let response!: Promise<request.Response>;
+        let replied = false;
+        const blocked = sql`select 1 from pg_locks where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) limit 1`;
+        await db.transaction(async approval => {
+          await approval.select().from(approvals).where(eq(approvals.id, id)).for("update");
+          await db.transaction(async policy => {
+            await policy.execute(sql`lock table user_inbox_agent_policies in access exclusive mode`);
+            response = decide(verb).then(result => { replied = true; return result; });
+            await expect.poll(async () => (await policy.execute(blocked)).length, { timeout: 10_000 }).toBe(1);
+            await policy.update(userCompanyPreferences).set({ primaryAgentId: otherId }).where(binding);
+          });
+          // Refusal ends the request. If allowed, the decision must wait for the approval lock.
+          await expect.poll(async () => replied || (await approval.execute(blocked)).length > 0, { timeout: 10_000 }).toBe(true);
+          await approval.update(userCompanyPreferences).set({ primaryAgentId: agentId }).where(binding);
+        });
+        return response;
+      }
+
+      const result = other ? await decideDuringReassignment() : await decide(verb);
+      const saved = await read();
+      expect({ http: result.status, code: result.body.code, status: saved.status, events: (await events(status)).length })
+        .toEqual({ http: 403, code: other ? "card_raised_by_owner_agent" : "approval_requester_excluded", status: "pending", events: 0 });
+      expect(saved).toMatchObject(pending);
+    });
+  }
 });

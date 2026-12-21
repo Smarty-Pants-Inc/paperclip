@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import { and, eq } from "drizzle-orm";
-import { activityLog, approvals, budgetIncidents, heartbeatRuns, issueApprovals, type Db } from "@paperclipai/db";
+import { approvals, budgetIncidents, heartbeatRuns, issueApprovals, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
@@ -11,7 +11,7 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { evaluateOwnerPrimaryAgentAnswer } from "../services/owner-primary-agent-answers.js";
-import { resolvableApprovalStatuses, type ApprovalResolutionHooks } from "../lib/approval-records.js";
+import { approvalSubmittedByAgentId, resolvableApprovalStatuses, type ApprovalResolutionHooks } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
 import { attentionHandledDetails, attentionHandledFor, ownerPrimaryAgentHandledFor, resolveAttentionCardAudience, type AttentionHandledFor } from "../services/attention-receipts.js";
 import { loadCompanyAttentionConfig } from "../services/attention.js";
@@ -358,22 +358,6 @@ export function approvalRoutes(
     if (req.actor.keyScope && req.actor.keyScope.kind !== "standard")
       throw forbidden("Scoped credentials cannot use the approvals:decide grant");
     return { agent, grantor };
-  }
-
-  // Fork: the immutable submitting agent comes from the approval.created activity row.
-  async function approvalSubmittedByAgentId(database: Db, approval: ApprovalRecord) {
-    const [row] = await database.select({
-      actorType: activityLog.actorType,
-      actorId: activityLog.actorId,
-      agentId: activityLog.agentId,
-    }).from(activityLog).where(and(
-      eq(activityLog.companyId, approval.companyId),
-      eq(activityLog.entityType, "approval"),
-      eq(activityLog.entityId, approval.id),
-      eq(activityLog.action, "approval.created"),
-    )).limit(1);
-    if (!row || row.actorType !== "agent") return null;
-    return row.agentId ?? row.actorId;
   }
 
   // Fork: only a positive person recipient (budget owner for budget overrides) may be represented.

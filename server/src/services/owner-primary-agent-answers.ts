@@ -15,6 +15,7 @@ import {
   type InteractionResolverGovernance,
   type IssueThreadInteractionKind,
 } from "@paperclipai/shared";
+import { approvalSubmittedByAgentId } from "../lib/approval-records.js";
 import { resolveAttentionCardAudience } from "./attention-receipts.js";
 import { primaryAgentOwners } from "./authorization.js";
 import { connectedAppQuestionLink } from "./connected-app-questions.js";
@@ -45,8 +46,8 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  * - P's own switch is on, read again under the card's lock;
  * - P's inbox agent policy is not `disabled`, and an `allowlist` names the agent;
  * - the run was started by P's own message in P's own chat with this agent, and by nothing else;
- * - none of P's primary agents raised the card or requested the approval (read in the card's company: a card's creator
- *   is an agent of that company, and so is P's primary agent there);
+ * - none of P's primary agents raised the card, requested the approval or submitted it (read in the card's
+ *   company: a card's creator is an agent of that company, and so is P's primary agent there);
  * - the card is not marked `own_click_required`;
  * - a company cap of `human_only` for that kind of card, or a quality review, keeps the card on-card (as the relay).
  *
@@ -385,9 +386,11 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     const payload = readObject(interaction.payload);
     if (payload.qualityReview || await companyCapRequiresHuman(db, companyId, interaction.kind)) return NOT_APPLICABLE;
   } else {
-    if (card.approval.requestedByAgentId === agentId) return refused("approval_requester_excluded", baseDetails);
-    if (card.approval.requestedByAgentId && ownAgents.has(card.approval.requestedByAgentId)) {
-      return refused("card_raised_by_owner_agent", baseDetails);
+    // Older approvals can name a different requester. Check both identities again under the approval lock.
+    const submittedBy = await approvalSubmittedByAgentId(db, card.approval);
+    for (const raisedBy of [card.approval.requestedByAgentId, submittedBy]) {
+      if (raisedBy === agentId) return refused("approval_requester_excluded", baseDetails);
+      if (raisedBy && ownAgents.has(raisedBy)) return refused("card_raised_by_owner_agent", baseDetails);
     }
     if (card.approval.ownClickRequired) return refused("own_click_required", baseDetails);
   }
