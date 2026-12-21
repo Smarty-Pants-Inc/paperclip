@@ -43,6 +43,7 @@ import { loadConfig } from "../../config.js";
 import { durableNativeHarnessStorage, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import {
   buildNativeHarnessBackupManifestStreamed,
+  closeWarmNativeSessionsForEnvironment,
   executePaperclipNativeSession,
   nativeSessionWorkspaceScope,
   providerSessionIdentityFromDurableProviderState,
@@ -196,8 +197,18 @@ async function wholeDiskCopies(root: string): Promise<DiskCopy[]> {
   return copies;
 }
 
+async function pendingBackupEntries(root: string): Promise<string[]> {
+  try {
+    return (await readdir(root, { recursive: true })).filter(entry => entry.split(/[\\/]/).some(part => part.startsWith(".pending-")));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
 describeEmbeddedPostgres("one server-disk copy of a warm conversation", () => {
   const fixture = nativeRestartFixture();
+  const s3Hooks: { beforePut?: (key: string) => Promise<void> | void; failPut?: (key: string) => boolean } = {};
   let s3: ReturnType<typeof createMaintenanceS3Boundary>;
   let s3Port = 0;
   let closeS3: (() => Promise<void>) | undefined;
@@ -216,7 +227,10 @@ describeEmbeddedPostgres("one server-disk copy of a warm conversation", () => {
   }
 
   beforeAll(async () => {
-    s3 = createMaintenanceS3Boundary();
+    s3 = createMaintenanceS3Boundary({
+      beforePut: key => s3Hooks.beforePut?.(key),
+      failPut: key => s3Hooks.failPut?.(key) ?? false,
+    });
     await new Promise<void>((resolve, reject) => {
       s3.server.once("error", reject);
       s3.server.listen(0, "127.0.0.1", () => { s3.server.off("error", reject); resolve(); });
@@ -240,6 +254,8 @@ describeEmbeddedPostgres("one server-disk copy of a warm conversation", () => {
   });
 
   afterEach(async () => {
+    delete s3Hooks.beforePut;
+    delete s3Hooks.failPut;
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     await Promise.all(tempDirs.splice(0).map(dir => rm(dir, { recursive: true, force: true })));
@@ -270,7 +286,10 @@ describeEmbeddedPostgres("one server-disk copy of a warm conversation", () => {
     }));
   }
 
-  async function runWarmTurn() {
+  async function runWarmTurn(options: {
+    duringTurn?: (context: { backups: string; stateRoot: string; root: string; workspace: string }) => Promise<void>;
+    waitForRelease?: (context: { db: Db; backups: string; leaseId: string; stateRoot: string; root: string }) => Promise<void>;
+  } = {}) {
     stubStorageEnv();
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const seeded = await fixture.seedRun(randomUUID().slice(0, 8));
@@ -403,6 +422,9 @@ describeEmbeddedPostgres("one server-disk copy of a warm conversation", () => {
       sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId },
       runner: box as never,
     };
+    const stateRoot = scopedRunnerdStateRoot(execution);
+    const backups = join(stateRoot, "failover-backups");
+    const duringTurn = options.duringTurn?.({ backups, stateRoot, root, workspace });
     const outcome = await executePaperclipNativeSession({
       db,
       execution,
@@ -420,19 +442,61 @@ describeEmbeddedPostgres("one server-disk copy of a warm conversation", () => {
       runnerExecutionTarget: target as never,
     });
     expect(outcome).toMatchObject({ exitCode: 0, timedOut: false });
+    await duringTurn;
 
-    const stateRoot = scopedRunnerdStateRoot(execution);
-    const backups = join(stateRoot, "failover-backups");
-    await vi.waitFor(async () => {
-      expect(await diskCopy(backups, "current")).not.toBeNull();
-    }, { timeout: 5_000 });
-    // Let the warm release checkpoint finish its second publication/deletion.
-    await vi.waitFor(async () => {
-      const copies = await wholeDiskCopies(backups);
-      expect(copies.some(copy => copy.directory === "warm/current")).toBe(true);
-    }, { timeout: 15_000 });
+    if (options.waitForRelease) {
+      await options.waitForRelease({ db, backups, leaseId, stateRoot, root });
+    } else {
+      // The custody publication records the lease stamp and the warm release
+      // removes its pending directory once publication has finished.
+      await vi.waitFor(async () => {
+        expect(await diskCopy(backups, "current")).not.toBeNull();
+        const [lease] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
+          .where(eq(environmentLeases.id, leaseId));
+        expect(lease?.metadata?.nativeHarnessBackup).toBeTruthy();
+        expect(await pendingBackupEntries(backups)).toEqual([]);
+      }, { timeout: 15_000 });
+    }
 
-    return { db, execution, identity, environmentId, leaseId, providerLeaseId, stateRoot, backups, workspace, native };
+    return { db, execution, identity, environmentId, leaseId, providerLeaseId, stateRoot, backups, workspace, root, issueId, runId, native, preparedProfile };
+  }
+
+  async function settleTurnForRecovery(result: Awaited<ReturnType<typeof runWarmTurn>>) {
+    const { db, execution, identity, issueId, runId, native, preparedProfile, leaseId, root, environmentId, providerLeaseId } = result;
+    await closeWarmNativeSessionsForEnvironment({ db, environmentId, ownerRunId: runId, reason: "warm copy selection check" });
+    const artifact = { version: "0.0.0-test", digest: `sha256:${"a".repeat(64)}` };
+    const plane = new DurablePrpControlPlane({
+      stateDirectory: join(root, "recovery-control-plane"), identity, expectedRunnerVersion: artifact.version,
+      expectedRunnerDigest: artifact.digest,
+    });
+    plane.queueCommand("turn.start", {});
+    const control = {
+      ...plane.store.state,
+      ackedSourceSeq: 1,
+      commands: plane.store.state.commands.map(command => ({ ...command, status: "completed" })),
+      committedEvents: [{
+        eventType: "run.terminal", sourceSeq: 1, sourceEventId: randomUUID(), priority: 0,
+        deliveryCount: 1, logicalEffectCount: 1, envelope: identity,
+      }],
+    };
+    const durable = captureLegacyDurablePrpCheckpoint(JSON.stringify(control), {
+      runId, runnerInstanceId: native.runnerInstanceId, normalizedSessionId: native.normalizedSessionId,
+    }, artifact);
+    await db.transaction(tx => insertMigratedNativeRunnerCheckpoint(tx, { companyId: execution.binding.companyId, issueId, runId }, durable));
+    const finishedAt = new Date();
+    await db.update(environmentLeases).set({
+      status: "released", releasedAt: finishedAt, cleanupStatus: "success",
+    }).where(eq(environmentLeases.id, leaseId));
+    await db.update(heartbeatRuns).set({
+      status: "succeeded", createdAt: new Date(+finishedAt - 1000), startedAt: new Date(+finishedAt - 1000), finishedAt,
+      runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: execution.session.normalizedSessionId,
+      runnerInstanceId: native.runnerInstanceId, driverKind: "pi_rpc", sessionIdAfter: "pi-thread-1", nativePhase: "committed",
+      runnerProfileJson: { ...preparedProfile, nativeExecutionInput: execution },
+    }).where(eq(heartbeatRuns.id, runId));
+    return {
+      db, companyId: execution.binding.companyId, environmentId, agentId: execution.binding.agentId,
+      issueId, executionWorkspaceId: runId, currentRunId: randomUUID(), leaseId, providerLeaseId,
+    };
   }
 
   it("keeps one whole server-disk copy of a warm turn with custody on", async () => {
@@ -452,6 +516,73 @@ describeEmbeddedPostgres("one server-disk copy of a warm conversation", () => {
     expect(copies).toEqual([
       expect.objectContaining({ directory: "current", lifecycle: "suspended", completedAt: expect.any(String) as string }),
     ]);
+  }, 120_000);
+
+  it("custody publish fails once: writes the warm copy and keeps it recoverable", async () => {
+    let failedPut = false;
+    s3Hooks.failPut = key => {
+      if (failedPut || !key.includes("/native-harness-backups/")) return false;
+      failedPut = true;
+      return true;
+    };
+    const result = await runWarmTurn({
+      waitForRelease: async ({ backups }) => {
+        await vi.waitFor(async () => {
+          expect(failedPut).toBe(true);
+          expect(await diskCopy(backups, "warm/current")).toMatchObject({ lifecycle: "ready" });
+          expect(await pendingBackupEntries(backups)).toEqual([]);
+        }, { timeout: 15_000 });
+      },
+    });
+    expect(await wholeDiskCopies(result.backups)).toEqual([
+      expect.objectContaining({ directory: "warm/current", lifecycle: "ready" }),
+    ]);
+    expect(await verifyRecoverableWarmNativeCheckpoint(await settleTurnForRecovery(result))).toBe(true);
+  }, 120_000);
+
+  it("custody verify fails on a checksum mismatch: writes the warm copy and keeps it recoverable", async () => {
+    let putReached!: () => void;
+    let releasePut!: () => void;
+    const reached = new Promise<void>(resolve => { putReached = resolve; });
+    const released = new Promise<void>(resolve => { releasePut = resolve; });
+    let held = false;
+    s3Hooks.beforePut = async key => {
+      if (held || !key.includes("/native-harness-backups/")) return;
+      held = true;
+      putReached();
+      await released;
+    };
+    const pendingRootRef: { backups: string } = { backups: "" };
+    const corruptCustodyCapture = (async () => {
+      await reached;
+      let pendingName = "";
+      await vi.waitFor(async () => {
+        pendingName = (await readdir(join(pendingRootRef.backups))).find(name => name.startsWith(".pending-custody-")) ?? "";
+        expect(pendingName).not.toBe("");
+      }, { timeout: 10_000 });
+      const payload = join(pendingRootRef.backups, pendingName, "runner", "codex-provider-state.json");
+      await writeFile(payload, `${await readFile(payload, "utf8")} `, "utf8");
+      releasePut();
+    })();
+    const result = await runWarmTurn({
+      duringTurn: ({ backups }) => { pendingRootRef.backups = backups; return corruptCustodyCapture; },
+      waitForRelease: async ({ db, backups, leaseId }) => {
+        await vi.waitFor(async () => {
+          const [lease] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
+            .where(eq(environmentLeases.id, leaseId));
+          const stamp = lease?.metadata?.nativeHarnessBackup;
+          const current = await diskCopy(backups, "current");
+          const warm = await diskCopy(backups, "warm/current");
+          expect(await pendingBackupEntries(backups)).toEqual([]);
+          expect(Boolean(stamp) || (current === null && warm !== null)).toBe(true);
+        }, { timeout: 15_000 });
+      },
+    });
+    await corruptCustodyCapture;
+    expect(await wholeDiskCopies(result.backups)).toEqual([
+      expect.objectContaining({ directory: "warm/current", lifecycle: "ready" }),
+    ]);
+    expect(await verifyRecoverableWarmNativeCheckpoint(await settleTurnForRecovery(result))).toBe(true);
   }, 120_000);
 
   it("custody off: keeps the warm copy and still uses it", async () => {
