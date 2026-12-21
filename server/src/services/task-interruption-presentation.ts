@@ -185,6 +185,8 @@ type ProjectionState = {
   treeHold?: TaskRetryHold;
   approval: boolean;
   question?: boolean;
+  /** The observed run was cut off after it raised this pending question, and its holds were settled into it. */
+  questionFromRun?: boolean;
   /** A board-owned workspace-owner fence on this run that no automatic proof has released. */
   ownerStopRequired?: boolean;
   unidentifiedLaunchConfirmable?: boolean;
@@ -378,7 +380,9 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
   if (input.question && !["done", "cancelled"].includes(issue.status) && !["running", "queued"].includes(input.run?.status ?? "")
       && presentation?.responsibility !== "user")
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
-      canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait && !input.paused,
+      // A run cut off after it raised this question already asked it: the answer continues the task, never a Retry.
+      canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait && !input.paused
+        && !input.questionFromRun,
       nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null };
   if (presentation?.canRetry && input.run?.errorCode === "low_trust_boundary_mismatch" && input.run.agentId === issue.assigneeAgentId &&
       (!input.projectAccessAllowed || !input.workspaceSelectionAvailable))
@@ -1115,6 +1119,7 @@ export async function taskInterruptionPresentations(
   )];
   const approvalsSet = new Set(activeContext.approvalIssueIds);
   const questions = new Set(activeContext.questionIssueIds);
+  const questionSourceRuns = new Set(activeContext.questionSourceRunIds);
   const launchWaits = [...retryWaitMap].flatMap(([issueId, wait]) => {
     const run = runMap.get(issueId);
     return run && run.companyId && run.runtimeMode && wait.sourceRunId === run.id && wait.executionWaitReason === "process_identity_missing"
@@ -1356,6 +1361,7 @@ export async function taskInterruptionPresentations(
       ...pauseInputs(agentMap.get(issue.assigneeAgentId ?? ""), companyRow, pauses.has(issue.id), options?.liftPause === true),
       treeHold: treeHoldByIssue.get(issue.id),
       project: projectMap.get(issue.projectId ?? ""), approval: approvalsSet.has(issue.id), question: questions.has(issue.id),
+      questionFromRun: questionSourceRuns.has(facts.run?.id ?? ""),
       ownerStopRequired: Boolean(facts.run?.liveOwnerStopRequired) || ownerStopRequired.has(`${issue.id}:${facts.run?.id}`),
       unidentifiedLaunchConfirmable: confirmableLaunches.has(issue.id),
       admissionWait: admissionWaitMap.get(issue.id),

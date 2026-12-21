@@ -1,7 +1,7 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
+  activityLog, agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
@@ -149,6 +149,8 @@ export const PROVIDER_CRASH_BOARD_REASONS = ["provider_crash_person_input_waitin
 export type FreshContinuationResult =
   | { kind: "continued"; recoveryActionId: string; delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only"; isolation: FreshContinuationIsolation }
   | { kind: "already_continued"; recoveryActionId: string }
+  /** The cut-off run had raised a card on its task; its holds now wait on that card (see settleIntoOwnCard). */
+  | { kind: "settled_into_own_card"; interactionId: string }
   | { kind: "successor_exists" }
   | { kind: "dependency_wait" }
   | { kind: "person_owned"; reason: string }
@@ -294,6 +296,70 @@ async function personOwnedTaskWait(tx: Db, input: { companyId: string; issue: ty
   const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId));
   if (company && company.status !== "active") return "company_paused";
   return null;
+}
+
+export const SETTLED_INTO_OWN_CARD_KEY = "settledIntoOwnCard" as const;
+const OWN_CARD_TEXT = "The server restarted after this run had asked its question. The task waits for the answer, "
+  + "and the answer wakes the agent.";
+
+/**
+ * The cut-off run's system holds, settled into the card that run itself raised on the task. Only a pending question whose
+ * source run is this run and whose answer wakes the agent counts: it shows that the turn reached its wait before the cut. Holds a person owns are not
+ * in `holds` (isOwnedReconciliationHold), and an approval or a card from another run leaves the task as it was.
+ */
+async function settleIntoOwnCard(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
+  run: typeof heartbeatRuns.$inferSelect; holds: Array<typeof issueRecoveryActions.$inferSelect>;
+  allHolds: Array<typeof issueRecoveryActions.$inferSelect>; now: Date })
+  : Promise<Extract<FreshContinuationResult, { kind: "settled_into_own_card" }> | null> {
+  const { companyId, issue, run, holds, now } = input;
+  const owned = holds.filter(blocksExecution);
+  if (!owned.length) return null;
+  const [card] = await tx.select({ id: issueThreadInteractions.id, kind: issueThreadInteractions.kind })
+    .from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
+      eq(issueThreadInteractions.status, "pending"), eq(issueThreadInteractions.sourceRunId, run.id),
+      // Only a question whose answer wakes the agent continues the task; a confirmation with no wake would leave it idle.
+      eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.continuationPolicy, "wake_assignee"),
+      activeIssueInteractionCondition())).orderBy(desc(issueThreadInteractions.createdAt)).limit(1);
+  if (!card) return null;
+  // Settle only in the two states where the answer starts the agent's run: the task is In progress, or this failure
+  // blocked it from In progress (its own record says so), and it goes back to In progress. Every other state keeps
+  // today's hold and its Retry, including a Blocked task whose block the failure does not own: dispatch cancels the
+  // answer's run there.
+  let restoredStatus: "in_progress" | null = null;
+  if (issue.status === "blocked") {
+    if (!failureOwnsBlock(input.allHolds, issue, run)) return null;
+    const [failureBlock] = await tx.select({ details: activityLog.details }).from(activityLog).where(and(
+      eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id),
+      eq(activityLog.runId, run.id), eq(activityLog.action, "issue.updated"), eq(activityLog.actorId, "execution-recovery"),
+      sql`${activityLog.details}->>'status' = 'blocked'`)).orderBy(desc(activityLog.createdAt)).limit(1);
+    if (object(failureBlock?.details).previousStatus !== "in_progress") return null;
+    restoredStatus = "in_progress";
+  } else if (issue.status !== "in_progress") return null;
+  const releaseBlock = restoredStatus !== null;
+  const unverified = await unverifiedActions(tx, run);
+  const record = { sourceRunId: run.id, interactionId: card.id, interactionKind: card.kind, failureCode: run.errorCode ?? null,
+    unverifiedActions: unverified, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, recordedAt: now.toISOString() };
+  for (const hold of owned) {
+    const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, ...evidence } = hold.evidence;
+    await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "owner_completed", resolvedAt: now, updatedAt: now,
+      ownerType: "system", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
+      returnOwnerAgentId: hold.returnOwnerAgentId ?? run.agentId, nextAction: OWN_CARD_TEXT, resolutionNote: "settled_into_own_card",
+      evidence: { ...evidence, ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
+        [SETTLED_INTO_OWN_CARD_KEY]: record },
+    }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
+  }
+  if (restoredStatus) await tx.update(issues).set({ status: restoredStatus, unblockDescriptor: null, blockedTransitionAt: null,
+    blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
+  await notifyStatusCardIssueChange(tx, companyId);
+  await notifyRoutineExecutionStatus(tx, issue.id, companyId);
+  await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
+    entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
+    details: { reason: "settled_into_own_card", interactionId: card.id, recoveryActionIds: owned.map(hold => hold.id),
+      ...(releaseBlock ? { status: restoredStatus, previousStatus: "blocked", _previous: { status: "blocked" } } : {}) } });
+  logger.info({ runId: run.id, issueId: issue.id, interactionId: card.id, recoveryActionIds: owned.map(hold => hold.id) },
+    "Cut-off run had raised its card; its holds now wait on that card");
+  return { kind: "settled_into_own_card", interactionId: card.id };
 }
 
 /** Actions of the source run that ended with an unknown outcome. */
@@ -831,6 +897,13 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // the agent's question or an approval waits: restoring starts no turn and
   // leaves that wait for the person (R53).
   const restoreBesideWait = gitStateRetry && (taskWait === "question_pending" || taskWait === "approval_pending");
+  // A run that raised a card on its own task and was then cut off (a server restart) had already reached its wait:
+  // the saved card is the durable proof. Its system hold is settled into that wait, so the person sees the card,
+  // not a problem with a Retry; the answer wakes the agent as for any card.
+  if (taskWait === "question_pending" && !restoreBesideWait) {
+    const settled = await settleIntoOwnCard(tx, { companyId, issue, run, holds: ownedHolds, allHolds: holds, now });
+    if (settled) return settled;
+  }
   if (taskWait && !restoreBesideWait) return { kind: "person_owned", reason: taskWait };
   let ownsBlock = false;
   if (issue.status === "blocked") {
@@ -1165,7 +1238,7 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
 /** Records why a hold was not continued yet, and when to look again. */
 export async function recordFreshContinuationCheck(db: Db, input: { companyId: string; actionId: string },
   result: FreshContinuationResult, now = new Date()) {
-  if (result.kind === "continued" || result.kind === "already_continued") return;
+  if (result.kind === "continued" || result.kind === "already_continued" || result.kind === "settled_into_own_card") return;
   const nextCheckAt = result.kind === "backoff" || result.kind === "exact_recovery_pending" ? result.retryAt.getTime()
     : result.kind === "person_owned" && result.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON ? null
     : result.kind === "person_owned" || result.kind === "dependency_wait" ? now.getTime() + PERSON_RECHECK_MS : null;
