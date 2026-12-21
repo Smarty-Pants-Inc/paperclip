@@ -47,6 +47,7 @@ export type IssueAudienceContext = {
   conversationUserId: string | null;
   assigneeUserId: string | null;
   instigatorUserId: string | null;
+  responsibleUserId?: string | null;
   issueStatus?: string | null;
   projectOwnerUserId?: string | null;
 };
@@ -441,6 +442,7 @@ export function resolveAttentionAudience(
   if (input.reviewParticipantUserId) return { kind: "user", userId: input.reviewParticipantUserId, reason: "reviewer" };
   if (ctx?.assigneeUserId) return { kind: "user", userId: ctx.assigneeUserId, reason: "assignee" };
   if (ctx?.instigatorUserId) return { kind: "user", userId: ctx.instigatorUserId, reason: "instigator" };
+  if (ctx?.responsibleUserId) return { kind: "user", userId: ctx.responsibleUserId, reason: "responsible" };
   const escalation = escalationOwnerAudience(ctx, companyConfig);
   if (escalation) return escalation;
   return { kind: "pool", userId: null, reason: "none" };

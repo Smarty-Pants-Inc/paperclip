@@ -1345,7 +1345,7 @@ function keepObligationsTogether(items: AttentionItem[]) {
 
 /**
  * Load the per-issue audience context for `startIssueIds`: the chat user and
- * human assignee of each start issue, plus the instigator found by walking the
+ * human assignee and active responsible member of each start issue, plus the instigator found by walking the
  * parent chain to the nearest human-created ancestor. The human-created test is
  * the shared {@link humanCreatedIssueCondition} predicate (no copy), so this
  * never attributes agent- or routine-created work to a person.
@@ -1363,6 +1363,7 @@ export async function resolveIssueAudienceContextMap(
   const starterContext = new Map<string, {
     conversationUserId: string | null;
     assigneeUserId: string | null;
+    responsibleUserId: string | null;
     issueStatus: string;
     projectOwnerUserId: string | null;
   }>();
@@ -1405,6 +1406,13 @@ export async function resolveIssueAudienceContextMap(
           assigneeUserId: issues.assigneeUserId,
           createdByUserId: issues.createdByUserId,
           humanCreated: human0,
+          responsibleUserId: sql<string | null>`case when ${issues.responsibleUserId} is not null and exists (
+            select 1 from ${companyMemberships} cm
+            where cm.company_id = ${companyId}
+              and cm.principal_type = 'user'
+              and cm.principal_id = ${issues.responsibleUserId}
+              and cm.status = 'active'
+          ) then ${issues.responsibleUserId} else null end`,
           projectOwnerUserId: sql<string | null>`case when ${projects.decisionOwnerUserId} is not null and exists (
             select 1 from ${companyMemberships} cm
             where cm.company_id = ${companyId}
@@ -1442,6 +1450,7 @@ export async function resolveIssueAudienceContextMap(
       starterContext.set(row.id, {
         conversationUserId: row.conversationUserId,
         assigneeUserId: row.assigneeUserId,
+        responsibleUserId: row.responsibleUserId,
         issueStatus: row.status,
         projectOwnerUserId: row.projectOwnerUserId,
       });
@@ -1497,6 +1506,7 @@ export async function resolveIssueAudienceContextMap(
       conversationUserId: context?.conversationUserId ?? null,
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
+      responsibleUserId: context?.responsibleUserId ?? null,
       issueStatus: context?.issueStatus ?? null,
       projectOwnerUserId: context?.projectOwnerUserId ?? null,
     });
