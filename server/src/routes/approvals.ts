@@ -1,6 +1,6 @@
 import { Router, type Request } from "express";
 import { and, eq } from "drizzle-orm";
-import { activityLog, approvals, heartbeatRuns, issueApprovals, type Db } from "@paperclipai/db";
+import { activityLog, approvals, budgetIncidents, heartbeatRuns, issueApprovals, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   cancelApprovalSchema,
@@ -9,7 +9,7 @@ import {
   resolveApprovalSchema,
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
-import { forbidden, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { resolvableApprovalStatuses, type ApprovalResolutionHooks } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
 import { attentionHandledDetails, attentionHandledFor, resolveAttentionCardAudience, type AttentionHandledFor } from "../services/attention-receipts.js";
@@ -389,9 +389,9 @@ export function approvalRoutes(
     if (await approvalPositiveRecipient(database, approval) !== req.actor.userId)
       throw forbidden("The granting person is not the recipient of this approval");
     if (approval.type === "budget_override_required") {
-      // Fork: NO-BO replaces this refusal once the generic approve route settles the budget incident for everyone.
+      // Fork: the generic routes refuse budget overrides for everyone (refuseBudgetOverrideDecision); a delegated agent is refused first, because delegation does not reach the budget incident's resolve route.
       throw forbidden(
-        "An agent cannot decide a budget override as its person. The budget owner must decide this budget override directly until the override route settles the budget incident.",
+        "An agent cannot decide a budget override as its person. The budget owner decides it directly, through the budget incident's resolve route.",
       );
     }
     // Fork: a hire that sets or raises a monthly budget is a person's spending decision, not the agent's.
@@ -441,6 +441,28 @@ export function approvalRoutes(
         });
       },
     };
+  }
+
+  // Fork: a budget override approval is decided only through the budget incident
+  // resolve route, which settles the incident and updates the limit on the
+  // policy. Refuse the generic approve/reject routes so a status change alone
+  // cannot leave the incident open or claim a limit raise that did not happen.
+  async function refuseBudgetOverrideDecision(
+    approval: { id: string; companyId: string; type: string },
+    action: "approve" | "reject",
+  ) {
+    if (approval.type !== "budget_override_required") return;
+    const [incident] = await db
+      .select({ id: budgetIncidents.id })
+      .from(budgetIncidents)
+      .where(and(eq(budgetIncidents.companyId, approval.companyId), eq(budgetIncidents.approvalId, approval.id)))
+      .limit(1);
+    const resolvePath = incident
+      ? `/api/companies/${approval.companyId}/budget-incidents/${incident.id}/resolve`
+      : `/api/companies/${approval.companyId}/budget-incidents/:incidentId/resolve`;
+    throw conflict(
+      `Budget override approvals are decided through POST ${resolvePath} with action "raise_budget_and_resume" to approve or "keep_paused" to reject; POST /approvals/:id/${action} is not supported for this type.`,
+    );
   }
 
   /** Who an approval card is for, read before a person decides it (PAP-749 plan §6). */
@@ -606,6 +628,7 @@ export function approvalRoutes(
     if (agentDecider)
       await assertDelegatedApprovalDecisionAllowed(db, found, agentDecider, req, originalActor);
     await assertMayResolveApproval(db, req, found);
+    await refuseBudgetOverrideDecision(found, "approve");
     const decidedByUserId = req.actor.userId ?? "board";
     // Who the card was for, read before the decision (PAP-749 plan §6).
     const handledFor = await approvalHandledFor(id, req.actor.userId);
@@ -762,6 +785,7 @@ export function approvalRoutes(
     if (agentDecider)
       await assertDelegatedApprovalDecisionAllowed(db, found, agentDecider, req, originalActor);
     await assertMayResolveApproval(db, req, found);
+    await refuseBudgetOverrideDecision(found, "reject");
     const decidedByUserId = req.actor.userId ?? "board";
     const handledFor = await approvalHandledFor(id, req.actor.userId);
     // Fork: delegated decisions validate and write their activity in the decision transaction.

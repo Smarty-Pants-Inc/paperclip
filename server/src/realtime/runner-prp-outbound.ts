@@ -3,6 +3,7 @@ import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "../services/native-runtime/nat
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import type {
   DurablePrpControlPlane,
+  PrpAuthStage,
   PrpWireConnection,
   TransportCloseReason,
 } from "../vendor/paperclip-runner/index.js";
@@ -28,14 +29,27 @@ export type RunnerIngressFailureCode =
   | "runner_ingress_auth_failed"
   | "runner_connection_lease_expired";
 
+export type RunnerIngressSignInStage = "endpoint_dialed" | PrpAuthStage;
+
+export interface RunnerIngressSignInProgress {
+  readonly stage: RunnerIngressSignInStage | null;
+  readonly outcome: "deadline" | "rejected" | "unavailable" | "closed";
+  readonly httpStatus?: number;
+  readonly closeCode?: number;
+  readonly attempts?: number;
+}
+
 export class RunnerIngressConnectionError extends Error {
+  readonly signInProgress?: RunnerIngressSignInProgress;
+
   constructor(
     readonly code: RunnerIngressFailureCode,
     message: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { signInProgress?: RunnerIngressSignInProgress },
   ) {
-    super(`${code}: ${message}`, options);
+    super(`${code}: ${message}`, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "RunnerIngressConnectionError";
+    this.signInProgress = options?.signInProgress;
   }
 }
 
@@ -77,10 +91,10 @@ export class WsJsonWireConnection implements PrpWireConnection {
     });
   }
 
-  sendJson(value: unknown): void {
-    if (this.socket.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify(value));
-    }
+  sendJson(value: unknown): boolean {
+    if (this.socket.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify(value));
+    return true;
   }
 
   close(code = 1000): void {
@@ -428,6 +442,42 @@ export function connectRunnerPrpIngress(input: {
   void failure.catch(() => undefined);
   void ready.catch(() => undefined);
 
+  const signInStageRank: Record<RunnerIngressSignInStage, number> = {
+    endpoint_dialed: 0,
+    auth_hello_received: 1,
+    challenge_sent: 2,
+    auth_response_received: 3,
+    welcome_sent: 4,
+  };
+  let reachedSignInStage: RunnerIngressSignInStage | null = null;
+  let lastHttpStatus: number | null = null;
+  let lastCloseCode: number | null = null;
+  let signInAttempts = 0;
+  let currentAttachment: ReturnType<DurablePrpControlPlane["attachWireConnection"]> | null = null;
+  const recordSignInStage = (stage: unknown) => {
+    if (typeof stage !== "string" || !(stage in signInStageRank)) return;
+    const next = stage as RunnerIngressSignInStage;
+    if (reachedSignInStage === null || signInStageRank[next] > signInStageRank[reachedSignInStage]) {
+      reachedSignInStage = next;
+    }
+  };
+  const recordAttachmentStage = () => {
+    try {
+      recordSignInStage(currentAttachment?.authProgress?.().stage);
+    } catch {
+      // Diagnostics never change admission or reconnect behavior.
+    }
+  };
+  const currentSignInProgress = (
+    outcome: RunnerIngressSignInProgress["outcome"],
+  ): RunnerIngressSignInProgress => ({
+    stage: reachedSignInStage,
+    outcome,
+    ...(lastHttpStatus !== null ? { httpStatus: lastHttpStatus } : {}),
+    ...(lastCloseCode !== null ? { closeCode: lastCloseCode } : {}),
+    ...(signInAttempts > 0 ? { attempts: signInAttempts } : {}),
+  });
+
   const loop = (async () => {
     let attempt = 0;
     let consecutiveRefreshes = 0;
@@ -440,6 +490,12 @@ export function connectRunnerPrpIngress(input: {
       try {
         input.onStateChange?.(attempt === 0 ? "connecting" : "reconnecting");
         if (abort.signal.aborted) return;
+        signInAttempts += 1;
+        // A frame dispatched after the readiness wait (for example the welcome
+        // leaving its checkpoint queue just before the peer drops) must enter
+        // the high-water mark before the attachment reference is cleared.
+        recordAttachmentStage();
+        currentAttachment = null;
         const opened = await openEndpoint({
           endpoint,
           signal: abort.signal,
@@ -449,7 +505,15 @@ export function connectRunnerPrpIngress(input: {
           },
         });
         if (abort.signal.aborted) return;
+        lastHttpStatus = opened.statusCode;
+        lastCloseCode = null;
+        recordSignInStage("endpoint_dialed");
+        opened.wire.socket.once("close", (code) => {
+          lastCloseCode = typeof code === "number" ? code : null;
+        });
         const attachment = input.authority.attachWireConnection(opened.wire);
+        currentAttachment = attachment;
+        recordAttachmentStage();
         const authenticated = await waitForPrpReady({
           isAuthenticated: attachment.isAuthenticated,
           whenAuthenticated: attachment.whenAuthenticated,
@@ -457,6 +521,7 @@ export function connectRunnerPrpIngress(input: {
           deadline: recoveryDeadline,
           signal: abort.signal,
         });
+        recordAttachmentStage();
         if (!authenticated) {
           opened.wire.close(1008);
           throw new RunnerIngressConnectionError(
@@ -498,10 +563,14 @@ export function connectRunnerPrpIngress(input: {
         // failure promise (an unobserved rejection here can terminate Node).
         if (abort.signal.aborted) return;
         let failure: unknown = error;
-        const statusCode =
+        recordAttachmentStage();
+        const rawStatusCode =
           typeof error === "object" && error !== null && "statusCode" in error
-            ? Number((error as { statusCode?: unknown }).statusCode)
+            ? (error as { statusCode?: unknown }).statusCode
             : null;
+        const statusCode = typeof rawStatusCode === "number"
+          && Number.isInteger(rawStatusCode) && rawStatusCode > 0 ? rawStatusCode : null;
+        if (statusCode !== null) lastHttpStatus = statusCode;
         const authRejected = statusCode === 401 || statusCode === 403;
         const shouldRefresh =
           authRejected ||
@@ -532,21 +601,30 @@ export function connectRunnerPrpIngress(input: {
         if (Date.now() >= recoveryDeadline) {
           // A lapsed lease is the root cause even when a later reconnect
           // fails authentication; keep that failure as the cause.
+          const signInProgress = currentSignInProgress(
+            leaseFailureCode !== null ? "deadline" : authRejected ? "rejected" : "deadline",
+          );
           const terminal =
             leaseFailureCode !== null
               ? new RunnerIngressConnectionError(
                   leaseFailureCode,
                   "The runner's connection lease expired before it was renewed.",
-                  { cause: failure },
+                  { cause: failure, signInProgress },
                 )
               : failure instanceof RunnerIngressConnectionError
-              ? failure
+              ? new RunnerIngressConnectionError(
+                  failure.code,
+                  failure.message.startsWith(`${failure.code}: `)
+                    ? failure.message.slice(failure.code.length + 2)
+                    : failure.message,
+                  { cause: failure, signInProgress },
+                )
               : new RunnerIngressConnectionError(
                   statusCode === 401 || statusCode === 403
                     ? "runner_ingress_auth_failed"
                     : "runner_ingress_unavailable",
                   "Runner ingress connection failed.",
-                  { cause: failure },
+                  { cause: failure, signInProgress },
                 );
           if (!readySettled) {
             readySettled = true;
@@ -586,6 +664,7 @@ export function connectRunnerPrpIngress(input: {
           new RunnerIngressConnectionError(
             "runner_ingress_unavailable",
             "Runner ingress was closed before it became ready.",
+            { signInProgress: currentSignInProgress("closed") },
           ),
         );
       }
