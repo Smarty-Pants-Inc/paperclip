@@ -10,8 +10,9 @@ export type RunLivenessActionability =
 
 export interface RunLivenessIssueInput {
   status: IssueStatus | string;
-  title: string;
-  description: string | null;
+  // Fork: optional, unused by the liveness classifier (lets native callers omit them).
+  title?: string;
+  description?: string | null;
   workMode?: string | null;
 }
 
