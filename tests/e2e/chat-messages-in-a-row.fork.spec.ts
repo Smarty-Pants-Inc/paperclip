@@ -112,7 +112,7 @@ const answered = (list: Comment[], word: string) => replies(list).filter((commen
 async function journey(page: Page, request: APIRequestContext, mode: keyof typeof OPENING) {
   await watchTray(page);
   await page.goto(`/${prefix}/chats/${agents[mode]}`);
-  await send(page, OPENING[mode]);
+  await send(page, OPENING[mode]!);
   const chatOf = async () => {
     const value = await request.get(`/api/companies/${companyId}/chats/${agents[mode]}`);
     return value.ok() ? await value.json() as { id?: string } : null;
