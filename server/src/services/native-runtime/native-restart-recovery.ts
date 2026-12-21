@@ -1382,6 +1382,66 @@ async function retireRetryableNativeRun(
   return { kind: "blocked", runId: run.id, reason: dispositionReason } as const;
 }
 
+/** Settles a Stop recorded before any provider or remote session existed.
+ * There is nothing to dispatch to: acknowledge the intent locally and end the
+ * run cancelled, like a Stop before native selection. */
+async function settleUnstartedNativeStop(tx: Db, input: {
+  run: typeof heartbeatRuns.$inferSelect;
+  coordinator: typeof nativeRunFinalizations.$inferSelect;
+  controller: NativeControllerIdentity;
+  restartKind: NativeRestartKind;
+  recoveryRequestId: string | null;
+  now: Date;
+}) {
+  const { run, coordinator, controller, restartKind, recoveryRequestId, now } = input;
+  const reason = "native_stop_before_provider_session";
+  const event = historyEntry({ now, restartKind, controller, generation: coordinator.controllerGeneration,
+    disposition: "blocked", reason, requestId: recoveryRequestId, providerAttempt: coordinator.attempt,
+    processPid: run.processPid, processStartedAt: run.processStartedAt, hasCheckpoint: false,
+    hasProviderEvidence: false, stderrTail: run.stderrExcerpt });
+  const result = (run.resultJson ?? {}) as Record<string, unknown>;
+  const intent = result.nativeCancellation && typeof result.nativeCancellation === "object" && !Array.isArray(result.nativeCancellation)
+    ? result.nativeCancellation as Record<string, unknown> : null;
+  let resultJson: Record<string, unknown> = result;
+  if (intent && intent.dispatchState === "pending") {
+    const activity = await persistActivity(tx, { companyId: run.companyId, actorType: "system",
+      actorId: "native-session-cancellation", action: "native.cancellation_dispatch_acknowledged",
+      entityType: "heartbeat_run", entityId: run.id, agentId: run.agentId, runId: run.id, issueId: coordinator.issueId,
+      details: { intentId: intent.intentId, intentAuditId: intent.intentAuditId, scope: intent.scope ?? "run",
+        dispatched: false, beforeProviderTurn: true } });
+    const acknowledgementAuditId = activity.activity?.id ?? null;
+    resultJson = { ...result, nativeCancellation: { ...intent, dispatchState: "acknowledged", dispatched: false,
+      beforeProviderTurn: true, decisionId: null, acknowledgementAuditId, acknowledgedAt: now.toISOString() } };
+  }
+  await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+  await tx.update(nativeRunFinalizations).set({
+    phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null, nextAttemptAt: null,
+    controlDeadlineAt: null, failureCode: "native_retry_cancelled",
+    failureDetail: { ...coordinator.failureDetail, reason }, recoveryState: "blocked",
+    recoveryRequestId, recoveryHistory: appendBoundedRecoveryHistory(event), updatedAt: now,
+  }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId),
+    eq(nativeRunFinalizations.attempt, coordinator.attempt), eq(nativeRunFinalizations.phase, coordinator.phase),
+    isNull(nativeRunFinalizations.resultId)));
+  await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
+  await notifyNativeEnvironmentSettlement(tx, { companyId: run.companyId, runId: run.id });
+  await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
+  await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+  await notifyUnsafeWorkspaceExportRunChange(tx, run);
+  const [updatedRun] = await tx.update(heartbeatRuns).set({
+    status: "cancelled", executionStatusDeliveryId: randomUUID(), finishedAt: run.finishedAt ?? now,
+    error: null, errorCode: run.errorCode === "native_restart_recovery_blocked" ? null : run.errorCode,
+    controllerLeaseOwner: null, controllerLeaseExpiresAt: null, executionControlDeadlineAt: null,
+    resultJson, nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now,
+  }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).returning();
+  await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId: coordinator.issueId });
+  await tx.update(issues).set({ executionRunId: null, updatedAt: now }).where(and(
+    eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
+  await tx.update(issues).set({ checkoutRunId: null, updatedAt: now }).where(and(
+    eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.checkoutRunId, run.id)));
+  if (updatedRun) await preserveNativeFailedWorkspace(tx, updatedRun, { allowPreterminal: true, requireCancelledStop: true });
+  return { kind: "blocked", runId: run.id, reason: "native_retry_cancelled" } as const;
+}
+
 /** How long a lapsed controller whose process space cannot be verified is
  * waited for before its run ends and the task continues in a fresh run. */
 export const NATIVE_NAMESPACE_UNVERIFIED_WAIT_MS = 2 * 60_000;
@@ -2396,6 +2456,16 @@ export async function claimNativeRestartRecoveries(input: {
           : progressInterruptionStartedAt;
       const interruptionExpired = now.getTime() - interruptionStartedAt >= NATIVE_INTERRUPTION_NO_PROGRESS_DEADLINE_MS;
       if (stopCleanup && classification.claimKind !== "reattach_remote_runner") {
+        // A retry or startup stopped before any provider session exists has no
+        // remote session to stop. Settle its Stop promptly instead of waiting
+        // for the control deadline. A live or ambiguous remote session still
+        // must be reattached and acknowledged.
+        if (classification.claimKind === "bootstrap_incomplete") {
+          return await settleUnstartedNativeStop(tx as unknown as Db, {
+            run: row.run, coordinator: row.coordinator, controller, restartKind: input.restartKind,
+            recoveryRequestId: input.recoveryRequestId ?? null, now,
+          });
+        }
         return { kind: "blocked", runId: row.run.id, reason: "native_stop_requires_existing_remote_session" } as const;
       }
       // A completion review runs as the reviewer and holds the task's lock;
