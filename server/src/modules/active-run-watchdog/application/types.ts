@@ -68,8 +68,35 @@ export type ScanSilentActiveRunsResult = {
   folded: number;
   snoozed: number;
   skipped: number;
+  /** Stalled runs the scan stopped through the run's own Stop (see StopStalledRun). */
+  stopped: number;
   evaluationIssueIds: string[];
 };
+
+/**
+ * The latest progress of a native run whose provider work has started: the newest event the runner
+ * itself produced, leaving out steered messages' acknowledgements (an outside action, not work).
+ * The reader returns none for a run the stop never applies to: not native, a person's held chat
+ * turn, no provider work yet, or a result already proposed (finalization owns the run).
+ */
+export type RunProgressSnapshot = {
+  lastProgressAt: Date;
+};
+
+export type StalledRunStopInput = {
+  run: RunSnapshot;
+  sourceIssue: SourceIssueSnapshot | null;
+  lastProgressAt: Date;
+  quietMs: number;
+  stopThresholdMs: number;
+  now: Date;
+};
+
+/**
+ * Ends a stalled run through the product's own Stop, so the ordinary run end releases the task and
+ * gives its waiting messages to a fresh run. True when the run is now ended by this stop.
+ */
+export type StopStalledRun = (input: StalledRunStopInput) => Promise<boolean>;
 
 export type RunProcessMetadata = {
   runId: string;

@@ -44,6 +44,7 @@ import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWrit
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
+import { stalledRunSessionDecision } from "./stalled-run-session-keep.fork.js";
 import { retrySessionDecision } from "./native-runtime/retry-keeps-session.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
@@ -898,6 +899,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (keep !== true) return { kind: "person_owned", reason: PROVIDER_CRASH_BOARD_REASONS[1] };
   }
 
+  // Fork: decide a stall before changing workspace authority; both carriers consume this one decision.
+  const stall = run.errorCode === "run_stalled" ? await stalledRunSessionDecision(tx, run, issue.id, now, owned) : null;
+  if (stall?.hold) return { kind: "person_owned", reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON };
+
   // (c) Hard consecutive non-progressing cap across hours and cadences.
   const consecutive = await consecutiveFreshContinuationCount(tx, companyId, issue.id, FRESH_CONTINUATION_MAX_CONSECUTIVE);
   if (consecutive >= FRESH_CONTINUATION_MAX_CONSECUTIVE) {
@@ -955,7 +960,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // ran nothing in the task's session: there is no interrupted turn to replay, so the continuation resumes that
   // same session instead of starting a fresh one.
   // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
-  const sessionKept = providerCrash || await nativeSessionUntouchedByRun(tx, run);
+  const sessionKept = stall?.kept ?? (providerCrash || await nativeSessionUntouchedByRun(tx, run));
+  const nextAction = stall?.refusal ? `${USER_TEXT} ${stall.refusal.detail} Starting a new conversation (${stall.refusal.code}).` : USER_TEXT;
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -976,6 +982,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
+    ...(stall ? { stall: { point: stall.point }, ...(stall.refusal ? { sessionKeepRefusal: stall.refusal } : {}) } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
@@ -1047,7 +1054,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: hold.resolvedAt ?? now,
         updatedAt: now, ownerType: "system", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
         returnOwnerAgentId: primary ? run.agentId : hold.returnOwnerAgentId,
-        nextAction: delivery === "restore_only" ? GIT_STATE_RESTORED_TEXT : USER_TEXT,
+        nextAction: delivery === "restore_only" ? GIT_STATE_RESTORED_TEXT : nextAction,
         resolutionNote: "continued_fresh_from_last_saved",
         evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
@@ -1059,7 +1066,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     const [created] = await tx.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issue.id,
       kind: "active_run_watchdog", status: "resolved", outcome: "restored", ownerType: "system",
       returnOwnerAgentId: run.agentId, cause: FRESH_CONTINUATION_CAUSE, fingerprint: `fresh-continuation:${run.id}`,
-      nextAction: USER_TEXT, resolutionNote: "continued_fresh_from_last_saved", resolvedAt: now, attemptCount: 1,
+      nextAction, resolutionNote: "continued_fresh_from_last_saved", resolvedAt: now, attemptCount: 1,
       evidence: { runId: run.id, originalFailureCode: run.errorCode ?? null, executionReconciliation: reconciliation,
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;

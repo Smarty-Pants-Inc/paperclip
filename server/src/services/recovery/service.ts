@@ -257,6 +257,7 @@ import {
 } from "./disposition-repair.js";
 import {
   createActiveRunWatchdog,
+  stalledRunStopThresholdMs,
   WatchdogDecisionApplicationError,
   type BuildRunOutputSilencesOptions,
   type RunOutputSilenceSummary,
@@ -2969,6 +2970,7 @@ export function recoveryService(
     suspicionThresholdMs: ACTIVE_RUN_OUTPUT_SUSPICION_THRESHOLD_MS,
     criticalThresholdMs: ACTIVE_RUN_OUTPUT_CRITICAL_THRESHOLD_MS,
     continueRearmMs: ACTIVE_RUN_OUTPUT_CONTINUE_REARM_MS,
+    stalledRunStopThresholdMs: stalledRunStopThresholdMs(process.env),
   });
 
   async function buildRunOutputSilence(

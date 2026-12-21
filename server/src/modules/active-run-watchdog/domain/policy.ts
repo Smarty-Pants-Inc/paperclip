@@ -40,6 +40,26 @@ export function classifySilenceLevel(input: ClassifySilenceLevelInput): SilenceL
   return "ok";
 }
 
+/**
+ * How long a native run's turn may go without progress before the platform stops it. Progress is
+ * the provider's own work (an event from the runner), never an outside action such as a steered
+ * message's acknowledgement. `PAPERCLIP_STALLED_RUN_STOP_MINUTES` overrides the default; 0 turns
+ * the stop off, and the run is then only reported as silent.
+ */
+export const STALLED_RUN_STOP_DEFAULT_MS = 30 * 60 * 1000;
+
+export function stalledRunStopThresholdMs(env: Record<string, string | undefined>): number {
+  const raw = env.PAPERCLIP_STALLED_RUN_STOP_MINUTES?.trim();
+  if (!raw) return STALLED_RUN_STOP_DEFAULT_MS;
+  const minutes = Number(raw);
+  return Number.isFinite(minutes) && minutes >= 0 ? Math.round(minutes * 60_000) : STALLED_RUN_STOP_DEFAULT_MS;
+}
+
+/** The turn made no progress for the whole stop bound. */
+export function isStalledRun(lastProgressAt: Date, now: Date, stopThresholdMs: number): boolean {
+  return stopThresholdMs > 0 && now.getTime() - lastProgressAt.getTime() >= stopThresholdMs;
+}
+
 export type SuppressionSignals = {
   snoozedOrContinued?: boolean;
   recoveryOriginSource?: boolean;
