@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { agentWakeupRequests, agents, boardApiKeys, heartbeatRunEvents, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import { isParkedBlockedChatPeerCommentPayload, PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY } from "../../../lib/queued-comment-context.js";
 import { conversationDeliveryBlock, currentConversationCommentCondition, isConversationReset } from "../../../services/agent-conversations.js";
 import { issueTreeControlService } from "../../../services/issue-tree-control.js";
 import { agentChatHoldsMessages, chatManualSteeringAllowed, chatMessageSteers, wakeCarriesExplicitSteer, type ChatDeliveryAgent } from "../../../services/agent-chat-delivery.js";
@@ -142,6 +143,7 @@ async function findQueuedCommentWake(
           "deferred_issue_execution",
           "queued",
         ]),
+        sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
       ),
     )
     .orderBy(...wakeDispatchOrder);
@@ -504,6 +506,7 @@ export async function findAutomaticSteeringHead(
     eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+    sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
   )).orderBy(...wakeDispatchOrder);
   const claimed = firstTurnClaimedCommentIds(activeRun);
   // A chat's saved card answer closes the live turn at its next idle and runs as the next turn. Another agent's message is not steered into the turn that is to close: the reply publisher attributes only
@@ -607,7 +610,8 @@ export async function sendWouldSteer(executor: IssueQueueDb, issue: Pick<IssueRo
   if (await chatSteeringBoundary(executor, current, run) > Date.now()) return false;
   const wakes = await executor.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, current.companyId), eq(agentWakeupRequests.agentId, current.assigneeAgentId),
-    eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${current.id}`));
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.payload}->>'issueId' = ${current.id}`,
+    sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`));
   if (wakes.some(wake => wake.payload?.queuedCommentInterrupt)) return false;
   const queuedIds = wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload));
   if (queuedIds.length) {
@@ -663,6 +667,7 @@ export async function closeConversationResetHold(executor: Db, scope: { companyI
     eq(agentWakeupRequests.agentId, current.issue.conversationAgentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->'issueId' = to_jsonb(${scope.issueId}::text)`,
+    sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
   )).orderBy(...wakeDispatchOrder);
   for (const wake of wakes) {
     if (queuedInteractionId(wake.payload)) return closeHeldNativeTurn(current.runId);
@@ -869,6 +874,7 @@ async function readLockedBoardQueue(
 ) {
   if (
     !wake ||
+    isParkedBlockedChatPeerCommentPayload(wake.payload) ||
     parseObject(wake.payload).issueId !== input.issue.id ||
     (queuedCommentIdsFromWakePayload(wake.payload).length === 0 && !queuedInteractionId(wake.payload)) ||
     // A tool action's outcome is never a message to steer, interrupt or discard.
@@ -974,6 +980,7 @@ function findSteeringWake(db: Db, { issue, queueId }: SteerQueuedCommentInput) {
     .from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.id, queueId), eq(agentWakeupRequests.companyId, issue.companyId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+      sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
     )).then(([wake]) => wake);
 }
 

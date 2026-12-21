@@ -1,10 +1,10 @@
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { claimedAdapterType } from "./conversation-continuation.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
-import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { saveReturnedCardClose } from "./steered-wake-release.js";
 import { logger } from "../middleware/logger.js";
 import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
@@ -87,6 +87,56 @@ function sendingCommentIds(result: unknown) {
     .filter((id): id is string => typeof id === "string");
 }
 
+
+/** A pre-turn cancellation is proven only by the absence of every dispatch/turn
+ * receipt: no accepted steering input, no execution/turn event, no finalization
+ * result, and no saved provider result. */
+async function provenPreTurnCancellation(target: Db, run: Pick<Run, "id" | "companyId" | "resultJson">) {
+  if (readFirstTurnQueuedInputReceipt(run) ||
+      Object.keys(asRecord(run.resultJson?.queuedSteeringAcknowledgements) ?? {}).length) return false;
+  const [started] = await target.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    or(executionStartedEventPredicate(), sql`${heartbeatRunEvents.eventType} like 'turn.%'`))).limit(1);
+  if (started) return false;
+  const [finalization] = await target.select({ resultId: nativeRunFinalizations.resultId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id))).limit(1);
+  if (finalization?.resultId) return false;
+  const [saved] = await target.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
+    eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
+  return !saved;
+}
+
+/** A parked chat peer receipt adopted by a queued run is still owed when that
+ * run is stopped before its first turn. Restore the receipt atomically so a
+ * later authorized chat turn carries the peer note; never leave it coalesced
+ * on a cancelled run or restore it after a provider turn began. */
+export async function restoreAdoptedParkedPeerReceipts(target: Db, run: Pick<Run, "id" | "companyId" | "agentId">, issueId: string) {
+  const [current] = await target.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+    resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).limit(1);
+  if (!current || !await provenPreTurnCancellation(target, current)) return;
+  const rows = await target.select().from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "coalesced"),
+    sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'issue_blocked'`,
+    sql`${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY} = 'true'`,
+  )).orderBy(asc(agentWakeupRequests.id)).for("update");
+  for (const wake of rows) {
+    const ids = queuedCommentIdsFromWakePayload(wake.payload);
+    if (ids.length) {
+      const delivered = await deliveredQueuedCommentIds(target, {
+        companyId: run.companyId, issueId, agentId: run.agentId, commentIds: ids,
+      });
+      if (ids.some(id => delivered.has(id))) continue;
+    }
+    const now = new Date();
+    await target.update(agentWakeupRequests).set({
+      status: "deferred_issue_execution", runId: null, finishedAt: null, error: null, updatedAt: now,
+    }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "coalesced")));
+  }
+}
+
 /** Seam 0247: the person's messages still QUEUED behind a stopped turn (never delivered) go back with the Stop, beside 0237's.
  * Issue -> run -> wake input, inside the caller's transaction. A routed Stop (lockedWakeIds) has already
  * locked issue, its queued wakes and the run in that order; it works on those wakes only. */
@@ -115,6 +165,7 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
     .where(and(inArray(issueComments.id, ids), eq(issueComments.authorUserId, userId), isNull(issueComments.deletedAt),
       // A routed press with its own record keeps its own cutoff; otherwise the run's first press's.
       sql`${issueComments.createdAt} <= coalesce(${options.cutoff === "press" ? null : asRecord(run?.result?.personStop)?.requestedAt ?? null}, ${pressedAt})::timestamptz`))).map(row => row.id) : []);
+  await restoreAdoptedParkedPeerReceipts(tx as unknown as Db, { id: runId, companyId: stopped.companyId, agentId: stopped.agentId }, issueId);
   const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
   if (!mine.length) return;
   for (const wake of wakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
@@ -355,6 +406,7 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
         sql`${agentWakeupRequests.payload}->>'issueId' = ${typeof issueId === "string" ? issueId : null}`,
         lockedWakeIds ? lockedWakeIds.length ? inArray(agentWakeupRequests.id, lockedWakeIds) : sql`false` : undefined)),
   )).orderBy(asc(agentWakeupRequests.id)).for("update") : [];
+  if (typeof issueId === "string") await restoreAdoptedParkedPeerReceipts(target, run, issueId);
   const received = Object.keys(asRecord(run.resultJson?.queuedSteeringAcknowledgements) ?? {})
     .concat(readFirstTurnQueuedInputReceipt(run)?.commentIds ?? []);
   // Keep UUID lock order; the stable sort retains it for equal request times.

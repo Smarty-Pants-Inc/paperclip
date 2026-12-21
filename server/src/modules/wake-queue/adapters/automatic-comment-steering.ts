@@ -17,6 +17,7 @@ import { createAutomaticQueuedCommentSteering, createBoardQueuedCommentSteering,
 import { parseObject } from "../domain/values.js";
 import type { SteerQueuedCommentInput } from "../application/queued-comment-ports.js";
 import { isAutomaticSteeringWake } from "../domain/policy.js";
+import { isParkedBlockedChatPeerCommentPayload, PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY } from "../../../lib/queued-comment-context.js";
 
 type SteeringScope = { companyId: string; issueId: string; agentId: string };
 type SteeringDrain = { requested: boolean; promise: Promise<void> };
@@ -101,6 +102,7 @@ export async function steerCommittedQueuedComment(
     eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+    sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
   )).limit(1);
   if (!deferred) return;
   const [row] = await db.select({ issue: issues, run: heartbeatRuns }).from(issues)
@@ -148,7 +150,7 @@ async function deliverHead(db: Db, scope: SteeringScope & { commentId?: string; 
     eq(agentWakeupRequests.id, head.queueId), eq(agentWakeupRequests.companyId, scope.companyId),
     eq(agentWakeupRequests.agentId, scope.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
   ));
-  if (!wake || wake.payload?.issueId !== scope.issueId ||
+  if (!wake || wake.payload?.issueId !== scope.issueId || isParkedBlockedChatPeerCommentPayload(wake.payload) ||
       !isAutomaticSteeringWake(wake.reason, parseObject(wake.payload?._paperclipWakeContext), wake.source)) return;
   if (isAnswer && (!answeredByUserId || split || queuedInteractionId(wake.payload) !== head.commentId ||
       wake.payload?.interactionStatus !== "answered")) return;

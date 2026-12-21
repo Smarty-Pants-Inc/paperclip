@@ -94,13 +94,17 @@ import { withRecoveryContext } from "../../../services/recovery/status-only-cont
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
+  withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
 import { CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
+import { parkedBlockedChatPeerAdoptable } from "../domain/parked-chat-peer.js";
+import { submitsNoTaskOpening } from "../../../services/execution-continuation.js";
 import { decidePreDrain, QUEUED_MESSAGES_DELIVERED_REASON, type PreDrainFacts } from "../domain/policy.js";
 import { remainingChatInput } from "./answered-chat-input.fork.js";
 import {
@@ -374,6 +378,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             and(
               eq(agentWakeupRequests.companyId, companyId),
               eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+              // A blocked chat peer comment waits for an authorized fresh turn after Unblock.
+              sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
@@ -864,6 +870,37 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       delete input.contextSnapshot.savedPersonDecision;
       const decision = decisions.get(input.wakeId);
       if (decision) input.contextSnapshot[decision.kind === "dependency" ? "settledDependencyDecision" : "savedPersonDecision"] = decision;
+      let promotedContextSnapshot = input.contextSnapshot;
+      let adoptedParkedWakeIds: string[] = [];
+      const [conversationIssue] = await tx.select({
+        conversationAgentId: issues.conversationAgentId,
+        conversationSessionGeneration: issues.conversationSessionGeneration,
+        status: issues.status,
+      }).from(issues).where(and(eq(issues.id, input.issue.id), eq(issues.companyId, input.companyId))).limit(1);
+      if (conversationIssue?.conversationAgentId && conversationIssue.status !== "blocked" &&
+          !submitsNoTaskOpening(input.contextSnapshot)) {
+        const parkedRows = await tx.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, input.companyId),
+          eq(agentWakeupRequests.agentId, input.deferredAgent.id),
+          eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+          isNull(agentWakeupRequests.runId),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issue.id}`,
+          sql`${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'issue_blocked'`,
+          sql`${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY} = 'true'`,
+        )).orderBy(asc(agentWakeupRequests.id)).for("update");
+        const adoptable = parkedRows.filter(row => parkedBlockedChatPeerAdoptable({
+          payload: row.payload,
+          isConversation: true,
+          allowParkedBlockedChatPeerComments: true,
+          conversationSessionGeneration: conversationIssue.conversationSessionGeneration,
+        }));
+        if (adoptable.length) {
+          adoptedParkedWakeIds = adoptable.map(row => row.id);
+          const parkedCommentIds = adoptable.flatMap(row => queuedCommentIdsFromWakePayload(row.payload));
+          const commentIds = [...new Set([...queuedCommentIdsFromRunContext(promotedContextSnapshot), ...parkedCommentIds])];
+          promotedContextSnapshot = withQueuedCommentIdsInRunContext(promotedContextSnapshot, commentIds, adoptedParkedWakeIds);
+        }
+      }
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -876,7 +913,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           retryOfRunId: input.authorizedFailedChatRetry
             ? readNonEmptyString(input.contextSnapshot.retryOfRunId)
             : input.authorizedRunRetryId ?? null,
-          contextSnapshot: input.contextSnapshot,
+          contextSnapshot: promotedContextSnapshot,
           ...(quotaQuestion ? { resultJson: sql`(select '{"quotaInputHeld":true}'::jsonb
             from ${agentWakeupRequests} w join ${heartbeatRuns} h on h.id = ${holderId}
             join ${heartbeatRuns} prior on prior.id = h.retry_of_run_id
@@ -907,6 +944,16 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             isNull(agentWakeupRequests.runId),
           ),
         );
+      if (adoptedParkedWakeIds.length) {
+        await tx.update(agentWakeupRequests).set({
+          status: "coalesced", runId: newRun.id, finishedAt: input.now, updatedAt: input.now,
+        }).where(and(
+          eq(agentWakeupRequests.companyId, input.companyId),
+          inArray(agentWakeupRequests.id, adoptedParkedWakeIds),
+          eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+          isNull(agentWakeupRequests.runId),
+        ));
+      }
 
       // Promoted mention wakes are issue-scoped, not issue ownership
       // transfers. The lock-clearing step earlier in this transaction
@@ -1794,6 +1841,7 @@ const issueAdmissionFields = {
   companyId: issues.companyId,
   identifier: issues.identifier,
   conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
+  conversationSessionGeneration: issues.conversationSessionGeneration,
   conversationAgentId: issues.conversationAgentId,
   conversationUserId: issues.conversationUserId,
   conversationState: issues.conversationState,
@@ -2282,7 +2330,8 @@ export function createFreshIssueRunStore(
       )).returning();
       return receipt;
     },
-    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker, conversationResetCommentId }) {
+    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker,
+      includeParkedBlockedChatPeerComments, conversationResetCommentId }) {
       const [handoff] = handoffRunId ? await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, handoffRunId), eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"),
@@ -2290,8 +2339,14 @@ export function createFreshIssueRunStore(
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         or(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.nativeIssueId, issueId)),
       )) : [];
-      const candidates = receiptScope
-        ? await tx.select({
+      const parkedSql = sql`(${agentWakeupRequests.requestedByActorType} = 'agent' and ${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'issue_blocked' and ${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY} = 'true')`;
+      const scopeWhere = receiptScope?.kind === "exact"
+        ? (includeParkedBlockedChatPeerComments
+            ? or(eq(agentWakeupRequests.id, receiptScope.wakeId), parkedSql)
+            : eq(agentWakeupRequests.id, receiptScope.wakeId))
+        : receiptScope?.kind === "all" ? undefined
+        : includeParkedBlockedChatPeerComments ? parkedSql : null;
+      const candidates = scopeWhere === null ? [] : await tx.select({
             id: agentWakeupRequests.id,
             reason: agentWakeupRequests.reason,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
@@ -2301,9 +2356,8 @@ export function createFreshIssueRunStore(
             inArray(agentWakeupRequests.agentId, handoff ? [agentId, handoff.agentId] : [agentId]),
             eq(agentWakeupRequests.status, "deferred_issue_execution"),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-            receiptScope.kind === "exact" ? eq(agentWakeupRequests.id, receiptScope.wakeId) : undefined,
-          )).orderBy(...wakeDispatchOrder)
-        : [];
+            scopeWhere ?? undefined,
+          )).orderBy(...wakeDispatchOrder);
       const blocked = candidates.length > 0 && checkExecutionBlocker && await (
         conversationResetCommentId
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
