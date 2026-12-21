@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { withActedVia } from "./activity-origin.js";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   activityLog, agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueThreadInteractions, issues, statusDecisions, type Db,
@@ -144,9 +145,9 @@ export async function invalidateDependencyBlock(tx: Db, issue: BlockedTask, acto
   if (!actorId) return;
   const block = await latestBlock(tx, issue.companyId, issue.id);
   if (!block || !await recordedDependencyBlock(tx, issue, block)) return;
-  await tx.insert(activityLog).values({ companyId: issue.companyId, entityType: "issue", entityId: issue.id,
+  await tx.insert(activityLog).values(withActedVia({ companyId: issue.companyId, entityType: "issue", entityId: issue.id,
     actorType: actor.agentId ? "agent" : "user", actorId, agentId: actor.agentId,
-    action: "kept_task_blocked", details: { blockActivityId: block.id } });
+    action: "kept_task_blocked", details: { blockActivityId: block.id } }));
 }
 
 /** The caller holds the dependent's row lock and has removed these edges.

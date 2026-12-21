@@ -16,11 +16,11 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Identity } from "@/components/Identity";
+import { Identity, deriveInitials } from "@/components/Identity";
 import { cn, relativeTime } from "@/lib/utils";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
-import { formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } from "@/lib/activity-format";
+import { formatActivityActedVia, formatActivityEntityLabel, formatActivityOutcome, formatActivityVerb } from "@/lib/activity-format";
 import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
 import { auditApi, type AuditActionRecord, type AuditActionFilters } from "@/api/audit";
 import { accessApi, evaluateBoardAccessPermission } from "@/api/access";
@@ -144,9 +144,13 @@ function AuditActor({
   }
   if (record.actorType === "user" && record.actorId) {
     const profile = userProfileMap.get(record.actorId);
+    const name = profile?.label ?? "User";
+    // A change through one of the person's API keys or a connected assistant names it beside them.
+    const actedVia = formatActivityActedVia(record.actedVia);
     return (
       <Identity
-        name={profile?.label ?? "User"}
+        name={actedVia ? `${name} ${actedVia}` : name}
+        initials={deriveInitials(name)}
         avatarUrl={profile?.image ?? null}
         size="sm"
         className="font-medium text-foreground"

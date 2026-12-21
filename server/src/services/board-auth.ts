@@ -45,6 +45,8 @@ type Bound<Value> = Value | Placeholder;
 export type AuthenticatedBoardApiKey = {
   key: {
     id: string;
+    /** The name the key's owner gave it: a label, never authority. */
+    name?: string | null;
     userId: string;
     companyId: string | null;
     lockedProfile: string | null;
@@ -112,6 +114,7 @@ export function boardApiKeyAuthenticationQuery(db: Db, keyHash: Bound<string>) {
   return db
     .select({
       id: boardApiKeys.id,
+      name: boardApiKeys.name,
       userId: boardApiKeys.userId,
       companyId: boardApiKeys.companyId,
       lockedProfile: boardApiKeys.lockedProfile,
@@ -168,6 +171,16 @@ function normalizeAgentRole(rawRole?: string | null): AgentRole {
 
 export function boardApiKeyExpiresAt(nowMs: number = Date.now()) {
   return new Date(nowMs + BOARD_API_KEY_TTL_MS);
+}
+
+/**
+ * Whether a company's activity rows may describe a user API key: its name, the company it is restricted to and its
+ * locked profile. A key restricted to one company belongs to that company only, as authentication limits it there. A key
+ * with no company restriction reaches every company of its person, so it belongs to each. The rows about a key that are
+ * written into the person's other companies still say that the key was made or revoked, by its id, and nothing more.
+ */
+export function boardApiKeyBelongsToCompany(key: { companyId?: string | null }, companyId: string) {
+  return !key.companyId || key.companyId === companyId;
 }
 
 export function cliAuthChallengeExpiresAt(nowMs: number = Date.now()) {
@@ -388,6 +401,7 @@ export function boardAuthService(db: Db) {
     return {
       key: {
         id: row.id,
+        name: row.name ?? null,
         userId: row.userId,
         companyId: row.companyId ?? null,
         lockedProfile: row.lockedProfile ?? null,
@@ -435,7 +449,7 @@ export function boardAuthService(db: Db) {
         await logActivity(tx as unknown as Db, {
           companyId, actorType: "user", actorId: key.userId, action: "board_api_key.revoked", entityType: "user", entityId: key.userId,
           details: { boardApiKeyId: key.id, revokedVia: input.revokedVia,
-            ...(input.revokedVia === "board_api_key_lifecycle" ? { name: key.name } : {}) },
+            ...(input.revokedVia === "board_api_key_lifecycle" && boardApiKeyBelongsToCompany(key, companyId) ? { name: key.name } : {}) },
         }, publications);
       }
       return revoked;
