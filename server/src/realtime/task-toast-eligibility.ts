@@ -5,26 +5,9 @@ import { touchedByUserCondition } from "../services/issue-participation.js";
 
 const TASK_ACTIONS = new Set(["issue.created", "issue.updated", "issue.comment_added"]);
 const RUN_STATUSES = new Set(["failed", "timed_out", "cancelled"]);
-// Fork: one shared access check, decoration and serialization per live event and access class.
-export type TaskToastEligibilityCache = {
-  runIssueId?: Promise<string | null>;
-  issue?: Promise<{ found: boolean; description: string | null }>;
-};
-function cachedRead<T>(cache: TaskToastEligibilityCache | undefined, key: "runIssueId" | "issue", read: () => Promise<T>): Promise<T> {
-  if (!cache) return read();
-  const values = cache as Record<string, unknown>;
-  const existing = values[key] as Promise<T> | undefined;
-  if (existing) return existing;
-  const pending = read();
-  values[key] = pending;
-  pending.catch(() => { if (values[key] === pending) delete values[key]; });
-  return pending;
-}
 
 /** Relevance only: the caller must authorize the event before invoking this. */
-// Fork: one shared access check, decoration and serialization per live event and access class.
-export async function taskToastEligible(db: Db, event: LiveEvent, userId: string | null,
-  cache?: TaskToastEligibilityCache): Promise<boolean> {
+export async function taskToastEligible(db: Db, event: LiveEvent, userId: string | null): Promise<boolean> {
   if (!userId) return false;
   const { payload, companyId } = event;
   let issueId: string | null = null;
@@ -32,23 +15,16 @@ export async function taskToastEligible(db: Db, event: LiveEvent, userId: string
     issueId = typeof payload.entityId === "string" ? payload.entityId : null;
   } else if (event.type === "heartbeat.run.status" && RUN_STATUSES.has(String(payload.status))) {
     if (typeof payload.runId !== "string") return false;
-    // Fork: one shared access check, decoration and serialization per live event and access class.
-    const runId = payload.runId;
-    issueId = await cachedRead(cache, "runIssueId", async () => {
-      const [run] = await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
-      return run?.issueId ?? null;
-    });
+    const [run] = await db.select({ issueId: heartbeatRuns.issueId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, payload.runId))).limit(1);
+    issueId = run?.issueId ?? null;
   }
   if (!issueId) return false;
 
-  // Fork: one shared access check, decoration and serialization per live event and access class.
-  const issue = await cachedRead(cache, "issue", async () => {
-    const [row] = await db.select({ description: issues.description }).from(issues)
-      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).limit(1);
-    return row ? { found: true, description: row.description ?? null } : { found: false, description: null };
-  });
-  if (!issue.found) return false;
+  const [issue] = await db.select({
+    description: issues.description,
+  }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).limit(1);
+  if (!issue) return false;
   if (extractUserMentionIds(issue.description ?? "").includes(userId)) return true;
   // Keep the correlated predicate in WHERE, as in Mine. Drizzle strips table
   // qualifiers from SQL selections, which would bind inner IDs incorrectly.

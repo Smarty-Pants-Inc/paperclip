@@ -36,7 +36,7 @@ import { logger } from "../middleware/logger.js";
 import { createActivityToastIdentity } from "./activity-toast-identity.js";
 import { recentSubtaskParents } from "./recent-subtask-parents.js";
 // Fork: one shared access check, decoration and serialization per live event and access class.
-import { taskToastEligible, type TaskToastEligibilityCache } from "./task-toast-eligibility.js";
+import { taskToastEligible } from "./task-toast-eligibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { trackIdleWork } from "../services/task-admission.js";
 import { createLiveRunEventRedactor } from "../services/live-run-event-redaction.js";
@@ -453,7 +453,6 @@ export function setupLiveEventsWebSocketServer(
       return { owner: true, pending };
     },
   };
-  const toastCaches = new WeakMap<object, TaskToastEligibilityCache>();
   const toastResults = new WeakMap<object, Map<string, Promise<boolean>>>();
   function toastEligibleFor(source: LiveEvent, visible: LiveEvent, userId: string | null) {
     const key = userId ?? "";
@@ -461,9 +460,8 @@ export function setupLiveEventsWebSocketServer(
     if (!results) toastResults.set(source, results = new Map());
     let pending = results.get(key);
     if (!pending) {
-      let cache = toastCaches.get(source);
-      if (!cache) toastCaches.set(source, cache = {});
-      pending = taskToastEligible(db, visible, userId, cache);
+      // Fork: same-viewer results are shared here; the upstream three-argument check is unchanged.
+      pending = taskToastEligible(db, visible, userId);
       results.set(key, pending);
       pending.catch(() => { if (results!.get(key) === pending) results!.delete(key); });
     }
