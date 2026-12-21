@@ -22,7 +22,7 @@ import { NativeWorkspaceFinalizationBusyError } from "./native-runtime/native-wo
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeupCondition } from "./durable-chat-wakeup.js";
-import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { isStopRelayDelivery, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { beforeCapTurn, refuseCapRetry, withdrawCapForRetry } from "./native-runtime/cap-start.fork.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
@@ -222,12 +222,15 @@ async function readBoardMessageRetrySource(db: Db, input: {
 export async function retireSupersededTaskRetry(db: Db, input: {
   companyId: string; issueId: string; requestId: string; sourceRunId: string;
 }) {
-  const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  const [latest] = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, input.issueId), eq(heartbeatRuns.nativeIssueId, input.issueId),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.issueId}`), taskAttemptCondition(),
   )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   if (latest?.id === input.sourceRunId) return false;
+  // A timer that only redelivers a notice has not answered the click.
+  if (latest && await isStopRelayDelivery(db, { companyId: input.companyId, issueId: input.issueId,
+    agentId: latest.agentId, runId: latest.id }, input.sourceRunId)) return false;
   const [wake] = await db.select({ agentId: agentWakeupRequests.agentId }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.requestId),
     inArray(agentWakeupRequests.status, ["deferred_issue_execution", "queued", "claimed"]),
@@ -493,6 +496,10 @@ function admitTaskRetry(input: TaskRetryRequest) {
       Object.assign(latest, held);
     }
     const busy = !withdraw && ["queued", "running", "scheduled_retry"].includes(latest.status);
+    // A notification can never serve as the person's turn. Leave the click
+    // with the ordinary deferred Retry worker, not the notice's timer.
+    const joinBusy = busy && !await isStopRelayDelivery(db, { companyId: issue.companyId, issueId: issue.id,
+      agentId: latest.agentId, runId: latest.id });
     if (!busy) {
       await preserveTaskRemoteWorkspaceWriter(db, issue.companyId, issue.id);
       // Historical deadline failures can predate their preservation record.
@@ -615,9 +622,10 @@ function admitTaskRetry(input: TaskRetryRequest) {
     await tx.insert(agentWakeupRequests).values({ id, companyId: issue.companyId, agentId: issue.assigneeAgentId,
       source: "on_demand", triggerDetail: "manual", reason: "task_retry", idempotencyKey: key,
       requestedByActorType: "user", requestedByActorId: input.actorId,
-      status: active || busy ? "coalesced" : "deferred_issue_execution",
-      runId: active?.runId ?? (busy ? latest.id : null),
-      payload: { issueId: issue.id, taskRetry: intent }, finishedAt: active || busy ? new Date() : null });
+      status: active || joinBusy ? "coalesced" : "deferred_issue_execution",
+      runId: active?.runId ?? (joinBusy ? latest.id : null),
+      payload: { issueId: issue.id, taskRetry: intent }, finishedAt: active || joinBusy ? new Date() : null });
+    if (busy && !joinBusy && !active) await notifyDeferredExecutionWork(tx, { companyId: issue.companyId, requestId: id });
     if (chat && !boardMessageOrigin && !intent.queuedChatRequestId && !active && !busy && !savedBoardTurn) {
       if (!input.prepareChatRetry && input.initiatedBy) throw conflict("Retry is unavailable for this connected conversation.");
       const prepareChatRetry = input.prepareChatRetry ?? (() => { throw conflict("Retry is unavailable for this connected conversation.",
@@ -684,13 +692,13 @@ function admitTaskRetry(input: TaskRetryRequest) {
     }
     await persistActivity(db, { companyId: issue.companyId, ...automaticRetryActor(input),
       action: "issue.retry_requested", entityType: "issue", entityId: issue.id, runId: latest.id,
-      details: { requestId: active?.id ?? id, sourceRunId: latest.id, attachedToExistingWork: Boolean(active || busy),
+      details: { requestId: active?.id ?? id, sourceRunId: latest.id, attachedToExistingWork: Boolean(active || joinBusy),
         ...(replacedRequestId ? { replacedRequestId } : {}),
         ...(modelCorrection ? { modelCorrection: { model: modelCorrection.resolvedModel, effort: modelCorrection.effort } } : {}),
         ...(input.initiatedBy ? { initiatedBy: input.initiatedBy, onBehalfOfUserId: input.actorId } : {}) } });
     return { requestId: active?.id ?? id, accepted: true, stale: false, observedRunId: latest.id,
       chatActionId: intent.chatActionId,
-      ...(!active && latest.status === "scheduled_retry" ? { scheduledRetryRunId: latest.id } : {}) };
+      ...(!active && joinBusy && latest.status === "scheduled_retry" ? { scheduledRetryRunId: latest.id } : {}) };
   }, { companyId: input.companyId });
 }
 

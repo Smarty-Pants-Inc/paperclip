@@ -13,6 +13,7 @@ import {
   statusDecisionEffects,
   type Db,
 } from "@paperclipai/db";
+import { nativeStatusWakeSourceSql } from "./deferred-execution-notifications.js";
 import { runTaskContextColumn } from "./run-task-binding.js";
 import { columnPlaceholder, preparedStatement, preparedStatements } from "./prepared-statements.js";
 
@@ -41,6 +42,7 @@ export const nativeParentIntentStatement = preparedStatement<any, Db>((db) =>
     .from(agentWakeupRequests)
     .where(
       and(
+        nativeStatusWakeSourceSql,
         eq(agentWakeupRequests.id, sql.placeholder("intentId")),
         eq(agentWakeupRequests.companyId, sql.placeholder("companyId")),
         eq(agentWakeupRequests.agentId, sql.placeholder("agentId")),

@@ -25,6 +25,8 @@ import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-acce
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
 import { listStalledDependencies } from "../services/recovery/blocker-stall-wakeups.js";
+import { relayChildStop } from "../services/child-stop-relay.js";
+import { retryTransientLockContention } from "../services/transient-lock-contention.js";
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
@@ -4721,41 +4723,6 @@ export function issueRoutes(
         trustBoundary: trust.boundary,
       },
     });
-  }
-
-  async function directParentReportDisabledForIssue(issue: {
-    companyId: string;
-    projectId?: string | null;
-    executionPolicy?: unknown;
-    assigneeAgentId?: string | null;
-    checkoutRunId?: string | null;
-    executionRunId?: string | null;
-  }) {
-    const resolution = issue.assigneeAgentId
-      ? await resolveAgentTrustForIssue(
-          {
-            agentId: issue.assigneeAgentId,
-            runId: issue.checkoutRunId ?? issue.executionRunId,
-          },
-          issue.companyId,
-          issue,
-        )
-      : null;
-    if (resolution) return resolution.kind !== "standard";
-
-    const project = issue.projectId
-      ? await projectsSvc.getById(issue.projectId)
-      : null;
-    return (
-      resolveCoreTrustPreset({
-        companyId: issue.companyId,
-        project: project?.companyId === issue.companyId ? project : null,
-        issue: {
-          companyId: issue.companyId,
-          executionPolicy: issue.executionPolicy,
-        },
-      }).kind !== "standard"
-    );
   }
 
   async function assertLowTrustControlPlaneDenied(
@@ -17858,32 +17825,8 @@ export function issueRoutes(
         }
       }
 
-      const nextParentId =
-        plannedParentId === undefined
-          ? existing.parentId
-          : (plannedParentId as string | null);
-      const shouldRelayStop =
-        Boolean(nextParentId) &&
-        existing.status !== updateFields.status &&
-        (updateFields.status === "blocked" ||
-          updateFields.status === "cancelled") &&
-        (await directParentReportDisabledForIssue({
-          companyId: existing.companyId,
-          projectId:
-            updateFields.projectId === undefined
-              ? existing.projectId
-              : (updateFields.projectId as string | null),
-          executionPolicy:
-            updateFields.executionPolicy === undefined
-              ? existing.executionPolicy
-              : updateFields.executionPolicy,
-          assigneeAgentId: nextAssigneeAgentId,
-          checkoutRunId: existing.checkoutRunId,
-          executionRunId: existing.executionRunId,
-        }));
-      const stopRelayResult: {
-        value: Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>;
-      } = { value: null };
+      const stopRequested = updateFields.status === "blocked" || updateFields.status === "cancelled";
+      let stopRelayParentId: string | null = null;
       const patchChannelPublications: ActivityPublication[] = [];
       if (rawChannelPatch === null) {
         updateFields.channelId = null;
@@ -18144,12 +18087,18 @@ export function issueRoutes(
         endPiHeldTurn ||
         Boolean(decision) ||
         Boolean(expectedExecutionStageId) ||
-        shouldRelayStop ||
+        stopRequested ||
         persistTransitionActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
       try {
         if (shouldUseTransactionalIssueUpdate) {
-          issue = await db.transaction(async (tx) => {
+          const commitChange = () => db.transaction(async (tx) => {
+            // Discard publications from a rolled-back stop, not the already
+            // materialized channel's publications.
+            postCommitActivityPublications.length = patchChannelPublications.length;
+            postCommitIssueActions.length = 0;
+            transactionalComment = null;
+            stopRelayParentId = null;
             if (agentCommentUpdate && existing.conversationAgentId && existing.conversationAgentId !== actor.agentId) {
               // Acquire the company privacy-tree lock before assertAgentInteraction
               // locks the destination conversation row so concurrent peer PATCH and
@@ -18222,17 +18171,23 @@ export function issueRoutes(
               });
             }
 
-            if (shouldRelayStop) {
-              stopRelayResult.value = await svc.addStopRelayCommentIfNeeded(
-                updated,
-                tx,
-              );
+            // The locked change receipt, not the preflight, proves a stop.
+            if (updated.changes?.status && (updated.status === "blocked" || updated.status === "cancelled")) {
+              const { lockStopDependents, relayDependentStops } = await import("../services/recovery/continuation-refusal-relay.js");
+              const recipients = await lockStopDependents(tx as unknown as Db, updated);
+              if (recipients.some(row => row.id === updated.parentId)) stopRelayParentId = updated.parentId;
+              else {
+                const relay = await relayChildStop(tx as unknown as Db, updated, "patch");
+                if (relay?.parent.assigneeAgentId && !isClosedIssueStatus(relay.parent.status)) stopRelayParentId = relay.parent.id;
+              }
+              await relayDependentStops(tx as unknown as Db, updated, recipients);
             }
 
             await persistTransitionActivity(tx, updated);
 
             return updated;
           });
+          issue = stopRequested ? await retryTransientLockContention(commitChange) : await commitChange();
         } else {
           issue = await updateIssue();
         }
@@ -19317,55 +19272,6 @@ export function issueRoutes(
           }
         }
 
-        const stopRelay = stopRelayResult.value;
-        if (stopRelay) {
-          await logActivity(db, {
-            companyId: issue.companyId,
-            actorType: "system",
-            actorId: "issue_stop_relay",
-            agentId: null,
-            runId: actor.runId,
-            agentApiKeyId: actor.agentApiKeyId,
-            action: "issue.comment_added",
-            entityType: "issue",
-            entityId: stopRelay.parent.id,
-            details: {
-              commentId: stopRelay.comment.id,
-              source: "child_stop_relay",
-              childIssueId: issue.id,
-              childIdentifier: issue.identifier,
-              childStatus: issue.status,
-            },
-          });
-          if (
-            stopRelay.parent.assigneeAgentId &&
-            !isClosedIssueStatus(stopRelay.parent.status)
-          ) {
-            addWakeup(stopRelay.parent.assigneeAgentId, {
-              source: "automation",
-              triggerDetail: "system",
-              reason: "issue_commented",
-              payload: {
-                issueId: stopRelay.parent.id,
-                commentId: stopRelay.comment.id,
-                mutation: "comment",
-              },
-              requestedByActorType: "system",
-              requestedByActorId: "issue_stop_relay",
-              contextSnapshot: {
-                issueId: stopRelay.parent.id,
-                taskId: stopRelay.parent.id,
-                commentId: stopRelay.comment.id,
-                wakeCommentId: stopRelay.comment.id,
-                source: "issue.stop_relay",
-                wakeReason: "issue_commented",
-                childIssueId: issue.id,
-                childStatus: issue.status,
-              },
-            });
-          }
-        }
-
         const becameTerminal =
           !["done", "cancelled"].includes(existing.status) &&
           ["done", "cancelled"].includes(issue.status);
@@ -19384,7 +19290,9 @@ export function issueRoutes(
           });
           await destroyReusableSandboxLeasesForTerminalIssue(issue);
         }
-        if (becameTerminal && issue.parentId) {
+        // A contained cancellation already sent this parent its safe notice.
+        // A second wake would also carry the child's untrusted summary.
+        if (becameTerminal && issue.parentId && issue.parentId !== stopRelayParentId) {
           const parent = await svc.getWakeableParentAfterChildCompletion(
             issue.parentId,
           );

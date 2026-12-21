@@ -47,6 +47,7 @@ import { REPOSITORY_CATALOG_UNAVAILABLE_CODE } from "../repository-catalog-unava
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "../reviewed-chat-binding-diagnostics.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_REVISION_WAIT_RETRY_REASON } from "../runner-revision-mismatch.js";
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
+import { isStopRelayDelivery } from "../deferred-execution-notifications.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderUnavailableUntil, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
@@ -1304,6 +1305,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
         await notifyIssueAttentionRetentionWork(tx, { companyId: run.companyId, runId: run.id });
         await notifyScheduledRetryDispatch(tx, { companyId: run.companyId, runId: run.id });
+        const notice = issueId && (contextSnapshot.stopRelay === true || run.retryOfRunId) &&
+          await isStopRelayDelivery(tx as unknown as Db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id });
         const wakeupRequest = await tx
           .insert(agentWakeupRequests)
           .values({
@@ -1316,6 +1319,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               {
                 ...(issueId ? { issueId } : {}),
                 retryOfRunId: run.id,
+                ...(notice ? { deliveryMode: "notice_only" } : {}),
                 ...(issueId ? await removalRetryPayload(tx as unknown as Db, run, issueId) : undefined),
                 ...interactionContinuationPayload,
                 retryReason,

@@ -5,7 +5,7 @@ import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/s
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
-import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
+import { isStopRelayDelivery, notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -9529,32 +9529,35 @@ export function issueService(db: Db) {
   }
 
   async function addStopRelayCommentIfNeeded(
-    child: typeof issues.$inferSelect,
+    child: Pick<typeof issues.$inferSelect, "id" | "companyId" | "parentId" | "status" | "identifier">,
     dbOrTx: any = db,
+    notice?: { recipientId: string; key: string; relation: "dependency" | "child" },
   ) {
-    if (
-      !child.parentId ||
-      (child.status !== "blocked" && child.status !== "cancelled")
-    )
-      return null;
+    const recipientId = notice?.recipientId ?? child.parentId;
+    if (!recipientId || (!notice && child.status !== "blocked" && child.status !== "cancelled")) return null;
 
-    const relayKey = `issue-stop-relay:${child.id}:${child.status}`;
+    const relayKey = notice?.key ?? `issue-stop-relay:${child.id}:${child.status}`;
     await dbOrTx.execute(
       sql`select pg_advisory_xact_lock(hashtextextended(${relayKey}, 0))`,
     );
 
     const childIdentifier = child.identifier?.trim() || child.id;
     const childPrefix = childIdentifier.split("-")[0] || "PAP";
-    const body = `System relay: [${childIdentifier}](/${childPrefix}/issues/${childIdentifier}) transitioned to \`${child.status}\`.`;
+    // The child may be a low-trust worker. Neither a report nor an error is safe to quote here.
+    const body = !notice ? `System relay: [${childIdentifier}](/${childPrefix}/issues/${childIdentifier}) transitioned to \`${child.status}\`.`
+      : notice.relation === "child" ? "A child task needs attention. Check this task's children."
+      : "A prerequisite needs attention. Check this task's dependencies.";
     const existingRelay = await dbOrTx
       .select({ id: issueComments.id })
       .from(issueComments)
       .where(
         and(
           eq(issueComments.companyId, child.companyId),
-          eq(issueComments.issueId, child.parentId),
+          eq(issueComments.issueId, recipientId),
           eq(issueComments.authorType, "system"),
-          eq(issueComments.body, body),
+          // Only unversioned parent reports predate the stored key. The
+          // same text on a prior dependency stop cannot settle this one.
+          or(eq(issueComments.clientRequestId, relayKey), notice ? undefined : eq(issueComments.body, body)),
         ),
       )
       .limit(1)
@@ -9571,7 +9574,7 @@ export function issueService(db: Db) {
       .from(issues)
       .where(
         and(
-          eq(issues.id, child.parentId),
+          eq(issues.id, recipientId),
           eq(issues.companyId, child.companyId),
         ),
       )
@@ -9585,12 +9588,13 @@ export function issueService(db: Db) {
           }>,
         ) => rows[0] ?? null,
       );
-    if (!parent) return null;
+    if (!parent || (notice && ((!parent.assigneeAgentId && notice.relation === "dependency") || ["done", "cancelled"].includes(parent.status)))) return null;
 
     const [comment] = await insertIssueComment(dbOrTx, {
       companyId: child.companyId,
       issueId: parent.id,
       authorType: "system",
+      clientRequestId: relayKey,
       body,
     });
     await dbOrTx
@@ -9598,7 +9602,7 @@ export function issueService(db: Db) {
       .set({ updatedAt: new Date() })
       .where(eq(issues.id, parent.id));
 
-    return { comment, parent };
+    return { comment, parent, relayKey };
   }
 
   async function archiveInbox(
@@ -13905,6 +13909,13 @@ export function issueService(db: Db) {
             agentId: actorAgentId, runId: actorRunId, stopId: actorRunStopId,
           });
           assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
+          // A notification can reply, not move its own task or replace the
+          // board's instruction through a direct agent update instead of checkout.
+          if ((patch.status !== undefined || patch.unblockDescriptor !== undefined || blockedByIssueIds !== undefined) &&
+              await isStopRelayDelivery(tx as unknown as Db, { companyId: receiptExisting.companyId,
+                issueId: id, agentId: actorAgentId, runId: actorRunId })) {
+            throw conflict("This notification cannot change the task status, blockers or unblock instruction.");
+          }
         }
         if (blockedByIssueIds !== undefined) {
           await assertOnboardingFirstTaskDependenciesAllowed(tx as Db, {
@@ -14795,6 +14806,9 @@ export function issueService(db: Db) {
           companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
+        if (checkoutRunId && await isStopRelayDelivery(tx as unknown as Db, {
+          companyId, issueId: id, agentId, runId: checkoutRunId,
+        })) throw conflict("Issue checkout conflict", { issueId: id });
         if (options.savedRun && !await savedRunCurrent(tx as unknown as Db, options.savedRun, "checkout")) {
           throw conflict("Issue checkout conflict", { issueId: id });
         }

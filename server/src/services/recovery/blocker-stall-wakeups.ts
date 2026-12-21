@@ -33,6 +33,7 @@ import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql, type Place
 import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
   type IssueBlockerStallRelation } from "@paperclipai/shared";
+import { CONTINUATION_REFUSAL_EXHAUSTED_CAUSE, dependencyStopKey } from "./dependency-stop.fork.js";
 import { logActivity } from "../activity-log.js";
 import { REFUSED_ASSIGNMENT_POLICY, isAssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
@@ -126,6 +127,7 @@ async function readStalls(db: Db, filter: StallFilter, limit = MAX_STALLS_PER_PA
     kind: issueRecoveryActions.kind, cause: issueRecoveryActions.cause, status: issueRecoveryActions.status,
     ownerType: issueRecoveryActions.ownerType, nextAction: issueRecoveryActions.nextAction,
     ownerAgentId: issueRecoveryActions.ownerAgentId,
+    noticeEpisode: sql<string | null>`${issueRecoveryActions.evidence}->>'noticeEpisode'`,
     makerIssueId: sql<string | null>`${issueRecoveryActions.evidence}->>'makerIssueId'`,
     makerRunId: sql<string | null>`${issueRecoveryActions.evidence}->>'makerRunId'`,
     issueId: issues.id, identifier: issues.identifier, title: issues.title, issueStatus: issues.status, parentId: issues.parentId,
@@ -375,13 +377,27 @@ export async function currentBlockerStall(db: Db, companyId: string, issueId: st
   return currentMakerStall(db, current, issueId, agentId, runId);
 }
 
-export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup,
-  opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number } = {}) {
+type SweepScope = { companyId?: string | null; issueId?: string | null; maxStalls?: number };
+type AssignedCap = { companyId: string; issueId: string; parentId: string | null; noticeEpisode: string };
+
+export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup, opts: SweepScope = {}) {
+  return sweepWaiters(db, opts, enqueueWakeup);
+}
+
+// The assigned parent, unlike the board, owns no recovery action. The source
+// sweep reconstructs the same completed refusal band from its durable ledger.
+export function recheckAssignedCap(tx: Db, cap: AssignedCap) {
+  return sweepWaiters(tx, { companyId: cap.companyId }, null, cap);
+}
+
+async function sweepWaiters(db: Db, opts: SweepScope, enqueueWakeup: BlockerStallWakeup | null, assignedCap?: AssignedCap) {
   const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, retryAt: null as number | null };
   const retryAt = (at: number) => { result.retryAt = result.retryAt === null ? at : Math.min(result.retryAt, at); };
   const maxStalls = opts.maxStalls ?? MAX_STALLS_PER_PASS;
-  let stalled: StallRow[];
-  if (opts.issueId) {
+  let stalled: (StallRow | (AssignedCap & { actionId: string; cause: string }))[];
+  if (assignedCap) {
+    stalled = [{ ...assignedCap, actionId: assignedCap.noticeEpisode, cause: CONTINUATION_REFUSAL_EXHAUSTED_CAUSE }];
+  } else if (opts.issueId) {
     // The per-issue sweep checks the issue itself and its own children and
     // blockers, so a stalled dependency that this sweep never visits (for
     // example an unassigned blocker) still reaches the waiting issue.
@@ -430,7 +446,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           // blockers; the stalled issue's own pass covers all of its waiters.
           opts.issueId && stall.issueId !== opts.issueId ? opts.issueId : null,
       });
-      const maker = stall.ownerType === "agent" && stall.status === "active";
+      const maker = "ownerType" in stall && stall.ownerType === "agent" && stall.status === "active";
       const waiters = maker ? await makerWaiter(db, stall) : await page.statement.execute(page.values);
       for (const waiter of waiters) {
         const idempotencyKey = issueBlockerStalledWakeKey({ waiterIssueId: waiter.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId });
@@ -440,25 +456,63 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         // still delivers the stall. Failed runs carrying this stall (the keyed
         // wake's run, or a resource-wait retry that keeps its context) are
         // retried after a doubling wait, and not after MAX_FAILED_STALL_DELIVERIES.
+        // The cap outbox becomes coalesced at admission, even when setup later
+        // fails. The dispatch receipt and its run, not that link, own delivery.
+        const stopKey = stall.cause === CONTINUATION_REFUSAL_EXHAUSTED_CAUSE
+          ? dependencyStopKey(waiter.id, stall.issueId, stall.noticeEpisode ?? stall.actionId) : null;
+        const keys = stopKey ? [idempotencyKey, stopKey] : [idempotencyKey];
         const [prior] = await db.select({
-          delivered: sql<boolean>`coalesce(bool_or(${inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES)}), false)`,
+          hasStop: stopKey ? sql<boolean>`bool_or(${agentWakeupRequests.idempotencyKey} = ${stopKey})` : sql<boolean>`false`,
+          // Count one outbox, not both the intent and its refused dispatch.
+          skipped: stopKey ? sql<number>`count(*) filter (where ${agentWakeupRequests.idempotencyKey} = ${stopKey}
+            and ${agentWakeupRequests.requestedByActorId} = 'native-status-committer' and ${agentWakeupRequests.status} = 'skipped')::int` : sql<number>`0`,
+          delivered: sql<boolean>`coalesce(bool_or(${and(inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES),
+            stopKey ? sql`not (${agentWakeupRequests.idempotencyKey} = ${stopKey} and ${agentWakeupRequests.status} = 'coalesced'
+              and ${agentWakeupRequests.requestedByActorId} = 'native-status-committer')` : undefined)}), false)`,
           lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})`,
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
-            eq(agentWakeupRequests.idempotencyKey, idempotencyKey)));
+            inArray(agentWakeupRequests.idempotencyKey, keys)));
         if (prior?.delivered) { result.alreadyWoken += 1; continue; }
+        const carriesStall = or(and(
+          sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
+          sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`),
+          prior?.hasStop ? sql`${heartbeatRuns.contextSnapshot}->>'nativeStatusWakeIntentId' in (
+            select w.id::text from ${agentWakeupRequests} w where w.company_id = ${stall.companyId}
+              and w.idempotency_key = ${stopKey} and w.requested_by_actor_id = 'native-status-committer')` : undefined);
+        // A setup wait can cancel the first attempt while an unkeyed retry
+        // owns the delivery. A successful notice belongs to the task even
+        // after reassignment. Neither case exhausts the episode.
+        const [carried] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.companyId, stall.companyId),
+            or(eq(heartbeatRuns.agentId, waiter.assigneeAgentId!), stopKey ? eq(heartbeatRuns.status, "succeeded") : undefined),
+            inArray(heartbeatRuns.status, DELIVERING_RUN_STATUSES),
+            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
+            carriesStall)).limit(1);
+        if (carried) { result.alreadyWoken += 1; continue; }
         const [failed] = await db.select({
-          runs: sql<number>`count(*)::int`,
+          // Count a terminal notice once, not every setup cancellation along
+          // the way to a live or successful retry of the same intent.
+          runs: stopKey ? sql<number>`count(distinct coalesce(${heartbeatRuns.contextSnapshot}->>'nativeStatusWakeIntentId',
+            ${heartbeatRuns.id}::text))::int` : sql<number>`count(*)::int`,
           lastAt: sql<string | null>`max(coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}))`,
         }).from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.companyId, stall.companyId), eq(heartbeatRuns.status, "failed"),
+          .where(and(eq(heartbeatRuns.companyId, stall.companyId),
+            stopKey ? inArray(heartbeatRuns.status, ["failed", "timed_out", "cancelled"]) : eq(heartbeatRuns.status, "failed"),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
-            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
-            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`));
-        const failedRuns = Number(failed?.runs ?? 0);
+            carriesStall));
+        const failedRuns = Number(failed?.runs ?? 0) + Number(prior?.skipped ?? 0);
+        const cap = stopKey ? { companyId: stall.companyId, blockerId: stall.issueId, issueId: waiter.id,
+          agentId: waiter.assigneeAgentId!, episode: stall.noticeEpisode ?? stall.actionId,
+          dueBefore: new Date(Date.now() - REFUSED_WAKE_RETRY_MS), sourceLocked: Boolean(assignedCap) } : null;
         if (failedRuns >= MAX_FAILED_STALL_DELIVERIES) {
-          if (maker) await recheckRefusedAssignment(db, { companyId: stall.companyId, sourceIssueId: stall.issueId,
+          if (cap) {
+            const { deliverCapNotice } = await import("./continuation-refusal-relay.js");
+            await deliverCapNotice(db, { ...cap, exhausted: true });
+            // Reported exhaustion is settled, not a failure to enqueue work.
+            result.alreadyWoken += 1;
+          } else if (maker) await recheckRefusedAssignment(db, { companyId: stall.companyId, sourceIssueId: stall.issueId,
             id: stall.actionId, cause: stall.cause, ownerType: stall.ownerType }, "exhausted");
           else result.alreadyWoken += 1;
           continue;
@@ -473,15 +527,6 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
             continue;
           }
         }
-        // A resource wait cancels the stall wake's run and schedules a retry
-        // with no idempotency key; the retry keeps the stall in its context.
-        const [carried] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.companyId, stall.companyId), eq(heartbeatRuns.agentId, waiter.assigneeAgentId!),
-            inArray(heartbeatRuns.status, DELIVERING_RUN_STATUSES),
-            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
-            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
-            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`)).limit(1);
-        if (carried) { result.alreadyWoken += 1; continue; }
         if (await waiterWorkspaceRefusesStart(db, stall.companyId, waiter)) {
           result.deferred += 1;
           retryAt(Date.now() + HELD_WORKSPACE_RECHECK_MS);
@@ -492,6 +537,21 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
           continue;
         }
+        if (cap) {
+          // The first eligible pass can be long after the refusal. Never fall
+          // through to a detailed stall, even if no original wake was written.
+          const { issueTreeControlService } = await import("../issue-tree-control.js");
+          if (await issueTreeControlService(db).getActivePauseHoldGate(cap.companyId, cap.issueId)) {
+            result.deferred += 1;
+            retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
+            continue;
+          }
+          const { deliverCapNotice } = await import("./continuation-refusal-relay.js");
+          if (await deliverCapNotice(db, cap)) result.woken += 1;
+          else result.deferred += 1;
+          continue;
+        }
+        if (!enqueueWakeup || !("ownerType" in stall)) continue;
         // A private stalled issue's details never reach an agent that cannot read it.
         const readable = await agentCanRead(waiter.assigneeAgentId!, waiter.responsibleUserId, stall);
         if (maker && !readable) { result.failed += 1; continue; } // Revalidate the maker on the next recovery pass.
