@@ -33,6 +33,7 @@ const builtInSuffixItems: readonly CompanySettingsNavItem[] = [
   { value: "secrets", label: "Secrets", href: "/company/settings/secrets", hiddenKey: "company.secrets" },
   { value: "instance-environments", label: "Environments", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/environments`, hiddenKey: "instance.environments" },
   { value: "connections", label: "Connections", href: "/company/settings/connections" },
+  { value: "apps", label: "Connect apps", href: "/apps" },
   { value: "instance-access", label: "Access", href: `${INSTANCE_SETTINGS_PATH_PREFIX}/access`, hiddenKey: "instance.access" },
   { value: "export", label: "Export", href: "/company/export", hiddenKey: "company.export" },
   { value: "import", label: "Import", href: "/company/import", hiddenKey: "company.import", hideOnCloud: true },

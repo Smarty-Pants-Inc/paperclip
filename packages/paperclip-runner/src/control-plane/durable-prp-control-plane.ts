@@ -1,5 +1,10 @@
 import { safeErrorCauseCode } from "./safe-error-cause.js";
 import { isNativeRunnerCheckpointOwnershipLossCode, nativeRunnerCheckpointError } from "./checkpoint-errors.js";
+import {
+  MAX_ENVELOPE_CANONICAL_JSON_DEPTH,
+  MAX_SEMANTIC_INPUT_JSON_DEPTH as MAX_CANONICAL_JSON_DEPTH,
+  MAX_SEMANTIC_INPUT_JSON_NODES as MAX_RUNNER_INPUT_JSON_NODES,
+} from "../contracts/semantic-input-bounds.js";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "../drivers/agent-observability.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironment } from "../configured-environment.js";
 import { spawn } from "node:child_process";
@@ -415,7 +420,9 @@ export interface DurablePrpControlPlaneOptions {
   /** Diagnostic only: called synchronously after each runner connection is authenticated. */
   onAuthenticatedConnection?: () => void;
   /** Called synchronously when the last authenticated runner connection closes. Not proof of exit. */
-  onAuthenticatedDisconnect?: () => void;
+  onAuthenticatedDisconnect?: (resultsIntact: () => boolean) => void;
+  /** Extra host check only while the process owner's monitor grace is open. */
+  beforeMonitorReconnect?: RunnerProcessHandle["beforeMonitorReconnect"];
   connectionLeaseTtlMs?: number;
 }
 
@@ -1336,7 +1343,9 @@ export interface RunnerProcessHandle {
   startedAt?: string;
   isExitConfirmed?(): boolean;
   /** Check the process now. `exitCommitted`: keep checking until its exit is verified. */
-  requestExitVerification?(exitCommitted?: boolean): void;
+  requestExitVerification?(exitCommitted?: boolean, resultsIntact?: () => boolean): void;
+  /** A pending monitor read may be superseded only by this connection's completed admission. */
+  beforeMonitorReconnect?(): Promise<{ isCurrent(): boolean; authenticated(): void }> | undefined;
   /** Relaunches the same process specification with a fresh ticket and current authority. */
   restart?: ((ticket: string, identity?: DurableRecoveryIdentity, connection?: RunnerProcessConnection) => RunnerProcessHandle) | null;
 }
@@ -1402,8 +1411,6 @@ function credentialMaterial(token: string): {
   };
 }
 
-const MAX_CANONICAL_JSON_DEPTH = 64;
-const MAX_RUNNER_INPUT_JSON_NODES = 10_000;
 const MAX_CONTROLLER_JSON_NODES = maxCommandBytes;
 
 function canonicalJson(
@@ -1411,10 +1418,11 @@ function canonicalJson(
   ancestors = new WeakSet<object>(),
   state = { nodes: 0, maxNodes: MAX_RUNNER_INPUT_JSON_NODES },
   depth = 0,
+  maxDepth = MAX_CANONICAL_JSON_DEPTH,
 ): string {
   state.nodes += 1;
   if (
-    depth > MAX_CANONICAL_JSON_DEPTH ||
+    depth > maxDepth ||
     state.nodes > state.maxNodes
   ) {
     throw new Error("durable_prp_canonical_json_too_large");
@@ -1450,7 +1458,7 @@ function canonicalJson(
         if (!Object.hasOwn(value, index)) {
           throw new Error("durable_prp_canonical_json_invalid");
         }
-        entries.push(canonicalJson(value[index], ancestors, state, depth + 1));
+        entries.push(canonicalJson(value[index], ancestors, state, depth + 1, maxDepth));
       }
       return `[${entries.join(",")}]`;
     }
@@ -1459,7 +1467,7 @@ function canonicalJson(
       .sort()
       .map(
         (key) =>
-          `${JSON.stringify(key)}:${canonicalJson(object[key], ancestors, state, depth + 1)}`,
+          `${JSON.stringify(key)}:${canonicalJson(object[key], ancestors, state, depth + 1, maxDepth)}`,
       )
       .join(",")}}`;
   } finally {
@@ -1520,6 +1528,16 @@ function canonicalDigest(value: unknown): string {
 
 function controllerJson(value: unknown): string {
   return canonicalJson(value, new WeakSet<object>(), { nodes: 0, maxNodes: MAX_CONTROLLER_JSON_NODES });
+}
+
+function envelopeJson(value: unknown): string {
+  return canonicalJson(
+    value,
+    new WeakSet<object>(),
+    { nodes: 0, maxNodes: MAX_CONTROLLER_JSON_NODES },
+    0,
+    MAX_ENVELOPE_CANONICAL_JSON_DEPTH,
+  );
 }
 
 function controllerDigest(value: unknown): string {
@@ -3380,6 +3398,7 @@ export class DurablePrpControlPlane {
   #onProtocolIntegrityError?: DurablePrpControlPlaneOptions["onProtocolIntegrityError"];
   #onAuthenticatedConnection?: DurablePrpControlPlaneOptions["onAuthenticatedConnection"];
   #onAuthenticatedDisconnect?: DurablePrpControlPlaneOptions["onAuthenticatedDisconnect"];
+  #beforeMonitorReconnect?: DurablePrpControlPlaneOptions["beforeMonitorReconnect"];
   readonly #runnerExitListeners = new Set<() => void>();
   #protocolIntegrityError: NativeSessionProtocolIntegrityError | null = null;
   #eventDeliveryStall: { runId: string; ackedSourceSeq: number; since: number; failures: number } | null = null;
@@ -3459,6 +3478,7 @@ export class DurablePrpControlPlane {
     this.#onProtocolIntegrityError = options.onProtocolIntegrityError;
     this.#onAuthenticatedConnection = options.onAuthenticatedConnection;
     this.#onAuthenticatedDisconnect = options.onAuthenticatedDisconnect;
+    this.#beforeMonitorReconnect = options.beforeMonitorReconnect;
     this.#connectionLeaseTtlMs = options.connectionLeaseTtlMs ?? 60_000;
   }
 
@@ -5109,7 +5129,9 @@ export class DurablePrpControlPlane {
         this.#connections.delete(connection);
         if (connection.secureChannel !== null && this.activeRunnerConnectionCount() === 0) {
           this.#runnerDisconnectedAt ??= Date.now();
-          try { this.#onAuthenticatedDisconnect?.(); } catch {}
+          // Only a previously authenticated connection can grant this observation window.
+          // Check again at the probe: persistence can fail after the socket closes.
+          try { this.#onAuthenticatedDisconnect?.(() => !this.#semanticResultPersistenceFailed); } catch {}
         }
       },
     });
@@ -5768,8 +5790,10 @@ export class DurablePrpControlPlane {
       connection.close();
       return;
     }
-    if (this.#beforeAuthenticatedConnection) {
-      await this.#beforeAuthenticatedConnection({
+    const reconnect = this.#beforeMonitorReconnect?.();
+    const monitor = reconnect && await reconnect;
+    if (this.#beforeAuthenticatedConnection || reconnect) {
+      await this.#beforeAuthenticatedConnection?.({
         identity: structuredClone(
           pending.requestedIdentity ?? pending.authorization.identity,
         ),
@@ -5788,7 +5812,7 @@ export class DurablePrpControlPlane {
       )
         return;
       authorization = this.#reauthorizePendingChallenge(pending, Date.now());
-      if (authorization === null) {
+      if (authorization === null || (monitor && !monitor.isCurrent())) {
         connection.close();
         return;
       }
@@ -5939,6 +5963,8 @@ export class DurablePrpControlPlane {
         active.close();
     }
     this.#welcome(connection, leaseToken);
+    // A failed welcome journal write closes the connection instead of returning a live owner.
+    if (monitor && this.#protocolIntegrityError === null && this.#connections.has(connection)) monitor.authenticated();
   }
 
   #welcome(connection: AuthorityConnection, leaseToken: string | null): void {
@@ -6512,7 +6538,7 @@ export class DurablePrpControlPlane {
       return;
     }
     if (existing !== undefined) {
-      if (canonicalJson(existing.envelope) !== canonicalJson(envelope)) {
+      if (envelopeJson(existing.envelope) !== envelopeJson(envelope)) {
         this.#failProtocolIntegrity(
           connection,
           new NativeSessionProtocolIntegrityError(

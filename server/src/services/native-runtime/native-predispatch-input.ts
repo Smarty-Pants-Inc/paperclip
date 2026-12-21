@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -11,7 +11,13 @@ import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCited
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
+import { preparedStatement, supportsPreparedStatements } from "../prepared-statements.js";
+import { effectivePersonStopPresses } from "./native-person-stop-delivery.js";
 import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
+import { directHumanCommentCondition } from "../issue-participation.js";
+import { steeredReplyCoversSql } from "../steered-reply-coverage.js";
+import { findHeartbeatRunCompletionComment, resolveHeartbeatRunResponse } from "../heartbeat-run-summary.js";
+import { readBoundBoardFinal } from "./native-board-response-wait.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
@@ -173,12 +179,109 @@ async function chatSessionBeganAfter(tx: Pick<Db, "select">, issue: typeof issue
   return !boundary || boundary.createdAt > at;
 }
 
-/** Issue-release hook: settle proved Pi input, park input from a failed start, or save the
- * input of a start that a manual Pause stopped, for the Resume to send. */
-export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
-  const [source] = await db.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text,
+/** The controller cancelling a run may release it before its owner records presentation.
+ * Under the run lock, ask the same resolver whether the stopped turn's final is already
+ * on the task. Never publish a reply or a presentation decision from the handback. */
+async function presentationAtStop(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  const recorded = sql`stopped.result_json->'presentationDecision'`;
+  const turnId = parseObject(parseObject(run.resultJson?.personStop).interrupt).turnId;
+  if (run.resultJson?.presentationDecision || !run.nativeSessionId || typeof turnId !== "string") return recorded;
+  const { companyId, agentId, id: runId } = run;
+  const finalAgentMessage = await readBoundBoardFinal(tx, { companyId, agentId, issueId, runId }, run.nativeSessionId, turnId);
+  if (!finalAgentMessage?.sourceEventId) return recorded;
+  const runComments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
+    clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+    eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId))).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
+  const existingComment = findHeartbeatRunCompletionComment(runComments, run.resultJson, finalAgentMessage.replyKey);
+  const { decision } = resolveHeartbeatRunResponse({ nativeFinalAnswer: true, resultJson: run.resultJson,
+    existingComment, runComments, finalAgentMessage });
+  return decision.chosenSource === "existing_issue_comment" && decision.sourceEventId === finalAgentMessage.sourceEventId
+    ? sql`${JSON.stringify(decision)}::jsonb` : recorded;
+}
+
+/** Follow the resolver's exact final, not the Stop (a local Stop has no turn id).
+ * An acknowledgement alone does not show the provider read the input before posting. */
+function reusedFinalCoversInput(presentation: SQL) {
+  const id = sql`${issueComments.id}::text`;
+  const opening = sql`stopped.context_snapshot->>'wakeCommentId' = ${id}`;
+  const ack = sql`stopped.result_json->'queuedSteeringAcknowledgements'->(${id})`;
+  return sql`exists (select 1 from lateral (
+    select e.seq, e.payload#>>'{prpEvent,turnId}' turn_id, e.payload#>'{prpEvent,payload,answers}' answers
+    from heartbeat_run_events e where e.company_id = stopped.company_id and e.run_id = stopped.id
+      and e.agent_id = stopped.agent_id and e.event_type = 'item.completed'
+      and e.payload#>>'{prpEvent,payload,kind}' = 'agentMessage' and e.payload#>>'{prpEvent,payload,channel}' = 'final'
+      and e.source_event_id = ${presentation}->>'sourceEventId'
+      and e.payload#>>'{prpEvent,sourceEventId}' = e.source_event_id
+      and coalesce(e.payload#>>'{prpEvent,itemId}', '') not like '%:stopped'
+      and btrim(e.payload#>>'{prpEvent,payload,text}') !~ 'Stopped[.]$'
+  ) final where nullif(final.turn_id, '') is not null
+    and (case when final.answers is null or final.answers = '[]'::jsonb then
+      ${opening} and not exists (select 1 from jsonb_each(stopped.result_json->'queuedSteeringAcknowledgements') a
+        where a.value->>'status' = 'acknowledged')
+    else jsonb_typeof(final.answers) = 'array' and final.answers ? ${id} and (${opening} or (
+      ${ack}->>'status' = 'acknowledged' and ${ack}->>'turnId' = final.turn_id
+      and reply.created_at > (${ack}->>'acknowledgedAt')::timestamptz
+      and exists (select 1 from heartbeat_run_events en where en.company_id = stopped.company_id and en.run_id = stopped.id
+        and en.event_type = 'item.started' and en.seq < final.seq and en.created_at < reply.created_at
+        and en.agent_id = stopped.agent_id and en.payload#>>'{prpEvent,turnId}' = final.turn_id
+        and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
+        and en.payload#>>'{prpEvent,itemId}' = final.turn_id || ':input:' || ${id}))) end))`;
+}
+
+/** A cancellation can follow publication. The opening's own published answer, or a final
+ * attributed to a steer, still counts. A Stop marker and a progress note do not. */
+async function unansweredAtStop(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  const presentation = await presentationAtStop(tx, run, issueId);
+  const id = sql`${issueComments.id}::text`;
+  const cutoffs = effectivePersonStopPresses(run).filter(press => press.userId).map(press => ({
+    user_id: press.userId, pressed_at: Number.isFinite(Date.parse(press.pressedAt)) ? press.pressedAt : null,
+  }));
+  const covered = steeredReplyCoversSql({ companyId: sql`${run.companyId}::uuid`, issueId: sql`${issueId}::uuid`,
+    runId: sql`${run.id}::uuid`, agentId: sql`${run.agentId}::uuid`, commentId: id,
+    ackAt: sql`(stopped.result_json->'queuedSteeringAcknowledgements'->(${id})->>'acknowledgedAt')::timestamptz` });
+  return sql`not exists (select 1 from jsonb_to_recordset(${JSON.stringify(cutoffs)}::jsonb) press(user_id text, pressed_at timestamptz)
+    where press.user_id = ${issueComments.authorUserId} and (press.pressed_at is null or ${issueComments.createdAt} <= press.pressed_at))
+    and not exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${run.companyId} and stopped.id = ${run.id}
+    and (${covered} or exists (select 1 from issue_comments reply where reply.company_id = stopped.company_id and reply.issue_id = ${issueId}
+        and reply.created_by_run_id = stopped.id and reply.author_agent_id = stopped.agent_id and reply.deleted_at is null
+        and reply.id::text = ${presentation}->>'commentId' and reply.author_type = 'agent'
+        -- Explicit reply receipts have already retired exactly the ids they named below.
+        -- Reusing that comment cannot also credit a different opening.
+        and not exists (select 1 from jsonb_each(case when jsonb_typeof(stopped.result_json->'continuousReplies') = 'object'
+          then stopped.result_json->'continuousReplies' else '{}'::jsonb end) receipt
+          where receipt.value->>'commentId' = reply.id::text and jsonb_typeof(receipt.value->'questionCommentIds') = 'array'
+            and receipt.value->'questionCommentIds' <> '[]'::jsonb)
+        and not exists (select 1 from jsonb_each(case when jsonb_typeof(stopped.result_json->'semanticToolReceipts') = 'object'
+          then stopped.result_json->'semanticToolReceipts' else '{}'::jsonb end) receipt
+          where receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = reply.id::text)
+        and btrim(reply.body) <> '' and btrim(reply.body) !~ 'Stopped[.]$'
+        and case ${presentation}->>'chosenSource'
+          when 'existing_issue_comment' then ${reusedFinalCoversInput(presentation)}
+          when 'final_agent_message' then stopped.context_snapshot->>'wakeCommentId' = ${id}
+            and not exists (select 1 from heartbeat_run_events final where final.company_id = stopped.company_id and final.run_id = stopped.id
+              and final.source_event_id = stopped.result_json#>>'{presentationDecision,sourceEventId}' and final.event_type = 'item.completed'
+              and jsonb_typeof(final.payload#>'{prpEvent,payload,answers}') = 'array'
+              and final.payload#>'{prpEvent,payload,answers}' <> '[]'::jsonb and not (final.payload#>'{prpEvent,payload,answers}' ? ${id}))
+          else false end)))`;
+}
+
+function preDispatchSourceQuery(db: Db, scope: Record<"id" | "companyId", string | ReturnType<typeof sql.placeholder>>) {
+  return db.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text,
     ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')` }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)));
+}
+
+const preDispatchSourceStatement = preparedStatement((db: Db) =>
+  preDispatchSourceQuery(db, { id: sql.placeholder("id"), companyId: sql.placeholder("companyId") })
+    .prepare("native_predispatch_source_issue"),
+);
+
+/** Issue-release hook: settle proved Pi input, park input from a failed start, or save
+ * a manual Pause's unanswered input for Resume. */
+export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
+  const [source] = supportsPreparedStatements(db)
+    ? await preDispatchSourceStatement(db).execute(scope)
+    : await preDispatchSourceQuery(db, scope);
   if (!source?.issueId) return;
   await db.transaction(async tx => {
     // Serialize issue ownership without blocking a run event writer's FK KEY SHARE.
@@ -196,9 +299,16 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       .for("update", { of: heartbeatRuns });
     if (!issue || !row || row.config.provider !== "pi_rpc") return;
     if (row.run.finishedAt) await settlePassiveInput(tx, issue, row.run);
-    const pauseStopped = row.run.status === "cancelled" && await manualPauseStoppedBeforeProviderWork(tx, row.run);
-    if (row.run.status !== "failed" && !pauseStopped) return;
     const result = parseObject(row.run.resultJson);
+    const stop = parseObject(result.personStop);
+    // A manual Pause may already have cancelled a turn while its owner's Stop was settling.
+    // The Stop belongs to its author, not to the other people whose input this run carried.
+    const stopper = isManualOnlyPauseStop(row.run) && row.run.runtimeMode === "native" && row.run.finishedAt &&
+      typeof stop.requestedAt === "string" && typeof stop.userId === "string" && stop.userId.trim() &&
+      !result.treeHoldTurnStop && !result.cancelledByActorType && !issue.hiddenAt && issue.originKind !== "chat_channel"
+      ? stop.userId : null;
+    const pauseStopped = !!stopper || (row.run.status === "cancelled" && await manualPauseStoppedBeforeProviderWork(tx, row.run));
+    if (row.run.status !== "failed" && !pauseStopped) return;
     const contextSnapshot = parseObject(row.run.contextSnapshot);
     // Bootstrap failure is unconsumed input, not a failed delivery. Keep the
     // stock execution-evidence fence: a setup error label alone proves nothing.
@@ -227,8 +337,8 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     if (!preDispatch || issue.assigneeAgentId !== row.run.agentId || ["done", "cancelled"].includes(issue.status) ||
         issue.conversationAgentId && (issue.conversationAgentId !== row.run.agentId ||
         generation !== issue.conversationSessionGeneration)) return;
-    // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
-    if (parseObject(result.personStop).requestedAt !== undefined) return;
+    // A person's own stopped input never restarts. Only the manual Pause collision can owe other authors.
+    if (stop.requestedAt !== undefined && !stopper) return;
     // One handback per stopped run: its receipt's key is the record (this run's row lock serializes the check).
     if ((await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId),
@@ -274,8 +384,8 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     ]));
     const pending = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, row.run.agentId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
+      stopper ? inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]) : eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
     for (const wake of pending) for (const id of queuedCommentIdsFromWakePayload(wake.payload)) owned.add(id);
     const delivered = await deliveredQueuedCommentIds(tx, { companyId: scope.companyId, issueId: issue.id,
       agentId: row.run.agentId, commentIds: ids });
@@ -283,36 +393,42 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // Re-read authors/generation/boundary and chronology, never arbitrary IDs
     // copied into a run context. Stop-returned inputs were removed above.
     const person = issue.conversationUserId ?? row.run.responsibleUserId;
-    const comments = ids.length && person ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    if (!ids.length || (!person && !stopper)) return;
+    const comments = await tx.select({ id: issueComments.id, author: issueComments.authorUserId,
+      created: sql<string>`${issueComments.createdAt}::text` }).from(issueComments).where(and(
       eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
-      eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
+      stopper ? and(sql`nullif(trim(${issueComments.authorUserId}), '') is not null`, directHumanCommentCondition(), isNull(issueComments.sourceTrust),
+        issue.conversationUserId ? eq(issueComments.authorUserId, issue.conversationUserId) : undefined,
+        await unansweredAtStop(tx as unknown as Db, row.run, issue.id)) : eq(issueComments.authorUserId, person!),
+      eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
       isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
       sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
-    )).orderBy(asc(issueComments.createdAt), asc(issueComments.id)) : [];
-    ids = comments.map(comment => comment.id).filter(id => !owned.has(id) && !delivered.has(id));
-    if (!ids.length) return;
-    const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
-      wakeReason: "issue_commented", forceFreshSession: false,
-      ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
-    }, ids);
-    await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: row.run.agentId,
-      source: "issue", triggerDetail: "comment", reason: "issue_commented",
-      status: "deferred_issue_execution",
-      // A failed start leaves a pending input receipt, not another automatic
-      // start: only the existing bounded retry scheduler (or the person's next
-      // message/Retry) starts a successor, whose first turn claims it. A manual
-      // Pause's input waits as the receipt of a message the paused agent
-      // refused: the Resume sends it once (resumeDeferredExecutionReceipts).
-      payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, _paperclipWakeContext: context,
-        // savedAtPauseStop keeps the Resume's claim on it when a later admission rewrites the wait's reason.
-        ...(pauseStopped ? { executionWait: deferredWorkIntentWait("agent.not_invokable",
-          "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused", savedAtPauseStop: true }) }
-          : { preDispatchInputOnly: true }),
-        preDispatchSourceRunId: scope.id }, ids),
-      requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
-      // A Pause's handback stands for the stopped run's own request, so it keeps that request's
-      // place in dispatch order: a message sent while the run was starting still comes after it.
-      ...(pauseStopped ? { requestedAt: wake?.requestedAt ?? row.run.createdAt } : {}),
-      idempotencyKey: `continuous-unanswered:${scope.id}` });
+    )).orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+    const remaining = comments.filter(comment => !owned.has(comment.id) && !delivered.has(comment.id));
+    if (!remaining.length) return;
+    // One receipt per author, in a single transaction. The first keeps the run's replay key.
+    const authors = stopper ? [...new Set(remaining.map(comment => comment.author))] : [row.run.responsibleUserId];
+    for (const [index, author] of authors.entries()) {
+      const batch = remaining.filter(comment => !stopper || comment.author === author);
+      const input = batch.map(comment => comment.id);
+      const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
+        wakeReason: "issue_commented", forceFreshSession: false,
+        ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
+      }, input);
+      await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: row.run.agentId,
+        source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
+        // A failed start waits for a retry or new input. A manual Pause keeps its place in
+        // dispatch order and its claim through later refusals; Resume sends it once.
+        payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, _paperclipWakeContext: context,
+          ...(pauseStopped ? { executionWait: deferredWorkIntentWait("agent.not_invokable",
+            "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused", savedAtPauseStop: true }) }
+            : { preDispatchInputOnly: true }),
+          preDispatchSourceRunId: scope.id }, input),
+        requestedByActorType: author ? "user" : "system", requestedByActorId: author,
+        // A shared run's wake time would tie every author and order them by random receipt id.
+        ...(stopper ? { requestedAt: sql`${batch[0]!.created}::timestamptz` }
+          : pauseStopped ? { requestedAt: wake?.requestedAt ?? row.run.createdAt } : {}),
+        idempotencyKey: `continuous-unanswered:${scope.id}${index ? `:${input[0]}` : ""}` });
+    }
   });
 }

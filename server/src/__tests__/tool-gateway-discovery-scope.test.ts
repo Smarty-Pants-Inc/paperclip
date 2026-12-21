@@ -446,7 +446,16 @@ async function createMcpConnectionWithTools(
         return {
           result: catalog.result.result,
           catalogKeys: catalog.queries.filter(q => q.query.includes('from "tool_catalog_entries"'))
-            .map(q => q.params.find(Array.isArray) ?? "*").sort(),
+            .map(q => {
+              // A scoped catalog read can bind a prefix array or inclusive UUID bounds.
+              const prefixes = [...q.query.matchAll(/"tool_connections"\."id" >= \$(\d+) and "tool_connections"\."id" <= \$(\d+)/g)]
+                .map(([, lo, hi]) => {
+                  const low = q.params[Number(lo) - 1];
+                  const prefix = typeof low === "string" && /^([0-9a-f]{8})-0000-0000-0000-000000000000$/.exec(low)?.[1];
+                  return prefix && q.params[Number(hi) - 1] === `${prefix}-ffff-ffff-ffff-ffffffffffff` ? prefix : "invalid range";
+                });
+              return prefixes.length ? prefixes : q.params.find(Array.isArray) ?? "*";
+            }).sort(),
           policyKeys: catalog.result.queries.filter(q => q.query.includes('from "tool_policies"'))
             .map(q => q.params[0]),
           elapsedMs,

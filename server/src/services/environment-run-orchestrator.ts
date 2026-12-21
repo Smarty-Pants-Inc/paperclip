@@ -316,25 +316,41 @@ export function environmentRunOrchestrator(
   }): Promise<Environment> {
     const environmentId = input.selectedEnvironmentId || input.localEnvironmentId;
 
-    const environment =
-      environmentId === input.localEnvironmentId
-        ? await environmentsSvc.ensureLocalEnvironment(input.companyId)
-        : await environmentsSvc.getById(environmentId);
+    if (environmentId === input.localEnvironmentId) {
+      const environment = await environmentsSvc.ensureLocalEnvironment(input.companyId);
+      if (!environment) {
+        throw new EnvironmentRunError("environment_not_found", `Environment "${environmentId}" not found.`, {
+          environmentId,
+        });
+      }
+      if (environment.status !== "active") {
+        throw new EnvironmentRunError("environment_inactive", `Environment "${environment.name}" is not active (status: ${environment.status}).`, {
+          environmentId: environment.id,
+          driver: environment.driver,
+        });
+      }
+      await assertEnvironmentCompanyBinding(db, environment.id, input.companyId);
+      return environment;
+    }
 
+    const [environmentResult, bindingResult] = await Promise.allSettled([
+      environmentsSvc.getById(environmentId),
+      assertEnvironmentCompanyBinding(db, environmentId, input.companyId),
+    ]);
+    if (environmentResult.status === "rejected") throw environmentResult.reason;
+    const environment = environmentResult.value;
     if (!environment) {
       throw new EnvironmentRunError("environment_not_found", `Environment "${environmentId}" not found.`, {
         environmentId,
       });
     }
-
     if (environment.status !== "active") {
       throw new EnvironmentRunError("environment_inactive", `Environment "${environment.name}" is not active (status: ${environment.status}).`, {
         environmentId: environment.id,
         driver: environment.driver,
       });
     }
-
-    await assertEnvironmentCompanyBinding(db, environment.id, input.companyId);
+    if (bindingResult.status === "rejected") throw bindingResult.reason;
     return environment;
   }
 
@@ -814,6 +830,7 @@ export function environmentRunOrchestrator(
     effectiveExecutionWorkspaceMode: string | null;
     persistedExecutionWorkspace: ExecutionWorkspace | null;
     runnerTaskProjectIds?: readonly string[];
+    deferInitialSave?: boolean;
     signal?: AbortSignal;
     assertOwned?: () => Promise<void>;
     /**
@@ -864,6 +881,7 @@ export function environmentRunOrchestrator(
       const prepared = await measureRunPhase("environment.realize.remote_prepare", () => prepareRemoteWorkspace({
         db, workspace: persistedExecutionWorkspace!, runId: heartbeatRunId, issueId, lease, target,
         source: remoteAuthority.source,
+        deferInitialSave: input.deferInitialSave,
         assertOwned: input.assertOwned,
         provisionCommand: persistedExecutionWorkspace!.config?.provisionCommand,
         runtimeProvisionCommand: persistedExecutionWorkspace!.config?.runtimeProvisionCommand,
