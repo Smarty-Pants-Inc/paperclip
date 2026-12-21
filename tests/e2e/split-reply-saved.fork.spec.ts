@@ -40,6 +40,7 @@ async function seedSplitTurn(
     heldReuse?: boolean;
     heldFinalRecorded?: boolean;
     heldSourceEventIds?: readonly number[];
+    reuseDecisionSource?: boolean;
     deletedSaved?: boolean;
     deletedUnkeyedReuse?: boolean;
     maskedUnkeyedReuse?: boolean;
@@ -150,24 +151,28 @@ async function seedSplitTurn(
         reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
         commentId: secondSavedCommentId,
       },
-    } : input.heldReuse ? {
-      presentationDecision: {
-        schema: "paperclip.run_presentation_decision.v1",
-        chosenSource: "existing_issue_comment",
-        commentAction: "reuse",
-        reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
-        commentId: savedCommentId,
-      },
-      ...(input.heldFinalRecorded === false
-        ? {} : (() => {
-            const heldSeqs = input.heldSourceEventIds ?? [secondSeq];
-            return { presentationHeldFinal: {
+    } : input.heldReuse ? (() => {
+      const heldSeqs = input.heldSourceEventIds ?? [secondSeq];
+      return {
+        presentationDecision: {
+          schema: "paperclip.run_presentation_decision.v1",
+          chosenSource: "existing_issue_comment",
+          commentAction: "reuse",
+          reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
+          commentId: savedCommentId,
+          // A real reused reply also records the decision's own final source before
+          // the held list; the resolver records both on the same run.
+          ...(input.reuseDecisionSource ? { sourceEventId: `${runId}:${secondSeq}` } : {}),
+        },
+        ...(input.heldFinalRecorded === false
+          ? {} : { presentationHeldFinal: {
               commentId: savedCommentId,
               sourceEventId: `${runId}:${heldSeqs[heldSeqs.length - 1]}`,
               ...(heldSeqs.length > 1 ? { sourceEventIds: heldSeqs.map(seq => `${runId}:${seq}`) } : {}),
-            } };
-          })()),
-    } : input.deletedSaved && !input.recordedDeletedSaved ? {
+            } }),
+      };
+    })()
+    : input.deletedSaved && !input.recordedDeletedSaved ? {
       // An older stored split-reply run whose answer receipt survives in the
       // reply map, with no presentation decision recorded for the deleted reply.
       ...(input.savedReceipt === false
@@ -847,6 +852,63 @@ test("deleting the middle steered answer with an exact recorded source keeps bot
       "the first answer stays visible once").toHaveCount(1, { timeout: 10_000 });
     await expect(bubbles.filter({ hasText: third }),
       "the third answer stays visible once").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a deleted combined reply with its recorded reuse source keeps the earlier answer gone after reload", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const savedBody = `${first}\n\n${second}`;
+  const note = "Note: I checked the greenhouse while answering.";
+  const reasoning = "Checking the two parts of the reply.";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody, heldReuse: true, deletedSaved: true,
+      heldSourceEventIds: [2, 4], reuseDecisionSource: true, note,
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "deleted-combined-reuse-source");
+    await expect(scroller.getByText(first, { exact: false }),
+      "the deleted combined reply's earlier answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted combined reply's later answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("two answers sharing a line each show once in a saved combined reply", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "Build\nPassed";
+  const second = "Passed";
+  const savedBody = "Build\nPassed\n\nTests\nPassed";
+  const reasoning = "Checking the two parts of the reply.";
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(reasoning, { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(savedBody, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "shared-line-combined-reply");
+    await expect(scroller.getByText(first, { exact: false }),
+      "the earlier answer is drawn once, inside the combined reply").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText("Tests", { exact: false }),
+      "the combined reply is drawn once").toHaveCount(1, { timeout: 10_000 });
   } finally {
     await f.restore();
   }
