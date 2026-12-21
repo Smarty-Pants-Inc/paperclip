@@ -41,27 +41,33 @@ async function settleSeededRun(runId: string | undefined) {
 }
 
 /**
- * A real database failure of the carrier read only: issue_comments becomes a
- * view over the renamed table, and its function raises when the carrier query
- * runs (recognised by its btrim/derived_created_by_run_id/source_trust/like any
- * text in current_query()). Comments, runs and activity reads still work.
+ * A real database failure of the carrier read of one task only: issue_comments
+ * becomes a simple view over the renamed table, so the server and other tests
+ * still insert, update and read comments through it. Its row check raises only
+ * when the carrier query (recognised by its btrim/derived_created_by_run_id/
+ * source_trust/like any text in current_query()) reads a comment of this task.
+ * The check is costed last, so a query filtered to another task never reaches
+ * it on this task's rows, and tests running alongside are not affected.
  * Returns the restore step; the caller must call it in finally.
  */
-async function failCarrierRead(sql: ReturnType<typeof database>) {
+async function failCarrierRead(sql: ReturnType<typeof database>, issueId: string) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(issueId)) throw new Error("a task id is required");
   await sql.unsafe(`
     alter table issue_comments rename to issue_comments_carrier_fault_base;
-    create function issue_comments_carrier_fault_read() returns setof issue_comments_carrier_fault_base
-    language plpgsql as $$
+    create function issue_comments_carrier_fault_check(row_issue_id uuid) returns boolean
+    language plpgsql cost 10000 as $$
     begin
-      if position('btrim' in current_query()) > 0
+      if row_issue_id = '${issueId}'::uuid
+        and position('btrim' in current_query()) > 0
         and position('derived_created_by_run_id' in current_query()) > 0
         and position('source_trust' in current_query()) > 0
         and position('like any' in current_query()) > 0 then
         raise exception 'simulated carrier read failure';
       end if;
-      return query select * from issue_comments_carrier_fault_base;
+      return true;
     end $$;
-    create view issue_comments as select * from issue_comments_carrier_fault_read();
+    create view issue_comments as select * from issue_comments_carrier_fault_base
+      where issue_comments_carrier_fault_check(issue_id);
   `);
   let restored = false;
   return async () => {
@@ -69,7 +75,7 @@ async function failCarrierRead(sql: ReturnType<typeof database>) {
     restored = true;
     await sql.unsafe(`
       drop view if exists issue_comments;
-      drop function if exists issue_comments_carrier_fault_read();
+      drop function if exists issue_comments_carrier_fault_check(uuid);
       alter table issue_comments_carrier_fault_base rename to issue_comments;
     `);
   };
@@ -993,7 +999,7 @@ test("a failed carrier read keeps an unkeyed deleted reply hidden", async ({ pag
       first, second, savedBody: second, deletedUnkeyedReuse: true, notes, ordinaryTask: true,
       onSeed: (ids) => { runId = ids.runId; issueId = ids.issueId; },
     });
-    restoreCarrierRead = await failCarrierRead(sql);
+    restoreCarrierRead = await failCarrierRead(sql, issueId!);
     const runs = await json(await request.get(`/api/issues/${issueId}/runs?view=recent`));
     const failedRun = runs.find((run: { runId?: string }) => run.runId === runId);
     expect(failedRun, "the server listed the seeded run").toBeTruthy();
@@ -1248,7 +1254,7 @@ test("a failed carrier read with no carriers closes an unkeyed deleted reply on 
       first, second, savedBody: second, deletedUnkeyedReuse: true, liveTail: true,
       onSeed: (ids) => { runId = ids.runId; issueId = ids.issueId; },
     });
-    restoreCarrierRead = await failCarrierRead(sql);
+    restoreCarrierRead = await failCarrierRead(sql, issueId!);
     const runs = await json(await request.get(`/api/issues/${issueId}/runs?view=recent`));
     const failedRun = runs.find((run: { runId?: string }) => run.runId === runId);
     expect(failedRun, "the server listed the seeded run").toBeTruthy();
