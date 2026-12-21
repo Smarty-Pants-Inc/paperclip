@@ -172,9 +172,16 @@ export async function resolveResponsibleUserIdForActivity(db: ActivityDb, input:
   return readNonEmptyString(company?.defaultResponsibleUserId);
 }
 
+// Fork: audit rows that are saved but never sent to live sockets. A run page lists provider traces every 3 seconds while the
+// run is queued or running, and each list call writes one of these rows. Sent live, each row reaches every open page of the
+// company, and each page then refetches the company list. The row stays as it was; the activity feed shows it on its next fetch.
+const ROW_ONLY_ACTIVITY_ACTIONS: ReadonlySet<string> = new Set(["provider_trace.metadata_listed"]);
+
 export function publishActivity(publication: ActivityPublication) {
   const finish = beginRunPhase("execution.realtime");
   try {
+    // Fork: see ROW_ONLY_ACTIVITY_ACTIONS. No plugin event maps to this action, so there is nothing else to send.
+    if (typeof publication.payload.action === "string" && ROW_ONLY_ACTIVITY_ACTIONS.has(publication.payload.action)) return;
     if (isDashboardActivity(publication.payload.entityType)) {
       // The company bus carries only an invalidation. Each viewer fetches their own data.
       publishLiveEvent({
