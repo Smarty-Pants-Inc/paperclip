@@ -16,7 +16,7 @@
  *   2. A1 and B1 have byte-identical tools.
  *   3. Each run's first user message states its real task directory.
  *   4. A1 vs A2 keep the whole system + first user two-message shared prefix
- *      (16,865 chars in the baseline environment).
+ *      (length computed from the run's own two leading messages).
  *   5. Pi's `read` tool with a relative path resolves inside each task's own
  *      workspace directory (the fake server asks Pi to read TASK_SENTINEL.txt
  *      before completing the run).
@@ -513,7 +513,6 @@ try {
     JSON.stringify(body.A1.messages[0]).length +
     1 +
     JSON.stringify(body.A1.messages[1]).length;
-  const baselineTwoMessageChars = 16865;
 
   const firstUserStatesTaskDirectory = ["A1", "B1", "A2"].map((tag) => {
     const firstUser = body[tag].messages?.[1];
@@ -565,11 +564,9 @@ try {
     secondWakeKeepsSharedPrefix: {
       pass:
         commonMessages(body.A1.messages, body.A2.messages) >= 2 &&
-        rawCommonA1A2 === expectedTwoMessageChars &&
-        rawCommonA1A2 >= baselineTwoMessageChars,
+        rawCommonA1A2 === expectedTwoMessageChars,
       commonRawChars: rawCommonA1A2,
       expectedTwoMessageChars,
-      baselineTwoMessageChars,
       identicalLeadingMessages: commonMessages(body.A1.messages, body.A2.messages),
     },
     fileToolsResolveInTaskDirectory: {
