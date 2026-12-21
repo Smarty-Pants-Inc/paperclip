@@ -19,6 +19,7 @@ import { describeEmbeddedPostgres, realProcessIt, stopOwnedProcessGroup, waitFor
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../fresh-continuation-fallback.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
+import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { retireSandboxRunnerPortHolders } from "./sandbox-runner-port-holders.js";
 import { verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
@@ -296,7 +297,12 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     else expect(receiver?.status).toBe("succeeded");
   }, 60_000);
 
-  realProcessIt.each(["resume", "reset", "replaced"])("upgrade with a saved comment from the previous writer: %s", async mode => {
+  realProcessIt.each([
+    ["resume", "release"], ["reset", "release"], ["replaced", "release"],
+    ["resume", "resolved wait"], ["reset", "resolved wait"], ["replaced", "resolved wait"],
+    ["resume", "pinned wait"], ["reset", "pinned wait"], ["replaced", "pinned wait"],
+  ] as const)("upgrade with a saved comment from the previous writer: %s via %s", async (mode, carrier) => {
+    const resolvedWait = carrier !== "release";
     const t = await open("chat");
     const { db, issueId, companyId, agentId, heartbeat } = t;
     t.edits.beforeResume = async execution => {
@@ -310,17 +316,25 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       now: new Date(Date.now() + 20 * 60_000) });
     expect(decision).toMatchObject({ kind: "continued", delivery: "saved_input" });
     if (decision.kind !== "continued") return;
-    const [old] = await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} #- '{freshContinuation,preTurnWriter}'` })
-      .where(eq(issueRecoveryActions.id, decision.recoveryActionId)).returning();
+    const [old] = carrier === "pinned wait"
+      ? await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, decision.recoveryActionId))
+      : await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} #- '{freshContinuation,preTurnWriter}'` })
+        .where(eq(issueRecoveryActions.id, decision.recoveryActionId)).returning();
     expect(old!.evidence).toMatchObject({ freshContinuation: { session: "kept", delivery: "saved_input" }, continuationDelivery: "not_requested" });
+    if (resolvedWait) await writeDeferredExecutionWait(db, { companyId, requestId: waiting.id }, {
+      reason: "execution_recovery", recoveryActionId: old!.id, message: "Waiting for the earlier run." });
     const [pointer] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
     if (mode !== "resume") expect((await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }))?.clearedTaskSessions).toBe(1);
     if (mode === "replaced") await db.insert(agentTaskSessions).values({ ...pointer!, id: randomUUID(), createdAt: new Date(), updatedAt: new Date() });
+    // A resolved wait can be returned once when admission itself reopens the task.
+    // The next sweep must see the original writer, not a newly created pointer.
+    if (resolvedWait) await t.drain();
     const runs = await t.drain();
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting!.id));
     if (mode === "resume") {
-      expect(wake).toMatchObject({ reason: "issue_execution_promoted", runId: runs[2]?.id });
-      expect(runs[2]).toMatchObject({ status: "succeeded", contextSnapshot: { preTurnRetrySession: { id: pointer!.id, receivingRunId: runs[2]!.id } } });
+      const resumed = runs.at(-1)!;
+      expect(wake).toMatchObject({ reason: resolvedWait ? "issue_commented" : "issue_execution_promoted", runId: resumed.id });
+      expect(resumed).toMatchObject({ status: "succeeded", contextSnapshot: { preTurnRetrySession: { id: pointer!.id, receivingRunId: resumed.id } } });
       expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
       expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
     } else {
@@ -333,6 +347,9 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       expect(action).toMatchObject({ outcome: "blocked", evidence: { continuationDelivery: "exhausted" } });
       expect(action?.nextAction).toMatch(/conversation/);
       expect(await t.drain()).toHaveLength(2);
+      const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
+        eq(issueComments.authorType, "system"), eq(issueComments.body, action!.nextAction)));
+      expect(notices).toHaveLength(1);
     }
   }, 60_000);
 
