@@ -13,6 +13,14 @@ test.setTimeout(120_000);
 
 const SCROLLER = '[data-testid="task-chat-scroller"]';
 
+async function screenshot(page: { screenshot: (options: { path: string; fullPage: boolean }) => Promise<unknown> }, name: string) {
+  const dir = process.env.PAPERCLIP_E2E_EVIDENCE_DIR;
+  if (!dir) return;
+  fs.mkdirSync(dir, { recursive: true });
+  const prefix = process.env.PAPERCLIP_E2E_EVIDENCE_PREFIX ?? "run";
+  await page.screenshot({ path: path.join(dir, `${prefix}-${name}.png`), fullPage: true });
+}
+
 function database() {
   const config = JSON.parse(fs.readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG!, "utf8"));
   const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
@@ -30,8 +38,10 @@ async function seedSplitTurn(
     reusedBoth?: boolean;
     heldReuse?: boolean;
     heldFinalRecorded?: boolean;
+    heldSourceEventIds?: readonly number[];
     deletedSaved?: boolean;
     deletedUnkeyedReuse?: boolean;
+    deletedLegacySteered?: boolean;
     savedReceipt?: boolean;
     savedClientRequestId?: boolean;
     note?: string;
@@ -101,12 +111,21 @@ async function seedSplitTurn(
         commentId: savedCommentId,
       },
       ...(input.heldFinalRecorded === false
-        ? {} : { presentationHeldFinal: { commentId: savedCommentId, sourceEventId: `${runId}:4` } }),
+        ? {} : (() => {
+            const heldSeqs = input.heldSourceEventIds ?? [4];
+            return { presentationHeldFinal: {
+              commentId: savedCommentId,
+              sourceEventId: `${runId}:${heldSeqs[heldSeqs.length - 1]}`,
+              ...(heldSeqs.length > 1 ? { sourceEventIds: heldSeqs.map(seq => `${runId}:${seq}`) } : {}),
+            } };
+          })()),
     } : input.deletedSaved ? {
       // An older stored split-reply run whose answer receipt survives in the
       // reply map, with no presentation decision recorded for the deleted reply.
       ...(input.savedReceipt === false
-        ? {} : { continuousReplies: { [`${turnId}:answer-2`]: { commentId: savedCommentId } } }),
+        ? {} : { continuousReplies: {
+            [`${input.deletedLegacySteered ? `native-final:${runId}:` : ""}${turnId}:answer-2`]: { commentId: savedCommentId },
+          } }),
     } : {
       presentationDecision: {
         schema: "paperclip.run_presentation_decision.v1",
@@ -414,6 +433,79 @@ test("ten later notes do not bring a deleted legacy-keyed answer back", async ({
     await expect(scroller.getByText(first, { exact: false }), "the earlier answer stays visible").toBeVisible({ timeout: 10_000 });
     await expect(scroller.getByText(second, { exact: false }),
       "the deleted legacy-keyed answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a deleted combined reply holding both answers stays gone after reload and does not redraw the earlier answer", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const savedBody = `${first}\n\n${second}`;
+  const note = "Note: I checked the greenhouse while answering.";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody, heldReuse: true, deletedSaved: true,
+      heldSourceEventIds: [2, 4], note,
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "deleted-combined-reply");
+    await expect(scroller.getByText(first, { exact: false }),
+      "the deleted combined reply's earlier answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted combined reply's later answer is not redrawn").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a linked combined reply shows its earlier linked answer once after reload", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds need water, see [beds](https://example.test/beds).";
+  const second = "Second part: the seeds arrive Monday, see [seeds](https://example.test/seeds).";
+  const savedBody = `${first}\n\n${second}`;
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody, heldReuse: true });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByRole("link", { name: "seeds" })).toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByRole("link", { name: "seeds" })).toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "linked-combined-reply");
+    await expect(scroller.getByRole("link", { name: "beds" }),
+      "the earlier linked answer is drawn once, inside the combined reply").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByRole("link", { name: "seeds" }),
+      "the later linked answer is drawn once, inside the combined reply").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a deleted older steered reply recorded under a legacy native-final key stays hidden", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const note = "Note: I checked the greenhouse while answering.";
+  try {
+    await seedSplitTurn(request, f, {
+      first, second, savedBody: second, deletedSaved: true, deletedLegacySteered: true, note,
+    });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(first, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted legacy steered answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
   } finally {
     await f.restore();
   }
