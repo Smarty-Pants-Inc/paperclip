@@ -101,7 +101,7 @@ import {
 
 import { workspaceRootsFor } from "../../tool-file-changes.js";
 import { AcpxTurnControlLedger, parseAcpxTurnControl, type AcpxTurnControlMode } from "./turn-controls.js";
-import { claudeRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged, type ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
+import { claudeRateLimitObservedWindowId, claudeRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged, type ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
 import { acpxUsageEstimateNotice, persistedAcpxTurnUsage, persistedCursorUsageNotice } from "./usage-accounting.js";
 
 const MAX_BUFFERED_EVENTS = 512;
@@ -809,6 +809,7 @@ class CodexAcpxSession implements HarnessSession {
   } | null = null;
   #usage: Record<string, unknown> | null = null;
   #rateLimits: ProviderRateLimitSnapshot | null = null;
+  #rateLimitWindowObservedAt: Record<string, string> = {};
   #rateLimitNoticeSequence = 0;
   #assistantText = "";
   #progressText = "";
@@ -1911,11 +1912,20 @@ class CodexAcpxSession implements HarnessSession {
 
   /** Claude reports `rate_limit_event` as `usage_update._meta["_claude/rateLimit"]`. */
   #observeRateLimits(event: { _meta?: unknown }, turnId: string): void {
-    const next = claudeRateLimitSnapshot(event._meta, this.#rateLimits, this.#now().toISOString());
+    const observedAt = this.#now().toISOString();
+    const next = claudeRateLimitSnapshot(event._meta, this.#rateLimits, observedAt);
     if (!next) return;
+    const observedWindowId = claudeRateLimitObservedWindowId(event._meta);
+    const windowObservedAt: Record<string, string> = { ...this.#rateLimitWindowObservedAt };
+    if (observedWindowId !== null) windowObservedAt[observedWindowId] = observedAt;
+    const noticeWindowObservedAt: Record<string, string> = {};
+    for (const window of next.windows) {
+      noticeWindowObservedAt[window.id] = windowObservedAt[window.id] ?? next.observedAt;
+    }
+    this.#rateLimitWindowObservedAt = noticeWindowObservedAt;
     if (rateLimitSnapshotChanged(this.#rateLimits, next)) {
       const itemId = `${turnId}:rate-limits:${++this.#rateLimitNoticeSequence}`;
-      const notice = rateLimitNoticeEvent(next, itemId);
+      const notice = rateLimitNoticeEvent(next, itemId, noticeWindowObservedAt);
       this.#emit(notice.eventType, notice.payload, { turnId, itemId });
     }
     this.#rateLimits = next;
