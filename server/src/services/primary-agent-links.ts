@@ -125,21 +125,30 @@ export async function recordPrimaryAgentLinkAudit(tx: Db, row: PrimaryAgentLinkA
  * with the halves it touches, so a layer that holds waiting work (the message outbox) cancels what was bound to
  * the old generations in the same transaction.
  */
-export type PrimaryAgentLinkStopHandler = (tx: Db, input: { linkIds: string[]; reason: string }) => Promise<void>;
+export type PrimaryAgentLinkStopHandler = (tx: Db, input: { companyId: string; linkIds: string[]; reason: string }) => Promise<void>;
 const stopHandlers: PrimaryAgentLinkStopHandler[] = [];
 export function registerPrimaryAgentLinkStopHandler(handler: PrimaryAgentLinkStopHandler) {
   if (!stopHandlers.includes(handler)) stopHandlers.push(handler);
 }
 
-/** Advances the stop generation of these halves and stops their waiting work, in the caller's transaction. */
-async function advanceGenerations(tx: Db, linkIds: string[], reason: string, options: { clearConfirmation?: boolean } = {}) {
+/**
+ * Advances the stop generation of these halves of one company and stops their waiting work, in the caller's
+ * transaction. The write and the stop handlers are scoped by the company: an id of another company changes nothing.
+ */
+async function advanceGenerations(
+  tx: Db,
+  companyId: string,
+  linkIds: string[],
+  reason: string,
+  options: { clearConfirmation?: boolean } = {},
+) {
   if (linkIds.length === 0) return;
   await tx.update(primaryAgentLinks).set({
     stopGeneration: sql`${primaryAgentLinks.stopGeneration} + 1`,
     ...(options.clearConfirmation ? { confirmedGeneration: null, peerGeneration: null, peerConfirmedAt: null } : {}),
     updatedAt: new Date(),
-  }).where(inArray(primaryAgentLinks.id, linkIds));
-  for (const handler of stopHandlers) await handler(tx, { linkIds, reason });
+  }).where(and(eq(primaryAgentLinks.companyId, companyId), inArray(primaryAgentLinks.id, linkIds)));
+  for (const handler of stopHandlers) await handler(tx, { companyId, linkIds, reason });
 }
 
 /** One half by its id, and only within the company it is served for: no read or write reaches it by id alone. */
@@ -210,7 +219,7 @@ async function recordEnd(tx: Db, row: PrimaryAgentLinkRow, reason: PrimaryAgentL
     .where(and(halfIn(row.companyId, row.id), isNull(primaryAgentLinks.endedReason)))
     .returning();
   if (!updated) return row;
-  await advanceGenerations(tx, [row.id], reason);
+  await advanceGenerations(tx, row.companyId, [row.id], reason);
   await recordPrimaryAgentLinkAudit(tx, {
     companyId: row.companyId, linkId: row.id, event: "link_stopped", stopKind: reason, reason,
     userId: row.userId, primaryAgentId: row.primaryAgentId, localGeneration: updated.stopGeneration + 1, ...SYSTEM_ACTOR,
@@ -424,7 +433,7 @@ export async function onPrimaryAgentLinkMembershipChanged(tx: Db, companyId: str
   const rows = await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(and(
     eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.userId, userId),
   )).for("update");
-  await advanceGenerations(tx, rows.map((row) => row.id), `membership_${status}`);
+  await advanceGenerations(tx, companyId, rows.map((row) => row.id), `membership_${status}`);
   return rows.map((row) => row.id);
 }
 
@@ -456,8 +465,9 @@ export async function onPrimaryAgentLinkSwitchChanged(
   const event: PrimaryAgentLinkAuditEventType = change.kind === "company_setting" ? "company_setting_changed"
     : change.kind === "links_enabled" ? "links_enabled_changed" : "kill_switch_changed";
   const actor = change.actor ?? SYSTEM_ACTOR;
-  await advanceGenerations(tx, rows.map((row) => row.id), event);
+  // Grouped by company: each company's halves advance, and are audited, under that company's own predicate.
   for (const company of new Set(rows.map((row) => row.companyId))) {
+    await advanceGenerations(tx, company, rows.filter((row) => row.companyId === company).map((row) => row.id), event);
     await recordPrimaryAgentLinkAudit(tx, { companyId: company, linkId: null, event, reason: change.on ? "on" : "off", ...actor });
   }
   return rows.map((row) => row.id);
@@ -489,7 +499,7 @@ async function markReissueNeeded(db: Db, link: PrimaryAgentLinkRow, reason: stri
       .where(and(halfIn(link.companyId, link.id), isNull(primaryAgentLinks.reissueNeededAt)))
       .returning();
     if (!updated) return;
-    await advanceGenerations(tx, [link.id], "needs_reissue", { clearConfirmation: true });
+    await advanceGenerations(tx, link.companyId, [link.id], "needs_reissue", { clearConfirmation: true });
     await recordPrimaryAgentLinkAudit(tx, {
       companyId: link.companyId, linkId: link.id, event: "link_reissue_needed", reason,
       userId: link.userId, primaryAgentId: link.primaryAgentId, ...SYSTEM_ACTOR,
@@ -514,6 +524,8 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
       const [row] = await tx.select().from(primaryAgentLinks).where(halfIn(link.companyId, link.id)).for("update");
       if (!row || row.stopGeneration !== sentGeneration) return;
       if (row.peerGeneration !== null && peerGeneration < row.peerGeneration) return;
+      // Already confirmed at these generations: nothing to store, and no audit row (the other server cannot grow it).
+      if (row.peerGeneration === peerGeneration && row.confirmedGeneration === sentGeneration && row.peerRefusal === null) return;
       const now = new Date();
       await tx.update(primaryAgentLinks).set({
         peerGeneration, confirmedGeneration: sentGeneration, peerConfirmedAt: row.peerConfirmedAt ?? now,
@@ -532,6 +544,9 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
       const tx = rawTx as unknown as Db;
       const now = new Date();
       const refusal: PrimaryAgentLinkPeerRefusal = code === CODES.stopped ? "stopped" : "paused";
+      const [row] = await tx.select().from(primaryAgentLinks).where(halfIn(link.companyId, link.id)).for("update");
+      // The same refusal again changes nothing: no write and no audit row.
+      if (!row || (row.peerRefusal === refusal && row.confirmedGeneration === null)) return;
       await tx.update(primaryAgentLinks).set({ peerRefusal: refusal, peerRefusalAt: now, confirmedGeneration: null, updatedAt: now })
         .where(halfIn(link.companyId, link.id));
       await recordPrimaryAgentLinkAudit(tx, {
@@ -655,6 +670,20 @@ async function sendStopNotice(db: Db, companyId: string, linkId: string) {
   await sendControl(db, row, "stop", "stopped");
 }
 
+/** The last inbound refusal recorded for a half: a new one is written only when its reason or generations differ. */
+async function lastInboundRefusal(tx: Db, row: PrimaryAgentLinkRow) {
+  const [last] = await tx.select({
+    reason: primaryAgentLinkAuditEvents.reason,
+    localGeneration: primaryAgentLinkAuditEvents.localGeneration,
+    peerGeneration: primaryAgentLinkAuditEvents.peerGeneration,
+  }).from(primaryAgentLinkAuditEvents).where(and(
+    eq(primaryAgentLinkAuditEvents.companyId, row.companyId),
+    eq(primaryAgentLinkAuditEvents.linkId, row.id),
+    eq(primaryAgentLinkAuditEvents.event, "exchange_refused"),
+  )).orderBy(desc(primaryAgentLinkAuditEvents.createdAt), desc(primaryAgentLinkAuditEvents.id)).limit(1);
+  return last ?? null;
+}
+
 // The exchange: what this layer accepts from the other half, after its statement verified.
 registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => db.transaction(async (rawTx) => {
   const tx = rawTx as unknown as Db;
@@ -667,13 +696,24 @@ registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => 
   const now = new Date();
   if (!evaluation.usable) {
     const refusal = coarseRefusal(evaluation.blocks);
-    await tx.update(primaryAgentLinks).set({ peerGeneration: envelope.generation, updatedAt: now }).where(halfIn(row.companyId, row.id));
-    await recordPrimaryAgentLinkAudit(tx, {
-      companyId: row.companyId, linkId: row.id, event: "exchange_refused", direction: "inbound", result: "refused",
-      reason: evaluation.blocks[0], userId: row.userId, primaryAgentId: row.primaryAgentId,
-      localGeneration: row.stopGeneration, peerGeneration: envelope.generation, ...SYSTEM_ACTOR,
-    });
+    if (row.peerGeneration !== envelope.generation) {
+      await tx.update(primaryAgentLinks).set({ peerGeneration: envelope.generation, updatedAt: now }).where(halfIn(row.companyId, row.id));
+    }
+    // One audit row per distinct refusal: a repeated hello with the same reason and generations writes nothing.
+    const reason = evaluation.blocks[0] ?? null;
+    const last = await lastInboundRefusal(tx, row);
+    if (!last || last.reason !== reason || last.localGeneration !== row.stopGeneration || last.peerGeneration !== envelope.generation) {
+      await recordPrimaryAgentLinkAudit(tx, {
+        companyId: row.companyId, linkId: row.id, event: "exchange_refused", direction: "inbound", result: "refused",
+        reason, userId: row.userId, primaryAgentId: row.primaryAgentId,
+        localGeneration: row.stopGeneration, peerGeneration: envelope.generation, ...SYSTEM_ACTOR,
+      });
+    }
     return { status: 409, json: { error: refusal === "stopped" ? "This link is stopped." : "This link is paused.", code: refusal } };
+  }
+  // Already confirmed at these generations: answer the same, but store nothing and write no audit row.
+  if (row.peerGeneration === envelope.generation && row.confirmedGeneration === row.stopGeneration && row.peerRefusal === null) {
+    return { status: 200, json: { ok: true, state: stateOf(row, []), generation: row.stopGeneration } };
   }
   const [updated] = await tx.update(primaryAgentLinks).set({
     peerGeneration: envelope.generation, confirmedGeneration: row.stopGeneration,
@@ -695,11 +735,16 @@ registerPrimaryAgentLinkExchangeKind("stop", async ({ db, link, envelope }) => d
     return { status: 409, json: { error: "This statement is older than one already seen.", code: CODES.staleGeneration } };
   }
   const refusal = envelope.refusal ?? "stopped";
+  // The same stop again (same refusal, same generation, nothing confirmed) changes nothing and writes no audit row.
+  if (row.peerRefusal === refusal && row.peerGeneration === envelope.generation && row.confirmedGeneration === null) {
+    const unchanged = await evaluateRow(tx, row, { record: false });
+    return { status: 200, json: { ok: true, state: stateOf(unchanged.link, unchanged.blocks), generation: row.stopGeneration } };
+  }
   const now = new Date();
   const [updated] = await tx.update(primaryAgentLinks).set({
     peerRefusal: refusal, peerRefusalAt: now, peerGeneration: envelope.generation, confirmedGeneration: null, updatedAt: now,
   }).where(halfIn(row.companyId, row.id)).returning();
-  for (const handler of stopHandlers) await handler(tx, { linkIds: [row.id], reason: "peer_stopped" });
+  for (const handler of stopHandlers) await handler(tx, { companyId: row.companyId, linkIds: [row.id], reason: "peer_stopped" });
   await recordPrimaryAgentLinkAudit(tx, {
     companyId: row.companyId, linkId: row.id, event: "peer_refused", direction: "inbound", reason: refusal,
     userId: row.userId, primaryAgentId: row.primaryAgentId,
@@ -814,7 +859,7 @@ export function primaryAgentLinkService(db: Db) {
             peerCompanyLabel: label ?? row.peerCompanyLabel, madeByUserId: madeBy, madeAt: now, peerRefusal: null, peerRefusalAt: null,
             updatedAt: now,
           }).where(halfIn(row.companyId, row.id)).returning();
-          await advanceGenerations(tx, [row.id], "link_remade", { clearConfirmation: true });
+          await advanceGenerations(tx, row.companyId, [row.id], "link_remade", { clearConfirmation: true });
           await recordPrimaryAgentLinkAudit(tx, {
             companyId, linkId: row.id, event: "link_remade", userId: input.userId, primaryAgentId: current,
             reason: row.endedReason, localGeneration: row.stopGeneration + 1, ...asUser,
@@ -895,7 +940,7 @@ export function primaryAgentLinkService(db: Db) {
           ? { personStoppedAt: now, updatedAt: now }
           : { adminStoppedAt: now, adminStoppedByUserId: input.actorUserId, updatedAt: now })
           .where(halfIn(row.companyId, row.id)).returning();
-        await advanceGenerations(tx, [row.id], input.kind === "person" ? "person_stopped" : "admin_stopped");
+        await advanceGenerations(tx, row.companyId, [row.id], input.kind === "person" ? "person_stopped" : "admin_stopped");
         await recordPrimaryAgentLinkAudit(tx, {
           companyId, linkId: row.id, event: "link_stopped", stopKind: input.kind, userId: row.userId,
           primaryAgentId: row.primaryAgentId, localGeneration: row.stopGeneration + 1, ...asUser,
@@ -927,7 +972,7 @@ export function primaryAgentLinkService(db: Db) {
           ? { personStoppedAt: null, updatedAt: now }
           : { adminStoppedAt: null, adminStoppedByUserId: null, updatedAt: now })
           .where(halfIn(row.companyId, row.id)).returning();
-        await advanceGenerations(tx, [row.id], input.kind === "person" ? "person_restarted" : "admin_restarted");
+        await advanceGenerations(tx, row.companyId, [row.id], input.kind === "person" ? "person_restarted" : "admin_restarted");
         await recordPrimaryAgentLinkAudit(tx, {
           companyId, linkId: row.id, event: "link_restarted", stopKind: input.kind, userId: row.userId,
           primaryAgentId: row.primaryAgentId, localGeneration: row.stopGeneration + 1, ...asUser,
@@ -983,7 +1028,7 @@ export function primaryAgentLinkService(db: Db) {
           peerRefusal: null, peerRefusalAt: null,
           ...(moving ? { peerServer: peerServer!, checkedAt: checkedAt! } : {}), updatedAt: now,
         }).where(halfIn(row.companyId, row.id)).returning();
-        await advanceGenerations(tx, [row.id], moving ? "peer_moved" : "link_reissued", { clearConfirmation: true });
+        await advanceGenerations(tx, row.companyId, [row.id], moving ? "peer_moved" : "link_reissued", { clearConfirmation: true });
         await recordPrimaryAgentLinkAudit(tx, {
           companyId, linkId: row.id, event: "link_reissued", userId: row.userId, primaryAgentId: row.primaryAgentId,
           reason: moving ? "peer_server_changed" : null, localGeneration: row.stopGeneration + 1, ...asUser,

@@ -180,3 +180,9 @@ and generations, never message text, a key or a statement. Each message has one
 settlement per link and direction. Link activity is the person's own: it is
 hidden from company feeds, and the company event bus carries only an
 invalidation.
+
+The other server cannot grow the audit on its own. A `hello` that confirms
+generations already confirmed, a `stop` already recorded, and a refusal with the
+same reason and generations as the last one write nothing. A half's audit grows
+only with changes that people, admins and switches make. Every write to a half,
+its audit and its seen statements also matches its company.
