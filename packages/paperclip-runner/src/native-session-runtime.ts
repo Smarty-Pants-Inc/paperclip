@@ -431,6 +431,10 @@ export interface ExecuteNativeSessionOptions {
   /** Trusted cleanup observer, called only after the owned close completes.
    * Requires requireSessionCloseBeforeReturn; never called for a live warm session. */
   onSessionClosed?: () => Promise<void>;
+  /** The runtime started closing its admitted session. The promise settles when
+   * the close (including its bounded recovery attempts) ends, successfully or
+   * with the final failure. */
+  onSessionCloseStarted?: (close: Promise<void>) => void;
   onCheckpoint?: (
     snapshot: PersistedNativeSession,
     options?: CheckpointControlPlaneSessionOptions,
@@ -3218,6 +3222,11 @@ export async function executeNativeSession(
         }
       })();
       sessionCloseRecoveryPromise = recovery;
+      try {
+        options.onSessionCloseStarted?.(recovery);
+      } catch {
+        // An observer cannot prevent provider cleanup.
+      }
       retainFailedCleanup(recovery);
       void recovery
         .finally(() => {

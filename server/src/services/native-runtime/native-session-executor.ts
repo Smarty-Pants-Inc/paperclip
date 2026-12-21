@@ -527,7 +527,9 @@ import {
   type NativeControllerIdentity,
   type NativeRestartRecoveryClaim,
   carriesSettledPredecessorSession,
+  clearWarmSessionOwnerClosing,
   recordWarmSessionOwnerClosed,
+  recordWarmSessionOwnerClosing,
 } from "./native-restart-recovery.js";
 
 import { observeHeldNativeConfiguration, readHeldNativeTurnWork, recordHeldNativeTurnClose } from "./held-native-turn.js";
@@ -1893,7 +1895,70 @@ const settledWarmRunnerRelaunchBackends = new WeakSet<object>();
 // Closing a remote owner saves its checkpoint asynchronously. A new turn must
 // not inspect or quarantine that owner's state until the save has finished.
 const closingWarmNativeSessions = new Map<string, Promise<void>>();
+// The session close removed the owner from warmNativeSessions before the provider close settled. Keep the owner held
+// for a waiting run until the close succeeds or its failure proves the owner gone.
+type ClosingWarmSessionOwner = {
+  scope: string;
+  companyId: string;
+  runId: string;
+  normalizedSessionId: string;
+  controllerBootId: string;
+  startedAt: Date;
+  entry: WarmNativeSession;
+};
+const closingWarmSessionOwners = new Map<string, ClosingWarmSessionOwner>();
 const warmNativeCheckpoints = new Map<string, Promise<void>>();
+
+function beginClosingWarmSessionOwner(scope: string, entry: WarmNativeSession): ClosingWarmSessionOwner {
+  const existing = closingWarmSessionOwners.get(scope);
+  if (existing && existing.companyId === entry.companyId && existing.runId === entry.runId && existing.entry.ownerToken === entry.ownerToken) {
+    return existing;
+  }
+  const closing: ClosingWarmSessionOwner = {
+    scope,
+    companyId: entry.companyId,
+    runId: entry.runId,
+    normalizedSessionId: entry.normalizedSessionId,
+    controllerBootId: currentControllerBootId(),
+    startedAt: new Date(),
+    entry,
+  };
+  closingWarmSessionOwners.set(scope, closing);
+  return closing;
+}
+
+function observeClosingWarmSessionOwner(closing: ClosingWarmSessionOwner, close: Promise<void>): void {
+  const settled = close.then(
+    () => true,
+    async (error: unknown) => warmCloseFailureProvesOwnerGone(closing.entry, error).catch(() => false),
+  );
+  const tracked = settled.then(() => undefined);
+  if (!closingWarmNativeSessions.has(closing.scope)) closingWarmNativeSessions.set(closing.scope, tracked);
+  void tracked.finally(async () => {
+    if (closingWarmNativeSessions.get(closing.scope) === tracked) closingWarmNativeSessions.delete(closing.scope);
+    if (!(await settled.catch(() => false))) return;
+    if (closingWarmSessionOwners.get(closing.scope) === closing) closingWarmSessionOwners.delete(closing.scope);
+    const db = closing.entry.sandboxLeaseDb;
+    if (!db) return;
+    await clearWarmSessionOwnerClosing(db, { companyId: closing.companyId, runId: closing.runId,
+      controllerBootId: closing.controllerBootId }).catch(error => {
+      logger.warn({ ...boundedErrorFields(error), runId: closing.runId }, "could not clear that the warm native session close settled");
+    });
+    const waiters = await db.select({ runId: sql<string>`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'runId'` })
+      .from(nativeRunFinalizations).where(and(
+        eq(nativeRunFinalizations.companyId, closing.companyId),
+        eq(nativeRunFinalizations.phase, "retryable_failure"),
+        eq(nativeRunFinalizations.failureCode, NATIVE_RETAINED_OWNER_WAIT),
+        sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'controllerBootId' = ${closing.controllerBootId}`,
+        sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'->>'runId' = ${closing.runId}`,
+      )).then(rows => [...new Set(rows.map(row => row.runId).filter((runId): runId is string => typeof runId === "string"))])
+      .catch(() => []);
+    if (waiters.length > 0) await answerWarmOwnerWaitsNotHeld(db, waiters.map(runId => ({ companyId: closing.companyId, runId })))
+      .catch(error => {
+        logger.warn({ ...boundedErrorFields(error), runId: closing.runId }, "could not answer runs waiting on a settled warm session close");
+      });
+  }).catch(() => undefined);
+}
 
 function warmHarnessCheckpointEnabled(execution: NativeExecutionInput, target?: AdapterExecutionTarget | null): boolean {
   return process.env.PAPERCLIP_EXPERIMENTAL_WARM_CHECKPOINT === "true"
@@ -1997,7 +2062,20 @@ async function answerWarmOwnerWaitsNotHeld(db: Db, owners: readonly { companyId:
     if (!run?.nativeSessionId || !run.finishedAt) continue;
     const held = [...warmNativeSessions.values()].some(entry => entry.companyId === owner.companyId
       && (entry.runId === owner.runId || entry.normalizedSessionId === run.nativeSessionId));
-    if (held) continue;
+    const closing = [...closingWarmSessionOwners.values()].filter(closingOwner => closingOwner.companyId === owner.companyId
+      && (closingOwner.runId === owner.runId || closingOwner.normalizedSessionId === run.nativeSessionId));
+    if (held || closing.length > 0) {
+      for (const closingOwner of closing) {
+        if (closingOwner.companyId !== owner.companyId || closingOwner.runId !== owner.runId) continue;
+        await recordWarmSessionOwnerClosing(closingOwner.entry.sandboxLeaseDb ?? db, {
+          companyId: owner.companyId, runId: owner.runId, controllerBootId: closingOwner.controllerBootId,
+          at: closingOwner.startedAt,
+        }).catch(error => {
+          logger.warn({ ...boundedErrorFields(error), runId: owner.runId }, "could not record that the warm native session close started");
+        });
+      }
+      continue;
+    }
     const [laterUnfinished] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
       .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
         eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
@@ -4357,7 +4435,7 @@ function pluginRunnerdAuthorityLifecycle(
   } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "indeterminate"; }
 }
 
-function runnerdAuthorityLifecycle(
+export function runnerdAuthorityLifecycle(
   root: string,
   identity: RunnerdDurableIdentity,
 ): "absent" | "suspended" | "not_suspended" | "indeterminate" {
@@ -17992,6 +18070,12 @@ async function executePaperclipNativeSessionAttempt(
             resumeSessionGoalHeartbeat: input.resumeSessionGoalHeartbeat,
             sessionCompaction: input.sessionCompaction,
             requireSessionCloseBeforeReturn: runnerdBackend !== null || input.instructionWorkingCopy !== undefined,
+            onSessionCloseStarted: (closingPromise) => {
+              if (warmSessionId === null) return;
+              const closingOwner = closingWarmSessionOwners.get(warmSessionId);
+              if (!closingOwner || closingOwner.entry.ownerToken !== warmSessionOwnerToken) return;
+              observeClosingWarmSessionOwner(closingOwner, closingPromise);
+            },
             onSessionClosed: input.instructionWorkingCopy
               ? collectStoppedWhileOwner(input.instructionWorkingCopy.collectStopped) : undefined,
             onCheckpoint: async (snapshot) => {
@@ -18215,6 +18299,7 @@ async function executePaperclipNativeSessionAttempt(
                   if (existing.idleTimer !== null) {
                     clearTimeout(existing.idleTimer);
                   }
+                  beginClosingWarmSessionOwner(warmSessionId, existing);
                   forgetWarmNativeSession(warmSessionId, existing);
                 }
               }
