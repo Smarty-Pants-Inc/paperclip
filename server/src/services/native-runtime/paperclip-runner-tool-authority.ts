@@ -1362,9 +1362,14 @@ export class PaperclipRunnerToolAuthority {
         return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, call.arguments, context), context.companyPrefix));
       }
       case "get_task_context": {
+        // Label values and structured output shown here can later be removed by a same-channel handoff
+        // or a board PATCH, which do not record a task-content withdrawal. Keep such an overview out of
+        // every shared conversation so the next member is never nominated onto removed content.
         if (input.view === "full" || !context.publicTask || context.issue.privacyRootIssueId
           || this.binding.nativeReview || this.binding.museRuntime || this.#apiScope(context).kind === "skill_test"
-          || isConversation(context.issue) || isPersonalDashboardConversation(context.issue.originKind)) {
+          || isConversation(context.issue) || isPersonalDashboardConversation(context.issue.originKind)
+          || Object.keys(context.issue.kvLabels ?? {}).length > 0 || context.issue.resultSchemaRef != null
+          || context.issue.schemaBlocks.length > 0) {
           await this.#recordPersonScopedRead(call.tool);
         }
         const projection = await maskedProjection(this.db, this.binding);
