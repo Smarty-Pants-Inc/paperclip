@@ -788,6 +788,10 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         ? await Promise.all([sharedLivenessFactsPromise, preloadedBlockedGraphPromise])
         : [null, undefined];
       return loadBlockedGraphLane(options, pre.fastBlockedRoots, {
+        pendingPersonQuestionIssueIds: new Set(pre.visibleInteractionRows.filter(row =>
+          row.kind === "ask_user_questions" && row.addresseeAgentId === null &&
+          (row.continuationPolicy === "wake_assignee" || row.continuationPolicy === "wake_assignee_on_accept"),
+        ).map(row => row.issueId)),
         activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
         pendingInteractions: pre.pendingInteractionFacts, pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
         livenessEscalationIssues: shared?.livenessEscalationIssues ?? [], activeRecoveryActions: pre.activeRecoveryActionFacts,

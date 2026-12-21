@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { heartbeatRuns, issueThreadInteractions, issues, statusDecisions, type Db } from "@paperclipai/db";
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { ordinaryQuestionCondition } from "./issue-question-context.js";
@@ -31,6 +31,18 @@ export async function questionsAwaitedByAgentBlock(db: Pick<Db, "select">, input
   return rows.map((row) => row.id).sort();
 }
 
+/** The pending card and the eventual answer must refer to the same applied block. */
+export function currentBlockAwaitsQuestion(interactionId: string | SQL) {
+  return and(
+    eq(issues.status, "blocked"),
+    eq(statusDecisions.applicationState, "applied"),
+    eq(statusDecisions.toStatus, "blocked"),
+    inArray(statusDecisions.reasonCode, AGENT_REPORTED_BLOCKER_REASON_CODES),
+    sql`coalesce(${statusDecisions.decisionJson}->'awaitingInteractionIds', '[]'::jsonb) ? ${interactionId}`,
+    sql`${statusDecisions.decisionJson}->>'projectedStatusVersion' = ${issues.statusVersion}::text`,
+  );
+}
+
 export async function agentBlockingQuestionState(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string; agentId: string; context: unknown;
 }): Promise<AgentBlockingQuestionState | null> {
@@ -61,13 +73,8 @@ export async function agentBlockingQuestionState(db: Pick<Db, "select">, input: 
       eq(issueThreadInteractions.status, String(interactionStatus)),
       isNotNull(issueThreadInteractions.resolvedByUserId),
       isNotNull(issueThreadInteractions.resolvedAt),
-      eq(issues.status, "blocked"),
+      currentBlockAwaitsQuestion(interactionId),
       eq(issues.assigneeAgentId, input.agentId),
-      eq(statusDecisions.applicationState, "applied"),
-      eq(statusDecisions.toStatus, "blocked"),
-      inArray(statusDecisions.reasonCode, AGENT_REPORTED_BLOCKER_REASON_CODES),
-      sql`coalesce(${statusDecisions.decisionJson}->'awaitingInteractionIds', '[]'::jsonb) ? ${interactionId}`,
-      sql`${statusDecisions.decisionJson}->>'projectedStatusVersion' = ${issues.statusVersion}::text`,
       eq(heartbeatRuns.agentId, input.agentId),
     ))
     .limit(1);

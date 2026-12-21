@@ -1,4 +1,5 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { hasPendingPersonQuestion } from "./issue-question-context.js";
 import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access-denial.js";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
@@ -9,6 +10,7 @@ export type BlockedRootProbeRow = {
   id: string;
   has_blocker_edge: boolean;
   has_active_work: boolean;
+  has_pending_question: boolean;
   has_open_recovery: boolean;
 };
 
@@ -172,7 +174,7 @@ export function liveBlockerWake(row: { status: string; runId: string | null }, l
 export async function probeBlockedRootsFastPath(
   dbOrTx: { execute: <T>(query: ReturnType<typeof sql>) => Promise<T[]> },
   companyId: string,
-  roots: ReadonlyArray<{ id: string; executionRunId?: string | null; hasOpenRecovery?: boolean }>,
+  roots: ReadonlyArray<{ id: string; executionRunId?: string | null; hasOpenRecovery?: boolean; hasPendingPersonQuestion?: boolean }>,
 ): Promise<Map<string, BlockedRootProbeRow>> {
   if (roots.length === 0) return new Map();
   const rootIds = roots.map((root) => root.id);
@@ -180,6 +182,9 @@ export async function probeBlockedRootsFastPath(
   const openRecovery = roots.every(root => root.hasOpenRecovery !== undefined)
     ? sql`p.id = any(${sql.param(roots.filter(root => root.hasOpenRecovery).map(root => root.id))}::uuid[])`
     : hasOpenRecovery(sql`${companyId}`, sql`p.id`);
+  const pendingQuestion = roots.every(root => root.hasPendingPersonQuestion !== undefined)
+    ? sql`p.id = any(${sql.param(roots.filter(root => root.hasPendingPersonQuestion).map(root => root.id))}::uuid[])`
+    : hasPendingPersonQuestion(sql`${companyId}`, sql`p.id`);
   const rows = await dbOrTx.execute<BlockedRootProbeRow>(sql`
     with blocked_roots as (
       select
@@ -242,6 +247,7 @@ export async function probeBlockedRootsFastPath(
           )
         )
       end as has_active_work,
+      ${pendingQuestion} as has_pending_question,
       case when p.has_blocker_edge then false else ${openRecovery} end as has_open_recovery
     from probed p
   `);

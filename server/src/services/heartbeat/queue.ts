@@ -86,7 +86,7 @@ import {
   isCompletedOnboardingHandoffWake,
 } from "../chat-completion-delivery.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
-import { isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
+import { isVerifiedDependencyInteractionResponse, queuedInteractionId, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import {
   isConversation,
   isWaitingConversation,
@@ -3570,6 +3570,29 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   }
 
+  // A question response can name the comment that opened the questioning turn.
+  // Keep that provenance, but never present the consumed message as new input.
+  // Only the promotion of the verified answer below persists this projection.
+  async function answerWithoutDeliveredSource(reader: Db, issueId: string, wake: typeof agentWakeupRequests.$inferSelect) {
+    const payload = wake.payload;
+    const interactionId = queuedInteractionId(payload);
+    if (!interactionId || wake.idempotencyKey !== `question-response:${interactionId}` || wake.reason !== "issue_commented" ||
+        payload?.interactionKind !== "ask_user_questions" || payload.interactionStatus !== "answered" || payload.queuedCommentInterrupt) return null;
+    const wait = parseObject(payload.executionWait);
+    const ids = queuedCommentIdsFromWakePayload(payload);
+    const source = ids[0];
+    if (wait.reason !== "execution_recovery" || !wait.recoveryActionId || !source || ids.length !== 1 ||
+        source !== payload.sourceCommentId || !isUuidLike(source)) return null;
+    const delivered = await deliveredQueuedCommentIds(reader, {
+      companyId: wake.companyId, issueId, agentId: wake.agentId, commentIds: ids,
+    });
+    if (!delivered.has(source)) return null;
+    const answer = withQueuedCommentIdsInWakePayload(payload, []);
+    delete answer.wakeCommentId;
+    delete answer.wakeCommentIds;
+    return answer;
+  }
+
   /** The resolved-hold resumer's choice for one hint, or null when it sends nothing: the owner's oldest saved person
    * request on the task with undelivered input, and whether it is older than a person's Stop of the hint hold's run. */
   async function resolvedHoldPersonPick(hinted: typeof agentWakeupRequests.$inferSelect, action: typeof issueRecoveryActions.$inferSelect) {
@@ -3590,8 +3613,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .orderBy(...wakeDispatchOrder);
     const undelivered = new Set(await undeliveredLegacyUserCommentIds(db, hinted.companyId, issueId,
       hinted.agentId, saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
-    const wake = saved.find(receipt => !queuedCommentIdsFromWakePayload(receipt.payload).length ||
-      queuedCommentIdsFromWakePayload(receipt.payload).some(id => undelivered.has(id)));
+    let wake: typeof hinted | undefined;
+    for (const receipt of saved) {
+      const ids = queuedCommentIdsFromWakePayload(receipt.payload);
+      if (!ids.length || ids.some(id => undelivered.has(id))) {
+        wake = receipt;
+        break;
+      }
+      const payload = await answerWithoutDeliveredSource(db, issueId, receipt);
+      if (!payload) continue;
+      const response = await readQueuedInteractionResponse(db, receipt.companyId, issueId, payload);
+      if (response?.source.interactionKind === "ask_user_questions" && response.comment.authorUserId === receipt.requestedByActorId) {
+        wake = { ...receipt, payload };
+        break;
+      }
+    }
     if (!wake || wake.idempotencyKey?.startsWith("chat-inbound:")) return null;
     // Once a false-positive hold disappears, admission no longer sees its
     // source. Retain that source's Stop boundary; old input cannot undo Stop.
@@ -5284,6 +5320,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 (isConversation(lockedIssue) && lockedIssue.conversationUserId !== pending.requestedByActorId) ||
                 savedPerson?.kind !== "answer" || answer?.source.interactionKind !== "ask_user_questions" ||
                 answer.comment.authorUserId !== pending.requestedByActorId) return { kind: "deferred" as const };
+              if (queuedCommentIdsFromWakePayload(pending.payload).length) {
+                // The hint was unlocked. Never strip an edit or a second queued message.
+                const current = await answerWithoutDeliveredSource(tx as unknown as Db, issueId, pending);
+                if (!current || current.sourceCommentId !== enrichedContextSnapshot.sourceCommentId) return { kind: "deferred" as const };
+                pending.payload = current;
+              }
             } else if (savedPerson?.kind === "answer") return { kind: "deferred" as const };
             if (!pending || ((savedPerson?.kind !== "answer") && !opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
                 !(opts.queuedCommentInterruptId && await readQueuedInteractionResponse(tx as unknown as Db,

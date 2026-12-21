@@ -855,6 +855,11 @@ function issuePrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalS
   )), false)`;
 }
 
+/** Batch check for a named user on each row. The caller must also check active membership. */
+export function issuePrivacyForUserColumn(userId: SQL): SQL<boolean> {
+  return issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userId });
+}
+
 function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
   return issuePrivacyPrincipalConditionForPrincipal(issuePrivacyPrincipal(actor));
 }

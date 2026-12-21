@@ -56,6 +56,7 @@ import {
   resolveEffectiveStorageProjectId,
 } from "./task-assignee-storage-compatibility.js";
 import { type AuthorizationActor, agentPeerAccess, canActorReadIssuePrivacy, executionWorkspaceReadSqlCondition, projectReadSqlCondition } from "./authorization.js";
+import { questionCoveredRootIds } from "./blocked-question-coverage.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceSourceProjectAccess } from "./task-workspace-access.js";
 import { type TaskWorkspaceSelection, type TaskWorkspaceIntent } from "@paperclipai/shared";
 import {
@@ -4377,7 +4378,7 @@ type IssueBlockerAttentionInputNode = Pick<
   | "status"
   | "assigneeAgentId"
   | "assigneeUserId"
-> & { executionRunId?: string | null; hasOpenRecovery?: boolean };
+> & { executionRunId?: string | null; hasOpenRecovery?: boolean; hasPendingPersonQuestion?: boolean };
 
 const blockerAttentionRootSelect = {
   id: issues.id,
@@ -4418,6 +4419,7 @@ type IssueBlockerAttentionAgentRow = {
 };
 
 export type PreloadedBlockerAttentionFacts = {
+  pendingPersonQuestionIssueIds?: ReadonlySet<string>;
   activeRuns?: readonly {
     id: string;
     companyId: string;
@@ -5315,17 +5317,25 @@ async function readIssueBlockerAttentionBatch(
 
   let graphRoots = admittedRoots;
   const bareHeldRoots = new Set<string>();
-  if (!options?.preloaded && admittedRoots.length > 0) {
-    const probeById = await probeBlockedRootsFastPath(dbOrTx, companyId, admittedRoots);
+  const probeById = options?.preloaded || !admittedRoots.length ? null
+    : await probeBlockedRootsFastPath(dbOrTx, companyId, admittedRoots);
+  // Both reads supply candidates only. Check the current respondent, card and block
+  // once, including roots whose completed workspace edge still needs inspection.
+  const questionCovered = await questionCoveredRootIds(dbOrTx, companyId, admittedRoots
+    .filter(root => root.assigneeAgentId && (probeById?.get(root.id)?.has_pending_question
+      || options?.preloaded?.pendingPersonQuestionIssueIds?.has(root.id)))
+    .map(root => root.id));
+  if (probeById) {
     const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
     for (const root of admittedRoots) {
       const probe = probeById.get(root.id);
-      if (probe && !probe.has_blocker_edge && !probe.has_active_work && probe.has_open_recovery) {
+      const covered = probe?.has_active_work || questionCovered.has(root.id);
+      if (probe && !probe.has_blocker_edge && !covered && probe.has_open_recovery) {
         bareHeldRoots.add(root.id);
       } else if (probe && !probe.has_blocker_edge) {
         attentionMap.set(
           root.id,
-          probe.has_active_work
+          covered
             ? createIssueBlockerAttention({ state: "covered", blockingTreeLive: true })
             : createIssueBlockerAttention({
                 state: "needs_attention",
@@ -6326,7 +6336,9 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
-    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
+    // A person's answer covers only the task itself, not an independent or unread dependency.
+    const waitingForAnswer = topLevelEdges.length === 0 && expanded.has(root.id) && questionCovered.has(root.id);
+    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id) || waitingForAnswer;
     if (topLevelEdges.length === 0) {
       // An empty edge list can also mean the graph ran out of budget. Only the
       // direct probe or a complete expansion proves the save is the only wait.
