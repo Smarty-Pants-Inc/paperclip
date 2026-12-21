@@ -6327,32 +6327,35 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               );
           }
 
-          if (
-            !activeExecutionRun &&
-            dependencyReadiness &&
-            !dependencyReadiness.isDependencyReady &&
-            !blockedInteractionWake &&
-            !monitorWakeVerified
-          ) {
+          const blockedByDependencies = !activeExecutionRun && dependencyReadiness &&
+            !dependencyReadiness.isDependencyReady && !blockedInteractionWake && !monitorWakeVerified;
+          // Under the task lock, an agent's ordinary comment cannot undo a
+          // Block, take a saved opening or join work queued before the Block.
+          // The route authorizes explicit resume separately.
+          const blockedAgentComment = issue.status === "blocked" && opts.requestedByActorType === "agent" &&
+            wakeCommentId && (reason === "issue_commented" || reason === "issue_reopened_via_comment") &&
+            payload?.resumeIntent !== true && enrichedContextSnapshot.resumeIntent !== true;
+          if (blockedByDependencies || blockedAgentComment) {
             // A new edge can commit after the outbox read. This is the last
             // task lock before both receipts are skipped and no run is queued.
             if (admission?.removal) await settleRemovalReadiness(tx as unknown as Db, admission.removal, issue.id, "pending");
             await recordExecutionWait(tx as unknown as Db, {
               issueId: issue.id,
               coalesce: coalesceExecutionWait,
-              condition: { unresolvedBlockerIssueIds: [...dependencyReadiness.unresolvedBlockerIssueIds].sort() },
+              condition: blockedByDependencies
+                ? { unresolvedBlockerIssueIds: [...dependencyReadiness.unresolvedBlockerIssueIds].sort() }
+                : { reason: "issue_blocked" },
               request: {
                 ...durableReceiptFields,
                 companyId: agent.companyId,
                 agentId,
                 source,
                 triggerDetail,
-                reason: "issue_dependencies_blocked",
+                reason: blockedByDependencies ? "issue_dependencies_blocked" : "issue_blocked",
                 payload: {
                   ...(payload ?? {}),
                   issueId,
-                  unresolvedBlockerIssueIds:
-                    dependencyReadiness.unresolvedBlockerIssueIds,
+                  ...(blockedByDependencies ? { unresolvedBlockerIssueIds: dependencyReadiness.unresolvedBlockerIssueIds } : {}),
                 },
                 status: "skipped",
                 requestedByActorType: opts.requestedByActorType ?? null,
