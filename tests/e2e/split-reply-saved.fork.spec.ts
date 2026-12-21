@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { test, expect } from "@playwright/test";
 import { json, setup } from "./agent-chat.shared";
+import { nativeSha256 } from "../../server/src/services/native-runtime/canonical";
 
 // Fork spec. A saved chat turn whose reply is split into two final answers by a
 // reasoning row must keep both answers readable after save and on a cold open.
@@ -309,6 +311,178 @@ async function seedSplitTurn(
     await sql.end();
   }
   return route;
+}
+
+/**
+ * Finishes a real ordinary-task native run through the server's own finalizer.
+ * Nothing about the presentation decision or held finals is seeded: the run's
+ * completed events, one existing unkeyed agent comment and the steering receipt
+ * are the only inputs, and finalizeNativeRun chooses and records the reuse.
+ */
+async function finishRealReusedOrdinarySplitTurn(
+  request: Parameters<typeof setup>[0],
+  f: Awaited<ReturnType<typeof setup>>,
+  input: {
+    first: string;
+    second: string;
+    savedBody: string;
+    steer: string;
+  },
+) {
+  const chat = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+    title: `Real reused split reply ${Date.now()}`,
+  } }));
+  const route = `/${f.company.issuePrefix}/issues/${chat.identifier}`;
+  const sql = database();
+  const runId = randomUUID();
+  const sessionId = randomUUID();
+  const turnId = randomUUID();
+  const openingId = randomUUID();
+  const steerCommentId = randomUUID();
+  const savedCommentId = randomUUID();
+  const contractId = randomUUID();
+  const resultId = randomUUID();
+  const now = Date.now();
+  const base = now - 40_000;
+  try {
+    const generation = chat.conversationSessionGeneration ?? 1;
+    await sql`update agents set adapter_type = 'paperclip_runner' where id = ${f.agent.id}`;
+    await sql`insert into issue_comments
+      (id, company_id, issue_id, author_user_id, author_type, body, conversation_session_generation, created_at, updated_at)
+      values (${openingId}, ${f.company.id}, ${chat.id}, 'local-board', 'user',
+        ${"Please check the build."}, ${generation}, ${new Date(now - 60_000)}, ${new Date(now - 60_000)})`;
+    const steerSentAt = new Date(now - 36_500);
+    await sql`insert into issue_comments
+      (id, company_id, issue_id, author_user_id, author_type, body, conversation_session_generation, created_at, updated_at)
+      values (${steerCommentId}, ${f.company.id}, ${chat.id}, 'local-board', 'user',
+        ${input.steer}, ${generation}, ${steerSentAt}, ${steerSentAt})`;
+    const resultJson = {
+      issueId: chat.id,
+      conversationSessionGeneration: generation,
+      wakeCommentId: openingId,
+      wakeReason: "issue_commented",
+      queuedSteeringAcknowledgements: {
+        [steerCommentId]: {
+          status: "acknowledged", turnId, afterEventSeq: 4,
+          acknowledgedAt: new Date(base + 4000).toISOString(),
+        },
+      },
+    };
+    await sql`insert into heartbeat_runs
+      (id, company_id, agent_id, scope_kind, issue_id, native_issue_id, invocation_source, status,
+       responsible_user_id, started_at, finished_at, runtime_mode, native_session_id,
+       context_snapshot, result_json, created_at, updated_at)
+      values (${runId}, ${f.company.id}, ${f.agent.id}, 'issue', ${chat.id}, ${chat.id}, 'on_demand', 'succeeded',
+        'local-board', ${new Date(base)}, ${new Date(now - 10_000)}, 'native', ${sessionId},
+        ${sql.json({ issueId: chat.id, conversationSessionGeneration: generation, wakeCommentId: openingId, wakeReason: "issue_commented" })},
+        ${sql.json(resultJson)}, ${new Date(base)}, ${new Date(now - 10_000)})`;
+    const events: Array<{ seq: number; type: string; itemId: string | null; payload: Record<string, unknown> }> = [
+      { seq: 1, type: "turn.started", itemId: null, payload: {} },
+      { seq: 2, type: "item.completed", itemId: `${turnId}:answer-1`, payload: { kind: "agentMessage", channel: "final", text: input.first } },
+      { seq: 3, type: "item.completed", itemId: `${turnId}:reasoning-1`, payload: { kind: "reasoning", channel: "summary", text: "Checking the build result." } },
+      { seq: 4, type: "item.completed", itemId: `${turnId}:steer:${steerCommentId}`, payload: { kind: "steeringacknowledgement" } },
+      { seq: 5, type: "item.completed", itemId: `${turnId}:input:${steerCommentId}`, payload: { kind: "userMessage", text: input.steer } },
+      { seq: 6, type: "item.completed", itemId: `${turnId}:answer-2`, payload: { kind: "agentMessage", channel: "final", text: input.second } },
+    ];
+    for (const event of events) {
+      const item = event.itemId ? {
+        id: event.itemId,
+        type: event.payload.kind,
+        status: "completed",
+        ...(event.payload.channel ? { channel: event.payload.channel } : {}),
+      } : undefined;
+      const prpEvent = {
+        schema: "paperclip.prp.event.v1",
+        schemaVersion: 1,
+        eventType: event.type,
+        sourceKind: "runner",
+        sourceEventId: `${runId}:${event.seq}`,
+        runId,
+        normalizedSessionId: sessionId,
+        turnId,
+        ...(event.itemId ? { itemId: event.itemId } : {}),
+        emittedAt: new Date(base + event.seq * 1000).toISOString(),
+        payload: { ...event.payload, ...(item ? { item } : {}) },
+      };
+      await sql`insert into heartbeat_run_events
+        (company_id, run_id, agent_id, seq, event_type, stream, level, source_event_id,
+         protocol_schema_version, payload, created_at)
+        values (${f.company.id}, ${runId}, ${f.agent.id}, ${event.seq}, ${event.type}, 'system', 'info',
+          ${`${runId}:${event.seq}`}, 1, ${sql.json({ prpEvent })}, ${new Date(base + event.seq * 1000)})`;
+    }
+    const savedAt = new Date(now - 34_500);
+    await sql`insert into issue_comments
+      (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body,
+       conversation_session_generation, created_at, updated_at)
+      values (${savedCommentId}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId},
+        ${input.savedBody}, ${generation}, ${savedAt}, ${savedAt})`;
+    await sql`insert into activity_log
+      (id, company_id, actor_type, actor_id, action, entity_type, entity_id, run_id, details, created_at)
+      values (${randomUUID()}, ${f.company.id}, 'user', 'local-board', 'issue.queued_comment_steered', 'issue',
+        ${chat.id}, ${runId}, ${sql.json({ commentId: steerCommentId, targetRunId: runId })}, ${steerSentAt})`;
+    const result = {
+      schema: "paperclip.run_result.v1",
+      reportedWorkDisposition: "done",
+      summary: input.second,
+      completionClaim: { contractRevision: "test", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+      evidence: [], verification: [], attentionRequests: [], artifacts: [],
+    };
+    const terminal = {
+      schema: "paperclip.prp.terminal.v1",
+      runTerminalState: "succeeded",
+      turnTerminalState: "completed",
+      reportedWorkDisposition: "done",
+    };
+    await sql`insert into completion_contracts
+      (id, company_id, issue_id, revision, schema_version, policy_version, risk,
+       completion_authority, incomplete_criteria_policy, contract_json, canonical_sha256,
+       created_by_actor_type, created_by_actor_id)
+      values (${contractId}, ${f.company.id}, ${chat.id}, 1,
+        'paperclip.completion-contract.v1', 'test', 'standard',
+        'server_arbiter', 'preserve_non_terminal', ${sql.json({ revision: "test", criteria: [] })},
+        ${randomUUID()}, 'system', 'test')`;
+    await sql`update heartbeat_runs set completion_contract_id = ${contractId} where id = ${runId}`;
+    const canonical = await nativeSha256({ result, terminal, turnId });
+    const fingerprint = await nativeSha256({ runId, completionContractSha256: null, canonicalSha256: `sha256:${canonical}` });
+    await sql`insert into native_run_results
+      (id, company_id, issue_id, run_id, completion_contract_id, turn_id, server_fingerprint,
+       canonical_sha256, schema_status, result_json, created_at)
+      values (${resultId}, ${f.company.id}, ${chat.id}, ${runId}, ${contractId}, ${turnId},
+        ${`sha256:${fingerprint}`}, ${`sha256:${canonical}`}, 'accepted',
+        ${sql.json({ result, terminal })}, ${new Date(now - 5_000)})`;
+    await sql`insert into native_run_finalizations (company_id, issue_id, run_id, phase, result_id)
+      values (${f.company.id}, ${chat.id}, ${runId}, 'observed', ${resultId})`;
+    await sql`update issues set status = 'in_progress', assignee_agent_id = ${f.agent.id},
+      execution_run_id = ${runId}, checkout_run_id = ${runId}, updated_at = ${new Date(now - 10_000)}
+      where id = ${chat.id}`;
+  } finally {
+    await sql.end();
+  }
+  // Run the real server finalizer against the same throwaway database.
+  const finalizeScript = `
+    import { readFileSync } from "node:fs";
+    async function main() {
+      const { createDb } = await import("./packages/db/src/client.js");
+      const { finalizeNativeRun, recoverCommittedNativeChatResponse } = await import("./server/src/services/native-runtime/native-run-finalizer.js");
+      const config = JSON.parse(readFileSync(process.env.PAPERCLIP_E2E_SERVER_CONFIG, "utf8"));
+      const db = createDb(config.database.connectionString);
+      await finalizeNativeRun({ db, runId: process.env.E2E_FINALIZE_RUN_ID, workspaceFinalizeStatus: "succeeded" });
+      await recoverCommittedNativeChatResponse(db, {
+        companyId: process.env.E2E_COMPANY_ID,
+        issueId: process.env.E2E_ISSUE_ID,
+        runId: process.env.E2E_FINALIZE_RUN_ID,
+      });
+      process.exit(0);
+    }
+    main().catch((error) => { console.error(error); process.exit(1); });
+  `;
+  execFileSync(process.execPath, [path.resolve("cli/node_modules/tsx/dist/cli.mjs"), "-e", finalizeScript], {
+    cwd: process.cwd(),
+    env: { ...process.env, E2E_FINALIZE_RUN_ID: runId, E2E_COMPANY_ID: f.company.id, E2E_ISSUE_ID: chat.id },
+    timeout: 60_000,
+    stdio: "pipe",
+  });
+  return { route, runId, savedCommentId, steerCommentId };
 }
 
 test("a saved reply split by a reasoning row keeps both answer parts visible on a cold open", async ({ page, request }) => {
@@ -1041,6 +1215,53 @@ test("a failed carrier read with no carriers closes an unkeyed deleted reply on 
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await settleSeededRun(runId);
+    await f.restore();
+  }
+});
+
+test("a real reused steered reply records only a distinct line in its own slot, so deleting it keeps the earlier answer", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "Passed";
+  const second = "Tests\nPassed";
+  const steer = "Please add the test result.";
+  let savedCommentId = "";
+  try {
+    const seeded = await finishRealReusedOrdinarySplitTurn(request, f, {
+      first, second, savedBody: second, steer,
+    });
+    savedCommentId = seeded.savedCommentId;
+    await page.goto(seeded.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the build result.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the build result.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    const bubbles = scroller.getByTestId("task-chat-agent-bubble");
+    await expect(scroller.getByText(first, { exact: true }),
+      "the earlier answer shows once in its own slot").toHaveCount(1, { timeout: 10_000 });
+    await expect(bubbles.filter({ hasText: second }),
+      "the steered reply shows once in its own slot").toHaveCount(1, { timeout: 10_000 });
+    const text = await scroller.innerText();
+    expect(text.indexOf(first), "the earlier answer is drawn before the steered reply").toBeLessThan(text.indexOf(second));
+    const sql = database();
+    try {
+      await sql`update issue_comments set deleted_at = now(), deleted_by_type = 'user',
+        deleted_by_user_id = 'local-board' where id = ${savedCommentId}`;
+    } finally {
+      await sql.end();
+    }
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the build result.", { exact: false }),
+      "the run's transcript has hydrated after deleting the reply").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: true }),
+      "the earlier answer still shows after the later answer is deleted").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted later answer stays hidden").toHaveCount(0, { timeout: 10_000 });
+  } finally {
     await f.restore();
   }
 });
