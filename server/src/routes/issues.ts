@@ -2251,6 +2251,45 @@ function actorMatchesExecutionParticipant(
     : participant.userId === actor.actorId;
 }
 
+// The writes to an agent's own work that the per-run cap leaves uncounted. These
+// are allowlists on purpose: a write not named here counts, so a new field or
+// flag that can reach someone else is counted until someone decides it is free.
+const UNCOUNTED_OWN_WORK_PATCH_FIELDS: ReadonlySet<string> = new Set([
+  "title", "description", "priority",
+  "comment", "summary", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds",
+]);
+const UNCOUNTED_OWN_WORK_COMMENT_FIELDS: ReadonlySet<string> = new Set([
+  "body", "clientRequestId", "attachmentIds", "kvLabels", "schemaBlocks", "authorType", "presentation", "metadata",
+  "literalBody", "bodyFormat",
+]);
+
+function sendsOnlyFields(body: Record<string, unknown>, allowed: ReadonlySet<string>) {
+  return Object.keys(body).every((key) => body[key] === undefined || allowed.has(key));
+}
+
+/**
+ * Whether a PATCH is a plain edit or note that cannot move the task. While a
+ * review is under way the policy transition may reassign the task on any PATCH
+ * (it repairs a drifted stage), so no PATCH is plain then.
+ */
+function isPlainOwnWorkPatch(body: Record<string, unknown>, issue: { executionState?: unknown }) {
+  const state = parseIssueExecutionState(issue.executionState);
+  return !state?.currentStageId && !state?.returnAssignee && sendsOnlyFields(body, UNCOUNTED_OWN_WORK_PATCH_FIELDS);
+}
+
+/** Whether this comment is the active participant's approval, which the comment route applies as a stage decision. */
+function commentApprovesReviewStage(
+  issue: { status: string; executionState?: unknown },
+  actor: { actorType: "user" | "agent"; actorId: string },
+  body: string,
+) {
+  const state = parseIssueExecutionState(issue.executionState);
+  return issue.status === "in_review" &&
+    state?.status === "pending" &&
+    actorMatchesExecutionParticipant(actor, state.currentParticipant ?? null) &&
+    isApprovalReviewComment(body);
+}
+
 // Negation/rejection markers that invalidate an otherwise approval-looking heading.
 // Match common phrasings ("NOT APPROVED", "Do not approve", "Not approving", "Changes requested",
 // "Rejected", "Denied", "Blocked") so a reviewer comment intending to reject cannot auto-complete
@@ -4352,6 +4391,7 @@ export function issueRoutes(
     res: Response,
     issue: { id: string; identifier?: string | null; companyId: string },
     kind: CrossIssueInfluenceKind,
+    options: { withComment?: boolean; exemptOwnWork?: boolean } = {},
   ) {
     if (req.actor.type !== "agent") return true;
     if (!req.actor.agentId || !req.actor.runId)
@@ -4367,6 +4407,7 @@ export function issueRoutes(
       targetIssueId: issue.id,
       targetIssueIdentifier: issue.identifier ?? null,
       kind,
+      ...options,
     });
     if (!decision || decision.allowed) return true;
 
@@ -17179,23 +17220,21 @@ export function issueRoutes(
           reviewRequest !== undefined ||
           hiddenAtRaw !== undefined);
 
+      // One PATCH is one act: an update that also carries a comment spends one
+      // slot, recorded on the update. On the agent's own work a plain edit or
+      // note is free; any other PATCH can reach someone else and counts.
+      const crossIssueKind = isAgentWorkUpdate ? "update" : commentBody ? "comment" : null;
       if (
-        isAgentWorkUpdate &&
+        crossIssueKind &&
         !(await assertCrossIssueInfluenceWithinRunCap(
           req,
           res,
           existing,
-          "update",
-        ))
-      )
-        return;
-      if (
-        commentBody &&
-        !(await assertCrossIssueInfluenceWithinRunCap(
-          req,
-          res,
-          existing,
-          "comment",
+          crossIssueKind,
+          {
+            withComment: crossIssueKind === "update" && Boolean(commentBody),
+            exemptOwnWork: isPlainOwnWorkPatch(req.body, existing),
+          },
         ))
       )
         return;
@@ -22961,6 +23000,13 @@ export function issueRoutes(
           res,
           issue,
           "comment",
+          {
+            // A plain note on the agent's own work is free. An approval moves
+            // the task to the next participant, so it counts, before it commits.
+            exemptOwnWork:
+              sendsOnlyFields(req.body, UNCOUNTED_OWN_WORK_COMMENT_FIELDS) &&
+              !commentApprovesReviewStage(issue, actor, req.body.body),
+          },
         ))
       )
         return;
@@ -23145,14 +23191,11 @@ export function issueRoutes(
       const currentExecutionPolicy = normalizeIssueExecutionPolicy(
         currentIssue.executionPolicy ?? null,
       );
-      const shouldAutoApproveReviewComment =
-        currentIssue.status === "in_review" &&
-        currentExecutionState?.status === "pending" &&
-        actorMatchesExecutionParticipant(
-          actor,
-          currentExecutionState.currentParticipant ?? null,
-        ) &&
-        isApprovalReviewComment(req.body.body);
+      const shouldAutoApproveReviewComment = commentApprovesReviewStage(
+        currentIssue,
+        actor,
+        req.body.body,
+      );
 
       // Persist the comment and the auto-approval state transition atomically when both apply.
       // Without a single transaction, a 422 (or any error) thrown by the status update after the
