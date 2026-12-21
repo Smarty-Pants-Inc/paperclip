@@ -431,12 +431,10 @@ pub fn rate_limit_notice_with_window_observed_at(
             windows.remove(&last_key);
             marker_serialized = marker.to_string();
         }
-        if marker["windows"]
-            .as_object()
-            .is_some_and(|windows| !windows.is_empty())
-        {
-            details.push(json!({"name": "rateLimitsObservedAt", "value": marker_serialized}));
-        }
+        // Keep the marker even when the known observed set is empty: absence
+        // means a legacy unmarked producer, while an empty window map tells the
+        // control plane that every carried window is cached, not newly observed.
+        details.push(json!({"name": "rateLimitsObservedAt", "value": marker_serialized}));
     }
     let mut payload = Map::new();
     payload.insert("schema".into(), json!("paperclip.provider.notice.v1"));
