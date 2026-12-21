@@ -259,6 +259,24 @@ const support = await getEmbeddedPostgresTestSupport();
       });
     });
 
+    it("records the matching checkpoint identity when retiring a superseded retry", async () => {
+      const { runId } = await seedSupersededFailedRemoteRun();
+
+      await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [runId] });
+
+      const [coordinator] = await db
+        .select()
+        .from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, runId));
+      expect(coordinator.phase).toBe("terminal_failure");
+      expect(coordinator.recoveryHistory.at(-1)).toMatchObject({
+        disposition: "blocked",
+        reason: "native_retry_source_superseded",
+        hasCheckpoint: true,
+        checkpointIdentityMatches: true,
+      });
+    });
+
     it("reports the superseded run's terminal failure once, after the retirement commits", async () => {
       // A real telemetry client sends its batches to a local collector; nothing is stubbed.
       const received: string[] = [];
