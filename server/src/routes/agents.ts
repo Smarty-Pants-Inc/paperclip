@@ -5184,6 +5184,10 @@ export function agentRoutes(
         await assertCloudTrialInferenceEligible(db, companyId);
       }
       const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true) : undefined;
+      // A hire meets the same gateway catalog check as a later model edit: a model its connection does not serve is
+      // refused here, not left to verification, which holds the hire's first task silently.
+      await validatePiGatewayModelSelection(db, { id: hiredAgentId, companyId, adapterType: normalizedHireInput.adapterType,
+        adapterConfig: normalizedHireInput.adapterConfig, runtimeConfig: normalizedHireInput.runtimeConfig }, responsibleUserForAiRequest(req));
       // Both native caller-runtime and explicit hires converge here, after the
       // untrusted env guards. An agent actor's hire first inherits its privacy
       // settings in the same transaction.
@@ -5507,6 +5511,8 @@ export function agentRoutes(
 
     const managedBinding = normalizedRuntimeConfig.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedRuntimeConfig.aiConnection) : undefined;
     const managedConnection = managedBinding && !setupId ? await validateManagedAgentBinding(req, companyId, agentId, createInput.adapterType, normalizedAdapterConfig, managedBinding, createInput.defaultEnvironmentId, "none", true) : undefined;
+    if (!setupId) await validatePiGatewayModelSelection(db, { id: agentId, companyId, adapterType: createInput.adapterType,
+      adapterConfig: normalizedAdapterConfig, runtimeConfig: normalizedRuntimeConfig }, responsibleUserForAiRequest(req));
     // The instructions this agent is written with, composed (and size-checked) before its row exists. A setup-only
     // create writes no instructions.
     const newAgentBundle = setupId ? undefined : await composeNewAgentInstructionsBundle(company, {
