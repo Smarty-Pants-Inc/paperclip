@@ -41,9 +41,10 @@ import { getHeartbeatRunReadDecisions, redactHeartbeatRunListRow } from "../serv
 import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryRefusal } from "../services/task-interruption-presentation.js";
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
-import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, hasPiTaskModelChoice, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, validatePiGatewayModelSelection, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
-import { validatePiTaskSelection } from "../services/pi-selection-eligibility.js";
+import { assertAgentPiTaskLevel, assertAgentTaskModelPolicy, hasPiTaskModelChoice, isNativePiAgent, normalizePiIssueModelSelection, piTaskLevelFields, piTaskLevelUnchosen, warmPiGatewayModelCatalog } from "../adapters/pi-model-selection.js";
+import { evaluatePiSelection, validatePiTaskSelection } from "../services/pi-selection-eligibility.js";
 import { piSelectionEnvironment } from "../services/pi-selection-environment.js";
+import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
 import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
@@ -11771,6 +11772,7 @@ export function issueRoutes(
     const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
     if (agentRetry && issue.companyId !== agentRetry.companyId) throw notFound("Issue not found");
+    if (req.body.modelCorrection) assertPersonMayPick(issue, agentRetry ? null : authenticatedPicker(req));
     const decision = await decideIssueAccess(req, issue, "issue:mutate");
     if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
     if (agentRetry) {
@@ -11793,9 +11795,16 @@ export function issueRoutes(
       ...req.body, actorId: getActorInfo(req).actorId, actorSource: req.actor.source,
       prepareChatRetry: opts.chatRunRetries?.prepareFailedChatRunRetry,
       // A model Retry offers the same choices as Send: the pinned catalog's models and their own levels.
-      validateModelCorrection: (tx, agent, overrides) => validatePiGatewayModelSelection(tx, agent,
-        req.actor.userId ?? issue.responsibleUserId ?? null, overrides,
-        { id: issue.id, environmentId: () => managedPiSelectionEnvironment(issue, agent, undefined, tx), send: true }) });
+      validateModelCorrection: async (tx, agent, overrides) => {
+        const choice = parseObject(overrides);
+        const config = projectPaperclipRunnerTaskConfig("pi_rpc", agent.adapterConfig, parseObject(choice.adapterConfig));
+        const result = await evaluatePiSelection(tx, {
+          companyId: issue.companyId, agent, issueId: issue.id, responsibleUserId: req.actor.userId ?? null,
+          environmentId: await managedPiSelectionEnvironment(issue, agent, undefined, tx),
+          aiConnection: choice.aiConnection, model: config.model, level: piRpcThinking(config),
+        });
+        if (!result.ok) throw unprocessable(result.message, { code: result.code });
+      } });
     const actor = getActorInfo(req);
     const scheduledRetryRunId = "scheduledRetryRunId" in receipt ? receipt.scheduledRetryRunId : undefined;
     const scheduledRetry = scheduledRetryRunId
@@ -16893,9 +16902,9 @@ export function issueRoutes(
             try { previous = normalizePiIssueModelSelection(modelAgent, previous); } catch { /* compare the invalid old value */ }
             const selection = (overrides: unknown) => {
               const config = projectPaperclipRunnerTaskConfig("pi_rpc", modelAgent.adapterConfig, parseObject(parseObject(overrides).adapterConfig));
-              return JSON.stringify([config.model ?? null, piRpcThinking(config)]);
+              return [config.model ?? null, piRpcThinking(config), parseObject(overrides).aiConnection ?? null];
             };
-            endPiHeldTurn = selection(previous) !== selection(updateFields.assigneeAdapterOverrides);
+            endPiHeldTurn = !isDeepStrictEqual(selection(previous), selection(updateFields.assigneeAdapterOverrides));
           }
         }
       }
@@ -18255,9 +18264,16 @@ export function issueRoutes(
               return null;
             const updated = await updateIssue(tx);
             if (!updated) return null;
-            if (endPiHeldTurn) await requestHeldNativeConfigurationEnd(tx as unknown as Db, {
-              companyId: updated.companyId, agentId: modelAssigneeId!, issueId: id,
-            });
+            if (endPiHeldTurn) {
+              const target = { companyId: updated.companyId, agentId: modelAssigneeId!, issueId: id };
+              await requestHeldNativeConfigurationEnd(tx as unknown as Db, target);
+              if (!updated.conversationAgentId && actor.actorType === "user") {
+                await releaseProviderLimitWaits(tx as unknown as Db, {
+                  ...target, reason: "ai_connection_changed", actor: { actorType: "user", actorId: actor.actorId },
+                  publications: postCommitActivityPublications,
+                });
+              }
+            }
             if (commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate) {
               // Adapter settings, reassignment, comment and upload binding commit together.
               // A failed comment or invalid receipt rolls back the issue update.

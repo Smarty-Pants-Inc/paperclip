@@ -751,10 +751,18 @@ export const retryWorkspaceExportSchema = z.object({
 }).strict();
 
 export const taskRetryModelCorrectionSchema = z.object({
+  aiConnection: issueAssigneeAiConnectionSchema.nullish(),
   model: z.string().min(1).max(200).regex(/^[^/\s]+(?:\/\S+)?$/),
   effort: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).nullable(),
 }).strict();
 export type TaskRetryModelCorrection = z.infer<typeof taskRetryModelCorrectionSchema>;
+
+/** A different route to the same model is a different click, not an idempotent replay. */
+export function sameRetryConnection(a: TaskRetryModelCorrection["aiConnection"], b: TaskRetryModelCorrection["aiConnection"]) {
+  if (a == null || b == null) return a === b;
+  return a.connectionId === b.connectionId && a.grantId === b.grantId &&
+    a.provider === b.provider && a.method === b.method && a.mode === b.mode;
+}
 
 export const taskRetrySchema = z.object({
   idempotencyKey: z.string().guid(),

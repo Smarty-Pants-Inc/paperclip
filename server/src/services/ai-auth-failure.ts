@@ -4,6 +4,7 @@ import { AI_PROVIDERS, AI_CONNECTION_CAPABILITIES, isAiConnectionCompatible, rea
 type AuthenticationFailure = {
   errorCode?: string | null;
   resultJson?: unknown;
+  contextSnapshot?: unknown;
 };
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -58,6 +59,15 @@ function accessFailure(run: AuthenticationFailure) {
 export function authenticationProvider(run: AuthenticationFailure): AiProvider | undefined {
   const failure = accessFailure(run);
   if (failure?.category !== "authentication") return undefined;
+  // Pi identifies the harness, not the account that rejected the request.
+  if (failure.provider === "pi_rpc") {
+    const snapshot = record(run.contextSnapshot);
+    const choice = record(snapshot?.aiSelection);
+    const used = record(snapshot?.aiConnection);
+    if (choice?.source !== "person_pick" || !choice.grantId || choice.grantId !== used?.grantId ||
+        choice.connectionId !== used?.connectionId || choice.provider !== used?.provider) return undefined;
+    return AI_PROVIDERS.find(provider => provider === choice.provider);
+  }
   return AI_PROVIDERS.find(provider => provider === failure.provider) ?? AUTHENTICATION_PROVIDERS.get(failure.provider);
 }
 

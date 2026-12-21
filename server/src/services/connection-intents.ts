@@ -157,6 +157,19 @@ function sourceSlugForApplication(application: ToolApplication | undefined) {
   return text(application?.metadata?.sourceTemplateKey) ?? text(application?.metadata?.galleryKey);
 }
 
+/** A task account is already chosen. A damaged record is not permission to repair the agent instead. */
+function pickedRunAccount(snapshot: Record<string, unknown> | null | undefined) {
+  const choice = record(snapshot?.aiSelection);
+  if (choice?.source !== "person_pick") return null;
+  const binding = aiConnectionBindingSchema.safeParse({
+    mode: "shared", connectionId: choice.connectionId, grantId: choice.grantId, provider: choice.provider, method: choice.method,
+  }).data;
+  if (!binding || binding.mode !== "shared" || typeof choice.model !== "string") {
+    throw conflict("This run's AI account cannot be verified. Choose a model and start a new run.");
+  }
+  return { binding, model: choice.model };
+}
+
 function aiBindingMatchesService(provider: string, serviceSlug: string) {
   return provider === serviceSlug || aiConnectionCatalogSlug(provider) === serviceSlug;
 }
@@ -387,12 +400,20 @@ function createConnectionIntentService(db: Db) {
       const managed = await queuedSetupManagedAgent(agent, client);
       return managed && aiBindingMatchesService(managed.binding.provider, serviceSlug) ? managed : null;
     }
+    const [source] = options.sourceRunId ? await client.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, options.sourceRunId),
+    )) : [];
+    const picked = pickedRunAccount(source?.contextSnapshot);
+    if (picked) {
+      if (!aiBindingMatchesService(picked.binding.provider, serviceSlug) ||
+          agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "pi_rpc") return null;
+      const adapterConfig: Record<string, unknown> = { ...agent.adapterConfig, model: picked.model };
+      return { agent, binding: picked.binding, adapterConfig, requiresAdoption: false, taskAccount: true };
+    }
     const router = aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
     if (router) {
       // Repair the durable task allocation, without adopting a personal default
       // or replacing the agent's pool. A changed pool invalidates the old card.
-      if (!options.sourceRunId) return null;
-      const [source] = await client.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, options.sourceRunId)));
       const taskKey = text(source?.contextSnapshot?.aiRouterTaskKey);
       const evidence = record(source?.contextSnapshot?.aiRouterSelection);
       if (!source || !isAiAuthenticationRepairable(source) || source.status !== "failed" || evidence?.poolId !== router.connectionId || !taskKey) return null;
@@ -1442,7 +1463,8 @@ function createConnectionIntentService(db: Db) {
           )),
           db.select().from(agents).where(and(eq(agents.id, payload.requestingAgentId), eq(agents.companyId, loaded.issue.companyId))),
         ]);
-        if (source?.status === "failed" && isAiAuthenticationRepairable(source) && !source.contextSnapshot?.aiConnection && agent && !agent.runtimeConfig.aiConnection) {
+        if (source?.status === "failed" && isAiAuthenticationRepairable(source) && !source.contextSnapshot?.aiConnection &&
+            !pickedRunAccount(source.contextSnapshot) && agent && !agent.runtimeConfig.aiConnection) {
           resolved = await managedAgent(loaded.issue.companyId, agent.id, app.slug, {
             fallback: aiBindingForAuthRecovery(agent.adapterType, agent.adapterConfig, source),
           });
@@ -1559,6 +1581,7 @@ function createConnectionIntentService(db: Db) {
       canGrantAccess: payload.accessRequest ? options.canManageOrganizationGrant === true : undefined,
       aiConnection: managed?.binding,
       aiConnectionRequiresAdoption: managed?.requiresAdoption || undefined,
+      aiConnectionFromTask: managed && "taskAccount" in managed ? true : undefined,
       aiRepair: selectedAiAccount ? {
         connection: selectedAiAccount,
         canReconnect: selectedAiGrant?.createdByUserId === loaded.interaction.addresseeUserId
@@ -1885,10 +1908,12 @@ function createConnectionIntentService(db: Db) {
     usableConnectionForAgent,
     // Historical AI requests cannot constrain an explicitly selected new provider.
     // A missing/invalid binding or a router still needs its normal readiness check.
-    async aiRequestHasSupersededProvider(companyId: string, agentId: string, serviceSlug: string) {
-      const [agent] = await db.select({ runtimeConfig: agents.runtimeConfig }).from(agents)
+    async aiRequestHasSupersededProvider(companyId: string, agentId: string, serviceSlug: string, issueId?: string) {
+      const [agent] = await db.select({ runtimeConfig: agents.runtimeConfig, overrides: issues.assigneeAdapterOverrides })
+        .from(agents).leftJoin(issues, issueId ? and(eq(issues.companyId, companyId), eq(issues.id, issueId),
+          eq(issues.assigneeAgentId, agents.id)) : sql`false`)
         .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
-      const saved = aiConnectionBindingSchema.safeParse(agent?.runtimeConfig.aiConnection).data;
+      const saved = aiConnectionBindingSchema.safeParse(record(agent?.overrides)?.aiConnection ?? agent?.runtimeConfig.aiConnection).data;
       return !!saved && !aiBindingMatchesService(saved.provider, serviceSlug);
     },
     search,
@@ -1903,8 +1928,9 @@ function createConnectionIntentService(db: Db) {
       if (latestRunId !== run.id) return null;
       const [agent] = await db.select().from(agents).where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
       if (!agent) return null;
-      const saved = aiConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
-      const router = aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
+      const picked = pickedRunAccount(run.contextSnapshot);
+      const saved = picked?.binding ?? aiConnectionBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
+      const router = !picked && aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig.aiConnection).data;
       if (!saved && !router && isAgentUsingCloudTrialInference(agent.runtimeConfig)) return null;
       const selected = router ? record(run.contextSnapshot?.aiRouterSelection) : null;
       const managed = router && selected ? await managedAgent(run.companyId, run.agentId, String(record(selected.binding)?.provider), { sourceRunId: run.id }) : null;
@@ -1915,6 +1941,8 @@ function createConnectionIntentService(db: Db) {
       // a driver's provider name can identify the upstream protocol instead.
       if (!attribution && !isAiAuthenticationRepairable(run, binding.provider)) return null;
       if (attribution && attribution.provider !== binding.provider) return null;
+      if (picked && attribution && (attribution.connectionId !== picked.binding.connectionId ||
+          attribution.grantId !== picked.binding.grantId)) return null;
       // Configuration gaps can offer repair without invalidating a shared credential.
       if ((isAiAuthenticationFailure(run.errorCode) || authenticationProvider(run))
         && (saved || managed) && attribution && typeof attribution.identity === "string" && typeof attribution.connectionId === "string" && typeof attribution.grantId === "string") {

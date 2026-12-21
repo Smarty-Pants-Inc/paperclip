@@ -1,7 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { agentWakeupRequests, type agents, type Db, type heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
-import { readProviderFailure, taskRetryModelCorrectionSchema, type TaskRetryModelCorrection } from "@paperclipai/shared";
+import { issueAssigneePersonPickSchema, readProviderFailure, taskRetryModelCorrectionSchema, type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { normalizePiIssueModelSelection } from "../../adapters/pi-model-selection.js";
 import { parseObject } from "../../adapters/utils.js";
 import { recordedUserStop } from "../run-cancellation.js";
@@ -10,6 +10,7 @@ import { PI_TASK_LEVEL_KEYS } from "./provider-profile.js";
 export const piChatModelRetrySelectionSchema = taskRetryModelCorrectionSchema.extend({
   resolvedModel: taskRetryModelCorrectionSchema.shape.model.regex(/\//),
   sessionGeneration: z.number().int().nonnegative(),
+  personPick: issueAssigneePersonPickSchema.optional(),
 });
 
 export type PiChatModelRetrySelection = z.infer<typeof piChatModelRetrySelectionSchema>;
@@ -54,18 +55,22 @@ export async function readPiChatTerminalAttempt(db: Pick<Db, "select">, run: Pic
   return terminal ?? null;
 }
 
-/** Merge only the picker's two Pi settings, preserving the task's other overrides. */
-export function applyPiChatModelCorrection(overrides: unknown, model: string, effort: TaskRetryModelCorrection["effort"]) {
-  const previous = parseObject(overrides);
+/** Only a canonical Retry receipt can supply the recorded click. */
+export function applyPiChatModelCorrection(overrides: unknown, choice: TaskRetryModelCorrection | PiChatModelRetrySelection) {
+  const { effort, aiConnection } = choice;
+  const previous = { ...parseObject(overrides) };
+  delete previous.aiConnection;
+  delete previous.personPick;
   const config = { ...parseObject(previous.adapterConfig) };
   for (const key of PI_TASK_LEVEL_KEYS) delete config[key];
-  config.model = model;
+  if (aiConnection === null && effort === null) delete config.model;
+  else config.model = "resolvedModel" in choice ? choice.resolvedModel : choice.model;
   if (effort !== null) config.piRpcThinkingLevel = effort;
-  return { ...previous, adapterConfig: config };
+  return { ...previous, adapterConfig: config, ...(aiConnection ? { aiConnection } : {}) };
 }
 
 export function resolvePiChatModelCorrection(agent: Agent, overrides: unknown, choice: TaskRetryModelCorrection) {
-  const proposed = applyPiChatModelCorrection(overrides, choice.model, choice.effort);
+  const proposed = applyPiChatModelCorrection(overrides, { ...choice, aiConnection: undefined });
   const normalized = normalizePiIssueModelSelection(agent, proposed);
   return String(normalized.adapterConfig.model);
 }

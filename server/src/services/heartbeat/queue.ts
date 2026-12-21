@@ -61,6 +61,7 @@ import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js"
 import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTaskRetryIntent, readTaskRetryBoardMessageOrigin, requestPersonCommentRetry,
   retireSupersededTaskRetry, taskRetryMutationAllowed } from "../task-retry.js";
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
+import { personPickUser } from "../person-pick.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
@@ -4367,11 +4368,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const contextSnapshot: Record<string, unknown> = {
       ...(opts.contextSnapshot ?? {}),
     };
+    delete contextSnapshot.aiSelection;
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
+      delete payload.aiSelection;
       delete payload.queuedCommentInterrupt;
       delete payload.manualUserWake;
       delete payload.taskRetry;
@@ -5320,6 +5323,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 // Carry provenance, not a second delivery or an exact-run retry.
                 if (origin) enrichedContextSnapshot.originIdentityContextId = origin.identityContextId;
               }
+              if (retry.modelCorrection && (retry.actorSource === "board_key" ||
+                  (retry.modelCorrection.personPick && retry.modelCorrection.personPick.userId !== retry.actorId))) {
+                return declineRetry("retry_authority_denied", "Only the chat owner can choose a model for Retry.");
+              }
               modelCorrection = retry.modelCorrection;
               if (retry.initiatedBy === "restart_recovery") restartCommentIds = retry.wakeCommentIds ?? [];
               if (retry.boardMessageOrigin) {
@@ -5605,7 +5612,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
           const [modelRetryChat] = modelCorrection ? await tx.select({ generation: issues.conversationSessionGeneration,
             overrides: issues.assigneeAdapterOverrides }).from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))) : [];
-          if (modelCorrection && (modelRetryChat?.generation !== modelCorrection.sessionGeneration ||
+          if (modelCorrection && (!taskRetryActorId || modelRetryChat?.generation !== modelCorrection.sessionGeneration ||
+              (modelCorrection.personPick?.act === "reset" && agent.adapterConfig.model !== modelCorrection.resolvedModel) ||
               issue.conversationAgentId !== agentId || agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc")) {
             await writeDeferredExecutionWait(tx as unknown as Db, { companyId: issue.companyId, requestId: opts.taskRetryRequestId! },
               { reason: "retry_source_changed", message: "The chat or its provider changed before Retry could start." },
@@ -7391,9 +7399,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (modelCorrection) {
             // Like Send, the admitted turn saves the choice to this chat, not to the agent.
             // The click also remains on the run's own receipt so a later edit can't change this turn.
-            const chatOverrides = applyPiChatModelCorrection(modelRetryChat?.overrides, modelCorrection.resolvedModel, modelCorrection.effort);
+            const chatOverrides = applyPiChatModelCorrection(modelRetryChat?.overrides, modelCorrection);
             const updated = await issuesSvc.updateForCompany(issue.id, issue.companyId,
-              { assigneeAdapterOverrides: chatOverrides }, tx, issueActivityPublications, issuePostCommitActions);
+              { assigneeAdapterOverrides: chatOverrides, [personPickUser]: taskRetryActorId! },
+              tx, issueActivityPublications, issuePostCommitActions);
             if (!updated) throw conflict("The chat changed before Retry could start.");
           }
           if (personRetryQuestionSource && (owedBySource !== null || !personRetryQuestionSource.unstopped)) await (await import("../native-runtime/native-status-retry-supersession.js"))

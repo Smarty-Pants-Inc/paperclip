@@ -272,6 +272,9 @@ export function ConnectionIntentInteractionBody({
       }
       const binding = setupQuery.data?.aiConnection;
       const previous = setupQuery.data?.aiRepair?.connection;
+      if (setupQuery.data?.aiConnectionFromTask && (!previous || result.connectionId !== previous.id || result.grantId !== previous.grantId)) {
+        throw new Error("Reconnect the account this task used, or choose a different model on the task.");
+      }
       if (binding && previous && result.connectionId !== previous.id) {
         if (binding.mode === "responsible_user") {
           await aiConnectionsApi.setDefault(interaction.companyId, result.grantId);
@@ -534,7 +537,9 @@ export function ConnectionIntentInteractionBody({
         {" "}You can continue here once it is restored.
       </p>
     : aiConnection && aiConnection.mode !== "responsible_user"
-      ? <p role="status" className="text-sm text-muted-foreground">The selected account is no longer available to you. Ask its owner to restore access, or choose an available AI connection in the agent’s settings.</p>
+      ? <p role="status" className="text-sm text-muted-foreground">{setupQuery.data?.aiConnectionFromTask
+          ? "The selected account is no longer available. Ask its owner to restore access or choose another model on this task."
+          : "The selected account is no longer available to you. Ask its owner to restore access, or choose an available AI connection in the agent’s settings."}</p>
       : aiConnection ? <AiConnectionCredentialStep
           companyId={interaction.companyId}
           provider={aiConnection.provider}
@@ -548,8 +553,11 @@ export function ConnectionIntentInteractionBody({
           onCancel={() => { closeSetup(); returnFocusToCard(); }}
         /> : setupContent;
 
-  const headline = readyForAdoption ? `Use your ${aiProviderName} account` : needsOwnAiConnection ? `Connect your ${aiProviderName} account` : isAi ? `${aiProviderName} authentication required` : `${interaction.payload.requestingAgentName} needs ${interaction.payload.serviceName}`;
-  const description = readyForAdoption
+  const taskAccount = setupQuery.data?.aiConnectionFromTask;
+  const headline = taskAccount && repair ? `Reconnect ${repair.connection.name}` : readyForAdoption ? `Use your ${aiProviderName} account` : needsOwnAiConnection ? `Connect your ${aiProviderName} account` : isAi ? `${aiProviderName} authentication required` : `${interaction.payload.requestingAgentName} needs ${interaction.payload.serviceName}`;
+  const description = taskAccount
+    ? "This task needs the account selected for its model. Reconnecting it does not change the agent’s default."
+    : readyForAdoption
     ? `Your account is connected. Use it for ${interaction.payload.requestingAgentName} to resume this task.`
     : needsOwnAiConnection
     ? `${interaction.payload.requestingAgentName} needs your own AI connection. Connect here and the task will resume automatically.`

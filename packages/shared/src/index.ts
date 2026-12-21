@@ -2270,6 +2270,7 @@ export {
   recoverWorkspaceSchema,
   taskRetrySchema,
   taskRetryModelCorrectionSchema,
+  sameRetryConnection,
   type TaskRetryModelCorrection,
   reconstructWorkspaceSchema,
   resumeWorkspaceFinalizationSchema,

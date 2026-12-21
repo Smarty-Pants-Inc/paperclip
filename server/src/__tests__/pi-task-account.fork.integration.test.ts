@@ -1,0 +1,275 @@
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { agents, authUsers, companies, companyMemberships, environments, heartbeatRuns, instanceSettings, instanceUserRoles, issueComments, issues } from "@paperclipai/db";
+import { afterAll, beforeAll, expect, it } from "vitest";
+import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
+
+const defaultModel = "paperclip/claude-sample";
+const pickedModel = "paperclip/gpt-sample";
+const gateway = createServer((req, res) => {
+  if (req.url?.endsWith("/models")) {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [defaultModel, pickedModel].map(model => ({ id: model.split("/")[1] })) }));
+    return;
+  }
+  res.writeHead(401, { "content-type": "application/json" });
+  res.end(JSON.stringify({ error: { type: "authentication_error", message: "Reconnect this account." } }));
+});
+let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
+let baseUrl: string;
+const original = { ...process.env };
+let environmentId: string;
+
+async function pinCatalog(root: string) {
+  const { PROVIDER_PACK_SCHEMA, canonicalJson } = await import(
+    pathToFileURL(join(import.meta.dirname, "../../../scripts/runner-image-layout.mjs")).href
+  );
+  const sha = (value: string) => "sha256:" + createHash("sha256").update(value).digest("hex");
+  const artifact = (path: string) => ({ path, sha256: sha(path) });
+  const payload = {
+    compatibility: { pi_rpc: 1 }, pins: { nodeMinimum: "24.11.0" }, target: { platform: "linux", architecture: "x64" },
+    runnerSourceRevision: "a".repeat(40), distDigest: sha("dist"),
+    artifacts: { nodeCommand: artifact("node_modules/node/bin/node"), productionLock: artifact("pnpm-lock.yaml") },
+    pi_rpc: { version: "test", runtime: artifact("pi-runtime"), resources: artifact("pi-resources"),
+      chatModels: { openai: { "gpt-sample": ["low"] }, anthropic: { "claude-sample": ["high"] } } },
+  };
+  await writeFile(join(root, "provider-pack.json"), JSON.stringify({
+    schema: PROVIDER_PACK_SCHEMA, payload, digest: sha(canonicalJson(payload)),
+  }));
+}
+beforeAll(async () => {
+  const home = await mkdtemp(join(tmpdir(), "task-account-"));
+  Object.assign(process.env, {
+    PAPERCLIP_HOME: home,
+    PAPERCLIP_AUTH_RATE_LIMIT_ENABLED: "false",
+    PAPERCLIP_SECRETS_MASTER_KEY: randomBytes(32).toString("hex"),
+    PAPERCLIP_AGENT_JWT_SECRET: randomUUID(),
+    BETTER_AUTH_SECRET: randomUUID(),
+    PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: randomUUID(),
+    PAPERCLIP_DECISION_SIGNING_SECRET: randomUUID(),
+  });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  const address = gateway.address();
+  if (!address || typeof address === "string") throw new Error("Gateway not listening");
+  baseUrl = `http://127.0.0.1:${address.port}`;
+  server = await startRunnerApiTestServer({ humanSessions: true });
+  await server.db.insert(environments).values({ name: "Local", driver: "local" }).onConflictDoNothing();
+  const [local] = await server.db.$client`select id from environments where driver = 'local'`;
+  environmentId = local.id;
+  await pinCatalog(home);
+  process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT = JSON.stringify({ [environmentId]: home });
+  await server.db.$client.unsafe(`
+    create function notify_task_run() returns trigger language plpgsql as $$
+    begin
+      perform pg_notify('task_run', new.agent_id::text || ':' || new.run_id::text);
+      return new;
+    end $$;
+    create trigger task_run after insert on heartbeat_run_events for each row
+    when (new.message = 'task.run.measured') execute function notify_task_run();
+  `);
+}, 120_000);
+
+afterAll(async () => {
+  await server?.close();
+  gateway.close();
+  for (const key of Object.keys(process.env)) if (!(key in original)) delete process.env[key];
+  Object.assign(process.env, original);
+});
+
+async function setup(chat = false) {
+  const { db, apiUrl } = server;
+  const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), userId = randomUUID();
+  await db.insert(companies).values({ id: companyId, name: "Model picks", issuePrefix: "M" + companyId.slice(0, 7), issueCounter: 1 });
+  await db.insert(authUsers).values({ id: userId, name: "Owner", email: userId + "@example.invalid", emailVerified: true,
+    createdAt: new Date(), updatedAt: new Date() });
+  await db.insert(instanceUserRoles).values({ userId });
+  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+  const cookie = await server.humanSession(userId);
+  async function api(path: string, method = "GET", body?: unknown, status?: number) {
+    const response = await fetch(`${apiUrl}/api${path}`, { method, headers: { cookie, origin: apiUrl, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    const value = await response.json();
+    if (status ? response.status !== status : !response.ok) {
+      throw new Error(`${method} ${path}: ${response.status} ${value.error} ${JSON.stringify(value.details)}`);
+    }
+    return value;
+  }
+  async function connect(provider: "openai" | "anthropic", protocol: "responses" | "messages", model: string) {
+    const { connectionId, grantId } = await api(`/companies/${companyId}/ai-connections`, "POST", {
+      name: protocol, provider, method: "api_key", apiKey: randomUUID(), ownership: "shared", allAgents: true,
+      routing: { kind: "gateway", baseUrl: baseUrl + "/" + protocol, protocol, models: [{ id: model.split("/")[1] }] },
+    });
+    return { provider, mode: "shared" as const, method: "api_key" as const, connectionId, grantId };
+  }
+  const own = await connect("anthropic", "messages", defaultModel);
+  const pick = await connect("openai", "responses", pickedModel);
+  await db.insert(instanceSettings).values({}).onConflictDoNothing();
+  const [catalog] = await db.insert(environments).values({ name: "Catalog " + companyId, driver: "sandbox" }).returning();
+  process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT = JSON.stringify({
+    [environmentId]: process.env.PAPERCLIP_HOME, [catalog.id]: process.env.PAPERCLIP_HOME,
+  });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Writer", role: "engineer", adapterType: "paperclip_runner",
+    status: "idle", defaultEnvironmentId: catalog.id, adapterConfig: { provider: "pi_rpc", model: defaultModel, piRpcThinkingLevel: "high" },
+    runtimeConfig: { aiConnection: own, heartbeat: { enabled: false, wakeOnDemand: true } } });
+  await db.insert(issues).values({ id: issueId, companyId, issueNumber: 1, title: "Choose an account", status: chat ? "in_progress" : "backlog",
+    responsibleUserId: userId, assigneeAgentId: agentId, ...(chat ? { conversationAgentId: agentId,
+      conversationUserId: userId, conversationState: "waiting" as const } : {}) });
+  const path = "/issues/" + issueId;
+  const overrides = { aiConnection: pick, adapterConfig: { model: pickedModel, piRpcThinkingLevel: "low" } };
+  const save = async () => {
+    const saved = await api(path, "PATCH", { assigneeAdapterOverrides: overrides });
+    // Move to a test host serving the same pack. Dispatch must still check the chosen account.
+    await db.$client`update agents set default_environment_id = ${environmentId} where id = ${agentId} and company_id = ${companyId}`;
+    return saved;
+  };
+  return { companyId, agentId, issueId, userId, api, own, pick, path, save, connect, overrides };
+}
+
+async function nextRun(f: Awaited<ReturnType<typeof setup>>, action: () => Promise<unknown>) {
+  const db = server.db.$client;
+  let notify!: (runId: string) => void;
+  const ready = new Promise<string>(resolve => { notify = resolve; });
+  const listener = await db.listen("task_run", event => {
+    const [agentId, runId] = event.split(":");
+    if (agentId === f.agentId) notify(runId!);
+  });
+  try {
+    await action();
+    const signal = AbortSignal.timeout(30_000);
+    const id = await Promise.race([ready, once(signal, "abort").then(() => { throw new Error("Task run did not settle"); })]);
+    const run = await f.api("/heartbeat-runs/" + id);
+    console.info("Task run", id, run.status, run.errorCode, run.error?.slice(0, 180), run.contextSnapshot?.aiSelection, run.contextSnapshot?.aiConnection?.grantId);
+    return run;
+  } finally {
+    await listener.unlisten();
+  }
+}
+
+it("dispatches a saved task pick even when the agent default reported a limit", async () => {
+  const f = await setup();
+  await server.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed", startedAt: new Date(),
+    finishedAt: new Date(), errorCode: "native_provider_usage_limit", invocationSource: "assignment",
+    contextSnapshot: { aiConnection: f.own } });
+  expect((await f.save()).assigneeAdapterOverrides.aiConnection).toEqual(f.pick);
+  const run = await nextRun(f, () => f.api(f.path, "PATCH", { status: "todo" }));
+  expect(run.errorCode).not.toBe("provider_limit_wait");
+  expect(run.contextSnapshot.aiSelection).toMatchObject({ source: "person_pick", model: pickedModel, level: "low",
+    connectionId: f.pick.connectionId, grantId: f.pick.grantId, protocol: "responses", grantScope: "company" });
+  expect(run.contextSnapshot.aiConnection.grantId).toBe(f.pick.grantId);
+}, 60_000);
+
+it("holds a turn on the limited picked grant instead of running on the default", async () => {
+  const f = await setup();
+  await server.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed", startedAt: new Date(),
+    finishedAt: new Date(), errorCode: "native_provider_usage_limit", invocationSource: "assignment", contextSnapshot: { aiConnection: f.pick } });
+  await f.save();
+  const run = await nextRun(f, () => f.api(f.path, "PATCH", { status: "todo" }));
+  expect(run.errorCode).toBe("provider_limit_wait");
+  expect(run.resultJson.providerLimitWait.grantId).toBe(f.pick.grantId);
+}, 60_000);
+
+it("does not hold a default turn on a limit from the picked account", async () => {
+  const f = await setup();
+  await server.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed", startedAt: new Date(),
+    finishedAt: new Date(), errorCode: "native_provider_usage_limit", invocationSource: "assignment", contextSnapshot: { aiConnection: f.pick } });
+  const run = await nextRun(f, () => f.api(f.path, "PATCH", { status: "todo" }));
+  expect(run.errorCode).not.toBe("provider_limit_wait");
+  expect(run.contextSnapshot.aiSelection).toMatchObject({ source: "agent_default", model: defaultModel, level: "high",
+    grantId: f.own.grantId, protocol: "messages" });
+  expect(run.contextSnapshot.aiConnection.grantId).toBe(f.own.grantId);
+}, 60_000);
+
+it("never converts an invalid stored connection to an agent default", async () => {
+  const f = await setup();
+  await f.save();
+  await server.db.$client`update issues set assignee_adapter_overrides =
+    assignee_adapter_overrides #- '{aiConnection,grantId}' where id = ${f.issueId}`;
+  const run = await nextRun(f, () => f.api(f.path, "PATCH", { status: "todo" }));
+  expect(run.status).toBe("failed");
+  expect(run.error).toMatch(/AI connection is invalid/i);
+  expect(run.contextSnapshot.aiConnection).toBeUndefined();
+}, 60_000);
+
+it("refuses a removed install instead of using the agent default", async () => {
+  const f = await setup();
+  await f.save();
+  await f.api("/tool-connections/" + f.pick.connectionId + "/installs", "PUT", { installs: [] });
+  const run = await nextRun(f, () => f.api(f.path, "PATCH", { status: "todo" }));
+  expect(run.status).toBe("failed");
+  expect(run.error).toMatch(/not installed|not permitted|not available|unavailable|no longer/i);
+  expect(run.contextSnapshot.aiConnection).toBeUndefined();
+}, 60_000);
+
+it("rechecks only this task's provider wait on a connection-only settings edit", async () => {
+  const f = await setup();
+  const other = await f.connect("openai", "responses", pickedModel);
+  await f.api(f.path, "PATCH", { assigneeAdapterOverrides: { ...f.overrides, aiConnection: other } });
+  const run = { companyId: f.companyId, agentId: f.agentId, invocationSource: "assignment" as const, issueId: f.issueId,
+    contextSnapshot: { issueId: f.issueId } };
+  const [held] = await server.db.insert(heartbeatRuns).values({ ...run, status: "cancelled", errorCode: "provider_limit_wait",
+    finishedAt: new Date(), resultJson: { providerLimitWait: { grantId: other.grantId } } }).returning();
+  const [waiting] = await server.db.insert(heartbeatRuns).values({ ...run, status: "scheduled_retry", retryOfRunId: held.id,
+    scheduledRetryAt: new Date(Date.now() + 3600_000), scheduledRetryReason: "provider_limit_wait" }).returning();
+  const [otherTask] = await server.db.insert(issues).values({ companyId: f.companyId, title: "Other work",
+    status: "backlog", assigneeAgentId: f.agentId }).returning();
+  const siblingRun = { ...run, issueId: otherTask.id, contextSnapshot: { issueId: otherTask.id } };
+  const [siblingHold] = await server.db.insert(heartbeatRuns).values({ ...siblingRun, status: "cancelled",
+    errorCode: "provider_limit_wait", finishedAt: new Date(), resultJson: held.resultJson }).returning();
+  const [sibling] = await server.db.insert(heartbeatRuns).values({ ...siblingRun, status: "scheduled_retry", retryOfRunId: siblingHold.id,
+    scheduledRetryAt: waiting.scheduledRetryAt, scheduledRetryReason: "provider_limit_wait" }).returning();
+  await f.save();
+  const result = await f.api("/heartbeat-runs/" + waiting.id);
+  expect((await f.api("/heartbeat-runs/" + sibling.id)).contextSnapshot.providerLimitRecheck).toBeUndefined();
+  console.info("Recheck", waiting.id, result.contextSnapshot?.providerLimitRecheck);
+  expect(result.contextSnapshot?.providerLimitRecheck?.reason).toBe("ai_connection_changed");
+});
+
+it("offers the picked account for repair even before credentials can be acquired", async () => {
+  const f = await setup();
+  await f.save();
+  const db = server.db.$client;
+  await db`update tool_connections set health_status = 'error' where id = ${f.pick.connectionId}`;
+  await db`update connection_grants set status = 'needs_reauthorization' where id = ${f.pick.grantId}`;
+  const run = await nextRun(f, () => f.api(f.path, "PATCH", { status: "todo" }));
+  expect(run.contextSnapshot.aiSelection?.grantId).toBe(f.pick.grantId);
+  expect(run.contextSnapshot.aiConnection).toBeUndefined();
+  const cards = await f.api(f.path + "/interactions");
+  const card = cards.find((item: { kind: string }) => item.kind === "connection_intent");
+  expect(card?.sourceRunId).toBe(run.id);
+  const options = await f.api("/connection-intents/" + card.id + "/setup-options");
+  expect(options.aiConnection).toEqual(f.pick);
+  expect(options.aiConnectionFromTask).toBe(true);
+  expect(options.aiRepair.connection.name).toBe("responses");
+  expect(options.aiConnectionRequiresAdoption).toBeUndefined();
+  expect((await f.api("/agents/" + f.agentId)).runtimeConfig.aiConnection).toEqual(f.own);
+}, 60_000);
+
+it("records the account with a model correction and rejects a conflicting replay", async () => {
+  const f = await setup(true);
+  const { companyId, agentId, issueId, userId } = f;
+  const [comment] = await server.db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+    body: "Please continue." }).returning();
+  const failure = JSON.parse(await readFile(new URL(
+    "../../../packages/paperclip-runner/protocol/schemas/provider-failure.schema.json", import.meta.url), "utf8"));
+  const [failed] = await server.db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
+    responsibleUserId: userId, runtimeMode: "native", status: "failed", invocationSource: "assignment", finishedAt: new Date(),
+    errorCode: "native_provider_model_rejected", contextSnapshot: { issueId, wakeCommentId: comment.id, conversationSessionGeneration: 0 },
+    runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc", model: defaultModel } } },
+    resultJson: { providerFailure: { schema: failure.properties.schema.const, provider: "pi_rpc", category: "model_unavailable",
+      phase: "startup", retryability: "requires_action", message: "Model not found" } } }).returning();
+  const retry = { observedRunId: failed.id, idempotencyKey: randomUUID(),
+    modelCorrection: { model: pickedModel, effort: "low", aiConnection: f.pick } };
+  const path = f.path + "/retry";
+  const run = await nextRun(f, () => f.api(path, "POST", retry));
+  expect(run.contextSnapshot.aiSelection).toMatchObject({ grantId: f.pick.grantId, model: pickedModel, level: "low" });
+  await f.api(path, "POST", retry);
+  await f.api(path, "POST", { ...retry, modelCorrection: { ...retry.modelCorrection, aiConnection: f.own } }, 409);
+  const task = await f.api(f.path);
+  expect(task.assigneeAdapterOverrides).toMatchObject({ aiConnection: f.pick, personPick: { act: "pick", userId } });
+}, 60_000);

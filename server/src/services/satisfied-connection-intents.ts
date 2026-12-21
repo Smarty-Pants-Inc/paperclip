@@ -459,7 +459,7 @@ export async function connectionContinuationPendingResponse(db: Db, task: Task, 
     if (retired && (interaction.payload as { requestingAgentId?: string }).requestingAgentId !== task.assigneeAgentId) continue;
     const payload = connectionIntentPayloadSchema.safeParse(interaction.payload).data;
     if (retired && payload?.purpose === "ai" && await connectionIntentService(db).aiRequestHasSupersededProvider(
-      task.companyId, payload.requestingAgentId, payload.serviceSlug,
+      task.companyId, payload.requestingAgentId, payload.serviceSlug, task.id,
     )) continue;
     if (interaction.addresseeUserId !== responsibleUserId) return "interaction";
     const connection = await findAvailableConnection(db, task, { ...interaction, status: "pending" }, policyRunId);
