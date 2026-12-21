@@ -51,7 +51,7 @@ test("compactHostedEntries halves ubuntu-latest fan-out while preserving 100% of
   const awsJobs = Object.values(full.jobs).reduce((sum, lane) => sum + lane.total, 0);
   const hostedJobs = Object.values(full.jobs).reduce((sum, lane) => sum + (lane.hosted_total ?? lane.total), 0);
   assert.equal(awsJobs, 72);
-  assert.equal(hostedJobs, 34);
+  assert.equal(hostedJobs, 35);
   assert.ok(Buffer.byteLength(JSON.stringify(full)) < 32_768, "dual-profile plan stays compact for GITHUB_OUTPUT/env");
 
   for (const [job, lane] of Object.entries(full.jobs)) {

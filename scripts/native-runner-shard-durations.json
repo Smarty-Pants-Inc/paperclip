@@ -1,0 +1,85 @@
+{
+  "$comment": "Per-file Vitest durations (ms) for the native Runner server group used by scripts/run-vitest-stable.mjs (--group general-server-native-runner) to balance file-level shards via LPT. Seeded from the three recent Fix-line CI runs captured for the native server lane (per-file annotation median where over 180 s, else the checked-in general-server seed or 78 s fallback median); the eight stopped-SSH split files are not in that map and use the 78 s fallback median (each stayed under the 180 s annotation budget on the Fix-line run that included them). Missing files take the partitioner's median weight. Timing changes only partition work; they never skip a test.",
+  "unit": "ms",
+  "sources": [
+    {
+      "run": 50722827681,
+      "branch": "fix-line"
+    },
+    {
+      "run": 50725034541,
+      "branch": "fix-line"
+    },
+    {
+      "run": 50725075907,
+      "branch": "fix-line"
+    },
+    {
+      "run": 50732663247,
+      "branch": "fix/settle-stopped-ssh-workspace"
+    }
+  ],
+  "coverage": {
+    "measured": 48,
+    "estimated": 8,
+    "inventory": 56
+  },
+  "durations": {
+    "server/src/__tests__/dot-runner.test.ts": 69192,
+    "server/src/__tests__/heartbeat-stopped-ssh-workspace-lost-lease.fork.integration.test.ts": 78000,
+    "server/src/__tests__/heartbeat-stopped-ssh-workspace-lost-owner.fork.integration.test.ts": 78000,
+    "server/src/__tests__/heartbeat-stopped-ssh-workspace-rejected-upload.fork.integration.test.ts": 78000,
+    "server/src/__tests__/heartbeat-stopped-ssh-workspace-unchanged-retry.fork.integration.test.ts": 78000,
+    "server/src/__tests__/heartbeat-stopped-ssh-workspace-unchanged.fork.integration.test.ts": 78000,
+    "server/src/__tests__/heartbeat-stopped-ssh-workspace-unreachable.fork.integration.test.ts": 78000,
+    "server/src/__tests__/heartbeat-stopped-ssh-workspace-writers.fork.integration.test.ts": 78000,
+    "server/src/__tests__/heartbeat-stopped-ssh-workspace.fork.integration.test.ts": 78000,
+    "server/src/__tests__/settled-dependency-native.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/github-review-superseded-native-stop.integration.test.ts": 343000,
+    "server/src/services/native-runtime/github-review-superseded-pending-request.integration.test.ts": 115000,
+    "server/src/services/native-runtime/native-codex-runner.fork-streamed-text.integration.test.ts": 78000,
+    "server/src/services/native-runtime/native-codex-runner.integration.test.ts": 224015,
+    "server/src/services/native-runtime/native-cut-turn-start-retry.integration.test.ts": 10180,
+    "server/src/services/native-runtime/native-failed-first-run-session-continuity.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/native-first-stop-fence.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts": 52000,
+    "server/src/services/native-runtime/native-ingress-bootstrap-retry.integration.test.ts": 52000,
+    "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/native-retired-runner-reattach.integration.test.ts": 60000,
+    "server/src/services/native-runtime/native-retirement-failure-writer.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/native-runner-restart-checkpoint-cost.integration.test.ts": 187000,
+    "server/src/services/native-runtime/native-runner-restart-diskless-direct.integration.test.ts": 86000,
+    "server/src/services/native-runtime/native-runner-restart-diskless-prepared-task.integration.test.ts": 86000,
+    "server/src/services/native-runtime/native-runner-restart-lease-renewal.integration.test.ts": 119000,
+    "server/src/services/native-runtime/native-runner-restart-preparation.integration.test.ts": 184000,
+    "server/src/services/native-runtime/native-runner-restart-recovery.integration.test.ts": 51000,
+    "server/src/services/native-runtime/native-ssh-checkpoint.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/native-usage-delivery.integration.test.ts": 52391,
+    "server/src/services/native-runtime/native-warm-checkpoint-ownership.integration.test.ts": 51009,
+    "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/native-warm-idle-close-lost-owner.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/native-warm-owner-handover.fork.integration.test.ts": 30000,
+    "server/src/services/native-runtime/native-warm-successor-runner-release.integration.test.ts": 10307,
+    "server/src/services/native-runtime/pi-crash-continuation.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/pi-crash-handoff.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/pi-crash-ownership.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/pi-crash-retry.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/pi-crash-session.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/pi-declared-pack-successor.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/pi-pack-successor-cold-resume.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/plugin-runner-eviction-claude-abrupt.integration.test.ts": 78000,
+    "server/src/services/native-runtime/plugin-runner-eviction-claude-retired.integration.test.ts": 78000,
+    "server/src/services/native-runtime/plugin-runner-eviction-codex-abrupt.integration.test.ts": 78000,
+    "server/src/services/native-runtime/plugin-runner-eviction-codex-retired.integration.test.ts": 78000,
+    "server/src/services/native-runtime/plugin-runner-probe.test.ts": 27899,
+    "server/src/services/native-runtime/plugin-runner-release-resume-adopted.integration.test.ts": 120000,
+    "server/src/services/native-runtime/plugin-runner-release-resume-cached.integration.test.ts": 86000,
+    "server/src/services/native-runtime/plugin-runner-task-warm.integration.test.ts": 3047,
+    "server/src/services/native-runtime/plugin-runner-warm-to-per-turn.integration.test.ts": 78000,
+    "server/src/services/native-runtime/remote-runner-monitor-reconnect.fork.integration.test.ts": 596000,
+    "server/src/services/native-runtime/sandbox-runner-boot-proof.fork.integration.test.ts": 78000,
+    "server/src/services/native-runtime/streamed-text.fork-restart.integration.test.ts": 78000,
+    "server/src/services/native-runtime/warm-close-admission.fork.integration.test.ts": 78000
+  }
+}

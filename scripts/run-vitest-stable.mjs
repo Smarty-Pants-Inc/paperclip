@@ -25,6 +25,9 @@ const scriptsDir = path.dirname(fileURLToPath(import.meta.url));
 const generalServerShardDurations = loadShardDurations(
   path.join(scriptsDir, "general-server-shard-durations.json"),
 );
+const nativeRunnerShardDurations = loadShardDurations(
+  path.join(scriptsDir, "native-runner-shard-durations.json"),
+);
 const serializedShardDurations = loadShardDurations(
   path.join(scriptsDir, "serialized-shard-durations.json"),
 );
@@ -195,7 +198,7 @@ function selectNativeRunnerSuites(shardIndex = null, shardCount = null) {
     suites,
     shardIndex,
     shardCount,
-    generalServerShardDurations,
+    nativeRunnerShardDurations,
   );
 }
 
