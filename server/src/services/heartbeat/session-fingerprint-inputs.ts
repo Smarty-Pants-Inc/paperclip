@@ -114,6 +114,24 @@ export const AGENT_RUNTIME_CONFIG_SESSION_INPUTS = {
   heartbeat: excluded("Wake scheduling, concurrency, daily caps, and max-turn continuation; none of it reaches the thread or the native execution input."),
 } as const satisfies Record<string, SessionFingerprintClassification>;
 
+/**
+ * The connection's parsed routing is merged into every bound run's adapter config as
+ * managedAiRouting. Offer-only fields describe what the connection makes available for
+ * selection; the agent's own model selects what the run actually uses. They are projected
+ * out before hashing so adding a model to the offered list does not start over kept
+ * conversations bound to that connection.
+ */
+export const MANAGED_AI_ROUTING_SESSION_INPUTS = {
+  kind: kept("Selects the provider routing family: endpoint, auth projection or plugin runtime."),
+  protocol: kept("Selects the wire protocol the provider requests use."),
+  baseUrl: kept("Changes the endpoint the provider requests go to."),
+  auth: kept("Changes how the provider credential is presented on requests."),
+  region: kept("Selects the provider region or Boundless endpoint."),
+  pluginKey: kept("Selects the plugin provider runtime."),
+  harnesses: excluded("Only lists which harnesses may select this connection; it does not change the thread or its requests."),
+  models: excluded("Only lists the models offered for selection; the agent's own model selects what the run uses."),
+} as const satisfies Record<string, SessionFingerprintClassification>;
+
 export const SELECTED_ENVIRONMENT_SESSION_INPUTS = {
   id: kept("A different environment is a different machine."),
   driver: kept("Execution driver."),
@@ -137,6 +155,7 @@ function excludedKeys(table: Record<string, SessionFingerprintClassification>): 
 const RUNNER_EXCLUDED_KEYS = excludedKeys(PAPERCLIP_RUNNER_ADAPTER_CONFIG_SESSION_INPUTS);
 const ENVIRONMENT_CONFIG_EXCLUDED_KEYS = excludedKeys(ENVIRONMENT_CONFIG_SESSION_INPUTS);
 const RUNTIME_CONFIG_EXCLUDED_KEYS = excludedKeys(AGENT_RUNTIME_CONFIG_SESSION_INPUTS);
+const MANAGED_AI_ROUTING_EXCLUDED_KEYS = excludedKeys(MANAGED_AI_ROUTING_SESSION_INPUTS);
 const SELECTED_ENVIRONMENT_EXCLUDED_KEYS = excludedKeys(SELECTED_ENVIRONMENT_SESSION_INPUTS);
 const ENVIRONMENT_SELECTION_EXCLUDED_KEYS = excludedKeys(ENVIRONMENT_SELECTION_SESSION_INPUTS);
 const CODEX_ONLY_KEYS = ["search"] as const;
@@ -149,6 +168,12 @@ function omitKeys(value: Record<string, unknown>, keys: Iterable<string>): Recor
   const result = { ...value };
   for (const key of keys) delete result[key];
   return result;
+}
+
+/** Project offer-only managed AI routing fields out of the hashed adapter config. */
+export function sessionManagedAiRoutingConfig(config: Record<string, unknown>): Record<string, unknown> {
+  if (!isRecord(config.managedAiRouting)) return config;
+  return { ...config, managedAiRouting: omitKeys(config.managedAiRouting, MANAGED_AI_ROUTING_EXCLUDED_KEYS) };
 }
 
 export function paperclipRunnerSessionAdapterConfig(config: Record<string, unknown>): Record<string, unknown> {

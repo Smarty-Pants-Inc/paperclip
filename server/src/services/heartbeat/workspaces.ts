@@ -20,7 +20,7 @@ import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js"
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
 import { SHARED_AUDIENCE_KEY, type SharedAudienceCarry, type SharedAudienceRecord } from "../managed-ai-session-personal-use.js";
-import { paperclipRunnerSessionAdapterConfig, previousPiSessionInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionPiTurnSettings } from "./session-fingerprint-inputs.js";
+import { paperclipRunnerSessionAdapterConfig, previousPiSessionInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionManagedAiRoutingConfig, sessionPiTurnSettings } from "./session-fingerprint-inputs.js";
 import {
   PROJECT_REPOSITORIES_DIR,
   readGitWorkspaceSnapshot,
@@ -2922,9 +2922,10 @@ export function buildSessionConfigCategoryValues(input: {
   if (issueSettings.mode === workspaceConfig.requestedMode) delete issueSettings.mode;
   workspaceConfig.issueSettings = Object.keys(issueSettings).length ? issueSettings : null;
   const legacy = input.legacyComposition === true;
+  const adapterConfigForSession = legacy ? input.effectiveAdapterConfig : sessionManagedAiRoutingConfig(input.effectiveAdapterConfig);
   const runnerConfig = legacy || input.adapterType !== "paperclip_runner"
-    ? null : paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig);
-  const piTurn = runnerConfig && input.effectiveAdapterConfig.provider === "pi_rpc"
+    ? null : paperclipRunnerSessionAdapterConfig(adapterConfigForSession);
+  const piTurn = runnerConfig && adapterConfigForSession.provider === "pi_rpc"
     ? sessionPiTurnSettings(runnerConfig, input.issueOverrides, input.retainPiModel) : null;
   return {
     adapter: {
@@ -2932,7 +2933,7 @@ export function buildSessionConfigCategoryValues(input: {
       ...(input.agentIdentityKeyId ? { agentIdentityKeyId: input.agentIdentityKeyId } : {}),
       ...(legacy ? { agentConfigRevision: input.agentConfigRevision } : {}),
     },
-    adapterConfig: piTurn?.adapterConfig ?? runnerConfig ?? input.effectiveAdapterConfig,
+    adapterConfig: piTurn?.adapterConfig ?? runnerConfig ?? adapterConfigForSession,
     agentRuntimeConfig: legacy ? input.agentRuntimeConfig : sessionAgentRuntimeConfig(input.agentRuntimeConfig),
     instructions: input.instructions,
     issueOverrides: piTurn ? piTurn.issueOverrides : input.issueOverrides,
@@ -3043,7 +3044,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   if (previousPi && fingerprints.sessionFingerprint.fingerprint !== previousPi.fingerprint) {
     // Replay only the selection fields; all other categories must still match.
     for (const selection of previousPiSessionInputs(
-      paperclipRunnerSessionAdapterConfig(effectiveAdapterConfig),
+      paperclipRunnerSessionAdapterConfig(sessionManagedAiRoutingConfig(effectiveAdapterConfig)),
       input.issueOverrides,
       previousPi.agentConfig,
       previousPi.configuredModel,
