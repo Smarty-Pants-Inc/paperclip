@@ -203,7 +203,7 @@ export interface HeartbeatRuntimeExecutionInput {
     observability?: AdapterExecutionContext["observability"];
     runtimeEnv: Selection["runtimeEnv"];
     useHostGitHub: boolean;
-    githubSelection: { configured: boolean };
+    githubSelection: { configured: boolean; grant?: unknown };
   };
   session: {
     runtimeSessionParamsForAdapter: Record<string, unknown> | null;
@@ -956,7 +956,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               // Bootstrap with executable/home discovery while keeping
               // configured provider values and the server-selected
               // workspace boundary authoritative.
-              managedGitHub: !useHostGitHub && githubSelection.configured,
+              managedGitHub: !useHostGitHub && githubSelection.configured && githubSelection.grant !== undefined,
               billingIdentity: managedAiRuntime ? { provider: managedAiRuntime.attribution.provider, biller: managedAiRuntime.attribution.provider === "openai" ? resolveManagedOpenAiBilling(managedAiRuntime.config.managedAiRouting)?.biller ?? managedAiRuntime.attribution.provider : managedAiRuntime.attribution.provider, billingType: managedAiRuntime.attribution.method === "subscription" ? "subscription_included" : "metered_api" } : undefined,
               ...(agent.runtimeConfig?.quotaFallbackAgentId != null ? { quotaFallbackEnabled: true } : {}),
               managedAiCredentialIdentity: managedAiRuntime?.identity,

@@ -30,6 +30,8 @@ export async function createNativeGitHubAccess(input: {
   cwd: string;
   env: NodeJS.ProcessEnv;
   resolveCredentials: (binding: Binding & { repository?: string }) => Promise<unknown>;
+  /** Gate startup on a usable managed GitHub grant for this run. Defaults to true. */
+  hasManagedGitHubIdentity?: () => Promise<boolean>;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   launcherKey?: string;
   /** Times one part of the setup. Diagnostic only: it must return what the work returns. */
@@ -43,6 +45,15 @@ export async function createNativeGitHubAccess(input: {
   prepareLaunchers?: typeof prepareGitHubOperationLaunchers;
   runProcess?: typeof runAdapterExecutionTargetProcess;
 } = {}) {
+  if (input.hasManagedGitHubIdentity && !(await input.hasManagedGitHubIdentity())) {
+    return {
+      env: {} as Record<string, string>,
+      ready: true,
+      duplexRequested: false,
+      activate: () => () => undefined,
+      stop: async () => undefined,
+    };
+  }
   const prepareLaunchers = deps.prepareLaunchers ?? prepareGitHubOperationLaunchers;
   const runProcess = deps.runProcess ?? runAdapterExecutionTargetProcess;
   const time = input.time ?? (<T>(_step: NativeGitHubAccessStep, work: () => Promise<T>) => work());

@@ -25,6 +25,7 @@ import {
   GIT_CREDENTIAL_TOKEN_ENV_KEY,
   resolveGitHubApiCredential,
   resolveManagedGitHubCredential,
+  resolveManagedGitHubIdentitySelection,
 } from "./git-credentials.js";
 import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
 import { secretService } from "./secrets.js";
@@ -180,6 +181,31 @@ async function saveGitHubSummary(
     .update(runIdentityContexts)
     .set({ github: summary })
     .where(eq(runIdentityContexts.id, context.id));
+}
+
+/** Whether this run's agent currently holds a usable managed GitHub grant. */
+export async function runHasManagedGitHubIdentity(
+  db: Db,
+  input: { companyId: string; agentId: string; runId: string },
+): Promise<boolean> {
+  const [run] = await db
+    .select({ responsibleUserId: heartbeatRuns.responsibleUserId })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.id, input.runId),
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.agentId, input.agentId),
+      ),
+    )
+    .limit(1);
+  if (!run) return false;
+  const selection = await resolveManagedGitHubIdentitySelection(db, input.companyId, {
+    agentId: input.agentId,
+    responsibleUserId: run.responsibleUserId,
+    allowStandingDelegation: false,
+  });
+  return Boolean(selection.grant);
 }
 
 /** No company secrets or ambient credentials are consulted by this path. */
