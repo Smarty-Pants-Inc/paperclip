@@ -105,6 +105,12 @@ const PENDING_WAKE_STATUSES = ["queued", "deferred_issue_execution", "claimed"];
 const DEFERRED_WAKE_PENDING_BOUND_MS = 5 * 60_000;
 export { PENDING_CONTINUATION_BOUND_MS };
 const NON_TERMINAL_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
+// Fork: keep both live reads in sync with the sweep's status list. Literal
+// values let PostgreSQL prove the partial index predicate on generic plans.
+const liveRunStatusesSql = sql.join(
+  NON_TERMINAL_RUN_STATUSES.map(status => sql.raw(`'${status.replaceAll("'", "''")}'`)),
+  sql`, `,
+);
 const NATIVE_PENDING_RECOVERY_STATES = ["awaiting_evidence", "awaiting_runner_reattach", "resuming_session", "bootstrap_incomplete"];
 const PROVIDER_LIMIT_CAUSES = ["provider_quota", "native_provider_usage_limit"];
 
@@ -357,9 +363,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         replacesStalledRunId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'replacesStalledRunId'`,
         explicitUserContinuation: sql<boolean>`jsonb_typeof(${heartbeatRuns.contextSnapshot}->'explicitUserContinuation') = 'object'` })
         .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-          // Prove the partial index predicate even on a generic plan. As in
-          // listSuspects, taskId alone has never bound a run to this sweep.
-          sql`${heartbeatRuns.status} in ('queued', 'running', 'scheduled_retry')`,
+          // Fork: match the live index expression but still require issueId.
+          sql`${heartbeatRuns.status} in (${liveRunStatusesSql})`,
           sql`coalesce(${runIssue}, ${heartbeatRuns.contextSnapshot}->>'taskId') = any(${idParam})`,
           sql`${runIssue} is not null`)),
       // The newest run per task, read through the (company, issueId, created) index.
@@ -478,6 +483,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         nextAttemptAt: sql<unknown>`${issueRecoveryActions.evidence}#>'{systemRecovery,nextAttemptAt}'`,
         activeAt: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecoveryActiveAt'` })
         .from(issueRecoveryActions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+          // Fork: validate the evidence instead of casting the indexed run key.
           eq(heartbeatRuns.id, textAsUuid(sql`${issueRecoveryActions.evidence}->>'runId'`))))
         .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
           inArray(heartbeatRuns.status, ["failed", "interrupted", "timed_out", "cancelled", "succeeded"]),
@@ -786,11 +792,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     changed?: SQL },
     cursor: string | null, limit: number) {
     const at = now();
-    // Match the live-run index without admitting taskId-only runs to the sweep.
+    // Fork: share the indexed live check without admitting taskId-only runs.
     const live = sql`select 1 from heartbeat_runs r where r.company_id = ${issues.companyId}
         and coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId') = ${issues.id}::text
         and r.context_snapshot->>'issueId' is not null
-        and r.status in ('queued', 'running', 'scheduled_retry')
+        and r.status in (${liveRunStatusesSql})
         and not (r.status = 'running' and r.runtime_mode = 'legacy' and r.controller_lease_expires_at is not null
           and r.controller_lease_expires_at < ${at.toISOString()}::timestamptz)`;
     const liveRun = sql`exists (${live})`;
@@ -841,8 +847,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         where ia.company_id = ${issues.companyId} and ia.issue_id = ${issues.id} and ap.status = 'pending')`,
       // A credential or board-confirmation hold waits on a person; any active
       // hold on a blocked task is re-continued by the hold's owner.
-      // Also let through saved-work recoveries still owed (the predicate checks
-      // their deadline) and recent board escalations (it checks the failed run).
+      // Fork: probe the run key with canonical evidence. Keep the exceptions
+      // for saved work still owed and recent board escalations; the full
+      // predicate checks the recovery deadline and the failed run's cause.
       sql`not exists (select 1 from issue_recovery_actions ra where ra.company_id = ${issues.companyId}
         and ra.source_issue_id = ${issues.id} and ra.status in ('active', 'escalated')
         and (ra.cause in ('configuration_incomplete', 'ownership_owner_unprovable') or ${issues.status} = 'blocked')
