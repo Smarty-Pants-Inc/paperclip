@@ -330,6 +330,23 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     expect((await activeBoardHolds(f.companyId, issueId)).map(row => row.id)).toEqual(holds.map(row => row.id));
   });
 
+  it("leaves an open continuation with a refused input for the stranded handoff", async () => {
+    const f = await seed();
+    const hb = heartbeatService(db);
+    const { issueId, run } = await createTask(f);
+    await finishQueuedRun(hb, f.companyId, run.id);
+    const scope = { companyId: f.companyId, issueId };
+    // A restart can leave the failed continuation open before release publishes its hold.
+    await db.update(heartbeatRuns).set({ error: PROVIDER_INPUT_ID_HOLDS_VALUE,
+      contextSnapshot: { issueId, wakeReason: "issue_continuation_needed" } }).where(eq(heartbeatRuns.id, run.id));
+    await ageIssueIntoRecovery(f.companyId, issueId, 120_000);
+    await hb.checkAssignedWorkInvariant(scope);
+    await hb.drainActiveRunExecutions();
+    expect((await issueRuns(f.companyId, issueId)).map(row => row.id)).toEqual([run.id]);
+    await hb.reconcileStrandedAssignedIssues({ ...scope, skipExternalConversationSettlement: true, skipRelatedRecovery: true });
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(1);
+  });
+
   it.each(["dns_failure", PROVIDER_INPUT_ID_HOLDS_VALUE, ...PROVIDER_INPUT_NOT_SENT_CODES])(
     "keeps the board handoff on ordinary reconciliation: %s", async reason => {
       const f = await seed();
