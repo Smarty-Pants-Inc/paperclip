@@ -302,6 +302,8 @@ export function resolveWarmPrepareInputState(input: {
         useIsolatedTaskDirectory: input.policy.useIsolatedTaskDirectory,
         explicitTaskDirectory: input.policy.explicitTaskDirectory,
         requestedExecutionWorkspaceMode: input.policy.requestedExecutionWorkspaceMode,
+        // taskProjectContext is the project the run is admitted under (heartbeat.ts passes admittedProjectContext).
+        admittedProjectId: input.taskProjectContext?.id ?? null,
         projectEnv: input.taskProjectContext?.env ?? null,
         routineId: input.routineEnvContext.routineId,
         routineEnv: input.routineEnvContext.env,

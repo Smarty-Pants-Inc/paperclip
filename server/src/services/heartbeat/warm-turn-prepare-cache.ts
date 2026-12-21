@@ -137,6 +137,12 @@ export function computeWarmTurnPrepareInputDigest(input: {
   useIsolatedTaskDirectory: boolean;
   explicitTaskDirectory: boolean;
   requestedExecutionWorkspaceMode: string;
+  /**
+   * The project the run is admitted under (admitted-project.ts); null when it has none. Guidance, tool decisions and
+   * the project environment were resolved under it, while the revision fingerprint watches the task's current project,
+   * which can differ once the task moves. An entry therefore serves only runs admitted under the same project.
+   */
+  admittedProjectId: string | null;
   projectEnv: unknown;
   routineId?: string | null;
   routineEnv?: unknown;
