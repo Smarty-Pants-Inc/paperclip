@@ -1,0 +1,426 @@
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { and, eq, sql, type SQL } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  activityLog, agents, agentWakeupRequests, channels, companyMemberships, createDb, instanceUserRoles,
+  issuePlanDecompositions, issues, projectAccessMembers,
+} from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import {
+  acceptPlan, expectRefused, freePort, hold, installWriter, requestLog, signUp, startServerProcess,
+  STARTUP_DEADLINE_MS, untilDatabase, waitForBlocker, withFailures, type Api, type ServerProcess,
+} from "./helpers/private-work-switch.js";
+
+type Reply = Awaited<ReturnType<Api>>;
+type Draft = { title: string; status: string; visibility?: string; projectId?: string; assigneeAgentId?: string; channel?: string };
+type Plan = { endpoint: string; revisionId: string; id: string; children: Draft[] };
+const privateMark = { visibility: "private" };
+const publish = { visibility: "open" };
+const advisory = (name: string) => sql`select pg_advisory_xact_lock(hashtextextended(${name}, 0))`;
+const ok = (reply: Reply, status?: number) => {
+  const check = expect(reply.status, JSON.stringify(reply.body));
+  if (status) check.toBe(status);
+  else check.toBeLessThan(300);
+  return reply.body;
+};
+
+// Each invocation reads its assignment and reports only the result. The run's key stays in the child process.
+const submitPlan = `(async () => {
+  const { endpoint, body } = await (await fetch(process.env.PLAN_DESK)).json();
+  const res = await fetch(process.env.PAPERCLIP_API_URL + '/api' + endpoint, {
+    method: 'POST', headers: { authorization: 'Bearer ' + process.env.PAPERCLIP_API_KEY, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  await fetch(process.env.PLAN_DESK, { method: 'POST', body: JSON.stringify({ status: res.status, body: await res.json() }) });
+})();`;
+
+describe("private work across concurrent requests and restarts", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  let server: ServerProcess;
+  let home: string;
+  let port: number;
+  let owner: Awaited<ReturnType<typeof signUp>>;
+  let reader: typeof owner;
+  let outsider: typeof owner;
+  const password = randomUUID();
+  let company: string;
+  let agent: string;
+  let other: string;
+  let messenger: string;
+  let open: string;
+  let closed: string;
+  let privateTask: string;
+  const projects: Record<string, string> = {};
+  const tasks: Record<string, string> = {};
+  const partial: Record<string, Plan> = {};
+  const api: Api = (...args) => server.api(owner.cookie, ...args);
+  const companyPath = () => `/companies/${company}`;
+  const row = (table: "issues" | "projects" | "channels", id: string) => sql`select id from ${sql.identifier(table)} where company_id = ${company} and id = ${id} for update`;
+  const create = async (kind: string, body: object) => ok(await api("POST", `${companyPath()}/${kind}`, body));
+  const task = async (title: string, body = {}) => (await create("issues", { title, ...body })).id as string;
+  const read = async (id: string) => ok(await api("GET", `/issues/${id}`), 200);
+  const nonMember = async (path: string) => (await server.api(reader.cookie, "GET", path)).status;
+  const plan = async (title: string, children: Draft[], id?: string): Promise<Plan> => {
+    const source = id ?? await task(title, { projectId: open });
+    return { id: source, children, ...await acceptPlan(api, source) };
+  };
+  const request = (p: Plan, children = p.children) => ({ acceptedPlanRevisionId: p.revisionId, children });
+  const send = (p: Plan, children = p.children, by = api) => by("POST", p.endpoint, request(p, children));
+  const unmarked = (p: Plan) => p.children.map(({ visibility: _mark, ...child }) => child);
+  const claim = async (p: Plan) => (await db.select().from(issuePlanDecompositions)
+    .where(and(eq(issuePlanDecompositions.companyId, company), eq(issuePlanDecompositions.sourceIssueId, p.id))))[0];
+  const childrenOf = (p: Plan) => db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, company), eq(issues.parentId, p.id)));
+  let job: object;
+  let report: (answer: Reply) => void;
+  const desk = createServer(async (req, res) => {
+    if (req.method === "GET") return res.end(JSON.stringify(job));
+    let text = "";
+    for await (const chunk of req) text += chunk;
+    res.writeHead(204).end();
+    report(JSON.parse(text));
+  });
+  const agentSend: Api = async (_, endpoint, body) => {
+    job = { endpoint, body };
+    const result = new Promise<Reply>(resolve => { report = resolve; });
+    ok(await api("POST", `/agents/${messenger}/heartbeat/invoke`, {}));
+    return result;
+  };
+
+  beforeAll(async () => {
+    home = await mkdtemp(join(tmpdir(), "private-work-races-"));
+    await writeFile(join(home, "master.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
+    database = await startEmbeddedPostgresTestDatabase("paperclip-private-races-");
+    db = createDb(database.connectionString);
+    port = await freePort();
+    server = await startServerProcess(database.connectionString, home, port, undefined, { PAPERCLIP_MAX_CHILD_TASKS_PER_PARENT: "1" });
+    owner = await signUp(server, "author", password);
+    reader = await signUp(server, "reader");
+    outsider = await signUp(server, "outsider");
+    await db.insert(instanceUserRoles).values({ userId: owner.id, role: "instance_admin" });
+    company = ok(await api("POST", "/companies", { name: "Race tests" }), 201).id;
+    await db.insert(companyMemberships).values({ companyId: company, principalType: "user", principalId: reader.id,
+      status: "active", membershipRole: "member" });
+    await new Promise<void>(resolve => desk.listen(0, "127.0.0.1", resolve));
+    ok(await api("PATCH", companyPath(), { requireBoardApprovalForNewAgents: false }));
+    const worker = async (name: string, adapterConfig: object) => (await create("agents", { name, role: "general", adapterType: "process", adapterConfig })).id;
+    agent = await worker("Editor", { command: process.execPath, args: ["-e", "process.exit(0)"] });
+    other = await worker("Publisher", { command: process.execPath, args: ["-e", "process.exit(0)"] });
+    messenger = await worker("Planner", { command: process.execPath, args: ["-e", submitPlan],
+      env: { PLAN_DESK: `http://127.0.0.1:${(desk.address() as AddressInfo).port}/` } });
+    open = (await create("projects", { name: "Public work" })).id;
+    for (const name of ["closed", "create", "ordinary-first", "ordinary-last", "ordinary-private", "labels-first", "labels-last", "labels-private", "edit", "plan"]) {
+      projects[name] = (await create("projects", { name: `Project ${name}`, ...privateMark })).id;
+    }
+    closed = projects.closed!;
+    for (const name of ["logs", "edit", "publish", "ordinary", "labels", "rename"]) tasks[name] = await task(`Private ${name}`, privateMark);
+    privateTask = tasks.logs!;
+    for (const path of ["source", "opening", "ancestor"]) await create("channels", { path, ...privateMark });
+
+    // Let the product make a real watchdog review issue, the source whose follow-ups it serializes.
+    const watched = await task("Check the release", { status: "done" });
+    ok(await api("PUT", `/issues/${watched}/watchdog`, { agentId: agent }));
+    const watchdog = async () => (await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, company),
+      eq(issues.originKind, "task_watchdog"), eq(issues.originId, watched))))[0]?.id;
+    for (const key of ["correction", "failure", "session", "agent", "outside", "original", "finished", "watchdog"]) {
+      const drafts: Draft[] = [1, 2].map(n => ({ title: `${key} part ${n}`, status: "backlog", ...privateMark }));
+      if (key === "failure") drafts.push({ title: "Final part", status: "backlog", ...privateMark, assigneeAgentId: other });
+      if (key === "watchdog") await untilDatabase("watchdog issue", async () => Boolean(await watchdog()), 60_000);
+      const p = await plan(`Prepare ${key}`, drafts, key === "watchdog" ? await watchdog() : undefined);
+      const first = await send(p, drafts, key === "agent" ? agentSend : api);
+      ok(first, 422);
+      expect((await claim(p))?.childIssueIds, `${key}: ${JSON.stringify(first.body)}`).toHaveLength(1);
+      partial[key] = p;
+    }
+    await server.stop();
+    server = await startServerProcess(database.connectionString, home, port, "tasks.privacy");
+  }, 4 * STARTUP_DEADLINE_MS);
+  afterAll(async () => {
+    await server?.stop();
+    desk.close();
+    await database?.cleanup();
+    if (home) await rm(home, { recursive: true, force: true });
+  }, 60_000);
+
+  // Send in the specified order and wait for both requests to reach the contested write, not for elapsed time.
+  async function race(lock: SQL, first: () => Promise<Reply>, second: () => Promise<Reply>) {
+    const gate = await hold(db, lock);
+    let finished = false;
+    const a = first().finally(() => { finished = true; });
+    let b: Promise<Reply>;
+    try {
+      const waiting = await waitForBlocker(db, gate.pid, 0, () => finished) || gate.pid;
+      let answered = false;
+      b = second().finally(() => { answered = true; });
+      await untilDatabase("second request waits or returns", async () => answered || (await db.execute(sql`
+        select pid from pg_stat_activity where pid <> ${waiting} and
+          (${gate.pid} = any(pg_blocking_pids(pid)) or ${waiting} = any(pg_blocking_pids(pid)))`)).length > 0);
+    } finally { await gate.release(); }
+    return Promise.all([a, b]);
+  }
+  const opening = (id: string) => () => api("PATCH", `/projects/${id}`, publish);
+  const work = (id: string) => advisory(`agent-work:${id}`);
+  async function retireDuring(sendRequest: () => Promise<Reply>) {
+    const target = and(eq(agents.companyId, company), eq(agents.id, other));
+    const [was] = await db.select({ status: agents.status }).from(agents).where(target);
+    const gate = await hold(db, work(other));
+    const result = sendRequest();
+    let answered = false;
+    result.then(() => { answered = true; });
+    try {
+      try {
+        const waiting = await waitForBlocker(db, gate.pid, 0, () => answered);
+        expect(waiting, "request reached the later agent's lock").toBeGreaterThan(0);
+        await db.update(agents).set({ status: "terminated" }).where(target);
+      } finally { await gate.release(); }
+      ok(await result, 409);
+    } finally { await db.update(agents).set({ status: was!.status }).where(target); }
+  }
+
+  it("N1 a marked create and a batch share one new channel", async () => {
+    const channel = "morning-news";
+    const [single, batch] = await race(work(agent),
+      () => api("POST", `${companyPath()}/issues`, { title: "Private story", assigneeAgentId: agent, status: "backlog", channel, projectId: closed, ...privateMark }),
+      () => api("POST", `${companyPath()}/issues/batch`, { channel, tasks: [{ title: "Open story" }] }));
+    const first = ok(single, 201);
+    ok(batch);
+    expect(first.visibility).toBe("private");
+    const rows = await db.select({ title: issues.title, visibility: issues.visibility }).from(issues).where(and(eq(issues.companyId, company), eq(issues.channelId, first.channelId)));
+    expect(rows).toHaveLength(2);
+    expect(rows).toContainEqual({ title: "Open story", visibility: "open" });
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, company), eq(activityLog.action, "channel.created"),
+      sql`${activityLog.details}->>'path' = ${channel}`))).toHaveLength(1);
+  });
+
+  it("N2 creation gets the project before publication", async () => {
+    const title = "early edition";
+    const [made, opened] = await race(advisory(`issue-create:title:${company}:root:${title}`),
+      () => api("POST", `${companyPath()}/issues`, { title, projectId: projects.create }), opening(projects.create!));
+    expect(ok(made, 201).visibility).toBe("private");
+    expect(ok(opened, 200).visibility).toBe("open");
+  }, 60_000);
+
+  it("N3 both edit forms inherit at the locked move, in either order; a private task stays private", async () => {
+    for (const form of ["labels", "ordinary"]) {
+      for (const order of ["first", "last", "private"]) {
+        const key = `${form}-${order}`;
+        const id = order === "private" ? tasks[form]! : await task(`Move ${key}`);
+        const projectId = projects[key]!;
+        const move = () => api("PATCH", `/issues/${id}`, { projectId, ...(form === "labels" ? { labels: { topic: "move" } } : {}) });
+        const requests = order === "last" ? [move, opening(projectId)] as const : [opening(projectId), move] as const;
+        const results = await race(advisory(`issue-privacy-tree:${company}`), requests[0], requests[1]);
+        expect.soft(results.map(r => r.status), key).toEqual([200, 200]);
+        const current = await read(id);
+        const access = await nonMember(`/issues/${id}`);
+        console.info("Move", key, current.visibility, access);
+        expect.soft(current, key).toMatchObject({ projectId, visibility: order === "first" ? "open" : "private" });
+        expect.soft(access, key).toBe(order === "first" ? 200 : 404);
+      }
+    }
+  }, 150_000);
+
+  it("N4 a marked move needs a private destination; a private task can be renamed", async () => {
+    const toPrivate = await task("Move in");
+    expect(ok(await api("PATCH", `/issues/${toPrivate}`, { ...privateMark, projectId: closed }), 200)).toMatchObject({ projectId: closed, ...privateMark });
+    const second = await task("Do not move");
+    expectRefused(await api("PATCH", `/issues/${second}`, { ...privateMark, projectId: open }));
+    expect(await read(second)).toMatchObject({ projectId: null, ...publish });
+    expect(ok(await api("PATCH", `/issues/${tasks.rename}`, { ...privateMark, title: "New name" }), 200)).toMatchObject({ title: "New name", ...privateMark });
+  });
+
+  it("N5 a marked edit cannot land after opening a task, project or channel", async () => {
+    for (const editFirst of [false, true]) {
+      const id = editFirst ? tasks.edit! : tasks.publish!;
+      const path = `/issues/${id}`;
+      const before = await read(id);
+      const edit = () => api("PATCH", path, { ...privateMark, title: "Personal draft" });
+      const release = () => api("PATCH", path, publish);
+      const [first, last] = await race(row("issues", id), editFirst ? edit : release, editFirst ? release : edit);
+      ok(first, 200);
+      if (editFirst) ok(last, 200);
+      else expect.soft(last).toMatchObject({ status: 403, body: { code: "settings_operator_managed" } });
+      expect.soft(await read(id)).toMatchObject({ title: editFirst ? "Personal draft" : before.title, ...publish });
+      expect.soft(await nonMember(path)).toBe(200);
+    }
+    const id = projects.edit!;
+    const members = () => db.select().from(projectAccessMembers).where(and(eq(projectAccessMembers.companyId, company), eq(projectAccessMembers.projectId, id)));
+    const before = await members();
+    const path = `/projects/${id}`;
+    const [opened, edit] = await race(row("projects", id), opening(id), () => api("PATCH", path, { ...privateMark, description: "Private description" }));
+    ok(opened, 200);
+    expect.soft(edit.status).toBe(403);
+    expect.soft(ok(await api("GET", path))).toMatchObject({ description: null, ...publish });
+    expect.soft(await members()).toEqual(before);
+    expect.soft(await nonMember(path)).toBe(200);
+    for (const name of ["opening", "ancestor"]) {
+      const [channel] = await db.select().from(channels).where(and(eq(channels.companyId, company), eq(channels.path, name)));
+      const target = name === "opening" ? name : `${name}/draft`;
+      const url = `${companyPath()}/channels`;
+      const [published, write] = await race(row("channels", channel!.id), () => api("POST", url, { path: name, ...publish }),
+        () => api("POST", url, { path: target, ...privateMark, description: "Unpublished" }));
+      ok(published, 201);
+      expect.soft(write.status, name).toBe(403);
+      const listed = ok(await server.api(reader.cookie, "GET", url));
+      expect.soft(listed.items.find((item: any) => item.path === name)).toMatchObject({ ...publish, description: null });
+      if (name !== target) expect.soft(await db.select().from(channels).where(and(eq(channels.companyId, company), eq(channels.path, target)))).toHaveLength(0);
+    }
+  }, 140_000);
+
+  it("N6 a later agent retires; no claim, child or wake survives and a corrected plan works", async () => {
+    const p = await plan("Write and publish", [
+      { title: "Write", status: "todo", projectId: closed, ...privateMark, assigneeAgentId: agent },
+      { title: "Publish", status: "backlog", assigneeAgentId: other },
+    ]);
+    const wakes = () => db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, company), eq(agentWakeupRequests.agentId, agent), sql`${agentWakeupRequests.payload}->>'mutation' = 'accepted_plan_decomposition'`));
+    const before = await wakes();
+    await retireDuring(() => send(p));
+    expect.soft(await claim(p)).toBeUndefined();
+    expect.soft(await childrenOf(p)).toHaveLength(0);
+    expect.soft(await wakes()).toEqual(before);
+    expect(ok(await send(p, [p.children[0]!, { ...p.children[1]!, assigneeAgentId: agent }]), 200).childIssueIds).toHaveLength(2);
+  }, 60_000);
+
+  it("N7 a project opens before the plan: reject the entire request, not the unmarked correction", async () => {
+    const id = projects.plan!;
+    const p = await plan("Opening before launch", [{ title: "First proof", status: "backlog" }, { title: "Second proof", status: "backlog", projectId: id, ...privateMark }]);
+    const [opened, result] = await race(row("projects", id), opening(id), () => send(p));
+    ok(opened, 200);
+    expectRefused(result);
+    expect(await claim(p)).toBeUndefined();
+    expect(await childrenOf(p)).toHaveLength(0);
+    expect(ok(await send(p, unmarked(p)), 200).childIssueIds).toHaveLength(2);
+  }, 60_000);
+
+  it("N8 a plan and a move of its source finish together", async () => {
+    const p = await plan("Concurrent move", [{ title: "Check copy", status: "backlog", ...privateMark, projectId: closed, assigneeAgentId: agent }]);
+    const [sent, move] = await race(work(agent), () => send(p), () => api("PATCH", `/issues/${p.id}`, { projectId: closed }));
+    ok(sent, 200);
+    ok(move, 200);
+  }, 60_000);
+
+  it("N9 corrects only marks in a half plan, keeps the first draft, and remembers the correction", async () => {
+    const p = partial.correction!;
+    const before = (await claim(p))!;
+    expectRefused(await send(p));
+    expect(await claim(p)).toEqual(before);
+    ok(await send(p, unmarked(p).map(c => ({ ...c, title: c.title + " changed" }))), 409);
+    const ids = ok(await send(p, unmarked(p)), 200).childIssueIds;
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).toBe(before.childIssueIds[0]);
+    expect((await read(ids[0])).visibility).toBe("private");
+    expect((await read(ids[1])).visibility).toBe("open");
+    expect((await claim(p))?.requestedChildren[0]).toEqual(before.requestedChildren[0]);
+    expect(ok(await send(p, unmarked(p)), 200).childIssueIds).toEqual(ids);
+    ok(await send(p), 409);
+  });
+
+  it("N10 a later failure leaves the first child and its entire claim untouched", async () => {
+    const p = partial.failure!;
+    const before = await claim(p);
+    await retireDuring(() => send(p, unmarked(p)));
+    expect(await claim(p)).toEqual(before);
+    expect(await childrenOf(p)).toHaveLength(1);
+    expect(ok(await send(p, unmarked(p)), 200).childIssueIds).toHaveLength(3);
+  }, 60_000);
+
+  it("N11 accepts another session or run and a real watchdog chain, not an outsider", async () => {
+    const signedIn = await server.api(null, "POST", "/auth/sign-in/email", { email: owner.email, password });
+    ok(signedIn, 200);
+    const cookie = signedIn.setCookie.map(v => v.split(";")[0]).join("; ");
+    expect(cookie === owner.cookie).toBe(false);
+    const session: Api = (...args) => server.api(cookie, ...args);
+    const stranger: Api = (...args) => server.api(outsider.cookie, ...args);
+    const outside = partial.outside!;
+    expect([403, 404]).toContain((await send(outside, unmarked(outside), stranger)).status);
+    expect(await childrenOf(outside)).toHaveLength(1);
+    for (const [key, by] of [["session", session], ["agent", agentSend], ["watchdog", api]] as const) {
+      const p = partial[key]!;
+      const result = await send(p, unmarked(p), by);
+      expect.soft(result.status, `${key}: ${JSON.stringify(result.body)}`).toBe(200);
+      if (key === "watchdog" && result.status === 200) {
+        const [first, last] = result.body.childIssueIds;
+        expect((await read(last)).blockedBy).toContainEqual(expect.objectContaining({ id: first }));
+      }
+    }
+  }, 60_000);
+
+  it("N16 failed writes keep the route and status, never the request text", async () => {
+    const c = companyPath();
+    const name = "example.scribe";
+    await installWriter(api, home, name, "create");
+    const start = server.log.length;
+    const markers: string[] = [];
+    const marker = () => { const word = `text-${randomUUID()}`; markers.push(word); return word; };
+    const write = async (method: string, path: string, body: object, expected: number) => {
+      const from = server.log.length;
+      const result = await api(method, path, body);
+      const line = await requestLog(server, from, method, path, result.status);
+      const label = `${method} ${path} (${expected})`;
+      expect.soft(result.status, label).toBe(expected);
+      if (expected === 403) expect.soft(result.body.code, label).toBe("settings_operator_managed");
+      expect.soft(line.reqBody === "[REDACTED]", label).toBe(true);
+    };
+    const submit = (path: string, body: object, expected: number) => write("POST", path, body, expected);
+    const patch = (path: string, body: object, expected: number) => write("PATCH", path, body, expected);
+    const childPath = `/issues/${await task("Parent for logging")}/children`;
+    const editPath = `/issues/${await task("Edit for logging")}`;
+    const plans = await Promise.all(["refused", "wrong revision", "database error"].map(label => plan(`Log ${label}`, [])));
+    const decompose = (index: number, title: string, status: number, projectId?: string) => {
+      const p = plans[index]!;
+      return submit(p.endpoint, { acceptedPlanRevisionId: index === 1 ? randomUUID() : p.revisionId,
+        children: [{ title, projectId, status: "backlog", ...privateMark }] }, status);
+    };
+    const action = (title: string, visibility: string, status: number) => submit(`/plugins/${name}/actions/file`,
+      { companyId: company, params: { companyId: company, actorUserId: owner.id, title, visibility } }, status);
+    await submit(`${c}/issues`, { title: marker(), ...privateMark }, 403);
+    await submit(childPath, { title: marker(), ...privateMark }, 403);
+    await decompose(0, marker(), 403);
+    await patch(editPath, { title: marker(), ...privateMark }, 403);
+    await patch(`/projects/${open}`, { description: marker(), ...privateMark }, 403);
+    await submit(`${c}/channels`, { path: marker(), ...privateMark }, 403);
+    await action(marker(), "private", 403);
+    await submit(`${c}/issues`, { title: marker(), projectId: randomUUID() }, 404);
+    await submit(childPath, { title: marker(), projectId: randomUUID() }, 404);
+    await decompose(1, marker(), 422);
+    await patch(editPath, { title: marker(), parentId: randomUUID() }, 404);
+    await patch(`/projects/${closed}`, { description: marker(), visibility: "invalid" }, 400);
+    await submit(`${c}/channels`, { description: marker(), path: ".." }, 400);
+    for (const idempotencyKey of [undefined, randomUUID()]) {
+      await submit(`${c}/projects`, { name: marker(), idempotencyKey, ...privateMark }, 403);
+      await submit(`${c}/projects`, { description: marker(), idempotencyKey }, 400);
+    }
+    await withFailures(db, async failure => {
+      markers.push(failure);
+      await submit(`${c}/issues`, { title: failure, ...privateMark, projectId: closed }, 500);
+      await submit(`/issues/${privateTask}/children`, { title: failure, ...privateMark }, 500);
+      await decompose(2, failure, 500, closed);
+      await patch(`/issues/${privateTask}`, { title: failure, ...privateMark }, 500);
+      for (const idempotencyKey of [undefined, randomUUID()]) await submit(`${c}/projects`, { name: failure, idempotencyKey }, 500);
+      await patch(`/projects/${closed}`, { description: failure, ...privateMark }, 500);
+      await submit(`${c}/channels`, { path: `source/${failure}` }, 500);
+      const from = server.log.length;
+      await action(failure, "open", 502);
+      const host = await server.readLog(from, line => line.includes("host handler error") && line.includes("issues.create"));
+      expect.soft(host.includes("P0707")).toBe(true);
+    });
+    const written = server.log.slice(start).join("\n");
+    expect(markers.filter(word => written.includes(word))).toEqual([]);
+  }, 120_000);
+
+  it("N12 after removing the key a partial plan finishes and the corrected one replays", async () => {
+    const finished = partial.finished!;
+    const ids = ok(await send(finished, unmarked(finished)), 200).childIssueIds;
+    await server.stop();
+    server = await startServerProcess(database.connectionString, home, port);
+    const original = ok(await send(partial.original!), 200);
+    expect((await read(original.childIssueIds[1])).visibility).toBe("private");
+    expect(ok(await send(finished, unmarked(finished)), 200).childIssueIds).toEqual(ids);
+    expect((await read(await task("Private again", privateMark))).visibility).toBe("private");
+  }, 2 * STARTUP_DEADLINE_MS);
+});
