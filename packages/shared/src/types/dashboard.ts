@@ -54,7 +54,7 @@ export interface DashboardSummary {
   // Fork: what is being worked on now, counted from run rows of this company only. Optional: an older server
   // does not send it.
   runs?: {
-    /** Runs in status `running`, with a task or without one. The limit counts these. */
+    /** Runs in status `running`, with a task or without one. The limit does not count all of them (see `limit`). */
     running: number;
     /** Those of them that belong to a task. */
     runningOnTasks: number;
@@ -62,7 +62,7 @@ export interface DashboardSummary {
     agentsRunning: number;
     /** Runs in status `queued` that belong to a task. */
     waiting: number;
-    /** The server's limit on runs at once, or null when none is set. */
+    /** The server's limit on runs at once, or null when none is set. Runs of members' own agents do not count toward it. */
     limit: number | null;
   };
 }

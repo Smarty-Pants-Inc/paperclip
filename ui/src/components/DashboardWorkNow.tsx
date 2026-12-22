@@ -1,5 +1,6 @@
 // Fork: the lines under the dashboard's agent count. "Working" stands only for runs going now, never for an
-// agent's status, so the task number equals the count of runs that belong to a task.
+// agent's status. Agents and tasks are counted on separate lines, so no line says which agent works on which task.
+// No line names the server's run limit: `running` includes runs that the limit does not count.
 import type { DashboardSummary } from "@paperclipai/shared";
 
 function counted(count: number, noun: string) {
@@ -17,25 +18,17 @@ export function DashboardWorkNow({ summary }: { summary: DashboardSummary }) {
       </span>
     );
   }
-  const { running, runningOnTasks, agentsRunning, waiting, limit } = summary.runs;
+  const { runningOnTasks, agentsRunning, waiting } = summary.runs;
   return (
     <span>
       <span className="block">
-        {agentsRunning === 0
-          ? "No agents working now"
-          : runningOnTasks === 0
-            ? `${counted(agentsRunning, "agent")} working now`
-            : `${counted(agentsRunning, "agent")} working on ${counted(runningOnTasks, "task")} now`}
+        {agentsRunning === 0 ? "No agents working now" : `${counted(agentsRunning, "agent")} working now`}
       </span>
       <span className="block">
         {summary.agents.paused} paused, {summary.agents.error} errors
       </span>
-      {waiting > 0 ? (
-        <span className="block">
-          {/* The limit is named only when it is reached; it counts every run, with a task or without one. */}
-          {counted(waiting, "task")} waiting{limit !== null && running >= limit ? `: limit of ${limit} reached` : ""}
-        </span>
-      ) : null}
+      {runningOnTasks > 0 ? <span className="block">{counted(runningOnTasks, "task")} being worked on now</span> : null}
+      {waiting > 0 ? <span className="block">{counted(waiting, "task")} waiting</span> : null}
     </span>
   );
 }
