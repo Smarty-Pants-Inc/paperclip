@@ -1159,13 +1159,14 @@ function hasSplitCompletedCommand(header: ParsedCheckpointHeader): boolean {
   return true;
 }
 
-// Fork: the receipt binds the two identities, command ID and runner in the header.
+// Fork: the receipt binds the two identities and the command ID in the header. It names the runner of the
+// transition; a header saved after a runner upgrade names the new one, and its identity is still readable.
 // Only full decode can check the payload, template and result against the separate command.
-function validSplitReceipt(receipt: DurableWarmRunTransition, header: ParsedCheckpointHeader): boolean {
+function validSplitReceipt(receipt: DurableWarmRunTransition): boolean {
   const { transitionId, ...body } = receipt;
   return body.schema === "paperclip.runner.warm-transition.v1"
-    && body.runnerVersion === header.runnerVersion && stableIdPattern.test(body.runnerVersion)
-    && body.runnerDigest === header.runnerDigest && isRecord(body.connection)
+    && typeof body.runnerVersion === "string" && stableIdPattern.test(body.runnerVersion)
+    && typeof body.runnerDigest === "string" && runnerDigestPattern.test(body.runnerDigest) && isRecord(body.connection)
     && typeof body.leaseId === "string" && stableIdPattern.test(body.leaseId)
     && Number.isSafeInteger(body.leaseExpiresAtUnixMs) && body.leaseExpiresAtUnixMs > 0
     && Number.isSafeInteger(body.leaseRevocationEpoch) && body.leaseRevocationEpoch >= 0
@@ -1223,6 +1224,9 @@ export function inspectStagedRunAttachmentHeader(contents: string): {
         header.runnerVersion, header.runnerDigest);
       if (canonicalJson(expected) !== canonicalJson(receipt)) return null;
     }
+    // Fork: as in the inline form, a receipt of another runner is no staged evidence.
+    if (completed && split && (completed.receipt.runnerVersion !== header.runnerVersion
+      || completed.receipt.runnerDigest !== header.runnerDigest)) return null;
     return { attachment: structuredClone(state.stagedRunAttachment), protocolIdentity: structuredClone(state.identity),
       phase: transition?.phase ?? (completed ? "completed" : state.stagedRunAttachment.commandId ? "attachment_queued" : "source_bootstrap"),
       receipt: bound ? structuredClone(bound.receipt) : null,
@@ -2011,7 +2015,7 @@ function validStagedRunAttachment(state: StoredCoreState, header?: ParsedCheckpo
   // Fork: this bounded path is unavailable to full restore and live activation.
   if (!sourceCurrent && header?.hasCompletedWarmTransitionCommandPart === true) {
     const receipt = state.completedWarmTransition?.receipt;
-    return !!receipt && stagedReceiptMatches(staged, receipt) && validSplitReceipt(receipt, header);
+    return !!receipt && stagedReceiptMatches(staged, receipt) && validSplitReceipt(receipt);
   }
   if (!sourceCurrent) return stagedTargetActivated(state);
   if (staged.commandId === null) return true;

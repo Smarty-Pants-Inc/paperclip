@@ -16,6 +16,8 @@ import {
   DurablePrpControlPlane,
   captureLegacyDurablePrpCheckpoint,
   decodeDurablePrpCheckpoint,
+  inspectDurablePrpCheckpointHeader,
+  inspectStagedRunAttachmentHeader,
   type DurablePrpCheckpoint,
   type DurableRecoveryIdentity,
 } from "../index.js";
@@ -564,7 +566,6 @@ describe("DurablePrpControlPlane", () => {
       input: JSON.stringify([
         inline, header, wrongCommand, wrongSource, wrongTarget, badReceipt, duplicate, unflagged,
         { ...header, hasCompletedWarmTransitionCommandPart: false },
-        { ...header, runnerDigest: "sha256:" + "b".repeat(64) },
       ].map(value => JSON.stringify(value))),
       encoding: "utf8",
     }));
@@ -575,8 +576,17 @@ describe("DurablePrpControlPlane", () => {
     });
     expect.soft(separated.identity, "inspectDurablePrpCheckpointHeader").toEqual(original.identity);
     expect.soft(separated.staged, "inspectStagedRunAttachmentHeader").toEqual(original.staged);
-    expect(invalid).toHaveLength(8);
+    expect(invalid).toHaveLength(7);
     for (const refused of invalid) expect.soft(refused).toEqual({ identity: null, staged: null });
+
+    // After a runner upgrade both forms still name the conversation, and neither is staged evidence.
+    for (const change of [{ runnerVersion: "0.4.0" }, { runnerDigest: "sha256:" + "b".repeat(64) }]) {
+      for (const [form, saved] of [["inline", inline], ["split", header]] as const) {
+        const upgraded = JSON.stringify({ ...saved, ...change });
+        expect.soft(inspectDurablePrpCheckpointHeader(upgraded), form).toEqual(state.identity);
+        expect.soft(inspectStagedRunAttachmentHeader(upgraded), form).toBeNull();
+      }
+    }
 
     // Header evidence cannot substitute for a missing or mismatched command at restore.
     expect([...decodeDurablePrpCheckpoint(split).records]).toEqual([...records]);
