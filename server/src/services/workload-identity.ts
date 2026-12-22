@@ -11,6 +11,7 @@ import {
 import { conflict, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity, type LogActivityInput } from "./activity-log.js";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
+import { requireLinkKeySlot } from "./primary-agent-link-storage.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { generateClientKeyPair, jwkThumbprint } from "./tool-access/oauth/client-credentials.js";
 
@@ -112,11 +113,12 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date; pur
   const cacheKey = (companyId: string) => `${purpose}:${companyId}`;
   const rotationAction = purpose === "primary_agent_link" ? "primary_agent_link_key" : "workload_identity";
 
-  async function newKeyValues(companyId: string, status: "next" | "active") {
+  async function newKeyValues(tx: Db, companyId: string, status: "next" | "active") {
+    if (purpose === "primary_agent_link") await requireLinkKeySlot(tx, companyId, now(), status);
     const generated = await generateClientKeyPair(WORKLOAD_IDENTITY_ALGORITHM, now());
     const encrypted = await localEncryptedProvider.createSecret({ value: generated.privateKeyPem });
     const at = now();
-    return {
+    const values = {
       companyId,
       keyId: generated.publicKey.keyId,
       algorithm: WORKLOAD_IDENTITY_ALGORITHM as "ES256",
@@ -126,6 +128,10 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date; pur
       createdAt: at,
       statusChangedAt: at,
     };
+    if (purpose === "primary_agent_link" && Buffer.byteLength(JSON.stringify(values)) > 4096) {
+      throw new Error("Generated link signing key exceeds the storage limit");
+    }
+    return values;
   }
 
   async function assertCompany(companyId: string) {
@@ -133,8 +139,8 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date; pur
     if (!company) throw notFound("Company not found");
   }
 
-  async function activeKey(companyId: string): Promise<KeyRow | undefined> {
-    const [row] = await db.select().from(keyTable).where(and(
+  async function activeKey(companyId: string, reader = db): Promise<KeyRow | undefined> {
+    const [row] = await reader.select().from(keyTable).where(and(
       eq(keyTable.companyId, companyId),
       eq(keyTable.status, "active"),
     ));
@@ -145,8 +151,18 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date; pur
   async function ensureActiveKey(companyId: string): Promise<KeyRow> {
     const existing = await activeKey(companyId);
     if (existing) return existing;
+    if (purpose === "primary_agent_link") {
+      return db.transaction(async (rawTx) => {
+        const tx = rawTx as unknown as Db;
+        await lockCompany(tx, companyId);
+        const current = await activeKey(companyId, tx);
+        if (current) return current;
+        const [created] = await tx.insert(keyTable).values(await newKeyValues(tx, companyId, "active")).returning();
+        return created!;
+      });
+    }
     await assertCompany(companyId);
-    await db.insert(keyTable).values(await newKeyValues(companyId, "active")).onConflictDoNothing();
+    await db.insert(keyTable).values(await newKeyValues(db, companyId, "active")).onConflictDoNothing();
     const created = await activeKey(companyId);
     if (!created) throw new Error("Workload identity key could not be created");
     return created;
@@ -366,7 +382,7 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date; pur
         const pending = rows.find((row) => row.status === "next");
         if (pending) return { keyId: pending.keyId, created: false };
         const [created] = await tx.insert(keyTable)
-          .values(await newKeyValues(companyId, "next")).returning();
+          .values(await newKeyValues(tx, companyId, "next")).returning();
         return { keyId: created!.keyId, created: true };
       });
     },
@@ -390,7 +406,7 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date; pur
           eq(keyTable.status, "active"),
         ));
         await tx.update(keyTable).set({ status: "active", statusChangedAt: at })
-          .where(eq(keyTable.id, next.id));
+          .where(and(eq(keyTable.companyId, companyId), eq(keyTable.id, next.id)));
         return { keyId: next.keyId };
       });
     },
@@ -403,7 +419,7 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date; pur
           inArray(keyTable.status, ["next", "active", "retiring"]),
         ));
         const [created] = await tx.insert(keyTable)
-          .values(await newKeyValues(companyId, "active")).returning();
+          .values(await newKeyValues(tx, companyId, "active")).returning();
         return { keyId: created!.keyId };
       });
     },

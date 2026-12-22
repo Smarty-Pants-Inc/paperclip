@@ -391,6 +391,11 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     }
   }
 
+  async function assertActiveUserMember(companyId: string, userId: string, message: string) {
+    const membership = await access.getMembership(companyId, "user", userId);
+    if (membership?.status !== "active") throw unprocessable(message);
+  }
+
   /** Every route that archives, restores or deletes a company checks the caller's saved role here. */
   async function assertCompanyLifecycleAccess(
     req: Request,
@@ -540,7 +545,7 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     if (req.actor.type !== "agent") {
       assertBoard(req);
     }
-    const company = await svc.getById(companyId);
+    const company = await svc.getById(companyId, { withServiceAccounts: true });
     if (!company) {
       res.status(404).json({ error: "Company not found" });
       return;
@@ -1356,18 +1361,24 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     // PAP-749 task 1d-lite: ownerless cards route to the default decision owner,
     // so it must be a person who is an active member of this company.
     if (typeof body.defaultDecisionOwnerUserId === "string") {
-      const membership = await access.getMembership(companyId, "user", body.defaultDecisionOwnerUserId);
-      if (membership?.status !== "active") {
-        throw unprocessable("Default decision owner must be an active member of this company");
-      }
+      await assertActiveUserMember(companyId, body.defaultDecisionOwnerUserId, "Default decision owner must be an active member of this company");
     }
     // PAP-749 task 1d: budget hard stops also go to the budget owner, so the
     // same rule applies.
     if (typeof body.budgetOwnerUserId === "string") {
-      const membership = await access.getMembership(companyId, "user", body.budgetOwnerUserId);
-      if (membership?.status !== "active") {
-        throw unprocessable("Budget owner must be an active member of this company");
+      await assertActiveUserMember(companyId, body.budgetOwnerUserId, "Budget owner must be an active member of this company");
+    }
+
+    // Naming service accounts changes who receives cards, so it takes a company
+    // owner or admin, and each account must be an active user member.
+    if (Array.isArray(body.serviceAccountUserIds)) {
+      const decision = await access.decide({ actor: req.actor, action: "attention:route", resource: { type: "company", companyId } });
+      if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+      const serviceAccountUserIds = [...new Set(body.serviceAccountUserIds as string[])];
+      for (const userId of serviceAccountUserIds) {
+        await assertActiveUserMember(companyId, userId, "Each service account must be an active user member of this company");
       }
+      body = { ...body, serviceAccountUserIds };
     }
 
     if (req.actor.type !== "agent") {

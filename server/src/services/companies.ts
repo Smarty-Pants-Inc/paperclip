@@ -40,6 +40,7 @@ import {
 import { environmentService } from "./environments.js";
 import { logActivity, persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { builtInAgentService } from "./built-in-agents.js";
+import { linkCutoffActorId } from "./primary-agent-link-storage.js";
 import { announcePrimaryAgentLinksAfterSwitch, onPrimaryAgentLinkSwitchChanged } from "./primary-agent-links.js";
 import type { Company } from "@paperclipai/shared";
 
@@ -193,6 +194,19 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
     };
   }
 
+  /**
+   * The company's service accounts, read apart from the shared company query so that `list`, `listByIds` and `getById`
+   * return one shape and no directory row carries the list. A caller that reads one company for the board merges it in.
+   */
+  async function withServiceAccounts<T extends { id: string }>(database: Pick<Db, "select">, company: T) {
+    const found = await database
+      .select({ serviceAccountUserIds: companies.serviceAccountUserIds })
+      .from(companies)
+      .where(eq(companies.id, company.id))
+      .then((rows) => rows[0] ?? null);
+    return { ...company, serviceAccountUserIds: found?.serviceAccountUserIds ?? [] };
+  }
+
   function getCompanyQuery(database: Pick<Db, "select">) {
     const { start, end } = currentUtcMonthWindow();
     return database
@@ -302,7 +316,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       return rows.map((row) => enrichCompany(row));
     },
 
-    getById: async (id: string) => {
+    getById: async (id: string, options: { withServiceAccounts?: boolean } = {}) => {
       // Non-UUID refs previously reached the uuid-typed query and threw a
       // DrizzleQueryError ("invalid input syntax for type uuid"), surfacing
       // as HTTP 500 from GET /api/companies/:companyId. Treat them as
@@ -312,7 +326,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         .where(eq(companies.id, id))
         .then((rows) => rows[0] ?? null);
       if (!row) return null;
-      return enrichCompany(row);
+      const company = enrichCompany(row);
+      return options.withServiceAccounts === true ? withServiceAccounts(db, company) : company;
     },
 
     /**
@@ -327,19 +342,15 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .select({ enabled: companies.primaryAgentsCrossCompanyEnabled })
           .from(companies)
           .where(eq(companies.id, id))
-          .for("update");
+          // Not a full lock: a Stop of a link holds its half and then refers to this row.
+          .for("no key update");
         if (!locked) return null;
         if (locked.enabled === enabled) return { publication: null };
         await tx
           .update(companies)
           .set({ primaryAgentsCrossCompanyEnabled: enabled, updatedAt: new Date() })
           .where(eq(companies.id, id));
-        // Links between a person's primary agents change with the setting, in this transaction: their stop
-        // history advances, their waiting work stops, and the change is in their audit.
-        await onPrimaryAgentLinkSwitchChanged(tx as unknown as Db, id, {
-          kind: "company_setting", on: enabled, actor: { actorType: "user", actorId: actorUserId },
-        });
-        const { publication } = await persistActivity(tx as unknown as Db, {
+        const { activity, publication } = await persistActivity(tx as unknown as Db, {
           companyId: id,
           actorType: "user",
           actorId: actorUserId,
@@ -347,6 +358,11 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           entityType: "company",
           entityId: id,
           details: { from: locked.enabled, to: enabled },
+        });
+        // Keep the full actor on the activity. A long id must not roll back Off or its link audit.
+        await onPrimaryAgentLinkSwitchChanged(tx as unknown as Db, id, {
+          kind: "company_setting", on: enabled,
+          actor: { actorType: "user", actorId: enabled ? actorUserId : linkCutoffActorId(actorUserId, activity.id) },
         });
         return { publication };
       });
@@ -368,7 +384,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         .where(eq(companies.id, created.id))
         .then((rows) => rows[0] ?? null);
       if (!row) throw notFound("Company not found after creation");
-      return enrichCompany(row);
+      return withServiceAccounts(db, enrichCompany(row));
     },
 
     update: async (
@@ -514,7 +530,7 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           (existing.status === "archived" || agentsRestored > 0);
 
         return {
-          company: enrichCompany(row),
+          company: await withServiceAccounts(tx, enrichCompany(row)),
           reactivated: shouldLogReactivation ? { agentsRestored } : null,
           archiveCascade,
           unarchived: willReactivate && existing.status === "archived",

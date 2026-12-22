@@ -26,6 +26,7 @@ export function primaryAgentLinkStateText(link: PrimaryAgentLinkForPerson): stri
   }
   if (link.state === "needs_reissue") return "Needs re-issue by an admin";
   if (link.state === "waiting_for_peer") return "Waiting for the other side";
+  if (link.waitsForPerson) return "Waiting for you: your agents have written to each other for a while. Write in the thread to let them go on.";
   return "Open";
 }
 

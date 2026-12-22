@@ -8,6 +8,8 @@ export const userCompanyPreferences = pgTable("user_company_preferences", {
   userId: text("user_id").notNull(),
   primaryAgentId: uuid("primary_agent_id").references(() => agents.id, { onDelete: "set null" }),
   primaryAgentInitialized: boolean("primary_agent_initialized").notNull().default(false),
+  /** The person's own choice: false takes their primary agent off other people's SMARTIES list. Only they set it. */
+  primaryAgentListed: boolean("primary_agent_listed").notNull().default(true),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, table => ({

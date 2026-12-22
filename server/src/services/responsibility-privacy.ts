@@ -1,5 +1,6 @@
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { activityLog, issueComments, issueDocuments, issues } from "@paperclipai/db";
+import { PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { textAsUuid } from "../database-id-filter.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { isCloudSupportSession, isSkillTestTaskHiddenFrom } from "./cloud-support-session.js";
@@ -11,11 +12,20 @@ const conversationKinds = [
   "automation_conversation",
   "onboarding_chat",
   // The private thread of a person's primary agent link: only the person and the primary agent assigned to it read it.
-  "primary_agent_link",
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
 ] as const;
 export function isPersonalDashboardConversation(kind: string | null) {
   return kind !== null && (conversationKinds as readonly string[]).includes(kind);
 }
+
+/**
+ * Fork: the primary agent of a company's owner reads every task in that company. The private thread of a person's
+ * primary agent link is the one kind that rule leaves out: only that person and their own agent there read it.
+ */
+export function ownerRuleCoversTask(issue: { originKind?: string | null } | null | undefined) {
+  return issue?.originKind !== PRIMARY_AGENT_LINK_ORIGIN_KIND;
+}
+export const ownerRuleCoversTaskCondition = sql<boolean>`${issues.originKind} is distinct from ${sql.raw(`'${PRIMARY_AGENT_LINK_ORIGIN_KIND}'`)}`;
 
 export type DashboardConversationFields = {
   originKind?: string | null;
@@ -40,7 +50,7 @@ const personalConversationKinds = sql.join(
   sql`, `,
 );
 
-export function dashboardConversationCondition(actor: AuthorizationActor) {
+export function dashboardConversationCondition(actor: AuthorizationActor | { type: "board"; userId: SQL }) {
   const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end`;
   const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null}`
     : actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}

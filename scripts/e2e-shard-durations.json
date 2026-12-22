@@ -30,7 +30,6 @@
     "tests/e2e/agent-chat-projects.spec.ts": 61808,
     "tests/e2e/agent-chat-sessions-navigation.spec.ts": 41400,
     "tests/e2e/agent-chat-sessions.spec.ts": 38500,
-    "tests/e2e/agent-chat-unread-mark.fork.spec.ts": 19243,
     "tests/e2e/agent-configuration-revisions.spec.ts": 46100,
     "tests/e2e/agent-configuration.spec.ts": 45300,
     "tests/e2e/agentmail.spec.ts": 24250,
@@ -76,14 +75,11 @@
     "tests/e2e/railway-catalog.spec.ts": 7400,
     "tests/e2e/runner-e2e-dashboard.spec.ts": 3492,
     "tests/e2e/runner-task-creation.spec.ts": 46950,
-    "tests/e2e/saved-chat-signin.fork.spec.ts": 21100,
     "tests/e2e/sidebar-takeover.spec.ts": 18450,
     "tests/e2e/signoff-policy.spec.ts": 73155,
     "tests/e2e/task-loading-frame.spec.ts": 50100,
     "tests/e2e/task-reload.spec.ts": 40550,
     "tests/e2e/text-attachment-tabs.spec.ts": 26950,
-    "tests/e2e/unikraft-connector.spec.ts": 6750,
-    "tests/e2e/docked-card-replacement.fork.spec.ts": 34400,
-    "tests/e2e/plan-reader.fork.spec.ts": 2600
+    "tests/e2e/unikraft-connector.spec.ts": 6750
   }
 }

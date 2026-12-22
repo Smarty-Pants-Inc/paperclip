@@ -7,18 +7,28 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agentApiKeys, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns,
-  instanceUserRoles, issueAccessGrants, issueComments, issues, primaryAgentLinks, userCompanyPreferences, type Db,
+  agentApiKeys, agentTaskSessions, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns,
+  instanceSettings, instanceUserRoles, issueAccessGrants, issueComments, issues, primaryAgentLinkMessages, primaryAgentLinks,
+  userCompanyPreferences, type Db,
 } from "@paperclipai/db";
+import { PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON } from "@paperclipai/shared";
+import { getServerAdapter } from "../adapters/index.js";
 import { createApp } from "../app.js";
+import { aiConnectionService } from "../services/ai-connections.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
+import { recoveryService } from "../services/recovery/service.js";
+import { loadPrimaryAgentLinkGuidance } from "../services/primary-agent-link-guidance.js";
+import { sendPrimaryAgentLinkMessage, startPrimaryAgentLinkMessageWork } from "../services/primary-agent-link-messages.js";
+import { buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -34,6 +44,7 @@ type TestServer = {
   db: Db;
   app: Awaited<ReturnType<typeof createApp>>;
   origin: string;
+  beforeAnswer(hook: ((kind: string) => Promise<boolean>) | null): void;
   /** Stop answering on the address (the database and the process stay). */
   close(): Promise<void>;
   /** Answer again on the same address. */
@@ -69,7 +80,21 @@ const support = await getEmbeddedPostgresTestSupport();
       },
     });
     await app.locals.bundledPluginsStartup;
-    http.on("request", app);
+    // A test may look at an exchange call's answer before it leaves, and cut it off ("true").
+    let beforeAnswer: ((kind: string) => Promise<boolean>) | null = null;
+    const handle = (req: IncomingMessage, res: ServerResponse) => {
+      const statement = req.headers["paperclip-primary-agent-link-assertion"];
+      if (beforeAnswer && typeof statement === "string") {
+        const kind = JSON.parse(Buffer.from(statement.split(".")[1]!, "base64url").toString()).kind as string;
+        const end = res.end.bind(res) as (...args: unknown[]) => ServerResponse;
+        res.end = ((...args: unknown[]) => {
+          void beforeAnswer!(kind).then((cut) => { if (cut) res.destroy(); else end(...args); });
+          return res;
+        }) as typeof res.end;
+      }
+      app(req, res);
+    };
+    http.on("request", handle);
     const closeHttp = async () => {
       if (!http.listening) return;
       http.closeAllConnections();
@@ -77,10 +102,11 @@ const support = await getEmbeddedPostgresTestSupport();
     };
     return {
       name, db, app, origin,
+      beforeAnswer(hook) { beforeAnswer = hook; },
       close: closeHttp,
       async reopen() {
         if (http.listening) return;
-        http = createServer(app);
+        http = createServer(handle);
         http.listen(port, "127.0.0.1");
         await once(http, "listening");
       },
@@ -201,7 +227,8 @@ const support = await getEmbeddedPostgresTestSupport();
   }
 
   const marker = (comment: { metadata: unknown }) =>
-    (comment.metadata as { primaryAgentLink?: { messageId?: string; direction?: string; inReplyToMessageId?: string | null } } | null)?.primaryAgentLink;
+    (comment.metadata as { primaryAgentLink?: { messageId?: string; direction?: string; inReplyToMessageId?: string | null;
+      senderCompanyId?: string; senderUserId?: string; senderAgentId?: string | null } } | null)?.primaryAgentLink;
 
   async function audit(s: TestServer, admin: string, companyId: string, linkId: string) {
     const res = await request(s.origin).get(`/api/companies/${companyId}/primary-agent-links/audit`)
@@ -234,6 +261,10 @@ const support = await getEmbeddedPostgresTestSupport();
     adaA1: string; adaA2: string; adaB1: string; benA1: string; benB1: string; cyA1: string;
     workerA1: string;
     adaLink1: string; adaLink2: string; benLink1: string; benLink2: string; localLinkA1: string; localLinkA2: string;
+  };
+
+  const pin = {} as {
+    gina1: string; gina2: string; ginaA1: string; ginaB1: string; link1: string; link2: string; threadId: string;
   };
 
   beforeAll(async () => {
@@ -293,6 +324,13 @@ const support = await getEmbeddedPostgresTestSupport();
       else process.env[name] = value;
     }
   }, 120_000);
+
+  afterEach(async () => {
+    // A link wake and a direct wakeup both run the agent in the background; a failed run's release tail
+    // queues its recovery before its execution promise settles. Await that work here so the next case
+    // counts settled runs and afterAll never closes the database under a live execution.
+    await heartbeatService(s2.db).drainActiveRunExecutions();
+  });
 
   const sentTexts: string[] = [];
   const delivered: Array<{ from: "s1" | "s2"; messageId: string; companyFrom: string; companyTo: string; linkFrom: string; linkTo: string }> = [];
@@ -661,5 +699,581 @@ const support = await getEmbeddedPostgresTestSupport();
         expect(received.text).not.toContain(text);
       }
     }
+  });
+
+  it("pins a run started by a received link message to the linking person and marks the sender", async () => {
+    const gina1 = await person(s1, "gina");
+    const gina2 = await person(s2, "gina");
+    await member(s1, w.a1, gina1);
+    await member(s2, w.b1, gina2);
+    const ginaA1 = await agent(s1, w.a1, "Gina's primary agent", [gina1]);
+    const ginaB1 = await agent(s2, w.b1, "Gina's primary agent", [gina2]);
+    await s2.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 10 } } })
+      .where(eq(agents.id, ginaB1));
+    const link1 = await makeLink(s1, w.admin1, w.a1, gina1, { server: s2.origin, companyId: w.b1, userId: gina2, companyName: "Birch Works" });
+    const link2 = await makeLink(s2, w.admin2, w.b1, gina2, { server: s1.origin, companyId: w.a1, userId: gina1, companyName: "Alder Labs" });
+    expect((await adminLink(s1, w.admin1, w.a1, link1)).state).toBe("open");
+    expect((await adminLink(s2, w.admin2, w.b1, link2)).state).toBe("open");
+
+    const sender = await liveRun(s1, { companyId: w.a1, agentId: ginaA1, responsibleUserId: gina1, keyUserId: gina1 });
+    const text = "Please check the shared calendar.";
+    const res = await send(s1, sender, link1, { body: text, idempotencyKey: "pin-person" });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body).toMatchObject({ state: "delivered", replayed: false });
+    const messageId = res.body.messageId as string;
+    const threadId = await threadOf(s2, link2);
+    expect(threadId).toBeTruthy();
+    Object.assign(pin, { gina1, gina2, ginaA1, ginaB1, link1, link2, threadId: threadId! });
+    const [thread] = await s2.db.select().from(issues).where(eq(issues.id, threadId!));
+    expect(thread).toMatchObject({ responsibleUserId: gina2, assigneeAgentId: ginaB1 });
+
+    const wake = (await wakes(s2, ginaB1)).find((row) => (row.payload as { messageId?: string }).messageId === messageId)!;
+    expect(wake).toBeTruthy();
+    await expect.poll(async () => (await s2.db.select({ runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0]?.runId, { timeout: 30_000 }).toBeTruthy();
+    const receipt = (await s2.db.select({ runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0]!;
+    const [run] = await s2.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, receipt.runId!));
+    expect(run).toMatchObject({ agentId: ginaB1, issueId: threadId, responsibleUserId: gina2 });
+    expect(run!.contextSnapshot).toMatchObject({
+      responsibleUserId: gina2, wakeReason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+    });
+    await expect.poll(async () => (await s2.db.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, receipt.runId!)))[0]?.status, { timeout: 30_000 })
+      .not.toMatch(/^(queued|running)$/);
+
+    // A stale task person, another member's comment and a caller-supplied context identity do not override the link's.
+    const directIssueId = randomUUID();
+    await s2.db.insert(issues).values({ id: directIssueId, companyId: w.b1, issueNumber: 9900 + issueCounter++,
+      identifier: `DIRECT-${directIssueId.slice(0, 6)}`, title: "Stale person on the thread", status: "todo",
+      workMode: "standard", assigneeAgentId: ginaB1, visibility: "private", responsibleUserId: w.ben2 });
+    await s2.db.update(issues).set({ responsibleUserId: w.ben2 }).where(eq(issues.id, threadId!));
+    const benComment = randomUUID();
+    await s2.db.insert(issueComments).values({ id: benComment, companyId: w.b1, issueId: directIssueId, authorType: "user",
+      authorUserId: w.ben2, body: "Ben wrote here." });
+    const wakeRequestId = randomUUID();
+    const directMessageId = randomUUID();
+    const idempotencyKey = `pin-direct-${randomUUID()}`;
+    const direct = await heartbeatService(s2.db).wakeup(ginaB1, {
+      source: "automation", triggerDetail: "system", reason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+      payload: { issueId: directIssueId, linkId: link2, messageId: directMessageId },
+      contextSnapshot: { issueId: directIssueId, wakeReason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+        responsibleUserId: w.ben2, wakeCommentIds: [benComment], wakeCommentId: benComment },
+      idempotencyKey, requestedByActorType: "system", requestedByActorId: "primary-agent-link",
+      allowRunCoalescing: false,
+      durablePrimaryAgentLinkRequest: { id: wakeRequestId, companyId: w.b1, agentId: ginaB1, issueId: directIssueId,
+        linkId: link2, messageId: directMessageId, responsibleUserId: gina2, idempotencyKey, requestedAt: new Date() },
+    });
+    expect(direct).toMatchObject({ agentId: ginaB1, responsibleUserId: gina2 });
+    const [directRun] = await s2.db.select().from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, (direct as { id: string }).id));
+    expect(directRun).toMatchObject({ responsibleUserId: gina2 });
+    expect(directRun!.contextSnapshot).toMatchObject({ responsibleUserId: gina2 });
+  });
+
+  it("tells the woken agent how its answer gets back, and tells every person's agent in their chat where links are listed, the same with a link or without", async () => {
+    const promptOf = async (s: TestServer, issueId: string, agentId: string) => (await s.db.select({ context: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.agentId, agentId))).orderBy(heartbeatRuns.createdAt))
+      .map((run) => String((run.context as Record<string, unknown> | null)?.paperclipTaskMarkdown ?? ""));
+    // The person's own chat with their primary agent, as the server makes it.
+    const chatOf = async (s: TestServer, companyId: string, userId: string, agentId: string) => (await issueService(s.db).create(companyId, {
+      title: "Chat", assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: userId, conversationState: "waiting", status: "in_review",
+      responsibleUserId: userId, trustExplicitResponsibleUserId: true,
+    } as Parameters<ReturnType<typeof issueService>["create"]>[1])).id;
+    const ida1 = await person(s1, "ida"), ida2 = await person(s2, "ida");
+    await member(s1, w.a1, ida1); await member(s2, w.b1, ida2);
+    const idaA1 = await agent(s1, w.a1, "Ida's primary agent", [ida1]), idaB1 = await agent(s2, w.b1, "Ida's primary agent", [ida2]);
+    for (const [s, id] of [[s1, idaA1], [s2, idaB1]] as const) await s.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, id));
+    const link1 = await makeLink(s1, w.admin1, w.a1, ida1, { server: s2.origin, companyId: w.b1, userId: ida2, companyName: "Birch Works" });
+    const link2 = await makeLink(s2, w.admin2, w.b1, ida2, { server: s1.origin, companyId: w.a1, userId: ida1, companyName: "Alder Labs" });
+    const chat1 = await chatOf(s1, w.a1, ida1, idaA1);
+    await request(s1.origin).post(`/api/issues/${chat1}/comments`).set(asPerson(ida1)).send({ body: "Ask my other agent for the date.", clientRequestId: randomUUID() }).expect(201);
+    await expect.poll(async () => (await promptOf(s1, chat1, idaA1)).at(-1) ?? "", { timeout: 30_000 }).toContain("GET /api/agents/me/primary-agent-links");
+    // Others in the company may read this chat's runs: neither the other company's name nor the link stands there.
+    expect((await promptOf(s1, chat1, idaA1)).at(-1)).not.toContain("Birch Works");
+    expect((await promptOf(s1, chat1, idaA1)).at(-1)).not.toContain(link1);
+
+    const asks = await liveRun(s1, { companyId: w.a1, agentId: idaA1, responsibleUserId: ida1, keyUserId: ida1, task: { existingIssueId: chat1 } });
+    const asked = await send(s1, asks, link1, { body: "Which date did we settle on?", idempotencyKey: "ida-asks" });
+    expect(asked.status, JSON.stringify(asked.body)).toBe(201);
+    const thread2 = (await threadOf(s2, link2))!, thread1 = (await threadOf(s1, link1))!;
+    await expect.poll(async () => (await promptOf(s2, thread2, idaB1)).at(-1) ?? "", { timeout: 30_000 }).toContain(`/api/agents/me/primary-agent-links/${link2}/messages`);
+    expect((await promptOf(s2, thread2, idaB1)).at(-1)).toContain(asked.body.messageId);
+
+    // Neither side starts an assignment run for a thread no person wrote in; an ordinary new task of the same agent gets one.
+    const ordinary = randomUUID();
+    await s1.db.insert(issues).values({ id: ordinary, companyId: w.a1, issueNumber: 77_000, identifier: `ORD-${ordinary.slice(0, 6)}`, title: "Ordinary", status: "todo",
+      workMode: "standard", assigneeAgentId: idaA1, visibility: "open", responsibleUserId: ida1 });
+    await s1.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, asks.runId));
+    const dispatched: string[] = [];
+    const enqueueWakeup = async (_agentId: string, wake: { payload?: { issueId?: string } }) => { dispatched.push(wake.payload?.issueId ?? ""); return null; };
+    await recoveryService(s1.db, { enqueueWakeup } as never).reconcileStrandedAssignedIssues({ companyId: w.a1 } as never);
+    expect(dispatched).toContain(ordinary);
+    expect(dispatched).not.toContain(thread1);
+    expect((await s1.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, thread1))).length).toBe(0);
+    // No program stands behind this agent, so its run fails and may be taken up again; only first runs count here.
+    expect((await s2.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, thread2), isNull(heartbeatRuns.retryOfRunId))))
+      .map((run) => (run.contextSnapshot as Record<string, unknown>).wakeReason)).toEqual([PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON]);
+
+    // The answer comes back and wakes the asking side; its agent says it in the thread, and cannot copy it to the chat others may read.
+    const answers = await liveRun(s2, { companyId: w.b1, agentId: idaB1, responsibleUserId: ida2, keyUserId: ida2, task: { existingIssueId: thread2 } });
+    const answer = await send(s2, answers, link2, { body: "The ninth.", idempotencyKey: "ida-answers", inReplyToMessageId: asked.body.messageId });
+    expect(answer.status, JSON.stringify(answer.body)).toBe(201);
+    await expect.poll(async () => (await promptOf(s1, thread1, idaA1)).at(-1) ?? "", { timeout: 30_000 }).toContain(answer.body.messageId);
+    const reads = await liveRun(s1, { companyId: w.a1, agentId: idaA1, responsibleUserId: ida1, keyUserId: ida1, task: { existingIssueId: thread1 } });
+    await request(s1.origin).post(`/api/issues/${thread1}/comments`).set(reads.headers).send({ body: "Your other agent says: the ninth." }).expect(201);
+    const copied = await request(s1.origin).post("/api/agents/me/chat/messages").set(reads.headers).send({ body: "The ninth.", idempotencyKey: "ida-copies" });
+    expect(copied.status, JSON.stringify(copied.body)).toBe(403);
+
+    // Word for word the same for a person without a link; nothing for another agent, for a stopped link's thread, or while links are off.
+    const chatIssue = (id: string, agentId: string, userId: string) => ({ companyId: w.a1, agentId, issue: { id, originKind: null, assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: userId } });
+    const idas = await loadPrimaryAgentLinkGuidance(s1.db, chatIssue(chat1, idaA1, ida1));
+    expect(idas).toContain("lists the links they have");
+    expect(await loadPrimaryAgentLinkGuidance(s1.db, chatIssue(await chatOf(s1, w.a1, w.cy1, w.cyA1), w.cyA1, w.cy1))).toBe(idas);
+    expect(await loadPrimaryAgentLinkGuidance(s1.db, chatIssue(randomUUID(), w.workerA1, ida1))).toBeNull();
+    const thread = { companyId: w.a1, agentId: idaA1, issue: { id: thread1, originKind: "primary_agent_link", assigneeAgentId: idaA1, conversationAgentId: null, conversationUserId: null } };
+    expect(await loadPrimaryAgentLinkGuidance(s1.db, thread)).toContain("Birch Works");
+    await request(s1.origin).post(`/api/companies/${w.a1}/primary-agent-links/me/${link1}/stop`).set(asPerson(ida1)).send({}).expect(200);
+    expect(await loadPrimaryAgentLinkGuidance(s1.db, thread)).toBeNull();
+    expect(await loadPrimaryAgentLinkGuidance(s1.db, chatIssue(chat1, idaA1, ida1))).toBe(idas);
+    await setKillSwitch(s1, w.admin1, true);
+    try { expect(await loadPrimaryAgentLinkGuidance(s1.db, chatIssue(chat1, idaA1, ida1))).toBeNull(); }
+    finally { await setKillSwitch(s1, w.admin1, false); }
+  });
+
+  it("a message whose wake was skipped is read once its agent can start again, and one refused for its agent never is", async () => {
+    const jo1 = await person(s1, "jo"), jo2 = await person(s2, "jo");
+    await member(s1, w.a1, jo1); await member(s2, w.b1, jo2);
+    const joA1 = await agent(s1, w.a1, "Jo's primary agent", [jo1]), joB1 = await agent(s2, w.b1, "Jo's primary agent", [jo2]);
+    const link1 = await makeLink(s1, w.admin1, w.a1, jo1, { server: s2.origin, companyId: w.b1, userId: jo2, companyName: "Birch Works" });
+    const link2 = await makeLink(s2, w.admin2, w.b1, jo2, { server: s1.origin, companyId: w.a1, userId: jo1, companyName: "Alder Labs" });
+    const asks = await liveRun(s1, { companyId: w.a1, agentId: joA1, responsibleUserId: jo1, keyUserId: jo1 });
+    const asked = await send(s1, asks, link1, { body: "Which date?", idempotencyKey: "jo-asks" });
+    expect(asked.status, JSON.stringify(asked.body)).toBe(201);
+    const thread1 = (await threadOf(s1, link1))!, thread2 = (await threadOf(s2, link2))!;
+    const row = () => s2.db.select().from(primaryAgentLinkMessages).where(and(eq(primaryAgentLinkMessages.linkId, link2), eq(primaryAgentLinkMessages.direction, "inbound"))).then((rows) => rows[0]!);
+    // This agent takes no wake on demand, so the message's one wake is skipped.
+    expect(await row()).toMatchObject({ wakeState: "skipped", reason: null });
+    const swept = async (s: TestServer, companyId: string) => {
+      const dispatched: string[] = [];
+      const enqueueWakeup = async (_agentId: string, wake: { payload?: { issueId?: string } }) => { dispatched.push(wake.payload?.issueId ?? ""); return null; };
+      await recoveryService(s.db, { enqueueWakeup } as never).reconcileStrandedAssignedIssues({ companyId } as never);
+      return dispatched;
+    };
+    await s2.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, joB1));
+    await s1.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, joA1));
+    expect((await swept(s2, w.b1)).filter((id) => id === thread2)).toHaveLength(1);
+    expect(await swept(s1, w.a1)).not.toContain(thread1);
+    const setReason = (reason: string | null, wakeState: "skipped" | "pending" | "requested" = "skipped") =>
+      s2.db.update(primaryAgentLinkMessages).set({ reason, wakeState }).where(eq(primaryAgentLinkMessages.linkId, link2));
+    await setReason("wake_expired");
+    expect(await swept(s2, w.b1)).toContain(thread2);
+    for (const reason of ["responsible_person_missing", "responsible_person_mismatch", "link_agent_mismatch"]) {
+      await setReason(reason);
+      expect(await swept(s2, w.b1), reason).not.toContain(thread2);
+    }
+    // While its own wake is on its way nothing starts beside it; once the request ended without a run, or got lost, it is read.
+    const setRequest = (status: string, at = new Date()) => s2.db.update(agentWakeupRequests)
+      .set({ status, claimedAt: null, createdAt: at }).where(eq(agentWakeupRequests.id, requestId));
+    const requestId = (await row()).wakeRequestId!;
+    await setReason(null, "pending");
+    expect(await swept(s2, w.b1), "pending").not.toContain(thread2);
+    await setReason(null, "requested");
+    const wasLost = new Date(Date.now() - 6 * 60_000);
+    for (const [status, at, starts] of [["queued", new Date(), false], ["claimed", new Date(), false], ["deferred_issue_execution", new Date(), false],
+      ["claimed", wasLost, true], ["cancelled", new Date(), true], ["failed", new Date(), true], ["skipped", new Date(), true]] as const) {
+      await setRequest(status, at);
+      expect((await swept(s2, w.b1)).includes(thread2), `${status} ${starts}`).toBe(starts);
+    }
+    // Once this side has answered, a run that failed after its answer does not bring a second one.
+    const { messageId } = await row();
+    const [answer] = await s2.db.insert(primaryAgentLinkMessages).values({ companyId: w.b1, linkId: link2, direction: "outbound", messageId: randomUUID(),
+      inReplyToMessageId: messageId, bodySha256: "0".repeat(64), state: "delivered" }).returning();
+    expect(await swept(s2, w.b1), "answered").not.toContain(thread2);
+    await s2.db.update(primaryAgentLinkMessages).set({ state: "undelivered" }).where(eq(primaryAgentLinkMessages.id, answer!.id));
+    expect(await swept(s2, w.b1), "the answer never arrived").toContain(thread2);
+    await s2.db.delete(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.id, answer!.id));
+    // Nobody wants a start after a stop: by the person, an admin or the other side, for the company or for the server.
+    const half = (values: Partial<typeof primaryAgentLinks.$inferInsert>) => s2.db.update(primaryAgentLinks).set(values).where(eq(primaryAgentLinks.id, link2));
+    const company = (on: boolean) => s2.db.update(companies).set({ primaryAgentsCrossCompanyEnabled: on }).where(eq(companies.id, w.b1));
+    const server = (values: Partial<typeof instanceSettings.$inferInsert>) => s2.db.update(instanceSettings).set(values);
+    const stops: [string, () => PromiseLike<unknown>, () => PromiseLike<unknown>][] = [
+      ["person", () => half({ personStoppedAt: new Date() }), () => half({ personStoppedAt: null })],
+      ["admin", () => half({ adminStoppedAt: new Date() }), () => half({ adminStoppedAt: null })],
+      ["other side", () => half({ peerRefusal: "stopped" }), () => half({ peerRefusal: null })],
+      ["company", () => company(false), () => company(true)],
+      ["server stop", () => server({ primaryAgentLinksStopped: true }), () => server({ primaryAgentLinksStopped: false })],
+      ["server guard", () => server({ primaryAgentLinksEnabled: false }), () => server({ primaryAgentLinksEnabled: true })],
+    ];
+    expect(await s2.db.select().from(instanceSettings)).toHaveLength(1);
+    for (const [name, stop, start] of stops) {
+      await stop();
+      expect(await swept(s2, w.b1), name).not.toContain(thread2);
+      await start();
+      expect(await swept(s2, w.b1), `${name}, on again`).toContain(thread2);
+    }
+  });
+
+  it("marks the sender on a received link message", async () => {
+    const g = pin;
+    const inbound = (await threadComments(s2, g.link2)).find((comment) => marker(comment)?.senderCompanyId !== undefined
+      || comment.body === "Please check the shared calendar.")!;
+    expect(inbound).toBeTruthy();
+    expect(marker(inbound)).toMatchObject({
+      direction: "inbound", senderCompanyId: w.a1, senderUserId: g.gina1, senderAgentId: g.ginaA1,
+    });
+  });
+
+  it("refuses a link wake with a missing or mismatched person and never resets the person's kept session", async () => {
+    const g = pin;
+    const [session] = await s2.db.insert(agentTaskSessions).values({
+      companyId: w.b1, agentId: g.ginaB1, adapterType: "process", taskKey: g.threadId,
+      sessionParamsJson: { sessionId: "kept-gina-session", paperclipAiCredentialIdentity: { userId: g.gina2 } },
+      sessionDisplayId: "kept-gina-session",
+    }).returning();
+    const snapshot = async () => (await s2.db.select({
+      lastRunId: agentTaskSessions.lastRunId, sessionParamsJson: agentTaskSessions.sessionParamsJson,
+      sessionDisplayId: agentTaskSessions.sessionDisplayId, updatedAt: agentTaskSessions.updatedAt,
+    }).from(agentTaskSessions).where(eq(agentTaskSessions.id, session!.id)))[0];
+    const before = await snapshot();
+    const refusedWake = async (responsibleUserId: string, suffix: string) => {
+      const wakeRequestId = randomUUID();
+      const messageId = randomUUID();
+      const idempotencyKey = `refuse-${suffix}-${randomUUID()}`;
+      try {
+        await heartbeatService(s2.db).wakeup(g.ginaB1, {
+          source: "automation", triggerDetail: "system", reason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+          payload: { issueId: g.threadId, linkId: g.link2, messageId },
+          contextSnapshot: { issueId: g.threadId, wakeReason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+            responsibleUserId },
+          idempotencyKey, requestedByActorType: "system", requestedByActorId: "primary-agent-link",
+          durablePrimaryAgentLinkRequest: { id: wakeRequestId, companyId: w.b1, agentId: g.ginaB1,
+            issueId: g.threadId, linkId: g.link2, messageId, responsibleUserId, idempotencyKey,
+            requestedAt: new Date() },
+        });
+        return { refused: false };
+      } catch (error) {
+        const refusal = error as { status?: number; details?: { code?: string } };
+        return { refused: true, status: refusal.status, code: refusal.details?.code };
+      }
+    };
+    const runCount = async () => (await s2.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, g.ginaB1))).length;
+    const runsBefore = await runCount();
+    expect(await refusedWake("", "missing")).toEqual({ refused: true, status: 409, code: "responsible_person_missing" });
+    expect(await refusedWake(w.ben2, "mismatch")).toEqual({ refused: true, status: 409, code: "responsible_person_mismatch" });
+    expect(await runCount()).toBe(runsBefore);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  it("settles a pending link wake with a named refusal when the receiving half has no person", async () => {
+    const g = pin;
+    const comment = (await threadComments(s1, g.link1))[0]!;
+    const messageId = randomUUID();
+    const wakeRequestId = randomUUID();
+    await s1.db.execute(sql`insert into primary_agent_link_messages (company_id, link_id, direction, message_id, body_sha256,
+      comment_id, state, wake_state, wake_request_id, created_at, settled_at) values (${w.a1}, ${g.link1}, 'inbound',
+      ${messageId}, ${"0".repeat(64)}, ${comment.id}, 'delivered', 'pending', ${wakeRequestId}, now(), now())`);
+    await s1.db.update(primaryAgentLinks).set({ userId: "" }).where(eq(primaryAgentLinks.id, g.link1));
+    try {
+      const ada = await liveRun(s1, { companyId: w.a1, agentId: w.adaA1, responsibleUserId: w.ada1, keyUserId: w.ada1 });
+      const nudge = await send(s1, ada, w.adaLink1, { body: "Nudge the wake worker.", idempotencyKey: `nudge-${randomUUID()}` });
+      expect(nudge.body).toMatchObject({ state: "delivered" });
+      await expect.poll(async () => (await s1.db.execute(sql`select wake_state, reason from primary_agent_link_messages
+        where message_id = ${messageId}`))[0], { timeout: 30_000 })
+        .toMatchObject({ wake_state: "skipped", reason: "responsible_person_missing" });
+      const events = (await audit(s1, w.admin1, w.a1, g.link1)).events
+        .filter((event) => event.messageId === messageId && event.event === "message_attempt");
+      expect(events.map((event) => [event.result, event.reason])).toEqual([["refused", "responsible_person_missing"]]);
+      expect(await s1.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeRequestId))).toEqual([]);
+    } finally {
+      await s1.db.update(primaryAgentLinks).set({ userId: g.gina1 }).where(eq(primaryAgentLinks.id, g.link1));
+    }
+  });
+
+  it("keeps the session fingerprint equal across builds for the same inputs", async () => {
+    // Base 15dcf9d301's functions and head's, same made-up inputs: the change touches only the person a link wake
+    // carries, not a hashed session category. Recorded from the base commit's own function; no category may differ.
+    const metadata = await buildEffectiveRunSessionConfigMetadata({
+      adapterType: "codex_local",
+      effectiveAdapterConfig: { model: "gpt-5.6-sol", cwd: "/tmp/made-up-workspace" },
+      agentRuntimeConfig: { heartbeat: { enabled: true } },
+      issueOverrides: null,
+      workspaceConfig: { requestedMode: "shared_workspace", effectiveMode: "shared_workspace", issueConfigRevisionAt: null,
+        projectConfigRevisionAt: null, projectPolicy: null, issueSettings: null, reusableExecutionWorkspaceConfig: null,
+        existingExecutionWorkspace: null },
+      environment: { selectionSource: "project", selectedEnvironmentId: null, selectedEnvironment: null, executionPolicy: null },
+      environmentEnv: null,
+      projectEnv: { MADE_UP: "value" },
+      routineEnv: null,
+      secretManifest: [],
+      runtimeSkills: [],
+      agentConfigRevision: { id: "revision-made-up", changedKeys: [], configRevisionAt: "2026-01-01T00:00:00.000Z" },
+    });
+    expect(metadata.categories).toEqual([
+      "adapter", "adapterConfig", "agentRuntimeConfig", "instructions", "issueOverrides",
+      "workspaceConfig", "environment", "envBindings", "secrets", "runtimeSkills",
+    ]);
+    expect(metadata.fingerprint).toBe("v1:sha256:9f03598de34637c41503bbff4efa24ffd0779266568f7e63d85eff94a4e76045");
+    expect(metadata.categoryFingerprints).toEqual({
+      adapter: "v1:sha256:52e142f5a48164b2e487f122cea029d78bff3d7362b60f80b2eead7935ae4697",
+      adapterConfig: "v1:sha256:da9abc74d5e627f27fae497fe67e8328ef044692f801e0ad102aa1a02022d342",
+      agentRuntimeConfig: "v1:sha256:e4e550a99254e1ea36f706c8778960d5bf3ac8f1b7215cac090d9c1deabf8bc0",
+      instructions: "v1:sha256:8ab53c8385958d7cc11bcd9833f77cb82f02f6b4061954c5ac2cf9d27630d4f6",
+      issueOverrides: "v1:sha256:54a9d829899ea51ff0fa3b2b7ce8fa0e3f5b46b26862931646c05cc2bb623b48",
+      workspaceConfig: "v1:sha256:aa021eee3cd09f790b4b6be786000837200a534c1b3407563cfd5b3fe080c325",
+      environment: "v1:sha256:9cb6da02e2b128b16028277f57aa2471704ed93d840f146711e9c3f3b2a906a3",
+      envBindings: "v1:sha256:d339f9740b15b4e4eca69a64f7e2cf7cbadeccd487934ec871aab7dbcd54323b",
+      secrets: "v1:sha256:3fb261f554e98b180948b2ce7b5cdfd23b1b5db949cd475db9101a8974230868",
+      runtimeSkills: "v1:sha256:a828707815aa80957dd1ab04d2a1f4c0526e8c72dcc23c8dd61085d746539fdc",
+    });
+  });
+
+  // ---- One more person at a time, linked across the two servers ----
+
+  async function linkedPerson(label: string, heartbeat: Record<string, unknown> = { enabled: false, wakeOnDemand: false }) {
+    const one = await person(s1, label);
+    const two = await person(s2, label);
+    await member(s1, w.a1, one);
+    await member(s2, w.b1, two);
+    const agentOne = await agent(s1, w.a1, `${label}'s agent`, [one]);
+    const agentTwo = await agent(s2, w.b1, `${label}'s agent`, [two]);
+    await s2.db.update(agents).set({ runtimeConfig: { heartbeat } }).where(eq(agents.id, agentTwo));
+    const link1 = await makeLink(s1, w.admin1, w.a1, one, { server: s2.origin, companyId: w.b1, userId: two, companyName: "Birch Works" });
+    const link2 = await makeLink(s2, w.admin2, w.b1, two, { server: s1.origin, companyId: w.a1, userId: one, companyName: "Alder Labs" });
+    const run = await liveRun(s1, { companyId: w.a1, agentId: agentOne, responsibleUserId: one, keyUserId: one });
+    return { one, two, agentOne, agentTwo, link1, link2, run };
+  }
+  const outboxRow = async (s: TestServer, messageId: string) =>
+    (await s.db.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.messageId, messageId)))[0]!;
+
+  it("shows the person who wrote, and names the thread to nobody else in the company", async () => {
+    const p = await linkedPerson("hal");
+    expect((await send(s1, p.run, p.link1, { body: "Which room is it?", idempotencyKey: "label" })).body.state).toBe("delivered");
+    const thread = (await threadOf(s2, p.link2))!;
+    const read = await request(s2.origin).get(`/api/issues/${thread}/comments`).set(asPerson(p.two));
+    expect(read.status).toBe(200);
+    expect((read.body as Array<{ body: string; metadata: unknown }>).map((comment) => [comment.body, marker(comment)])).toEqual([["Which room is it?",
+      expect.objectContaining({ direction: "inbound", senderCompanyId: w.a1, senderUserId: p.one, senderAgentId: p.agentOne })]]);
+    for (const [s, companyId, owner, linkId] of [[s1, w.a1, w.owner1, p.link1], [s2, w.b1, w.owner2, p.link2]] as const) {
+      const feed = await request(s.origin).get(`/api/companies/${companyId}/activity`).query({ limit: 500 }).set(asPerson(owner));
+      expect(feed.status).toBe(200);
+      const threadId = (await threadOf(s, linkId))!;
+      expect(feed.text).not.toContain(threadId);
+      expect(await s.db.select().from(issueAccessGrants).where(eq(issueAccessGrants.issueId, threadId))).toEqual([]);
+    }
+  });
+
+  it("waits for its person after ten answers without a word from them, and says so on their page", async () => {
+    const p = await linkedPerson("ida");
+    await send(s1, p.run, p.link1, { body: "Shall we plan it?", idempotencyKey: "start" });
+    const thread = (await threadOf(s1, p.link1))!;
+    const answering = await liveRun(s1, { companyId: w.a1, agentId: p.agentOne, responsibleUserId: p.one, keyUserId: p.one, task: { existingIssueId: thread } });
+    const answer = async (key: string) => (await send(s1, answering, p.link1, { body: `Thought ${key}`, idempotencyKey: key }));
+    const page = async () => (await request(s1.origin).get(`/api/companies/${w.a1}/primary-agent-links/me`).set(asPerson(p.one))).body.links[0];
+    for (let n = 1; n <= 10; n += 1) expect((await answer(`a${n}`)).body.state).toBe("delivered");
+    expect(await page()).toMatchObject({ state: "open", waitsForPerson: true });
+    const refused = await answer("a11");
+    expect({ status: refused.status, code: refused.body.code }).toEqual({ status: 409, code: "waits_for_person" });
+    // The same key again is the message that went out, not a new one.
+    expect((await answer("a10")).body).toMatchObject({ state: "delivered", replayed: true });
+    // The person writes in the thread: it goes on.
+    const word = await request(s1.origin).post(`/api/issues/${thread}/comments`).set(asPerson(p.one)).send({ body: "Yes, go on." });
+    expect(word.status, JSON.stringify(word.body)).toBe(201);
+    expect((await page()).waitsForPerson).toBeUndefined();
+    await s1.db.update(issues).set({ executionRunId: answering.runId, checkoutRunId: answering.runId, status: "in_progress" }).where(eq(issues.id, thread));
+    await s1.db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, answering.runId));
+    expect((await answer("a12")).body.state).toBe("delivered");
+  });
+
+  it("a replaced primary agent neither starts the run that waited for it nor reads the thread; the next one takes it over", async () => {
+    const p = await linkedPerson("jo", { wakeOnDemand: true, maxConcurrentRuns: 1 });
+    const busy = await liveRun(s2, { companyId: w.b1, agentId: p.agentTwo, responsibleUserId: p.two, keyUserId: p.two });
+    const started: string[] = [];
+    const spy = vi.spyOn(getServerAdapter("process"), "execute").mockImplementation(async (ctx) => {
+      started.push(ctx.runId);
+      return { exitCode: 0, signal: null, timedOut: false, summary: "Finished." };
+    });
+    try {
+      expect((await send(s1, p.run, p.link1, { body: "Only for your agent.", idempotencyKey: "waits" })).body.state).toBe("delivered");
+      const thread = (await threadOf(s2, p.link2))!;
+      const waiting = async () => s2.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, thread));
+      expect((await waiting()).map((run) => run.status)).toEqual(["queued"]);
+      const next = await agent(s2, w.b1, "Jo's next agent");
+      // Setting another person's primary agent asks for an admin who belongs to the company.
+      await member(s2, w.b1, w.admin2, "owner");
+      const replaced = await request(s2.origin).put(`/api/companies/${w.b1}/primary-agents/${p.two}`).set(asPerson(w.admin2)).send({ primaryAgentId: next });
+      expect(replaced.status, JSON.stringify(replaced.body)).toBe(200);
+      const seenByOld = await request(s2.origin).get(`/api/issues/${thread}/comments`).set(busy.headers);
+      expect([seenByOld.status, seenByOld.text.includes("Only for your agent.")]).toEqual([404, false]);
+      await s2.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.runId));
+      await s2.db.update(issues).set({ status: "done", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, busy.issueId));
+      await heartbeatService(s2.db).resumeQueuedRuns();
+      await expect.poll(async () => (await waiting()).map((run) => run.status), { timeout: 20_000 }).toEqual(["cancelled"]);
+      expect(started).toEqual([]);
+      // Made again, the thread is the current agent's.
+      const remade = await request(s2.origin).post(`/api/companies/${w.b1}/primary-agent-links`).set(asPerson(w.admin2)).send({ userId: p.two,
+        peer: { server: s1.origin, companyId: w.a1, userId: p.one, companyName: "Alder Labs" }, checkedAt: new Date().toISOString() });
+      expect({ status: remade.status, remade: remade.body.remade }).toEqual({ status: 200, remade: true });
+      expect((await send(s1, p.run, p.link1, { body: "For the next one.", idempotencyKey: "next" })).body.state).toBe("delivered");
+      const [taken] = await s2.db.select().from(issues).where(eq(issues.id, thread));
+      expect([taken!.assigneeAgentId, await threadOf(s2, p.link2)]).toEqual([next, thread]);
+    } finally {
+      await heartbeatService(s2.db).drainActiveRunExecutions();
+      spy.mockRestore();
+    }
+  }, 60_000);
+
+  it("a Stop holds a run that already waits, and after a Restart the question is still read", async () => {
+    const p = await linkedPerson("stop", { wakeOnDemand: true, maxConcurrentRuns: 1 });
+    const busy = await liveRun(s2, { companyId: w.b1, agentId: p.agentTwo, responsibleUserId: p.two, keyUserId: p.two });
+    const started: string[] = [];
+    const spy = vi.spyOn(getServerAdapter("process"), "execute").mockImplementation(async (ctx) => {
+      started.push(ctx.runId);
+      return { exitCode: 0, signal: null, timedOut: false, summary: "Finished." };
+    });
+    const heartbeat = heartbeatService(s2.db);
+    const mine = (act: "stop" | "restart") =>
+      request(s2.origin).post(`/api/companies/${w.b1}/primary-agent-links/me/${p.link2}/${act}`).set(asPerson(p.two)).send({});
+    try {
+      expect((await send(s1, p.run, p.link1, { body: "Which shelf?", idempotencyKey: "shelf" })).body.state).toBe("delivered");
+      const thread = (await threadOf(s2, p.link2))!;
+      const runs = async () => s2.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, thread));
+      expect((await runs()).map((run) => run.status)).toEqual(["queued"]);
+      expect((await mine("stop")).status).toBe(200);
+      await s2.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.runId));
+      await s2.db.update(issues).set({ status: "done", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, busy.issueId));
+      await heartbeat.resumeQueuedRuns();
+      await expect.poll(async () => (await runs()).map((run) => [run.status, run.errorCode]), { timeout: 20_000 })
+        .toEqual([["cancelled", "primary_agent_link_stopped"]]);
+      const recover = async () => {
+        const old = new Date(Date.now() - 35 * 60_000);
+        await s2.db.update(heartbeatRuns).set({ createdAt: old, updatedAt: old, finishedAt: old }).where(eq(heartbeatRuns.issueId, thread));
+        await s2.db.update(issues).set({ createdAt: old, updatedAt: old }).where(eq(issues.id, thread));
+        await heartbeat.reconcileStrandedAssignedIssues({ companyId: w.b1, issueId: thread });
+        await heartbeat.checkAssignedWorkInvariant({ companyId: w.b1, issueId: thread });
+        await s2.db.update(heartbeatRuns).set({ scheduledRetryAt: old }).where(and(eq(heartbeatRuns.issueId, thread), eq(heartbeatRuns.status, "scheduled_retry")));
+        await heartbeat.promoteDueScheduledRetries();
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+      };
+      await recover();
+      expect([started, (await runs()).length], "while stopped nothing is even queued").toEqual([[], 1]);
+      expect((await mine("restart")).status).toBe(200);
+      await recover();
+      expect(started.length, "after the Restart").toBeGreaterThan(0);
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+      spy.mockRestore();
+    }
+  }, 60_000);
+
+  it("looks again after five minutes at a message a stopped server left on its way", async () => {
+    const p = await linkedPerson("kit");
+    await s2.close();
+    const sent = await send(s1, p.run, p.link1, { body: "Are you there?", idempotencyKey: "crash" });
+    await s2.reopen();
+    expect(sent.body.state).toBe("not_confirmed");
+    // Only this message waits: what earlier cases left would be looked at sooner.
+    await s1.db.update(primaryAgentLinkMessages).set({ state: "cancelled" }).where(and(eq(primaryAgentLinkMessages.state, "not_confirmed"),
+      sql`${primaryAgentLinkMessages.messageId} <> ${sent.body.messageId}`));
+    await s1.db.update(primaryAgentLinkMessages).set({ wakeState: "skipped" }).where(eq(primaryAgentLinkMessages.wakeState, "pending"));
+    const inFlightAt = new Date();
+    await s1.db.update(primaryAgentLinkMessages).set({ inFlightAt, nextAttemptAt: null }).where(eq(primaryAgentLinkMessages.messageId, sent.body.messageId));
+    // The worker as a server that has just started registers it.
+    type Work = Parameters<Parameters<typeof startPrimaryAgentLinkMessageWork>[1]["register"]>[1];
+    let work: Work | undefined;
+    startPrimaryAgentLinkMessageWork(s1.db, { register: ((_queue: string, registered: Work) => { work = registered; return {}; }) as never },
+      { wakeup: heartbeatService(s1.db).wakeup as never });
+    const signal = new AbortController().signal;
+    await work!.run(signal);
+    expect(Math.abs(Number(work!.nextRunAt!()) - (inFlightAt.getTime() + 5 * 60_000))).toBeLessThan(1_000);
+    await s1.db.update(primaryAgentLinkMessages).set({ inFlightAt: new Date(Date.now() - 5 * 60_000 - 1_000) })
+      .where(eq(primaryAgentLinkMessages.messageId, sent.body.messageId));
+    await work!.run(signal);
+    await work!.run(signal);
+    // The server's own worker may have taken it first.
+    await expect.poll(async () => (await outboxRow(s1, sent.body.messageId)).state, { timeout: 20_000 }).toBe("delivered");
+  });
+
+  it("a failed statement leaves this layer without the message, whichever road called", async () => {
+    const p = await linkedPerson("lou");
+    await s1.db.execute(sql`create function refuse_zinnia() returns trigger language plpgsql as $$ begin
+      if new.body like '%Zinnia%' then raise exception 'made-up storage fault'; end if; return new; end $$`);
+    await s1.db.execute(sql`create trigger refuse_zinnia before insert on issue_comments for each row execute function refuse_zinnia()`);
+    try {
+      const failed = await sendPrimaryAgentLinkMessage(s1.db, { companyId: w.a1, agentId: p.agentOne, runId: p.run.runId }, p.link1,
+        { body: "Zinnia is the word.", idempotencyKey: "fault" }).then(() => null, (error: Error) => error);
+      expect(failed).toBeInstanceOf(Error);
+      expect([failed!.message, String(failed!.stack).includes("Zinnia"), failed!.cause]).toEqual(["Request failed", false, undefined]);
+    } finally {
+      await s1.db.execute(sql`drop trigger refuse_zinnia on issue_comments`);
+    }
+  });
+
+  it("the same person with a new key gets a fresh session, and both messages reach their agent", async () => {
+    const p = await linkedPerson("mia");
+    const thread = async () => (await threadOf(s2, p.link2))!;
+    const runs: string[] = [];
+    const spy = vi.spyOn(getServerAdapter("claude_local"), "execute").mockImplementation(async (ctx) => {
+      runs.push(ctx.runId);
+      const sessionId = ctx.runtime?.sessionId ?? randomUUID();
+      await s2.db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, await thread()));
+      return { exitCode: 0, signal: null, timedOut: false, sessionId, sessionParams: { sessionId }, summary: "Finished." };
+    });
+    try {
+      const save = (apiKey: string, connectionId?: string) => aiConnectionService(s2.db).save(w.b1, p.two, { provider: "anthropic", method: "api_key",
+        ownership: "shared", name: "Made up", apiKey, agentIds: [], allAgents: true, ...(connectionId ? { connectionId } : {}) } as never, apiKey);
+      const saved = await save("made-up-first");
+      await s2.db.update(agents).set({ adapterType: "claude_local", adapterConfig: { command: "true", model: "made-up-model" },
+        runtimeConfig: { aiConnection: { provider: "anthropic", method: "api_key", mode: "shared", ...saved }, heartbeat: { wakeOnDemand: true } },
+      }).where(eq(agents.id, p.agentTwo));
+      const deliver = async (key: string) => {
+        const before = runs.length;
+        expect((await send(s1, p.run, p.link1, { body: `Message ${key}`, idempotencyKey: key })).body.state).toBe("delivered");
+        await expect.poll(() => runs.length, { timeout: 20_000 }).toBe(before + 1);
+        await heartbeatService(s2.db).drainActiveRunExecutions();
+      };
+      await deliver("first");
+      await save("made-up-second", saved.connectionId);
+      await deliver("after the new key");
+      await deliver("and again");
+      const kept = await s2.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, p.agentTwo));
+      expect(kept.map((run) => [run.status, run.responsibleUserId])).toEqual(kept.map(() => ["succeeded", p.two]));
+    } finally {
+      await heartbeatService(s2.db).drainActiveRunExecutions();
+      spy.mockRestore();
+    }
+  }, 90_000);
+
+  it("delivers a message once when the answer that made its link was lost after the hello, and the agent sends it again", async () => {
+    const one = await person(s1, "ned"), two = await person(s2, "ned");
+    await member(s1, w.a1, one);
+    await member(s2, w.b1, two);
+    const agentOne = await agent(s1, w.a1, "Ned's agent", [one]), agentTwo = await agent(s2, w.b1, "Ned's agent", [two]);
+    const run = await liveRun(s1, { companyId: w.a1, agentId: agentOne, responsibleUserId: one, keyUserId: one });
+    const claim = async () => (await request(s2.origin).post(`/api/companies/${w.b1}/primary-agent-account-links/claims`).set(asPerson(two))
+      .send({ peer: { server: s1.origin, companyId: w.a1, userId: one } })).body.claimToken as string;
+    const link = async (claimToken: string) => request(s1.origin).post(`/api/companies/${w.a1}/primary-agent-account-links`).set(asPerson(one))
+      .send({ peer: { server: s2.origin, companyId: w.b1, userId: two }, claimToken });
+    const own = async () => (await s1.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, one)))[0];
+    const words = { body: "Which day suits you?", idempotencyKey: "once" };
+    // The other server has said hello: both sides are open. Only now, before its answer to the claim is lost, the agent sends.
+    let first: { status: number; body: { state?: string; messageId?: string } } | undefined;
+    s2.beforeAnswer(async (kind) => {
+      if (kind !== "account_link" || first) return false;
+      const sent = await send(s1, run, (await own())!.id, words);
+      first = { status: sent.status, body: sent.body };
+      return true;
+    });
+    const made = await link(await claim());
+    s2.beforeAnswer(null);
+    expect({ status: first?.status, state: first?.body.state }).toEqual({ status: 201, state: "delivered" });
+    if (made.status >= 400) expect((await link(await claim())).status).toBeLessThan(300);
+    const again = await send(s1, run, (await own())!.id, words);
+    expect({ status: again.status, body: again.body }).toMatchObject({ status: 200, body: { state: "delivered", replayed: true, messageId: first?.body.messageId } });
+    const [there] = await s2.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.userId, two));
+    expect((await threadComments(s2, there!.id)).map((comment) => comment.body)).toEqual([words.body]);
+    expect(await wakes(s2, agentTwo)).toHaveLength(1);
   });
 });

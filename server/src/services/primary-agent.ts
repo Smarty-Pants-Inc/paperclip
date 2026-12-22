@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, ne, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, type SQL } from "drizzle-orm";
 import { agentMemberships, agents, authUsers, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
@@ -53,12 +53,15 @@ function primaryAgentRows(db: Db, companyId: string, ...conditions: Array<SQL | 
 /**
  * The list of who is whose primary agent, for people and for primary agents alike. It is the one place a person's
  * own choice to leave their primary agent off the list applies. Delivery to a person's primary agent never reads
- * this list (primaryAgentOf).
+ * this list (primaryAgentOf). `only` is the instance operator's mark (experimental.principalAgentIds): when set, only
+ * those agents are listed.
  */
-export function listPrimaryAgents(db: Db, companyId: string, exclude: { userId?: string | null; agentId?: string | null } = {}) {
+export function listPrimaryAgents(db: Db, companyId: string, exclude: { userId?: string | null; agentId?: string | null } = {},
+  only?: readonly string[] | null) {
   return primaryAgentRows(db, companyId,
     exclude.userId ? ne(userCompanyPreferences.userId, exclude.userId) : undefined,
-    exclude.agentId ? ne(agents.id, exclude.agentId) : undefined)
+    exclude.agentId ? ne(agents.id, exclude.agentId) : undefined,
+    only ? inArray(agents.id, [...only]) : undefined)
     .orderBy(agents.name, userCompanyPreferences.userId);
 }
 
@@ -113,10 +116,38 @@ async function retireOtherBindings(tx: Db, companyId: string, agentId: string, n
 export function primaryAgentService(db: Db) {
   async function get(companyId: string, userId: string): Promise<PrimaryAgentPreference> {
     const row = await db.query.userCompanyPreferences.findFirst({ where: preferenceWhere(companyId, userId) });
-    return { companyId, userId, primaryAgentId: row?.primaryAgentId ?? null, initialized: row?.primaryAgentInitialized ?? false };
+    return {
+      companyId, userId, primaryAgentId: row?.primaryAgentId ?? null, initialized: row?.primaryAgentInitialized ?? false,
+      listed: row?.primaryAgentListed ?? true,
+    };
   }
   return {
     get,
+    /**
+     * The person's own choice to keep their primary agent on or off other people's SMARTIES list. The route lets only
+     * the signed-in person reach this, for their own row. It changes nothing else: the agent keeps its owner, its
+     * conversation and its messages. The choice stays with the person when their primary agent changes.
+     */
+    async setListed(companyId: string, userId: string, listed: boolean) {
+      const result = await db.transaction(async tx => {
+        const txDb = tx as unknown as Db;
+        await tx.insert(userCompanyPreferences).values({ companyId, userId }).onConflictDoNothing();
+        const [locked] = await tx.select().from(userCompanyPreferences).where(preferenceWhere(companyId, userId)).for("update");
+        if ((locked?.primaryAgentListed ?? true) === listed) {
+          return { preference: await primaryAgentService(txDb).get(companyId, userId), publication: null };
+        }
+        await tx.update(userCompanyPreferences).set({ primaryAgentListed: listed, updatedAt: new Date() })
+          .where(preferenceWhere(companyId, userId));
+        const { publication } = await persistActivity(txDb, {
+          companyId, actorType: "user", actorId: userId, action: "primary_agent.listing_updated",
+          // Company-visible, like the other preference records: whose row and the new choice, never the agent.
+          entityType: "user_preference", entityId: userId, details: { listed },
+        });
+        return { preference: await primaryAgentService(txDb).get(companyId, userId), publication };
+      });
+      if (result.publication) publishActivity(result.publication);
+      return result.preference;
+    },
     /**
      * An instance admin sets ANOTHER named person's primary agent. Under the agent's row lock and then the person's
      * preference row lock (the order `set` takes): the person must be an active member, the agent live and not held

@@ -3,8 +3,10 @@ import { check, index, integer, jsonb, pgTable, text, timestamp, uniqueIndex, uu
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { issues } from "./issues.js";
+import { primaryAgentAccountLinks } from "./primary_agent_account_links.js";
 
 export type PrimaryAgentLinkEndedReason = "membership_ended" | "primary_agent_replaced";
+export type PrimaryAgentLinkMadeByKind = "admin" | "person";
 export type PrimaryAgentLinkPeerRefusal = "stopped" | "paused";
 
 /**
@@ -28,6 +30,8 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   checkedAt: timestamp("checked_at", { withTimezone: true }).notNull(),
   localIssuer: text("local_issuer").notNull(),
   madeByUserId: text("made_by_user_id"),
+  madeByKind: text("made_by_kind").$type<PrimaryAgentLinkMadeByKind>().notNull().default("admin"),
+  accountLinkId: uuid("account_link_id").references(() => primaryAgentAccountLinks.id, { onDelete: "set null" }),
   madeAt: timestamp("made_at", { withTimezone: true }).notNull().defaultNow(),
   personStoppedAt: timestamp("person_stopped_at", { withTimezone: true }),
   adminStoppedAt: timestamp("admin_stopped_at", { withTimezone: true }),
@@ -49,6 +53,23 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   peerGeneration: integer("peer_generation"),
   /** This half's generation when both halves last confirmed their generations in a signed `hello` exchange. */
   confirmedGeneration: integer("confirmed_generation"),
+  /**
+   * The exchange's own events, kept as state on the half and never as audit rows: how many times the two
+   * generations were confirmed, refused by the other half, refused here, or found to need a re-issue, and the
+   * last time and generations of each. The audit holds only acts by people and admins and the recorded ends.
+   */
+  confirmCount: integer("confirm_count").notNull().default(0),
+  lastConfirmedAt: timestamp("last_confirmed_at", { withTimezone: true }),
+  peerRefusalCount: integer("peer_refusal_count").notNull().default(0),
+  peerRefusalGeneration: integer("peer_refusal_generation"),
+  inboundRefusalCount: integer("inbound_refusal_count").notNull().default(0),
+  lastInboundRefusalAt: timestamp("last_inbound_refusal_at", { withTimezone: true }),
+  lastInboundRefusalReason: text("last_inbound_refusal_reason"),
+  lastInboundRefusalGeneration: integer("last_inbound_refusal_generation"),
+  lastInboundRefusalPeerGeneration: integer("last_inbound_refusal_peer_generation"),
+  reissueNeededCount: integer("reissue_needed_count").notNull().default(0),
+  /** The other half's refusals of this half's statements in a row; the second marks the half "needs re-issue". */
+  assertionRefusalCount: integer("assertion_refusal_count").notNull().default(0),
   threadIssueId: uuid("thread_issue_id").references(() => issues.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -66,6 +87,10 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   peerRefusalCheck: check(
     "primary_agent_links_peer_refusal_check",
     sql`${table.peerRefusal} is null or ${table.peerRefusal} in ('stopped', 'paused')`,
+  ),
+  madeByKindCheck: check(
+    "primary_agent_links_made_by_kind_check",
+    sql`${table.madeByKind} in ('admin', 'person')`,
   ),
 }));
 
@@ -139,8 +164,8 @@ export const primaryAgentLinkSigningKeys = pgTable("primary_agent_link_signing_k
 }));
 
 /**
- * Statement ids already accepted for `hello` and `stop`, kept until the statement could no longer verify, so a
- * replay is refused across restarts and server processes.
+ * Replay keys for accepted controls. The jti field holds kind, generation and an id digest. A newer
+ * stop can cover older keys through their expiry, across restarts and server processes.
  */
 export const primaryAgentLinkSeenStatements = pgTable("primary_agent_link_seen_statements", {
   id: uuid("id").primaryKey().defaultRandom(),

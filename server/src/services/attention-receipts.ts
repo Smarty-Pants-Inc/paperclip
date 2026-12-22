@@ -25,7 +25,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
-import { firstApprovalIssueId } from "./approval-visibility.js";
+import { firstApprovalIssueId, readableApprovalResponsibleUserId } from "./approval-visibility.js";
 import {
   approvalTitle,
   escalateStaleAudience,
@@ -121,7 +121,7 @@ export async function resolveAttentionCardAudience(
       if (evaluateAgentInvokability(addressee, companyAgentRows).invokable
         && !(await addresseeRefusedCardIds(db, companyId, [{ ...row, id: source.sourceId }])).has(source.sourceId)) return null;
     }
-    input = { issueId: row.issueId, addresseeUserId: row.addresseeUserId };
+    input = { issueId: row.issueId, addresseeUserId: row.addresseeUserId, skipsServiceAccounts: true };
     title = row.title ?? row.summary ?? interactionLabel(row.kind);
     since = row.createdAt;
     required = row.required === true;
@@ -132,13 +132,14 @@ export async function resolveAttentionCardAudience(
         payload: approvals.payload,
         requestedByUserId: approvals.requestedByUserId,
         issueId: firstApprovalIssueId(),
+        readableApprovalUserId: readableApprovalResponsibleUserId(),
         updatedAt: approvals.updatedAt,
       })
       .from(approvals)
       .where(and(eq(approvals.companyId, companyId), eq(approvals.id, source.sourceId)))
       .limit(1);
     if (!row) return null;
-    input = { issueId: row.issueId ?? null, requestedByUserId: row.requestedByUserId };
+    input = { issueId: row.issueId ?? null, requestedByUserId: row.requestedByUserId, readableApprovalUserId: row.readableApprovalUserId, skipsServiceAccounts: true };
     title = approvalTitle(row.type, row.payload);
     since = row.updatedAt;
     required = true;
@@ -170,7 +171,7 @@ export async function resolveAttentionCardAudience(
       .where(and(eq(decisions.companyId, companyId), eq(decisions.id, source.sourceId)))
       .limit(1);
     if (!row) return null;
-    input = { issueId: row.originIssueId };
+    input = { issueId: row.originIssueId, skipsServiceAccounts: true };
     title = row.title;
     since = row.createdAt;
     required = false;
@@ -181,6 +182,7 @@ export async function resolveAttentionCardAudience(
   ]);
   const companyConfig = {
     defaultDecisionOwnerUserId: config.defaultDecisionOwnerUserId,
+    defaultDecisionOwnerIsServiceAccount: config.defaultDecisionOwnerIsServiceAccount,
     budgetOwnerUserId: config.budgetOwnerUserId,
   };
   const ctx = input.issueId ? contexts.get(input.issueId) ?? null : null;
@@ -191,6 +193,7 @@ export async function resolveAttentionCardAudience(
     now,
     companyConfig,
     ctx,
+    skipsServiceAccounts: input.skipsServiceAccounts,
   });
   return { audience, issueId: input.issueId, title };
 }

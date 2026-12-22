@@ -8,20 +8,33 @@ message that same person's primary agent in another company. The two companies
 can be on one server or on two. Each company keeps its own **half** of the link,
 and each half governs both directions at its own end.
 
-Only an instance admin makes a link. The person stops and restarts their own
-link. An instance admin may stop any one link. Three switches pause links while
-they are set, and are never written onto a link:
+A signed-in person links their own accounts in two companies on one server in
+one call (`POST /api/companies/{companyId}/primary-agent-account-links`): both
+halves are checked and written in one transaction and confirmed by the
+automatic `hello`. Across two servers they make a one-time code on one of them
+(`POST .../primary-agent-account-links/claims`, valid for ten minutes) and give it
+to the same call on the other. The other server says `hello` before it answers: once
+that has arrived the link stands, even when the answer is lost. When neither
+arrives, or when a link has ended because the person's primary agent changed or their membership came back,
+they make a new code and call again: a half that exists stays as it is, an ended
+one opens again, and a stop is never lifted. An instance admin may still make, stop, restart and re-issue
+an administrative link. The person stops and restarts their own link. An
+instance admin may stop any one link. Three switches pause links while they are
+set, and are never written onto a link:
 
 - the company's own setting (`PUT /api/companies/{companyId}/primary-agents-cross-company`), on by default;
 - the server's kill switch, `primaryAgentLinksStopped` in `PATCH /api/instance/settings/general`;
 - the instance guard, `enablePrimaryAgentLinks` in `PATCH /api/instance/settings/experimental`.
 
-The guard is off by default, and a missing or invalid value reads as off. While
-it is off, no link can be made or remade, every half is paused, the exchange
-refuses every call, and the link key sets are not served. Only an instance admin
-changes the guard or the kill switch, signed in. A Cloud experimental-settings
-manager cannot change the guard, and an assistant connection cannot change
-either.
+The guard is off by default, also after an upgrade: an instance admin turns it on
+for the server with `enablePrimaryAgentLinks: true`. While it is off, no link can
+be made or remade, every half is paused, the exchange refuses every call, and the
+link key sets are not served.
+Both are kept apart from the other settings, so neither a damaged setting nor an
+older version of the server that saves the settings can turn links on again.
+Only an instance admin changes the guard or the kill switch. A Cloud
+experimental-settings manager cannot change the guard, and an assistant
+connection cannot change either.
 
 ## What is trusted, and what is not
 
@@ -37,9 +50,10 @@ passes only public facts: an address, a company id and a user id.
   key set from the address the instance admin recorded on its own half, never from
   the statement.
 - **What a verified statement proves:** which company of which server sent the
-  call, and for which of that company's people, as mapped on both servers by an
-  instance admin. Every local identity, target and label comes from the receiving
-  server's own half.
+  call, and for which of that company's people. A one-server person link maps
+  the person's own local account in both companies; an administrative link maps
+  them as recorded on both servers by an instance admin. Every local identity,
+  target and label comes from the receiving server's own half.
 - **What it does not prove:** which agent or run on the other server asked, or
   that the other server checked its own person, membership, setting or primary
   agent. A dishonest or compromised linked company can call as any of **its
@@ -62,13 +76,34 @@ passes only public facts: an address, a company id and a user id.
 | `sub` | `primary-agent-link-user:{sender's user id}` |
 | `aud` | `{receiver origin}/api/primary-agent-link-exchange`, exactly |
 | `to_company`, `to_user` | the receiving company and person, which must match the receiver's half |
-| `kind` | `hello`, `stop` or `message`, equal to the body's `kind` |
+| `kind` | `hello` or `stop`, equal to the body's `kind` |
 | `body_sha256` | SHA-256 of the exact request body |
 | `iat`, `nbf`, `exp`, `jti` | `nbf` = `iat`, `exp` at most `iat` + 60 s, a fresh `jti` on every attempt |
 
-The receiver accepts a statement from `iat` − 30 s to `exp` + 30 s, a window of
-at most 120 seconds. It refuses a `hello` or `stop` whose `jti` it has already
-seen. That store survives restarts and is shared by every server process. The
+The receiver accepts a statement from `iat` − 30 s to `exp` + 30 s, a window of at
+most 120 seconds. It refuses a `hello` or `stop` whose `jti` it has already seen.
+The replay store survives restarts and is shared by every server process. A half
+holds at most 20 keys (kind, generation and a digest of the statement id). They
+normally last about 91 seconds. A switch turned on again during a pass can send
+another `hello` at the same generation. An extra `hello` at capacity gets
+`429 statement_limit`.
+
+A new stop advances the generation. It covers older keys and any hello at its
+own generation **before** the limit is applied, in the same transaction as the
+stop. The stop key lasts at least until all covered keys would have expired.
+At capacity only a covered slot can be reused, without shortening its expiry.
+The receiver tries to remove expired slots at startup. It also removes them
+on the half's next verified statement, only after the last second of allowed
+clock skew.
+Even after re-issue the receiver refuses earlier generations and a hello at the
+stopped generation while that key is live. A repeated id not covered by a stop
+gets `409 statement_replayed`; covered statements get `409 stale_generation`.
+Repeated stops with fresh ids at one unchanged generation still have the limit.
+Restart advances again, so its hello can confirm the link.
+
+Two refused `hello` statements of this server in a row mark the half "needs
+re-issue"; that run is counted on the half itself, so a restart or a second
+process does not lose it. The
 body is at most 128 KiB, checked before anything parses it, on HTTP and on the
 in-process path alike.
 
@@ -79,12 +114,16 @@ off, it answers `409 paused` and fetches nothing.
 ### Keys and rotation
 
 A link key set is cached for five minutes, as its `Cache-Control` says. On an
-unknown key id it is read again, at most once every 60 seconds per company. A planned
-rotation publishes the next key 24 hours before it signs, so receivers see no
-gap. After an **emergency rotation**, a receiver can keep trusting the retired key
-from its cache for up to five minutes. An admin's stop of a half, or turning the
-kill switch on, drops the cached key sets at once. A key set that cannot be read
-refuses that call, but never marks a half "needs re-issue".
+unknown key id it is read again, at most once every 60 seconds per issuer (the
+other company's key-set address). That is a best-effort cooldown: two first reads
+at the same moment can both fetch, and dropping the cached sets resets it. A
+planned rotation publishes the next key 24 hours before it signs, so receivers see
+no gap. After an **emergency rotation**, a receiver can keep trusting the retired
+key from its cache for up to five minutes. An admin's stop of a half, or turning
+the kill switch on, drops the cached key sets at once. A key set past its five
+minutes is not trusted until it is read again. While it cannot be read, calls are
+refused with `503 server_error`, the address is asked at most once every ten
+seconds, and no half is marked "needs re-issue".
 
 ## Stop history
 
@@ -96,8 +135,11 @@ generations (this half's and the other's) are confirmed only by a successful
 generations it was accepted on. It may be sent only while they are still the
 confirmed ones, and the receiver checks them again.
 
-- A stop tells the other server once, only while contact is on here. With contact
-  off nothing is sent: the other side learns at its next call.
+- Stop takes effect here before its one notice. With contact off here nothing is
+  sent. A missing or negative acknowledgement logs a warning but cannot undo the
+  stop. A server that missed the notice can still show Open indefinitely. It
+  sends no periodic hello. A later exchange, such as a hello after a switch
+  cycle there, can reveal the stop. Restart here sends a hello if usable.
 - Turning a switch back on says `hello` to every half that is usable again and not
   confirmed now, in batches of ten: one batch inside the call that changed the
   switch, and the rest in later passes, one batch each second. A half the person
@@ -150,14 +192,51 @@ Refusals: `409 peer_conflict` (with the existing `link`); `422 links_disabled`,
 ## The person's routes
 
 These take the person signed in (a session, or the local board), for their own
-links only. Agents and API keys are refused with `403 signed_in_person_required`.
-Another person's link answers `404`.
+links only. Agents, API keys and Cloud support logins are refused with
+`403 signed_in_person_required`. Another person's link answers `404`, and a
+person who is no longer an active member of the company sees no link there and
+can neither stop nor restart one. When the other account is already linked with
+someone else here, the person's own make answers `409 peer_conflict` with
+`link: null`.
 
 | Method | Path | Answers |
 |--------|------|---------|
 | GET | `/api/companies/{companyId}/primary-agent-links/me` | `200 { links }`: label, state, stop, `canStop`, `canRestart` |
 | POST | `/api/companies/{companyId}/primary-agent-links/me/{linkId}/stop` | `200 { links }` |
 | POST | `/api/companies/{companyId}/primary-agent-links/me/{linkId}/restart` | `200 { links }` (clears only the person's own Stop) |
+
+## Messages
+
+These take a person's current primary agent, in its own running, task-bound run for
+that person, with a standard credential.
+
+| Method | Path | Body | Answers |
+|--------|------|------|---------|
+| GET | `/api/agents/me/primary-agent-links` | | `200 { links }`: label, state, thread |
+| POST | `/api/agents/me/primary-agent-links/{linkId}/messages` | `{ body, idempotencyKey, inReplyToMessageId? }` | `201` or, for the same key again, `200` with the same message |
+
+- Each server keeps one private thread for the link: the person's, assigned to their
+  current primary agent there. Only those two read it, whatever another agent may read
+  for its owner. No grant or feed row names it.
+- A delivered message wakes the agent on the other side once. When a primary agent is
+  replaced, or the person's membership ends, the thread is taken from it at once: a run
+  that still waits is not started. The next agent gets it with the first message after
+  the link is made again.
+- A message without an answer is tried again for 24 hours, also after a restart, and is
+  delivered once.
+- **An agent answers from the thread at most ten times without a word from its person.**
+  Then its send gets `409 waits_for_person`, and the person's page shows
+  `waitsForPerson: true`. It goes on once the person writes in the thread, or has the
+  agent send from another task or from their chat. Each side counts its own answers.
+- A half sends and receives at most 120 messages in an hour (`429 link_rate_limited`).
+- **The agent is told, in its prompt.** In a person's chat with their primary agent: where
+  links are listed and how to write over one. Others in the company may read that chat and
+  its runs, so the text is the same for every person, with a link or without. In the
+  link's thread, which only the two read: that a comment there stays in this company,
+  which call carries an answer back, and the id of the newest message. No message text.
+- A thread nobody has written in starts no run of its own: on the receiving side the
+  message's one wake does, on the sending side nothing is owed. An answer is not copied
+  into the person's chat, because others in the company may read that chat.
 
 ## Between servers
 
@@ -168,15 +247,74 @@ Another person's link answers `404`.
 
 Exchange refusals: `401 assertion_invalid`, `404 no_link`, `409 stopped`,
 `paused`, `stale_generation` or `statement_replayed`, `413 body_too_large`,
-`422 envelope_invalid`. No company name is ever sent. The person's label for the
+`422 envelope_invalid`, `429 statement_limit`, and `503 server_error` while the
+sender's key set cannot be read: a set older than five minutes is not trusted until
+it is read again. The sender tries again later, and nothing is marked for re-issue. No company name is ever sent. The person's label for the
 other company comes only from the admin's make call.
+
+## Storage limits
+
+- A company keeps up to 1,024 halves, at most 256 with any one other company
+  across all addresses. A stop or end keeps its slot and history. At capacity,
+  a new half gets `409 link_limit`; an existing one can still be read or remade.
+  A person's own link takes a slot in each company; when the other server's company
+  is full, nothing is left on either. Normalized server origins and the local maker
+  id each have a 1,024-byte limit (`422 link_field_too_long`).
+- A person keeps at most 64 claims in a company (`409 link_limit`). An unused claim
+  goes a day after it expires.
+- All of a company's links share up to 32 signing keys. The last slot is
+  unavailable to a planned rotation. Before adding a key, the server removes
+  only keys retired for more than 24 hours, never an active, next or retiring
+  key. With no slot, key creation fails (`link_key_limit`). A notice that
+  cannot be signed does not roll back the local change. There is no link-key
+  rotation endpoint here; the workload identity route uses a separate key set.
+- Apply the control limit independently to the person's stops and restarts
+  and to admin changes (make, remake, re-issue, stop and restart) plus
+  recorded ends, not once per actor id.
+- The last hour's 60 control changes on a half, and 60 changes of each switch
+  (the company's own, the kill switch and the guard) in a company, count
+  separately. At any of these limits, changes that restore contact or
+  re-issue a link wait (`429 link_change_limit`). Stops, recorded ends and
+  switches cutting contact still work and count. Since clearing a cutoff
+  needs an admitted change, at most one extra personal stop, admin stop and
+  end per half and one extra cutoff per switch can follow: at most 123 rows
+  per half plus 183 per company per hour. What messages record is not counted here.
+- Audit inserts are limited to 8 KiB of UTF-8 (`422 link_audit_too_large`).
+  For an admin stop or company Off, a user id over 1,024 bytes or shaped
+  like an activity reference is stored by reference to the same transaction's
+  company activity. The admin view and audit show the full id. No audit
+  history is truncated or aged out.
 
 ## Logs and audit
 
 The exchange, the admin routes and the person's routes are private in HTTP logs.
-The logs record only the method, a fixed route name and the status: never headers
-(the statement), bodies or error text. The link audit holds ids, results, reasons
+The logs record only the method, a fixed route name and the status, and for a
+server fault its type, code and stack frames: never headers (the statement),
+bodies or error text. The link audit holds ids, results, reasons
 and generations, never message text, a key or a statement. Each message has one
 settlement per link and direction. Link activity is the person's own: it is
 hidden from company feeds, and the company event bus carries only an
 invalidation.
+
+The audit holds changes by people and admins on a half (made, remade, stopped,
+restarted, re-issued), the recorded ends, and switch changes. A switch change is
+one company-level row (no half named) for each real change, never one row
+per link. A recorded end (`membership_ended`, `primary_agent_replaced`) is
+written when this server first notices it, which can
+be during an incoming `hello` or a switch pass: one `link_stopped` audit row and
+one activity row per newly recorded end, never per repeat.
+
+The exchange's own events are kept on each half as counts: confirmations (with the
+last time), refusals by the other half (with the time and generation of the last
+one; a later confirmation, remake or re-issue clears that time), refusals here
+(with the last time, reason and generations), and re-issues needed (a count only;
+the half's own "needs re-issue" mark carries the current reason and time). They
+are in the `exchange` field of the admin's list, and the person sees when their
+link was last confirmed. So nothing the other server sends writes an audit row of
+its own, and switch cycles add only the company-level row for each real change. A
+`hello` that confirms generations already confirmed, a `stop` already recorded,
+and a refusal with the same reason and generations as the last one change nothing
+on the half and write no audit row. A repeated refusal at a new local generation
+updates its time, generation and count. A late refusal from a previous local
+generation cannot replace newer state. Writes for a half match its company.
+The best-effort startup sweep removes expired replay slots across all companies by expiry alone.

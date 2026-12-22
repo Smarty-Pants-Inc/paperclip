@@ -51,7 +51,7 @@ export const PRIMARY_AGENT_LINK_PEER_REFUSALS = ["stopped", "paused"] as const;
 export type PrimaryAgentLinkPeerRefusal = (typeof PRIMARY_AGENT_LINK_PEER_REFUSALS)[number];
 
 /** What one server may send the other. `message` is registered by the messaging layer. */
-export const PRIMARY_AGENT_LINK_EXCHANGE_KINDS = ["hello", "stop", "message"] as const;
+export const PRIMARY_AGENT_LINK_EXCHANGE_KINDS = ["hello", "stop", "message", "account_link"] as const;
 export type PrimaryAgentLinkExchangeKind = (typeof PRIMARY_AGENT_LINK_EXCHANGE_KINDS)[number];
 
 export const PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES = [
@@ -74,6 +74,12 @@ export const PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES = [
 export type PrimaryAgentLinkAuditEventType = (typeof PRIMARY_AGENT_LINK_AUDIT_EVENT_TYPES)[number];
 
 /** Every machine code a link route or the exchange between servers answers with. */
+/**
+ * Maximum live replay keys per half. A stop supersedes older keys before this limit is applied.
+ * Extra hellos and repeated stops at capacity are refused with 429 `statement_limit`.
+ */
+export const PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF = 20;
+
 export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   // Admin routes (make, list, stop, restart, re-issue, audit).
   instanceAdminRequired: "instance_admin_required",
@@ -90,9 +96,14 @@ export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   checkedAtRequired: "checked_at_required",
   // The person's own routes.
   signedInPersonRequired: "signed_in_person_required",
+  claimRequired: "claim_required",
   // The exchange between servers.
   assertionInvalid: "assertion_invalid",
   noLink: "no_link",
+  claimInvalid: "claim_invalid",
+  claimExpired: "claim_expired",
+  claimReplayed: "claim_replayed",
+  linkLimit: "link_limit",
   stopped: "stopped",
   paused: "paused",
   messageIdConflict: "message_id_conflict",
@@ -101,6 +112,7 @@ export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   linkRateLimited: "link_rate_limited",
   staleGeneration: "stale_generation",
   statementReplayed: "statement_replayed",
+  statementLimit: "statement_limit",
   // An agent's own routes (messages).
   notAPrimaryAgent: "not_a_primary_agent",
   notLinkPerson: "not_link_person",
@@ -199,6 +211,11 @@ export interface PrimaryAgentLink {
   peerConfirmedAt: string | null;
   peerRefusal: PrimaryAgentLinkPeerRefusal | null;
   peerRefusalAt: string | null;
+  /**
+   * The exchange's own events on this half, kept as counts with the last time and generations (they write no
+   * audit row): confirmations, refusals by the other half, refusals here, and times a re-issue was needed.
+   */
+  exchange: PrimaryAgentLinkExchangeState;
   /** This half's stop generation, the other half's as it last stated, and whether both are confirmed now. */
   stopGeneration: number;
   peerGeneration: number | null;
@@ -207,8 +224,27 @@ export interface PrimaryAgentLink {
   reissueReason: string | null;
   threadIssueId: string | null;
   madeBy: string | null;
+  /** How this half was made: an instance admin's admin route, or the signed-in person's own account link. */
+  madeByKind: "admin" | "person";
+  /** The account-link row that ties both halves of a person-made link, or null for an admin-made half. */
+  accountLinkId: string | null;
   madeAt: string;
   updatedAt: string;
+}
+
+export interface PrimaryAgentLinkExchangeState {
+  confirmations: number;
+  lastConfirmedAt: string | null;
+  peerRefusals: number;
+  lastPeerRefusalAt: string | null;
+  /** This half's generation the other half refused. */
+  lastPeerRefusalGeneration: number | null;
+  refusalsHere: number;
+  lastRefusalHereAt: string | null;
+  lastRefusalHereReason: string | null;
+  /** This half's generation and the other half's stated one when this half last refused it. */
+  lastRefusalHereGenerations: { local: number | null; peer: number | null } | null;
+  reissuesNeeded: number;
 }
 
 /** The person's own view of one of their halves. Nothing about the other company but the label they were given. */
@@ -225,11 +261,15 @@ export interface PrimaryAgentLinkForPerson {
   canStop: boolean;
   threadIssueId: string | null;
   peerConfirmedAt: string | null;
+  /** When both halves last confirmed their generations. */
+  lastConfirmedAt: string | null;
   /**
    * What this person's primary agent here is still running for the link (filled once messages exist; null
    * until then). It never describes the other company's work: only local runs started by a link message.
    */
   runningWork: PrimaryAgentLinkRunningWork[] | null;
+  /** True while this person's primary agent has answered so often without a word from them that it waits for one. */
+  waitsForPerson?: true;
 }
 
 export interface PrimaryAgentLinkRunningWork {
@@ -241,6 +281,13 @@ export interface PrimaryAgentLinkRunningWork {
 
 export interface MakePrimaryAgentLinkResult {
   link: PrimaryAgentLink;
+  created: boolean;
+  remade: boolean;
+}
+
+export interface MakeOwnAccountLinkResult {
+  /** The person's own view of both halves (the initiating company's first, the other company's second). */
+  links: PrimaryAgentLinkForPerson[];
   created: boolean;
   remade: boolean;
 }
@@ -280,9 +327,14 @@ export interface PrimaryAgentLinkExchangeEnvelope {
   peerGeneration?: number;
   messageId?: string;
   inReplyToMessageId?: string | null;
+  /** For `message`: the sending primary agent, signed in the body; a marker only, never authority. */
+  senderAgentId?: string;
   body?: string;
   /** For `stop`: the coarse reason the sender's half refuses now. */
   refusal?: PrimaryAgentLinkPeerRefusal;
+  /** For `account_link`: the single-use token minted on the peer by the signed-in person. */
+  claimId?: string;
+  claimToken?: string;
 }
 
 /** The claims of a signed link statement. */

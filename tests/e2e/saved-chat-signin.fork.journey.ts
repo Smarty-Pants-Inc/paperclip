@@ -140,18 +140,20 @@ test("saved chat stays concealed past the history deadline until the browser ses
 
     // Run one renderer at a time. Both 404 cases use the suspended membership;
     // restore it before the member deletes their own disposable conversation.
-    const cases = ["confirmed", "expired", "signed out", "other member", "suspended", "before adoption", "deleted"];
+    const cases = ["confirmed", "expired", "signed out", "signed out while reconnecting", "other member", "suspended", "before adoption", "deleted"];
     for (const scenario of cases) await test.step(scenario, async () => {
       if (scenario === "before adoption") return checkSlowEntry();
       const context = await browser.newContext({ storageState, serviceWorkers: "block" });
       const tab = await context.newPage();
       const message = tab.getByText(text, { exact: true }).first();
       const prefix = gate(), rest = gate();
+      const reconnecting = scenario === "signed out while reconnecting";
+      let healthReads = 0;
       try {
         if (!realTime) await tab.clock.install();
         if (scenario === "expired" || scenario === "other member") await context.clearCookies();
         if (scenario === "other member") await context.addCookies(await page.context().cookies());
-        if (scenario === "signed out") {
+        if (scenario === "signed out" || reconnecting) {
           // End an independent login without clearing the browser's saved state.
           await context.clearCookies();
           await post(context.request, "auth/sign-in/email", { email, password });
@@ -166,7 +168,11 @@ test("saved chat stays concealed past the history deadline until the browser ses
         await tab.route("**/api/**", async route => {
           const pathname = new URL(route.request().url()).pathname;
           if (pathname === bootstrap) await prefix.pending;
-          else if (pathname !== "/api/health" && !(scenario === "confirmed" && pathname === "/api/auth/get-session")) await rest.pending;
+          else if (pathname === "/api/health") {
+            // Allow startup, then stall the probe triggered by the refused
+            // live socket so its timeout puts the signed-out tab in recovery.
+            if (reconnecting && ++healthReads > 1) await rest.pending;
+          } else if (!(scenario === "confirmed" && pathname === "/api/auth/get-session")) await rest.pending;
           await route.continue();
         });
         await tab.goto(url, { waitUntil: "commit" });
@@ -176,6 +182,7 @@ test("saved chat stays concealed past the history deadline until the browser ses
         await expect(message).not.toBeVisible();
         await afterPaint(tab);
         if (scenario !== "deleted") {
+          if (reconnecting) await expect.poll(() => healthReads).toBeGreaterThan(1);
           receipt(scenario, { held: true });
           await crossDeadline(tab, 16_000);
           if (scenario === "confirmed") {
@@ -191,7 +198,7 @@ test("saved chat stays concealed past the history deadline until the browser ses
         const answer = tab.waitForResponse(response => new URL(response.url()).pathname === bootstrap);
         prefix.open();
         const response = await answer;
-        const signedOut = scenario === "expired" || scenario === "signed out";
+        const signedOut = scenario === "expired" || scenario === "signed out" || reconnecting;
         expect(response.status()).toBe(signedOut ? 401 : scenario === "suspended" ? 404 : 200);
         if (scenario === "other member" || scenario === "deleted") expect((await response.json()).chat).toBeNull();
         if (scenario !== "confirmed") {

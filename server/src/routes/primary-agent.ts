@@ -5,13 +5,17 @@ import {
   PRIMARY_AGENT_LINK_ASSERTION_HEADER,
   PRIMARY_AGENT_LINK_EXCHANGE_MAX_BODY_BYTES,
   PRIMARY_AGENT_LINK_REFUSAL_CODES,
+  createAccountLinkClaimSchema,
   listPrimaryAgentLinksQuerySchema,
+  makeOwnAccountLinkSchema,
   makePrimaryAgentLinkSchema,
   primaryAgentLinkAuditQuerySchema,
   primaryAgentLinkEmptyBodySchema,
   primaryAgentMessageSchema,
   reissuePrimaryAgentLinkSchema,
   updatePrimaryAgentSchema,
+  type CreateAccountLinkClaim,
+  type MakeOwnAccountLink,
   type MakePrimaryAgentLink,
   type ReissuePrimaryAgentLink,
 } from "@paperclipai/shared";
@@ -21,10 +25,12 @@ import { PrimaryAgentLinkConflict, primaryAgentLinkService } from "../services/p
 import { handlePrimaryAgentLinkExchangeWithOutcome } from "../services/primary-agent-link-trust.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
+import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { agentPeerAccess, authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
 import { sendPrimaryAgentMessage } from "../services/primary-agent-messages.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { LOCAL_BOARD_USER_ID, listPrimaryAgents, primaryAgentService } from "../services/primary-agent.js";
 import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 
@@ -99,7 +105,8 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
   // product marks no other setup or service account). An email is never returned as a name, and an agent the actor
   // may not read is left out. Same audience as the company user directory: assertCompanyAccess also refuses a
   // restricted integration key. A primary agent reads the same list, to address another person's primary agent;
-  // every other agent is refused.
+  // every other agent is refused. When the instance operator has set experimental.principalAgentIds, only listed
+  // agents are listed.
   router.get("/companies/:companyId/primary-agents", async (req, res) => {
     const companyId = req.params.companyId as string;
     if (req.actor.type !== "agent") assertBoard(req);
@@ -109,9 +116,12 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
     const mine = req.actor.type === "board" && req.actor.userId ? await svc.get(companyId, req.actor.userId) : null;
     const rows = await listPrimaryAgents(db, companyId, {
       userId: req.actor.type === "board" ? req.actor.userId : null, agentId: callerAgentId ?? mine?.primaryAgentId,
-    });
+    }, (await instanceSettingsService(db).getExperimental()).principalAgentIds);
     const visible: Array<{ userId: string; userName: string | null; agentId: string; conversationIssueId: string | null }> = [];
     for (const row of rows) {
+      // The person's own choice (PUT .../primary-agent/me/listing): a primary agent they took off the list is shown to
+      // nobody else. Read per person, like the read check below; it changes no ownership, conversation or message.
+      if (!(await svc.get(companyId, row.userId)).listed) continue;
       const decision = await access.decide({ actor: req.actor, action: "agent:read",
         resource: { type: "agent", companyId, agentId: row.agentId } });
       if (!decision.allowed) continue;
@@ -211,7 +221,8 @@ export function primaryAgentLinkRoutes(db: Db) {
     if (req.actor.type === "none") throw unauthorized();
     const source = req.actor.type === "board" ? req.actor.source : undefined;
     const signedIn = source === "session" || source === "cloud_tenant" || source === "local_implicit";
-    if (req.actor.type !== "board" || !signedIn || !req.actor.userId) {
+    // A Cloud support login acts as the owner, but a link reaches the owner's other accounts: it is not theirs to use.
+    if (req.actor.type !== "board" || !signedIn || !req.actor.userId || isCloudSupportSession(req.actor)) {
       throw forbidden("Sign in to see and stop your own links. Agents and API keys cannot.", { code: codes.signedInPersonRequired });
     }
     return req.actor.userId;
@@ -228,6 +239,34 @@ export function primaryAgentLinkRoutes(db: Db) {
     if (!(error instanceof PrimaryAgentLinkConflict)) throw error;
     res.status(409).json({ error: error.message, code: error.code, link: error.link });
   }
+
+  // The person signed in on the peer mints a single-use claim bound to their account, company and the other
+  // origin. Never an agent or API key, and no instance admin makes a half.
+  router.post("/companies/:companyId/primary-agent-account-links/claims", async (req, res) => {
+    const userId = signedInPerson(req);
+    const companyId = req.params.companyId as string;
+    await assertCompanyExists(companyId);
+    assertCompanyAccess(req, companyId);
+    const body = createAccountLinkClaimSchema.parse(req.body) as CreateAccountLinkClaim;
+    res.status(201).json(await links.createAccountLinkClaim(companyId, userId, body));
+  });
+
+  // The person's own account link: signed-in session only (never an agent or API key). One call on one server
+  // writes both halves in one transaction; across two servers a claim token links them. The admin route below
+  // stays for operators.
+  router.post("/companies/:companyId/primary-agent-account-links", async (req, res) => {
+    const userId = signedInPerson(req);
+    const companyId = req.params.companyId as string;
+    await assertCompanyExists(companyId);
+    assertCompanyAccess(req, companyId);
+    const body = makeOwnAccountLinkSchema.parse(req.body) as MakeOwnAccountLink;
+    try {
+      const result = await links.linkOwnAccount(companyId, userId, body);
+      res.status(result.created ? 201 : 200).json(result);
+    } catch (error) {
+      conflictAnswer(res, error);
+    }
+  });
 
   router.post("/companies/:companyId/primary-agent-links", async (req, res) => {
     const companyId = req.params.companyId as string;

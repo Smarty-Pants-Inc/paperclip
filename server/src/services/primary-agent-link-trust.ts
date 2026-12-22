@@ -1,7 +1,7 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { isIP } from "node:net";
 import { and, eq, lt } from "drizzle-orm";
-import { primaryAgentLinkSeenStatements, primaryAgentLinks, type Db } from "@paperclipai/db";
+import { primaryAgentAccountLinks, primaryAgentLinkSeenStatements, primaryAgentLinks, type Db } from "@paperclipai/db";
 import {
   PRIMARY_AGENT_LINK_ASSERTION_HEADER,
   PRIMARY_AGENT_LINK_ASSERTION_LIFETIME_SECONDS,
@@ -9,6 +9,7 @@ import {
   PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS,
   PRIMARY_AGENT_LINK_EXCHANGE_MAX_BODY_BYTES,
   PRIMARY_AGENT_LINK_EXCHANGE_PATH,
+  PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF,
   PRIMARY_AGENT_LINK_SUBJECT_PREFIX,
   primaryAgentLinkExchangeEnvelopeSchema,
   primaryAgentLinkIssuerPath,
@@ -30,6 +31,7 @@ import { WORKLOAD_IDENTITY_ALGORITHM, workloadIdentityPublicOrigin, workloadIden
  */
 
 export type PrimaryAgentLinkRow = typeof primaryAgentLinks.$inferSelect;
+export type PrimaryAgentAccountLinkRow = typeof primaryAgentAccountLinks.$inferSelect;
 
 /** Set only on TEST servers in one box: allows http on loopback addresses for links. */
 export const PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK_ENV = "PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK";
@@ -43,7 +45,7 @@ const MAX_KEY_SET_BYTES = 64 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class PrimaryAgentLinkTrustError extends Error {
-  constructor(readonly code: "assertion_invalid" | "no_link" | "no_public_origin" | "needs_reissue", message: string) {
+  constructor(readonly code: "assertion_invalid" | "no_link" | "no_public_origin" | "needs_reissue" | "server_error", message: string) {
     super(message);
   }
 }
@@ -163,6 +165,9 @@ export async function signPrimaryAgentLinkAssertion(
 type PublicJwk = { kid?: unknown; kty?: unknown; crv?: unknown; x?: unknown; y?: unknown };
 type CachedKeySet = { keys: PublicJwk[]; fetchedAt: number; forcedAt: number };
 const keySetCache = new Map<string, CachedKeySet>();
+/** When a key set could not be read last. Until this has passed no call reads it again: unsigned calls can name a real half. */
+const keySetUnread = new Map<string, number>();
+const KEY_SET_UNREAD_PAUSE_MS = 10 * 1000;
 
 function keySetUrl(peerServer: string, peerCompanyId: string) {
   return `${peerServer}${primaryAgentLinkIssuerPath(peerCompanyId)}/jwks.json`;
@@ -176,11 +181,13 @@ function keySetUrl(peerServer: string, peerCompanyId: string) {
 export function evictPrimaryAgentLinkKeySetCache(scope?: { peerServer: string; peerCompanyId?: string }) {
   if (!scope) {
     keySetCache.clear();
+    keySetUnread.clear();
     return;
   }
   for (const url of [...keySetCache.keys()]) {
     if (scope.peerCompanyId ? url === keySetUrl(scope.peerServer, scope.peerCompanyId) : url.startsWith(`${scope.peerServer}/`)) {
       keySetCache.delete(url);
+      keySetUnread.delete(url);
     }
   }
 }
@@ -231,7 +238,7 @@ async function fetchKeySet(db: Db, peerServer: string, peerCompanyId: string): P
     const parsed = JSON.parse(text) as { keys?: unknown };
     return Array.isArray(parsed.keys) ? parsed.keys as PublicJwk[] : null;
   } catch {
-    // A transient failure: the call is refused, and the half is not marked "needs re-issue" for it.
+    // A passing fault: the call is refused, and the half is not marked "needs re-issue" for it.
     return null;
   }
 }
@@ -239,27 +246,30 @@ async function fetchKeySet(db: Db, peerServer: string, peerCompanyId: string): P
 async function keyFor(db: Db, peerServer: string, peerCompanyId: string, kid: string): Promise<PublicJwk | null> {
   const url = keySetUrl(peerServer, peerCompanyId);
   const now = Date.now();
+  // The set could not be read: the call is refused as a passing fault, which the sender tries again later. It never
+  // counts as a refused statement, two of which would mark the sender's half "needs re-issue".
+  const unread = () => new PrimaryAgentLinkTrustError("server_error", "The other server's keys cannot be read now.");
+  const read = async () => {
+    if (now - (keySetUnread.get(url) ?? 0) < KEY_SET_UNREAD_PAUSE_MS) throw unread();
+    const keys = await fetchKeySet(db, peerServer, peerCompanyId);
+    if (keys) keySetUnread.delete(url);
+    else keySetUnread.set(url, now);
+    if (!keys) throw unread();
+    return keys;
+  };
   let cached = keySetCache.get(url);
   if (!cached || now - cached.fetchedAt > KEY_SET_TTL_MS) {
-    const keys = await fetchKeySet(db, peerServer, peerCompanyId);
-    if (keys) {
-      cached = { keys, fetchedAt: now, forcedAt: cached?.forcedAt ?? 0 };
-      keySetCache.set(url, cached);
-    }
+    // A set past its five minutes is not trusted until it is read again: a key withdrawn over there stays withdrawn.
+    cached = { keys: await read(), fetchedAt: now, forcedAt: cached?.forcedAt ?? 0 };
+    keySetCache.set(url, cached);
   }
-  let key = cached?.keys.find((candidate) => candidate.kid === kid) ?? null;
+  const key = cached.keys.find((candidate) => candidate.kid === kid) ?? null;
   // An unknown key id: read the set again (an emergency rotation), at most once every 60 seconds per issuer.
-  if (!key && (!cached || now - cached.forcedAt >= KEY_SET_FORCED_REFETCH_MIN_MS)) {
-    const keys = await fetchKeySet(db, peerServer, peerCompanyId);
-    if (keys) {
-      cached = { keys, fetchedAt: now, forcedAt: now };
-      keySetCache.set(url, cached);
-    } else if (cached) {
-      cached.forcedAt = now;
-    }
-    key = cached?.keys.find((candidate) => candidate.kid === kid) ?? null;
-  }
-  return key;
+  if (key || now - cached.forcedAt < KEY_SET_FORCED_REFETCH_MIN_MS) return key;
+  cached.forcedAt = now;
+  const keys = await read();
+  keySetCache.set(url, { keys, fetchedAt: now, forcedAt: now });
+  return keys.find((candidate) => candidate.kid === kid) ?? null;
 }
 
 type UnverifiedStatement = {
@@ -318,11 +328,17 @@ async function findHalf(db: Db, statement: UnverifiedStatement) {
   return link ?? null;
 }
 
-async function verifyStatement(db: Db, statement: UnverifiedStatement, link: PrimaryAgentLinkRow, rawBody: Buffer, now: Date) {
+/** Verifies signature, lifetime and body binding against the key set at the locally recorded peer address. */
+async function verifyStatementWithAnchor(
+  db: Db,
+  statement: UnverifiedStatement,
+  anchor: { peerServer: string; peerCompanyId: string },
+  rawBody: Buffer,
+  now: Date,
+) {
   const invalid = (message: string) => new PrimaryAgentLinkTrustError("assertion_invalid", message);
   const { claims, parts } = statement;
-  if (claims.to_user !== link.userId) throw invalid("The statement is for another person.");
-  const jwk = await keyFor(db, link.peerServer, link.peerCompanyId, statement.kid);
+  const jwk = await keyFor(db, anchor.peerServer, anchor.peerCompanyId, statement.kid);
   if (!jwk || jwk.kty !== "EC" || jwk.crv !== "P-256" || typeof jwk.x !== "string" || typeof jwk.y !== "string") {
     throw invalid("No published key matches the statement.");
   }
@@ -345,6 +361,19 @@ async function verifyStatement(db: Db, statement: UnverifiedStatement, link: Pri
   if (claims.body_sha256 !== sha256Hex(rawBody)) throw invalid("The statement does not match the body.");
 }
 
+async function verifyStatement(db: Db, statement: UnverifiedStatement, link: PrimaryAgentLinkRow, rawBody: Buffer, now: Date) {
+  if (statement.claims.to_user !== link.userId) {
+    throw new PrimaryAgentLinkTrustError("assertion_invalid", "The statement is for another person.");
+  }
+  await verifyStatementWithAnchor(db, statement, link, rawBody, now);
+}
+
+/** Include idle halves at startup. expiresAt already covers the last whole second of allowed skew. */
+export async function purgeExpiredLinkStatements(db: Db) {
+  const seen = primaryAgentLinkSeenStatements;
+  await db.delete(seen).where(lt(seen.expiresAt, new Date()));
+}
+
 /**
  * Checks a statement from the other half, in a fixed order: type and algorithm; canonical issuer; exact
  * audience (this server's exchange path); subject namespace; the half it names exists here (else `no_link`,
@@ -364,20 +393,73 @@ export async function verifyPrimaryAgentLinkAssertion(
 }
 
 /**
- * Records a `hello` or `stop` statement's id until it expires; false when it was seen before (a replay),
- * across restarts and server processes.
+ * A stop supersedes older statements, not just the last hello. Store the signed kind and generation
+ * alongside a fixed-length id digest in the replay key. The replacement stop covers the entire remaining
+ * lifetime of the ids it supersedes, even if a re-issue clears the half's peer generation meanwhile.
  */
-async function acceptStatementOnce(db: Db, link: PrimaryAgentLinkRow, claims: PrimaryAgentLinkAssertionClaims) {
-  const now = new Date();
-  await db.delete(primaryAgentLinkSeenStatements).where(and(
-    eq(primaryAgentLinkSeenStatements.linkId, link.id), lt(primaryAgentLinkSeenStatements.expiresAt, now),
-  ));
-  const expiresAt = new Date((claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS + 1) * 1000);
-  const inserted = await db.insert(primaryAgentLinkSeenStatements)
-    .values({ companyId: link.companyId, linkId: link.id, jti: claims.jti, expiresAt })
-    .onConflictDoNothing()
-    .returning({ id: primaryAgentLinkSeenStatements.id });
-  return inserted.length > 0;
+async function acceptStatementOnce(
+  tx: Db,
+  link: PrimaryAgentLinkRow,
+  claims: PrimaryAgentLinkAssertionClaims,
+  envelope: PrimaryAgentLinkExchangeEnvelope,
+): Promise<PrimaryAgentLinkExchangeAnswer | null> {
+  const [current] = await tx.select().from(primaryAgentLinks)
+    .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id))).for("update");
+  if (!current || current.peerServer !== link.peerServer) return refusal(404, "no_link", "No link matches.");
+  const seen = primaryAgentLinkSeenStatements;
+  const forHalf = and(eq(seen.companyId, link.companyId), eq(seen.linkId, link.id));
+  await tx.delete(seen).where(and(forHalf, lt(seen.expiresAt, new Date())));
+  const held = await tx.select().from(seen).where(forHalf);
+  // Check again after reading the slots under the half lock. Even a concurrent startup sweep could
+  // have removed this statement's slot while its copy waited; then the copy is no longer current.
+  if (Math.floor(Date.now() / 1000) > claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS) {
+    return refusal(401, "assertion_invalid", "The signed statement was refused.");
+  }
+  // The half stays bound to the same remote company and person across an address change.
+  const id = sha256Hex(claims.jti);
+  const { kind, generation } = envelope;
+  let expiresAt = new Date((claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS + 1) * 1000);
+  // A stop covers every older generation and its own generation's hellos. Keep all slots until expiry;
+  // at capacity only a covered slot may be reused, and never at the cost of a shorter replay window.
+  const latestStop = Math.max(-1, ...held.map((row) => Number(/^stop:(\d+):[a-f0-9]{64}$/.exec(row.jti)?.[1] ?? -1)));
+  let reusable: typeof held[number] | undefined;
+  for (const row of held) {
+    const key = /^(hello|stop):(\d+):([a-f0-9]{64})$/.exec(row.jti);
+    // A bare id from an earlier build has no generation of its own. Keep it until it expires if the
+    // half no longer has a known peer generation; otherwise only a strictly later stop can supersede it.
+    const priorKind = key?.[1];
+    const priorGeneration = key ? Number(key[2]) : current.peerGeneration;
+    if (priorGeneration !== null && (priorGeneration < latestStop || (priorGeneration === latestStop && priorKind === "hello"))) {
+      reusable ??= row;
+      continue; // The covering stop itself rejects a replay as stale, even across a re-issue.
+    }
+    if (key ? key[3] === id : row.jti === claims.jti) {
+      return refusal(409, "statement_replayed", "This statement was already used.");
+    }
+    if (priorGeneration === null) continue;
+    // Restart always advances the generation. A hello at the stopped generation cannot reopen the link.
+    if (priorGeneration > generation || (priorGeneration === generation && priorKind === "stop" && kind === "hello")) {
+      return refusal(409, "stale_generation", "This statement is older than one already seen.");
+    }
+    if (kind === "stop" && (priorGeneration < generation || priorKind === "hello")) {
+      reusable ??= row;
+      if (row.expiresAt > expiresAt) expiresAt = row.expiresAt;
+    }
+  }
+  if (current.peerGeneration !== null && generation < current.peerGeneration) {
+    return refusal(409, "stale_generation", "This statement is older than one already seen.");
+  }
+  const jti = `${kind}:${generation}:${id}`;
+  if (held.length >= PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF) {
+    if (!reusable) return refusal(429, "statement_limit", "Too many statements for this link; try again later.");
+    if (reusable.expiresAt > expiresAt) expiresAt = reusable.expiresAt;
+    const [updated] = await tx.update(seen).set({ jti, expiresAt })
+      .where(and(forHalf, eq(seen.id, reusable.id))).returning({ id: seen.id });
+    if (updated) return null;
+    // A startup sweep on another process removed the expired slot after our read. Still record the new id.
+  }
+  await tx.insert(seen).values({ companyId: link.companyId, linkId: link.id, jti, expiresAt });
+  return null;
 }
 
 export type PrimaryAgentLinkExchangeAnswer = { status: number; json: Record<string, unknown> };
@@ -398,10 +480,26 @@ export function registerPrimaryAgentLinkExchangeKind(kind: PrimaryAgentLinkExcha
 }
 
 /**
+ * The account_link exchange verifies the claim's own recorded peer address before any half exists, so its
+ * handler receives the pending claim row (not an existing half).
+ */
+export type PrimaryAgentAccountLinkExchangeHandler = (input: {
+  db: Db;
+  claim: PrimaryAgentAccountLinkRow;
+  claims: PrimaryAgentLinkAssertionClaims;
+  envelope: PrimaryAgentLinkExchangeEnvelope;
+  rawBody: Buffer;
+}) => Promise<PrimaryAgentLinkExchangeAnswer>;
+let accountLinkExchangeHandler: PrimaryAgentAccountLinkExchangeHandler | null = null;
+export function registerPrimaryAgentAccountLinkExchangeHandler(handler: PrimaryAgentAccountLinkExchangeHandler) {
+  accountLinkExchangeHandler = handler;
+}
+
+/**
  * The local contact gate (instance guard, kill switch, company setting), checked before any key set is read or
  * any statement verified: when contact is off here, the call is refused `paused` and nothing is fetched.
  */
-export type PrimaryAgentLinkContactGate = (db: Db, link: PrimaryAgentLinkRow) => Promise<PrimaryAgentLinkPeerRefusal | null>;
+export type PrimaryAgentLinkContactGate = (db: Db, companyId: string) => Promise<PrimaryAgentLinkPeerRefusal | null>;
 let contactGate: PrimaryAgentLinkContactGate | null = null;
 export function setPrimaryAgentLinkContactGate(gate: PrimaryAgentLinkContactGate) {
   contactGate = gate;
@@ -425,6 +523,65 @@ export async function handlePrimaryAgentLinkExchange(
   return (await handlePrimaryAgentLinkExchangeWithOutcome(db, input)).answer;
 }
 
+/** Why a statement did not verify: refused for good, or its keys could not be read just now (503, to be tried again). */
+function statementRefusal(error: PrimaryAgentLinkTrustError) {
+  return error.code === "server_error"
+    ? refusal(503, "server_error", error.message)
+    : refusal(401, "assertion_invalid", "The signed statement was refused.");
+}
+
+/**
+ * The bootstrap exchange for a person's own link across two servers. The pending claim row on this server is
+ * the anchor: the token hash finds it, and the statement must name its peer origin, peer company and peer user,
+ * this company and this user. Its signing key is read from the claim's recorded peer_server (never the
+ * statement's issuer), or no key is fetched at all. The handler then redeems the single-use claim once.
+ */
+async function handleAccountLinkExchangeWithOutcome(
+  db: Db,
+  statement: UnverifiedStatement,
+  rawBody: Buffer,
+): Promise<PrimaryAgentLinkExchangeOutcome> {
+  const unauthenticated = (answer: PrimaryAgentLinkExchangeAnswer) => ({ answer, authenticated: false });
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody.toString("utf8"));
+  } catch {
+    return unauthenticated(refusal(422, "envelope_invalid", "The body is not JSON."));
+  }
+  const envelope = primaryAgentLinkExchangeEnvelopeSchema.safeParse(parsed);
+  if (!envelope.success || envelope.data.kind !== "account_link" || envelope.data.kind !== statement.claims.kind) {
+    return unauthenticated(refusal(422, "envelope_invalid", "The body is not a valid exchange envelope."));
+  }
+  const token = envelope.data.claimToken?.trim();
+  if (!token) return unauthenticated(refusal(403, "claim_invalid", "A valid claim token is required."));
+  const [claim] = await db.select().from(primaryAgentAccountLinks).where(
+    eq(primaryAgentAccountLinks.claimTokenHash, sha256Hex(token)),
+  );
+  if (!claim) return unauthenticated(refusal(403, "claim_invalid", "The claim token is not valid."));
+  if (statement.peerServer !== claim.peerServer || statement.peerCompanyId !== claim.peerCompanyId
+    || statement.peerUserId !== claim.peerUserId || statement.claims.to_company !== claim.companyId
+    || statement.claims.to_user !== claim.userId) {
+    return unauthenticated(refusal(401, "assertion_invalid", "The signed statement was refused."));
+  }
+  const gate = contactGate ? await contactGate(db, claim.companyId) : null;
+  if (gate) return unauthenticated(refusal(409, gate, gate === "stopped" ? "This link is stopped." : "This link is paused."));
+  try {
+    await verifyStatementWithAnchor(db, statement, {
+      peerServer: claim.peerServer, peerCompanyId: claim.peerCompanyId,
+    }, rawBody, new Date());
+  } catch (error) {
+    if (error instanceof PrimaryAgentLinkTrustError) return unauthenticated(statementRefusal(error));
+    throw error;
+  }
+  if (!accountLinkExchangeHandler) {
+    return { answer: refusal(422, "envelope_invalid", "This server does not accept that kind of call."), authenticated: true };
+  }
+  const answer = await accountLinkExchangeHandler({
+    db, claim, claims: statement.claims, envelope: envelope.data, rawBody,
+  });
+  return { answer, authenticated: true };
+}
+
 export async function handlePrimaryAgentLinkExchangeWithOutcome(
   db: Db,
   input: { assertion: string | null | undefined; rawBody: Buffer | null | undefined },
@@ -438,10 +595,8 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
   if (!assertion || assertion.length > 8192) return unauthenticated(refusal(401, "assertion_invalid", "A signed statement is required."));
   if (!rawBody) return unauthenticated(refusal(422, "envelope_invalid", "A JSON body is required."));
   let statement: UnverifiedStatement;
-  let link: PrimaryAgentLinkRow | null;
   try {
     statement = readStatement(db, assertion);
-    link = await findHalf(db, statement);
   } catch (error) {
     if (error instanceof PrimaryAgentLinkTrustError) {
       return unauthenticated(error.code === "no_link"
@@ -450,15 +605,17 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
     }
     throw error;
   }
+  if (statement.claims.kind === "account_link") {
+    return handleAccountLinkExchangeWithOutcome(db, statement, rawBody);
+  }
+  const link = await findHalf(db, statement);
   if (!link) return unauthenticated(refusal(404, "no_link", "No link matches."));
-  const gate = contactGate ? await contactGate(db, link) : null;
+  const gate = contactGate ? await contactGate(db, link.companyId) : null;
   if (gate) return unauthenticated(refusal(409, gate, gate === "stopped" ? "This link is stopped." : "This link is paused."));
   try {
     await verifyStatement(db, statement, link, rawBody, new Date());
   } catch (error) {
-    if (error instanceof PrimaryAgentLinkTrustError) {
-      return unauthenticated(refusal(401, "assertion_invalid", "The signed statement was refused."));
-    }
+    if (error instanceof PrimaryAgentLinkTrustError) return unauthenticated(statementRefusal(error));
     throw error;
   }
   let parsed: unknown;
@@ -473,13 +630,17 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
   }
   const handler = exchangeHandlers.get(envelope.data.kind);
   if (!handler) return { answer: refusal(422, "envelope_invalid", "This server does not accept that kind of call."), authenticated: true };
-  if ((envelope.data.kind === "hello" || envelope.data.kind === "stop") && !await acceptStatementOnce(db, link, statement.claims)) {
-    return { answer: refusal(409, "statement_replayed", "This statement was already used."), authenticated: true };
+  const verified = { link, claims: statement.claims, envelope: envelope.data, rawBody };
+  if (envelope.data.kind === "hello" || envelope.data.kind === "stop") {
+    // Hold the same lock through the state change. A failed handler must not retire any replay protection.
+    const answer = await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as Db;
+      const rejected = await acceptStatementOnce(tx, verified.link, verified.claims, verified.envelope);
+      return rejected ?? handler({ db: tx, ...verified });
+    });
+    return { answer, authenticated: true };
   }
-  return {
-    answer: await handler({ db, link, claims: statement.claims, envelope: envelope.data, rawBody }),
-    authenticated: true,
-  };
+  return { answer: await handler({ db, ...verified }), authenticated: true };
 }
 
 /**

@@ -22,6 +22,7 @@ import {
   PRIMARY_AGENT_LINK_ORIGIN_KIND,
   PRIMARY_AGENT_LINK_PEER_CODE_UNRECOGNIZED,
   PRIMARY_AGENT_LINK_REFUSAL_CODES,
+  PRIMARY_AGENT_LINK_REPLIES_WITHOUT_PERSON,
   PRIMARY_AGENT_LINK_RETRIABLE_EXCHANGE_CODES,
   PRIMARY_AGENT_LINK_RETRY_SCHEDULE_MS,
   PRIMARY_AGENT_LINK_STORED_BLOCKS,
@@ -38,7 +39,7 @@ import {
   type PrimaryAgentLinkRunningWork,
 } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
-import { logger } from "../middleware/logger.js";
+import { contentFreeError, logger } from "../middleware/logger.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { canActorReadIssuePrivacy, currentPrimaryAgentLinkSender, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
@@ -52,6 +53,7 @@ import {
   sendPrimaryAgentLinkEnvelope,
   sha256Hex,
   type PrimaryAgentLinkExchangeAnswer,
+  type PrimaryAgentLinkExchangeHandler,
   type PrimaryAgentLinkRow,
 } from "./primary-agent-link-trust.js";
 import {
@@ -61,6 +63,7 @@ import {
   recordPrimaryAgentLinkPeerAnswer,
   registerPrimaryAgentLinkRunningWorkReader,
   registerPrimaryAgentLinkStopHandler,
+  registerPrimaryAgentLinkWaitsForPersonReader,
   type PrimaryAgentLinkEvaluation,
 } from "./primary-agent-links.js";
 import { isPersonalDashboardConversation } from "./responsibility-privacy.js";
@@ -76,6 +79,9 @@ import { postgresErrorCode, retryTransientLockContention } from "./transient-loc
  */
 
 const SYSTEM_ACTOR = { actorType: "system" as const, actorId: "primary-agent-link" };
+function readNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
 const SEND_ATTEMPTS = 3;
 const OUTBOX_BATCH = 20;
 const THREAD_TITLE = "Messages with your primary agent in another company";
@@ -91,6 +97,20 @@ export class PrimaryAgentLinkMessageRefusal extends HttpError {
   }
 }
 const refuse = (status: number, code: string, message: string) => new PrimaryAgentLinkMessageRefusal(status, code, message);
+
+/**
+ * A failed statement quotes its values, the message among them. Whichever road called, only the fault's type, code and
+ * stack frames leave this layer; a refusal of ours passes as it is.
+ */
+async function withoutContent<T>(work: () => Promise<T>): Promise<T> {
+  try {
+    return await work();
+  } catch (error) {
+    if (error instanceof HttpError || error instanceof PrimaryAgentLinkTrustError) throw error;
+    const code = postgresErrorCode(error);
+    throw Object.assign(contentFreeError(error), code ? { code } : {});
+  }
+}
 
 /** A name-based UUID (version 5 layout) derived from text, so the same inputs always give the same id. */
 function uuidFrom(text: string) {
@@ -261,7 +281,11 @@ async function ensureThread(tx: Db, link: PrimaryAgentLinkRow, primaryAgentId: s
 
 async function addThreadComment(tx: Db, input: {
   thread: typeof issues.$inferSelect; body: string; authorAgentId: string | null;
-  marker: { linkId: string; messageId: string; inReplyToMessageId: string | null; direction: "inbound" | "outbound"; state?: PrimaryAgentLinkMessageState };
+  marker: {
+    linkId: string; messageId: string; inReplyToMessageId: string | null; direction: "inbound" | "outbound";
+    state?: PrimaryAgentLinkMessageState;
+    senderCompanyId?: string; senderUserId?: string; senderAgentId?: string | null;
+  };
 }) {
   const now = new Date();
   const [comment] = await tx.insert(issueComments).values({
@@ -278,6 +302,23 @@ async function addThreadComment(tx: Db, input: {
   }).returning();
   await tx.update(issues).set({ updatedAt: now }).where(eq(issues.id, input.thread.id));
   return comment!;
+}
+
+/**
+ * How many messages this half's agent has answered from the thread since its person last had a word: wrote in the
+ * thread, or had it send from another task or from their chat. A message from the other side is no word of theirs.
+ */
+async function repliesWithoutThePerson(tx: Db, link: Pick<PrimaryAgentLinkRow, "id" | "companyId" | "userId" | "threadIssueId">) {
+  if (!link.threadIssueId) return 0;
+  const [row] = await tx.select({ count: sql<number>`count(*)::int` }).from(primaryAgentLinkMessages).where(and(
+    eq(primaryAgentLinkMessages.companyId, link.companyId), eq(primaryAgentLinkMessages.linkId, link.id),
+    eq(primaryAgentLinkMessages.direction, "outbound"), eq(primaryAgentLinkMessages.sourceTaskId, link.threadIssueId),
+    sql`${primaryAgentLinkMessages.createdAt} > coalesce(greatest(
+      (select max(c.created_at) from ${issueComments} c where c.issue_id = ${link.threadIssueId}::uuid and c.author_user_id = ${link.userId}),
+      (select max(m.created_at) from ${primaryAgentLinkMessages} m where m.link_id = ${link.id}::uuid and m.direction = 'outbound'
+        and m.source_task_id is distinct from ${link.threadIssueId}::uuid)), '-infinity'::timestamptz)`,
+  ));
+  return row?.count ?? 0;
 }
 
 async function messagesInLastHour(tx: Db, linkId: string) {
@@ -327,8 +368,15 @@ async function settleOutbound(tx: Db, row: MessageRow, link: PrimaryAgentLinkRow
  * In the transaction of every generation change: a waiting message bound to the old generations is cancelled now. One
  * already handed to the transport keeps its answer: delivered stays delivered, anything else ends cancelled.
  */
-registerPrimaryAgentLinkStopHandler(async (tx, { linkIds, reason }) => {
+registerPrimaryAgentLinkStopHandler(async (tx, { companyId, linkIds, reason }) => {
   if (linkIds.length === 0) return;
+  if (reason === "primary_agent_replaced" || reason === "membership_ended") {
+    // The agent that was replaced lets go of the thread at once: it reads it no more, and a run that still waits for it is
+    // not started. The next message after the link is made again gives the thread to the person's current primary agent.
+    await tx.update(issues).set({ assigneeAgentId: null, updatedAt: new Date() }).where(and(
+      eq(issues.companyId, companyId), eq(issues.originKind, PRIMARY_AGENT_LINK_ORIGIN_KIND), inArray(issues.originId, linkIds),
+    ));
+  }
   const waiting = await tx.select().from(primaryAgentLinkMessages).where(and(
     inArray(primaryAgentLinkMessages.linkId, linkIds), eq(primaryAgentLinkMessages.direction, "outbound"),
     eq(primaryAgentLinkMessages.state, "not_confirmed"),
@@ -429,7 +477,7 @@ async function attemptDelivery(db: Db, rowId: string, options: { helloFirst?: bo
   try {
     answer = await sendPrimaryAgentLinkEnvelope(db, link, {
       kind: "message", generation: row.localGeneration!, peerGeneration: row.peerGeneration ?? undefined,
-      messageId: row.messageId, inReplyToMessageId: row.inReplyToMessageId, body,
+      messageId: row.messageId, inReplyToMessageId: row.inReplyToMessageId, senderAgentId: row.senderAgentId ?? undefined, body,
     });
   } catch (error) {
     const code = error instanceof PrimaryAgentLinkTrustError ? error.code : "server_error";
@@ -489,7 +537,11 @@ function rolledBackContention(error: unknown) {
  * outbox row and the local copy commit first; then one attempt is made and its outcome returned. The same
  * `idempotencyKey` from the same task returns the same message (and tries a waiting one again now).
  */
-export async function sendPrimaryAgentLinkMessage(
+export function sendPrimaryAgentLinkMessage(...args: Parameters<typeof sendMessage>) {
+  return withoutContent(() => sendMessage(...args));
+}
+
+async function sendMessage(
   db: Db,
   actor: PrimaryAgentLinkMessageActor,
   linkId: string,
@@ -558,6 +610,10 @@ export async function sendPrimaryAgentLinkMessage(
     if (!evaluation.pairConfirmed) return { needsHello: true as const };
     if (await messagesInLastHour(tx, link.id) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR) {
       throw refuse(429, CODES.linkRateLimited, "Too many messages on this link in the last hour.");
+    }
+    if (context.source.id === link.threadIssueId && await repliesWithoutThePerson(tx, link) >= PRIMARY_AGENT_LINK_REPLIES_WITHOUT_PERSON) {
+      throw refuse(409, CODES.waitsForPerson, `You have answered ${PRIMARY_AGENT_LINK_REPLIES_WITHOUT_PERSON} times on this link without a word from your person. `
+        + "Do not send again: tell them in this task where it stands and what you need. The link goes on when they write here.");
     }
     const thread = await ensureThread(tx, link, evaluation.primaryAgentId ?? actor.agentId, false);
     const marker = { linkId: link.id, messageId, inReplyToMessageId: inReplyTo, direction: "outbound" as const, state: "not_confirmed" as const };
@@ -643,24 +699,44 @@ async function requestWake(db: Db, row: MessageRow): Promise<boolean> {
   const [link] = await db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, row.linkId));
   const [comment] = row.commentId ? await db.select({ issueId: issueComments.issueId }).from(issueComments).where(eq(issueComments.id, row.commentId)) : [];
   const [thread] = comment ? await db.select({ id: issues.id, assigneeAgentId: issues.assigneeAgentId }).from(issues).where(eq(issues.id, comment.issueId)) : [];
-  if (!link || !thread?.assigneeAgentId) {
-    await db.update(primaryAgentLinkMessages).set({ wakeState: "skipped", updatedAt: new Date() }).where(eq(primaryAgentLinkMessages.id, row.id));
+  const markWakeRefused = async (reason: string) => {
+    await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as Db;
+      const [skipped] = await tx.update(primaryAgentLinkMessages).set({ wakeState: "skipped", reason, updatedAt: new Date() })
+        .where(and(eq(primaryAgentLinkMessages.id, row.id), eq(primaryAgentLinkMessages.wakeState, "pending"))).returning();
+      if (!skipped) return;
+      await recordPrimaryAgentLinkAudit(tx, {
+        companyId: row.companyId, linkId: row.linkId, event: "message_attempt", direction: "inbound",
+        userId: link?.userId ?? null, primaryAgentId: link?.primaryAgentId ?? null, messageId: row.messageId,
+        inReplyToMessageId: row.inReplyToMessageId, wakeRequestId: row.wakeRequestId, result: "refused", reason,
+        localGeneration: row.localGeneration, peerGeneration: row.peerGeneration, ...SYSTEM_ACTOR,
+      });
+    });
     return true;
+  };
+  const responsibleUserId = readNonEmptyString(link?.userId);
+  if (!responsibleUserId) return markWakeRefused(CODES.responsiblePersonMissing);
+  if (!thread?.assigneeAgentId || !link?.primaryAgentId || link.primaryAgentId !== thread.assigneeAgentId) {
+    return markWakeRefused(CODES.linkAgentMismatch);
   }
   const key = wakeKey(row.linkId, row.messageId);
   try {
     await wakeup(thread.assigneeAgentId, {
       source: "automation", triggerDetail: "system", reason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
       payload: { issueId: thread.id, commentId: row.commentId, linkId: row.linkId, messageId: row.messageId },
-      contextSnapshot: { issueId: thread.id, wakeReason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON },
+      contextSnapshot: { issueId: thread.id, wakeReason: PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON, responsibleUserId },
       idempotencyKey: key, requestedByActorType: "system", requestedByActorId: SYSTEM_ACTOR.actorId,
       allowRunCoalescing: true,
       durablePrimaryAgentLinkRequest: {
-        id: row.wakeRequestId, companyId: row.companyId, agentId: thread.assigneeAgentId, issueId: thread.id,
-        linkId: row.linkId, messageId: row.messageId, idempotencyKey: key, requestedAt: row.createdAt,
+        id: row.wakeRequestId, companyId: row.companyId, agentId: link.primaryAgentId, issueId: thread.id,
+        linkId: row.linkId, messageId: row.messageId, responsibleUserId, idempotencyKey: key, requestedAt: row.createdAt,
       },
     });
   } catch (error) {
+    const code = error instanceof HttpError ? (error.details as { code?: string } | undefined)?.code : undefined;
+    if (code === CODES.responsiblePersonMissing || code === CODES.responsiblePersonMismatch || code === CODES.linkAgentMismatch) {
+      return markWakeRefused(code);
+    }
     logger.warn({ linkId: row.linkId, messageId: row.messageId, err: error instanceof Error ? error.name : "Error" }, "primary agent link wake not yet asked");
   }
   const [receipt] = await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, row.wakeRequestId));
@@ -687,7 +763,9 @@ async function inboundRefusal(tx: Db, link: PrimaryAgentLinkRow, messageId: stri
   });
 }
 
-registerPrimaryAgentLinkExchangeKind("message", async ({ db, link: verified, envelope }) => {
+registerPrimaryAgentLinkExchangeKind("message", (input) => withoutContent(() => receiveMessage(input)));
+
+async function receiveMessage({ db, link: verified, envelope }: Parameters<PrimaryAgentLinkExchangeHandler>[0]): Promise<PrimaryAgentLinkExchangeAnswer> {
   const messageId = envelope.messageId;
   const body = envelope.body;
   if (!messageId || typeof body !== "string" || !body.trim() || body.length > PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS
@@ -724,7 +802,9 @@ registerPrimaryAgentLinkExchangeKind("message", async ({ db, link: verified, env
     }
     const thread = await ensureThread(tx, link, evaluation.primaryAgentId, true);
     const comment = await addThreadComment(tx, {
-      thread, body, authorAgentId: null, marker: { linkId: link.id, messageId, inReplyToMessageId: inReplyTo, direction: "inbound" },
+      thread, body, authorAgentId: null, marker: { linkId: link.id, messageId, inReplyToMessageId: inReplyTo, direction: "inbound",
+        senderCompanyId: link.peerCompanyId, senderUserId: link.peerUserId,
+        senderAgentId: typeof envelope.senderAgentId === "string" ? envelope.senderAgentId : null },
     });
     const wakeRequestId = uuidFrom(wakeKey(link.id, messageId));
     const now = new Date();
@@ -745,9 +825,12 @@ registerPrimaryAgentLinkExchangeKind("message", async ({ db, link: verified, env
     await db.transaction(async (tx) => notifyDeliveryWork(tx, DELIVERY_QUEUES.primaryAgentLinkMessages));
   }
   return outcome.answer;
-});
+}
 
 // ---- The person's readout: what the link's messages started here ----
+
+registerPrimaryAgentLinkWaitsForPersonReader(async (db, link) =>
+  await repliesWithoutThePerson(db, link) >= PRIMARY_AGENT_LINK_REPLIES_WITHOUT_PERSON);
 
 registerPrimaryAgentLinkRunningWorkReader(async (db, linkIds) => {
   const result = new Map<string, PrimaryAgentLinkRunningWork[]>();
@@ -810,9 +893,11 @@ export function startPrimaryAgentLinkMessageWork(
       // An attempt left in flight by a stopped process is unknown, not lost: try it again with the same id.
       await db.update(primaryAgentLinkMessages).set({ inFlightAt: null, nextAttemptAt: now, updatedAt: now }).where(and(
         eq(primaryAgentLinkMessages.state, "not_confirmed"), isNotNull(primaryAgentLinkMessages.inFlightAt),
-        lte(primaryAgentLinkMessages.inFlightAt, new Date(now.getTime() - 5 * 60_000)),
+        lte(primaryAgentLinkMessages.inFlightAt, new Date(now.getTime() - IN_FLIGHT_STALE_MS)),
       ));
-      const [next] = await db.select({ at: sql<Date | null>`least(min(${primaryAgentLinkMessages.nextAttemptAt}), min(${primaryAgentLinkMessages.deadlineAt}))` })
+      // Also when an attempt still with the transport will have been left behind: nothing else wakes this worker for it.
+      const [next] = await db.select({ at: sql<Date | null>`least(min(${primaryAgentLinkMessages.nextAttemptAt}), min(${primaryAgentLinkMessages.deadlineAt}),
+          min(${primaryAgentLinkMessages.inFlightAt}) + ${`${IN_FLIGHT_STALE_MS} milliseconds`}::interval)` })
         .from(primaryAgentLinkMessages).where(and(eq(primaryAgentLinkMessages.direction, "outbound"), eq(primaryAgentLinkMessages.state, "not_confirmed")));
       const [stillPending] = await db.select({ id: primaryAgentLinkMessages.id }).from(primaryAgentLinkMessages)
         .where(eq(primaryAgentLinkMessages.wakeState, "pending")).limit(1);

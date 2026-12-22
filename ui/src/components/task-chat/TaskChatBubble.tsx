@@ -25,6 +25,7 @@ import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { useTaskChatSessionRun } from "./TaskChatSessionLog";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { PlainMessageBody } from "@/components/PlainMessageBody";
 import { chatReplayContent } from "@/lib/analytics/privacy";
 import {
   ImageGalleryModal,
@@ -47,6 +48,7 @@ import {
   formatFileSize,
   hydrateAttachmentRefs,
   isImageAttachment,
+  splitPlainMessage,
   stripStandaloneImageEmbeds,
   type AttachmentRef,
 } from "./task-chat-attachments";
@@ -105,6 +107,8 @@ function initialsForName(name: string) {
 }
 
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
+// A saved answer can be portalled above a later input. DOM order is not message order.
+export const TaskChatNewestMessage = createContext<string | undefined>(undefined);
 /** The words under a person's queued or sending message, when the thread knows more (e.g. it goes into the live reply). */
 export const TaskChatQueuedLabel = createContext<((item: TaskChatMessageItem) => string | undefined) | null>(null);
 /** Live, saved and relocated answers use the same header box. */
@@ -185,6 +189,7 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   onImageClick?: (src: string) => void;
   children?: ReactNode;
 }) {
+  const newest = useContext(TaskChatNewestMessage);
   const receipt = item.questionReceipt;
   const questions = useMemo(() => receipt && questionSetForInteraction(receipt), [receipt]);
   const response = useMemo(() => receipt && questions && questionResponseForInteraction(receipt, questions), [receipt, questions]);
@@ -193,6 +198,7 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
   return (
     <div
+      data-newest={newest === item.id || undefined}
       data-conversation-text={ownMessage ? "human" : progress ? "progress" : "final"}
       data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
         && (item.origin === "comment" || item.channel === "final") ? item.sourceRunId : undefined}
@@ -210,7 +216,11 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
       {questions && response ? <div data-testid="question-answer-receipt" className="grid gap-2">
         <p>Answered questions</p>
         <QuestionResponseSummary onAccent={ownMessage && !unheard} questionSet={questions} response={response} />
-      </div> : <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
+      </div> : item.bodyFormat === "plain" ? (
+        <PlainMessageBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined} onImageClick={onImageClick}>
+          {text}
+        </PlainMessageBody>
+      ) : <MarkdownBody className={ownMessage && !unheard ? "paperclip-markdown-on-accent" : undefined}
         softBreaks invisibleConstructs={!human} linkIssueReferences onImageClick={onImageClick}
         replayContent={chatReplayContent({ sourceChannel: item.sourceChannel, partial: replayPartial || item.streaming })}>
         {text}
@@ -309,10 +319,15 @@ function TaskChatBubbleContent({
   );
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
-  const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } =
-    item.questionReceipt ? { refs: [], text: item.text } : extractAttachmentRefs(item.text);
-  const embeddedImageRefs = item.questionReceipt ? [] : extractImageRefs(bodyWithoutAttachmentLinks);
-  const bodyText = stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
+  // A plain message is drawn from its stored text untouched; its trailing file
+  // block and any references woven into its prose both show as files/chips.
+  const plainParts = item.bodyFormat === "plain" ? splitPlainMessage(item.text) : null;
+  const plainInlineRefs = plainParts ? extractAttachmentRefs(plainParts.text).refs : [];
+  const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } = plainParts
+    ? { refs: [...plainParts.files, ...plainInlineRefs], text: plainParts.text }
+    : item.questionReceipt ? { refs: [], text: item.text } : extractAttachmentRefs(item.text);
+  const embeddedImageRefs = plainParts ? plainParts.images : item.questionReceipt ? [] : extractImageRefs(bodyWithoutAttachmentLinks);
+  const bodyText = plainParts ? plainParts.text : stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);
   const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(
     embeddedImageRefs,

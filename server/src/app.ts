@@ -217,7 +217,8 @@ import { announcementRoutes } from "./routes/announcements.js";
 import { serverVersion } from "./version.js";
 import { workspacePreferenceRoutes } from "./routes/workspace-preferences.js";
 import { primaryAgentLinkExchangeRoutes, primaryAgentLinkRoutes, primaryAgentRoutes } from "./routes/primary-agent.js";
-import { configurePrimaryAgentLinkOrigin } from "./services/primary-agent-link-trust.js";
+import { configurePrimaryAgentLinkOrigin, purgeExpiredLinkStatements } from "./services/primary-agent-link-trust.js";
+import { primaryAgentListingRoutes } from "./routes/primary-agent-listing.js";
 import { resourceMembershipRoutes } from "./routes/resource-memberships.js";
 import { inboxDismissalRoutes } from "./routes/inbox-dismissals.js";
 import { instanceSettingsRoutes } from "./routes/instance-settings.js";
@@ -746,6 +747,9 @@ export async function createApp(
   // key set at the address an instance admin recorded. Mount before actorMiddleware so that header is never read
   // as a credential, with its own raw body limit (the JSON parser above skips this path).
   configurePrimaryAgentLinkOrigin(db, () => runtimeCanonicalOrigin() ?? opts.authPublicBaseUrl);
+  await purgeExpiredLinkStatements(db).catch((error) => {
+    logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link statement sweep failed");
+  });
   app.use("/api", primaryAgentLinkExchangeRoutes(db));
   if (opts.deploymentMode === "local_trusted") app.use("/api", localOperatorCredential().signInRoutes());
   // Internal OpenRouter trial inference proxy (authenticated strictly by
@@ -1066,6 +1070,7 @@ export async function createApp(
   api.use(resourceMembershipRoutes(db));
   api.use(primaryAgentRoutes(db, primaryPolicy));
   api.use(primaryAgentLinkRoutes(db));
+  api.use(primaryAgentListingRoutes(db));
   api.use(workspacePreferenceRoutes(db));
   api.use(inboxDismissalRoutes(db));
   api.use(instanceSettingsRoutes(db, workerManager, opts.prepareIdleDatabaseBackup, opts.idleDeadlineOwners,
@@ -1561,6 +1566,7 @@ export async function createApp(
   registerGitHubReviewProjectionWork(db, deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubReviewCheckWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubReleaseWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
+  chatChannels.registerGitHubReviewSweepWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubTerminalResponseWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerGitHubAcknowledgementWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());
   chatChannels.registerTerminalConfirmationWork(deliveryWork, () => !isWarmStandby() && !isIdleTaskDrainActive());

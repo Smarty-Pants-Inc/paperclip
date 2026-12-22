@@ -131,6 +131,7 @@ export function isPrivateToolCallHttpRequest(url: string | undefined): boolean {
 const PRIMARY_AGENT_LINK_HTTP_PATHS = [
   /^\/api\/primary-agent-link-exchange(?:\/|$)/i,
   /^\/api\/companies\/[^/]+\/primary-agent-links(?:\/|$)/i,
+  /^\/api\/companies\/[^/]+\/primary-agent-account-links(?:\/|$)/i,
   /^\/api\/agents\/me\/primary-agent-links(?:\/|$)/i,
 ];
 
@@ -145,6 +146,7 @@ export function primaryAgentLinkLogUrl(url: string | undefined): string {
   const pathname = normalizePath(url ?? "").replace(/^https?:\/\/[^/]*/i, "");
   if (/^\/api\/primary-agent-link-exchange/i.test(pathname)) return "/api/primary-agent-link-exchange";
   if (/^\/api\/agents\/me\//i.test(pathname)) return "/api/agents/me/primary-agent-links";
+  if (/^\/api\/companies\/[^/]+\/primary-agent-account-links/i.test(pathname)) return "/api/companies/:companyId/primary-agent-account-links";
   return "/api/companies/:companyId/primary-agent-links";
 }
 

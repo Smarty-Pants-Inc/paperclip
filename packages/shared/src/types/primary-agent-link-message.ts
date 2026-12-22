@@ -23,6 +23,8 @@ export const PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES = {
   notAPrimaryAgent: "not_a_primary_agent",
   notLinkPerson: "not_link_person",
   responsiblePersonMismatch: "responsible_person_mismatch",
+  responsiblePersonMissing: "responsible_person_missing",
+  linkAgentMismatch: "link_agent_mismatch",
   runNotTaskBound: "run_not_task_bound",
   scopedCredential: "scoped_credential",
   sourcePrivate: "source_private",
@@ -31,6 +33,8 @@ export const PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES = {
   needsReissue: "needs_reissue",
   idempotencyConflict: "idempotency_conflict",
   linkRateLimited: "link_rate_limited",
+  /** The agent has answered as often as it may without a word from its person. */
+  waitsForPerson: "waits_for_person",
   messageTooLong: "message_too_long",
   messageInvalid: "message_invalid",
 } as const;
@@ -52,6 +56,12 @@ export const PRIMARY_AGENT_LINK_WAKE_MAX_ATTEMPTS = 12;
 
 /** Messages one half may send or receive in an hour. */
 export const PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR = 120;
+
+/**
+ * How often an agent may answer from the link's thread without a word from its person. Two agents that answer each
+ * other would go on for ever: each half stops at its own limit and waits for its person to write.
+ */
+export const PRIMARY_AGENT_LINK_REPLIES_WITHOUT_PERSON = 10;
 
 /** One of the calling primary agent's own links, for its person on this run. Nothing about the other company but its label. */
 export interface PrimaryAgentLinkForAgent {

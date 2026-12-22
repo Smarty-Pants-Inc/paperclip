@@ -1,6 +1,7 @@
 import { isAssignmentRefusal, REFUSED_ASSIGNMENT_POLICY, type AssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
+import type { RecoveryActionScope } from "../issue-recovery-notifications.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
 import { failedRunWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
@@ -104,6 +105,7 @@ import { authorizeChatConversationForBoundRun, resolveExternalChatResponseWaitAu
 import { EXTERNAL_CHAT_RESPONSE_WAIT_AUTHORIZATION_LOST } from "../native-runtime/status-arbiter.js";
 import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
   requiresExecutionReconciliation,
@@ -2323,6 +2325,31 @@ export function recoveryService(
     return repaired;
   }
 
+  async function wasTodoReopenedForResumeAfterLatestRun(
+    issue: RecoveryIssue,
+    latestRun: LatestIssueRun,
+  ) {
+    if (issue.status !== "todo" || latestRun?.status !== "succeeded")
+      return false;
+    const runBeganAt = latestRun.startedAt ?? latestRun.createdAt;
+    return db
+      .select({ id: activityLog.id })
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.companyId, issue.companyId),
+          eq(activityLog.entityType, "issue"),
+          eq(activityLog.entityId, issue.id),
+          eq(activityLog.action, "issue.updated"),
+          gte(activityLog.createdAt, runBeganAt),
+          sql`${activityLog.details}->>'reopened' = 'true'`,
+          sql`${activityLog.details}->>'resumeIntent' = 'true'`,
+        ),
+      )
+      .limit(1)
+      .then((rows) => Boolean(rows[0]));
+  }
+
   async function wasTodoHandedBackDuringOrAfterLatestRun(
     issue: RecoveryIssue,
     latestRun: LatestIssueRun,
@@ -2772,7 +2799,8 @@ export function recoveryService(
   ) {
     if (
       issue.originKind !== ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
-      issue.originKind !== "chat_channel"
+      issue.originKind !== "chat_channel" &&
+      issue.originKind !== PRIMARY_AGENT_LINK_ORIGIN_KIND
     ) {
       return false;
     }
@@ -4113,7 +4141,15 @@ export function recoveryService(
     return { kind: "reconcile", wakePolicy, wakePolicyType };
   }
 
-  async function reconcileActiveRecoveryActions(opts?: { companyId?: string }) {
+  async function reconcileActiveRecoveryActions(opts?: Partial<RecoveryActionScope>) {
+    if (opts?.companyId && opts.stallTarget) {
+      // Only inspect this pair. The ordinary pass owns all other actions
+      // and keeps its original deadline if the gate is still closed.
+      const stalls = await wakeWaitersOfStalledIssues(db, deps.enqueueWakeup as BlockerStallWakeup,
+        { companyId: opts.companyId, stallTarget: opts.stallTarget });
+      return { requeued: 0, escalated: 0, resolved: 0, skipped: 0, issueIds: [] as string[],
+        blockerStallWakes: stalls.woken, blockerStallWakeFailures: stalls.failed, blockerStallRetryAt: null };
+    }
     // A blocked subtask that an older release bound to a relative's held
     // workspace moves to its own workspace and continues (its board escalation
     // is an active recovery action, so this company-scoped sweep reaches it).
@@ -4175,6 +4211,8 @@ export function recoveryService(
           actionId: action.id,
           companyId: action.companyId,
           issueId: issue.id,
+          // Fork: saved input cannot lift a board hold on a blocked task.
+          blockedBoardHold: action.ownerType === "board" && issue.status === "blocked",
         })),
     );
 
@@ -5544,6 +5582,9 @@ export function recoveryService(
         }
       }
       if (issue.hiddenAt || isWaitingConversation(issue)) { result.skipped += 1; continue; }
+      // The thread of a primary agent link, whatever ran in it before: a run queued after a stop of the link, or after its
+      // answer, would only be held again or answer twice.
+      if (issue.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND && await isAwaitingFirstUserInput(issue)) { result.skipped += 1; continue; }
       const executionState = issue.status === "in_review"
         ? parseIssueExecutionState(issue.executionState)
         : null;
@@ -5698,7 +5739,10 @@ export function recoveryService(
           // a committed wait) is not stranded by a person's pause either: it
           // keeps waiting, and the resumed agent's pass handles it as before.
           (latestRun.agentId === agentId && latestRun.status === "succeeded" &&
-            await hasPersistedDurableWaitPath(issue, latestRun, pass)))
+            (await hasPersistedDurableWaitPath(issue, latestRun, pass) ||
+              // A done task reopened by an explicit resume starts a new work
+              // cycle for the paused assignee, just like a brand-new task.
+              await wasTodoReopenedForResumeAfterLatestRun(issue, latestRun))))
       ) {
         result.skipped += 1;
         continue;

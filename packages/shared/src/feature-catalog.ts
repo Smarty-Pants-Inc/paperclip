@@ -28,7 +28,7 @@ type ExperimentalSettings = z.infer<typeof instanceExperimentalSettingsSchema>;
  * (activation timestamps, numeric tuning values) are excluded.
  */
 export type InstanceFeatureKey = {
-  [K in keyof ExperimentalSettings]: ExperimentalSettings[K] extends boolean ? K : never;
+  [K in keyof ExperimentalSettings]-?: ExperimentalSettings[K] extends boolean ? K : never;
 }[keyof ExperimentalSettings];
 
 export interface FeatureCatalogEntry {
@@ -435,7 +435,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enablePrimaryAgentLinks: {
     title: "Primary agent links between companies",
     description:
-      "Let an instance admin link a person's primary agents in two companies, on this server or another. Off: no link can be made, and every existing link is paused in both directions. Only an instance admin changes it.",
+      "Let a signed-in person link their own primary agents in two companies on one server, automatically. Off by default. While off, no link can be made, and every existing link is paused in both directions. Only an instance admin changes it.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
