@@ -1,6 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { isLockedIssueStub } from "@/components/LockedIssueChip";
+import { HandedOverBy } from "@/components/task-detail/HandedOverBy";
 import { IssuePullRequestLinks } from "../IssuePullRequestLinks";
 import { useIssueWorkProducts } from "../../hooks/useIssueWorkProducts";
 import { getIssuePullRequests, pullRequestHref, pullRequestIdentity } from "../../lib/issue-pull-requests";
@@ -2983,11 +2984,7 @@ export function IssueProperties({
         {issue.handedOverAt && issue.handedOverByAgentId ? (
           <PropertyRow label="Handed over" wrap>
             <span className="min-w-0 text-sm">
-              <Link to={`/agents/${issue.handedOverByAgentId}`} className="hover:underline">
-                {agentName(issue.handedOverByAgentId) ?? "An agent"}
-              </Link>
-              {issue.handedOverByUserId ? ` for ${actualUserLabel(issue.handedOverByUserId) ?? "a person"}` : ""}
-              <span className="text-muted-foreground">{` on ${formatDateTime(issue.handedOverAt)}`}</span>
+              <HandedOverBy issue={issue} agents={agents} userLabel={actualUserLabel} />
             </span>
           </PropertyRow>
         ) : null}
