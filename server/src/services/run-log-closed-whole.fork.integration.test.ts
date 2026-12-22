@@ -272,10 +272,11 @@ it("ends whole after one write is refused in the middle of a run", async () => {
   expect(row!.stdoutExcerpt!.split("refused 再開")).toHaveLength(2);
 }, 120_000);
 
-it("adds an event that was committed while the log closed, and one after it, at the next read", async () => {
+it.each(["an event", "only a diagnostic line"])("adds an event that was committed while the log closed, and one after it, at the next read (%s in the log)", async (logged) => {
   const run = await startRun();
   const controller = await run.controller();
-  await controller.emit(text("before"));
+  if (logged === "an event") await controller.emit(text("before"));
+  else await controller.line("[paperclip-runner] a line before any event\n");
   await objects.published(run.runId, ({ end }) => end > 0);
   const closing = door.hold({ method: "PUT", matches: key => key.includes(`/${run.runId}/head.json`) });
   const end = controller.end("finish", true);
@@ -285,14 +286,14 @@ it("adds an event that was committed while the log closed, and one after it, at 
   await end;
   const closed = await endOf(run.runId);
   const log = await ended(run.runId);
-  expect(log.events).toEqual(all(2));
+  expect(log.events).toEqual(all(run.sent));
   expect(createHash("sha256").update(Buffer.from(log.content).subarray(0, closed.logBytes!)).digest("hex")).toBe(closed.logSha256);
   await controller.emit(text("after the end"));
-  expect((await ended(run.runId)).events).toEqual(all(3));
+  expect((await ended(run.runId)).events).toEqual(all(run.sent));
   // The log is whole now, so another read changes nothing.
   const [row, writes] = [await endOf(run.runId), objects.writes(run.runId)];
   const again = await ended(run.runId);
-  expect(again.events).toEqual(all(3));
+  expect(again.events).toEqual(all(run.sent));
   expect(again.row).toEqual(row);
   expect(row.logBytes).toBe(again.bytes);
   expect(objects.writes(run.runId)).toBe(writes);
@@ -339,4 +340,22 @@ it("completes a log that was closed short, by adding the missing events at its e
   expect(createHash("sha256").update(Buffer.from(log.content).subarray(0, short.logBytes!)).digest("hex")).toBe(short.logSha256);
   expect(await rows()).toEqual(rowsBefore);
   expect(await endOf(run.runId)).toEqual({ status: "succeeded", logBytes: log.bytes, logSha256: null });
+}, 120_000);
+
+it("completes a short log also when its reader leaves", async () => {
+  const run = await startRun();
+  await run.firstControllerDies(all(3).map(n => text(`before ${n}`)));
+  const second = await run.controller({ takeover: true, exportsEvents: false });
+  for (const n of all(40)) await second.emit(text(`after ${n}`));
+  await second.end();
+  const { logBytes } = await endOf(run.runId);
+  const adding = door.hold({ method: "PUT", matches: run.isSegment });
+  const reader = new AbortController();
+  const read = fetch(`${apiUrl}/api/heartbeat-runs/${run.runId}/log?offset=0&limitBytes=1000000`, { headers: { cookie, origin: apiUrl }, signal: reader.signal });
+  await adding.reached;
+  reader.abort();
+  await expect(read).rejects.toThrow();
+  adding.release();
+  await objects.published(run.runId, ({ end, closed }) => closed && end > logBytes!);
+  expect((await ended(run.runId)).events).toEqual(all(run.sent));
 }, 120_000);

@@ -187,6 +187,14 @@ interface RunCompletionOutput {
   readonly stderrExcerpt: string;
 }
 
+/**
+ * Fork: an open object log has no size to record, and its row has none since the log was begun. A read of the ended run can have
+ * completed the log meanwhile, so an unknown size must not replace the one that the read recorded.
+ */
+function recordedLogEnd(handle: RunLogHandle | null, summary: { bytes: number | null; sha256?: string | null } | null) {
+  return handle?.store === "s3_segments" && summary?.bytes === null ? {} : { logBytes: summary?.bytes, logSha256: summary?.sha256 };
+}
+
 interface RunCompletionSession {
   runtimeForAdapter: { sessionId: string | null; sessionDisplayId: string | null };
   previousSessionParams: Record<string, unknown> | null;
@@ -993,8 +1001,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       sessionIdAfter:
         nextSessionState.displayId ?? nextSessionState.legacySessionId,
       ...fields,
-      logBytes: logSummary?.bytes,
-      logSha256: logSummary?.sha256,
+      ...recordedLogEnd(handle, logSummary),
       logCompressed: logSummary?.compressed ?? false,
     };
     const deferFailedStatusBroadcast = outcome === "failed";
@@ -2148,8 +2155,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         },
       }),
       ...fields,
-      logBytes: logSummary?.bytes,
-      logSha256: logSummary?.sha256,
+      ...recordedLogEnd(handle, logSummary),
       logCompressed: logSummary?.compressed ?? false,
     };
     const failedRunReportOptions = {

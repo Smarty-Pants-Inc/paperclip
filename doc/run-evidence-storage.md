@@ -188,14 +188,18 @@ also close a log that lacked everything since a controller change. So a read tha
 reaches the end of a closed native log compares the source cursor in the log's head
 with the run's newest exportable row. If the log is behind, the run's row gives up the
 size and digest, and the same recovery adds the missing events at the end. Stored
-bytes and event rows never change. The new size is recorded without a digest. A log
-from before heads kept a source cursor is not compared. A log that does not match its
-rows is served as it is, and one process tries it again after ten minutes at the
-earliest.
+bytes and event rows never change. The new size is recorded without a digest.
 
-To repair a known short log, read its last page once through
-`GET /api/heartbeat-runs/{id}/log`. A large log can need a second read, because one
-read has 30 seconds, and each read keeps what the one before it added.
+A read waits at most eight seconds for its log to be completed, because a run page
+gives up after 15. The work goes on for up to two minutes, also when the reader has
+left, and the next read has its result. A browser that already holds the end of an
+ended run's log asks again only after a reload. A process serves a log as it is for
+ten minutes after it found that the log does not match its rows or is too large to
+compare, and for one minute when another process has taken the log over. An
+`interrupted` run is not completed.
+
+To repair a known short log, read its last page through
+`GET /api/heartbeat-runs/{id}/log`, and read it again after two minutes if it is large.
 
 While a run goes on, an export that failed to start is tried again at a later event.
 The wait is one second and doubles, for at most six tries, because each try can read

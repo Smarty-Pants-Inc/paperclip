@@ -6,6 +6,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { CurrentUserRedactionOptions } from "../../log-redaction.js";
+import { ObjectJournalConflictError } from "../object-byte-journal.js";
 import type { RunLogHandle, RunLogReadOptions, RunLogStore } from "../run-log-store.js";
 import { readArchivedRunLogExcerpts } from "../run-log-excerpts.js";
 import { RUN_CONTENT_DELETED_MARKER } from "../tool-access/connections/run-session-reset.js";
@@ -28,12 +29,21 @@ const recoveries = new WeakMap<Db, Map<string, Recovery>>();
 /** The store's own page size, when a read names none. */
 const DEFAULT_READ_BYTES = 256_000;
 /**
- * Fork: logs that do not match their rows. Each try to complete one reads it again, and its reader waits for that, with the same end.
- * So for a while this process serves such a log as it is.
+ * Fork: a run page gives up on a request after 15 seconds. So a read waits less than that for its log to be completed. The work goes on
+ * without a reader, and the next read has its result.
  */
-const unprovenLogs = new Map<string, number>();
-const UNPROVEN_LOG_MS = 10 * 60_000;
-const MAX_UNPROVEN_LOGS = 1_000;
+const COMPLETION_WAIT_MS = 8_000;
+const COMPLETION_MS = 2 * 60_000;
+/**
+ * Fork: until when this process serves a log as it is. Each try to complete a log compares all of it with its rows. So one that cannot
+ * be completed is not tried at each read, and one that another process completes is left to that process.
+ */
+const servedAsIs = new Map<string, number>();
+const MAX_SERVED_AS_IS = 1_000;
+function serveAsIs(logRef: string, ms: number) {
+  if (servedAsIs.size >= MAX_SERVED_AS_IS) servedAsIs.clear();
+  servedAsIs.set(logRef, Date.now() + ms);
+}
 /** An ended native run whose log no controller writes any more. */
 const endedNativeRunLog = (companyId: string, agentId: string, runId: string, logRef: string) =>
   and(
@@ -83,26 +93,22 @@ function awaitRecovery(recovery: Recovery, signal?: AbortSignal) {
  * Fork: a closed log can lack events of its run: one that was committed while the log closed or after it, or all since a failure of the
  * export under an earlier release. So the read of a closed log's end compares its last event with the run's newest exportable row. If
  * the log is behind, the run's row gives up the size, and says what the row of an open log says. The recovery then adds the missing
- * events at the end. True: the log is open now, by this read or another one.
+ * events at the end. Returns the size in the row now: null for an open log.
  */
-async function reopenShortNativeRunLog(db: Db, store: RunLogStore, logRef: string, logBytes: number, signal?: AbortSignal) {
+async function sizeAfterComparison(db: Db, store: RunLogStore, logRef: string, logBytes: number, signal?: AbortSignal): Promise<number | null> {
   const [companyId, agentId, runId, extra] = logRef.split("/");
-  if (!companyId || !agentId || !runId || extra !== undefined || !store.closedSourceCursor) return false;
+  if (!companyId || !agentId || !runId || extra !== undefined || !store.closedSourceCursor) return logBytes;
   const lastLogged = await store.closedSourceCursor({ store: "s3_segments", logRef }, logBytes, signal);
-  // A log from before the logs kept this number does not say what its last event is.
-  if (lastLogged === 0) return false;
-  if (lastLogged !== null) {
-    const [newest] = await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
-      .where(nativeRunLogSourceWhere(companyId, runId)).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-    if (!newest || newest.seq <= lastLogged) return false;
-  }
+  const [newest] = await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
+    .where(nativeRunLogSourceWhere(companyId, runId)).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  if (!newest || (lastLogged !== null && newest.seq <= lastLogged)) return logBytes;
   const [run] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId, logStore: heartbeatRuns.logStore,
     logRef: heartbeatRuns.logRef, logBytes: heartbeatRuns.logBytes, logSha256: heartbeatRuns.logSha256, logExcerptRef: heartbeatRuns.logExcerptRef,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
-  if (!run) return false;
-  if (run.logBytes === null) return true;
-  if (run.logBytes !== logBytes) return false;
+  if (!run) return logBytes;
+  // Another read was first.
+  if (run.logBytes !== logBytes) return run.logBytes;
   // The run's excerpts can be a reference into the closed log, which only its recorded size makes readable. The row gets the text.
   const excerpts = await readArchivedRunLogExcerpts(run, { signal, store: {
     read: async (handle, options) => ({ ...await store.read(handle, { ...options, requireSealedBytes: undefined }), nextOffset: undefined }),
@@ -117,10 +123,33 @@ async function reopenShortNativeRunLog(db: Db, store: RunLogStore, logRef: strin
       sql`${heartbeatRuns.resultJson}->>${RUN_CONTENT_DELETED_MARKER} is null`,
     ))
     .returning({ id: heartbeatRuns.id });
-  if (reopened) return true;
-  // Another read can have been first. Then this one waits for the same recovery.
-  const [now] = await db.select({ logBytes: heartbeatRuns.logBytes }).from(heartbeatRuns).where(endedNativeRunLog(companyId, agentId, runId, logRef));
-  return now?.logBytes === null;
+  return reopened ? null : recordedSize(db, companyId, runId, logBytes);
+}
+
+async function recordedSize(db: Db, companyId: string, runId: string, otherwise: number | null) {
+  const [run] = await db.select({ logBytes: heartbeatRuns.logBytes }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+  return run ? run.logBytes : otherwise;
+}
+
+/** Fork: completes an open log for a reader, who waits for a part of the time only. Returns the size in the run's row after that. */
+async function completeForReader(db: Db, store: RunLogStore, logRef: string, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  const completing = recoverSettledNativeRunLog(db, store, logRef, undefined, undefined, COMPLETION_MS).catch((error: unknown) => {
+    const reason = error instanceof Error ? error.message : "";
+    if (error instanceof ObjectJournalConflictError) serveAsIs(logRef, 60_000);
+    else if (["native_log_source_coverage_unproven", "native_run_log_source_integrity_error"].includes(reason) ||
+      (error instanceof Error && error.name === "TimeoutError")) serveAsIs(logRef, 10 * 60_000);
+    logger.warn({ runId: logRef.split("/").at(-1) }, "Native run log repair is incomplete; serving the published prefix");
+  });
+  const waited = AbortSignal.any([AbortSignal.timeout(COMPLETION_WAIT_MS), ...(signal ? [signal] : [])]);
+  await Promise.race([completing, new Promise<void>(resolve => { waited.addEventListener("abort", () => resolve(), { once: true }); })]);
+  signal?.throwIfAborted();
+  const [companyId, , runId] = logRef.split("/");
+  const size = await recordedSize(db, companyId!, runId!, null);
+  // The head of a log from an early release does not say its last event, and a comparison that added nothing did not change that.
+  if (size !== null && await store.closedSourceCursor?.({ store: "s3_segments", logRef }, size, signal) === 0) serveAsIs(logRef, 10 * 60_000);
+  return size;
 }
 
 export async function readRecoverableRunLog(
@@ -130,34 +159,23 @@ export async function readRecoverableRunLog(
   options?: RunLogReadOptions,
   known?: { runtimeMode?: string | null; status?: string; logBytes?: number | null },
 ) {
-  const recordedBytes = known?.logBytes ?? undefined;
+  let size = known?.logBytes ?? null;
   if (
     handle.store === "s3_segments" &&
     known?.runtimeMode !== "legacy" &&
     known?.status !== "running" &&
-    !((unprovenLogs.get(handle.logRef) ?? 0) > Date.now()) &&
-    // Fork: missing events are at the end, so only a read that reaches the end looks for them.
-    (recordedBytes === undefined || ((options?.offset ?? 0) + (options?.limitBytes ?? DEFAULT_READ_BYTES) >= recordedBytes &&
-      await reopenShortNativeRunLog(db, store, handle.logRef, recordedBytes, options?.signal).catch(() => {
+    !((servedAsIs.get(handle.logRef) ?? 0) > Date.now())
+  ) {
+    // Missing events are at the end, so only a read that reaches the end of a closed log looks for them.
+    if (size !== null && (options?.offset ?? 0) + (options?.limitBytes ?? DEFAULT_READ_BYTES) >= size)
+      size = await sizeAfterComparison(db, store, handle.logRef, size, options?.signal).catch(() => {
         options?.signal?.throwIfAborted();
         logger.warn({ runId: handle.logRef.split("/").at(-1) }, "Could not compare a closed run log with its events");
-        return false;
-      })))
-  )
-    await recoverSettledNativeRunLog(db, store, handle.logRef, undefined, options?.signal).catch(
-      (error: unknown) => {
-        options?.signal?.throwIfAborted();
-        if (error instanceof Error && error.message === "native_log_source_coverage_unproven") {
-          if (unprovenLogs.size >= MAX_UNPROVEN_LOGS) unprovenLogs.clear();
-          unprovenLogs.set(handle.logRef, Date.now() + UNPROVEN_LOG_MS);
-        }
-        logger.warn(
-          { runId: handle.logRef.split("/").at(-1) },
-          "Native run log repair is incomplete; serving the published prefix",
-        );
-      },
-    );
-  return store.read(handle, { priority: "interactive", ...options, ...(recordedBytes === undefined ? {} : { recordedBytes }) });
+        return size;
+      });
+    if (size === null) size = await completeForReader(db, store, handle.logRef, options?.signal);
+  }
+  return store.read(handle, { priority: "interactive", ...options, ...(size === null ? {} : { recordedBytes: size }) });
 }
 
 export async function recoverSettledNativeRunLog(
@@ -168,6 +186,7 @@ export async function recoverSettledNativeRunLog(
     enabled: (await instanceSettingsService(db).getGeneral()).censorUsernameInLogs,
   }),
   requestSignal?: AbortSignal,
+  lifetimeMs = 30_000,
 ) {
   requestSignal?.throwIfAborted();
   const binding = /^([a-f0-9-]+)\/([a-f0-9-]+)\/([a-f0-9-]+)$/.exec(logRef);
@@ -180,7 +199,7 @@ export async function recoverSettledNativeRunLog(
   const existing = pending.get(logRef);
   if (existing) return awaitRecovery(existing, requestSignal);
   const controller = new AbortController();
-  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(lifetimeMs)]);
   const finishWork = beginIdleTrackedWork();
   const runId = binding[3]!,
     companyId = binding[1]!;
