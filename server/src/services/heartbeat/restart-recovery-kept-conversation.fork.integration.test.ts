@@ -867,7 +867,10 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       expect(receipt.accepted).toBe(true);
       await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
     } else {
-      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      const release = { companyId, runId: f.runId, trigger: "held_recovery" as const };
+      const decision = await ensureFreshContinuation(db, release);
+      expect(decision.kind).toBe(mode.includes("upload") ? "backoff" : "continued");
+      expect(decision.kind === "backoff" ? await ensureFreshContinuation(db, { ...release, now: decision.retryAt }) : decision)
         .toMatchObject({ kind: "continued", delivery: "recorded" });
       await deliverReconciledExecutions(db, heartbeat.wakeup);
     }
