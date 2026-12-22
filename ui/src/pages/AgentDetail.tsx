@@ -1124,7 +1124,7 @@ export function AgentDetail() {
 
       {activeView === "instructions" && (
         <div><AgentLook agent={agent} onSave={(appearance) => agentsApi.update(agent.id, { appearance }, agent.companyId).then((saved) => { // Not headerUpdate: after a rename elsewhere it moves the page and drops unsaved text.
-          queryClient.setQueriesData<AgentDetailRecord>({ queryKey: ["agents", "detail"] }, (old) => old?.id === saved.id ? { ...old, appearance: saved.appearance, avatarUrl: saved.avatarUrl } : old);
+          queryClient.setQueriesData<AgentDetailRecord>({ queryKey: ["agents", "detail"] }, (old) => old?.id === saved.id ? { ...old, appearance: saved.appearance, avatarUrl: saved.avatarUrl } : undefined); // undefined leaves other pages alone, with any read they are due.
           return queryClient.invalidateQueries({ queryKey: queryKeys.agents.configRevisions(saved.id) });
         })} />
         <PromptsTab
