@@ -29,7 +29,7 @@ function run(command: string, args: string[], input: { cwd?: string; env?: Recor
   return new Promise<RunProcessResult>((resolve) => {
     const child = execFile(command, args, { cwd: input.cwd, timeout: input.timeoutMs, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...input.env } },
       (error, stdout, stderr) => resolve({ exitCode: error ? (typeof error.code === "number" ? error.code : null) : 0,
-        signal: null, timedOut: false, stdout, stderr, pid: null, startedAt: "" }));
+        signal: null, timedOut: error?.killed === true, stdout, stderr, pid: null, startedAt: "" }));
     child.stdin!.on("error", () => undefined);
     child.stdin!.end(input.stdin ?? "");
   });
@@ -70,7 +70,7 @@ async function startBridge(options: { answer?: (body: string) => Promise<void>; 
   await new Promise<void>((resolve) => api.listen(0, "127.0.0.1", resolve));
   cleanups.push(async () => { api.closeAllConnections(); await new Promise((resolve) => api.close(resolve)); });
 
-  const commands: string[] = [];
+  const commands: string[] = [], pollsWithText: boolean[] = [];
   const bridge = (await startAdapterExecutionTargetPaperclipBridge({
     runId: "run-commands", adapterKey: "codex", runtimeRootDir: null, hostApiToken: "token",
     hostApiUrl: `http://127.0.0.1:${(api.address() as AddressInfo).port}`, enableSandboxDuplexBridge: false, timeoutSec: 30,
@@ -78,6 +78,7 @@ async function startBridge(options: { answer?: (body: string) => Promise<void>; 
       runner: { execute: async (input) => {
         const result = await run(input.command, input.args ?? [], input);
         commands.push(purpose(input.args?.at(-1) ?? "", result.stdout));
+        if (commands.at(-1) === "poll") pollsWithText.push(/^\t/m.test(result.stdout));
         if (commands.at(-1) === "poll") await options.afterPoll?.(path.join(bridge.env.PAPERCLIP_BRIDGE_QUEUE_DIR!, "requests"));
         return result;
       } } },
@@ -94,7 +95,7 @@ async function startBridge(options: { answer?: (body: string) => Promise<void>; 
     return response.status;
   };
   const spent = () => commands.filter((command) => command !== "empty poll" && command !== "other");
-  return { post, get, asked, bodies, commands, spent, requests, queued: () => readdirSync(requests).filter((name) => name.endsWith(".json")) };
+  return { post, get, asked, bodies, commands, pollsWithText, spent, requests, queued: () => readdirSync(requests).filter((name) => name.endsWith(".json")) };
 }
 
 describe("what a request on the file bridge costs in commands", () => {
@@ -131,6 +132,30 @@ describe("what a request on the file bridge costs in commands", () => {
     expect(await until(() => bridge.queued().length === 0)).toBe(true);
     expect(bridge.bodies.map((body) => (JSON.parse(body) as { text: string }).text)).toEqual(words);
     expect(bridge.spent()).toEqual(words.flatMap(() => ["poll", "read", "write"]));
+  }, 60_000);
+
+  it("with the shared body budget full a poll copies no request: it brings names, and the request is refused unread, as before", async () => {
+    const { createBridgeBodyReservation, getBridgeBodyReservedBytesForTest, HTTP2_BRIDGE_MAX_PROCESS_BODY_BYTES } = await import("./http2-bridge-server.js");
+    const bridge = await startBridge();
+    expect((await bridge.post("before")).status).toBe(200);
+    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    const others = createBridgeBodyReservation();
+    cleanups.push(async () => others.release());
+    const next = async () => { const polls = bridge.commands.length; return until(() => bridge.commands.length > polls + 2); };
+    // The poll that is under way may still hold its share: what it gives back is taken too, before the next one begins.
+    const taking = setInterval(() => others.reserve(HTTP2_BRIDGE_MAX_PROCESS_BODY_BYTES - getBridgeBodyReservedBytesForTest()), 1);
+    try { expect(await next()).toBe(true); } finally { clearInterval(taking); }
+    expect((await bridge.post("while it is full")).status).toBe(503);
+    expect(await until(() => bridge.queued().length === 0)).toBe(true);
+    others.release();
+    expect(await next()).toBe(true);
+    expect(await bridge.get("after")).toBe(200);
+    expect(bridge.asked).toEqual(["POST /api/issues/one/comments", "GET /api/issues/after"]);
+    expect(bridge.pollsWithText).toEqual([true, false, true]);
+    expect(bridge.spent()).toEqual(["poll", "read", "write", "poll", "size", "write", "poll", "write"]);
+    // Nothing stays held once the bridge has stopped.
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+    expect(await until(() => getBridgeBodyReservedBytesForTest() === 0)).toBe(true);
   }, 60_000);
 
   it("a large request is still read by itself, and arrives whole", async () => {
@@ -191,12 +216,12 @@ describe("what a request on the file bridge costs in commands", () => {
     await mkdir(path.join(queue, "folder.json"), { recursive: true });
     expect(await client.listJsonFilesWithText!(queue), "a folder is no request").toEqual([]);
     await writeFile(path.join(queue, "b.json"), "{\"text\":\"ä\\n\"}\n");
-    await writeFile(path.join(queue, "a.json"), "x".repeat(16 * 1024));
-    await writeFile(path.join(queue, "c.json"), "x".repeat(16 * 1024 + 1));
+    await writeFile(path.join(queue, "a.json"), "x".repeat(8 * 1024));
+    await writeFile(path.join(queue, "c.json"), "x".repeat(8 * 1024 + 1));
     await writeFile(path.join(queue, "d.json"), "");
     await writeFile(path.join(queue, "e.json.tmp"), "half");
     const listed = await client.listJsonFilesWithText!(queue);
-    expect(listed).toEqual([{ name: "a.json", text: "x".repeat(16 * 1024) }, { name: "b.json", text: "{\"text\":\"ä\\n\"}\n" }, { name: "c.json" }, { name: "d.json" }]);
+    expect(listed).toEqual([{ name: "a.json", text: "x".repeat(8 * 1024) }, { name: "b.json", text: "{\"text\":\"ä\\n\"}\n" }, { name: "c.json" }, { name: "d.json" }]);
     expect(listed.map(({ name }) => name)).toEqual(await client.listJsonFiles(queue));
   });
 
@@ -217,15 +242,29 @@ describe("what a request on the file bridge costs in commands", () => {
     expect(stderr).not.toContain(Buffer.from(text).toString("base64").slice(0, 12));
   });
 
-  it.each([["timed out", { exitCode: null, timedOut: true }], ["failed", { exitCode: 1, timedOut: false }]] as const)(
+  // The real script prints the queue, and then its shell ends with an error, or never ends and is stopped at the time limit.
+  it.each([["failed with exit code 3", "exit 3"], ["timed out", "exec tail -f /dev/null"]])(
     "a poll that %s after it had printed a request says so without the request", async (words, end) => {
       const { createCommandManagedSandboxCallbackBridgeQueueClient } = await import("./sandbox-callback-bridge.js");
-      const text = "{\"body\":\"a person's words\"}", printed = `one.json\n\t${Buffer.byteLength(text)} ${Buffer.from(text).toString("base64")}\n`;
-      const client = createCommandManagedSandboxCallbackBridgeQueueClient({ remoteCwd: "/tmp", shellCommand: "sh",
-        runner: { execute: async () => ({ ...end, signal: null, stdout: printed, stderr: "", pid: null, startedAt: "" }) } });
-      const error = await client.listJsonFilesWithText!("/tmp/queue/requests").then(() => null, (reason: Error) => reason);
-      expect(error?.message).toContain(words === "timed out" ? "timed out" : "failed with exit code 1");
+      const { mkdir, writeFile } = await import("node:fs/promises");
+      const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-failed-poll-"));
+      cleanups.push(() => rm(root, { recursive: true, force: true }));
+      const queue = path.join(root, "requests"), text = "{\"body\":\"a person's words\"}", encoded = Buffer.from(text).toString("base64");
+      await mkdir(queue);
+      await writeFile(path.join(queue, "one.json"), text);
+      let printed = "";
+      const client = createCommandManagedSandboxCallbackBridgeQueueClient({ remoteCwd: root, shellCommand: "sh",
+        runner: { execute: async (input) => {
+          const args = [...(input.args ?? [])];
+          args.push(`${args.pop()}\n${end}`);
+          const result = await run(input.command, args, { ...input, timeoutMs: 1_500 });
+          printed += result.stdout;
+          return result;
+        } } });
+      const error = await client.listJsonFilesWithText!(queue).then(() => null, (reason: Error) => reason);
+      expect(printed).toContain(encoded);
+      expect(error?.message).toContain(words);
       expect(error?.message).not.toContain("one.json");
-      expect(error?.message).not.toContain(Buffer.from(text).toString("base64").slice(0, 12));
-    });
+      expect(error?.message).not.toContain(encoded.slice(0, 12));
+    }, 30_000);
 });

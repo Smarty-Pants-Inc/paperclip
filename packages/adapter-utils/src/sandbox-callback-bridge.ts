@@ -35,8 +35,10 @@ const DEFAULT_BRIDGE_RESPONSE_TIMEOUT_MS = 30_000;
 // Fork: a poll brings request files up to this size along, at most this many, and the worker uses them only while the
 // poll is fresh, and only for a request that changes nothing. The gateway deletes the file of a caller that gave up or was
 // told to try again, and another worker may have taken it: a request that writes is read again right before it is sent.
-const BRIDGE_LISTED_REQUEST_MAX_BYTES = 16 * 1024;
-const BRIDGE_LISTED_REQUEST_MAX_COUNT = 8;
+const BRIDGE_LISTED_REQUEST_MAX_BYTES = 8 * 1024;
+const BRIDGE_LISTED_REQUEST_MAX_COUNT = 4;
+// The encoded output, the bytes, the text and its copies: the factor that a single request's read reserves with.
+const BRIDGE_LISTED_REQUEST_COPIES = 6;
 const BRIDGE_LISTED_REQUEST_FRESH_MS = 1_000;
 const MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_BRIDGE_STOP_TIMEOUT_MS = 2_000;
@@ -1096,6 +1098,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
     backstopTimer?: ReturnType<typeof setTimeout>;
   };
   const inFlightRequestGuards = new Map<string, RequestFinalizeGuard>();
+  // Fork: what this worker holds of the shared body budget for the requests that its last poll brought.
+  let listedReservation = createBridgeBodyReservation();
+  const holdListed = (bytes: number) => {
+    listedReservation.release();
+    listedReservation = createBridgeBodyReservation();
+    return listedReservation.reserve(BRIDGE_LISTED_REQUEST_COPIES * bytes);
+  };
 
   // Fork: `listed` is the request's text as the poll brought it, with the time that poll began.
   const processRequestFile = async (fileName: string, listed?: { text: string; at: number }) => {
@@ -1668,16 +1677,22 @@ export async function startSandboxCallbackBridgeWorker(input: {
         const listedText = new Map<string, string>(); // Fork: small requests' text, from the same poll.
         const polledAt = Date.now();
         try {
+          // Fork: the poll may copy requests only when the shared body budget has room for the most it can bring. Without
+          // room it brings the names alone, and each request is measured and admitted by itself, as before.
+          const copies = input.client.listJsonFilesWithText && holdListed(BRIDGE_LISTED_REQUEST_MAX_COUNT * BRIDGE_LISTED_REQUEST_MAX_BYTES)
+            ? input.client.listJsonFilesWithText(directories.requestsDir) : null;
           const listed = await withTimeout(
-            input.client.listJsonFilesWithText?.(directories.requestsDir)
-              ?? input.client.listJsonFiles(directories.requestsDir).then(names => names.map((name): { name: string; text?: string } => ({ name }))),
+            copies ?? input.client.listJsonFiles(directories.requestsDir).then(names => names.map((name): { name: string; text?: string } => ({ name }))),
             iterationTimeoutMs,
             "Sandbox callback bridge list requests",
           );
           fileNames = listed.map(({ name }) => name);
           for (const { name, text } of listed) if (text !== undefined) listedText.set(name, text);
+          // Fork: from here only what came stays reserved, until the next poll.
+          if (!holdListed([...listedText.values()].reduce((bytes, text) => bytes + Buffer.byteLength(text), 0))) listedText.clear();
           consecutivePollFailures = 0;
         } catch (error) {
+          listedReservation.release(); // Fork
           if (stopping) {
             break;
           }
@@ -1789,6 +1804,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
         );
       }
     } finally {
+      listedReservation.release(); // Fork
       clearInterval(watchdogTimer);
       settled = true;
       if (settleResolve) {
