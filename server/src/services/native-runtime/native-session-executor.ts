@@ -434,6 +434,7 @@ import {
   nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piLiveAppComparison, piRuntimePromptRefreshMatches,
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
+  savedPiInputInCurrentMode,
 } from "./native-session-resume.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
@@ -10142,7 +10143,8 @@ function matchesNativeSessionContinuation(
 ): boolean {
   if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
   const { executionTargetKind, toolRefreshOnResume, allowPiConnectionNotice } = options;
-  // Fork: the selection's proof permits cold continuation, not process reuse.
+  // Fork: both permit cold continuation, not process reuse.
+  previous = savedPiInputInCurrentMode(previous, current);
   previous = piLiveAppComparison(previous, current, options);
   if (usesLiveApps(previous) !== usesLiveApps(current)) return false;
   // Same-run recovery can validate its recorded usage. A new turn needs fresh declarations.
