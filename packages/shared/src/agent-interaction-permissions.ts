@@ -44,7 +44,8 @@ export type AgentInteractionPermissionsPatch = {
 };
 
 const incomingKeys = new Set<string>(AGENT_INTERACTION_INCOMING_PERMISSION_KEYS);
-const allowlistSchema = z.object({ only: z.array(z.string().uuid()).min(1) }).strict();
+// An id has no case: it is saved, and compared, in small letters.
+const allowlistSchema = z.object({ only: z.array(z.string().uuid().toLowerCase()).min(1) }).strict();
 const incomingValueSchema = z.union([z.boolean(), allowlistSchema]);
 
 const shape = Object.fromEntries(AGENT_INTERACTION_PERMISSION_KEYS.map(key => [
@@ -69,7 +70,7 @@ function allowlistIds(value: unknown): string[] | null {
   const record = value as Record<string, unknown>;
   if (Object.keys(record).length !== 1 || !Array.isArray(record.only)) return null;
   if (!record.only.every(id => typeof id === "string")) return null;
-  return [...new Set(record.only)];
+  return [...new Set(record.only.map((id: string) => id.toLowerCase()))];
 }
 
 /**
@@ -82,7 +83,7 @@ export function interactionPermissionRefuses(value: unknown, senderAgentId: stri
   if (value === undefined || value === null || value === true) return false;
   const only = allowlistIds(value);
   if (only === null || only.length === 0) return true;
-  return !senderAgentId || !only.includes(senderAgentId);
+  return !senderAgentId || !only.includes(senderAgentId.toLowerCase());
 }
 
 export type AgentInteractionEffectivePermissions = {

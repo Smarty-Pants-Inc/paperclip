@@ -154,6 +154,16 @@ describe("agent interaction receiver allowlist", () => {
     expect([await comment(f, "listed"), await comment(f, "other")]).toEqual([201, 201]);
   });
 
+  it("knows a listed agent also when its id was written in capitals, on the settings route or by an earlier build", async () => {
+    const f = await seed(), page = await settings(f), capitals = { only: [f.allowedSenderId.toUpperCase(), f.allowedSenderId] };
+    const saved = await page.save({ canReceiveCommentsFromAgents: capitals });
+    expect([saved.status, saved.body.overrides]).toEqual([200, { canReceiveCommentsFromAgents: { only: [f.allowedSenderId, f.allowedSenderId] } }]);
+    expect(saved.body.effective.canReceiveCommentsFromAgents).toEqual({ only: [f.allowedSenderId] });
+    expect([await comment(f, "listed"), await comment(f, "other")]).toEqual([201, 403]);
+    await db.update(agents).set({ permissions: { interactions: { canReceiveCommentsFromAgents: capitals } } }).where(eq(agents.id, f.holderId));
+    expect([await comment(f, "listed"), await comment(f, "other")]).toEqual([201, 403]);
+  });
+
   it("refuses everyone while a stored setting can't be read, and the settings page says that it is invalid", async () => {
     const f = await seed(), page = await settings(f);
     for (const stored of [{ only: [] }, { only: [f.allowedSenderId], extra: true }, { only: [7] }, { only: f.allowedSenderId }, {}, [f.allowedSenderId], "true", 1]) {
@@ -166,6 +176,20 @@ describe("agent interaction receiver allowlist", () => {
       await db.update(agents).set({ permissions: { interactions: { canReceiveCommentsFromAgents: stored } } }).where(eq(agents.id, f.holderId));
       expect(await comment(f, "listed")).toBe(status);
     }
+  });
+
+  it("finds the sender of queued work through as many retries as a busy workspace may take", async () => {
+    const f = await seed(), context = { issueId: f.issueId, wakeReason: "issue_assigned" };
+    await db.update(agents).set({ permissions: { interactions: { canReceiveAssignmentsFromAgents: { only: [f.allowedSenderId] } } } }).where(eq(agents.id, f.holderId));
+    const [receipt] = await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.holderId, source: "assignment", reason: "issue_assigned",
+      requestedByActorType: "agent", requestedByActorId: f.allowedSenderId, payload: { issueId: f.issueId } }).returning();
+    let before: string | null = null, last: typeof heartbeatRuns.$inferSelect | undefined;
+    for (let n = 0; n <= 30; n++) {
+      [last] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.holderId, status: n === 30 ? "queued" : "failed", invocationSource: "assignment",
+        contextSnapshot: context, nativeIssueId: f.issueId, retryOfRunId: before, wakeupRequestId: before ? null : receipt!.id }).returning();
+      before = last!.id;
+    }
+    expect(await recheckQueuedRunInteractions(db, last!)).toMatchObject({ denied: false });
   });
 
   it("holds back work that was queued before the list when nobody knows who sent it", async () => {

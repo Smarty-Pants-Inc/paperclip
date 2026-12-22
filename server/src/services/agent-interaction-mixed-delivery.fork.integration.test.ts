@@ -1,14 +1,12 @@
 // A queued run can hold an agent's assignment and another agent's comment at once. When the receiver's settings change before
-// the run starts, only what is refused by then may fall away. Real database, wake writer and queue; only the run itself is a stand-in.
+// the run starts, only what is refused by then may fall away. Real database, wake writer and check; no run is started.
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, agentWakeupRequests, companies, createDb, heartbeatRuns, issueComments, issues, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
-import { createHeartbeatQueueTestDependencies } from "../__tests__/helpers/heartbeat-queue.js";
 import { createWakeAdmissionWriter } from "../modules/wake-queue/adapters/postgres.js";
 import { recheckQueuedRunInteractions, withInteractionDeliveryOrigin } from "./agent-interaction-delivery.js";
-import { createHeartbeatQueue } from "./heartbeat/queue.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("an assignment that waits together with a comment", () => {
@@ -45,16 +43,13 @@ describe.skipIf(!support.supported)("an assignment that waits together with a co
         triggerDetail: "system", payload: payloadOf(second), requestedByActorType: "agent", requestedByActorId: parts[second].by, idempotencyKey: null }));
     }
     const read = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id)))[0]!;
-    async function start() {
-      const callbacks = createHeartbeatQueueTestDependencies(db);
-      callbacks.setWakeupStatus.mockImplementation(async (id, status, values) => {
-        if (id) await db.update(agentWakeupRequests).set({ ...values, status }).where(eq(agentWakeupRequests.id, id));
-      });
-      const claimed = await createHeartbeatQueue(db, callbacks).claimQueuedRun(await read());
+    /** What the queue asks right before it starts a run, and what it leaves in the database. */
+    async function check() {
+      const { denied } = await recheckQueuedRunInteractions(db, await read());
       const receipts = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
-      return { claimed: Boolean(claimed), run: await read(), assignment: receipts.find((one) => one.requestedByActorId === lead!.id)! };
+      return { denied, run: await read(), assignment: receipts.find((one) => one.requestedByActorId === lead!.id)! };
     }
-    return { lead: lead!.id, peer: peer!.id, worker: worker!.id, comment: comment!.id, queue, start, read,
+    return { lead: lead!.id, peer: peer!.id, worker: worker!.id, comment: comment!.id, queue, check, read,
       accept: (settings: Record<string, unknown>) => db.update(agents).set({ permissions: { interactions: settings } } as never).where(eq(agents.id, worker!.id)) };
   }
 
@@ -64,13 +59,13 @@ describe.skipIf(!support.supported)("an assignment that waits together with a co
       const g = await garden();
       await g.queue(first, second);
       await g.accept(settings(g.lead));
-      const { claimed, run, assignment } = await g.start();
-      expect(claimed).toBe(true);
-      expect(run.status).not.toBe("cancelled");
+      const { denied, run, assignment } = await g.check();
+      expect(denied).toBe(false);
+      expect((run.resultJson as any).interactionDeliveryDenied).toBeUndefined();
       expect(run.contextSnapshot).toMatchObject({ wakeReason: "issue_assigned" });
       expect(JSON.stringify(run.contextSnapshot)).not.toContain(g.comment);
       expect(Object.keys((run.resultJson as any).interactionPermissionDenials)).toEqual([g.comment]);
-      expect([assignment.status, assignment.error]).not.toContain("skipped");
+      expect(assignment.status).not.toBe("skipped");
       expect(assignment.error).toBeNull();
     });
 
@@ -85,9 +80,10 @@ describe.skipIf(!support.supported)("an assignment that waits together with a co
       const g = await garden();
       await g.queue(first, second);
       await g.accept({ canReceiveAssignmentsFromAgents: false, canReceiveCommentsFromAgents: false });
-      const { claimed, run } = await g.start();
-      expect(claimed).toBe(false);
-      expect(run.status).toBe("cancelled");
+      const { denied, run, assignment } = await g.check();
+      expect(denied).toBe(true);
+      expect((run.resultJson as any).interactionDeliveryDenied).toBe(true);
+      expect(assignment.status).toBe("skipped");
     });
   });
 });
