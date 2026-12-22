@@ -4643,6 +4643,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       throw new FailedChatRunRetryAuthorizationError();
     }
     if (durableRequest?.failedRunRetry) {
+      // The linked chat action supplies its own reset decision. Withdraw
+      // only the implicit task Retry reset. The live chat authority below
+      // requires a matching restore pin under the lock for this exception.
+      if (opts.taskRetryRequestId && opts.contextSnapshot?.forceFreshSession !== true &&
+          parseObject(enrichedContextSnapshot.chatFailedRunRetry).restore) delete enrichedContextSnapshot.forceFreshSession;
       opts = { ...opts, allowRunCoalescing: false };
     }
     const dotRequest = opts.durableDotRequest;

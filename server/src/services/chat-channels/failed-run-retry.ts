@@ -73,10 +73,14 @@ import {
   isUuidLike,
 } from "@paperclipai/shared";
 
+import { isDeepStrictEqual } from "node:util";
+import { lockNativeHarnessPublication } from "../native-runtime/native-harness-backup-storage.js";
+import { NativeHarnessBackupRestoreRefusalError, requireChatRestore } from "../native-runtime/failed-chat-restore.fork.js";
 import {
-  nativeFailedRunRetryStateIsSafe,
+  assertChatBackupMetadata, type ChatRestorePlan,
   nativePreProviderRetryAfterCleanupStateIsSafe,
   nativeProviderRecoveryEvidence,
+  planFailedChatRestore, stageFailedChatRestore,
 } from "../native-runtime/native-session-executor.js";
 
 import {
@@ -87,6 +91,7 @@ import {
 
 import {
   logActivity,
+  logActivityAfterCommit,
   persistActivity,
 } from "../activity-log.js";
 import {
@@ -802,8 +807,9 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       !run.runnerInstanceId ||
       (checkpoint?.providerSessionId != null &&
         (typeof checkpoint.providerSessionId !== "string" ||
-          checkpoint.providerSessionId.trim().length === 0)) ||
-      !nativeFailedRunRetryStateIsSafe({
+          checkpoint.providerSessionId.trim().length === 0))
+    ) throw failedChatRetryDenied();
+    const stateProof = await planFailedChatRestore(tx as unknown as Db, {
         execution: run.runnerProfileJson?.nativeExecutionInput,
         companyId,
         issueId: source.issueId,
@@ -825,9 +831,15 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
           | "bootstrap_retry"
           | "exact_checkpoint_resume",
         allowVerifiedBackup: leases.length > 0,
-      })
-    )
-      throw failedChatRetryDenied();
+      }, checkpoint?.identity, leases.flatMap(lease =>
+        lease.issueId === source.issueId && lease.providerLeaseId ? [lease.providerLeaseId] : []));
+    if (!stateProof) throw failedChatRetryDenied();
+    return stateProof === true ? undefined : stateProof;
+  }
+
+  function checkChatRestore(plan: ChatRestorePlan | undefined, expected: unknown) {
+    requireChatRestore(isDeepStrictEqual(plan?.pin, expected));
+    if (plan) assertChatBackupMetadata(plan);
   }
 
   /** Resolve only a complete, originally admitted direct-chat batch. A retry
@@ -1532,6 +1544,16 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
     return { sourceActionIds: sourceIds, skippedActionIds: skippedIds } satisfies TaskRetryInput;
   }
 
+  /** A direct Retry has one durable action per failed run. When its automatic
+   * checks of the saved session ran out, no wake and no run exist, so a person
+   * may authorize it again after a repair. An admitted Retry keeps its history. */
+  async function exhaustedBeforeAdmission(tx: DbOrTransaction, action: typeof chatActions.$inferSelect, retryIntentId?: string) {
+    if (retryIntentId || action.status !== "failed" || action.result?.code !== "failed_chat_retry_backup_unavailable") return false;
+    const [receipt] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, action.companyId), eq(agentWakeupRequests.id, action.id)));
+    return !receipt;
+  }
+
   async function prepareFailedChatRunRetry(
     tx: DbOrTransaction,
     input: {
@@ -1589,11 +1611,12 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
           : JSON.stringify(existing.payload) !== JSON.stringify(payload))
       )
         throw failedChatRetryDenied();
-      return { actionId: existing.id, issueId: input.issueId };
+      if (!await exhaustedBeforeAdmission(tx, existing, input.retryIntentId)) return { actionId: existing.id, issueId: input.issueId };
     }
     if (!input.retryIntentId) {
       if (!source) throw failedChatRetryDenied();
-      await assertFailedNativeRetryState(tx, source, input.companyId);
+      const plan = await assertFailedNativeRetryState(tx, source, input.companyId);
+      if (plan) Object.assign(payload, { restore: plan.pin });
     }
     const [busy] = await tx
       .select({ id: heartbeatRuns.id })
@@ -1613,7 +1636,13 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
     if (busy || !input.initiatedByUserId) throw failedChatRetryDenied();
     const now = new Date();
     await notifyChatActionWork(tx, "failed_run_retry");
-    const [intent] = await tx
+    // This person authorized the same input again, and the saved session was
+    // checked and pinned again above. Reopen the one Retry of this failed run.
+    const [reopened] = existing ? await tx.update(chatActions).set({ payload, status: "issued", updatedAt: now,
+      result: { code: "failed_chat_retry_queued", attemptCount: 0, reauthorizedCount: Number(existing.result?.reauthorizedCount ?? 0) + 1 },
+    }).where(and(eq(chatActions.id, existing.id), eq(chatActions.companyId, input.companyId), eq(chatActions.status, "failed"))).returning() : [];
+    if (existing && !reopened) throw failedChatRetryDenied();
+    const [intent] = reopened ? [reopened] : await tx
       .insert(chatActions)
       .values({
         companyId: input.companyId,
@@ -1641,6 +1670,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       details: {
         retryActionId: intent.id,
         issueId: input.issueId,
+        ...(reopened ? { reauthorized: true } : {}),
         ...(source ? { commentCount: source.commentIds.length } : { sourceAuthorizationPending: true }),
       },
     });
@@ -1811,9 +1841,10 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
         ...input,
         retryActionId: input.wakeupRequestId,
       });
-      await assertFailedNativeRetryState(tx, source, input.companyId,
+      const plan = await assertFailedNativeRetryState(tx, source, input.companyId,
         typeof source.intent.payload.taskRetryIntentId === "string" ? source.intent.payload.taskRetryIntentId : undefined,
         input.phase === "admission", input.phase === "execution" ? input.runId : undefined);
+      checkChatRestore(plan, source.intent.payload.restore);
       const context = input.contextSnapshot;
       const hint = context.chatFailedRunRetry as
         | Record<string, unknown>
@@ -1828,8 +1859,10 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
         hint?.version !== 1 ||
         hint.actionId !== source.intent.id ||
         hint.failedRunId !== source.failedRunId ||
+        !isDeepStrictEqual(hint.restore, plan?.pin) ||
+        (plan && context.forceFreshSession === true) ||
         (typeof source.intent.payload.taskRetryIntentId === "string" &&
-          (context.taskRetryRequestId !== source.intent.payload.taskRetryIntentId || context.forceFreshSession !== true)) ||
+          (context.taskRetryRequestId !== source.intent.payload.taskRetryIntentId || (!plan && context.forceFreshSession !== true))) ||
         !Array.isArray(context.externalAttachmentOmissions) ||
         JSON.stringify(
           context.externalAttachmentOmissions.map((entry) =>
@@ -1975,7 +2008,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
         if (status === "processed") await notifyNativeResponsePresentation(tx, {
           companyId: claimed.companyId, issueId: String(claimed.payload.issueId),
         });
-        return tx
+        const rows = await tx
           .update(chatActions)
           .set({ status, result: durableResult, updatedAt: new Date() })
           .where(
@@ -1986,6 +2019,28 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
             ),
           )
           .returning();
+        if (rows.length && result.code === "failed_chat_retry_backup_unavailable") {
+          if (status === "failed" && result.retryable === false) {
+            // This refusal cannot start a run. Retire only the exact unadmitted
+            // deferred wake linked to this retry so the notice is not-started.
+            await tx.update(agentWakeupRequests).set({
+              status: "failed", error: "failed_chat_retry_backup_unavailable",
+              finishedAt: new Date(), updatedAt: new Date(),
+            }).where(and(eq(agentWakeupRequests.id, claimed.id),
+              eq(agentWakeupRequests.companyId, claimed.companyId),
+              eq(agentWakeupRequests.reason, "retry_failed_run"),
+              eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              isNull(agentWakeupRequests.runId)));
+            await notifyStrandedAgentStatus(tx, { companyId: claimed.companyId, agentId: String(claimed.payload.agentId) });
+            await notifyChatInboundWakeNotices(tx, {
+              companyId: claimed.companyId, issueId: String(claimed.payload.issueId),
+            });
+          }
+          await logActivityAfterCommit(tx, { companyId: claimed.companyId, actorType: "system", actorId: "chat-retry",
+            action: "chat.failed_run_retry_backup_refused", entityType: "issue", entityId: String(claimed.payload.issueId),
+            details: { retryActionId: claimed.id, ...result, nextAction: "Check the saved chat session before retrying." } });
+        }
+        return rows;
       });
       return failedChatRetryReceipt(await reconcileFailedTaskRetry(current ?? claimed));
     };
@@ -2001,8 +2056,9 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
         agentId: String(claimed.payload.agentId),
         retryActionId: claimed.id,
       };
-      const source = await db.transaction(async tx => {
-        const authorized = await authorizeFailedChatRunRetry(tx, scope);
+      const taskIntent = typeof claimed.payload.taskRetryIntentId === "string" ? claimed.payload.taskRetryIntentId : undefined;
+      const { source, plan, enqueue } = await db.transaction(async tx => {
+        const source = await authorizeFailedChatRunRetry(tx, scope);
         if (contentionResult.identityContentionPending === true) {
           await notifyChatActionWork(tx, "failed_run_retry");
           assertIdentityContentionDeadline(claimed);
@@ -2012,21 +2068,39 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
             eq(chatActions.status, "processing"), eq(chatActions.updatedAt, now))).returning({ id: chatActions.id });
           if (!advanced) throw failedChatRetryDenied();
         }
-        return authorized;
+        const [receipt] = await tx.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.id, claimed.id)));
+        const enqueue = !receipt || Boolean(taskIntent && receipt.status === "deferred_issue_execution" &&
+          !receipt.runId && receipt.payload?.taskRetryRequestId === taskIntent);
+        if (!enqueue) return { source, enqueue, plan: undefined };
+        // Pin the authorized source before any transfer. A crash even just
+        // after rename must not make this a different, fresh-session Retry.
+        const plan = await assertFailedNativeRetryState(tx, source, claimed.companyId, taskIntent, true);
+        if (source.intent.payload.restore !== undefined) {
+          requireChatRestore(isDeepStrictEqual(source.intent.payload.restore, plan?.pin));
+        } else if (plan) {
+          const [pinned] = await tx.update(chatActions).set({ payload: { ...source.intent.payload, restore: plan.pin } })
+            .where(and(eq(chatActions.companyId, scope.companyId), eq(chatActions.id, claimed.id),
+              eq(chatActions.status, "processing"), eq(chatActions.updatedAt, now))).returning({ id: chatActions.id });
+          if (!pinned) throw failedChatRetryDenied();
+        }
+        return { source, enqueue, plan };
       });
       delete contentionResult.identityContentionPending;
-      const existing = await db
-        .select()
-        .from(agentWakeupRequests)
-        .where(eq(agentWakeupRequests.id, claimed.id));
-      const resumeTaskRetry = typeof claimed.payload.taskRetryIntentId === "string" &&
-        existing[0]?.status === "deferred_issue_execution" && !existing[0].runId &&
-        existing[0].payload?.taskRetryRequestId === claimed.payload.taskRetryIntentId;
-      if (!existing.length || resumeTaskRetry) {
+      if (enqueue) {
+        if (plan) await stageFailedChatRestore(db, plan, commit => db.transaction(async tx => {
+          const authorized = await authorizeFailedChatRunRetry(tx, scope);
+          requireChatRestore(authorized.intent.status === "processing" && authorized.intent.updatedAt.getTime() === now.getTime()
+            && isDeepStrictEqual(authorized.intent.payload.restore, plan.pin));
+          await lockNativeHarnessPublication(tx, { companyId: scope.companyId, scopeDigest: plan.pin.scopeDigest });
+          const current = await assertFailedNativeRetryState(tx, authorized, claimed.companyId, taskIntent, true);
+          requireChatRestore(current && isDeepStrictEqual(current.pin, plan.pin));
+          commit(current);
+        }));
         const context = {
           issueId: source.issueId,
           ...(typeof claimed.payload.taskRetryIntentId === "string" ? {
-            taskRetryRequestId: claimed.payload.taskRetryIntentId, forceFreshSession: true,
+            taskRetryRequestId: claimed.payload.taskRetryIntentId, ...(!plan ? { forceFreshSession: true } : {}),
             previousRunId: source.failedRunId,
           } : {}),
           taskKey: source.taskKey,
@@ -2039,6 +2113,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
             version: 1,
             actionId: claimed.id,
             failedRunId: source.failedRunId,
+            ...(plan ? { restore: plan.pin } : {}),
           },
           externalAttachmentOmissions: source.sources.map((entry) => ({
             commentId: entry.commentId,
@@ -2068,13 +2143,8 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
             failedRunRetry: { failedRunId: source.failedRunId },
             authorize: async (tx) => {
               const current = await authorizeFailedChatRunRetry(tx, scope);
-              await assertFailedNativeRetryState(
-                tx,
-                current,
-                claimed.companyId,
-                typeof claimed.payload.taskRetryIntentId === "string" ? claimed.payload.taskRetryIntentId : undefined,
-                true, // The durable wake callback validates admission; later phases recheck containment.
-              );
+              checkChatRestore(await assertFailedNativeRetryState(tx, current, claimed.companyId, taskIntent, true),
+                current.intent.payload.restore);
               await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId, issueId: scope.issueId });
             },
             onAdmitted: async (tx, receipt) => {
@@ -2114,6 +2184,22 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
           "chat_failed_run_retry_not_authorized",
           "chat_action_authorization_changed",
         ].includes(String(error.details.code));
+      if (error instanceof NativeHarnessBackupRestoreRefusalError) {
+        const retryable = Number.isSafeInteger(previousAttemptCount) && previousAttemptCount >= 0 && previousAttemptCount < 8;
+        return settle(retryable ? "issued" : "failed", {
+          code: "failed_chat_retry_backup_unavailable",
+          reason: error.reason, slot: error.slot,
+          retryable,
+          attemptCount,
+          ...(retryable
+            ? {
+                retryAt: new Date(
+                  Date.now() + Math.min(5_000, attemptCount * 250),
+                ).toISOString(),
+              }
+            : {}),
+        });
+      }
       if (receipt) {
         if (denied && typeof claimed.payload.taskRetryIntentId === "string" &&
             receipt.status === "deferred_issue_execution" && !receipt.runId &&

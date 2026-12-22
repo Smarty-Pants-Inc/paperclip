@@ -4,6 +4,7 @@ import { ASSIGNED_TOOL_PROMPT_REVISIONS, isNativeSessionId, piLiveAppComparison,
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
+import { chatProviderDigest, chatRestorePin, requireChatRestore } from "../native-runtime/failed-chat-restore.fork.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
 import { resolveAntigravitySwarmRun } from "../antigravity-swarm.js";
 import { antigravityForcesSameSessionRecovery } from "../native-runtime/antigravity-release.js";
@@ -553,6 +554,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     return out;
   };
   const { persistedNativeExecutionInput, persistedRunnerProfile, taskResumeSessionId, isFailedChatRunRetry, getFreshSessionHandoff } = input.session;
+  const restoredChat = isFailedChatRunRetry ? chatRestorePin(context) : undefined;
+  if (restoredChat) requireChatRestore(nativeRuntimeResolution.kind === "native" &&
+    taskResumeSessionId === restoredChat.nativeSessionId && context.forceFreshSession !== true);
   const { persistedExecutionWorkspace, executionWorkspace, executionTarget, activeEnvironmentLease, isDotRun, projectRepositoryPaths } = input.workspace;
   const { runtimeConfig, runtimeSkillEntries, runScopedMentionedSkillKeys, instructionCopy, agentIdentity, issueAssigneeOverrides, resolvedConfig, managedAiRuntime } = input.config;
   const runOptions = input.recovery;
@@ -1443,7 +1447,19 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       }
       nativeSessionId = selectedNativeExecution.normalizedSessionId;
     }
-    if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
+    // The chat receipt can require the selected checkpoint, never authorize
+    // a different one or bypass the normal workspace and prompt checks.
+    // Stock may skip a work-free follower to the identical inherited checkpoint.
+    // The retry and saved pointer must still name the failed run itself.
+    if (restoredChat) {
+      requireChatRestore(previousNativeRun && run.retryOfRunId === restoredChat.sourceRunId &&
+        nativeSessionId === restoredChat.nativeSessionId && nativeRunnerInstanceId === restoredChat.runnerInstanceId &&
+        nativeResumeCheckpoint && chatProviderDigest(nativeResumeCheckpoint.sessionId, nativeResumeCheckpoint.providerSessionId)
+          === restoredChat.providerDigest);
+      const { verifyChatRestoreForDispatch } = await import("../native-runtime/native-session-executor.js");
+      await verifyChatRestoreForDispatch(db, nativeExecution, restoredChat);
+    }
+    if (nativeResumeCheckpoint && (restoredChat || antigravityForcesSameSessionRecovery(nativeExecution.provider))) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
     }
     const nativeSandboxLifecycle = resolveNativeSandboxLifecycle({
