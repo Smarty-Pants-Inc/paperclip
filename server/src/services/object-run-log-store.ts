@@ -10,6 +10,9 @@ import { MAX_RUN_LOG_RECORD_BYTES } from "./run-log-record-limits.js";
 import { notFound } from "../errors.js";
 
 const MAX_SEGMENT_BYTES = 1024 * 1024;
+// Fork: a waiting record keeps its strings and its promise chain too, about 3 to 5 times its bytes in the log. At a usual pace far less
+// than this waits, so the limit costs few writes, and it bounds what many busy unwatched runs can hold together.
+const MAX_WAITING_SEGMENT_BYTES = 256 * 1024;
 const MAX_PENDING_BYTES = MAX_RUN_LOG_RECORD_BYTES;
 const MAX_READ_BYTES = 4 * MAX_SEGMENT_BYTES;
 const ALIGN_WINDOW_BYTES = 32_000;
@@ -310,7 +313,8 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           reject,
         }),
       ).finally(finishIdle);
-      if (state.pendingBytes - state.publishingSpanBytes >= segmentBytes) void flush(state).catch(() => undefined);
+      const batchBytes = waits ? Math.min(segmentBytes, MAX_WAITING_SEGMENT_BYTES) : segmentBytes;
+      if (state.pendingBytes - state.publishingSpanBytes >= batchBytes) void flush(state).catch(() => undefined);
       else schedule(state);
       return { committed, waits };
     } finally {
