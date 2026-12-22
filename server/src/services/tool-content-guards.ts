@@ -514,17 +514,6 @@ export function withheldProviderShapeDigest(value: unknown): { sha256: string; s
 /** Marks a summary whose hash and size describe a withheld 1Password item's shape (written by this release on). */
 export const WITHHELD_SHAPE_DIGEST = "withheld_shape_digest";
 
-/** Marks a stored result whose text was never kept: its connection holds another party's data (call-text-visibility.ts). */
-export const RESULT_TEXT_NOT_KEPT = "result_text_not_kept";
-export const RESULT_TEXT_NOT_KEPT_SUMMARY = "[not kept: this connection holds another party's data, so only the result's hash, size and outcome are saved]";
-/** An approved call of such a connection: the agent that made it gets the result once, from the same call made again (tool-gateway.ts unkeptResults). */
-export const RESULT_TEXT_NOT_KEPT_INSTRUCTIONS = "The approved action already ran. Its result is not stored, because its connection holds another party's data: make the same call once more, with the same arguments, to receive it. The action does not run again. Process the result and answer the user in your own words.";
-
-/** The summary keeps the value's hash, size and redaction notes; its text is replaced. */
-function withoutText<T extends { summary: string; redactedFields: string[] }>(summary: T): T {
-  return { ...summary, summary: RESULT_TEXT_NOT_KEPT_SUMMARY, redactedFields: [...new Set([...summary.redactedFields, RESULT_TEXT_NOT_KEPT])] };
-}
-
 /**
  * The identities a stored request written before withheld items got a shape digest can hold for these arguments: the
  * plain hash of the arguments (its request identity then) and that release's summary hash. A request's own stored
@@ -556,8 +545,6 @@ export async function validateToolContent(input: {
   maskSummary?: (text: string) => string;
   /** The result handed a secret over: its stored hash and size are a shape digest (`withheld_shape_digest`), not the serialization's. */
   withholdShapeDigest?: boolean;
-  /** The connection holds another party's data: the returned summary keeps no text, only the hash, the size and the notes. */
-  keepNoText?: boolean;
 }) {
   const sensitiveMode = input.sensitiveMode ?? "redact";
   const promptInjectionMode = input.promptInjectionMode ?? (input.direction === "result" ? "block" : "ignore");
@@ -656,9 +643,8 @@ export async function validateToolContent(input: {
   return {
     value: liveValue,
     auditValue,
-    summary: ((summary) => input.keepNoText ? withoutText(summary) : summary)(
-      ((summary) => input.withholdShapeDigest ? withholdShapeDigest(summary, auditValue) : summary)(
-        input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary)),
+    summary: ((summary) => input.withholdShapeDigest ? withholdShapeDigest(summary, auditValue) : summary)(
+      input.maskSummary ? summarizeToolValue(auditValue, input.maskSummary) : redactedSummary),
     findings,
     detectorMetadata,
   };
