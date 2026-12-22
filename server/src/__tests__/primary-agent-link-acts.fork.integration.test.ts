@@ -2080,12 +2080,15 @@ const support = await getEmbeddedPostgresTestSupport();
       refused[`question: ${kind}`] = await refusedBy("A question was asked in this turn");
     }
     const before = new Date(Date.now() - 3_600_000);
+    const [{ createdAt }] = await a.db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.runId)) as [{ createdAt: Date }];
+    const startSecond = new Date(Math.floor(createdAt.getTime() / 1000) * 1000);
     for (const [name, ...state] of [
       ["goal active", [], { status: "active" }], ["goal paused", [], { status: "paused" }],
       ["goal action still open", [], { status: "complete", action: { at: before, status: "pending" } }],
       ["goal action since the run started", [], { status: null, action: { at: new Date(), status: "completed" } }],
       ["goal active in the turn, complete now", [goal("active")], { status: "complete" }], ["goal of an unknown state", [goal()]],
       ["goal completed in the turn", [goal("complete", new Date(), "session.goal.updated")], { status: "complete" }],
+      ["goal completed in the run's first second, given in whole seconds", [goal("complete", startSecond, "session.goal.updated")], { status: "complete" }],
       ["goal completed at an unknown time", [goal("complete", undefined, "session.goal.updated")], { status: "complete" }],
       ["goal cleared in the turn", [["session.goal.cleared", {}]], { status: null }],
     ] as Array<[string, ...Parameters<typeof turn>]>) {

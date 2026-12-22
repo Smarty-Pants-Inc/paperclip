@@ -2419,6 +2419,14 @@ function trimBlankEdgeLines(text: string): string {
   return text.slice(start, end);
 }
 
+/**
+ * A title as it may stand in an agent's opening: on one line, so that its text cannot start a line of its own there and
+ * pass for a request. Other people and connected apps can write titles.
+ */
+export function titleOnOneLine(title: string): string {
+  return title.replace(/[\s\p{Cc}]+/gu, " ");
+}
+
 function renderPaperclipWakePromptBody(
   value: unknown,
   options: {
@@ -2644,7 +2652,7 @@ function renderPaperclipWakePromptBody(
     ...(normalized.executionContinuation?.trigger?.retriedReason
       ? [`- retried wake: ${normalized.executionContinuation.trigger.retriedReason} (this Retry re-delivers the wake the failed run did not finish; handle it as that wake)`]
       : []),
-    `- issue: ${normalized.issue?.identifier ?? normalized.issue?.id ?? "unknown"}${normalized.issue?.title ? ` ${normalized.issue.title}` : ""}`,
+    `- issue: ${normalized.issue?.identifier ?? normalized.issue?.id ?? "unknown"}${normalized.issue?.title ? ` ${titleOnOneLine(normalized.issue.title)}` : ""}`,
     ...(hasWakeCommentBatch
       ? [
           `- pending comments: ${normalized.includedCount}/${normalized.requestedCount}`,
@@ -2959,7 +2967,7 @@ function renderPaperclipWakePromptBody(
       const blockers = normalized.unresolvedBlockerSummaries
         .map(
           (blocker) =>
-            `${blocker.identifier ?? blocker.id ?? "unknown"}${blocker.title ? ` ${blocker.title}` : ""}${blocker.status ? ` (${blocker.status})` : ""}`,
+            `${blocker.identifier ?? blocker.id ?? "unknown"}${blocker.title ? ` ${titleOnOneLine(blocker.title)}` : ""}${blocker.status ? ` (${blocker.status})` : ""}`,
         )
         .join("; ");
       lines.push(`- unresolved blockers: ${blockers}`);
@@ -3157,7 +3165,7 @@ function renderPaperclipWakePromptBody(
     for (const document of context.documents) {
       lines.push(
         "",
-        `### ${document.title ?? document.documentKey ?? "Document"}`,
+        `### ${document.title ? titleOnOneLine(document.title) : document.documentKey ?? "Document"}`,
         `- document key: ${document.documentKey ?? "unknown"}`,
         `- latest revision: ${document.latestRevisionNumber ?? "unknown"}${document.latestRevisionId ? ` (${document.latestRevisionId})` : ""}`,
       );
@@ -3257,7 +3265,7 @@ function renderPaperclipWakePromptBody(
       "",
       "## Task Watchdog Mandate",
       "",
-      `Watched issue: ${watchedLabel}${watchdog.watchedIssueTitle ? ` ${watchdog.watchedIssueTitle}` : ""}`,
+      `Watched issue: ${watchedLabel}${watchdog.watchedIssueTitle ? ` ${titleOnOneLine(watchdog.watchedIssueTitle)}` : ""}`,
     );
     if (watchdog.stopFingerprint) {
       lines.push(`Stop fingerprint: ${watchdog.stopFingerprint}`);
@@ -3297,7 +3305,7 @@ function renderPaperclipWakePromptBody(
         const status = leaf.status ? ` (${leaf.status})` : "";
         const role = leaf.role ? ` [${leaf.role}]` : "";
         lines.push(
-          `- ${label}${leaf.title ? ` ${leaf.title}` : ""}${status}${role}`,
+          `- ${label}${leaf.title ? ` ${titleOnOneLine(leaf.title)}` : ""}${status}${role}`,
         );
         if (leaf.summary) {
           lines.push(`  ${leaf.summary}`);
@@ -3373,7 +3381,7 @@ function renderPaperclipWakePromptBody(
       "",
       "## Stalled dependency",
       "",
-      `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${stall.stalledIssueTitle}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits on a recovery action that needs user input.`,
+      `Your ${stall.relation === "child" ? "child issue" : "blocker"} ${label}${stall.stalledIssueTitle ? ` ${titleOnOneLine(stall.stalledIssueTitle)}` : ""}${stall.stalledIssueStatus ? ` (${stall.stalledIssueStatus})` : ""} cannot continue on its own: it waits on a recovery action that needs user input.`,
       `- recovery: ${action.kind ?? "unknown"}${action.cause ? ` — ${action.cause}` : ""}${action.status ? ` (${action.status})` : ""}`,
       ...(action.nextAction ? [`- next action for a user: ${action.nextAction}`] : []),
       "",
@@ -3390,7 +3398,7 @@ function renderPaperclipWakePromptBody(
     for (const child of normalized.childIssueSummaries) {
       const label = child.identifier ?? child.id ?? "unknown";
       lines.push(
-        `- ${label}${child.title ? ` ${child.title}` : ""}${child.status ? ` (${child.status})` : ""}`,
+        `- ${label}${child.title ? ` ${titleOnOneLine(child.title)}` : ""}${child.status ? ` (${child.status})` : ""}`,
       );
       if (child.summary) {
         lines.push(`  ${child.summary}`);

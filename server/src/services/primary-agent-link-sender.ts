@@ -380,7 +380,9 @@ export async function primaryAgentLinkActOrigin(tx: Db, input: { context: RunCon
     goalCompletedAt: sql<string | null>`${agentTaskSessions.goalJson} ->> 'completedAt'`,
     hasGoal: sql<boolean>`${agentTaskSessions.goalJson} is not null or ${agentTaskSessions.goalStatus} is not null` }).from(agentTaskSessions).where(and(
     eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId), eq(agentTaskSessions.taskKey, source.id)));
-  const inThisRun = (completedAt: string | null) => !(Date.parse(completedAt ?? "") < run.createdAt.getTime());
+  // A provider may give whole seconds, so the run's start is rounded down to its second.
+  const startSecond = Math.floor(run.createdAt.getTime() / 1000) * 1000;
+  const inThisRun = (completedAt: string | null) => !(Date.parse(completedAt ?? "") < startSecond);
   if (inTurn.some((event) => event.eventType === "session.goal.cleared"
     || (event.eventType === "session.goal.updated" && event.hasGoal && inThisRun(event.goalCompletedAt)))
     || [...inTurn, ...sessions].some((entry) => entry.hasGoal
