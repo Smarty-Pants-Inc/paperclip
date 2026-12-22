@@ -319,11 +319,11 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     // page guard) did: a ranked list that filled the budget may go on beyond it.
     const incomplete = results.length < args.limit && (next !== null || returned >= budget);
     // The counts and the entries go to the server log only; the agent's result never mentions them. The entries are for whoever looks
-    // after the index, to take them out of it: their keys, never what they hold, and not a key that itself holds a registered value.
+    // after the index, to take them out of it. Each is named by the hash the ingest's own reports use, never by its key or its text.
     if (withheld || packageWithheld) {
       const shown = new Set(results.map(result => result.entry_id));
       const entries = [...packageWithheldKeys, ...examined.filter(key => !shown.has(key))].slice(0, MAX_WITHHELD_NAMED)
-        .filter(key => !unsafeField(key, registered));
+        .map(id => search.passageIdHash({ id }));
       logger.warn({ companyId: binding.companyId, runId: binding.runId, withheld, packageWithheld, entries },
         "search_traces withheld hits whose resolved fields carry a credential");
     }

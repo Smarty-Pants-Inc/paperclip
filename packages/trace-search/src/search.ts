@@ -180,7 +180,7 @@ export async function searchTracesPage(request: SearchRequest, deps: SearchDeps,
   };
   const all = (output.vectors ?? []).map(toHit);
   const hits = all.filter(hitIsShowable);
-  // For the server's log: which entries were withheld here. Only keys of the index's own form, so never stored text.
+  // For the server's log: which entries were withheld here. Only keys of the index's own form.
   const withheldKeys = all.filter(hit => !hits.includes(hit)).map(hit => hit.key).filter(isPassageKey);
   return { hits, withheld: all.length - hits.length, withheldKeys, returned: all.length,
     next: output.nextToken ? { nextToken: output.nextToken, queryVector } : null };

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -280,6 +280,8 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       expect(served).not.toContain(fake);
     });
 
+    /** The name the ingest's reports give an entry (passageIdHash). */
+    const hash = (key: string) => createHash("sha256").update(key).digest("hex").slice(0, 16);
     /** The server's own log lines while this runs, as they are written: finished JSON, not the calls that make it. */
     const logged = async (run: () => Promise<unknown>) => {
       const lines: string[] = [], written = channel("tracing:pino_asJson:end");
@@ -307,9 +309,18 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
       });
       expect(lines).toHaveLength(1);
       expect(JSON.parse(lines[0]!)).toMatchObject({ companyId, runId: runs.caller, withheld: 3, packageWithheld: 2 });
-      // Of five: not the one whose key is no key of the index, nor the one whose key holds a registered value.
-      expect((JSON.parse(lines[0]!) as { entries: string[] }).entries.sort()).toEqual(["1", "2.1", "3"].map(seq => `${runs.quoting}#${seq}`));
-      for (const held of [OUTPUT_VALUE, encoded, fake, "harbor", `${owner.slice(-12)}#6`]) expect(lines[0]).not.toContain(held);
+      // Four of five: the one whose key is no key of the index is only counted.
+      const entries = [...["1", "2.1", "3"].map(seq => `${runs.quoting}#${seq}`), `${owner}#6`];
+      expect((JSON.parse(lines[0]!) as { entries: string[] }).entries.sort()).toEqual(entries.map(hash).sort());
+      for (const held of [OUTPUT_VALUE, encoded, fake, "harbor", owner, runs.quoting]) expect(lines[0]).not.toContain(held);
+    });
+
+    it("names no key as such, also when the package withheld every hit and no registry was read", async () => {
+      vectors = [passage(runs.quoting, "3", `harbor key AKIA${"ABCDEFGHIJKLMNOP"}`)];
+      const lines = await logged(async () => { expect((await search()).results).toEqual([]); });
+      expect(lines).toHaveLength(1);
+      expect(JSON.parse(lines[0]!)).toMatchObject({ withheld: 0, packageWithheld: 1, entries: [hash(`${runs.quoting}#3`)] });
+      expect(lines[0]).not.toContain(runs.quoting);
     });
 
     it("writes nothing about a search that withheld nothing, and names at most 50 of many", async () => {
