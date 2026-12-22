@@ -1,6 +1,6 @@
 // Fork: recovery may keep a verified checkpoint, never change the requester.
 // Real PostgreSQL, authenticated HTTP, heartbeat, Runner and session publication.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { hashPassword } from "better-auth/crypto";
@@ -8,7 +8,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import {
-  agents, agentTaskSessions, agentWakeupRequests, authAccounts, authUsers, companies, companyMemberships, principalPermissionGrants,
+  agentApiKeys, agents, agentTaskSessions, agentWakeupRequests, authAccounts, authUsers, companies, companyMemberships, principalPermissionGrants,
   createDb, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
 } from "@paperclipai/db";
 import { createApp } from "../../app.js";
@@ -42,7 +42,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
   let companyId: string, agentId: string, owner: string, commenter: string, grantId: string, calls: string;
   let heartbeat: ReturnType<typeof heartbeatService>;
   let api: Awaited<ReturnType<typeof createApp>> | undefined;
-  let refuseStageUpload: boolean;
+  let prelaunchFailure: "upload" | "restart" | null;
   let afterClaim: ((id: string) => Promise<void>) | undefined;
   const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
 
@@ -55,7 +55,7 @@ describeEmbeddedPostgres("restart recovery of a task with a kept native conversa
     const root = join(runtimeRoot, agentId), proxy = join(root, "local-provider"), reply = join(root, "result.json");
     calls = join(root, "opens");
     afterClaim = undefined;
-    refuseStageUpload = false;
+    prelaunchFailure = null;
     await mkdir(root);
     await db.insert(authUsers).values([owner, commenter].map(id => ({ id, name: id, email: `${id}@example.test`,
       emailVerified: true, createdAt: new Date(), updatedAt: new Date() })));
@@ -102,9 +102,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
             criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
           evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
         return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
-          // Simulate the transport refusing the upload at the pre-launch boundary,
-          // after the real selector staged the run and before the Runner starts.
-          if (refuseStageUpload) throw new Error("Boat signed upload failed");
+          // Fail the transport after real session selection but before the Runner starts.
+          if (prelaunchFailure === "restart") throw new Error("runner_remote_process_identity_unavailable");
+          if (prelaunchFailure === "upload") throw new Error("Boat signed upload failed");
           const normalizedSessionId = execution.session.normalizedSessionId!;
           const bundle = createRunnerdCodexTransport({ runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: proxy,
             codexArgs: [`thread-${normalizedSessionId}`], stateDirectory: join(root, normalizedSessionId),
@@ -341,7 +341,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
 
   // The local backend has no remote lease recovery worker. Settle its
   // retryable coordinator and release the test lease as on the stopped box.
-  async function settleLostUpload(issueId: string, runId: string) {
+  async function settlePrelaunchFailure(issueId: string, runId: string) {
     await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null, recoveryState: "blocked" })
       .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
     await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
@@ -361,9 +361,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     };
     await open();
     await issueService(db).update(issueId, { companyGuard: companyId, actorUserId: owner, status: "in_progress" });
-    refuseStageUpload = true;
+    prelaunchFailure = "upload";
     await open();
-    refuseStageUpload = false;
+    prelaunchFailure = null;
     const history = await runs(issueId);
     expect(history).toHaveLength(2);
     const prior = history[0]!, lost = history[1]!;
@@ -374,7 +374,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const pointer = await createHeartbeatRunState(db).getTaskSession(companyId, agentId, "paperclip_runner", issueId);
     expect(pointer).toMatchObject({ lastRunId: prior.id, sessionParamsJson: { sessionId: prior.nativeSessionId } });
     expect(await opens()).toEqual([`thread/start:thread-${prior.nativeSessionId}`]);
-    await settleLostUpload(issueId, lost.id);
+    await settlePrelaunchFailure(issueId, lost.id);
     let runId = lost.id;
     // Each additional failure is the previous loss's own recorded recovery.
     for (let n = 1; n < losses; n++) {
@@ -382,16 +382,16 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "recovery_refused" }))
         .toMatchObject({ kind: "continued", delivery: "recorded" });
       await deliverReconciledExecutions(db, heartbeat.wakeup);
-      refuseStageUpload = true;
+      prelaunchFailure = "upload";
       await release();
       await drain();
-      refuseStageUpload = false;
+      prelaunchFailure = null;
       const again = (await runs(issueId)).at(-1)!;
       expect(again).toMatchObject({ status: "failed", retryOfRunId: runId, errorCode: "native_session_interrupted",
         error: "Boat signed upload failed", nativeSessionId: prior.nativeSessionId, sessionIdAfter: null,
         runnerProfileJson: { sessionCheckpoint: { identity: { runId: again.id, sessionId: prior.nativeSessionId }, cursor: null } } });
       expect(await opens()).toEqual([`thread/start:thread-${prior.nativeSessionId}`]);
-      await settleLostUpload(issueId, again.id);
+      await settlePrelaunchFailure(issueId, again.id);
       runId = again.id;
     }
     return { issueId, runId, prior, pointerId: pointer!.id, earlier: lost.id };
@@ -533,6 +533,105 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`, `thread/resume:thread-${f.prior.nativeSessionId}`]);
   }, 60_000);
 
+  async function peerSend(issueId: string) {
+    const peer = randomUUID(), runId = randomUUID(), other = randomUUID(), key = randomUUID();
+    await db.insert(agents).values({ id: peer, companyId, name: "Peer", role: "engineer", adapterType: "process", status: "idle" });
+    await db.insert(agentApiKeys).values({ agentId: peer, companyId, responsibleUserId: commenter,
+      keyHash: createHash("sha256").update(key).digest("hex"), name: "Peer" });
+    await db.insert(issues).values({ id: other, companyId, title: "Peer task", status: "in_progress", assigneeAgentId: peer, responsibleUserId: commenter });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: peer, issueId: other, invocationSource: "assignment",
+      status: "running", startedAt: new Date(), responsibleUserId: commenter, contextSnapshot: { issueId: other } });
+    await openBoard(owner, true);
+    const sent = await request(api!).post(`/api/issues/${issueId}/comments`).set("Authorization", `Bearer ${key}`)
+      .set("X-Paperclip-Run-Id", runId).send({ body: "Inspect the peer ledger." });
+    expect(sent.status, sent.body.error).toBe(201);
+    expect(sent.body.authorAgentId).toBe(peer);
+    await waitForCondition("the peer wakes the assigned agent", async () => (await taskWakes(issueId))
+      .some(w => w.payload?.commentId === sent.body.id && w.runId != null));
+    return sent.body.id as string;
+  }
+
+  realProcessIt("an agent comment joining a recorded restart does not change its person", async () => {
+    const f = await interrupted({ actor: owner, writer: owner, hold: true });
+    const release = await occupySlot();
+    await record(f);
+    const queued = (await runs(f.issueId)).at(-1)!;
+    expect(queued.status).toBe("queued");
+    const id = await peerSend(f.issueId);
+    const joined = (await runs(f.issueId)).at(-1)!;
+    expect(joined.id).toBe(queued.id);
+    expect(joined.contextSnapshot?.wakeCommentIds).toContain(id);
+    await release();
+    await drain();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drain();
+    const deliveries = await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+      sql`position('Inspect the peer ledger.' in ${heartbeatRunEvents.payload}::text) > 0`));
+    expect(deliveries).toEqual([{ run: queued.id }]);
+    expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`, `thread/resume:thread-${f.prior.nativeSessionId}`]);
+  }, 60_000);
+
+  realProcessIt("an agent comment on the interrupted source retains the source policy", async () => {
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Keep the original opening", status: "in_progress",
+      assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+    await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", manualUserWake: true, reason: "manual",
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, taskId: issueId } });
+    await drain();
+    await issueService(db).update(issueId, { companyGuard: companyId, actorUserId: owner, status: "in_progress" });
+    const release = await occupySlot();
+    const id = await peerSend(issueId);
+    prelaunchFailure = "restart";
+    await release();
+    await drain();
+    prelaunchFailure = null;
+    const [first, lost] = await runs(issueId);
+    expect(lost).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", contextSnapshot: { wakeCommentIds: [id] } });
+    await settlePrelaunchFailure(issueId, lost!.id);
+    expect(await ensureFreshContinuation(db, { companyId, runId: lost!.id, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drain();
+    const next = (await runs(issueId)).at(-1)!;
+    expect(next).toMatchObject({ status: "succeeded", contextSnapshot: { wakeCommentIds: [id], forceFreshSession: true } });
+    expect(next.nativeSessionId).not.toBe(first!.nativeSessionId);
+    expect(await opens()).toEqual([`thread/start:thread-${first!.nativeSessionId}`, `thread/start:thread-${next.nativeSessionId}`]);
+  },60_000);
+
+  realProcessIt.each(["same person", "second person"])(
+    "a recorded restart checks the card answer's resolver: %s", async order => {
+    const author = order === "same person" ? owner : commenter;
+    const f = await interrupted({ actor: owner, writer: owner, hold: true });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const { issueThreadInteractionService } = await import("../issue-thread-interactions.js");
+    const card = await issueThreadInteractionService(db).create({ id: f.issueId, companyId }, {
+      kind: "ask_user_questions", continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?",
+        selectionMode: "single", required: true, options: [{ id: "current", label: "Current" }, { id: "all", label: "All" }] }] },
+    }, { agentId });
+    const browser = await openBoard(author, true);
+    const release = await occupySlot();
+    const result = await browser.post(`/api/issues/${f.issueId}/interactions/${card.id}/respond`)
+      .send({ answers: [{ questionId: "scope", optionIds: ["current"] }] });
+    expect(result.status, result.body.error).toBe(200);
+    expect(result.body.resolvedByUserId).toBe(author);
+    await waitForCondition("the answer delivers the recovery", async () => (await taskWakes(f.issueId))
+      .some(w => w.payload?.interactionId === card.id && w.runId != null));
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier).toMatchObject({ status: "queued", retryOfRunId: f.runId, contextSnapshot: { interactionId: card.id } });
+    await release();
+    await drain();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drain();
+    const all = await runs(f.issueId);
+    expect(all).toHaveLength(3);
+    const next = all.at(-1)!;
+    expect(next).toMatchObject({ id: carrier.id, status: "succeeded" });
+    expect(next.nativeSessionId === f.prior.nativeSessionId).toBe(author === owner);
+    expect((await opens()).slice(1)).toEqual([`${author === owner ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
+  }, 60_000);
+
   realProcessIt.each(["same person", "second person", "second person, personal accounts", "same person joins queued", "second person joins queued", "mixed authors"])(
     "only the interrupted person's Send keeps a recorded restart: %s", async order => {
     const mixed = order === "mixed authors";
@@ -572,8 +671,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     if (queued) expect(carrier.id).toBe(waiting.id);
     if (mixed) {
       // The last author matches. Checking just that one would miss the earlier Send.
-      const same = await openBoard(owner, true);
-      const later = await same.post(`/api/issues/${f.issueId}/comments`).send({ body: "Also check the dates." }).expect(201);
+      const { token } = await boardAuthService(db).createNamedBoardApiKey({ companyId, userId: owner, name: "Second Send" });
+      const later = await request(api!).post(`/api/issues/${f.issueId}/comments`).set("Authorization", `Bearer ${token}`)
+        .set("Origin", "http://127.0.0.1:3100").send({ body: "Also check the dates." }).expect(201);
       await waitForCondition("both messages are in the opening", async () => {
         const ids = (await runs(f.issueId)).find(row => row.id === carrier.id)?.contextSnapshot?.wakeCommentIds;
         return Array.isArray(ids) && ids.includes(sent.body.id) && ids.includes(later.body.id);

@@ -296,21 +296,24 @@ export async function restartInputChangesPerson(db: Db, input: {
       sql`${fresh}->>'delivery' = 'recorded'`, sql`${fresh}->>'session' = 'kept'`,
       or(sql`${fresh}->>'restartWithoutSavedInput' = 'true'`, sql`${fresh}->'keptCheckpoint' is not null`))).limit(1);
   if (!decision) return false;
-  if (!decision.person || !comments.every(isUuidLike)) return true;
+  if (!comments.every(isUuidLike)) return true;
   if (card) {
     if (typeof card !== "string" || !isUuidLike(card)) return true;
-    const [answer] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
-      eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
-      eq(issueThreadInteractions.id, card), eq(issueThreadInteractions.resolvedByUserId, decision.person),
-      isNull(issueThreadInteractions.resolvedByAgentId), isNull(issueThreadInteractions.resolvedByRunId)));
-    if (!answer) return true;
+    const [answer] = await db.select({ person: issueThreadInteractions.resolvedByUserId, agent: issueThreadInteractions.resolvedByAgentId })
+      .from(issueThreadInteractions).where(and(eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issueId), eq(issueThreadInteractions.id, card)));
+    if (!answer || (answer.person ? answer.person !== decision.person : !answer.agent)) return true;
   }
   if (!comments.length) return false;
-  const own = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, comments),
-    eq(issueComments.authorUserId, decision.person), eq(issueComments.authorType, "user"),
-    isNull(issueComments.authorAgentId), isNull(issueComments.derivedAuthorAgentId), isNull(issueComments.deletedAt)));
-  return own.length !== comments.length;
+  const authors = await db.select({ type: issueComments.authorType, agent: issueComments.authorAgentId, person: issueComments.authorUserId })
+    .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+      inArray(issueComments.id, comments), isNull(issueComments.deletedAt)));
+  // A peer or system note does not change the person. A missing or deleted
+  // message, or a person we cannot identify, cannot authorize a resume.
+  return authors.length !== comments.length || authors.some(({ type, agent, person }) => {
+    if (type === "agent" || type === "system" || (type === null && agent)) return false;
+    return !person || person !== decision.person;
+  });
 }
 
 // Fork: the no-waiting-input decision and its delivery must see the same receipts.
