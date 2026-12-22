@@ -352,6 +352,17 @@ describe.skipIf(!recoveryPostgresSupport.supported)("a task given to another per
       .filter(row => (row.contextSnapshot as { issueId?: string } | null)?.issueId === id);
     expect(live).toEqual([]);
   });
+  it("lets the main agent, acting for its owner, end the work by taking the task off itself", async () => {
+    const id = await create(worker, { assigneeAgentId: main });
+    const started = await expectStarted(id, worker);
+    const run = randomUUID();
+    await server.db.insert(heartbeatRuns).values({ id: run, companyId, agentId: main, status: "running", responsibleUserId: boss,
+      runtimeMode: "native", invocationSource: "manual", contextSnapshot: {} });
+    const off = await call({ id: main, person: boss, run }, "PATCH", `/issues/${id}`, { assigneeAgentId: null });
+    expect(off.status, off.text).toBe(200);
+    expect((await saved(id)).assigneeAgentId).toBeNull();
+    await expect.poll(async () => (await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, started.id)))[0]!.status, { timeout: 15_000 }).toBe("cancelled");
+  });
   it("lets the owner take the task off the main agent", async () => {
     const id = await create(worker, { assigneeAgentId: main });
     await expectStarted(id, worker);
