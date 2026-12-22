@@ -15,7 +15,7 @@ import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.j
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
+import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -41,7 +41,8 @@ import { nativeManualAdmissionHoldsExecution } from "../../../services/native-ru
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
-import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { unrequestedPiCut, piCheckpointSession, piCutStatusAuthor, piCutWatchdog, runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { hasNewerIssueRun } from "../../../services/native-runtime/native-run-ownership.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -877,6 +878,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         companyId: input.deferredAgent.companyId,
         agentId: input.deferredAgent.id,
       });
+      // Bind the promoted run's continuation stamp to this exact wake request.
+      const releaseDecision = parseObject(input.contextSnapshot.freshContinuationDecision);
+      if (releaseDecision.kind === "continuation") {
+        input.contextSnapshot.freshContinuationDecision = { ...releaseDecision, wakeId: input.wakeId };
+      }
       // The promoted question is a new turn, not another retry. Keep the
       // author boundary from its saved quota receipt without inheriting the
       // holder's retry chain or trusting a flag in the incoming context.
@@ -1383,8 +1389,8 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   // A stale automatic start that never reserved a turn cannot replace the
   // person's newer decision with a reconciliation hold during release.
   if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, run)) return true;
-  // A committed task decision stands. A cancellation receipt alone still needs explicit new input.
-  const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx) }).from(nativeRunFinalizations)
+  // A committed task decision stands. A run-only cancellation did not decide the task.
+  const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx), decisionId: nativeRunFinalizations.decisionId }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id),
       eq(nativeRunFinalizations.phase, "committed")));
   if (committed && !committed.runOnly) return false;
@@ -1431,6 +1437,45 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       ),
     )
     .limit(1);
+  // Fork: a cancelled Pi turn that nobody asked to stop leaves its own continuation,
+  // not a board block. A control's mark wins even if its terminal also says unknown.
+  const binding = { companyId: issue.companyId, issueId: issue.id, agentId: run.agentId, runId: run.id };
+  const cut = committed?.decisionId && await unrequestedPiCut(tx, run, issue.id, committed.decisionId);
+  const after = run.resultJson?.statusVersionAfter, dispatched = run.resultJson?.piDispatchStatusVersion;
+  // Only positive evidence that another decision won can retire the request silently.
+  // An unchanged parked task or a missing version still needs the visible hold below.
+  if (cut && (existing.length || issue.assigneeUserId || await hasNewerIssueRun(tx, binding))) return true;
+  let canContinue = issue.status === "in_progress" && issue.statusVersion === after;
+  if (cut && typeof after === "number") {
+    if (issue.statusVersion > after) return true;
+    if (typeof dispatched === "number" && issue.statusVersion > dispatched) {
+      const author = await piCutStatusAuthor(tx, binding, issue, dispatched);
+      if (author === "other" || (author === "self" && ["in_review", "blocked"].includes(issue.status))) return true;
+      if (author === "unknown") canContinue = false;
+    } else if (issue.status === "blocked" && issue.blockedTransitionAt && run.startedAt && issue.blockedTransitionAt > run.startedAt) {
+      // Already blocked while this run was opening, before the turn reservation.
+      return true;
+    }
+  }
+  let repeatedCut = false;
+  if (cut && canContinue) {
+    const [prior] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+      eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), piCutWatchdog(),
+      sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${run.id}`)).limit(1);
+    repeatedCut = Boolean(prior);
+    if (!repeatedCut) {
+      const session = await piCheckpointSession(tx, binding);
+      await issueRecoveryActionService(tx).upsertSourceScoped({ companyId: issue.companyId, sourceIssueId: issue.id,
+        kind: "active_run_watchdog", ownerType: "system", returnOwnerAgentId: run.agentId,
+        cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${run.id}`,
+        evidence: { runId: run.id, originalFailureCode: run.errorCode, piCutDecisionId: committed.decisionId,
+          crashStatusVersion: issue.statusVersion, crashStatusDecisionId: issue.lastStatusDecisionId,
+          ...(session ? { crashSession: session } : { piCutNoCheckpoint: true }) },
+        nextAction: "The turn was interrupted. Paperclip will continue the task.", maxAttempts: 1, wakePolicy: null, createOnly: true });
+      return true;
+    }
+  }
   let nativeFailureBlock: { runId: string; statusVersion: number } | undefined;
   if (issue.status !== "blocked") {
     const projected = await issueService(tx).update(issue.id, { status: "blocked" }, tx);
@@ -1477,13 +1522,13 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       companyId: issue.companyId,
       sourceIssueId: issue.id,
       kind: "active_run_watchdog",
-      // Only the uncommitted turn is still eligible for the system's fresh continuation.
       ownerType: committed ? "board" : "system",
       returnOwnerAgentId: run.agentId,
       cause: "native_continuation_requires_reconciliation",
       fingerprint: `native-continuation:${run.id}`,
       evidence: { runId: run.id, originalFailureCode: run.errorCode, ...(nativeFailureBlock ? { nativeFailureBlock } : {}) },
-      nextAction: "The run stopped before it finished.",
+      nextAction: repeatedCut ? "The turn and its automatic follow-up were both interrupted. Review the task before retrying."
+        : "The run stopped before it finished.",
       maxAttempts: 3,
       wakePolicy: null,
       supersedeOnIdentityChange: true,
@@ -1673,10 +1718,18 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       if (!current || current.status !== input.activeExecutionRunStatus || current.wakeupRequestId !== candidate.wakeupRequestId) return null;
       // A park can still cancel a removal before or after retry promotion.
       // Keep incoming work on its own deliverable receipt instead.
-      if ((current.status === "scheduled_retry" || current.status === "queued") &&
-          (savedDecision(current) ||
-            (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed"))) return null;
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
+      if (current.status === "scheduled_retry" || current.status === "queued") {
+        if (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed") return null;
+        const decision = savedDecision(current);
+        if (decision) {
+          // Fork: a message can join a queued restart, not replace its authority.
+          // Session preparation still checks all authors before opening a thread.
+          if (current.status !== "queued" || decision.kind !== "continuation" || !commentIds.length ||
+              !await savedRunCurrent(tx, current, "claim")) return null;
+          input.mergedContextSnapshot.freshContinuationDecision = decision;
+        }
+      }
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the
       // wake is saved behind the run instead.
