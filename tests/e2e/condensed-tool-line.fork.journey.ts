@@ -16,6 +16,7 @@ const CALLS: { name: string; input: Record<string, unknown>; line: string; raw: 
   { name: "call_api", input: { operationId: "GET /api/assets/{assetId}/content", data: "***REDACTED***", apiPayloadRedacted: true },
     line: "Calling the Paperclip API", raw: "***REDACTED***" },
   { name: "bash", input: { command: "cd \"$PWD\"/.paperclip-runtime/paperclip-runner/sessions/made-up && ls" }, line: "Running a command", raw: ".paperclip-runtime/" },
+  { name: "bash", input: { command: "ls -la .paperclip-runtime" }, line: "Running a command", raw: ".paperclip-runtime" },
   { name: "paperclip_call_assigned_tool", input: { name: "app_google_sheets_get_values_v0123456789ab", arguments: { range: "A1:B2" } },
     line: "Running Google sheets get values", raw: "app_google_sheets_get_values_v0123456789ab" },
   { name: "paperclip_call_assigned_tool", input: { name: "app_calendar_list_events_ba9876543210_v0123456789ab", arguments: {} }, provider: true,

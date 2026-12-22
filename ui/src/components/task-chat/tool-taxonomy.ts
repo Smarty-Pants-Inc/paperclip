@@ -166,7 +166,7 @@ function assignedToolTitle(name: string): string | undefined {
 
 /** A subject a person can read: one with a masked value or a folder of the runner's own says nothing about the work. */
 export function readableSubject(subject: string | undefined): string | undefined {
-  return subject && !/\*\*\*REDACTED\*\*\*|\[REDACTED\]|\.paperclip-runtime\//.test(subject) ? subject : undefined;
+  return subject && !/\*\*\*REDACTED\*\*\*|\[REDACTED\]|\.paperclip-runtime\b/.test(subject) ? subject : undefined;
 }
 
 /** Humanized MCP tool segment for both mcp__server__tool and mcp.server.tool. */
