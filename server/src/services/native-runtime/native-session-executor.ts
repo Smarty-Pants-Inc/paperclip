@@ -31,10 +31,10 @@ import { prepareCursorCloudRuntime } from "./cursor-cloud-runtime.js";
 import { LocalRuntimeApiListenerClosedError, resolveLocalRuntimeApiUrl } from "../../runtime-api.js";
 import { isProcessRunAdmissionClosed } from "../heartbeat/run-admission.js";
 import { sandboxProviderFailureLabel } from "../remote-workspace-transport.js";
-import { providerFailureFromError, providerStartupFailedStage, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { captureLegacyDurablePrpCheckpoint, providerFailureFromError, providerStartupFailedStage, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
-import type { RunnerIngressSignInProgress } from "../../realtime/runner-prp-outbound.js";
+import { failedRunnerSignIn, type RunnerIngressSignInProgress } from "../../realtime/runner-prp-outbound.js";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
@@ -118,6 +118,7 @@ import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
+import { assertPreTurnRetrySession } from "./pre-turn-session.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
@@ -10377,6 +10378,45 @@ function idleWarmNativeSessionOwnerRunId(input: {
     : undefined;
 }
 
+// Fork: closing an unconnected transport leaves only the controller's external
+// marker. Reopen exactly its committed, undelivered attachment. Never move the
+// Runner's own state, search for a prior writer or overwrite a changed marker.
+async function restoreUnconnectedPiAttach(input: {
+  db: Db; execution: NativeExecutionInput; authority: DurablePrpControlPlane;
+  bootId: string; generation: number; leaseOwner: string; runnerInstanceId: string;
+}) {
+  const { authority, execution } = input;
+  const { runId, companyId, agentId } = execution.binding;
+  const journal = authority.store.state;
+  const identity = { ...journal.identity, runId, runnerInstanceId: input.runnerInstanceId,
+    normalizedSessionId: nativeSessionKey(execution) };
+  if (!runnerdStateIsUnconnectedAuthority(record(journal), identity) || journal.replayDeliveries !== 0
+    || Object.keys(journal.commandDeliveryCounts).length || journal.commands.length !== 1
+    || journal.commands[0]?.type !== "run.attach" || journal.commands[0].status !== "pending" || journal.commands[0].result != null) return false;
+  const local = captureLegacyDurablePrpCheckpoint(JSON.stringify(journal), identity, authority.expectedRunner());
+  const root = dirname(dirname(authority.store.path));
+  return input.db.transaction(async tx => {
+    const owner = await lockNativeRunnerCheckpointOwner(tx, { ...execution.binding, authorityRunId: runId,
+      bootId: input.bootId, generation: input.generation, leaseOwner: input.leaseOwner });
+    if (owner.phase !== "observed" || owner.resultId || owner.leaseOwner !== input.leaseOwner || !owner.leaseExpiresAt
+      || owner.leaseExpiresAt <= new Date(owner.now)) return false;
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId))).for("share");
+    if (!run || run.status !== "running" || run.nativeSessionId !== identity.normalizedSessionId
+      || run.resultJson?.firstTurnDispatchCommitted || hasPendingNativeRunStop(run)
+      || NATIVE_RUN_STOP_RESULT_KEYS.some(key => run.resultJson?.[key] != null)) return false;
+    const saved = await loadNativeRunnerCheckpoint(tx, execution.binding);
+    if (!saved || saved.records.size !== local.records.size ||
+      [...local.records].some(([key, bytes]) => saved.records.get(key) !== bytes)) return false;
+    const marker = readRunnerdControlPlaneState(root);
+    if (canonicalJson(marker.identity) !== canonicalJson(identity)) return false;
+    // A lost restore reply can leave the exact journal already in place.
+    if (marker.schema !== "paperclip.runner.external-control-plane-state.v1") return canonicalJson(marker) === canonicalJson(journal);
+    saved.restoreSessionDirectory(root);
+    return true;
+  });
+}
+
 function neverOpenedRunnerdOwner(root: string, execution: NativeExecutionInput): UnconnectedAuthorityIdentity | null {
   if (!isSafeNativeStateDirectory(root)) return null;
   const journaled = readRunnerdDurableIdentity(root);
@@ -15555,8 +15595,12 @@ async function executePaperclipNativeSessionAttempt(
   let freshClaimAttempt: number | undefined;
   let scheduledResumeContinuation = false;
   let requireSameSession = false;
+  let preTurnRetrySession: unknown;
   let keptCrash: KeptPiCrash | null = null;
   let crashResumeOpened = false;
+  // Fork: the retry budget belongs to the launch, not the provider conversation.
+  let signInStopped = false;
+  const signInAction = "The Runner could not resume the saved Pi conversation. Automatic retries stopped. Check the computer connection, then retry the task.";
   const startupContextBeforeClaim = nativeSessionStartups.get(input.execution.binding.runId)?.executionContext;
   try {
     attempt = await trace.measure(
@@ -15606,6 +15650,7 @@ async function executePaperclipNativeSessionAttempt(
             .select({
               retryOfRunId: heartbeatRuns.retryOfRunId,
               requireSameSession: sql<boolean>`coalesce(${heartbeatRuns.contextSnapshot}->'requireSameSession' = 'true'::jsonb, false)`,
+              preTurnRetrySession: sql<unknown>`${heartbeatRuns.contextSnapshot}->'preTurnRetrySession'`,
               scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
               agentId: heartbeatRuns.agentId,
               companyId: heartbeatRuns.companyId,
@@ -15630,6 +15675,7 @@ async function executePaperclipNativeSessionAttempt(
             throw new Error("native_execution_binding_changed");
           }
           requireSameSession = boundRun.requireSameSession === true;
+          preTurnRetrySession = boundRun.preTurnRetrySession;
           // A cancellation can win after heartbeat dispatch admission but
           // before this claim. Never revive a terminal run or a settled startup.
           const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
@@ -16976,6 +17022,9 @@ async function executePaperclipNativeSessionAttempt(
         }
       : input.execution;
   try {
+    if (preTurnRetrySession != null) {
+      await assertPreTurnRetrySession(input.db, input.execution.binding, preTurnRetrySession, await controlPlane.loadSessionCheckpoint());
+    }
     if (requireSameSession) {
       keptCrash = await readKeptPiCrash(input.db, input.execution.binding);
       const checkpoint = await controlPlane.loadSessionCheckpoint();
@@ -17821,6 +17870,21 @@ async function executePaperclipNativeSessionAttempt(
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
         const runExecution = () => runAsCallingRun(input.execution.binding.runId, trace, async () => {
+          const retryCheckpoint = preTurnRetrySession != null ? await controlPlane.loadSessionCheckpoint() : null;
+          if (preTurnRetrySession != null) {
+            await assertPreTurnRetrySession(input.db, input.execution.binding, preTurnRetrySession, retryCheckpoint);
+            if (persistedWarmSession) {
+              // Idle close saves the provider snapshot, not the policy of its next turn.
+              // Only the exact rebind authorized above can supply that policy.
+              const warm = persistedWarmSession;
+              if (!retryCheckpoint || warm.sessionId !== retryCheckpoint.sessionId
+                || warm.providerSessionId !== retryCheckpoint.providerSessionId || warm.driverKind !== retryCheckpoint.driverKind
+                || warm.backendKind !== retryCheckpoint.backendKind || nativeSha256(warm.identity) !== nativeSha256(retryCheckpoint.identity)) {
+                throw new NativeCheckpointResumeRefusedError("pre_turn_resume_refused", "The saved conversation changed before resume.");
+              }
+              persistedWarmSession = { ...warm, providerRecoveryPolicy: "same_session_only" };
+            }
+          }
           if (keptCrash) {
             const checkpoint = persistedWarmSession ?? await controlPlane.loadSessionCheckpoint();
             if (existingWarmSession || checkpoint?.sessionId !== keptCrash.sessionId || checkpoint.providerSessionId !== keptCrash.providerSessionId
@@ -17829,7 +17893,7 @@ async function executePaperclipNativeSessionAttempt(
             }
             persistedWarmSession = { ...checkpoint, providerRecoveryPolicy: "same_session_only" };
           }
-          const stateLossCheckpoint = !requireSameSession && priorOwnerRetired && !existingWarmSession
+          const stateLossCheckpoint = !requireSameSession && preTurnRetrySession == null && priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
           return executeNativeSession({
@@ -17874,6 +17938,11 @@ async function executePaperclipNativeSessionAttempt(
                   if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
+                // Resume itself can outlast a Reset. Serialize the last pointer check with
+                // the first dispatch, without holding any lock while opening the session.
+                if (preTurnRetrySession != null && !run?.resultJson?.firstTurnDispatchCommitted) {
+                  await assertPreTurnRetrySession(tx, binding, preTurnRetrySession, retryCheckpoint, "dispatch");
+                }
                 const [reserved] = await tx.update(heartbeatRuns).set({
                   resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
                 }).where(and(
@@ -17909,12 +17978,41 @@ async function executePaperclipNativeSessionAttempt(
               runId: input.execution.binding.runId,
               issueId: input.execution.binding.issueId,
             }),
+            // Fork: a Runner that never authenticated cannot have rejected Pi state.
+            retryRunnerSignIn: async (failure, saved, retried) => {
+              if (runnerExecution.provider.kind !== "pi_rpc" || failure.failureClass || failure.providerFailure) return false;
+              const authority = failedRunnerSignIn(failure.cause);
+              // A second unclassified launch failure (e.g. acquiring the endpoint)
+              // is not a provider rejection either. Never fall through to a third launch.
+              if (!authority && !retried) return false;
+              if (startupForAdmission?.stopRequested) throw new NativeCancellationPendingRecoveryError();
+              const { runId, companyId } = runnerExecution.binding;
+              if (authority && !retried && failure.runnerExitConfirmed === true && attempt === 1 && !input.restartRecovery && !remoteWarmRecovery
+                && !retainedTransition && !claimedStopCleanup && saved.providerSessionId && saved.activeTurnId == null
+                && await controlPlane.provesNoRunProviderWork({ signal: AbortSignal.timeout(30_000) }).catch(() => false)
+                && await restoreUnconnectedPiAttach({ db: input.db, execution: runnerExecution, authority,
+                  bootId: controller.bootId, generation: controllerGeneration, leaseOwner, runnerInstanceId: effectiveRunnerInstanceId,
+                }).catch(() => false)) {
+                assertControllerActive();
+                executionContext?.assertOpen();
+                if (startupForAdmission?.stopRequested) throw new NativeCancellationPendingRecoveryError();
+                logger.info({ companyId, runId }, "Runner did not sign in; retrying the saved Pi session once");
+                return true;
+              }
+              signInStopped = true;
+              if (authority) throw failure.cause;
+              throw new Error("Runner could not restart the saved Pi conversation after sign-in failed.", { cause: failure.cause });
+            },
             onSessionAdmission: async () => {
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // A new Runner receives the consumed environment now, not at the gate: re-admit it first.
               else await input.admitFreshRunnerLaunch?.();
               // Backend setup can outlast a Reset Sessions. Recheck the live writer
               // at Runner admission, without holding a database lock over provider I/O.
+              if (preTurnRetrySession != null) {
+                await assertPreTurnRetrySession(input.db, input.execution.binding, preTurnRetrySession,
+                  persistedWarmSession ?? await controlPlane.loadSessionCheckpoint());
+              }
               if (keptCrash) {
                 const current = await readKeptPiCrash(input.db, input.execution.binding);
                 if (!current || current.sourceRunId !== keptCrash.sourceRunId || current.nativeSessionId !== keptCrash.nativeSessionId
@@ -18902,7 +19000,9 @@ async function executePaperclipNativeSessionAttempt(
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
         && input.restartRecovery?.kind === "reattach_remote_runner"
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);
-      const disposition = configurationTurnTimedOut
+      const disposition = signInStopped
+        ? { phase: "terminal_failure" as const, failureCode: "runner_ingress_startup_failed" as const, nextAttemptAt: null }
+        : configurationTurnTimedOut
         ? { phase: "terminal_failure" as const, failureCode: "native_session_interrupted" as const, nextAttemptAt: null }
         : nativeUnansweredRunnerReplacementDisposition(nativeSessionFailureDisposition(
         attempt,
@@ -19300,6 +19400,14 @@ async function executePaperclipNativeSessionAttempt(
                 recoveryEvidence.providerSessionEstablished,
               providerEventsExist: recoveryEvidence.providerEventsExist,
               checkpointExists: recoveryEvidence.checkpointExists,
+              // A recovery run can fail while reopening a saved session, before any journal of
+              // its own exists. Record the actual startup boundary, not a guess from its error.
+              ...(sourceFailureCode !== "runner_remote_provider_verification_unavailable"
+                && attempt === 1 && startupAtFailure && !startupAtFailure.sessionPublished && !startupAtFailure.providerWorkMayPrecede
+                && !input.restartRecovery && !scheduledResumeContinuation && !activeAtFailure && !startupUnsettled
+                && !existingWarmSession && !remoteWarmRecovery && turnStartedAtMs === null
+                && !updatedRun.resultJson?.firstTurnDispatchCommitted && !recoveryEvidence.providerEventsExist
+                ? { beforeFirstTurn: true } : {}),
               // Restart recovery relaunches a remote runner for this retry only
               // with this proof that the failed runner is gone.
               ...(recoveryEvidence.recoveryMode === "bootstrap_retry" && nativeRunnerExitConfirmed(error)
@@ -19335,6 +19443,7 @@ async function executePaperclipNativeSessionAttempt(
                     ? "Provider files could not be verified after two read attempts. Inspect the retained workspace and command transport before retrying the original run."
                   : sourceFailureCode === "runner_task_admission_rejected"
                     ? RUNNER_TASK_ADMISSION_REJECTED_ACTION
+                  : signInStopped ? signInAction
                   : sourceFailureCode === "runner_ingress_access_rejected"
                     ? "The computer provider rejected access. Restore the environment's credentials or permissions before retrying. Automatic retries are stopped."
                   : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
@@ -19432,7 +19541,7 @@ async function executePaperclipNativeSessionAttempt(
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
             failureTask.checkoutRunId === input.execution.binding.runId);
-        const replaceRefusedResume = !requireSameSession && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
+        const replaceRefusedResume = !requireSameSession && preTurnRetrySession == null && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
           // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
           && !findNativeCheckpointResumeRefusal(error);
@@ -19562,6 +19671,7 @@ async function executePaperclipNativeSessionAttempt(
               ? nativeCleanupRefusalAction(completedTurnCleanup)
               : sourceFailureCode === "runner_task_admission_rejected"
                 ? RUNNER_TASK_ADMISSION_REJECTED_ACTION
+              : signInStopped ? signInAction
               : sourceFailureCode === "runner_ingress_access_rejected"
                 ? "The computer provider rejected access. Restore the environment's credentials or permissions before retrying. Automatic retries are stopped."
               : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL

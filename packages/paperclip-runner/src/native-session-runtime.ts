@@ -379,6 +379,8 @@ export interface ExecuteNativeSessionOptions {
   getUnreadSteeredMessages?: () => Promise<Array<{ id: string; text: string }>>;
   /** Durable launch intent, after cleanup admission and before provider calls. */
   onSessionAdmission?: () => Promise<void>;
+  /** Fork: only the host can prove an unconnected Runner and re-admit a launch. */
+  retryRunnerSignIn?: (failure: NativeSessionRecoveryResult, checkpoint: PersistedNativeSession, retried: boolean) => Promise<boolean>;
   input: NativeExecutionInput;
   backend: NativeSessionBackend;
   controlPlane: ControlPlanePort;
@@ -2961,11 +2963,23 @@ export async function executeNativeSession(
             timeoutMs: recoveryTimeoutMs,
             timeoutMessage: `native session provider recovery timed out after ${recoveryTimeoutMs}ms`,
             timeoutError: () => new NativeProviderRecoveryDeadlineError(recoveryTimeoutMs),
-            operation: (signal) =>
-              options.backend.recoverSession!(providerRecoveryCheckpoint, {
+            operation: async (signal) => {
+              const recover = () => options.backend.recoverSession!(providerRecoveryCheckpoint, {
                 signal,
                 normalizeReplayPayload: options.controlPlane.normalizeReplayPayload?.bind(options.controlPlane),
-              }),
+              });
+              const first = await recover();
+              // Fork: a failed Runner sign-in is not permission to replace a
+              // provider session. Keep one deadline and the identical checkpoint.
+              const retry = options.retryRunnerSignIn;
+              if (first.recovered || !retry || !await retry(first, providerRecoveryCheckpoint, false)) return first;
+              signal.throwIfAborted();
+              await options.onSessionAdmission?.();
+              signal.throwIfAborted();
+              const second = await recover();
+              if (!second.recovered) await retry(second, providerRecoveryCheckpoint, true);
+              return second;
+            },
             onLateResolution: async (lateRecovery) => {
               if (lateRecovery.session) {
                 await disposeUnadmittedSession(
