@@ -10,7 +10,10 @@ import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabil
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { deliverConversationComments } from "../../services/agent-conversations.js";
+import { issueService } from "../../services/issues.js";
 import { attentionService } from "../../services/attention.js";
+import { prepareIssueMonitorUpdate, setTaskMonitorSchema } from "../../services/issue-monitors.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
 import { contextCompactionService, contextCompactionSupport } from "../../services/context-compaction.js";
 import { models } from "@paperclipai/adapter-codex-local";
@@ -22,7 +25,14 @@ import { models } from "@paperclipai/adapter-codex-local";
 export function piCrashFixture(externalRunner?: (input: { execution: NativeExecutionInput; db: ReturnType<typeof createDb>; root: string }) =>
   Promise<Pick<NonNullable<Parameters<typeof createRunnerdCodexTransport>[0]>, "readRunnerState" | "runnerStateDirectory" | "archiveExternalRunnerState" | "controlPlaneRegistration">>) {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" | "policy" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat") {
+  async function task(firstFault: "exit" | "timeout" | "policy" | "cut" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat",
+    beforeCut?: (input: { db: ReturnType<typeof createDb>; companyId: string; agentId: string; issueId: string; owner: string; runId: string;
+      heartbeat: ReturnType<typeof heartbeatService> }) => Promise<void>,
+    messageStatus?: "blocked" | "in_review" | "todo",
+    afterAccepted?: (input: { db: ReturnType<typeof createDb>; companyId: string; agentId: string; issueId: string; owner: string;
+      runId: string; apiUrl: string; server: NonNullable<typeof fixture.current.server>; root: string }) => Promise<void>,
+    priorMonitor?: Date) {
+    const chatStatus = duringCrash === "chat" ? messageStatus : undefined;
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -36,11 +46,26 @@ const { spawn } = require('node:child_process');
 const { appendFileSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
+const cut = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cut';
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
-  ...(policy ? ['--fail-turn-immediately'] : ['--terminal-result-file', ${JSON.stringify(report)}]), '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  ...(policy || cut ? ['--fail-turn-immediately'] : ['--terminal-result-file', ${JSON.stringify(report)}]), '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const requests = new Map();
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
+  // Pi's proxy emits a cancelled turn without an error after the final history
+  // seal succeeds but a refused boundary already aborted the turn.
+  if (cut && frame.method === 'turn/completed') {
+    if (${Boolean(chatStatus)}) {
+      // One Pi built-in read, emitted in pi-proxy-events' builtinToolCall shape.
+      const file = ${JSON.stringify(join(root, "ledger"))};
+      const params = { threadId: frame.params.threadId, turnId: frame.params.turn.id, itemId: 'ledger-read' };
+      const item = { id: params.itemId, type: 'builtinToolCall', tool: 'read', name: 'read', input: {path: file} };
+      process.stdout.write(JSON.stringify({method:'item/started', params: {...params,item:{...item,status:'inProgress'}}})+'\\n');
+      const output = readFileSync(file, 'utf8');
+      process.stdout.write(JSON.stringify({method:'item/completed', params: {...params,item:{...item,status:'completed',output}}})+'\\n');
+    }
+    frame.params.turn = { id: frame.params.turn.id, status: 'cancelled' };
+  }
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
     const code = 'provider_policy_refusal', message = 'Provider declined this request.';
@@ -62,6 +87,12 @@ createInterface({input:child.stdout}).on('line', line => {
 });
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
+  if (${Boolean(chatStatus)} && method === 'turn/start') {
+    const text = JSON.stringify(params);
+    const delivery = text.includes('Check the blue ledger.') ? 'message' : text.includes('Check the green ledger.') ? 'edit'
+      : text.includes('Finish the interrupted reply') ? 'continue' : 'other';
+    appendFileSync(${JSON.stringify(join(root, "deliveries"))}, delivery+'\\n');
+  }
   if (id !== undefined) requests.set(id, {method, params});
   if (method === 'turn/start') appendFileSync(${JSON.stringify(turns)}, 'turn\\n');
   if (method === 'thread/start' || method === 'thread/resume') {
@@ -98,6 +129,8 @@ child.on('exit', code => process.exit(code ?? 0));
       assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner,
       ...(duringCrash === "chat" ? { conversationAgentId: agentId, conversationUserId: owner, conversationState: "active" } : {}) });
     let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
+    let changeError: unknown;
+    const needsChange = Boolean(afterAccepted);
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding;
@@ -145,6 +178,27 @@ child.on('exit', code => process.exit(code ?? 0));
       },
         recoverSession: async (session, options) => {
           const result = await (await backend).recoverSession!(session, options);
+          if (result.session && afterAccepted) {
+            // Hold the actual terminal frame until the status change has committed.
+            const events = result.session.events.bind(result.session);
+            result.session.events = async function* (input) {
+              for await (const event of events(input)) {
+                yield event;
+                if (event.eventType === "turn.accepted" && afterAccepted) {
+                  const change = afterAccepted;
+                  afterAccepted = undefined;
+                  const { apiUrl, server } = fixture.current;
+                  try { await change({ db, companyId, agentId, issueId, owner, runId: execution.binding.runId, apiUrl, server: server!, root }); }
+                  catch (error) { changeError = error; }
+                }
+              }
+            };
+          }
+          if (result.recovered && beforeCut) {
+            const hook = beforeCut;
+            beforeCut = undefined;
+            await hook({ db, companyId, agentId, issueId, owner, runId: execution.binding.runId, heartbeat });
+          }
           if (result.recovered) await edits.afterResume?.();
           if (result.failureClass === "provider_process_crashed" && (duringCrash === "publication" || duringCrash === "reset")) {
             // Hold just this wake, not the issue or the session. failRun waits in setWakeupStatus
@@ -205,13 +259,39 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     await db.update(issues).set({ status: "in_progress", completedAt: null,
       ...(duringCrash === "chat" ? { conversationState: "active" } : {}) }).where(eq(issues.id, issueId));
+    if (priorMonitor) await db.transaction(async tx => {
+      const scope = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+      const [current] = await tx.select().from(issues).where(scope).for("update");
+      const { monitor } = setTaskMonitorSchema.parse({ idempotencyKey: "board-check", monitor: {
+        nextCheckAt: priorMonitor.toISOString(), notes: "Check April.",
+      } });
+      await tx.update(issues).set(prepareIssueMonitorUpdate(current!, monitor, { type: "board", userId: owner })).where(scope);
+    });
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
-    const [, crashed] = compaction ? await drain() : await wake();
+    if (messageStatus) {
+      const service = issueService(db);
+      await writeFile(join(root, "ledger"), "April");
+      const issue = await service.update(issueId, { actorUserId: owner, status: messageStatus,
+        ...(messageStatus === "blocked" ? { unblockDescriptor: { owner: { userId: owner }, action: "Wait for April." } } : {}) });
+      const comment = await service.addComment(issueId, "Check the blue ledger.", { userId: owner },
+        { authorType: "user", clientRequestId: randomUUID() });
+      if (chatStatus) expect(await deliverConversationComments(db, issue!, heartbeat.wakeup)).toBe("delivered");
+      else await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system",
+        reason: messageStatus === "in_review" ? "issue_commented" : "execution_changes_requested",
+        requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, commentId: comment.id, mutation: "comment" },
+        contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment.id, source: "issue.comment" } });
+    }
+    const [, crashed] = compaction || messageStatus ? await drain() : await wake();
+    if (changeError) throw changeError;
+    if (needsChange) expect(afterAccepted).toBeUndefined();
     if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
     expect(crashed?.nativeSessionId).toBe(first!.nativeSessionId);
-    if (firstFault === "policy") {
+    if (firstFault === "cut") {
+      expect(crashed?.status, crashed?.error ?? "cancelled turn").toBe("cancelled");
+      await writeFile(mode, "ok");
+    } else if (firstFault === "policy") {
       expect(crashed).toMatchObject({ status: "failed", resultJson: { finalizationReasonCode: "provider_policy_refusal",
         providerFailure: { providerCode: "provider_policy_refusal" } } });
       await writeFile(mode, "ok");
