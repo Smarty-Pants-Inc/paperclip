@@ -1,0 +1,184 @@
+import { expect, test, type Page } from "@playwright/test";
+import { json, send, setup } from "./agent-chat.shared";
+
+test.setTimeout(150_000);
+
+const log = (page: Page) => page.getByTestId("task-chat-scroller");
+const tray = (page: Page) => page.getByTestId("task-chat-queued-messages");
+/** Keeps every place a text was drawn in, frame by frame: "log", "tray", "none" once it had been drawn, "twice", or "out of order". */
+async function watchPlaces(page: Page, texts: string[]) {
+  await page.evaluate(texts => {
+    const seen: Record<string, string[]> = (window as any).__places = Object.fromEntries(texts.map(text => [text, []]));
+    const look = () => {
+      const area = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)?.innerText ?? "";
+      const drawn = area("task-chat-scroller").split("\n"); // whole lines: an answer may repeat the words
+      const at = texts.map(text => drawn.indexOf(text)).filter(index => index >= 0);
+      const ordered = at.every((index, i) => i === 0 || index > at[i - 1]!);
+      for (const text of texts) {
+        const now = area("task-chat-queued-messages").includes(text) ? "tray" : drawn.filter(line => line === text).length > 1 ? "twice"
+          : drawn.includes(text) ? ordered ? "log" : "out of order" : "none";
+        if (seen[text]!.at(-1) !== now && (now !== "none" || seen[text]!.length)) seen[text]!.push(now);
+      }
+      requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+  }, texts);
+  return () => page.evaluate(() => (window as any).__places as Record<string, string[]>);
+}
+
+// The agent's reply is running and cannot take another message, so each message waits for the next run. The person sees
+// ordinary messages in the chat, in the order sent, from the moment they are sent, and no second place for them.
+test("messages sent while a reply is running stand in the chat at once, in order, and never move", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await send(page, { action: "hold" });
+    await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
+    const texts = ["Also check the invoice.", "And send me the total.", "One more thing: use euros."];
+    const places = await watchPlaces(page, texts);
+    for (const text of texts) {
+      await send(page, text);
+      await expect(log(page).getByText(text)).toBeVisible({ timeout: 5_000 });
+    }
+    const chat = await json(await request.get(f.chatPath));
+    await expect.poll(async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries?.length, { timeout: 20_000 }).toBe(3);
+    await page.waitForTimeout(2_000);
+    await expect(tray(page)).toHaveCount(0);
+    await expect(page.getByText(/queued/i)).toHaveCount(0);
+    expect(await places()).toEqual(Object.fromEntries(texts.map(text => [text, ["log"]])));
+    const drawn = await log(page).innerText();
+    expect(texts.map(text => drawn.indexOf(text))).toEqual([...texts.map(text => drawn.indexOf(text))].sort((a, b) => a - b));
+
+    // Another look at the same chat shows the same: a reload while they still wait.
+    await page.reload();
+    for (const text of texts) await expect(log(page).getByText(text)).toBeVisible({ timeout: 30_000 });
+    await expect(tray(page)).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
+// Until the agent has a message, its writer can still change or delete it, on the message itself. A file waits in the log too.
+test("a waiting message can be edited and deleted where it stands, and a file stands in the log as well", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await send(page, { action: "hold" });
+    await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
+    await send(page, "Book the small room.");
+    await send(page, "Never mind the room.");
+    await expect(log(page).getByText("Never mind the room.")).toBeVisible({ timeout: 5_000 });
+
+    const edit = page.getByRole("button", { name: "Edit message" });
+    const remove = page.getByRole("button", { name: "Delete message" });
+    await expect(edit).toHaveCount(2, { timeout: 20_000 });
+    await log(page).getByText("Book the small room.").hover();
+    await edit.first().click();
+    const box = page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first();
+    await expect(box).toContainText("Book the small room.");
+    await box.press("ControlOrMeta+a");
+    await box.pressSequentially("Book the large room.");
+    await expect(box).toHaveText("Book the large room.");
+    await page.getByRole("button", { name: /save/i }).last().click();
+    await expect(log(page).getByText("Book the large room.")).toBeVisible({ timeout: 20_000 });
+    await expect(log(page).getByText("Book the small room.")).toHaveCount(0);
+
+    await log(page).getByText("Never mind the room.").hover();
+    const chat = await json(await request.get(f.chatPath));
+    const stored = async () => {
+      const queue = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+      return queue.entries.map((entry: { comment: { body: string } }) => entry.comment.body);
+    };
+    expect(await stored()).toEqual(["Book the large room.", "Never mind the room."]);
+    await remove.last().click();
+    await expect(log(page).getByText("Never mind the room.")).toHaveCount(0, { timeout: 20_000 });
+    // The server let go of it as well, so it stays gone, and the other one still waits.
+    await expect.poll(stored).toEqual(["Book the large room."]);
+    await page.reload();
+    await expect(log(page).getByText("Book the large room.")).toBeVisible({ timeout: 30_000 });
+    await expect(log(page).getByText("Never mind the room.")).toHaveCount(0);
+
+    await page.locator('input[type="file"]').last().setInputFiles({ name: "offer.txt", mimeType: "text/plain", buffer: Buffer.from("made-up offer") });
+    await expect(page.getByText("offer.txt").last()).toBeVisible({ timeout: 20_000 });
+    await send(page, "Here is the offer.");
+    await expect(log(page).getByText("Here is the offer.")).toBeVisible({ timeout: 10_000 });
+    await expect(log(page).getByText("offer.txt").last()).toBeVisible({ timeout: 20_000 });
+    await expect(tray(page)).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
+const inOrder = async (page: Page, texts: string[]) => {
+  const drawn = await log(page).innerText();
+  const at = texts.map(text => drawn.indexOf(text));
+  expect(at, drawn).toEqual([...at].sort((a, b) => a - b));
+  expect(Math.min(...at), drawn).toBeGreaterThanOrEqual(0);
+};
+
+for (const width of [393, 1280]) {
+  test(`waiting messages are delivered in the order sent and keep their place at ${width}px`, async ({ page, request }, info) => {
+    await page.setViewportSize({ width, height: 852 });
+    const f = await setup(request);
+    try {
+      await page.goto(f.route);
+      await send(page, { action: "delayed" });
+      await expect(log(page).getByText("Turn started before feature disable.")).toBeVisible({ timeout: 60_000 });
+      const texts = ["First, the invoice.", "Second, the total."];
+      const places = await watchPlaces(page, texts);
+      for (const text of texts) await send(page, text);
+      for (const text of texts) await expect(log(page).getByText(text, { exact: true })).toBeVisible({ timeout: 5_000 });
+      await page.screenshot({ path: info.outputPath(`waiting-${width}.png`) });
+      await expect(log(page).getByText(/Reply generation \d+: Second, the total\./)).toBeVisible({ timeout: 90_000 });
+      await page.waitForTimeout(1_500);
+      await page.screenshot({ path: info.outputPath(`answered-${width}.png`) });
+      expect(await places()).toEqual(Object.fromEntries(texts.map(text => [text, ["log"]])));
+      await inOrder(page, texts);
+      await expect(tray(page)).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(0);
+      await page.reload();
+      await expect(log(page).getByText(texts[1]!, { exact: true })).toBeVisible({ timeout: 30_000 });
+      await inOrder(page, texts);
+    } finally {
+      await f.restore();
+    }
+  });
+}
+
+// The order can have been changed in another window. The chat shows the order the server delivers in, so that "next" is
+// always the first of the waiting messages.
+test("waiting messages stand in the order the server delivers them", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await send(page, { action: "hold" });
+    await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
+    const texts = ["Sent first.", "Sent second."];
+    for (const text of texts) await send(page, text);
+    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(2, { timeout: 20_000 });
+    await inOrder(page, texts);
+    const chat = await json(await request.get(f.chatPath));
+    const queue = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+    const ids = queue.entries.map((entry: { comment: { id: string } }) => entry.comment.id);
+    await json(await request.put(`/api/issues/${chat.id}/queued-comments/order`, { data: {
+      queueId: queue.queueId, revision: queue.revision, orderedCommentIds: [...ids].reverse(),
+    } }));
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(2, { timeout: 30_000 });
+    const served = [...texts].reverse();
+    await inOrder(page, served);
+    // Delivery changes the bubble, not its place: the first of the two is answered now, the other one still waits.
+    const places = await watchPlaces(page, served);
+    await log(page).getByText(served[0]!, { exact: true }).hover();
+    await page.getByRole("button", { name: "Stop this reply and answer this message now" }).click();
+    await page.waitForTimeout(6_000);
+    await inOrder(page, served);
+    expect(await places()).toEqual(Object.fromEntries(served.map(text => [text, ["log"]])));
+    await page.reload();
+    await expect(log(page).getByText(served[1]!, { exact: true })).toBeVisible({ timeout: 30_000 });
+    await page.waitForTimeout(2_000);
+    await inOrder(page, served);
+  } finally {
+    await f.restore();
+  }
+});
