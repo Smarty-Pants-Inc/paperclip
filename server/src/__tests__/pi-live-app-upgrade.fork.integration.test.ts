@@ -205,6 +205,10 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     expect(compare({ refresh: false })).toEqual(denied);
     expect(compare({ from: current, to: prior })).toEqual(denied);
     expect(compare({ tool: "wrong-contract" })).toEqual(denied);
+    const lifecycle = [{ mode: "warm", idleTimeoutMs: 300_000 }, { mode: "warm", idleTimeoutMs: 1_800_000 }] as const;
+    expect(compare({ from: current, lifecycle: [...lifecycle] })).toEqual({ checkpoint: expect.objectContaining({ sessionId: "kept" }), warm: true });
+    expect(compare({ from: current, lifecycle: [...lifecycle], tool: "wrong-contract",
+      selection: { model: "paperclip/second-model", level: "high" } })).toEqual(denied);
     const malformed = { ...prior, mcp: { ...prior.mcp, assignmentSetId: "other" } };
     malformed.aggregateDigest = canonicalNativeRuntimeContextDigest(malformed);
     expect(compare({ from: malformed })).toEqual(denied);

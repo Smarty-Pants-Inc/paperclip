@@ -216,7 +216,7 @@ describeEmbeddedPostgres("cold resume of a kept Pi conversation onto a declared 
       undefined, false, false, { piLegacyMcpDigest: savedContext.mcp.digest });
     expect(matches({ ...current, binding: { ...current.binding, issueId: randomUUID() } })).toBe(false);
     expect(matches({ ...current, provider: old.provider })).toBe(false);
-    expect(matches({ ...current, provider: { kind: "codex", model: "other" } })).toBe(false);
+    expect(matches({ ...current, provider: { kind: "codex", model: "other", approvalPolicy: "never" } })).toBe(false);
     const changed = structuredClone(current);
     changed.runtimeContext.connectionInstructions = { text: "Other guidance", digest: sha("Other guidance").slice(7) };
     changed.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(changed.runtimeContext);
