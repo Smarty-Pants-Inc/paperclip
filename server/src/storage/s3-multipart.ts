@@ -2,7 +2,7 @@ import { AbortMultipartUploadCommand, CompleteMultipartUploadCommand, CreateMult
 import { sendThroughStorageOutage } from "./storage-unavailable.js";
 import { recordStorageBackoff, recordStoragePart, recordStorageThrottle, withStorageRequestStats } from "./request-stats.js";
 import { once } from "node:events";
-import { createReadStream } from "node:fs";
+import { OutgoingMessage } from "node:http";
 import { open, stat, type FileHandle } from "node:fs/promises";
 import { addAbortSignal, PassThrough, Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
@@ -158,99 +158,219 @@ export const FILE_PART_CONCURRENCY = 8;
 const FILE_PART_ATTEMPTS = 3;
 
 /**
- * Reused part buffers for file uploads. Every fresh Buffer adds to the heap's
+ * Size of a file-backed upload's parts. Each part is one billed PUT request:
+ * 8 MiB parts made 128 of them for each GiB saved, 128 MiB parts make 8. A
+ * part's size does not change the memory it holds while it is sent (see
+ * `FilePartBody`). The server's owner can set
+ * PAPERCLIP_STORAGE_S3_FILE_PART_MIB, a whole number of MiB from 5 (S3's
+ * smallest part) to 5120 (its largest), for example 8 for the former size.
+ */
+export const FILE_PART_MIB_DEFAULT = 128;
+
+export function filePartBytes(env: NodeJS.ProcessEnv = process.env) {
+  const value = env.PAPERCLIP_STORAGE_S3_FILE_PART_MIB?.trim();
+  if (!value) return FILE_PART_MIB_DEFAULT * 1024 * 1024;
+  const mib = Number(value);
+  if (!/^\d+$/.test(value) || mib < 5 || mib > 5120) {
+    throw new Error("PAPERCLIP_STORAGE_S3_FILE_PART_MIB must be a whole number of MiB from 5 to 5120");
+  }
+  return mib * 1024 * 1024;
+}
+
+/**
+ * Reused blocks for file uploads. Every fresh Buffer adds to the heap's
  * external memory, which only a whole-heap collection gives back, so reading
  * each part through a new stream of 64 KiB buffers made a save start a full
- * mark of the server's heap every few dozen megabytes. A part is read from disk
- * into one of these instead and sent from it in 64 KiB views. At most
- * `FILE_PART_BUFFER_BUDGET` are out at once in a process; past that a part is
- * streamed as before. A buffer goes back only after its part was accepted on
- * the first attempt, so no request that failed can still be reading it. Free
- * buffers are dropped once none has been returned for 60 seconds.
+ * mark of the server's heap every few dozen megabytes. A part is read from
+ * disk into blocks of this pool instead and sent from them in 64 KiB views.
+ * At most `FILE_BLOCK_BUDGET` blocks are out at once in a process (64 MiB);
+ * past that a part takes new blocks, which are dropped after it. Free blocks
+ * are dropped once none has been returned for 60 seconds.
  */
-export const FILE_PART_BUFFER_BUDGET = 16;
-const FILE_PART_BUFFER_IDLE_MS = 60_000;
-const freeFilePartBuffers: Buffer[] = [];
-let filePartBuffersOut = 0;
-let filePartBufferRelease: ReturnType<typeof setTimeout> | undefined;
-let filePartBufferReturnedAt = 0;
+const FILE_BLOCK_BYTES = 1024 * 1024;
+export const FILE_BLOCK_BUDGET = 64;
+/** Blocks one part holds at most: one goes out while the next is read. */
+const FILE_PART_BLOCKS = 2;
+const FILE_BLOCK_IDLE_MS = 60_000;
+const freeFileBlocks: Buffer[] = [];
+let fileBlocksOut = 0;
+let fileBlockRelease: ReturnType<typeof setTimeout> | undefined;
+let fileBlockReturnedAt = 0;
 
-/** Drops the free buffers once none has been returned for FILE_PART_BUFFER_IDLE_MS. */
-function releaseIdleFilePartBuffers() {
-  const idle = Date.now() - filePartBufferReturnedAt;
-  if (idle >= FILE_PART_BUFFER_IDLE_MS || !freeFilePartBuffers.length) {
-    filePartBufferRelease = undefined;
-    freeFilePartBuffers.length = 0;
+/** Drops the free blocks once none has been returned for FILE_BLOCK_IDLE_MS. */
+function releaseIdleFileBlocks() {
+  const idle = Date.now() - fileBlockReturnedAt;
+  if (idle >= FILE_BLOCK_IDLE_MS || !freeFileBlocks.length) {
+    fileBlockRelease = undefined;
+    freeFileBlocks.length = 0;
     return;
   }
-  filePartBufferRelease = setTimeout(releaseIdleFilePartBuffers, FILE_PART_BUFFER_IDLE_MS - idle);
-  filePartBufferRelease.unref?.();
+  fileBlockRelease = setTimeout(releaseIdleFileBlocks, FILE_BLOCK_IDLE_MS - idle);
+  fileBlockRelease.unref?.();
 }
 
-function takeFilePartBuffer(): Buffer | null {
-  const free = freeFilePartBuffers.pop();
-  if (free) { filePartBuffersOut++; return free; }
-  if (filePartBuffersOut >= FILE_PART_BUFFER_BUDGET) return null;
-  filePartBuffersOut++;
-  return Buffer.allocUnsafeSlow(bufferedPartSize);
+function takeFileBlock(): { bytes: Buffer; pooled: boolean } {
+  const free = freeFileBlocks.pop();
+  if (free) { fileBlocksOut++; return { bytes: free, pooled: true }; }
+  if (fileBlocksOut >= FILE_BLOCK_BUDGET) return { bytes: Buffer.allocUnsafeSlow(FILE_BLOCK_BYTES), pooled: false };
+  fileBlocksOut++;
+  return { bytes: Buffer.allocUnsafeSlow(FILE_BLOCK_BYTES), pooled: true };
 }
 
-function settleFilePartBuffer(buffer: Buffer, reuse: boolean) {
-  filePartBuffersOut--;
-  if (!reuse || freeFilePartBuffers.length >= FILE_PART_BUFFER_BUDGET) return;
-  freeFilePartBuffers.push(buffer);
-  filePartBufferReturnedAt = Date.now();
-  if (!filePartBufferRelease) {
-    filePartBufferRelease = setTimeout(releaseIdleFilePartBuffers, FILE_PART_BUFFER_IDLE_MS);
-    filePartBufferRelease.unref?.();
+function returnFileBlock(bytes: Buffer) {
+  if (freeFileBlocks.length >= FILE_BLOCK_BUDGET) return;
+  freeFileBlocks.push(bytes);
+  fileBlockReturnedAt = Date.now();
+  if (!fileBlockRelease) {
+    fileBlockRelease = setTimeout(releaseIdleFileBlocks, FILE_BLOCK_IDLE_MS);
+    fileBlockRelease.unref?.();
   }
 }
 
-/** For tests: how many reused part buffers are out and how many wait. */
-export function filePartBufferCounts() {
-  return { out: filePartBuffersOut, free: freeFilePartBuffers.length };
+/** For measurements: how many pooled blocks are out and how many wait. */
+export function fileBlockCounts() {
+  return { out: fileBlocksOut, free: freeFileBlocks.length };
 }
 
-async function readFilePart(handle: FileHandle, target: Buffer, start: number, length: number) {
+async function readFileRange(handle: FileHandle, target: Buffer, start: number, length: number) {
   for (let filled = 0; filled < length;) {
     const { bytesRead } = await handle.read(target, filled, length - filled, start + filled);
     if (!bytesRead) throw new Error("S3 upload source file was truncated");
     filled += bytesRead;
   }
-  return target.subarray(0, length);
 }
 
-/** Slices of a part go out at most this size at a time. One 8 MiB write would
- * make the TLS layer hold the whole part's ciphertext at once, which also
- * counts as external memory. */
+/** Slices go out at most this size at a time. One large write would make the
+ * TLS layer hold that much ciphertext at once, which also counts as external
+ * memory. */
 const FILE_PART_SLICE_BYTES = 64 * 1024;
 
-/** A part's body. Its bytes are read from disk into `target` only when the
- * request first asks for them, as a file stream would. They then go out as
- * views of that buffer, one slice each time the request asks for more, so no
- * new buffer is made. Every read is kept in `reads`, so the buffer is not
- * reused while one runs. */
-function filePartBody(handle: FileHandle, target: Buffer, start: number, length: number, reads: Promise<unknown>[]) {
-  let part: Buffer | null = null, offset = 0, started = false, ended = false;
-  const pushSlices = (stream: Readable) => {
-    while (part && !ended) {
-      if (offset >= part.length) { ended = true; stream.push(null); return; }
-      const slice = part.subarray(offset, Math.min(offset + FILE_PART_SLICE_BYTES, part.length));
-      offset += slice.length;
-      if (!stream.push(slice)) return;
+type FileBlock = { bytes: Buffer; pooled: boolean; writes: number; reading: boolean; settled: boolean; reuse: boolean };
+
+/**
+ * A part's body. The SDK sends a stream body with `body.pipe(request)`; this
+ * body then writes the part to the request itself, so each write's callback
+ * tells it when the request no longer holds that slice. The part is read from
+ * disk one 1 MiB block at a time into at most two blocks, and a block is read
+ * into again only after the request has called back for every slice of it. So
+ * a part of any size holds at most 2 MiB, and no new buffer is made. Bytes are
+ * read only once the request asks for its body, as a file stream would. Any
+ * other reader gets the bytes as a plain stream of new buffers.
+ */
+class FilePartBody extends Readable {
+  readonly #handle: FileHandle;
+  readonly #start: number;
+  readonly #length: number;
+  readonly #blocks: FileBlock[] = [];
+  readonly #reads: Promise<unknown>[] = [];
+  #position = 0;
+  #mode: "unread" | "request" | "stream" = "unread";
+  #stopped = false;
+  #settled = false;
+  #wake: (() => void) | undefined;
+
+  constructor(handle: FileHandle, start: number, length: number) {
+    super({ highWaterMark: FILE_PART_SLICE_BYTES });
+    this.#handle = handle;
+    this.#start = start;
+    this.#length = length;
+  }
+
+  override pipe<T extends NodeJS.WritableStream>(destination: T, options?: { end?: boolean }): T {
+    if (this.#mode !== "unread" || !(destination instanceof OutgoingMessage) || options?.end === false) {
+      return super.pipe(destination, options);
     }
-  };
-  return new Readable({
-    highWaterMark: FILE_PART_SLICE_BYTES,
-    read() {
-      if (part) { pushSlices(this); return; }
-      if (started) return;
-      started = true;
-      const reading = readFilePart(handle, target, start, length);
-      reads.push(reading.catch(() => undefined));
-      reading.then(chunk => { part = chunk; pushSlices(this); }, error => this.destroy(error));
-    },
-  });
+    this.#mode = "request";
+    const request: OutgoingMessage = destination;
+    const stop = () => this.#stop();
+    request.once("close", stop);
+    this.#sendTo(request).catch(error => { if (!request.destroyed) request.destroy(error as Error); })
+      .finally(() => request.off("close", stop));
+    return destination;
+  }
+
+  override _read() {
+    if (this.#mode === "request") return;
+    this.#mode = "stream";
+    if (this.#position >= this.#length) { this.push(null); return; }
+    const count = Math.min(FILE_PART_SLICE_BYTES, this.#length - this.#position);
+    const chunk = Buffer.allocUnsafeSlow(count);
+    const reading = readFileRange(this.#handle, chunk, this.#start + this.#position, count);
+    this.#position += count;
+    this.#reads.push(reading.catch(() => undefined));
+    reading.then(() => { this.push(chunk); }, error => this.destroy(error));
+  }
+
+  override _destroy(error: Error | null, callback: (error?: Error | null) => void) {
+    this.#stop();
+    callback(error);
+  }
+
+  #stop() {
+    this.#stopped = true;
+    this.#wake?.();
+  }
+
+  /** A block this part may read into now, or null once the part stopped. */
+  async #nextBlock(): Promise<FileBlock | null> {
+    for (;;) {
+      if (this.#stopped) return null;
+      const idle = this.#blocks.find(block => !block.writes && !block.reading);
+      if (idle) return idle;
+      if (this.#blocks.length < FILE_PART_BLOCKS) {
+        const block: FileBlock = { ...takeFileBlock(), writes: 0, reading: false, settled: false, reuse: false };
+        this.#blocks.push(block);
+        return block;
+      }
+      await new Promise<void>(resolve => { this.#wake = resolve; });
+      this.#wake = undefined;
+    }
+  }
+
+  async #sendTo(request: OutgoingMessage) {
+    for (let sent = 0; sent < this.#length;) {
+      const block = await this.#nextBlock();
+      // A part settled during that wait has already given its blocks back.
+      if (!block || this.#stopped) return;
+      const count = Math.min(FILE_BLOCK_BYTES, this.#length - sent);
+      block.reading = true;
+      const reading = readFileRange(this.#handle, block.bytes, this.#start + sent, count);
+      this.#reads.push(reading.catch(() => undefined));
+      try { await reading; } finally { block.reading = false; }
+      if (this.#stopped || request.destroyed) return;
+      for (let offset = 0; offset < count; offset += FILE_PART_SLICE_BYTES) {
+        block.writes++;
+        request.write(block.bytes.subarray(offset, Math.min(offset + FILE_PART_SLICE_BYTES, count)), () => {
+          if (--block.writes) return;
+          if (block.settled) { if (block.reuse) returnFileBlock(block.bytes); } else this.#wake?.();
+        });
+      }
+      sent += count;
+    }
+    if (!this.#stopped && !request.destroyed) request.end();
+  }
+
+  /**
+   * Gives the part's blocks back once no read into them runs. With `reuse`
+   * (the part was accepted), a block whose slices the request still holds goes
+   * back when the last of them is called back. Otherwise the blocks are
+   * dropped, so no failed request can still be reading a block another part
+   * uses.
+   */
+  async settle(reuse: boolean) {
+    if (this.#settled) return;
+    this.#settled = true;
+    this.destroy();
+    await Promise.all(this.#reads);
+    for (const block of this.#blocks) {
+      block.settled = true;
+      block.reuse = reuse && block.pooled;
+      if (!block.pooled) continue;
+      fileBlocksOut--;
+      if (reuse && !block.writes) returnFileBlock(block.bytes);
+    }
+    this.#blocks.length = 0;
+  }
 }
 /** A provider that asks for a lower request rate gets more, longer-spaced attempts. */
 export const THROTTLED_PART_ATTEMPTS = 8;
@@ -365,10 +485,12 @@ export async function putS3MultipartFile(
   try {
     await assertSourceFileSize(file, input.contentLength);
     controller.signal.throwIfAborted();
-    const partSize = Math.max(bufferedPartSize, Math.ceil(input.contentLength / 10_000));
+    // S3 takes at most 10,000 parts.
+    const partSize = Math.max(filePartBytes(), Math.ceil(input.contentLength / 10_000));
     const count = Math.ceil(input.contentLength / partSize);
-    // Parts of the usual size are read into reused buffers through one handle.
-    if (partSize === bufferedPartSize) handle = await open(file, "r");
+    // Every part is read through this one handle into reused blocks.
+    handle = await open(file, "r");
+    const source = handle;
     uploadId = (await sendThroughStorageOutage(() => withS3FailureDiagnostics("create_multipart_upload", () => client.send(new CreateMultipartUploadCommand({ Bucket: bucket, Key: key, ContentType: input.contentType }), { abortSignal: controller.signal }), controller.signal), controller.signal)).UploadId;
     if (!uploadId) throw new Error("S3 did not return a multipart upload id");
     const id = uploadId;
@@ -386,20 +508,13 @@ export async function putS3MultipartFile(
     const firstRound = Array.from({ length: Math.min(FILE_PART_CONCURRENCY, count) }, (_, index) => partMd5(index));
     const firstRoundEnded = Promise.allSettled(firstRound);
     const sendPart = async (index: number) => {
-      const start = index * partSize, length = Math.min(partSize, input.contentLength - start), end = start + length - 1;
+      const start = index * partSize, length = Math.min(partSize, input.contentLength - start);
       if (index < firstRound.length) await firstRoundEnded;
       const contentMd5 = await (firstRound[index] ?? partMd5(index));
-      const pooled = handle ? takeFilePartBuffer() : null;
-      const reads: Promise<unknown>[] = [];
-      let accepted = false, attempts = 0;
-      try {
       for (let failures = 0, throttles = 0; ;) {
         controller.signal.throwIfAborted();
-        attempts++;
-        // Each attempt reads the part from disk again, as the stream did.
-        const body = pooled
-          ? filePartBody(handle!, pooled, start, length, reads)
-          : createReadStream(file, { start, end, highWaterMark: 64 * 1024 });
+        // Each attempt reads the part from disk again, into blocks of its own.
+        const body = new FilePartBody(source, start, length);
         const sentAfter = reductions;
         try {
           const result = await withS3FailureDiagnostics("upload_part", () => client.send(new UploadPartCommand({
@@ -408,9 +523,11 @@ export async function putS3MultipartFile(
           if (!result.ETag) throw new Error("S3 upload part is incomplete");
           parts[index] = { ETag: result.ETag, PartNumber: index + 1 };
           recordStoragePart();
-          accepted = true;
+          await body.settle(true);
           return;
         } catch (error) {
+          // Its blocks go before any wait, and none is reused.
+          await body.settle(false);
           // A part read from disk can be resent; the stream path cannot.
           if (controller.signal.aborted) throw error;
           if (isRequestRateLimited(error)) {
@@ -426,10 +543,7 @@ export async function putS3MultipartFile(
           if (++failures >= FILE_PART_ATTEMPTS) throw error;
           recordStorageBackoff(failures * 500);
           await delay(failures * 500, undefined, { signal: controller.signal });
-        } finally { body.destroy(); }
-      }
-      } finally {
-        if (pooled) { await Promise.all(reads); settleFilePartBuffer(pooled, accepted && attempts === 1); }
+        }
       }
     };
     let next = 0;
