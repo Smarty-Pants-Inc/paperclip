@@ -148,7 +148,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       const serverFingerprint = `sha256:${nativeSha256({ runId: earlierRunId, completionContractSha256: current.completionContractSha256, canonicalSha256 })}`;
       const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId: earlierRunId, completionContractId: current.completionContractId!,
         serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson: earlierJson }).returning();
-      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: earlierRunId, phase: "result_accepted", resultId: result.id });
+      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: earlierRunId, phase: "workspace_finalizing", resultId: result.id });
       await finalizeNativeRun({ db, runId: earlierRunId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
       await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     }
@@ -179,8 +179,8 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: run.completionContractSha256, canonicalSha256 })}`;
     const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: run.completionContractId!,
       serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
-    await db.update(nativeRunFinalizations).set({ phase: "recoveredaccepted", resultId: result.id }).where(eq(nativeRunFinalizations.runId, runId));
-    await db.update(heartbeatRuns).set({ nativePhase: "recoveredaccepted" }).where(eq(heartbeatRuns.id, runId));
+    await db.update(nativeRunFinalizations).set({ phase: "workspace_finalizing", resultId: result.id }).where(eq(nativeRunFinalizations.runId, runId));
+    await db.update(heartbeatRuns).set({ nativePhase: "workspace_finalizing" }).where(eq(heartbeatRuns.id, runId));
     const reopen = scenario === "reopened prerequisite";
     const prerequisiteId = randomUUID();
     if (scenario === "dependency" || reopen) {
@@ -326,7 +326,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
         const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: run.completionContractSha256, canonicalSha256 })}`;
         const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: run.completionContractId!,
           serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
-        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "recoveredaccepted", resultId: result.id });
+        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "workspace_finalizing", resultId: result.id });
         await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
         const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         expect(next.status).toBe("succeeded");
