@@ -451,7 +451,8 @@ export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues
           sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,source}' = 'issue.comment'`),
           task.conversationAgentId ? undefined : and(eq(agentWakeupRequests.reason, "issue_reopened_via_comment"),
             sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,source}' = 'issue.comment.reopen'`,
-            sql`${agentWakeupRequests.payload}->>'reopenedFrom' = 'blocked'`)),
+            // Fork: the same owner's reply can reopen a task completed after the hand-back.
+            sql`${agentWakeupRequests.payload}->>'reopenedFrom' in ('blocked', 'done')`)),
         sql`${agentWakeupRequests.payload}#>'{_paperclipWakeContext,wakeCommentIds}' ? ${issueComments.id}::text`,
         task.conversationAgentId ? undefined : inArray(issueComments.id, replies),
         eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, owner), isNull(issueComments.authorAgentId),
