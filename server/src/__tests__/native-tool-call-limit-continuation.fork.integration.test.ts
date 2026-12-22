@@ -54,14 +54,20 @@ type Blocker = NonNullable<PrpStructuredRunResult["blocker"]>;
 describe("the Pi driver's per-run tool-call cap continues the task on the same session (fork)", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
-  const companyId = randomUUID(), agentId = randomUUID(), agentName = "Shipping worker";
+  const sharedCompany = { id: randomUUID(), issuePrefix: "TCC" };
+  const companyId = sharedCompany.id, agentId = randomUUID(), agentName = "Shipping worker";
   const userId = randomUUID(), reviewer = "Release reviewer", otherAgent = "Workspace maintainer";
+
+  async function seedCompany(company: typeof sharedCompany) {
+    await db.insert(companies).values({ ...company, name: "Tool-call cap", defaultDecisionOwnerUserId: userId });
+    await db.insert(companyMemberships).values({ companyId: company.id, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+  }
+
   beforeAll(async () => {
     temporary = await startEmbeddedPostgresTestDatabase("native-tool-call-limit-");
     db = createDb(temporary.connectionString);
     await db.insert(authUsers).values({ id: userId, name: reviewer, email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
-    await db.insert(companies).values({ id: companyId, name: "Tool-call cap", issuePrefix: "TCC", defaultDecisionOwnerUserId: userId });
-    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await seedCompany(sharedCompany);
     await db.insert(agents).values({ id: randomUUID(), companyId, name: otherAgent, status: "active", adapterType: "process" });
     await db.insert(agents).values({ id: agentId, companyId, name: agentName, status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "pi_rpc", model: "test-model" } });
@@ -102,7 +108,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     /** The blocked report also asks a person for a review (an actionable attention request). */
     reviewRequest?: boolean;
     /** The run failed before reporting (a provider failure), with no cap notice of its own. */
-    failed?: boolean; }, workerId = agentId) {
+    failed?: boolean; }, workerId = agentId, companyId: string = sharedCompany.id) {
     const issueId = randomUUID(), runId = randomUUID(), sessionId = randomUUID(), runnerInstanceId = randomUUID(), contractId = randomUUID();
     const contractSha256 = `contract-${contractId}`, turnId = `turn-${runId}`;
     const revision = CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision;
@@ -391,7 +397,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   });
 
   // Use the same release drain as heartbeat completion, not a hand-cleared execution lock.
-  async function release(runId: string, suppressImmediateRecovery = true) {
+  async function release(runId: string, { companyId = sharedCompany.id, suppressImmediateRecovery = true } = {}) {
     const prep = createHeartbeatRunPreparation(db);
     const state = createHeartbeatRunState(db);
     const unexpected = async (): Promise<never> => { throw new Error("Unexpected escalation on release"); };
@@ -454,7 +460,10 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       .toMatchObject([{ status: "coalesced", runId: retries[0]!.id }]);
   });
 
-  async function pendingCap(label: string, orphaned = false, projectLater = false, completedPrerequisite?: string) {
+  async function pendingCap(label: string, options: {
+    companyId?: string; orphaned?: boolean; projectLater?: boolean; completedPrerequisite?: string;
+  } = {}) {
+    const { companyId = sharedCompany.id, orphaned = false, projectLater = false, completedPrerequisite } = options;
     const worker = randomUUID();
     await db.insert(agents).values({ id: worker, companyId, name: `Worker ${label}`, status: "active",
       adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" },
@@ -467,7 +476,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
             completedAt: new Date(Date.now() - 12_000_000) });
           await db.insert(issueRelations).values({ companyId, issueId: completedPrerequisite, relatedIssueId: task, type: "blocks" });
         }
-      } }, worker);
+      } }, worker, companyId);
     const cap = retries[0]!;
     const routes = capWakeRoutes(db, companyId, worker, userId);
     const adapter = createPostgresRunDispatchAdapter(db);
@@ -870,7 +879,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
           .where(eq(heartbeatRuns.id, cap.id));
         await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, cap.id));
         const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
-        if (sink === "release") await release(cap.id, false);
+        if (sink === "release") await release(cap.id, { suppressImmediateRecovery: false });
         if (sink === "quota monitor") {
           const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
           await recoveryService(db, { enqueueWakeup: heartbeat.wakeup }).escalateStrandedAssignedIssue({ issue: issue!,
@@ -1033,7 +1042,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
 
   it.each(["already done", "completed again"])("dependency backstop respects the original native self-block: %s", async order => {
     const prerequisite = randomUUID(), later = order === "completed again";
-    const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(order, false, later, prerequisite);
+    const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(order, { projectLater: later, completedPrerequisite: prerequisite });
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     if (later) {
       // Reopened and completed after the decision, while its run was still settling.
@@ -1168,7 +1177,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   });
 
   it("leaves the incoming peer wake with the running source before terminal projection", async () => {
-    const task = await pendingCap("projection", false, true);
+    const task = await pendingCap("projection", { projectLater: true });
     const { issueId, runId, cap, routes, runs, processWorker } = task;
     const id = await routes.agentComment(issueId, true);
     if (cap) expect.soft((await runs()).find(r => r.id === cap.id)).toMatchObject({ status: "cancelled", startedAt: null });
@@ -1272,7 +1281,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   });
 
   it.each(["live", "orphan", "orphan swept"])("restores the board action at once instead of waiting on %s cleanup", async order => {
-    const { issueId, runId, cap, due, routes, runs, processWorker } = await pendingCap(order, order !== "live", order === "live");
+    const { issueId, runId, cap, due, routes, runs, processWorker } = await pendingCap(order, { orphaned: order !== "live", projectLater: order === "live" });
     if (order === "orphan swept") await routes.heartbeat.sweepStaleIssueLocks({ companyId, issueId });
     expect.soft(await due()).toMatchObject({ outcome: "gate_suppressed" });
     expect.soft((await runs()).find(row => row.id === cap.id)).toMatchObject({ status: "cancelled", startedAt: null });
@@ -1440,9 +1449,12 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     "approval as its session opens", "blocked during the start", "second start fails too", "second start fails too, then blocked",
     "second start fails too, then approval"])(
     "gives a cap continuation that only its old box stopped the same second try: %s", async order => {
-      const { worker, issueId, runId, cap, due, routes, wakes, runs, processWorker } = await pendingCap(`old box, ${order}`);
+      // The automatic run brake counts failed starts across all workers in a company.
+      const companyId = randomUUID();
+      await seedCompany({ id: companyId, issuePrefix: `BOX${companyId.replaceAll("-", "").toUpperCase()}` });
+      const { worker, issueId, runId, cap, due, routes, wakes, runs, processWorker } = await pendingCap(`old box, ${order}`, { companyId });
       await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-opus-5-5" } }).where(eq(agents.id, worker));
-      await release(runId);
+      await release(runId, { companyId });
       const box = { companyId, issueId, provider: "sandbox", leasePolicy: "reuse_by_environment", providerLeaseId: `box-${worker}` };
       await db.insert(environmentLeases).values({ ...box, heartbeatRunId: runId, status: "retained", cleanupStatus: "success" });
       if (order === "an ordinary retry") await db.update(heartbeatRuns).set({ scheduledRetryReason: "transient_failure",
