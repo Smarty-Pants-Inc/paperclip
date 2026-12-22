@@ -143,8 +143,8 @@ export function promptInjectionPreventionService(db: Db, options: {
       const disabling = !data.enabled && previous?.connectionId === data.connectionId && previous?.grantId === data.grantId;
       const selected = !disabling && data.connectionId && data.grantId
         ? await aiConnectionService(tx).selectPromptInjectionPrevention({ companyId, userId, connectionId: data.connectionId, grantId: data.grantId }) : null;
-      // A gateway names its own models. OpenRouter's IDs never start with openrouter/. Turning checks off keeps the saved ID.
-      if (selected?.metadata.routing?.kind !== "gateway" && !(disabling && data.model === previous.model)) updatePromptInjectionPreventionSchema.parse(data);
+      // A gateway names its own models. With the checks on, an OpenRouter ID never starts with openrouter/.
+      if (selected?.metadata.routing?.kind !== "gateway") updatePromptInjectionPreventionSchema.parse(data);
       const values = { ...data, companyId, updatedAt: new Date() };
       await tx.insert(companyPromptInjectionPrevention).values(values).onConflictDoUpdate({ target: companyPromptInjectionPrevention.companyId, set: values });
       await logActivity(tx, { companyId, actorType: "user", actorId: userId, action: "prompt_injection_prevention.configured", entityType: "company", entityId: companyId, details: data }, publications);

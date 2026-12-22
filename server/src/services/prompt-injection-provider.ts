@@ -1,3 +1,4 @@
+import { subscribe } from "node:diagnostics_channel";
 import { generateText } from "ai";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import type { AiConnectionMetadata } from "@paperclipai/shared";
@@ -77,6 +78,12 @@ function classifierGateway(metadata: AiConnectionMetadata): AiConnectionMetadata
     ? { ...metadata, routing: { ...routing, baseUrl: gatewayApiRoot(routing.baseUrl) } } : metadata;
 }
 const object = (v: unknown): Record<string, unknown> => v && typeof v === "object" ? v as Record<string, unknown> : {};
+/**
+ * Why a connection never opened: refused, unknown host, failed TLS handshake. fetch writes a request only to an open
+ * connection, and fails the waiting one with this same error, so an error in this set proves that nothing was sent.
+ */
+const connectionFailures = new WeakSet<object>();
+subscribe("undici:client:connectError", message => { connectionFailures.add(object(object(message).error)); });
 export async function runPromptInjectionProvider(input: {
   credential: string; model: string; prompt: string; signal?: AbortSignal;
   /** A gateway connection's saved address and protocol. Without one the request goes to OpenRouter. */
@@ -85,7 +92,7 @@ export async function runPromptInjectionProvider(input: {
   input.signal?.throwIfAborted();
   let receipt = providerUsageReceipt();
   if (!promptInjectionRequestFits(input.prompt, input.model)) return { receipt, errorCode: "input_too_large", noProviderWork: true };
-  let requestTooLarge = false;
+  let requestTooLarge = false, dispatched = false;
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(new DOMException("Classifier deadline expired", "TimeoutError")), options.deadlineMs ?? PROMPT_INJECTION_DEADLINE_MS);
   const signal = input.signal ? AbortSignal.any([input.signal, deadline.signal]) : deadline.signal;
@@ -95,6 +102,7 @@ export async function runPromptInjectionProvider(input: {
         requestTooLarge = true;
         throw new Error("Classifier request exceeds byte limit");
       }
+      dispatched = true;
       return (options.fetch ?? globalThis.fetch)(url, { ...init, redirect: "error" });
     };
     const native = input.gateway
@@ -134,9 +142,11 @@ export async function runPromptInjectionProvider(input: {
       } catch { /* No readable billing receipt. */ }
     }
     const status = Number(failure.statusCode);
-    const noProviderWork = requestTooLarge || (receipt.costStatus !== "reported" && receipt.inputTokens === null && [400, 401, 403, 404, 413, 422, 429].includes(status));
+    const neverSent = !dispatched || connectionFailures.has(object(failure.cause));
+    const noProviderWork = neverSent || (receipt.costStatus !== "reported" && receipt.inputTokens === null && [400, 401, 403, 404, 413, 422, 429].includes(status));
     if (noProviderWork) receipt = { ...receipt, inputTokens: 0, outputTokens: 0, costCents: "0.0000000", costStatus: "estimated",
-      pricingProvenance: { source: "unknown", evidence: requestTooLarge ? "Request exceeded byte limit before dispatch" : `Provider rejected request (HTTP ${status})` } };
+      pricingProvenance: { source: "unknown", evidence: requestTooLarge ? "Request exceeded byte limit before dispatch"
+        : neverSent ? "Request failed before it was sent" : `Provider rejected request (HTTP ${status})` } };
     // The service settles this receipt before propagating caller cancellation.
     const retryAt = status === 429 ? providerRetryAt(String(object(failure.responseHeaders)["retry-after"] ?? "")) : undefined;
     const noAnswer = deadline.signal.aborted || [502, 503, 504].includes(status);

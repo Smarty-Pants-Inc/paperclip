@@ -14,10 +14,12 @@ detection decides. For OpenRouter, the default is
 `openai/gpt-oss-safeguard-20b`. Use an OpenRouter API model ID without an extra
 `openrouter/` prefix. Model suggestions are optional; a catalog outage does not
 prevent manual entry. New companies and existing installations stay unconfigured
-until explicitly saved. Disabling checks keeps the selection and model. Clearing
-the selection turns checks off and resets the model to the default without
-deleting the connection. Both work even if the connection is gone. Switching
-from a gateway or a missing connection to OpenRouter starts with the default.
+until explicitly saved. Disabling checks keeps the selection and saves the model
+as entered: while checks are off, an empty field or an `openrouter/` prefix does
+not stop the save. Clearing the selection turns checks off and resets the model
+to the default without deleting the connection. Both work even if the connection
+is gone. Switching from a gateway or a missing connection to OpenRouter starts
+with the default.
 
 The selected provider receives the complete secret-redacted tool result and a
 fixed, versioned classification policy. API usage is paid and appears in Costs,
@@ -114,8 +116,10 @@ the gateway kind (such as `chat-completions-api`), and idempotency key
 `prompt-injection:<invocation-id>`. Run attribution stays on the invocation;
 there is no heartbeat run receipt. Financial changes queue threshold evaluation.
 
-- A known rejection without usage or cancellation before dispatch costs nothing
-  and leaves no hold. A reported price counts even if the check failed.
+- A known rejection without usage, cancellation before dispatch, or a request
+  that never left costs nothing and leaves no hold. A request never leaves if
+  its connection fails to open: refused, unknown host or failed TLS handshake.
+  A reported price counts even if the check failed.
 - Gateway usage without a price is unpriced, even if the gateway omitted the
   token counts. The same applies to timeouts, server errors and cancellation
   after dispatch without a price: the provider may have done work. The hold

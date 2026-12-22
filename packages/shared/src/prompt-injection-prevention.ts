@@ -17,16 +17,20 @@ export const promptInjectionVerdictSchema = z.object({
 }).strict().refine(v => v.violation === (v.findings.length > 0) && new Set(v.findings).size === v.findings.length,
   { message: "Findings must be unique and agree with the verdict" });
 export type PromptInjectionVerdict = z.infer<typeof promptInjectionVerdictSchema>;
-/** Settings for any connection. A gateway names its own models, so an ID may start with openrouter/. */
+/**
+ * Settings for any connection. A gateway names its own models, so an ID may start with openrouter/.
+ * Checks that are off ask no model, so its name never stops a person from turning them off.
+ */
 export const promptInjectionPreventionSchema = z.object({
   enabled: z.boolean(),
   connectionId: z.string().uuid().nullable(),
   grantId: z.string().uuid().nullable(),
-  model: z.string().trim().min(1).max(256),
+  model: z.string().trim().max(256),
 }).strict().refine(v => Boolean(v.connectionId) === Boolean(v.grantId) && (!v.enabled || Boolean(v.connectionId)),
-  { message: "Choose a shared connection before enabling model checks" });
+  { message: "Choose a shared connection before enabling model checks" })
+  .refine(v => !v.enabled || v.model !== "", { path: ["model"], message: "Enter a model ID before enabling model checks" });
 /** Settings for an OpenRouter connection. */
-export const updatePromptInjectionPreventionSchema = promptInjectionPreventionSchema.refine(v => !v.model.startsWith("openrouter/"),
+export const updatePromptInjectionPreventionSchema = promptInjectionPreventionSchema.refine(v => !v.enabled || !v.model.startsWith("openrouter/"),
   { path: ["model"], message: "Use an OpenRouter API model ID without the openrouter/ prefix" });
 export type UpdatePromptInjectionPrevention = z.infer<typeof updatePromptInjectionPreventionSchema>;
 export interface PromptInjectionPreventionSettings extends UpdatePromptInjectionPrevention { companyId: string }

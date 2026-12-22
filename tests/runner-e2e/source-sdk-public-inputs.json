@@ -592,7 +592,7 @@
     "packages/shared/src/project-mentions.test.ts": "1bb3bceb1a05f702ecbf2f81e7aa715edfa547fa",
     "packages/shared/src/project-mentions.ts": "5d61889358640ee2ebe168beae12e0dd5432f3a9",
     "packages/shared/src/project-url-key.ts": "a367d41709f0bf80828da8dad585b2f5e2384de4",
-    "packages/shared/src/prompt-injection-prevention.ts": "86318b4a5958bce85f15f39fc30b15239312e3ea",
+    "packages/shared/src/prompt-injection-prevention.ts": "83f4f108d0c371094d650dcc8cba4889126cb8f3",
     "packages/shared/src/provider-activity-presentations.ts": "ae4b64d2afa3d9c0de13043d09a7ccc0441aafca",
     "packages/shared/src/provider-failure.generated.ts": "e7f9071a254e70d9cbf2b67ca0152be52282f545",
     "packages/shared/src/provider-rate-limits.test.ts": "ee920b9c3a74dbf4eb6faa1cc01757ebb8a1d862",
