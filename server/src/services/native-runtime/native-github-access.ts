@@ -32,6 +32,8 @@ const RECHECK_DELAYS_MS = [5_000, 10_000, 20_000, 30_000, 60_000];
 const RECHECKS_BEFORE_ANONYMOUS = 3;
 const FIRST_CHECK_TIMEOUT_MS = 10_000;
 const RECHECK_TIMEOUT_MS = 25_000;
+// Fork: the longest a run's first turn waits for the bridge to be read once.
+const RUN_BOUNDARY_WAIT_MS = 8_000;
 
 /** A process-lifetime transport, with authority only while its controller owns a run.
  * No run token or GitHub credential is stored in the provider's environment/files.
@@ -78,10 +80,29 @@ export async function createNativeGitHubAccess(input: {
   const stopWaits = new AbortController();
   let stopping: Promise<void> | undefined;
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
+  let bridgePollingPaused = false;
+  let runBoundary = Promise.resolve();
   const stopBridge = async () => {
     bridge?.markOrderlyCompletion?.();
     await bridge?.stop();
     bridge = null;
+    bridgePollingPaused = false;
+  };
+  // A warm managed session keeps its bridge open between runs. Poll the sandbox
+  // only while a run is active or a transport check still needs the queue: an
+  // idle bridge must not keep issuing commands to the box.
+  const syncBridgePolling = (): void | Promise<void> => {
+    if (!bridge) return;
+    const shouldPoll = !stopped && (active !== null || !verified);
+    if (shouldPoll) {
+      if (!bridgePollingPaused) return;
+      bridgePollingPaused = false;
+      return bridge.resumePolling?.();
+    } else {
+      if (bridgePollingPaused) return;
+      bridgePollingPaused = true;
+      return bridge.pausePolling?.();
+    }
   };
   const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -146,15 +167,19 @@ export async function createNativeGitHubAccess(input: {
     server.closeAllConnections();
     // A deferred check may still own the bridge; let it settle before cleanup.
     await verification?.catch(() => undefined);
-    const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
-    if (removeLaunchers) launcherOwners.delete(launcherDirectory);
-    const results = await Promise.allSettled([
+    // The file worker can still be writing its last marker under the launcher
+    // root. Drain it before cleanup, then check if a successor owns the path.
+    const transport = await Promise.allSettled([
       stopBridge(),
       new Promise<void>(resolve => server.close(() => resolve())),
+    ]);
+    const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
+    if (removeLaunchers) launcherOwners.delete(launcherDirectory);
+    const launchers = await Promise.allSettled([
       ...(launcherLocation !== location ? [cleanupGitHubOperationLaunchers(location)] : []),
       ...(removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
     ]);
-    if (results.some(result => result.status === "rejected")) {
+    if ([...transport, ...launchers].some(result => result.status === "rejected")) {
       await input.onLog?.("stderr", "[paperclip] GitHub session cleanup incomplete.\n").catch(() => undefined);
     }
   })();
@@ -179,6 +204,7 @@ export async function createNativeGitHubAccess(input: {
         duplexObservabilityRecorder: adapterExecutionTargetDuplexObservabilityRecorder(input.target),
         onLog: input.onLog,
       }));
+      bridgePollingPaused = false;
       if (input.target?.kind === "remote" && !bridge) {
         throw new Error("GitHub session requires a remote callback bridge");
       }
@@ -233,8 +259,26 @@ export async function createNativeGitHubAccess(input: {
             binding.issueId !== input.scope.issueId) throw new Error("GitHub session scope mismatch");
         const owner = { ...binding };
         active = owner;
-        return () => { if (active === owner) active = null; };
+        const waited = new AbortController();
+        runBoundary = Promise.race([
+          Promise.resolve(syncBridgePolling()).catch(() => undefined),
+          delay(RUN_BOUNDARY_WAIT_MS, undefined, { signal: AbortSignal.any([waited.signal, stopWaits.signal]) }).catch(() => undefined),
+        ]).finally(() => waited.abort());
+        return () => {
+          if (active === owner) {
+            active = null;
+            void syncBridgePolling();
+          }
+        };
       },
+      /**
+       * Fork: await this before the active run's first turn. A command that an ended run left behind may have asked while no
+       * run was active. It is refused, never answered for this run; once this resolves, a request can no longer be mistaken
+       * for such a one. Resolves at once unless the bridge was paused, ends with `signal`, and never rejects or waits longer
+       * than some seconds.
+       */
+      runBoundary: (signal?: AbortSignal): Promise<void> => !signal ? runBoundary : Promise.race([runBoundary,
+        delay(RUN_BOUNDARY_WAIT_MS, undefined, { signal, ref: false }).catch(() => undefined)]),
       stop,
     });
     const giveUpTransport = async () => {
@@ -296,7 +340,9 @@ export async function createNativeGitHubAccess(input: {
         await giveUpTransport();
       }
       if (launcherError !== undefined) throw launcherError;
-      return handle(stagedEnv ?? await stageLaunchers(currentBroker()));
+      const result = handle(stagedEnv ?? await stageLaunchers(currentBroker()));
+      await syncBridgePolling();
+      return result;
     }
 
     // Deferred check (fork): return once the bridge has started and the
@@ -394,6 +440,7 @@ export async function createNativeGitHubAccess(input: {
         }
         if (stopped) return;
         verified = true;
+        void syncBridgePolling(); // Fork: the check is over, so an idle session needs no poll.
         if (anonymous) {
           await input.onLog?.("stderr", "[paperclip] GitHub runtime transport check passed; managed GitHub access is back.\n").catch(() => undefined);
         }
@@ -402,7 +449,9 @@ export async function createNativeGitHubAccess(input: {
         await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
       });
     }
-    return handle(await staging);
+    const deferredResult = handle(await staging);
+    await syncBridgePolling();
+    return deferredResult;
   } catch (error) {
     await stop().catch(() => undefined);
     throw error;

@@ -6,6 +6,7 @@ import http2 from "node:http2";
 import os from "node:os";
 import path from "node:path";
 import type { Duplex } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   decodeSandboxBridgeBody,
   encodeSandboxBridgeBody,
@@ -27,6 +28,17 @@ import type { RunProcessResult } from "./server-utils.js";
 
 const DEFAULT_BRIDGE_TOKEN_BYTES = 24;
 const DEFAULT_BRIDGE_POLL_INTERVAL_MS = 100;
+// Marker file in the queue root that tells the in-sandbox file gateway the
+// host poll loop is paused between runs. While it is present, a request waits a
+// short grace for a live host response and otherwise answers the idle denial
+// locally, so an inactive bridge needs no polling commands.
+const SANDBOX_CALLBACK_BRIDGE_INACTIVE_MARKER = "inactive";
+const INACTIVE_BRIDGE_RESPONSE_TIMEOUT_MS = 2_000;
+// Fork: how long the end of a session waits for a marker command still under way. The sandbox may never finish it.
+const INACTIVE_MARKER_STOP_WAIT_MS = 2_000;
+const IDLE_GITHUB_CREDENTIALS_PATH = "/runtime-tools/github/credentials";
+const IDLE_GITHUB_DENIAL = { status: 403, body: JSON.stringify({ error: "No active GitHub run" }) };
+const IDLE_GITHUB_UNKNOWN = { status: 404, body: JSON.stringify({ error: "Unknown GitHub session operation" }) };
 // How long one `expectRequest()` hold keeps the short poll. Each poll is a
 // sandbox listing, so a caller whose check hangs must not keep the short poll
 // for its whole timeout.
@@ -358,6 +370,19 @@ export interface SandboxCallbackBridgeWorkerHandle {
    * configured poll interval and idle backoff apply again.
    */
   expectRequest?(): () => void;
+  /**
+   * Stop polling the sandbox request queue until `resumePolling()`. A poll
+   * already in flight finishes, but no new poll starts while paused. `stop()`
+   * still ends the loop promptly.
+   */
+  pausePolling?(): void | Promise<void>;
+  /**
+   * Resume polling after `pausePolling()`, starting a poll at once instead of
+   * waiting out the idle interval. Fork: resolves once the marker is gone and
+   * a poll that started after the resume has been read, so a request made from
+   * then on is never taken for one that was asked while the bridge was paused.
+   */
+  resumePolling?(): void | Promise<void>;
 }
 
 export interface StartedSandboxCallbackBridgeServer {
@@ -944,6 +969,12 @@ export async function startSandboxCallbackBridgeWorker(input: {
   }
 
   let stopping = false;
+  let pollingPaused = false;
+  let resumePoll: (() => void) | undefined;
+  // Fork: true from a resume until a poll that started after it has been read. What such a poll finds was asked while no
+  // run was active, so it gets the idle answer from here: the host would answer it for the run that has just started.
+  let queuedWhilePaused = false;
+  let queueReadAfterResume: (() => void) | undefined; // Fork: ends the wait of the latest resume.
   let inFlight = 0;
   let settled = false;
   let stopDeadline = Number.POSITIVE_INFINITY;
@@ -974,6 +1005,61 @@ export async function startSandboxCallbackBridgeWorker(input: {
     const timer = setTimeout(() => finish(true), ms);
     endIdleWait = wake;
   });
+  const inactiveMarkerPath = path.posix.join(directories.rootDir, SANDBOX_CALLBACK_BRIDGE_INACTIVE_MARKER);
+  // Serialize box commands, including a write still in flight when a new run
+  // starts. A newer transition cancels the old retry, not the host poll loop.
+  let markerChange: AbortController | undefined;
+  let markerOperations = Promise.resolve();
+  const setPollingPaused = (pause: boolean) => {
+    if (stopping) return;
+    markerChange?.abort();
+    markerChange = new AbortController();
+    const { signal } = markerChange;
+    queueReadAfterResume?.();
+    let queueRead = Promise.resolve();
+    if (!pause) {
+      if (pollingPaused) queuedWhilePaused = true;
+      if (queuedWhilePaused) queueRead = new Promise<void>((resolve) => { queueReadAfterResume = resolve; });
+      pollingPaused = false;
+      lastSuccessfulIterationAt = Date.now();
+      resumePoll?.();
+      endIdleWait?.();
+    }
+    markerOperations = markerOperations.then(async () => {
+      if (signal.aborted) return;
+      if (pause) {
+        // A failed write must not strand requests with no one to answer.
+        try {
+          const body = '{"inactive":true}\n';
+          if (input.client.writeResponseFile) await input.client.writeResponseFile(inactiveMarkerPath, body);
+          else await input.client.writeTextFile(inactiveMarkerPath, body);
+        } catch {
+          console.warn("[paperclip] Could not mark the file bridge idle; keeping the host poll active.");
+          return;
+        }
+        if (signal.aborted) return;
+        pollingPaused = true;
+        endIdleWait?.();
+        return;
+      }
+      // A leftover marker would let the gateway deny a live request before
+      // the next poll. Retry only this idempotent remove, never the request.
+      let backoff = DEFAULT_BRIDGE_POLL_INTERVAL_MS;
+      while (!signal.aborted) {
+        try {
+          await input.client.remove(inactiveMarkerPath);
+          return;
+        } catch {
+          if (backoff === DEFAULT_BRIDGE_POLL_INTERVAL_MS && !signal.aborted) {
+            console.warn("[paperclip] Retrying file bridge activation; host polling is active.");
+          }
+          await delay(backoff, undefined, { signal }).catch(() => undefined);
+          backoff = Math.min(backoff * 2, MAX_TRANSIENT_ITERATION_BACKOFF_MS);
+        }
+      }
+    });
+    return Promise.all([markerOperations, queueRead]).then(() => undefined);
+  };
   const authorizeRequest = input.authorizeRequest ??
     ((request: SandboxCallbackBridgeRequest) => authorizeSandboxCallbackBridgeRequestWithRoutes(request));
   const buildWorkerFailureMessage = (error: unknown) =>
@@ -1035,7 +1121,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
   };
   const inFlightRequestGuards = new Map<string, RequestFinalizeGuard>();
 
-  const processRequestFile = async (fileName: string) => {
+  const processRequestFile = async (fileName: string, askedWhilePaused = false) => {
     // Skip a request that already has an active attempt. The guard map holds only
     // in-flight attempts; the attempt's finally removes its guard when it ends. A
     // file that still has a guard is in flight, or it waits for its aborted-handler
@@ -1188,6 +1274,15 @@ export async function startSandboxCallbackBridgeWorker(input: {
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ error: "Bridge host body capacity is busy. Retry later." }),
           completedAt: new Date().toISOString() });
+        return;
+      }
+      if (askedWhilePaused) { // Fork: the gateway's own answer to a request that waited out the grace.
+        await finalize({
+          id: request.id,
+          ...(request.method === "POST" && request.path === IDLE_GITHUB_CREDENTIALS_PATH ? IDLE_GITHUB_DENIAL : IDLE_GITHUB_UNKNOWN),
+          headers: { "content-type": "application/json" },
+          completedAt: new Date().toISOString(),
+        });
         return;
       }
       const denialReason = await authorizeRequest(request);
@@ -1569,7 +1664,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
     // per-iteration timeout does not catch. `unref` keeps it from holding the
     // process open. The loop `finally` clears it on every exit.
     const watchdogTimer = setInterval(() => {
-      if (settled || stopping) return;
+      if (settled || stopping || pollingPaused) return;
       const idleMs = Date.now() - lastSuccessfulIterationAt;
       if (idleMs < watchdogTimeoutMs) return;
       // Fire once per hang period. Re-arm only after the loop advances
@@ -1599,7 +1694,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
       let consecutivePollFailures = 0;
       let idleWaitMs = pollIntervalMs;
       while (true) {
+        if (pollingPaused && !stopping) {
+          await new Promise<void>((resolve) => { resumePoll = resolve; });
+          resumePoll = undefined;
+          continue;
+        }
         let fileNames: string[];
+        const startedAfterResume = queuedWhilePaused; // Fork
         try {
           fileNames = await withTimeout(
             input.client.listJsonFiles(directories.requestsDir),
@@ -1627,6 +1728,11 @@ export async function startSandboxCallbackBridgeWorker(input: {
           await new Promise((resolve) => setTimeout(resolve, backoffMs));
           continue;
         }
+        const askedWhilePaused = queuedWhilePaused; // Fork: also for a poll that was under way when the run started.
+        if (startedAfterResume) {
+          queuedWhilePaused = false;
+          queueReadAfterResume?.();
+        }
         // A file whose attempt is still in flight (or waiting on its 504
         // backstop) is not actionable: `processRequestFile` would skip it via
         // the guard map. Treat an all-guarded listing like an empty one and
@@ -1642,6 +1748,7 @@ export async function startSandboxCallbackBridgeWorker(input: {
           if (stopping) {
             break;
           }
+          if (pollingPaused) continue;
           const expected = requestExpected();
           const elapsed = await idleWait(expected
             ? Math.min(idleWaitMs, DEFAULT_BRIDGE_POLL_INTERVAL_MS)
@@ -1671,10 +1778,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
             await withTimeout(
               input.runtimeSpan
                 ? input.runtimeSpan(CALLBACK_BRIDGE_RELAY_REQUEST_SPAN, () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, askedWhilePaused),
                   )
                 : runWithRuntimeParent(input.getRuntimeParentContext?.(), () =>
-                    processRequestFile(fileName),
+                    processRequestFile(fileName, askedWhilePaused),
                   ),
               iterationTimeoutMs,
               `Sandbox callback bridge process request ${fileName}`,
@@ -1735,12 +1842,16 @@ export async function startSandboxCallbackBridgeWorker(input: {
       // End the idle wait now. The loop still runs its last poll, so a request
       // queued before the stop is still drained inside `drainMs`.
       endIdleWait?.();
+      markerChange?.abort();
+      resumePoll?.();
+      queueReadAfterResume?.();
       if (!settled) {
         await Promise.race([
           settledPromise,
           new Promise<void>((resolve) => setTimeout(resolve, drainMs)),
         ]);
       }
+      await Promise.race([markerOperations, delay(INACTIVE_MARKER_STOP_WAIT_MS, undefined, { ref: false })]);
       await failPendingRequests("Bridge worker stopped before request could be handled.");
     },
     expectRequest: () => {
@@ -1751,6 +1862,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
         expectedRequests.delete(hold);
       };
     },
+    pausePolling: () => setPollingPaused(true),
+    resumePolling: () => setPollingPaused(false),
   };
 }
 
@@ -1799,6 +1912,7 @@ export async function startSandboxCallbackBridgeServer(input: {
   queueDir: string;
   bridgeToken: string;
   bridgeAsset?: SandboxCallbackBridgeAsset | null;
+  idleGitHubDenial?: boolean;
   host?: string;
   port?: number | null;
   pollIntervalMs?: number | null;
@@ -1841,6 +1955,7 @@ export async function startSandboxCallbackBridgeServer(input: {
       [
         `mkdir -p ${shellQuote(directories.requestsDir)} ${shellQuote(directories.responsesDir)} ${shellQuote(directories.logsDir)}`,
         `rm -f ${shellQuote(directories.readyFile)} ${shellQuote(directories.pidFile)}`,
+        ...(input.idleGitHubDenial ? [`rm -f ${shellQuote(path.posix.join(input.queueDir, SANDBOX_CALLBACK_BRIDGE_INACTIVE_MARKER))}`] : []),
         `nohup ${shellQuote(nodeCommand)} ${shellQuote(remoteEntrypoint)} ` +
           `>> ${shellQuote(directories.logFile)} 2>&1 < /dev/null &`,
         "pid=$!",
@@ -1852,6 +1967,7 @@ export async function startSandboxCallbackBridgeServer(input: {
     env: {
       [SANDBOX_EXEC_CHANNEL_ENV]: SANDBOX_EXEC_CHANNEL_BRIDGE,
       ...env,
+      PAPERCLIP_BRIDGE_IDLE_GITHUB: input.idleGitHubDenial ? "1" : "0",
     },
     timeoutMs,
   });
@@ -2418,6 +2534,8 @@ async function runFileGateway() {
   const responsesDir = path.posix.join(queueDir, "responses");
   const logsDir = path.posix.join(queueDir, "logs");
   const readyFile = path.posix.join(queueDir, "ready.json");
+  const inactiveMarker = process.env.PAPERCLIP_BRIDGE_IDLE_GITHUB === "1"
+    ? path.posix.join(queueDir, "${SANDBOX_CALLBACK_BRIDGE_INACTIVE_MARKER}") : null;
 
   async function queueDepth() {
     const entries = await fs.readdir(requestsDir, { withFileTypes: true }).catch(() => []);
@@ -2442,9 +2560,12 @@ async function runFileGateway() {
     }
   }
 
+  const inactiveResponseTimeoutMs = ${INACTIVE_BRIDGE_RESPONSE_TIMEOUT_MS};
+  const idleTimeout = new Error("Inactive GitHub bridge");
   async function waitForResponse(requestId, reserveResponse) {
     const responsePath = path.posix.join(responsesDir, \`\${requestId}.json\`);
     const deadline = Date.now() + responseTimeoutMs;
+    let inactiveSince;
     while (Date.now() < deadline) {
       const handle = await fs.open(responsePath, "r").catch(error => {
         if (error.code === "ENOENT") return null;
@@ -2468,6 +2589,14 @@ async function runFileGateway() {
           await handle.close();
           await fs.rm(responsePath, { force: true }).catch(() => undefined);
         }
+      }
+      // Only a continuously idle gateway can answer locally. If the host
+      // clears a stale marker during the grace, keep the original deadline.
+      if (inactiveMarker && await fs.access(inactiveMarker).then(() => true, () => false)) {
+        inactiveSince ??= Date.now();
+        if (Date.now() - inactiveSince >= inactiveResponseTimeoutMs) throw idleTimeout;
+      } else {
+        inactiveSince = undefined;
       }
       await sleep(pollIntervalMs);
     }
@@ -2526,6 +2655,7 @@ async function runFileGateway() {
         ...encodeSandboxBridgeBody(multipartAttachment ? requestBody : requestBody.toString("utf8"), maxBodyBytes),
         createdAt: new Date().toISOString(),
       };
+      const credentialsRoute = req.method === "POST" && url.pathname === "/runtime-tools/github/credentials";
       const requestPath = path.posix.join(requestsDir, \`\${requestId}.json\`);
       const tempPath = \`\${requestPath}.tmp\`;
       await fs.writeFile(tempPath, \`\${JSON.stringify(payload)}\\n\`, "utf8");
@@ -2546,6 +2676,11 @@ async function runFileGateway() {
         // this cleanup a stalled host wedges the gateway at the cap and every
         // later request gets an immediate 503 until run end.
         await fs.rm(requestPath, { force: true }).catch(() => undefined);
+        if (error === idleTimeout) {
+          if (credentialsRoute) writeJsonResponse(res, 403, { error: "No active GitHub run" });
+          else writeJsonResponse(res, 404, { error: "Unknown GitHub session operation" });
+          return;
+        }
         throw error;
       }
       const responseHeaders = response.headers || {};

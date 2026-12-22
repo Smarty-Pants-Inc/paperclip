@@ -376,6 +376,18 @@ export interface AdapterExecutionTargetPaperclipBridgeHandle {
    */
   expectRequest?(): () => void;
   /**
+   * File bridge only. Stop polling the sandbox request queue while no run is
+   * active. A poll already in flight finishes; no new poll starts until
+   * `resumePolling()`. The HTTP/2 path has no poll, so the method is absent.
+   */
+  pausePolling?(): void | Promise<void>;
+  /**
+   * File bridge only. Resume polling after `pausePolling()`, polling at once
+   * instead of waiting out the idle interval. Resolves once what was asked
+   * during the pause has been read and new requests reach the host.
+   */
+  resumePolling?(): void | Promise<void>;
+  /**
    * Present when the sandbox target opted into run-log streaming
    * (`streamRunLogs`). Create one handle per CLI attempt and pass it to
    * `runAdapterExecutionTargetProcess` via `options.runLogTail`.
@@ -5494,6 +5506,7 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       }),
     });
     server = await startSandboxCallbackBridgeServer({
+      idleGitHubDenial: input.adapterKey === "native-github",
       runner,
       remoteCwd: target.remoteCwd,
       assetRemoteDir,
@@ -5533,6 +5546,8 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
     },
     runLogTail,
     expectRequest: () => worker?.expectRequest?.() ?? (() => undefined),
+    pausePolling: () => worker?.pausePolling?.(),
+    resumePolling: () => worker?.resumePolling?.(),
     stop: async () => {
       await Promise.allSettled([
         server?.stop(),
