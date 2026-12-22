@@ -156,6 +156,8 @@ const TRACE_CORRELATION_RETRY_MS = 250;
 const TRACE_CORRELATION_MAX_AGE_MS = 30_000;
 const RUNNER_CLIENT_VERSION = "0.3.0";
 const RUNNER_BOOTSTRAP_TICKET_TTL_MS = 60_000;
+// Fork: the ticket of a Runner launched now. Its controller may have to wait 120 s to reach it (runner-prp-outbound).
+const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
 // Bounds the one in-place restart after a runner settles an earlier attempt's suspend.
@@ -2165,6 +2167,12 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   opencodeProxySha256?: string;
   opencodeRuntimeDirectory?: string;
   piProxyPath?: string;
+  /**
+   * Fork (pi_rpc): whether the Runner this launch starts takes a new driver command on a cold run.attach
+   * (its build metadata's `piRunAttachCapabilities`). An older Runner refuses the whole attachment, so without
+   * this answer a kept session keeps its recorded command.
+   */
+  runnerTakesPiDriverCommand?: () => boolean;
   piRuntimeDirectory?: string;
   piResourcesDirectory?: string;
   environment?: NodeJS.ProcessEnv;
@@ -4655,6 +4663,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #lostWhileClosing: { handle: RunnerProcessHandle; at: number } | null = null;
   #closeReleasedRunner = false;
   #adoptedRunnerMonitor: NodeJS.Timeout | null = null;
+  /** Fork: a wait's liveness probe errored; only the monitor probes until one of its probes answers. */
+  #adoptedRunnerProbeFailing = false;
   #adoptedRunnerAuthenticated = false;
   /** The Runner reported a completed suspend or shutdown; it exits once that is acknowledged. */
   #runnerExitCommitted = false;
@@ -6601,7 +6611,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   async #refreshBootstrapTicket(core: DurablePrpControlPlane): Promise<string> {
     this.#assertStartupOpen();
-    const ticket = core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
+    const ticket = core.issueBootstrapTicket(RUNNER_LAUNCH_TICKET_TTL_MS);
     await core.flushCheckpoint();
     this.#assertStartupOpen();
     return ticket;
@@ -6622,7 +6632,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         transitionId: warmRecovery.transitionId,
         runnerState: warmRecovery.runnerState,
       },
-      RUNNER_BOOTSTRAP_TICKET_TTL_MS,
+      RUNNER_LAUNCH_TICKET_TTL_MS,
     );
     await core.flushCheckpoint();
     this.#assertStartupOpen();
@@ -7664,7 +7674,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await release?.();
     }
     this.#assertStartupOpen();
-    const bootstrapTicket = core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
+    const bootstrapTicket = core.issueBootstrapTicket(RUNNER_LAUNCH_TICKET_TTL_MS);
     await core.flushCheckpoint();
     this.#assertStartupOpen();
     this.#startupSteps?.begin("runner.process.launch");
@@ -8361,6 +8371,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const profile = record(runAttachTemplate.provider);
         if (profile.kind === "pi_rpc" && profile.provider === "pi_rpc") profile.model = this.options.piRpcModel;
       }
+      // Fork (pi_rpc): the conversation may have moved to a successor pack since its first attachment, whose command this
+      // template still names. The relaunched Runner starts the provider from this attachment, so it carries this launch's
+      // own driver. A source attachment reaches a live Runner, whose provider keeps the driver it runs.
+      if (!environmentPrepared && preparesProviderLaunch && provider === "pi_rpc" && rotatedAuthority && !sourceAttachmentTarget
+        && this.options.piProxyPath && this.options.runnerTakesPiDriverCommand?.() === true) {
+        const profile = record(runAttachTemplate.provider);
+        if (profile.kind === "pi_rpc" && profile.provider === "pi_rpc") profile.command = this.options.piProxyPath;
+      }
       this.#runAttachTemplate = structuredClone(runAttachTemplate);
       if (sourceAttachmentTarget) {
         await this.options.onStagedRunAttachment?.(core, { sourceIdentity: desiredIdentity,
@@ -8597,9 +8615,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               transitionId: warmRecovery.transitionId,
               runnerState: warmRecovery.runnerState,
             },
-            RUNNER_BOOTSTRAP_TICKET_TTL_MS,
+            RUNNER_LAUNCH_TICKET_TTL_MS,
           )
-        : core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
+        : core.issueBootstrapTicket(RUNNER_LAUNCH_TICKET_TTL_MS);
     if (!checkpointFlushedByClaim) {
       await core.flushCheckpoint();
     }
@@ -9335,7 +9353,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           if (providerTurnStarted()) break;
           throwIfRunnerFailedStart();
           extendOnProgress();
-          if (await this.#runnerHasExited())
+          if (await this.#runnerProvenExited())
             throw new Error("runnerd exited before provider turn startup");
           if (this.#waitNow() >= deadline - adoptionReserveMs && adoptionCheckedFor !== deadline) {
             adoptionCheckedFor = deadline;
@@ -9539,7 +9557,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#providerIdentityEventType === expectedEventType)
       )
         return;
-      if (await this.#runnerHasExited())
+      if (await this.#runnerProvenExited())
         throw new Error("runnerd exited before provider startup");
       if (this.#waitNow() >= deadline) break;
       await new Promise((resolveWait) => setTimeout(resolveWait, 10));
@@ -9588,7 +9606,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       command: () => commandId === undefined
         ? this.#core?.store.state.commands.find((candidate) => candidate.type === type)
         : this.#core?.getCommand(commandId),
-      runnerHasExited: () => this.#runnerHasExited(),
+      runnerHasExited: () => this.#runnerProvenExited(),
       failureCode: () => this.#startupComplete ? "provider_transport_failed" : this.#startupFailureCode,
       answeredProgressAt: () => {
         const core = this.#core;
@@ -10644,13 +10662,32 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return !(await adoptedRunner.isAlive());
   }
 
+  /**
+   * Fork: a probe error on an adopted Runner proves neither exit nor life. While its monitor runs, that monitor alone
+   * ends the transport, at the reconnect grace or on a proven exit. A wait goes on until then instead of telling its
+   * caller that a queued request failed when the reconnect may still deliver it. After an error the waits stop probing
+   * too, until the monitor's own probe answers: each probe is a call to the sandbox, and a wait polls every 10 ms.
+   */
+  async #runnerProvenExited(): Promise<boolean> {
+    const monitored = !this.#handle && Boolean(this.options.adoptExistingRunner) && this.#adoptedRunnerMonitor !== null;
+    if (monitored && this.#adoptedRunnerProbeFailing) return this.#evidence.runnerExited;
+    try {
+      return await this.#runnerHasExited();
+    } catch (error) {
+      if (!monitored) throw error;
+      this.#adoptedRunnerProbeFailing = true;
+      return false;
+    }
+  }
+
   #watchAdoptedRunner(
     adoptedRunner: NonNullable<
       CapabilityRunnerdCodexTransportOptions["adoptExistingRunner"]
     >,
   ): void {
     let checking = false;
-    let unverifiedSince: number | null = null;
+    // Fork: an adopted Runner stays unverified until a probe succeeds, so a probe error continues this window.
+    let unverifiedSince: number | null = Date.now();
     this.#adoptedRunnerMonitor = setInterval(() => {
       if (checking || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
       // A connected Runner reports its own end: probe only while it cannot,
@@ -10660,6 +10697,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       void Promise.resolve(adoptedRunner.isAlive())
         .then((alive) => {
           unverifiedSince = null;
+          this.#adoptedRunnerProbeFailing = false;
           if (alive || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
           this.#evidence.runnerExited = true;
           this.#publish();
@@ -10673,8 +10711,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         .catch(() => {
           const now = Date.now();
           unverifiedSince ??= now;
-          if ((this.#core?.activeRunnerConnectionCount() ?? 0) > 0
-            && now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
+          // Fork: probe errors use the reconnect grace even with no live connection.
+          if (now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
           if (!this.#closed && !(this.#releaseEpisode && !this.#releaseEpisode.claimed)) {
             this.#failTransport(
               new Error(
@@ -10918,7 +10956,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const priorConnectionCount = this.#core.store.state.connectionCount;
         let recoveredHandle: RunnerProcessHandle;
         try {
-          const ticket = this.#core.issueBootstrapTicket(RUNNER_BOOTSTRAP_TICKET_TTL_MS);
+          const ticket = this.#core.issueBootstrapTicket(RUNNER_LAUNCH_TICKET_TTL_MS);
           await this.#core.flushCheckpoint();
           if (this.#closed || this.#failure !== null) return;
           recoveredHandle = restart(ticket, this.#core.store.state.identity, this.#restartConnection);

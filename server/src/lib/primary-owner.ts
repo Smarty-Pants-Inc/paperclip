@@ -1,5 +1,6 @@
 import { and, eq, inArray, ne } from "drizzle-orm";
 import { companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { currentNameAuthority } from "./request-attribution.js";
 
 /**
  * Does a person (other than `exceptUserId`) who is an ACTIVE member of the company hold this agent as their primary? A preference outlives its
@@ -27,12 +28,13 @@ export function agentNameIsLive(agent: { status: string; lifecycleHolds: readonl
 }
 
 /**
- * Is this agent's name fixed: is it live and held as their primary by an active member of the company? The rename check
- * (agent-lifecycle configuration adapter) refuses a rename of such an agent to everyone but an instance admin; the agent
- * detail response carries this answer as `nameFixed`, so the UI need not rebuild it from the SMARTIES list, which leaves
- * out a person who took their primary agent off it.
+ * Would the rename check refuse this caller's rename: is the agent live and held as their primary by an active member
+ * of the company? The check (agent-lifecycle configuration adapter) refuses such a rename, also for a signed-in
+ * instance admin. The implicit local board's own choice does not count against itself, as in that check. The agent
+ * detail response carries this answer as `nameFixed`, so the UI need not rebuild it from the SMARTIES list, which
+ * leaves out a person who took their primary agent off it.
  */
 export async function agentNameFixed(db: Db, agent: { id: string; companyId: string; status: string; lifecycleHolds: readonly string[] }): Promise<boolean> {
   if (!agentNameIsLive(agent)) return false;
-  return agentHasActivePrimaryOwner(db, agent.companyId, agent.id);
+  return agentHasActivePrimaryOwner(db, agent.companyId, agent.id, currentNameAuthority().ownerUserId ?? undefined);
 }

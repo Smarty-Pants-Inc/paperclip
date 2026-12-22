@@ -427,6 +427,13 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                         `[paperclip-runner] transport mode=${ingressTransport.mode} state=${state}${failureCode ? ` failure=${failureCode}` : ""}\n`,
                       );
                     },
+                    // Fork: name a shut-out in the run log, so a slow start is not mistaken for a slow sandbox.
+                    onDialRefused: ({ httpStatus, refusals, redialInMs }) => {
+                      void effectiveOnLog?.(
+                        "stderr",
+                        `[paperclip-runner] transport mode=${ingressTransport.mode} dial_refused http_status=${httpStatus ?? "none"} refusals=${refusals} redial_in_ms=${redialInMs ?? "none"}\n`,
+                      );
+                    },
                   });
                 },
                 { parentName: "runner.session.startup" },
