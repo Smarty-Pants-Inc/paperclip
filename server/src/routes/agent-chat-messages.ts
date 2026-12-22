@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
+import { PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { sendAgentChatMessage } from "../services/agent-chat-messages.js";
 import {
@@ -7,7 +8,7 @@ import {
   listPrimaryAgentLinksForAgent,
   sendPrimaryAgentLinkMessage,
 } from "../services/primary-agent-link-messages.js";
-import { assertCompanyAccess } from "./authz.js";
+import { assertCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
 
 export function agentChatMessageRoutes(db: Db) {
   const router = Router();
@@ -47,7 +48,9 @@ export function agentPrimaryAgentLinkMessageRoutes(db: Db) {
     if (!(error instanceof PrimaryAgentLinkMessageRefusal)) throw error;
     res.status(error.status).json({ error: error.message, code: error.code });
   };
+  // Both answers tell of the person's private thread: an agent's client keeps no file of them.
   router.get("/agents/me/primary-agent-links", async (req, res) => {
+    markPrivateThreadAnswer(req, res, { originKind: PRIMARY_AGENT_LINK_ORIGIN_KIND });
     try {
       res.json({ links: await listPrimaryAgentLinksForAgent(db, actorOf(req)) });
     } catch (error) {
@@ -55,6 +58,7 @@ export function agentPrimaryAgentLinkMessageRoutes(db: Db) {
     }
   });
   router.post("/agents/me/primary-agent-links/:linkId/messages", async (req, res) => {
+    markPrivateThreadAnswer(req, res, { originKind: PRIMARY_AGENT_LINK_ORIGIN_KIND });
     try {
       const { receipt, created } = await sendPrimaryAgentLinkMessage(db, actorOf(req), req.params.linkId as string, req.body);
       res.status(created ? 201 : 200).json(receipt);

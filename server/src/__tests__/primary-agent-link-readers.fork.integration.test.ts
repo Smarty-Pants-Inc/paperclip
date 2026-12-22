@@ -3,11 +3,13 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agentRuntimeState, agents, agentTaskSessions, authUsers, boardApiKeys, companies, companyLogos, companyMemberships, heartbeatRuns,
+  activityLog, agentRuntimeState, agents, agentTaskSessions, assets, authUsers, boardApiKeys, companies, companyLogos, companyMemberships, heartbeatRuns,
   instanceUserRoles, issueComments, issues, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { canActorReadIssuePrivacy } from "../services/authorization.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { initializeRunIdentity } from "../services/run-identity.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
@@ -264,5 +266,49 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     expect.soft({ status: older.status, thread: holds(older.text) }).toEqual({ status: 200, thread: false });
     const bens = await call(await signedIn(w.ben), `/api/companies/${companyId}/inbox/mine`);
     expect.soft({ status: bens.status, thread: holds(bens.text) }).toEqual({ status: 200, thread: false });
+  }, 60_000);
+
+  it("an API answer with the thread in it is never saved as a file: an explicit save is refused, and a long answer stays out of the store", async () => {
+    const { db, apiUrl, storage } = server, { companyId } = w;
+    // Ada's agent works on an ordinary task and reads her thread from there: a file would go by the readers of that ordinary run.
+    const work = await task({ title: "Ordinary work" }), runId = await run(work, "running", { runtimeMode: "native", nativeIssueId: work });
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, work));
+    await initializeRunIdentity(db, { companyId, runId, issueId: work, responsibleUserId: w.ada, cause: "instruction" });
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId: w.adasAgent, issueId: work, runId, apiUrl, storage, apiToolsEnabled: true });
+    const api = (tool: "call_api" | "save_api_response", operationId: string, pathParams?: Record<string, string>, more: Record<string, unknown> = {}) =>
+      authority.execute({ tool, callId: randomUUID(), arguments: { operationId, ...(pathParams ? { pathParams } : {}), ...more } }) as Promise<any>;
+    const files = async () => (await db.select({ id: assets.id }).from(assets).where(eq(assets.companyId, companyId))).length;
+    const comments = "GET /api/issues/{id}/comments";
+    // Without the thread nothing changes: an ordinary answer is saved, asked for or because it is long.
+    await db.insert(issueComments).values([w.thread, work].map((issueId) => ({ companyId, issueId, authorAgentId: w.adasAgent, authorType: "agent" as const, body: `${"notes é ".repeat(5_000)} the end` })));
+    expect.soft(await api("save_api_response", comments, { id: work })).toHaveProperty("artifact.artifactId");
+    expect.soft(await api("call_api", comments, { id: work })).toHaveProperty("artifact.artifactId");
+
+    const attachment = await attach(w.thread, `${w.secret} file`);
+    const before = await files();
+    for (const [operationId, pathParams, more] of [[comments, { id: w.thread }], ["GET /api/issues/{id}", { id: w.thread }], ["GET /api/heartbeat-runs/{runId}", { runId: w.threadRun }],
+      ["GET /api/assets/{assetId}/content", { assetId: attachment }], ["GET /api/agents/me/primary-agent-links", undefined],
+      ["GET /api/companies/{companyId}/search", { companyId }, { query: { q: w.secret } }]] as Array<[string, Record<string, string>?, Record<string, unknown>?]>) {
+      const saved = await api("save_api_response", operationId, pathParams, more);
+      expect.soft({ operationId, ok: saved.ok, status: saved.status, error: saved.error, artifact: "artifact" in saved, thread: holds(JSON.stringify(saved)) })
+        .toEqual({ operationId, ok: false, status: 200, error: "private_thread_response_not_savable", artifact: false, thread: false });
+    }
+    // The long answer: its beginning and the way to read the rest, page by page, and all of it is there.
+    const long = await api("call_api", comments, { id: w.thread });
+    expect.soft({ ok: long.ok, artifact: "artifact" in long, preview: typeof long.preview, guidance: String(long.guidance) }).toEqual({ ok: true, artifact: false, preview: "string", guidance: expect.stringContaining("responseText") });
+    let text = "", offsetBytes: number | null = 0;
+    while (offsetBytes !== null) {
+      const page: any = await api("call_api", comments, { id: w.thread }, { responseText: { offsetBytes } });
+      expect(page).toMatchObject({ ok: true });
+      expect(page).not.toHaveProperty("artifact");
+      text += page.data;
+      offsetBytes = page.responseText.nextOffsetBytes;
+    }
+    expect.soft({ words: text.includes(w.secret), end: text.includes("the end"), rows: Array.isArray(JSON.parse(text)) }).toEqual({ words: true, end: true, rows: true });
+    // A short answer about the thread reads as before.
+    expect.soft(await api("call_api", "GET /api/issues/{id}", { id: w.thread })).toMatchObject({ ok: true, data: { id: w.thread } });
+    expect.soft(await files()).toBe(before);
+    const ben = await call(await signedIn(w.ben), `/api/issues/${w.thread}/comments`);
+    expect.soft({ status: ben.status, thread: holds(ben.text) }).toEqual({ status: 404, thread: false });
   }, 60_000);
 });

@@ -232,6 +232,7 @@ import {
   isMarkdownArtifactWorkProduct,
   isMarkdownAttachmentContent,
   isUuidLike,
+  PRIMARY_AGENT_LINK_ORIGIN_KIND,
   type IssueCreationSource,
   type IssueParentAdjustment,
   normalizeIssueIdentifier as normalizeIssueReferenceIdentifier,
@@ -404,6 +405,7 @@ import {
   getActorInfo,
   hasCompanyAccess,
   issueNotFoundBody,
+  markPrivateThreadAnswer,
 } from "./authz.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
@@ -5956,7 +5958,10 @@ export function issueRoutes(
     options: { allowBreakGlass?: boolean; finalForAgents?: boolean } = {},
   ) {
     const decision = await decideIssueAccess(req, issue, "issue:read");
-    if (decision.allowed) return true;
+    if (decision.allowed) {
+      markPrivateThreadAnswer(req, res, issue);
+      return true;
+    }
     if (
       options.allowBreakGlass === true
       && req.query.breakGlass === "true"
@@ -9074,6 +9079,13 @@ export function issueRoutes(
       issueReadCondition: await issueReadSqlCondition(db, req.actor),
       projectReadCondition: await projectReadSqlCondition(db, req.actor),
     });
+    // Fork: a found link thread is quoted here, so an agent's client keeps no file of this answer.
+    const foundTasks = req.actor.type === "agent" ? result.results.filter((row) => row.type === "issue" && isUuidLike(row.id)).map((row) => row.id) : [];
+    if (foundTasks.length > 0) {
+      const [thread] = await db.select({ originKind: issueRows.originKind }).from(issueRows)
+        .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, foundTasks), eq(issueRows.originKind, PRIMARY_AGENT_LINK_ORIGIN_KIND))).limit(1);
+      markPrivateThreadAnswer(req, res, thread);
+    }
     res.json(result);
   });
 

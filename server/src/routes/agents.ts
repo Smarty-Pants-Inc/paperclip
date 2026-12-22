@@ -181,7 +181,7 @@ import { readArchivedRunLogExcerpts } from "../services/run-log-excerpts.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { withStoredContinuationProjection } from "../services/withheld-answers.js";
 import { runContentDeleted } from "../services/tool-access/connections/run-session-reset.js";
-import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { agentBudgetPage, assertAuthenticated, assertBoard, assertCompanyAccess, COMPANY_BUDGETS_PAGE, assertInstanceAdmin, buildActorSecretContext, getAccessibleResource, getActorInfo, hasCompanyAccess, markPrivateThreadAnswer } from "./authz.js";
 import { runAdapterLoginStartSpine } from "./adapter-login-route-spine.js";
 import { isLoginCommandSupportedAdapterType } from "../services/login-command.js";
 import {
@@ -953,6 +953,14 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return canActorReadHeartbeatRun(db, access, req.actor, run, options);
   }
 
+  /** Fork: a run on a link thread holds its words. Only an agent's client keeps files, so only its answer is marked. */
+  async function markPrivateThreadRun(req: Request, res: Response, run: RunReadBinding) {
+    if (req.actor.type !== "agent" || !run.issueId) return;
+    const [task] = await db.select({ originKind: issuesTable.originKind }).from(issuesTable)
+      .where(and(eq(issuesTable.id, run.issueId), eq(issuesTable.companyId, run.companyId)));
+    markPrivateThreadAnswer(req, res, task);
+  }
+
   async function assertRunReadAllowed(
     req: Request,
     res: Response,
@@ -960,7 +968,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     notFoundMessage = "Heartbeat run not found",
     options?: HeartbeatRunReadOptions,
   ) {
-    if (await actorCanReadRun(req, run, options)) return true;
+    if (await actorCanReadRun(req, run, options)) {
+      await markPrivateThreadRun(req, res, run);
+      return true;
+    }
     res.status(404).json({ error: notFoundMessage });
     return false;
   }
@@ -990,6 +1001,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       return false;
     }
     if (contentResult.status === "rejected") throw contentResult.reason;
+    await markPrivateThreadRun(req, res, run);
     return true;
   }
 
