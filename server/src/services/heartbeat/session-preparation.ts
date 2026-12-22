@@ -165,16 +165,18 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (taskSession && issueRef && (context.forceFreshSession !== true || retry.digest) &&
       (retry.digest || run.retryOfRunId || typeof context.recoveryActionId === "string" || typeof context.taskRetryRequestId === "string")) {
     const { restartInputChangesPerson } = await import("../fresh-continuation-fallback.js");
-    if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
-      issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context })) {
-      context.forceFreshSession = true;
-    } else if (retry.digest && retry.writerId === taskSession.lastRunId && context.forceFreshSession === true &&
+    let verifiedRetrySourceId: string | undefined;
+    if (retry.digest && retry.writerId === taskSession.lastRunId && context.forceFreshSession === true &&
         typeof context.previousRunId === "string" && !explicitResume && !acceptedPlanWakeRoutingDecision && input.config.responsibleUserId) {
       const { personRetryCheckpoint } = await import("../native-runtime/person-retry-checkpoint.fork.js");
       const current = await personRetryCheckpoint(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
         sourceId: context.previousRunId, actor: input.config.responsibleUserId, runId: run.id });
-      if (current?.digest === retry.digest) resetContext = { ...context, forceFreshSession: false };
+      if (current?.digest === retry.digest) verifiedRetrySourceId = context.previousRunId;
     }
+    if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
+      issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context, verifiedRetrySourceId })) {
+      context.forceFreshSession = true;
+    } else if (verifiedRetrySourceId) resetContext = { ...context, forceFreshSession: false };
   }
   const earlyResetTaskSession =
     context.workspaceSelectionChanged === true ||

@@ -286,20 +286,20 @@ export async function nativeSessionKeepForSourceRun(db: Pick<Db, "select">, inpu
 // the recovery's inherited identity. A resolved card has its own wake.
 export async function restartInputChangesPerson(db: Db, input: {
   companyId: string; issueId: string; agentId: string; runId: string; responsibleUserId: string | null;
-  context: Record<string, unknown>;
+  context: Record<string, unknown>; verifiedRetrySourceId?: string;
 }): Promise<boolean> {
-  const { companyId, issueId, agentId, runId, context } = input;
+  const { companyId, issueId, agentId, runId, context, verifiedRetrySourceId } = input;
   const comments = [...new Set([...queuedCommentIdsFromRunContext(context), context.wakeCommentId, context.commentId]
     .filter((id): id is string => typeof id === "string" && id.length > 0))];
   const card = context.interactionId;
   // The opening also reads task history. A later message or answer can be
   // visible there before its wake has joined (or even been delivered). Use
   // the interrupted run's exact database timestamp, not the prior writer's.
-  // Fork: follow only server-recorded automatic deliveries. The retry table
-  // link can survive a coalesced wake whose reason now describes a comment.
-  // A second restart must not move the person or the history boundary forward.
+  // Fork: a manual Retry starts at its independently verified failed run,
+  // never a source named only by the wake. Follow any earlier automatic
+  // deliveries too: a second restart cannot move the history boundary.
   const origin = sql`(with recursive chain(id, depth) as (
-    select ${runId}::uuid, 0
+    select ${verifiedRetrySourceId ?? runId}::uuid, ${verifiedRetrySourceId ? 1 : 0}::int
     union all
     select source.id, chain.depth + 1 from chain
     join ${heartbeatRuns} child on child.id = chain.id and child.company_id = ${companyId}
@@ -339,8 +339,9 @@ export async function restartInputChangesPerson(db: Db, input: {
         and ${issueThreadInteractions.resolvedByUserId} is distinct from ${heartbeatRuns}.responsible_user_id
     )`,
   }).from(heartbeatRuns).innerJoin(origin, sql`restart_origin.id = ${heartbeatRuns.id}`)
-    .where(eq(heartbeatRuns.companyId, companyId)).limit(1);
-  if (!decision) return false;
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}) = ${issueId}`)).limit(1);
+  if (!decision) return !!verifiedRetrySourceId;
   if (!decision.person || decision.person !== input.responsibleUserId || decision.otherInput || !comments.every(isUuidLike)) return true;
   if (card) {
     if (typeof card !== "string" || !isUuidLike(card)) return true;
