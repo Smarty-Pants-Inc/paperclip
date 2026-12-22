@@ -25,15 +25,6 @@ export const ACCEPTED_CONFIRMATION_WAKE_POLICIES = [
   "wake_assignee_on_accept",
 ] as const;
 
-export type AcceptedConfirmationKind = (typeof ACCEPTED_CONFIRMATION_KINDS)[number];
-
-export interface AcceptedConfirmationOrigin {
-  interactionId: string;
-  interactionKind: AcceptedConfirmationKind;
-  interactionStatus: "accepted";
-  resolvedByUserId: string;
-}
-
 function readObject(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
