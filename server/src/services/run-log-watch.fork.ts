@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { isUuidLike } from "@paperclipai/shared";
 import type { Db } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
@@ -23,14 +24,14 @@ const MAX_TRIES = 3;
 const HELLO_MS = 500;
 /** A page that said hello, and has not named its runs by then, is taken for an older client too. */
 const NAMING_MS = 5_000;
-/**
- * A client can connect this long before the writer of a run hears of it, with much to spare: HELLO_MS, SEND_GAP_MS and the notification
- * itself. An older client does not look for gaps, so no piece as young as this may be left out of the live stream.
- */
-const HANDOFF_MS = 3_000;
+/** With more changes than this waiting to be sent, one item says that anybody may be watching anything. */
+const MAX_PENDING = 2_000;
+const EVERYTHING = "everything";
 const EVERY_RUN = "*";
 /** Sent with every renewal by a process that serves pages, also when nobody watches anything: silence is a lost signal, not an empty house. */
 const PAGES_SERVED = "pages";
+/** A process that is no longer heard may still hold pages. For this long after its last lease every run counts as watched. */
+const LOST_MS = 60_000;
 
 /** PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS. Another value is refused when the server starts, so a typo never changes the interval silently. */
 export function runLogBackgroundFlushMs(env: Record<string, string | undefined> = process.env): number | undefined {
@@ -52,8 +53,10 @@ const writers = new Map<string, Set<() => void>>();
 let active = false;
 let everythingUntil = 0;
 let announce: ((keys: readonly string[]) => void) | undefined;
-/** Until when this process may believe that nobody watches a run it has not heard about. */
-let hearingUntil = 0;
+/** The processes that serve pages and are heard. Without any, this process may not believe that nobody watches a run. */
+const heard = new Map<string, NodeJS.Timeout>();
+/** Without peers, this process holds every page itself. */
+let alone = false;
 
 function covered(item: string, now: number) {
   return interests.has(item) || (leases.get(item) ?? 0) > now;
@@ -72,6 +75,17 @@ function becomingWatched(changed: readonly string[] | null, change: () => void) 
   });
   change();
   for (const writer of affected) for (const wake of writers.get(writer) ?? []) wake();
+}
+
+function everythingWatchedFor(ms: number) {
+  const until = Date.now() + ms;
+  becomingWatched(null, () => { everythingUntil = Math.max(everythingUntil, until); });
+}
+function hear(processId: string) {
+  clearTimeout(heard.get(processId));
+  const lost = setTimeout(() => { heard.delete(processId); everythingWatchedFor(LOST_MS); }, LEASE_MS);
+  lost.unref?.();
+  heard.set(processId, lost);
 }
 
 function addInterest(items: readonly string[]) {
@@ -149,8 +163,6 @@ export interface RunLogBackground {
   mayWait(): boolean;
   /** Called when somebody starts to watch. Returns the unsubscribe. */
   onWatched(wake: () => void): () => void;
-  /** Whether somebody could already have been there, unheard, when this piece of output came. Such a piece goes to the live stream. */
-  mayHaveBeenWatched(at: number): boolean;
 }
 
 /**
@@ -160,16 +172,12 @@ export interface RunLogBackground {
 export function runLogBackground(companyId: string, runId: string, watchedForMs = 0): RunLogBackground {
   const from = Date.now() + watchedForMs;
   const item = key(companyId, runId);
-  let watchedAt = Number.NEGATIVE_INFINITY;
   return {
-    // Young now, or young when somebody was first heard of after it: the write itself can take longer than the signal.
-    mayHaveBeenWatched: at => at >= Date.now() - HANDOFF_MS || (watchedAt >= at && at >= watchedAt - HANDOFF_MS),
     mayWait() {
       const now = Date.now();
-      return hearingUntil > now && now >= from && !watched(companyId, runId, now);
+      return (alone || heard.size > 0) && now >= from && !watched(companyId, runId, now);
     },
-    onWatched(listener) {
-      const wake = () => { watchedAt = Date.now(); listener(); };
+    onWatched(wake) {
       let wakes = writers.get(item);
       if (!wakes) writers.set(item, wakes = new Set());
       wakes.add(wake);
@@ -184,6 +192,48 @@ export function runLogBackground(companyId: string, runId: string, watchedForMs 
 /** How long a run counts as watched after its process took it over from another: one renewal, and time for it to arrive. */
 export const RUN_LOG_TAKEOVER_WATCH_MS = RENEW_MS + 5_000;
 
+/**
+ * A background write commits many pieces of output at once, often for many runs together. All of them go to the live stream, as always, but
+ * the queue between the server processes drops its backlog above 1 MiB. So pieces that waited go out in turn, this much at a time.
+ */
+const TURN_MS = 100;
+const TURN_BYTES = 64 * 1024;
+const turns: Array<{ runId: string; bytes: number; go: () => void }> = [];
+/** How many pieces of a run are in the line. A later piece of that run, waited or not, stands behind them. */
+const inLine = new Map<string, number>();
+let lineBytes = 0, allowance = TURN_BYTES;
+let nextTurns: NodeJS.Timeout | undefined;
+
+/** When this piece may go to the live stream: `undefined` is now. */
+export function livePieceTurn(runId: string, bytes: number, waited: boolean): Promise<void> | undefined {
+  if (!waited && !inLine.has(runId)) return undefined;
+  planTurns();
+  if (!turns.length && allowance > 0) { allowance -= bytes; return undefined; }
+  inLine.set(runId, (inLine.get(runId) ?? 0) + 1);
+  lineBytes += bytes;
+  return new Promise(go => { turns.push({ runId, bytes, go }); });
+}
+function planTurns() {
+  if (nextTurns) return;
+  nextTurns = setTimeout(takeTurns, TURN_MS);
+  nextTurns.unref?.();
+}
+function takeTurns() {
+  // A long line moves faster, so it stays bounded whatever the runs write.
+  allowance = Math.max(TURN_BYTES, lineBytes / 32);
+  nextTurns = undefined;
+  if (turns.length) planTurns();
+  while (turns.length && allowance > 0) {
+    const { runId, bytes, go } = turns.shift()!;
+    allowance -= bytes;
+    lineBytes -= bytes;
+    const left = inLine.get(runId)! - 1;
+    if (left) inLine.set(runId, left);
+    else inLine.delete(runId);
+    go();
+  }
+}
+
 /** What may be logged of a database error: its code, never its text, which can hold a statement and its values. */
 function errorCode(error: unknown): string {
   for (let cause = error, depth = 0; depth < 4 && cause !== null && typeof cause === "object"; depth++) {
@@ -194,9 +244,15 @@ function errorCode(error: unknown): string {
   return "unknown";
 }
 
-/** One statement at a time, at most one in SEND_GAP_MS, and at most MAX_TRIES in a row while the database refuses. */
-function createAnnouncer(db: Db) {
+/** One statement at a time, at most one in SEND_GAP_MS, and at most MAX_TRIES for the same items while the database refuses. */
+function createAnnouncer(db: Db, presence: readonly string[]) {
   const pending = new Set<string>();
+  const add = (items: readonly string[]) => {
+    for (const item of items) pending.add(item);
+    if (pending.size <= MAX_PENDING) return;
+    pending.clear();
+    for (const item of [...presence, EVERYTHING]) pending.add(item);
+  };
   let timer: NodeJS.Timeout | undefined;
   let sending = false, stopped = false, failures = 0, sentAt = 0;
   const plan = (delay: number) => {
@@ -216,7 +272,7 @@ function createAnnouncer(db: Db) {
     } catch (error) {
       if (failures === 0) logger.warn({ code: errorCode(error), runs: batch.length }, "could not announce the watched run logs");
       failures++;
-      if (failures < MAX_TRIES) for (const item of batch) pending.add(item);
+      if (failures < MAX_TRIES) add(batch);
     } finally {
       sending = false;
       if (pending.size) plan(failures ? RETRY_MS : SEND_GAP_MS);
@@ -224,7 +280,7 @@ function createAnnouncer(db: Db) {
   }
   return {
     announce(items: readonly string[]) {
-      for (const item of items) pending.add(item);
+      add(items);
       plan(failures ? RETRY_MS : Math.max(0, sentAt + SEND_GAP_MS - Date.now()));
     },
     stop() { stopped = true; clearTimeout(timer); pending.clear(); },
@@ -233,39 +289,40 @@ function createAnnouncer(db: Db) {
 
 /**
  * Connect the watchers of this process with the writers, when the setting is on. Without a database, one process holds both. A
- * writer that cannot hear of a watcher writes as if there were one: until this is called, after `stop`, and once no process that
- * serves pages has been heard for LEASE_MS.
+ * writer that cannot hear of a watcher writes as if there were one: until this is called, and after `stop`, which writes at once what
+ * is waiting. When a process that serves pages has not been heard for LEASE_MS, what is waiting is written too.
  */
 export function registerRunLogWatch(crossProcessDb: Db | null): { stop(): void } {
   if (runLogBackgroundFlushMs() === undefined) return { stop() {} };
   const stops: Array<() => void> = [];
   const servesPages = readServerProcessRole() !== "controller";
-  const everything = () => [...(servesPages ? [PAGES_SERVED] : []), ...interests.keys()];
+  const presence = servesPages ? [`${PAGES_SERVED}:${randomUUID()}`] : [];
   active = true;
   if (crossProcessDb) {
-    const announcer = createAnnouncer(crossProcessDb);
+    const announcer = createAnnouncer(crossProcessDb, presence);
     // A process that serves pages and owns runs hears its own renewal, through the same connection as those of its peers.
     stops.push(registerCrossProcessWorkTopic(crossProcessDb, RUN_LOG_WATCH_TOPIC, { roles: ["controller"], payload: "batch", selfDelivery: true }));
     stops.push(subscribeDatabaseWork(crossProcessDb, RUN_LOG_WATCH_TOPIC, (event, items) => {
       if (event !== "settled") return;
       const until = Date.now() + LEASE_MS;
       // Without items the list was too long, or notifications were missed: anybody may be watching anything.
-      if (!items?.size) { becomingWatched(null, () => { everythingUntil = until; }); return; }
-      if (items.has(PAGES_SERVED)) hearingUntil = until;
-      const valid = [...items].filter(item => {
+      if (!items?.size || items.has(EVERYTHING)) everythingWatchedFor(LEASE_MS);
+      const valid = [...items ?? []].filter(item => {
         const [companyId, runId, ...rest] = item.split(":");
-        return !rest.length && isUuidLike(companyId) && (runId === EVERY_RUN || isUuidLike(runId));
+        if (rest.length || !runId) return false;
+        if (companyId === PAGES_SERVED && isUuidLike(runId)) hear(runId);
+        return isUuidLike(companyId) && (runId === EVERY_RUN || isUuidLike(runId));
       });
       becomingWatched(valid, () => { for (const item of valid) leases.set(item, until); });
     }));
     announce = announcer.announce;
     stops.push(() => { announce = undefined; announcer.stop(); });
-    announce(everything());
-  } else hearingUntil = Number.POSITIVE_INFINITY;
+    announce([...presence, ...interests.keys()]);
+  } else alone = true;
   const renewal = setInterval(() => {
     const now = Date.now();
     for (const [item, until] of leases) if (until <= now) leases.delete(item);
-    announce?.(everything());
+    announce?.([...presence, ...interests.keys()]);
   }, RENEW_MS);
   renewal.unref?.();
   return {
@@ -273,7 +330,10 @@ export function registerRunLogWatch(crossProcessDb: Db | null): { stop(): void }
       active = false;
       clearInterval(renewal);
       for (const stop of stops.splice(0)) stop();
-      hearingUntil = 0;
+      for (const lost of heard.values()) clearTimeout(lost);
+      heard.clear();
+      alone = false;
+      for (const wakes of writers.values()) for (const wake of wakes) wake();
     },
   };
 }

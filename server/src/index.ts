@@ -2510,6 +2510,8 @@ async function startServerWithDatabaseTeardown(
   ) => {
     const shutdownStartedAt = Date.now();
     logger.info({ signal }, "shutdown signal received; starting ordered shutdown");
+    // Fork: run logs that wait for the store are written now, and none waits from here on.
+    stopRunLogWatch?.();
     eventLoopStallMonitor.stop();
     const nativeHandOffStartedAt = Date.now();
     const nativeHandOff = volumeFreeRunHandover && runStartHandover && handOffNativeRunsForShutdown

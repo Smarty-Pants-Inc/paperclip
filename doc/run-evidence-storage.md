@@ -136,23 +136,28 @@ keeps the one-second deadline. A record may wait only while all of these hold:
 - **Nobody watches the run.** A page names the runs it shows (`live.hello`, then `live.interests`). The process that holds its
   connection passes them to the controllers at once and every 10 seconds, over the `run-log-watch` notification topic. A controller
   forgets a run after 30 seconds without that. A client that has not said hello after 500 ms is an older one, which counts on every
-  piece: it watches every run of its company. A read of a running run's log and a plugin session also count. A chat run counts as watched
-  for its first minute, and a run taken over from another process for 15 seconds.
-- **The writer can hear.** If it has heard no process that serves pages for 30 seconds, no log waits.
+  piece: it watches every run of its company. A read of a running run's log and a plugin session also count. The run of a conversation
+  counts as watched for its first minute, and a run taken over from another process for 15 seconds.
+- **The writer can hear.** Every process that serves pages says so with each renewal. When one has not been heard for 30 seconds, it may
+  still hold pages it cannot speak for: what waits is written, and for one more minute every run counts as watched. After that the process
+  counts as gone. While no such process is heard, no log waits.
 
-Each process sends at most one of these statements in 100 ms, and normally one in 10 seconds. After three failed sends in a row it waits
-for the next renewal. Without the setting nothing is sent. Set the same value on every process: pages of an API process without it are
-not heard.
+Each process sends at most one of these statements in 100 ms, and normally one in 10 seconds. A statement that fails is tried three times,
+one second apart; the next renewal says everything again. When more than 2,000 changes wait to be sent, one item stands for all of them, and
+every run counts as watched. Without the setting nothing is sent. Set the same value on every process: a page of an API process without it
+gets its text up to the longer interval late.
 
-A waiting batch still goes out when somebody starts to watch, on Stop, on shutdown and at the end of the run. One background write
-sends a `heartbeat.run.log` notice for each record of its last 3 seconds, and of the older ones only for the last. So a client that
-connects while records wait gets each piece that came after it connected. A page that opens later sees the gap and reads the log.
+A waiting batch still goes out when somebody starts to watch, on Stop, at the end of the run and at the first step of a server's shutdown.
 
-A batch of 256 KiB waits no longer than a watched run's batch would, one second, and one of 1 MiB goes out at once, as always. So an
-unwatched run never writes more often than a watched one.
+Every record still goes to the live stream when it is written, watched or not, so a late or lost signal makes text late but never leaves it
+out. One background write commits many records at once, often for many runs together. They go out in order and in turn, about 64 KiB in
+100 ms, because the queue between the server processes drops its backlog above 1 MiB.
 
-**Event rows are the only durable copy of a waiting record.** Code that removes event rows must first check, when it removes them,
-that the run's log is sealed past those rows.
+A batch that has reached 256 KiB waits one second more, and one of 1 MiB goes out at once, or after the write before it. So an unwatched run
+does not write its log more often than a watched one. A batch just over 1 MiB takes two segments.
+
+**Event rows are the only durable copy of a waiting record.** Code that removes event rows must first check, when it removes them, that both
+the run's log and the conversation's own history are sealed past those rows.
 
 Defaults and fixed safeguards:
 
@@ -161,7 +166,7 @@ Defaults and fixed safeguards:
 | Dirty batch deadline | 1 second, configurable from 1 ms to 30 seconds |
 | Dirty batch deadline of an unwatched run (fork) | As above, or `PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS`, 1 to 30 seconds |
 | Segment target | 1 MiB |
-| A waiting batch keeps the longer deadline up to (fork) | 256 KiB |
+| A waiting batch keeps the longer deadline up to (fork) | 256 KiB, then 1 second more |
 | Pending bytes per writer | 8 MiB |
 | Pending run-log bytes per process | 64 MiB |
 | Additional waiting admission | 8 MiB / 32 calls per process |

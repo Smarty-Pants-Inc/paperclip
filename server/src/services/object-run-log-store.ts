@@ -10,8 +10,9 @@ import { MAX_RUN_LOG_RECORD_BYTES } from "./run-log-record-limits.js";
 import { notFound } from "../errors.js";
 
 const MAX_SEGMENT_BYTES = 1024 * 1024;
-// Fork: a waiting record keeps its strings and its promise chain too, about 3 to 5 times its bytes in the log. So a batch of this size
-// waits no longer than a watched run's batch would. It is not written before that either: a fast stream must not cost more writes.
+// Fork: a waiting record keeps its strings and its promise chain too, about 3 to 5 times its bytes in the log. So a batch that has reached
+// this size waits one short interval more, and no longer. It is not written at once: a burst goes on after the record that makes the batch
+// large, and the rest of it would be one write more.
 const MAX_WAITING_BYTES = 256 * 1024;
 const MAX_PENDING_BYTES = MAX_RUN_LOG_RECORD_BYTES;
 const MAX_READ_BYTES = 4 * MAX_SEGMENT_BYTES;
@@ -58,8 +59,8 @@ interface WriterState {
   timerDue: number;
   /** When the oldest pending record was admitted. */
   waitingSince?: number;
-  /** When the pending batch would be written if somebody watched the run. */
-  shortDue?: number;
+  /** When a batch that waits is written because it has become large (MAX_WAITING_BYTES). */
+  largeDue?: number;
   /** A pending record has no committed row of its own, so nothing could write it again. */
   unrecoverablePending: boolean;
   background?: RunLogBeginInput["background"];
@@ -111,15 +112,16 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       readPriority,
     });
   }
-  const mayWait = (state: WriterState) =>
-    backgroundFlushMs !== undefined && !state.unrecoverablePending && !state.signal?.aborted && state.background?.mayWait() === true;
+  const unwatched = (state: WriterState) => backgroundFlushMs !== undefined && !state.signal?.aborted && state.background?.mayWait() === true;
+  const mayWait = (state: WriterState) => !state.unrecoverablePending && unwatched(state);
   function schedule(state: WriterState) {
     if (state.closed || state.failure || state.flushing || !state.pending.length)
       return;
     const now = Date.now();
-    state.shortDue ??= now + flushMs;
-    const due = !mayWait(state) ? now + flushMs
-      : Math.max(now, state.shortDue, state.pendingBytes < MAX_WAITING_BYTES ? (state.waitingSince ?? now) + backgroundFlushMs! : 0);
+    if (state.pendingBytes >= MAX_WAITING_BYTES) state.largeDue ??= now + flushMs;
+    const due = unwatched(state) && state.pendingBytes - state.publishingSpanBytes >= segmentBytes ? now
+      : !mayWait(state) ? now + flushMs
+      : Math.max(now, Math.min(state.largeDue ?? Infinity, (state.waitingSince ?? now) + backgroundFlushMs!));
     if (state.timer) {
       if (state.timerDue <= due) return;
       clearTimeout(state.timer);
@@ -175,7 +177,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     if (!state.pending.length) return;
     const batch = state.pending.splice(0);
     state.waitingSince = undefined;
-    state.shortDue = undefined;
+    state.largeDue = undefined;
     state.unrecoverablePending = false;
     const bytes = Buffer.concat(batch.map((p) => p.bytes));
     const offset = state.writer.head.end;
@@ -318,7 +320,8 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           reject,
         }),
       ).finally(finishIdle);
-      if (state.pendingBytes - state.publishingSpanBytes >= segmentBytes) void flush(state).catch(() => undefined);
+      // The batches of an unwatched run are larger. While one is written it must not push the next ones out early: they are scheduled after it.
+      if (state.pendingBytes - state.publishingSpanBytes >= segmentBytes && !(state.flushing && unwatched(state))) void flush(state).catch(() => undefined);
       else schedule(state);
       return { committed, waits };
     } finally {

@@ -12,7 +12,7 @@ import { logger } from "../../middleware/logger.js";
 import { isRunLogStoreType, type RunLogFinalizeSummary, type RunLogHandle, type RunLogPublishedSpanBatch, type RunLogSpanEntry, type RunLogStore } from "../run-log-store.js";
 import { appendExcerpt, canonicalNativeRunLogRedactionForms, compactRunLogChunk, redactCanonicalNativeRunLogChunk, sanitizeStructuredRunEventContent } from "./run-log.js";
 import { publishRunSpanBatches, runSpanIndexForWriter } from "./run-span-index.js";
-import { runLogBackground, RUN_LOG_TAKEOVER_WATCH_MS } from "../run-log-watch.fork.js";
+import { livePieceTurn, runLogBackground, RUN_LOG_TAKEOVER_WATCH_MS } from "../run-log-watch.fork.js";
 import { createNativeRunLogExporter, nativeRunLogPrefixCursor } from "../native-runtime/native-run-log-export.js";
 import { NATIVE_RUN_SPAN_EVENT_TYPE, NATIVE_RUN_SPAN_SCHEMA } from "../native-runtime/native-run-trace.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
@@ -375,12 +375,6 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
     if (redactionResult.status === "rejected") throw redactionResult.reason;
     const currentUserRedactionOptions = redactionResult.value;
     const spanJournalEnabled = spanOptIn && writer.store === "s3_segments";
-    // Fork: nobody watched when these pieces came, and one background write commits many of them at once. Sent one by one they could
-    // fill the queue between the server processes, which then drops other events. So a write sends its youngest pieces, for a client
-    // that connected while they came, and of the older ones at most the last: the run still reads as active, and a page that has just
-    // opened sees the gap before it and reads the log.
-    let lastUnwatched: (() => void) | null = null;
-    const publishLastUnwatched = () => { const publish = lastUnwatched; lastUnwatched = null; publish?.(); };
     const appendIdentityRedactedLog = async (
       stream: "stdout" | "stderr",
       chunk: string,
@@ -457,7 +451,10 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
             ? sanitizedChunk.slice(sanitizedChunk.length - MAX_LIVE_LOG_CHUNK_BYTES)
             : sanitizedChunk;
 
-        const publish = () => publishLiveEvent({
+        // Fork: the pieces of one background write go out in turn, not all at once.
+        const turn = livePieceTurn(run.id, payloadChunk.length, waits);
+        if (turn) await turn;
+        publishLiveEvent({
           companyId: run.companyId,
           type: "heartbeat.run.log",
           payload: {
@@ -473,13 +470,6 @@ export function createHeartbeatRunOutput(db: Db, input: HeartbeatRunOutputInput)
             truncated: payloadChunk.length !== sanitizedChunk.length,
           },
         });
-        if (waits && !background.mayHaveBeenWatched(logActivityAt.getTime())) {
-          if (!lastUnwatched) setImmediate(publishLastUnwatched);
-          lastUnwatched = publish;
-        } else {
-          lastUnwatched = null;
-          publish();
-        }
       });
       if (waitForCommit) await recorded;
       else void recorded.catch(reportRecordingFailure);

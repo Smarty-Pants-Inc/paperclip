@@ -125,10 +125,10 @@ async function startRun(options: { chat?: boolean } = {}) {
       sourceSeq: sent, sourceKind: "runner", runId, normalizedSessionId: binding.sessionId, turnId: "turn-1", itemId: "item-1",
       priority: 2, emittedAt: new Date().toISOString(), ...shape } as PrpEvent;
   };
-  async function controller(settings: { backgroundMs?: number; deaf?: boolean } = {}) {
+  async function controller(settings: { backgroundMs?: number; deaf?: boolean; others?: Array<typeof binding> } = {}) {
     const child = startProcess("run-log-controller.fork.ts", {
       ...(settings.backgroundMs === undefined ? {} : { PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS: String(settings.backgroundMs) }),
-      RUN_LOG_CONTROLLER: JSON.stringify({ databaseUrl: database.connectionString, runId, binding, chat: options.chat, deaf: settings.deaf }),
+      RUN_LOG_CONTROLLER: JSON.stringify({ databaseUrl: database.connectionString, runId, binding, chat: options.chat, deaf: settings.deaf, others: settings.others }),
     });
     const answers = new Map<number, (answer: { at: number; result?: unknown; error?: string }) => void>();
     let commands = 0;
@@ -160,7 +160,7 @@ async function startRun(options: { chat?: boolean } = {}) {
       async kill() { child.kill("SIGKILL"); await exited; },
     };
   }
-  return { runId, issueId, event, controller };
+  return { runId, issueId, binding, event, controller };
 }
 
 /** What a person reads: the run's log, through the server's own route. */
@@ -200,12 +200,15 @@ async function openPage(runId: string, options: { older?: boolean } = {}) {
     check();
   });
   const openedAt = Date.now();
+  let revision = 0;
+  const show = (runIds: string[]) => socket.send(JSON.stringify({ type: "live.interests", version: 1, revision: ++revision, runIds }));
   if (!options.older) {
     socket.send(JSON.stringify({ type: "live.hello", version: 1, capabilities: ["run-interests"] }));
-    socket.send(JSON.stringify({ type: "live.interests", version: 1, revision: 1, runIds: [runId] }));
+    show([runId]);
     await until(() => seen.find(message => message.type === "live.subscribed"));
   }
-  return { openedAt, until, logPieces: () => seen.filter(message => message.type === "heartbeat.run.log" && message.payload?.runId === runId) };
+  return { openedAt, until, show, 
+    logPieces: (of = runId) => seen.filter(message => message.type === "heartbeat.run.log" && message.payload?.runId === of) };
 }
 
 /** A run's own pace: a piece of output every 100 ms. */
@@ -243,6 +246,28 @@ async function burst(backgroundMs?: number) {
 }
 let unsetBurst: number;
 
+/** Two bursts, the second while the store is still busy with a write of the first: how many writes of the log. */
+async function overlap(backgroundMs?: number) {
+  const run = await startRun();
+  objects.slowDown(run.runId, 125);
+  const controller = await run.controller({ backgroundMs });
+  const output = (count: number, bytes: number) => Promise.all(Array.from({ length: count }, () =>
+    controller.emit({ eventType: "item.delta", payload: { kind: "agentMessage", text: "z".repeat(bytes) } })));
+  const began = Date.now();
+  const at = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, began + ms - Date.now()));
+  await output(8, 28_000);
+  await at(1_800);
+  await output(2, 25_000);
+  await output(27, 29_000);
+  await at(2_500);
+  await output(2, 25_000);
+  await at(4_000);
+  await controller.finish();
+  expect((await readLog(run.runId)).events.map(event => event.sourceSeq)).toEqual(Array.from({ length: 39 }, (_, index) => index + 1));
+  return objects.publications(run.runId).filter(publication => !publication.closed).length;
+}
+let unsetOverlap: number;
+
 describe("without the setting", () => {
   withApiServer();
 
@@ -260,9 +285,38 @@ describe("without the setting", () => {
     await controller.finish();
     unset = await measure();
     unsetBurst = await burst();
+    unsetOverlap = await overlap();
     expect(Math.min(...unset.gaps)).toBeLessThan(2 * SHORT_MS);
     expect(topics).toContain("live-events");
     expect(topics.filter(topic => topic === "run-log-watch")).toEqual([]);
+  }, 120_000);
+});
+
+// The controller has the setting and waits: it serves pages as well, so it hears itself. The API server has not and says nothing, which is
+// as good as a signal that is late or lost, for any length of time.
+describe("without the setting on the process that holds the page", () => {
+  withApiServer();
+
+  it("sends every piece live, in order, also to an older client that the controller never hears of", async () => {
+    const run = await startRun();
+    const older = await openPage(run.runId, { older: true });
+    const controller = await run.controller({ backgroundMs: 6_000 });
+    await stream(controller, 80);
+    await controller.finish();
+    await older.until(() => older.logPieces().find(piece => piece.payload!.seq === 80));
+    expect(older.logPieces().map(piece => piece.payload!.seq)).toEqual(Array.from({ length: 80 }, (_, index) => index + 1));
+  }, 120_000);
+
+  it("sends the pieces of many runs live, though one write commits more of them than the queue between the processes holds", async () => {
+    const runs = await Promise.all(Array.from({ length: 6 }, () => startRun()));
+    const page = await openPage(runs[0]!.runId, { older: true });
+    const controller = await runs[0]!.controller({ backgroundMs: 3_000, others: runs.slice(1).map(run => run.binding) });
+    // 6 runs with 30 pieces of 8 KB each: 1.4 MB, committed by six writes at nearly the same time. The queue holds 1 MiB.
+    for (let piece = 0; piece < 30; piece++) {
+      await Promise.all(runs.map(run => controller.tell({ do: "event", event: run.event(text("y".repeat(7_600))) })));
+    }
+    for (const run of runs) await page.until(() => page.logPieces(run.runId).length === 30 ? true : undefined);
+    for (const run of runs) expect(page.logPieces(run.runId).map(piece => piece.payload!.seq)).toEqual(Array.from({ length: 30 }, (_, index) => index + 1));
   }, 120_000);
 });
 
@@ -292,6 +346,35 @@ describe("the log of a run that nobody watches", () => {
     await controller.finish();
   }, 120_000);
 
+  it("does not go on waiting once a process that serves pages falls silent", async () => {
+    const run = await startRun();
+    const controller = await run.controller({ backgroundMs: LONG_MS });
+    // One more server process, which the controller hears beside the ones that go on.
+    const peer = startProcess("run-log-peer.fork.ts", { RUN_LOG_API_DATABASE_URL: database.connectionString, PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS: String(LONG_MS) });
+    const exited = once(peer, "exit");
+    onTestFinished(async () => { peer.kill("SIGKILL"); await exited; });
+    await answer(peer);
+    peer.kill("SIGKILL");
+    await exited;
+    const silentFrom = Date.now();
+    // Its lease ends 20 to 30 seconds from here. A piece that comes before that must not wait its own 30 seconds to the end.
+    await new Promise<void>(resolve => setTimeout(resolve, 15_000));
+    await controller.emit(text("first"));
+    const { at } = await objects.published(run.runId, publication => publication.end > 0);
+    expect(at - silentFrom).toBeLessThan(LONG_MS + LONG_MS / 3);
+    await controller.finish();
+  }, 120_000);
+
+  it("does not wait while more changes than one signal can name are on their way", async () => {
+    const run = await startRun();
+    const controller = await run.controller({ backgroundMs: LONG_MS });
+    const page = await openPage(randomUUID());
+    const { at } = await controller.emit(text("first"));
+    for (let round = 0; round < 5; round++) page.show(Array.from({ length: 1_000 }, () => randomUUID()));
+    expect((await objects.published(run.runId, publication => publication.end > 0)).at - at).toBeLessThan(LONG_MS / 3);
+    await controller.finish();
+  }, 120_000);
+
   it("does not wait in a process that cannot hear who watches", async () => {
     const run = await startRun();
     const controller = await run.controller({ backgroundMs: LONG_MS, deaf: true });
@@ -303,6 +386,7 @@ describe("the log of a run that nobody watches", () => {
   it("never costs a fast stream more writes", async () => {
     // One write of the log is four objects.
     expect(await burst(LONG_MS)).toBeLessThan(unsetBurst + 4);
+    expect(await overlap(LONG_MS)).toBeLessThanOrEqual(unsetOverlap);
   }, 120_000);
 
   it("does not hold more than a small batch of a busy run", async () => {
@@ -326,12 +410,12 @@ describe("the log of a run that nobody watches", () => {
     await controller.finish();
   }, 120_000);
 
-  it("is written at once when the run is stopped", async () => {
+  it.each([["the run is stopped", "stop"], ["the server is told to shut down", "server-shutdown"]] as const)("is written at once when %s", async (_name, way) => {
     const run = await startRun();
     const controller = await run.controller({ backgroundMs: LONG_MS });
     await controller.emit(text("first"));
     expect(objects.publications(run.runId)).toEqual([]);
-    const { at } = await controller.tell({ do: "stop" });
+    const { at } = await controller.tell({ do: way });
     expect((await objects.published(run.runId, publication => publication.end > 0)).at - at).toBeLessThan(LONG_MS / 3);
     await controller.finish();
   }, 120_000);
@@ -339,33 +423,19 @@ describe("the log of a run that nobody watches", () => {
   it("is written at once when a page opens, and then as often as before", async () => {
     const run = await startRun();
     const controller = await run.controller({ backgroundMs: LONG_MS });
-    await stream(controller, 20);
+    await stream(controller, 45);
     expect(objects.publications(run.runId)).toEqual([]);
     const page = await openPage(run.runId);
     const first = await objects.published(run.runId, publication => publication.end > 0);
     expect(first.at - page.openedAt).toBeLessThan(LONG_MS / 3);
-    await page.until(() => page.logPieces().find(piece => piece.payload!.seq === 20));
-    expect((await readLog(run.runId)).events).toHaveLength(20);
+    await page.until(() => page.logPieces().find(piece => piece.payload!.seq === 45));
+    expect((await readLog(run.runId)).events).toHaveLength(45);
     await stream(controller, 30);
-    await page.until(() => page.logPieces().find(piece => piece.payload!.seq === 50));
-    expect(page.logPieces().map(piece => piece.payload!.seq)).toEqual(Array.from({ length: 50 }, (_, index) => index + 1));
+    await page.until(() => page.logPieces().find(piece => piece.payload!.seq === 75));
+    expect(page.logPieces().map(piece => piece.payload!.seq)).toEqual(Array.from({ length: 75 }, (_, index) => index + 1));
     const open = objects.publications(run.runId);
     expect(open.length).toBeGreaterThan(2);
     expect(Math.max(...open.slice(1).map((publication, index) => publication.at - open[index]!.at))).toBeLessThan(LONG_MS / 3);
-    await controller.finish();
-  }, 120_000);
-
-  it("sends one notice for the pieces that came long before a page, which finds the gap and reads the log", async () => {
-    const run = await startRun();
-    const controller = await run.controller({ backgroundMs: LONG_MS });
-    await stream(controller, 45);
-    const { at: last } = await controller.emit(text("the last one"));
-    // The pieces of the last three seconds go out one by one, for a client that has just connected. Let them all grow older than that.
-    await new Promise<void>(resolve => setTimeout(resolve, 3_500 - (Date.now() - last)));
-    const page = await openPage(run.runId);
-    await page.until(() => page.logPieces()[0]);
-    expect(page.logPieces().map(piece => piece.payload!.seq)).toEqual([46]);
-    expect((await readLog(run.runId)).events).toHaveLength(46);
     await controller.finish();
   }, 120_000);
 

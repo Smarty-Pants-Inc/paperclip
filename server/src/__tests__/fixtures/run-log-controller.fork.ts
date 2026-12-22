@@ -17,42 +17,51 @@ export type ControllerCommand =
   | { do: "line"; text: string }
   | { do: "unknown-kind"; text: string; sourceCursor: number }
   | { do: "stop" }
+  | { do: "server-shutdown" }
   | { do: "finish" };
 
-const { databaseUrl, runId, chat, deaf, binding } = JSON.parse(process.env.RUN_LOG_CONTROLLER!) as {
-  databaseUrl: string; runId: string; chat?: boolean; deaf?: boolean;
-  binding: ConstructorParameters<typeof PaperclipControlPlanePort>[1];
+type Binding = ConstructorParameters<typeof PaperclipControlPlanePort>[1];
+const { databaseUrl, runId, chat, deaf, binding, others } = JSON.parse(process.env.RUN_LOG_CONTROLLER!) as {
+  databaseUrl: string; runId: string; chat?: boolean; deaf?: boolean; binding: Binding; others?: Binding[];
 };
 const db = createDb(databaseUrl);
 await startCrossProcessWork(db, databaseUrl, () => true);
 const live = registerCrossProcessLiveEvents(db);
 await live.ready;
 // A process that cannot hear who watches is the same process without this line.
-if (!deaf) registerRunLogWatch(db);
+const watch = deaf ? undefined : registerRunLogWatch(db);
 
-const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
 const store = getRunLogStore();
 const stop = new AbortController();
-const output = createHeartbeatRunOutput(db, {
-  run: run!, runId, issueId: null, runLogStore: store, chat,
-  identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value },
-  secretKeys: new Set(), appendRunEvent: async () => undefined as never,
-  getCurrentUserRedactionOptions: async () => ({ enabled: false }),
-  assertWriterAuthority: async () => undefined,
-  signal: stop.signal,
-});
-const recorder = await output.begin(run!);
-const port = new PaperclipControlPlanePort(db, binding, {
-  onCommittedEvent: (event, cursor) => recorder.onPersistedNativeLog!(cursor, formatNativeRunLogEvent(event)),
-});
+async function own(binding: Binding) {
+  const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, binding.runId));
+  const output = createHeartbeatRunOutput(db, {
+    run: run!, runId: binding.runId, issueId: null, runLogStore: store, chat,
+    identityRedactor: { chunk: (_stream, chunk) => chunk, redact: value => value },
+    secretKeys: new Set(), appendRunEvent: async () => undefined as never,
+    getCurrentUserRedactionOptions: async () => ({ enabled: false }),
+    assertWriterAuthority: async () => undefined,
+    signal: stop.signal,
+  });
+  const recorder = await output.begin(run!);
+  const port = new PaperclipControlPlanePort(db, binding, {
+    onCommittedEvent: (event, cursor) => recorder.onPersistedNativeLog!(cursor, formatNativeRunLogEvent(event)),
+  });
+  return { output, recorder, port };
+}
+const { output, recorder, port } = await own(binding);
+const ports = new Map([[runId, port]]);
+for (const other of others ?? []) ports.set(other.runId, (await own(other)).port);
 
 async function apply(command: ControllerCommand): Promise<unknown> {
   switch (command.do) {
-    case "event": return (await port.appendEvent(command.event)).cursor;
+    case "event": return (await ports.get(command.event.runId)!.appendEvent(command.event)).cursor;
     case "line": return recorder.onLog("stderr", command.text);
     case "unknown-kind":
       return void (await store.enqueue!(output.handle!, { stream: "stdout", chunk: command.text, ts: new Date().toISOString(),
         kind: "added_later", sourceCursor: command.sourceCursor })).committed.catch(() => undefined);
+    // What the server does first when it is told to stop.
+    case "server-shutdown": return watch!.stop();
     case "stop": return stop.abort(new Error("stopped by a person"));
     case "finish": {
       const summary = await store.finalize(output.handle!);

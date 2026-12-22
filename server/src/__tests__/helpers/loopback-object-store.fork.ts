@@ -29,6 +29,7 @@ export async function startLoopbackObjectStore(bucket: string) {
   const publications: TailPublication[] = [];
   const requests: Array<{ method: string; key: string }> = [];
   const errors: string[] = [];
+  const slow = new Map<string, number>();
   const waiters = new Set<() => void>();
   const server = createServer(async (req, res) => {
     const url = new URL(req.url!, "http://store.invalid");
@@ -53,6 +54,8 @@ export async function startLoopbackObjectStore(bucket: string) {
         const parts: Buffer[] = [];
         for await (const part of req) parts.push(Buffer.from(part));
         const body = Buffer.concat(parts);
+        const delay = [...slow].find(([runId]) => key.includes(`/${runId}/`))?.[1];
+        if (delay) await new Promise<void>(resolve => setTimeout(resolve, delay));
         const bytes = req.headers["content-encoding"] === "aws-chunked" ? decodeAwsChunked(body) : body;
         const current = objects.get(key);
         if ((req.headers["if-none-match"] === "*" && current) || (req.headers["if-match"] && current?.etag !== req.headers["if-match"]))
@@ -95,6 +98,8 @@ export async function startLoopbackObjectStore(bucket: string) {
   return {
     endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     errors,
+    /** Each object of the run's log takes this long to write. */
+    slowDown(runId: string, ms: number) { slow.set(runId, ms); },
     /** Each time more of the run's log became readable, and its close. */
     publications: ofRun,
     writes: (runId: string) => requests.filter(({ method, key }) => method === "PUT" && key.includes(`/${runId}/`)).length,
