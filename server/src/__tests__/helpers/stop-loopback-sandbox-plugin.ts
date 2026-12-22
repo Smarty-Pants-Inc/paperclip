@@ -27,6 +27,7 @@ export async function writeLoopbackSandboxPlugin(directory: string, boxes: strin
   await writeFile(join(directory, "worker.js"), `
 import { execFileSync, spawn } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { dirname } from "node:path";
 import { createServer } from "node:tls";
@@ -76,14 +77,16 @@ const sync = async ({ operations, lease }) => ({ operations: operations.map(({ o
   return { operationId, filesTransferred: files.length, bytesTransferred };
 }) });
 const report = (id, step) => appendFileSync(${JSON.stringify(join(boxes, "operations"))}, JSON.stringify({ id, step }) + "\\n");
-// The only persistent processes in a box are the Runner and the provider. Their
-// launcher recorded both PIDs. Never certify a stop while either is alive.
+const runOf = id => id.split(".")[1];
+// The only persistent processes in a box are the Runner and the provider. The
+// provider recorded both PIDs. Never certify a stop while either is alive, or
+// while a Runner that was started has not named them.
 function stopped(id, step, destroy = false) {
   report(id, step);
   if (!there(id)) throw new Error("No matching lease");
-  const receipt = ${JSON.stringify(join(boxes, "owned-"))} + id.split(".")[1];
-  if (!existsSync(receipt)) throw new Error("Unknown process ownership");
-  for (const pid of JSON.parse(readFileSync(receipt, "utf8"))) {
+  const receipt = ${JSON.stringify(join(boxes, "owned-"))} + runOf(id), named = existsSync(receipt);
+  if (!named && existsSync(${JSON.stringify(join(boxes, "started-"))} + runOf(id))) throw new Error("Unknown process ownership");
+  for (const pid of named ? JSON.parse(readFileSync(receipt, "utf8")) : []) {
     try { process.kill(pid, 0); throw new Error("Process still live"); }
     catch (error) { if (error.code !== "ESRCH") throw error; }
   }
@@ -91,6 +94,8 @@ function stopped(id, step, destroy = false) {
   report(id, destroy ? "destroyed" : "stopped");
   return { providerLeaseId: id, state: destroy ? "destroyed" : "stopped" };
 }
+// A test holds a step where it made a FIFO: the read ends when the test closes its end.
+const gate = name => existsSync(${JSON.stringify(join(boxes, ".."))} + "/" + name) ? readFile(${JSON.stringify(join(boxes, ".."))} + "/" + name) : undefined;
 const plugin = definePlugin({
   onEnvironmentSyncIn: sync,
   onEnvironmentSyncOut: sync,
@@ -100,8 +105,7 @@ const plugin = definePlugin({
   async onEnvironmentProbe() { return { ok: true, summary: "Ready" }; },
   async onEnvironmentAcquireLease({ environmentId, runId }) {
     const id = environmentId + "." + runId;
-    const acquisition = ${JSON.stringify(join(boxes, "../acquire"))};
-    if (existsSync(acquisition)) await import("node:fs/promises").then(fs => fs.readFile(acquisition));
+    await gate("acquire");
     remove(id);
     for (const part of ["work", "home"]) mkdirSync(box(id) + "/" + part, { recursive: true });
     writeFileSync(box(id) + "/lease", id);
@@ -124,18 +128,25 @@ const plugin = definePlugin({
     return { kind: "authenticated_websocket", websocketUrl: "wss://127.0.0.1:" + await endpoint() + path,
       secretHeaders: [{ name: "X-Loopback-Token", value: "fixture" }], generation: lease.providerLeaseId };
   },
-  onEnvironmentExecute: ({ lease, command, args, cwd, env, stdin, timeoutMs }) => new Promise((resolve, reject) => {
-    const child = spawn(command, args ?? [], { cwd: cwd || lease.metadata?.remoteCwd, stdio: ["pipe", "pipe", "pipe"],
-      env: { PATH: ${JSON.stringify(process.env.PATH)}, HOME: box(lease.providerLeaseId) + "/home", ...env } });
-    const output = { stdout: "", stderr: "" };
-    let timedOut = false;
-    const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs) : undefined;
-    for (const name of ["stdout", "stderr"]) child[name].setEncoding("utf8").on("data", text => { output[name] += text; });
-    child.once("error", error => { clearTimeout(timer); reject(error); });
-    child.once("close", (exitCode, signal) => { clearTimeout(timer); resolve({ exitCode: timedOut ? null : exitCode, signal, timedOut, ...output }); });
-    child.stdin.on("error", () => {});
-    child.stdin.end(stdin ?? "");
-  }),
+  async onEnvironmentExecute(input) {
+    const words = [input.command, ...(input.args ?? [])].join(" ");
+    // The Runner is the command that listens. The server looks for a provider pack after it claimed the run, before it opens.
+    if (words.includes("--listen-port")) writeFileSync(${JSON.stringify(join(boxes, "started-"))} + runOf(input.lease.providerLeaseId), "");
+    if (words.includes("/opt/paperclip-runner/provider-pack ")) await gate("look");
+    return execute(input);
+  },
+});
+const execute = ({ lease, command, args, cwd, env, stdin, timeoutMs }) => new Promise((resolve, reject) => {
+  const child = spawn(command, args ?? [], { cwd: cwd || lease.metadata?.remoteCwd, stdio: ["pipe", "pipe", "pipe"],
+    env: { PATH: ${JSON.stringify(process.env.PATH)}, HOME: box(lease.providerLeaseId) + "/home", ...env } });
+  const output = { stdout: "", stderr: "" };
+  let timedOut = false;
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs) : undefined;
+  for (const name of ["stdout", "stderr"]) child[name].setEncoding("utf8").on("data", text => { output[name] += text; });
+  child.once("error", error => { clearTimeout(timer); reject(error); });
+  child.once("close", (exitCode, signal) => { clearTimeout(timer); resolve({ exitCode: timedOut ? null : exitCode, signal, timedOut, ...output }); });
+  child.stdin.on("error", () => {});
+  child.stdin.end(stdin ?? "");
 });
 export default plugin;
 runWorker(plugin, import.meta.url);

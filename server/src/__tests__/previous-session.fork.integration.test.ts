@@ -108,6 +108,12 @@ async function turn(input) {
     said('assistant', first);
     said('assistant', second);
     replies.push('Span inspected.');
+  } else if (raw.includes('HOLD-TURN') && existsSync(root + '/turn')) {
+    // Work that no sealed copy has: this turn ends with its Runner.
+    const lost = 'lost-' + randomUUID();
+    record({ kind: 'lost', first: lost });
+    said('assistant', lost);
+    await gate('turn');
   } else if (offered || existsSync(saved('asked')) && !existsSync(saved('next'))) await readPages();
   if (raw.includes('TRY-SELECT') && offered) await read({ runId: randomUUID() });
   if (!replies.length) replies.push('Read done.');
@@ -248,21 +254,32 @@ describe("previous session on a fresh native turn", () => {
     upstream.on("error", () => res.destroy());
     req.pipe(upstream);
   });
-  type Server = { child: ChildProcess; exited: Promise<void>; output: string[]; ready: boolean };
+  type Server = { child: ChildProcess; name: string; exited: Promise<void>; output: string[]; ready: boolean };
   let server: Server | undefined;
 
   const running = new Set<Server>();
-  async function start() {
+  /** Runs a server as if on another host: in a PID namespace of its own, so no server can look the other's process up. */
+  function anotherHost() {
+    const ids = ["--reuid", String(process.getuid!()), "--regid", String(process.getgid!()), "--clear-groups"];
+    const found = [["bwrap", "--die-with-parent", "--unshare-pid", "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--"],
+      ["sudo", "-n", "-E", "unshare", "--pid", "--fork", "--kill-child", "--mount-proc", "setpriv", ...ids, "env", "PATH=" + process.env.PATH, "HOME=" + root],
+    ].find(([command, ...args]) => spawnSync(command!, [...args, "true"], { stdio: "ignore" }).status === 0);
+    if (!found) throw new Error("This case needs a PID namespace: bubblewrap, or sudo without a password");
+    return found;
+  }
+  async function start(host: string[] = []) {
     const port = await freePort();
     origin = "http://127.0.0.1:" + port;
     env.PORT = String(port);
     env.PAPERCLIP_PUBLIC_URL = origin;
-    const child = spawn(process.execPath, ["--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"), join(serverRoot, "src/index.ts")],
-      { cwd: serverRoot, stdio: ["ignore", "pipe", "pipe"], env });
+    const name = "previous-session-" + randomUUID(); // The namespace's launcher can outlive a kill, so the server has a name.
+    const [command, ...args] = [...host, process.execPath, "--title=" + name, "--import", join(serverRoot, "node_modules/tsx/dist/loader.mjs"),
+      join(serverRoot, "src/index.ts")];
+    const child = spawn(command!, args, { cwd: serverRoot, stdio: ["ignore", "pipe", "pipe"], env });
     const output: string[] = [];
     const exited = new Promise<void>(resolve => { child.once("exit", () => resolve()).once("error", () => resolve()); });
     // Owned from here on. A start that fails ends its server before the test goes on.
-    const started: Server = server = { child, exited, output, ready: false };
+    const started: Server = server = { child, name, exited, output, ready: false };
     running.add(started);
     let timer: NodeJS.Timeout | undefined;
     await new Promise<void>((resolve, reject) => {
@@ -279,7 +296,7 @@ describe("previous session on a fresh native turn", () => {
     }).finally(() => clearTimeout(timer));
   }
   async function kill(target = server) {
-    target?.child.kill("SIGKILL");
+    if (target) spawnSync("pkill", ["-KILL", "-f", target.name]);
     await target?.exited;
     if (target) running.delete(target);
     if (server === target) server = undefined;
@@ -353,19 +370,22 @@ describe("previous session on a fresh native turn", () => {
   // A case that stopped between the two servers leaves none, or one that is not ready.
   beforeEach(async () => { if (!server?.ready) { await kill(); await start(); } }, 240_000);
 
-  afterEach(async () => {
+  afterEach(async context => {
     fault = undefined;
     faultCount = 0;
     targetObject = undefined;
     // A case that stopped half way must not leave a gate to the next one.
-    for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire"]) {
+    for (const name of ["open", "ask-0", "got-0", "ask-2", "acquire", "look", "turn"]) {
       const path = join(root, name);
       if (!existsSync(path)) continue;
       const waiting = await open(path, constants.O_RDWR | constants.O_NONBLOCK);
       await rm(path);
       await waiting.close();
     }
-
+    // Every sandbox has the same port, so a Runner that a failed case left would fail the next one too.
+    if (context.task.result?.state !== "fail") return;
+    for (const child of running) await kill(child);
+    spawnSync("pkill", ["-KILL", "-f", join(root, "boxes")]);
   });
 
   afterAll(async () => {
@@ -408,7 +428,7 @@ describe("previous session on a fresh native turn", () => {
     const own = (await seen()).filter(record => record.run === id);
     const kind = (name: string) => own.filter(record => record.kind === name);
     return { opens: kind("open"), inputs: kind("input"), requests: kind("request"), finishes: kind("finish"), unexpected: kind("unexpected"),
-      processes: kind("process"), markers: kind("markers")[0], reads: kind("read").map(record => ({ callId: record.callId, args: record.args, result: value(record.result) })) };
+      processes: kind("process"), markers: kind("markers")[0], lost: kind("lost")[0]?.first, reads: kind("read").map(record => ({ callId: record.callId, args: record.args, result: value(record.result) })) };
   };
 
   /** The provider waits where this gate is, until the case opens it or the provider dies. */
@@ -469,6 +489,8 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
         if (!row || row.next || ["queued", "running", "scheduled_retry"].includes(row.run.status)) return false;
         const { id, status } = row.run;
         if (status === "succeeded" && row.holder === id) return false;
+        // A run whose copy the store refused is accepted, and the server lets it go without the last measure.
+        if (fault === "refuse" && status === "succeeded") return true;
         return (await events(id, "lifecycle")).some(event => event.message === "task.run.measured" && event.payload?.outcome === status);
       }, STEP_MS).catch(error => {
         console.info("state at deadline", { count, status: row?.run.status, phase: row?.run.nativePhase, code: row?.run.errorCode,
@@ -534,12 +556,12 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
   /** The tool results that the provider's saved conversation holds. */
   const conversation = async (threadId: string) => (await readFile(join(root, "transcripts", `${threadId}.jsonl`), "utf8")).split("\n")
     .filter(line => line.includes('"role":"toolResult"')).join("\n");
-  async function verifyPages(c: Company, firstId: string, runId: string) {
+  async function verifyPages(c: Company, firstId: string, runId: string, named = [firstId]) {
     const { inputs, opens, reads, requests, unexpected, finishes } = await records(runId);
     const { markers } = await records(firstId);
     expect(opens.map(row => [row.method, row.offered])).toEqual([["thread/start", true]]);
     expect(inputs).toHaveLength(1);
-    expect(inputs[0]!.raw!.includes("Read your previous session (runs: " + firstId + ") with " + tool)).toBe(true);
+    expect(inputs[0]!.raw!.includes("Read your previous session (runs: " + named.join(", ") + ") with " + tool)).toBe(true);
     expect(unexpected).toHaveLength(0);
     expect(finishes).toHaveLength(1);
     expect(requests.map(row => row.args)).toEqual([{ limit: 2 }, { offset: 2 }]);
@@ -581,6 +603,11 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     };
   }
 
+  /** The Runner and its provider are not there any more. */
+  const gone = (pids: number[]) => waitForCondition("Runner and provider exit", () => pids.every(pid => {
+    try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+  }), STEP_MS);
+
   type Company = Awaited<ReturnType<typeof company>>;
   const owner = async (c: Company) => (await db.select().from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, c.companyId), eq(nativeRunFinalizations.issueId, c.issueId)))
@@ -597,9 +624,20 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
       await acquire.remove();
     }
     await ask.reached;
-    const run = (await c.runs(c.issueId)).at(-1)!;
-    const before = await owner(c);
-    if (change) expect(run.resultJson?.configurationSupersession).toMatchObject({ attempt: 1 });
+    const rows = await c.runs(c.issueId), run = rows.at(-1)!, before = await owner(c);
+    if (change) {
+      // The run that was prepared with the old settings opened nothing and was offered nothing. The server prepares it
+      // again. In a sandbox it then finds the first box's workspace, gives this run up and starts one retry.
+      const parked = rows[1]!;
+      console.info("settings changed", { parked: parked.status, error: parked.error, again: parked.id === run.id, retry: run.retryOfRunId === parked.id });
+      expect(parked.resultJson?.configurationSupersession).toMatchObject({ attempt: 1 });
+      expect(rows).toHaveLength(parked.id === run.id ? 2 : 3);
+      if (parked.id !== run.id) {
+        expect(run.retryOfRunId).toBe(parked.id);
+        expect(parked.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+        expect((await records(parked.id)).processes).toHaveLength(0);
+      }
+    }
     expect(before.runId).toBe(run.id);
     expect(before.controllerPid).toBe(a.child.pid);
     await start();
@@ -625,9 +663,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
       console.info("at cut", { stop, run: run.id, a: a.child.pid, b: b.child.pid, runner, parent: prior.processes[0]!.runner, generation: before.controllerGeneration });
       if (loss !== "alive") {
         process.kill(runner, "SIGKILL");
-        await waitForCondition("Runner and provider exit", () => [runner, prior.processes[0]!.pid!].every(pid => {
-          try { process.kill(pid, 0); return false; } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
-        }), STEP_MS);
+        await gone([runner, prior.processes[0]!.pid!]);
         if (loss === "restart") await writeFile(join(root, "boxes", c.environment.id, "rebooted"), new Date().toISOString());
       }
     } finally {
@@ -680,7 +716,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
       }
       return;
     }
-    const finished = await c.ended(c.issueId, 2);
+    const finished = await c.ended(c.issueId, rows.length);
     const after = await records(run.id), now = await owner(c);
     console.info("takeover", { run: finished.id, generation: now.controllerGeneration, disposition: await c.disposition(run.id),
       opens: after.opens.map(entry => entry.method), results: after.reads.map(entry => entry.result.nextOffset ?? entry.result.code ?? "end"),
@@ -691,11 +727,10 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     expect(now.controllerGeneration).toBeGreaterThan(before.controllerGeneration);
     expect(now.controllerPid).toBe(b.child.pid);
     expect(now.controllerBootId).not.toBe(before.controllerBootId);
-    expect((await c.runs(c.issueId)).map(row => row.id)).toEqual([first.id, run.id]);
+    expect((await c.runs(c.issueId)).map(row => row.id)).toEqual(rows.map(row => row.id));
     const thread = await verifyPages(c, first.id, run.id);
-    if (stop !== "pending") return;
     await c.comment("READ-ANYWAY, then go on.");
-    const ordinary = await c.ended(c.issueId, 3);
+    const ordinary = await c.ended(c.issueId, rows.length + 1);
     expect(ordinary.nativeSessionId).toBe(finished.nativeSessionId);
     expect(ordinary.runnerProfileJson).not.toHaveProperty("previousSessionRead");
     const resumed = await records(ordinary.id);
@@ -710,6 +745,42 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
   it.each(["pending", "received", "between"] as const)(
     "remote Runner lost: %s", async stop => { await takeover(await company(), stop, "gone"); }, CASE_MS);
   it("sandbox restarted during a pending read", async () => { await takeover(await company(), "pending", "restart"); }, CASE_MS);
+
+  it("a later turn dies: the retry reads only the last sealed turn", async () => {
+    const c = await company(), a = server!;
+    await c.comment("CHOOSE-MARKERS for the first span.");
+    const first = await c.ended(c.issueId, 1);
+    expect(await c.backups(first.id)).toMatchObject([{ status: "current" }]);
+    const turn = await gate("turn");
+    await c.comment("HOLD-TURN at the second span.");
+    await turn.reached;
+    const lost = (await c.runs(c.issueId)).at(-1)!, during = await records(lost.id), [provider] = during.processes;
+    expect(during.opens.map(entry => [entry.method, entry.offered])).toEqual([["thread/resume", false]]);
+    expect(lost.nativeSessionId).toBe(first.nativeSessionId);
+    await start(); // This peer runs before the stop. Nothing tells it which run to take.
+    await kill(a);
+    process.kill(provider!.runner!, "SIGKILL");
+    await gone([provider!.runner!, provider!.pid!]);
+    await turn.remove();
+    const retry = await c.ended(c.issueId, 3), follow = await records(retry.id);
+    const [, failed] = await c.runs(c.issueId), [unknown, ...others] = await c.events(lost.id, "native.interrupted_turn_outcome_unknown");
+    expect((await c.runs(c.issueId)).map(run => run.id)).toEqual([first.id, lost.id, retry.id]);
+    expect(failed).toMatchObject({ status: "failed", error: "runner_remote_process_identity_unavailable" });
+    expect(unknown!.payload).toMatchObject({ replayed: false });
+    expect(others).toHaveLength(0);
+    const input = follow.inputs[0]!.raw!;
+    console.info("retry after a later turn", { lost: lost.id, retry: retry.id, reader: follow.opens[0]!.offered, namesFirst: input.includes(first.id),
+      namesLost: input.includes(lost.id), results: follow.reads.map(row => row.result.nextOffset ?? row.result.code ?? "end"), audits: (await c.audits(retry.id)).length,
+      sealed: (await c.backups(lost.id)).length });
+    // The lost turn is not sent again, and the conversation that it was in gets no more input.
+    expect((await records(lost.id)).inputs).toHaveLength(1);
+    expect(retry.nativeSessionId).not.toBe(lost.nativeSessionId);
+    expect(await verifyPages(c, first.id, retry.id, [lost.id, first.id])).not.toBe(during.opens[0]!.threadId);
+    // Nothing sealed the lost turn, so nothing of it comes back.
+    expect(await c.backups(lost.id)).toHaveLength(0);
+    expect(during.lost).toBeTruthy();
+    expect(input.includes(during.lost!) || JSON.stringify(follow.reads).includes(during.lost!)).toBe(false);
+  }, CASE_MS);
 
   it("checks the whole conversation after a second person joined it", async () => {
     const c = await company();
@@ -846,67 +917,58 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     expect(await c.audits(next.id)).toHaveLength(0);
   }, CASE_MS);
 
-  it("a provider stopped before it opened is not a previous conversation", async () => {
-    const c = await company(), opening = await gate("open");
+  it("a run stopped before its provider opened is not a previous conversation", async () => {
+    const c = await company(), making = await gate("acquire");
     await c.comment("Inspect the first span.");
-    await opening.reached;
-    const pending = (await c.runs(c.issueId))[0]!;
-    await api("POST", "/heartbeat-runs/" + pending.id + "/cancel", { cancellationRequestId: randomUUID() });
-    await opening.remove();
+    await making.reached;
+    const stopped = (await c.runs(c.issueId))[0]!;
+    await api("POST", "/heartbeat-runs/" + stopped.id + "/cancel", {});
+    await making.remove();
     await waitForCondition("the stop to settle", async () => (await c.runs(c.issueId))[0]?.status === "cancelled", STEP_MS);
-    expect(await c.events(pending.id, "session.started")).toHaveLength(0);
+    expect((await records(stopped.id)).opens).toHaveLength(0);
     await c.comment("Inspect the next span.");
     const next = await c.ended(c.issueId, 2), after = await records(next.id);
     expect(after.opens.map(row => row.offered)).toEqual([false]);
     expect(after.inputs).toHaveLength(1);
-    expect(after.inputs[0]!.raw!.includes(pending.id)).toBe(false);
-    expect(after.inputs[0]!.raw!.includes("previous session")).toBe(false);
+    const input = after.inputs[0]!.raw!;
+    expect(input.includes(stopped.id)).toBe(false);
+    expect(/previous session/i.test(input)).toBe(false);
+    expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
   }, CASE_MS);
 
   it("a configuration change before launch keeps the offer on takeover", async () => {
     await takeover(await company(), "pending", "alive", true);
   }, CASE_MS);
 
-  it("a controller frozen before the offer cannot open after losing its claim", async () => {
-    const c = await company(), first = await c.firstTurn(), a = server!;
-    // Nothing at the provider can pause the server between its claim and the offer:
-    // block the metadata lookup, then stop the owner before returning that lookup.
-    const lock = await holdBackups();
-    let frozen = false;
-    try {
-      await c.comment("Inspect the second span.");
-      await lock.waiting();
-      const run = (await c.runs(c.issueId)).at(-1)!;
-      expect(run.id).not.toBe(first.id);
-      expect(run.runnerProfileJson).not.toHaveProperty("previousSessionRead");
-      const claimed = await owner(c);
-      expect(claimed.runId).toBe(run.id);
-      expect(claimed.controllerPid).toBe(a.child.pid);
-      expect((await records(run.id)).opens).toHaveLength(0);
-      a.child.kill("SIGSTOP");
-      frozen = true;
-      await lock.release();
-      await start();
-      const peer = server!;
-      await waitForCondition("the running peer to claim the frozen owner's run", async () => {
-        const active = await owner(c);
-        return active.runId === run.id && active.controllerPid === peer.child.pid
-          && active.controllerGeneration > claimed.controllerGeneration;
-      }, STEP_MS);
-      a.child.kill("SIGCONT");
-      frozen = false;
-      const finished = await c.ended(c.issueId, 2);
-      expect(finished.id).toBe(run.id);
-      const seen = await records(run.id);
-      expect(seen.opens).toHaveLength(1);
-      expect((await owner(c)).controllerPid).toBe(peer.child.pid);
-      console.info("claim lost", { run: run.id, original: a.child.pid, peer: peer.child.pid, opens: seen.opens.length, offer: seen.opens[0]!.offered });
-    } finally {
-      await lock.release();
-      if (frozen) a.child.kill("SIGCONT");
-      if (server !== a) await kill(a);
-    }
-  }, CASE_MS);
+  it("a server frozen before the offer opens nothing after another one took the run", async () => {
+    const c = await company(), first = await c.firstTurn(), a = server!, look = await gate("look");
+    await c.comment("Inspect the second span.");
+    await look.reached; // The server has claimed the run and looks for the provider in its box.
+    const run = (await c.runs(c.issueId)).at(-1)!, claimed = await owner(c);
+    expect(run.id).not.toBe(first.id);
+    expect(claimed).toMatchObject({ runId: run.id, controllerPid: a.child.pid });
+    expect(run.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    a.child.kill("SIGSTOP");
+    await look.remove(); // The answer waits for the frozen server.
+    await start(anotherHost());
+    await waitForCondition("another server to claim the frozen owner's run", async () => {
+      const active = await owner(c);
+      return active.runId === run.id && active.controllerBootId !== claimed.controllerBootId && active.controllerGeneration > claimed.controllerGeneration;
+    }, 2 * STEP_MS);
+    const claimant = await owner(c);
+    a.child.kill("SIGCONT");
+    await a.exited; // It goes on, finds that its own lease is gone, and ends itself.
+    running.delete(a);
+    const finished = await c.ended(c.issueId, 2), seen = await records(run.id);
+    console.info("claim lost", { run: run.id, original: a.child.exitCode ?? a.child.signalCode, generation: (await owner(c)).controllerGeneration,
+      opens: seen.opens.length, reader: seen.opens[0]!.offered });
+    expect(finished.id).toBe(run.id);
+    expect((await owner(c)).controllerBootId).toBe(claimant.controllerBootId);
+    expect(seen.processes).toHaveLength(1);
+    expect(seen.opens).toHaveLength(1);
+    expect(seen.inputs).toHaveLength(1);
+    await kill(); // The next case gets a server of this host.
+  }, 2 * CASE_MS);
 
   it("reads two pages of its own sealed session", async () => {
     const c = await company(), first = await c.firstTurn();
