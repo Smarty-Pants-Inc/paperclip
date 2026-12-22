@@ -749,7 +749,8 @@ function assertNoStopBeforeProviderSession(runId: string) {
 async function leaveWarmSessionOfLostStart(runId: string): Promise<boolean> {
   const scope = [...executingRunnerdSessionScopes].find(([, owner]) => owner === runId)?.[0];
   const entry = scope === undefined ? undefined : warmNativeSessions.get(scope);
-  if (scope === undefined || !entry?.session.detachControllerForRestart) return false;
+  // Once this run has had the session itself, its own end closes it, with the check of who owns the run in that close.
+  if (scope === undefined || !entry?.session.detachControllerForRestart || entry.runId === runId) return false;
   if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
   try { await detachReleasedWarmNativeSession(entry); }
   catch (error) { logger.warn({ ...boundedErrorFields(error), runId, ownerRunId: entry.runId }, "could not leave the warm session of a start that lost its run"); }
