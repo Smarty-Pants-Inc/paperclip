@@ -239,7 +239,10 @@ describe.skipIf(!support.supported)("a card an agent addresses to a person", () 
     const { task } = await g.privateTask("task");
     const ask = await g.work(task.id);
     const before = await g.grants();
-    expect((await ask("tool", undefined)).card?.addresseeUserId ?? null).toBeNull();
+    const { card, refusal } = await ask("tool", undefined);
+    expect(refusal).toBeUndefined();
+    expect(await g.cards(task.id)).toEqual([{ id: card!.id }]);
+    expect(await g.db.select({ to: issueThreadInteractions.addresseeUserId }).from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card!.id))).toEqual([{ to: null }]);
     expect(await g.grants()).toEqual(before);
   });
 
