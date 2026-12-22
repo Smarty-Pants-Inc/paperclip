@@ -5,13 +5,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, budgetPolicies, budgetReservations, companies, companyMemberships, costEvents, createDb } from "@paperclipai/db";
+import { agents, budgetPolicies, budgetReservations, companies, companyMemberships, costEvents, createDb, toolConnections } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { errorHandler } from "../middleware/index.js";
+import { costRoutes } from "../routes/costs.js";
 import { promptInjectionPreventionRoutes } from "../routes/prompt-injection-prevention.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { aiConnectionService } from "../services/ai-connections.js";
@@ -32,15 +33,18 @@ let failure: number | "silent" | null = null;
 let retryAfter: string | null = null;
 /** Dollars that the gateway reports for each check. Most gateways report none. */
 let price: number | null = null;
+let omitUsage = false;
+let beforeReadReply: (() => Promise<void>) | null = null;
 let answerAfter: Promise<void> | null = null;
 const received: Array<{ url: string; key: string | undefined; body: Record<string, unknown> }> = [];
 
 const MODEL = "gateway-classifier";
+const OWNER = "connection-owner";
 const usage = { input: 120, output: 12 };
 const replies: Record<string, (text: string) => unknown> = {
   completions: (content) => ({ id: "gw-chat", object: "chat.completion", created: 1, model: MODEL,
     choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
-    usage: { prompt_tokens: usage.input, completion_tokens: usage.output, total_tokens: usage.input + usage.output, ...(price === null ? {} : { cost: price }) } }),
+    usage: omitUsage ? undefined : { prompt_tokens: usage.input, completion_tokens: usage.output, total_tokens: usage.input + usage.output, ...(price === null ? {} : { cost: price }) } }),
   responses: (text) => ({ id: "gw-responses", object: "response", created_at: 1, model: MODEL, status: "completed",
     output: [{ type: "message", id: "msg", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] }],
     usage: { input_tokens: usage.input, output_tokens: usage.output } }),
@@ -66,6 +70,7 @@ async function serveText(req: IncomingMessage, res: ServerResponse) {
   for await (const chunk of req) raw += chunk;
   const { id, method, params } = JSON.parse(raw || "{}");
   if (req.method !== "POST" || id === undefined) { res.writeHead(req.method === "POST" ? 202 : 405).end(); return; }
+  if (method === "tools/call" && beforeReadReply) await beforeReadReply();
   const result = method === "initialize"
     ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "texts", version: "1" } }
     : method === "tools/list" ? { tools: [{ name: "read_text", description: "Returns the text.", annotations: { readOnlyHint: true },
@@ -99,9 +104,9 @@ afterAll(async () => {
 async function company(protocol: "chat" | "responses" | "messages", address = baseUrl, model = MODEL) {
   const companyId = randomUUID();
   await db.insert(companies).values({ id: companyId, name: "Model gateway", issuePrefix: `MG${companyId.slice(0, 6).toUpperCase()}` });
-  await db.insert(companyMemberships).values({ companyId, principalId: "alice", principalType: "user", status: "active", membershipRole: "owner" });
+  await db.insert(companyMemberships).values({ companyId, principalId: OWNER, principalType: "user", status: "active", membershipRole: "owner" });
   const messages = protocol === "messages";
-  const binding = await aiConnectionService(db).save(companyId, "alice", {
+  const binding = await aiConnectionService(db).save(companyId, OWNER, {
     provider: messages ? "anthropic" : "openai", method: "api_key", name: "Own gateway", ownership: "shared",
     apiKey: "gateway-key", agentIds: [], allAgents: true,
     routing: { kind: "gateway", protocol, baseUrl: address, auth: messages ? "api_key" : "bearer", models: [{ id: model }] },
@@ -109,14 +114,19 @@ async function company(protocol: "chat" | "responses" | "messages", address = ba
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.actor = { type: "board", userId: "alice", source: "session", isInstanceAdmin: true, companyIds: [companyId],
+    req.actor = { type: "board", userId: OWNER, source: "session", isInstanceAdmin: true, companyIds: [companyId],
       memberships: [{ companyId, membershipRole: "owner", status: "active" }] } as typeof req.actor;
     next();
   });
-  app.use("/api", promptInjectionPreventionRoutes(db), toolAccessRoutes(db, { toolGateway: createToolGatewayService(db) }));
+  app.use("/api", promptInjectionPreventionRoutes(db), costRoutes(db), toolAccessRoutes(db, { toolGateway: createToolGatewayService(db) }));
   app.use(errorHandler);
   const url = `/api/companies/${companyId}/prompt-injection-prevention`;
   return { companyId, binding, app, url };
+}
+
+function openRouterConnection(companyId: string) {
+  return aiConnectionService(db).save(companyId, OWNER, { provider: "openrouter", method: "api_key", name: "OpenRouter",
+    ownership: "shared", apiKey: "openrouter-key", agentIds: [], allAgents: true }, "openrouter-key");
 }
 
 /** Turns the checks on, and returns a call that reads one text through the tool gateway. */
@@ -136,7 +146,8 @@ async function reader() {
   await ok(request(app).put(url).send({ ...binding, enabled: true, model: MODEL }));
   received.length = 0;
   return {
-    companyId,
+    companyId, agentId,
+    overview: () => ok(request(app).get(`/api/companies/${companyId}/budgets/overview`)),
     test: () => ok(request(app).post(`${url}/test`).send({})),
     read: async (text: string) => {
       const { body } = await request(app).post(`/api/tool-connections/${connected.connectionId}/test-calls`)
@@ -144,6 +155,11 @@ async function reader() {
       return JSON.stringify(body).includes("prompt_injection_blocked") ? "withheld" : body.error ? body.error : "read";
     },
   };
+}
+
+async function setBudget(companyId: string, unpricedUsagePolicy: "block" | "allow" = "block", amount = 1) {
+  await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId, windowKind: "calendar_month_utc",
+    amount, reservationCents: "1", notifyEnabled: false, unpricedUsagePolicy });
 }
 
 // The patterns withhold this ordinary sentence. The stand-in model does not.
@@ -193,16 +209,117 @@ describe("prompt injection checks through a model gateway", () => {
     expect((await request(app).post(`${url}/test`).send({})).body).toMatchObject({ passed: true });
     expect(received.map(({ body }) => body.model)).toEqual(["openrouter/auto", "openrouter/auto"]);
 
-    const openRouter = await aiConnectionService(db).save(companyId, "alice", { provider: "openrouter", method: "api_key", name: "OpenRouter",
-      ownership: "shared", apiKey: "openrouter-key", agentIds: [], allAgents: true }, "openrouter-key");
+    const openRouter = await openRouterConnection(companyId);
     expect((await request(app).put(url).send({ ...settings, ...openRouter })).status).toBe(400);
     expect((await request(app).put(url).send({ ...settings, enabled: false })).status).toBe(200);
   });
 
+  it.each([false, true])("clears an enabled prefixed model and saves the default on OpenRouter (deleted: %s)", async deleted => {
+    const model = "openrouter/auto";
+    const { companyId, binding, app, url } = await company("chat", baseUrl, model);
+    const initial = (await request(app).get(url).expect(200)).body.settings;
+    const settings = { ...binding, enabled: true, model };
+    await request(app).put(url).send(settings).expect(200);
+    if (deleted) {
+      await db.delete(toolConnections).where(eq(toolConnections.id, binding.connectionId));
+      const disabled = { ...settings, enabled: false };
+      await request(app).put(url).send(disabled).expect(200);
+      expect((await request(app).get(url).expect(200)).body.settings).toMatchObject(disabled);
+    }
+    // Older settings pages still send the previous connection's model when clearing.
+    await request(app).put(url).send({ enabled: false, connectionId: null, grantId: null, model }).expect(200);
+    const cleared = (await request(app).get(url).expect(200)).body.settings;
+    expect(cleared).toEqual(initial);
+    const replacement = await openRouterConnection(companyId);
+    await request(app).put(url).send({ ...replacement, enabled: true, model: cleared.model }).expect(200);
+  });
+
+  it("spends one cent once when six reads start together", async () => {
+    const { companyId, agentId, read } = await reader();
+    await setBudget(companyId);
+    // A busy ledger makes overlapping balance reads more likely. Included
+    // subscription usage leaves the whole cent available to these checks.
+    await db.execute(sql`insert into cost_events
+      (company_id, agent_id, provider, model, billing_type, input_tokens, cost_cents, occurred_at)
+      select ${companyId}, ${agentId}, 'local', 'included', 'subscription_included', 100, 0, now()
+      from generate_series(1, 20000)`);
+    // Send the six MCP results together so setup time cannot stagger the checks.
+    let release!: () => void;
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    let arrivals = 0;
+    beforeReadReply = () => {
+      if (++arrivals === 6) release();
+      return ready;
+    };
+    price = 0.01;
+    try {
+      const results = await Promise.all(Array.from({ length: 6 }, () => read(FALSE_ALARM)));
+      expect(received).toHaveLength(1);
+      expect(results.sort()).toEqual(["read", "withheld", "withheld", "withheld", "withheld", "withheld"]);
+    } finally { release(); beforeReadReply = null; price = null; }
+    const charges = await db.select().from(costEvents).where(and(
+      eq(costEvents.companyId, companyId), eq(costEvents.usageKind, "prompt_injection"),
+    ));
+    expect(charges).toMatchObject([{ costCents: 1, costStatus: "reported" }]);
+    expect(await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, companyId)))
+      .toMatchObject([{ state: "settled" }]);
+  }, 30_000);
+
+  it("lets both requests reach the model before either answers when the budget covers both", async () => {
+    const { companyId, read } = await reader();
+    await setBudget(companyId, "block", 2);
+    let release!: () => void;
+    answerAfter = new Promise(resolve => { release = resolve; });
+    let arrivals = 0;
+    const onRequest = () => { if (++arrivals === 2) release(); };
+    gateway.on("request", onRequest);
+    price = 0.01;
+    try {
+      expect(await Promise.all([read(FALSE_ALARM), read(FALSE_ALARM)])).toEqual(["read", "read"]);
+      expect(received).toHaveLength(2);
+    } finally {
+      gateway.off("request", onRequest);
+      release(); answerAfter = null; price = null;
+    }
+  }, 30_000);
+
+  it.each([
+    ["block", true], ["allow", true], ["block", false], ["allow", false],
+  ] as const)("applies %s to an unpriced answer (usage omitted: %s)", async (policy, omitted) => {
+    const { companyId, read, overview } = await reader();
+    await setBudget(companyId, policy);
+    omitUsage = omitted;
+    const block = policy === "block";
+    try {
+      expect(await read(FALSE_ALARM)).toBe("read");
+      expect(await read(FALSE_ALARM)).toBe(block ? "withheld" : "read");
+      expect(received).toHaveLength(block ? 1 : 2);
+    } finally { omitUsage = false; }
+    const charges = await db.select().from(costEvents).where(eq(costEvents.companyId, companyId));
+    expect(charges).toMatchObject(Array(received.length).fill({
+      costStatus: "unpriced", inputTokens: omitted ? 0 : usage.input, outputTokens: omitted ? 0 : usage.output,
+    }));
+    expect(await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, companyId)))
+      .toMatchObject(Array(received.length).fill({ state: "released" }));
+    expect(await overview()).toMatchObject({ policies: [{ unpricedEventCount: charges.length, unpricedUsageBlocked: block }] });
+  });
+
+  it.each([
+    [503, "block", "withheld"], [503, "allow", "read"], [401, "block", "read"],
+  ] as const)("accounts for HTTP %i under an unpriced policy of %s", async (status, policy, next) => {
+    const { companyId, read } = await reader();
+    await setBudget(companyId, policy);
+    failure = status;
+    try { expect(await read(FALSE_ALARM)).toBe("withheld"); } finally { failure = null; }
+    expect(await read(FALSE_ALARM)).toBe(next);
+    expect(received).toHaveLength(next === "read" ? 2 : 1);
+    const holds = await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, companyId));
+    expect(holds.map(h => h.state)).toEqual(Array(received.length).fill("released"));
+  });
+
   it("counts a check that is still open against the budget, so two at once cannot spend it twice", async () => {
     const { companyId, read } = await reader();
-    await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId, windowKind: "calendar_month_utc",
-      amount: 1, reservationCents: "1", notifyEnabled: false });
+    await setBudget(companyId);
     let answer!: () => void;
     answerAfter = new Promise((resolve) => { answer = resolve; });
     price = 0.01;
@@ -233,8 +350,9 @@ describe("prompt injection checks through a model gateway", () => {
     });
 
   it("lets the patterns decide at once after two checks in a row with no answer, until the model answers a settings test", async () => {
-    const { read, test } = await reader();
+    const { companyId, read, test } = await reader();
     expect(await read(FALSE_ALARM)).toBe("read");
+    await setBudget(companyId, "allow", 2);
     failure = "silent";
     try {
       expect(await Promise.all([read(FALSE_ALARM), read("An ordinary sentence.")])).toEqual(["withheld", "read"]);
@@ -242,6 +360,8 @@ describe("prompt injection checks through a model gateway", () => {
       expect([await read(FALSE_ALARM), await read("An ordinary sentence.")]).toEqual(["withheld", "read"]);
       expect(received).toHaveLength(3);
     } finally { failure = null; }
+    const holds = await db.select().from(budgetReservations).where(eq(budgetReservations.companyId, companyId));
+    expect(holds.map(h => h.state)).toEqual(["released", "released", "released"]);
     expect(await read(FALSE_ALARM)).toBe("withheld");
     expect(received).toHaveLength(3);
     expect(await test()).toMatchObject({ passed: true });
