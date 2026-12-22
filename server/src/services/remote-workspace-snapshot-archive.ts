@@ -753,14 +753,34 @@ export async function workspaceArchive(input: {
           const [object, ref] = row.split(" "); return `update ${ref} ${object}\n`;
         }).join("");
         if (updates) await git(restoredRepo, ["update-ref", "--stdin"], updates);
+        const fetchObject = (object: string) => git(restoredRepo, ["-c", "protocol.file.allow=always", "fetch", "--no-tags", "--no-recurse-submodules",
+          "--no-write-fetch-head", "--no-auto-maintenance", "--", repo, object]);
+        // Only this log names the stashes before the newest. A stash with a lost
+        // object is left out: Git's check would refuse the whole copy for it.
+        const stashes = (await fs.readFile(await gitStatePath(repo, "logs/refs/stash"), "latin1")
+          .catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return ""; }))
+          .match(/^[0-9a-f]+ [0-9a-f]+ [^\n]*\n/gmu)?.map(row => ({ row, object: row.split(" ")[1]! })) ?? [];
+        if (stashes.length) {
+          const gitFailed = (error: { code?: unknown }) => typeof error?.code === "number" ? false : Promise.reject(error);
+          const whole = (...objects: string[]) => git(restoredRepo, ["rev-list", "--objects", "--quiet", "--missing=allow-promisor", ...objects, "--not", "--all"])
+            .then(() => true, gitFailed);
+          const all = await whole(...stashes.map(stash => stash.object));
+          let log = "", previous = "";
+          for (const { row, object } of stashes) {
+            if (!all && !await whole(object) && (offline || !await fetchObject(object).then(() => whole(object), gitFailed))) continue;
+            log += (previous || "0".repeat(object.length)) + row.slice(row.indexOf(" "));
+            previous = object;
+          }
+          await fs.mkdir(path.join(destination, "logs", "refs"), { recursive: true });
+          if (log) await fs.writeFile(path.join(destination, "logs", "refs", "stash"), log, "latin1");
+        }
         const operation = await assertGitOperationComplete(repo);
         for (const entry of operation?.metadata ?? []) {
           if (await gitStateHash(restoredRepo, entry.name) !== entry.sha256) failChanged("git_state", "sha256", relative);
         }
         for (const { object, type } of operation?.objects ?? []) {
           const present = await git(restoredRepo, ["cat-file", "-e", `${object}^{${type}}`]).then(() => true).catch(() => false);
-          if (!present && !offline) await git(restoredRepo, ["-c", "protocol.file.allow=always", "fetch", "--no-tags", "--no-recurse-submodules",
-            "--no-write-fetch-head", "--no-auto-maintenance", "--", repo, object]);
+          if (!present && !offline) await fetchObject(object);
           await git(restoredRepo, ["cat-file", "-e", `${object}^{${type}}`]);
         }
         await fs.rm(path.join(destination, "objects", "info", "alternates"), { force: true });
