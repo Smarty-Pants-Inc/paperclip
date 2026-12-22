@@ -52,7 +52,9 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
     "two servers", "in use at the last moment, saved", "in use at the last moment, unsaved",
     "taken over, never started, unsaved", "taken over, never started, saved", "taken over, never started, not replaced",
     "taken over twice, never started, unsaved", "taken over twice, never started, not replaced",
-    "taken over twice, never started, saved midway, unsaved"] as const)("next message: %s", async mode => {
+    "taken over twice, never started, saved midway, unsaved",
+    "taken over, row still legacy, never started, not replaced", "taken over, row still legacy, saved, not replaced",
+    "legacy only, not replaced"] as const)("next message: %s", async mode => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const db = createDb(fixture.current.temporary.connectionString);
     const svc = environmentService(db);
@@ -113,6 +115,20 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
     await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
       sourceOperationId: randomUUID(), sourceRunId: old.heartbeatRunId, generation: 1, epoch: 1, status: "committed" });
     let living = old;
+    /** The provider's state of the old box after its own failure took it down, without any replacement. */
+    const takenDown = async () => {
+      await runtime.destroyRunLease({ environment: environment as unknown as Environment, lease: (await svc.getLeaseById(old.id))! });
+      for (let sweep = 0; sweep < 3; sweep += 1) await heartbeat.sweepPendingCleanupLeases();
+      const { state, destroyCalls } = JSON.parse(await readFile(join(runtimeRoot, `${old.providerLeaseId}.json`), "utf8")) as Record<string, unknown>;
+      return { state, destroyCalls };
+    };
+    if (mode === "legacy only, not replaced") {
+      // A run of the older kind keeps no session in the box, and no other run was there: nothing is owed.
+      await finish(old);
+      await db.update(heartbeatRuns).set({ runtimeMode: "legacy", nativeIssueId: null }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
+      expect(await takenDown()).toEqual({ state: "destroyed", destroyCalls: 1 });
+      return;
+    }
     if (mode !== "single") {
       await finish(old);
       // A verified older backup permits replacement. Its date predates the last turn,
@@ -123,7 +139,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
       await mkdir(join(backupRoot, "codex-home"), { recursive: true });
       await writeFile(join(backupRoot, "runner", "runner-state.json"), "{}");
       // A replaced box is destroyed only when its session was saved after the last turn. Then nothing is lost with it.
-      const saved = ["destroy", "held files", "owner ends", "keep during cleanup", "failed", "lease taken, saved", "run back, saved", "two servers", "in use at the last moment, saved", "taken over, never started, saved"].includes(mode);
+      const saved = ["destroy", "held files", "owner ends", "keep during cleanup", "failed", "lease taken, saved", "run back, saved", "two servers", "in use at the last moment, saved", "taken over, never started, saved", "taken over, row still legacy, saved, not replaced"].includes(mode);
       if (mode === "turn after save" || mode.includes("saved midway")) {
         // The session was saved while its run went on. The run's next turn is only in the box.
         await db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 120_000) }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
@@ -150,14 +166,14 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
           old = await next();
           expect(old).toMatchObject({ providerLeaseId: before.providerLeaseId, metadata: { nativeHarnessBackup: stamp } });
           expect(old.id).not.toBe(before.id);
-          await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(Date.now() + 5_000) }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
+          await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(Date.now() + 5_000),
+            // The row says 'legacy' until the run's preparation has chosen its runtime.
+            ...(mode.includes("row still legacy") ? { runtimeMode: "legacy" as const, nativeIssueId: null } : {}),
+          }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
         }
-        if (mode.endsWith("never started, not replaced")) {
-          // Its failure takes the box down, without any replacement.
-          await runtime.destroyRunLease({ environment: environment as unknown as Environment, lease: (await svc.getLeaseById(old.id))! });
-          for (let sweep = 0; sweep < 3; sweep += 1) await heartbeat.sweepPendingCleanupLeases();
-          const { state, destroyCalls } = JSON.parse(await readFile(join(runtimeRoot, `${old.providerLeaseId}.json`), "utf8")) as Record<string, unknown>;
-          expect({ state, destroyCalls }).toEqual({ state: "stopped", destroyCalls: 0 });
+        if (mode.endsWith("not replaced")) {
+          // Without a save from after the first run's start, its turn is only in this box.
+          expect(await takenDown()).toEqual(mode.includes(", saved,") ? { state: "destroyed", destroyCalls: 1 } : { state: "stopped", destroyCalls: 0 });
           return;
         }
       }

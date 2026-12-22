@@ -4783,12 +4783,15 @@ export async function warmSessionBackupOwed(db: Db, lease: Pick<typeof environme
     || !lease.provider || lease.provider === "local" || typeof window !== "number" || window <= 0) return false;
   const [run] = await db.select({ startedAt: heartbeatRuns.startedAt, runtimeMode: heartbeatRuns.runtimeMode })
     .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, lease.heartbeatRunId), eq(heartbeatRuns.companyId, lease.companyId)));
-  if (!run?.startedAt || run.runtimeMode !== "native") return false;
+  // Fork: the row says 'legacy' until the run's preparation has chosen its runtime. Before a destroy, such a run counts as
+  // one that did nothing in the sandbox, and the runs before it are asked.
+  const ownStart = run?.runtimeMode === "native" ? run.startedAt : null;
+  if (!ownStart && !options.earlierRuns) return false;
   // The provider confirmed the sandbox is gone: there is nothing left to keep.
   const termination = lease.metadata?.remoteExecutionTermination;
   if (isRecord(termination) && termination.state === "destroyed") return false;
-  let startedAt: Date | null = run.startedAt;
-  if (await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId)) {
+  let startedAt = ownStart;
+  if (!startedAt || await nativeRunNeverLaunchedRunner(db, lease.heartbeatRunId, lease.companyId)) {
     // Fork: this run did nothing in the sandbox. The last one before it that did can have left its last turn there.
     startedAt = options.earlierRuns ? await lastRunnerStartInSandbox(db, lease) : null;
     if (!startedAt) return false;
