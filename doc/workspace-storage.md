@@ -513,38 +513,48 @@ covers each path, type, mode, link, and the size and hash of the expanded file.
 
 **This build reads the second format and does not write it.** The capture has an
 option for it, `compressFiles`, which nothing in the product passes and no
-setting turns on. A later build may write it only when every server, controller
-and cleanup worker reads it. After the first such save, do not go back to a
-build without this reader: it refuses the save with
+setting turns on. Do not enable writes until every server, controller and
+cleanup worker runs both this reader and a cleanup check that verifies a
+compressed replacement by restoring it. After the first such save, do not go
+back to a build without this reader: it refuses the save with
 `remote_workspace_archive_invalid_header`.
 
-A restore expands every compressed file once, up to its listed size, and checks
-its hash before it writes anything. A file that fails is
+Before writing anything, a restore expands each compressed file up to its
+listed size and checks its hash. It expands the files again as it writes them.
+A compressed file that fails these checks gives
 `remote_workspace_archive_file_size_exceeded` or
 `remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
 archive of an unknown format is `remote_workspace_archive_invalid_header`. The
 limits of Files and the time budget of a restore count the expanded size. On the
-server's own disk, an archive that would leave less than 256 MiB free is refused
-before anything is written (`remote_workspace_archive_no_room_to_expand`).
+server's own disk, restore refuses a compressed archive if its expanded file
+contents would leave less than 256 MiB free (`remote_workspace_archive_no_room_to_expand`).
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
 Unreferenced superseded versions receive a seven-day grace. Before cleanup a
 published save needs a readable committed descendant in the same workspace
-or an explicit owner retirement receipt. A compressed descendant is readable
-only when its list and every file in it pass the checks of a restore; cleanup
-opens them all, and writes nothing. In the first format cleanup checks the
-stored object, not each file. Deleting a workspace, losing its
-pointer or retiring an unfinished upload is not such a receipt. Unproven
-legacy cleanup claims return to committed without a deadline. Retention uses committed producer notifications and actual deadlines;
+or an explicit owner retirement receipt. Deleting a workspace, losing its
+pointer or retiring an unfinished upload is not such a receipt.
+
+**Cleanup accepts only v1 for published saves.** It never deletes a published
+v2 (compressed) save, even after owner retirement, and never counts one as
+proof that an older save can be deleted. Publishing v2 can still mark a v1
+save as superseded. If v2 is its only replacement and the owner has not
+retired the v1 save, cleanup returns the v1 save to committed without a
+deadline when it comes due. In a v1 → v2 → v1 chain, the last v1 can still
+release the first. Cleanup verifies the stored replacement object, not each
+file, both at claim and again before deletion.
+
+Unproven legacy cleanup claims return to committed without a deadline.
+Retention uses committed producer notifications and actual deadlines;
 pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
 and winning object within the company/workspace prefix.
 
 Configure retention at startup on every controller (or the combined server),
 not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accepts
-`on`, `dry-run` (log the company and snapshot IDs it would claim,
-without changing rows or touching storage), or `off` (default, no retention worker).
+`on`, `dry-run` (log due, unpinned candidates without verifying their format
+or storage, changing rows or deleting objects), or `off` (default, no retention worker).
 `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES` is a
 comma-separated list of company UUIDs to skip, including pending deletion
 retries. Omit the variable for no exclusions. Blank or invalid values for
