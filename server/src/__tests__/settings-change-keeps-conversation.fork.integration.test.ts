@@ -373,6 +373,31 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; }
   }, 120_000);
 
+  it.each([true, false])("a conversation lost only when the program starts: the person reads that the last turn could not be saved, where that is so (%s)", async unsaved => {
+    const t = await seed({ warm: true });
+    const first = await t.run();
+    expectStarted(first, t.first);
+    const delays = warmRetirementSaveWait.delaysMs;
+    warmRetirementSaveWait.delaysMs = [5, 5, 5];
+    try {
+      await t.saveSettings({ idleTimeoutMs: 200_000 });
+      if (unsaved) {
+        t.gate.failedSaves = 1_000;
+        expect((await t.message("One."))?.row.status).toBe("failed");
+        t.gate.failedSaves = 0;
+      }
+      t.gate.losesSession = true;
+      const next = await t.message("Please go on.");
+      expect(next!.row.status, JSON.stringify([next!.row.error, next!.row.errorCode])).toBe("succeeded");
+      expect(next!.turn?.how).toBe("opened");
+      const lines = async () => (await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId)))
+        .filter(comment => (comment.metadata as { sourceRunId?: string } | null)?.sourceRunId === next!.row.id);
+      await expect.poll(async () => (await lines()).length, { timeout: 10_000 }).toBe(1);
+      expect(await plainReason(t, next!.row.id)).toBe(unsaved ? "Your last turn could not be saved, so this answer comes in a new conversation." : null);
+      expect(JSON.stringify(next!.turn!.message).includes("the last turn of the one before could not be saved")).toBe(unsaved);
+    } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; t.gate.losesSession = false; }
+  }, 120_000);
+
   it.each<[string, boolean, (t: Seeded, runId: string) => Promise<unknown>]>([
     ["had asked for a runner: held as before", false, (t, runId) => t.db.insert(heartbeatRunEvents).values({ companyId: t.companyId, runId, agentId: t.agentId, seq: 100_000,
       eventType: "native.process_start_requested", stream: "system", level: "info", message: "requested" })],
