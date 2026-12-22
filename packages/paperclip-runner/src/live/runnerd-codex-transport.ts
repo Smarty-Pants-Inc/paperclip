@@ -4651,6 +4651,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #lostWhileClosing: { handle: RunnerProcessHandle; at: number } | null = null;
   #closeReleasedRunner = false;
   #adoptedRunnerMonitor: NodeJS.Timeout | null = null;
+  /** Fork: a wait's liveness probe errored; only the monitor probes until one of its probes answers. */
+  #adoptedRunnerProbeFailing = false;
   #adoptedRunnerAuthenticated = false;
   /** The Runner reported a completed suspend or shutdown; it exits once that is acknowledged. */
   #runnerExitCommitted = false;
@@ -6000,6 +6002,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       done: false,
     };
     let activationStarted = false;
+    let handoverInFlight = false;
+    // Before run.attach is queued, a close ends the attachment as before. After
+    // it, only a restart detach does (see below).
+    const assertHandoverOpen = () => {
+      if (!handoverInFlight || this.#controllerDetachedForRestart) this.#assertStartupOpen();
+    };
     try {
       this.#assertStartupOpen();
       // Inside the try, as on fix-line: a refused staged attachment releases its registration below.
@@ -6040,6 +6048,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       };
       if (this.options.recordAttachTiming) core.timeCommand(commandId);
       core.queueCommand("run.attach", payload, commandId, true);
+      // From here the Runner may already hold this attachment, and nothing can
+      // recall it. A warm transition it prepares admits no other command, not
+      // even close's drain or suspend, until its new authority activates. So a
+      // close joins this operation (#closeAndSettle) and the handover runs to
+      // its end under it; close then stops the Runner under the authority it
+      // actually holds. Only a restart detach still abandons the handover.
+      handoverInFlight = true;
       // Prefetch the read-only ingress endpoint in parallel with run.attach and
       // physical_proof so activate() does not pay a serial Launcher connection RPC.
       registration?.prefetchEndpoint?.();
@@ -6052,7 +6067,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         commandId,
         this.#sourceAttachmentDeadline === null ? this.#coldAdmissionDeadline()
           : Math.min(Date.now() + 30_000, this.#sourceAttachmentDeadline),
-        true,
+        "detach",
       ));
       const attached = core.getCommand(commandId);
       if (attached?.status !== "completed") {
@@ -6073,7 +6088,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           const statePoll = createPollBackoff({ maxDelayMs: 25 });
           const exitProbe = { nextAdoptedProbeAt: Date.now() + 250 };
           for (;;) {
-            this.#assertStartupOpen();
+            assertHandoverOpen();
             const physical = await this.options.readRunnerState!();
             const proof = inspectWarmRunTransition({ controlPlaneState: core.store.state, runnerState: physical,
               expectedNewIdentity: desired, expectedRunnerVersion: artifact.version, expectedRunnerDigest: artifact.digest });
@@ -6103,7 +6118,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             );
           });
         }
-        await this.#awaitRegistrationReady(registration?.ready);
+        await this.#awaitRegistrationReady(registration?.ready, assertHandoverOpen);
       });
       await measureAttachStep("runner.attach.activation_wait", async () => {
         const activationDeadline = Math.min(
@@ -6115,7 +6130,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           core.store.state.warmTransition !== undefined ||
           core.activeRunnerConnectionCount() === 0
         ) {
-          this.#assertStartupOpen();
+          assertHandoverOpen();
           if (
             Date.now() >= activationDeadline ||
             (await this.#runnerHasExitedDuringWait(exitProbe))
@@ -6124,7 +6139,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           }
           await this.#waitForStateChange(activationPoll.nextDelayMs(activationDeadline - Date.now()));
         }
-        this.#assertStartupOpen();
+        assertHandoverOpen();
         if (retainingSource) await core.flushCheckpoint();
       });
       this.#authorizedTools = authorizedTools;
@@ -9317,7 +9332,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           if (providerTurnStarted()) break;
           throwIfRunnerFailedStart();
           extendOnProgress();
-          if (await this.#runnerHasExited())
+          if (await this.#runnerProvenExited())
             throw new Error("runnerd exited before provider turn startup");
           if (this.#waitNow() >= deadline - adoptionReserveMs && adoptionCheckedFor !== deadline) {
             adoptionCheckedFor = deadline;
@@ -9521,7 +9536,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#providerIdentityEventType === expectedEventType)
       )
         return;
-      if (await this.#runnerHasExited())
+      if (await this.#runnerProvenExited())
         throw new Error("runnerd exited before provider startup");
       if (this.#waitNow() >= deadline) break;
       await new Promise((resolveWait) => setTimeout(resolveWait, 10));
@@ -9547,7 +9562,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     type: string,
     commandId?: string,
     deadline = this.#waitNow() + 30_000,
-    abortOnClose = false,
+    /** "detach": only a restart detach ends the wait; a close lets the command settle. */
+    abortOnClose: boolean | "detach" = false,
   ): Promise<void> {
     return this.options.measureOperation ? this.options.measureOperation("runner.transport.command_ack", () => this.#waitCommandWork(type, commandId, deadline, abortOnClose)) : this.#waitCommandWork(type, commandId, deadline, abortOnClose);
   }
@@ -9556,20 +9572,20 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     type: string,
     commandId?: string,
     deadline = this.#waitNow() + 30_000,
-    abortOnClose = false,
+    abortOnClose: boolean | "detach" = false,
   ): Promise<void> {
     await waitForRunnerCommand({
       type,
       deadline,
       clock: this.#admissionClock,
-      abortOnClose,
-      isClosed: () => this.#closed,
+      abortOnClose: abortOnClose !== false,
+      isClosed: () => abortOnClose === "detach" ? this.#controllerDetachedForRestart : this.#closed,
       throwIfFailed: () => this.#throwIfFailed(),
       identity: this.#core?.store.state.identity,
       command: () => commandId === undefined
         ? this.#core?.store.state.commands.find((candidate) => candidate.type === type)
         : this.#core?.getCommand(commandId),
-      runnerHasExited: () => this.#runnerHasExited(),
+      runnerHasExited: () => this.#runnerProvenExited(),
       failureCode: () => this.#startupComplete ? "provider_transport_failed" : this.#startupFailureCode,
       answeredProgressAt: () => {
         const core = this.#core;
@@ -10625,13 +10641,32 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return !(await adoptedRunner.isAlive());
   }
 
+  /**
+   * Fork: a probe error on an adopted Runner proves neither exit nor life. While its monitor runs, that monitor alone
+   * ends the transport, at the reconnect grace or on a proven exit. A wait goes on until then instead of telling its
+   * caller that a queued request failed when the reconnect may still deliver it. After an error the waits stop probing
+   * too, until the monitor's own probe answers: each probe is a call to the sandbox, and a wait polls every 10 ms.
+   */
+  async #runnerProvenExited(): Promise<boolean> {
+    const monitored = !this.#handle && Boolean(this.options.adoptExistingRunner) && this.#adoptedRunnerMonitor !== null;
+    if (monitored && this.#adoptedRunnerProbeFailing) return this.#evidence.runnerExited;
+    try {
+      return await this.#runnerHasExited();
+    } catch (error) {
+      if (!monitored) throw error;
+      this.#adoptedRunnerProbeFailing = true;
+      return false;
+    }
+  }
+
   #watchAdoptedRunner(
     adoptedRunner: NonNullable<
       CapabilityRunnerdCodexTransportOptions["adoptExistingRunner"]
     >,
   ): void {
     let checking = false;
-    let unverifiedSince: number | null = null;
+    // Fork: an adopted Runner stays unverified until a probe succeeds, so a probe error continues this window.
+    let unverifiedSince: number | null = Date.now();
     this.#adoptedRunnerMonitor = setInterval(() => {
       if (checking || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
       // A connected Runner reports its own end: probe only while it cannot,
@@ -10641,6 +10676,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       void Promise.resolve(adoptedRunner.isAlive())
         .then((alive) => {
           unverifiedSince = null;
+          this.#adoptedRunnerProbeFailing = false;
           if (alive || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
           this.#evidence.runnerExited = true;
           this.#publish();
@@ -10654,8 +10690,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         .catch(() => {
           const now = Date.now();
           unverifiedSince ??= now;
-          if ((this.#core?.activeRunnerConnectionCount() ?? 0) > 0
-            && now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
+          // Fork: probe errors use the reconnect grace even with no live connection.
+          if (now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
           if (!this.#closed && !(this.#releaseEpisode && !this.#releaseEpisode.claimed)) {
             this.#failTransport(
               new Error(
@@ -11012,23 +11048,27 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
   async #awaitRegistrationReady(
     ready: (() => Promise<void>) | undefined,
+    assertOpen = () => this.#assertStartupOpen(),
   ): Promise<void> {
-    return this.options.measureOperation ? this.options.measureOperation("runner.transport.registration", () => this.#awaitRegistrationReadyWork(ready)) : this.#awaitRegistrationReadyWork(ready);
+    return this.options.measureOperation ? this.options.measureOperation("runner.transport.registration", () => this.#awaitRegistrationReadyWork(ready, assertOpen)) : this.#awaitRegistrationReadyWork(ready, assertOpen);
   }
 
   async #awaitRegistrationReadyWork(
     ready: (() => Promise<void>) | undefined,
+    assertOpen: () => void,
   ): Promise<void> {
-    this.#assertStartupOpen();
+    assertOpen();
     if (ready === undefined) {
       this.#throwIfFailed();
       return;
     }
+    const readiness = ready();
+    // A close that lets a handover finish keeps waiting for its route.
     await Promise.race([
-      ready(), this.#failureSignal,
-      this.#closedSignal.then(() => { this.#assertStartupOpen(); }),
+      readiness, this.#failureSignal,
+      this.#closedSignal.then(() => { assertOpen(); return readiness; }),
     ]);
-    this.#assertStartupOpen();
+    assertOpen();
     this.#throwIfFailed();
 
     }

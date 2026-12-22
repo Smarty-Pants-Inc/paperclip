@@ -16,6 +16,7 @@ import { agentChatOwnerId, useAgentChatViewer, type AgentChatViewer } from "@/ho
 import { ownerLabel, useReadOnlyPrimaryConversation } from "@/components/SidebarPrimaryAgents";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
 import type { ExecutionBlocker, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useCompanyLiveEvent, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
@@ -477,6 +478,7 @@ import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
+import { announceSameTaskRoute } from "@/lib/open-route.fork";
 
 
 const LazyIssuesList = lazy(() =>
@@ -4177,6 +4179,16 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => window.clearTimeout(timer);
   }, [issueId, contentPaintedAt]);
   const postPaintReady = !taskChatShellEnabled || contentPaintedAt !== null || postPaintFallbackReady;
+  // Restored task content stays held until the session is verified (see the hold below).
+  // The person has not seen a task held that way, so it is marked read only once its
+  // content is painted: the time-based fallback also runs while the content is hidden.
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, issueId);
+  const [heldIssueId, setHeldIssueId] = useState<string | null>(null);
+  useEffect(() => {
+    if (holdSavedPaint && issueId) setHeldIssueId(issueId);
+  }, [holdSavedPaint, issueId]);
+  const readReceiptReady = !holdSavedPaint
+    && (heldIssueId === issueId ? contentPaintedAt !== null : postPaintReady);
   const [conversationSecondaryReadyIssueId, setConversationSecondaryReadyIssueId] = useState<string | null>(null);
   useEffect(() => {
     if (!paginatedConversation || !issueId || !postPaintReady) {
@@ -4431,7 +4443,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     );
   }, [issue?.id, taskInterfaceSettingsLoaded, taskRouteReady]);
 
-  useScheduleIssueDetailContentPaint(Boolean(classicTaskInterfaceEnabled && issue && !commentsLoading));
+  useScheduleIssueDetailContentPaint(Boolean(classicTaskInterfaceEnabled && issue && !commentsLoading && !holdSavedPaint));
   const linkedCommentPending = Boolean(
     linkedCommentId &&
     !comments.some((comment) => comment.id === linkedCommentId) &&
@@ -7545,11 +7557,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         location.search,
       );
       const taskPath = createIssueDetailPath(canonicalRef);
+      const pathname = taskCompany
+        ? `/${taskCompany.issuePrefix}${taskPath}`
+        : taskPath;
+      // Fork: loadedIssue is this route's task, so an open being timed continues.
+      announceSameTaskRoute(location.pathname, pathname);
       navigate(
         {
-          pathname: taskCompany
-            ? `/${taskCompany.issuePrefix}${taskPath}`
-            : taskPath,
+          pathname,
           search: legacyQuery ? "" : location.search,
           hash: location.hash,
         },
@@ -7573,7 +7588,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   ]);
 
   useEffect(() => {
-    if (!issueId || !issue?.id || !postPaintReady) return;
+    if (!issueId || !issue?.id || !readReceiptReady) return;
     if (issue.conversationAgentId) return;
     const receipt = readReceiptRef.current?.issueId === issue.id
       ? readReceiptRef.current
@@ -7585,7 +7600,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     receipt.attemptedSessionAt = sessionUpdatedAt;
     pendingReadReceiptsRef.current.set(issue.id, receipt);
     markIssueRead.mutate(receipt);
-  }, [issueId, issue?.id, issue?.conversationAgentId, sessionUpdatedAt, readReceiptRevision, postPaintReady]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [issueId, issue?.id, issue?.conversationAgentId, sessionUpdatedAt, readReceiptRevision, readReceiptReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const mediaGalleryItems = useMemo<GalleryMediaItem[]>(() => {
     const items: GalleryMediaItem[] = [];
@@ -8920,6 +8935,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       ) ?? null
     );
   }, [activePauseHold, issue]);
+  // Saved task data, titles and editors stay behind the loading shell while the
+  // server is reachable and the live identity read has not yet verified the restored
+  // session. In a declared outage they show as before.
+  if (holdSavedPaint)
+    return <IssueDetailLoadingState headerSeed={null} />;
 
   // The loaded task stays on screen while a refetch fails (the connection
   // banner explains the outage); the skeleton covers an outage before the

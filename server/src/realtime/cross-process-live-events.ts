@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { Db } from "@paperclipai/db";
+import { outsideDatabaseRequestFence, type Db } from "@paperclipai/db";
 import { isUuidLike, LIVE_EVENT_TYPES, type LiveEvent } from "@paperclipai/shared";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
-import { registerCrossProcessWorkTopic, publishCrossProcessWorkBatch } from "../services/cross-process-work.js";
+import { registerCrossProcessWorkTopic, sendCrossProcessWorkBatch } from "../services/cross-process-work.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { STREAMING_ONLY_LIVE_EVENTS, subscribeCompanyLivePublications } from "../services/live-events.js";
 import { logger } from "../middleware/logger.js";
@@ -181,7 +181,8 @@ export function registerCrossProcessLiveEvents(db: Db) {
   expiry.unref?.();
 
   function publishPresence(item: string) {
-    return db.transaction(tx => publishCrossProcessWorkBatch(tx, LIVE_EVENT_PUBLISHERS_TOPIC, [item]));
+    // Fork: one autocommit statement. The announcement writes nothing else, so a transaction only added BEGIN and COMMIT.
+    return sendCrossProcessWorkBatch(db, LIVE_EVENT_PUBLISHERS_TOPIC, [item]);
   }
 
   function announce() {
@@ -203,7 +204,8 @@ export function registerCrossProcessLiveEvents(db: Db) {
     }
     if (!retry) return;
     const packets = retry;
-    await db.transaction(tx => publishCrossProcessWorkBatch(tx, CROSS_PROCESS_LIVE_EVENT_TOPIC, packets));
+    // Fork: one autocommit statement for the whole batch, so its packets still commit together and in order.
+    await sendCrossProcessWorkBatch(db, CROSS_PROCESS_LIVE_EVENT_TOPIC, packets);
     retry = undefined;
   }
 
@@ -257,7 +259,9 @@ export function registerCrossProcessLiveEvents(db: Db) {
     queuedBytes += event.bytes;
     queue.push(event);
     if (nextFlushAt === null) nextFlushAt = Date.now() + TICK_MS;
-    sender.wake();
+    // Fork: the flush's timer, and every retry it schedules, belongs to no call. Waking it inside a fenced run API call
+    // made the flush run under that call's fence: 5 statements, a lock on its lease row, and no delivery once it was lost.
+    outsideDatabaseRequestFence(() => sender.wake());
   }
 
   const unsubscribe = subscribeCompanyLivePublications((event, source) => {
