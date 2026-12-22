@@ -7,6 +7,7 @@ import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
+import type { Readable } from "node:stream";
 import { createServer, getCACertificates, setDefaultCACertificates } from "node:tls";
 import { eq } from "drizzle-orm";
 import { describe, expect, vi } from "vitest";
@@ -163,12 +164,17 @@ createServer(outer => {
     { stdio: ["ignore", "pipe", "inherit", "pipe"] });
   // The router announces readiness with its in-box PID. nsenter needs
   // the outer PID of the namespace owner, from bwrap itself.
-  const outer = privatePids ? once(init.stdio[3]!, "data") : null;
+  // It writes them in more than one piece.
+  let info = "";
+  const outer = privatePids ? new Promise<number>(resolve => (init.stdio[3] as Readable).on("data", piece => {
+    info += piece;
+    if (info.includes("}")) resolve(JSON.parse(info)["child-pid"]);
+  })) : null;
   const routerPid = await new Promise<number>((resolve, reject) => {
     init.once("error", reject).once("exit", code => reject(new Error(`The box stopped (${code})`)));
     init.stdout!.setEncoding("utf8").once("data", line => resolve(Number(line)));
   });
-  const pid: number = outer ? JSON.parse(String((await outer)[0]))["child-pid"] : routerPid;
+  const pid = outer ? await outer : routerPid;
   return { pid, privatePids, socket, async stop() {
     const stopped = new Promise(resolve => init.once("close", resolve));
     process.kill(pid, "SIGKILL");
