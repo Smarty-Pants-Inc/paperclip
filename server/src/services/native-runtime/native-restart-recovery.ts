@@ -185,20 +185,26 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
  * The warm owner's own record that it closed the run's warm session (its idle or hand-over close succeeded and
  * saved the session). Written by that controller on the run's coordinator row, beside the controller identity the
  * live-owner wait checks; `updatedAt` is left as it is, since the owner proof reads it.
- * Fork: `closedBy` names the run that held the session when it closed, if that is not the run the record stands on.
+ * Fork: `closedBy` names the run that held the session when it closed, if that is not the run the record stands on, and the claim
+ * it held it under. A later claim of that run may open the session again, so nothing is written once there is one.
  */
 export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string;
-  /** The claim that held the session. A later claim of the same run may open it again. */
   controllerGeneration?: number;
-  closedBy?: { runId: string; at: Date } }) {
+  closedBy?: { runId: string; at: Date; controllerGeneration?: number } }) {
   const { closedBy } = input;
+  const holder = closedBy && closedBy.runId !== input.runId ? closedBy : null;
+  const generation = holder ? undefined : closedBy?.controllerGeneration ?? input.controllerGeneration;
   const closed = { controllerBootId: input.controllerBootId, at: (closedBy?.at ?? new Date()).toISOString(),
-    ...(closedBy && closedBy.runId !== input.runId ? { heldByRunId: closedBy.runId } : {}) };
+    ...(holder ? { heldByRunId: holder.runId, heldByGeneration: holder.controllerGeneration } : {}) };
+  const held = alias(nativeRunFinalizations, "closed_session_owner");
   await db.update(nativeRunFinalizations)
     .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
       eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
-      input.controllerGeneration === undefined ? undefined : eq(nativeRunFinalizations.controllerGeneration, input.controllerGeneration)));
+      generation === undefined ? undefined : eq(nativeRunFinalizations.controllerGeneration, generation),
+      holder?.controllerGeneration === undefined ? undefined : exists(db.select({ runId: held.runId }).from(held).where(and(
+        eq(held.companyId, input.companyId), eq(held.runId, holder.runId), eq(held.controllerBootId, input.controllerBootId),
+        eq(held.controllerGeneration, holder.controllerGeneration))))));
 }
 
 /** True when the live controller that holds this run's warm session has recorded that it closed it. */
@@ -237,16 +243,14 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   return new Date(Math.min(now.getTime() + WARM_OWNER_RECHECK_MS, closesBy));
 }
 
-/** A conversation has at most a few runs after its last one that succeeded; more than this say nothing new. */
-const LATER_WARM_HOLDERS_MAX = 16;
-
 /**
  * Fork: the live owner that a run waits for, and asks to hand the conversation over. That is the named run's controller. But
  * its record of a close speaks for one session, the one a single run held, and not for the conversation: a later run may have
  * opened the next session on another controller and ended without success, so nobody names it. Then that later run is the
  * owner, judged by its own controller, idle time and close record. A run that never opened the session (it waited, was turned
  * away, was stopped before, or its Runner never signed in) holds nothing: a session is kept warm only after a turn, so once
- * the run has ended, only an event its Runner sent proves one. What this process holds itself it knows without asking.
+ * the run has ended, only an event its Runner sent proves one. What this process holds itself it knows without asking. The run
+ * that held the closed session is looked at again as well, once it was claimed anew after that close.
  */
 export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   owner: typeof nativeRunFinalizations.$inferSelect | (Parameters<typeof liveWarmSessionOwnerRetryAt>[0]["owner"] & { runId: string; companyId: string });
@@ -256,7 +260,9 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
   const retryAt = await liveWarmSessionOwnerRetryAt(input);
   if (retryAt) return { retryAt, runId: owner.runId, controllerBootId: owner.controllerBootId };
   if (!warmSessionOwnerClosed(owner)) return null;
-  const { heldByRunId } = (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown } }).warmSessionClosed;
+  const { heldByRunId, heldByGeneration } = (owner.failureDetail as { warmSessionClosed: { heldByRunId?: unknown; heldByGeneration?: unknown } }).warmSessionClosed;
+  // No session outlives its run by more than its idle time and the margin for its close.
+  const openSince = new Date((now ?? new Date()).getTime() - PAPERCLIP_RUNNER_IDLE_TIMEOUT_MAX_MS - WARM_OWNER_CLOSE_MARGIN_MS).toISOString();
   const holder = alias(heartbeatRuns, "closed_session_run");
   const later = await db.select({ owner: nativeRunFinalizations, finishedAt: heartbeatRuns.finishedAt,
     profile: sql<unknown>`jsonb_build_object('nativeExecutionInput', jsonb_build_object('session', jsonb_build_object('lifecyclePolicy',
@@ -265,14 +271,17 @@ export async function liveWarmConversationOwner(db: Pick<Db, "select">, input: {
     // The runs of a conversation follow each other, so the order of their starts is the order of their sessions.
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, holder.companyId), eq(heartbeatRuns.agentId, holder.agentId),
       eq(heartbeatRuns.nativeIssueId, holder.nativeIssueId), eq(heartbeatRuns.nativeSessionId, holder.nativeSessionId),
-      ne(heartbeatRuns.id, holder.id), ne(heartbeatRuns.id, input.waitingRunId),
+      ne(heartbeatRuns.id, input.waitingRunId),
       sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= coalesce(${holder.startedAt}, ${holder.createdAt})`))
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id), isNotNull(nativeRunFinalizations.controllerBootId)))
     .where(and(eq(holder.companyId, owner.companyId), eq(holder.id, typeof heldByRunId === "string" ? heldByRunId : owner.runId),
+      or(ne(heartbeatRuns.id, holder.id), typeof heldByGeneration === "number" ? ne(nativeRunFinalizations.controllerGeneration, heldByGeneration) : undefined),
+      sql`coalesce(${heartbeatRuns.finishedAt}, ${nativeRunFinalizations.updatedAt}) > ${openSince}::timestamptz`,
+      sql`${nativeRunFinalizations.failureDetail} #>> '{warmSessionClosed,controllerBootId}' is distinct from ${nativeRunFinalizations.controllerBootId}::text`,
       exists(db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
         eq(heartbeatRunEvents.runId, heartbeatRuns.id), or(isNotNull(heartbeatRunEvents.sourceEventId),
           and(isNull(heartbeatRuns.finishedAt), inArray(heartbeatRunEvents.eventType, [...OWN_PROCESS_START_EVENT_TYPES]))))))))
-    .orderBy(desc(sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})`)).limit(LATER_WARM_HOLDERS_MAX);
+    .orderBy(desc(sql`coalesce(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})`));
   for (const run of later) {
     const policy = persistedWarmLifecyclePolicy(run.profile);
     const at = policy && await liveWarmSessionOwnerRetryAt({ owner: run.owner, finishedAt: run.finishedAt, idleTimeoutMs: policy.idleTimeoutMs, now });

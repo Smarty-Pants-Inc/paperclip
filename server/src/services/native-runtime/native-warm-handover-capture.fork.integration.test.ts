@@ -149,13 +149,17 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
   const environment = nativeRestartFixture();
   realProcessIt.each(["overlap", "changed journal", "changed history", "changed mode", "changed link", "new empty directory",
     "checksum unavailable", "new owner", "after", "mapped overlap", "mapped changed mode", "mapped after",
-    "one transfer capacity", "slow cleanup", "turn failed", "agent files unsaved", "opened again", "Runner lost at the turn's end",
-    "stopped", "stopped as its Runner was lost", "stopped with its sandbox"])(
+    "one transfer capacity", "slow cleanup", "turn failed", "turn failed, and the run was claimed again",
+    "turn failed, after a run that succeeded", "agent files unsaved", "opened again", "Runner lost at the turn's end",
+    "stopped", "stopped as its Runner was lost", "stopped with its sandbox",
+    "stopped, and its files take a while"])(
     "hands over the exact suspended tree: %s", async variant => {
     const mapped = variant.startsWith("mapped "), scenario = variant.replace(/^mapped /, "");
     // These sessions close at the end of their own turn, before the run is settled, and are never idle.
     const stopped = scenario.startsWith("stopped");
-    const closesWithTurn = stopped || ["turn failed", "agent files unsaved", "opened again", "Runner lost at the turn's end"].includes(scenario);
+    const slowFiles = scenario === "stopped, and its files take a while", claimedAgain = scenario === "turn failed, and the run was claimed again";
+    const turnFailed = scenario.startsWith("turn failed");
+    const closesWithTurn = stopped || turnFailed || ["agent files unsaved", "opened again", "Runner lost at the turn's end"].includes(scenario);
     const providerKey = mapped ? "boat" : "test-container";
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(randomUUID());
@@ -166,7 +170,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
     const environmentId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID();
     const history = join("pi-sessions", hash(native.normalizedSessionId), "session.jsonl");
     await installProvider(pack, workspace, join(remoteState, history), mapped,
-      scenario === "turn failed" ? " --fail-turn-immediately" : stopped ? " --hold-turn" : "");
+      turnFailed ? " --fail-turn-immediately" : stopped ? " --hold-turn" : "");
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
     const runtimeContext = nativeRuntimeContextFixture();
@@ -198,6 +202,8 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
     let capacity = 0, rejectedCopies = 0, advancedDuringCleanup = false;
     const proceed = new Promise<void>(resolve => { release = resolve; });
     let sandboxGone = false;
+    let collecting!: () => void, collected!: () => void;
+    const collectionStarted = new Promise<void>(resolve => { collecting = resolve; }), collectionEnds = new Promise<void>(resolve => { collected = resolve; });
     const runner = sandbox(tunnel.runnerPort, scenario === "checksum unavailable", mapped, () => sandboxGone, async target => {
       const warm = target.includes("/warm/.pending-");
       captures.push(warm ? "warm" : "suspended");
@@ -226,7 +232,8 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       const run = (turn: typeof execution, runnerInstanceId: string) => executePaperclipNativeSession({ db, execution: turn, useRunnerd: true, runnerInstanceId,
         runnerIngressAuthorized: true, runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: pack,
         runnerEnvironment: { PATH: process.env.PATH! }, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
-        instructionWorkingCopy: closesWithTurn && !stopped && scenario !== "turn failed" ? {
+        instructionWorkingCopy: slowFiles ? { hasChanges: async () => true, collectStopped: async () => { collecting(); await collectionEnds; } }
+          : closesWithTurn && !stopped && !turnFailed ? {
           hasChanges: async () => turn === execution, collectStopped: async () => {},
           checkpointWarm: async () => {
             if (turn !== execution) return true;
@@ -277,6 +284,14 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       if (closesWithTurn) {
         const lost = scenario === "Runner lost at the turn's end";
         await db.update(heartbeatRuns).set({ startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+        // This process also ran the conversation's last run that succeeded, and kept its session warm for this one.
+        const before = scenario === "turn failed, after a run that succeeded" ? randomUUID() : null;
+        if (before) {
+          const [seeded] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+          const earlier = new Date(Date.now() - 60_000);
+          await db.insert(heartbeatRuns).values({ ...seeded!, id: before, wakeupRequestId: null, status: "succeeded", createdAt: earlier, startedAt: earlier, finishedAt: earlier });
+          await db.insert(nativeRunFinalizations).values({ runId: before, companyId, issueId, phase: "committed", controllerBootId: currentControllerBootId() });
+        }
         const turn = run(execution, native.runnerInstanceId);
         if (stopped) {
           // A person stops the run in its turn. The runtime closes this session itself, without a warm close.
@@ -284,16 +299,25 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
           await waitForCondition("the turn", async () => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
             .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.started")))).length > 0, 20_000);
           const runnerPid = Number((await readFile(join(remoteState, "runner-process.identity"), "utf8")).split("\n")[1]);
-          if (scenario !== "stopped") process.kill(runnerPid, "SIGKILL");
+          if (scenario !== "stopped" && !slowFiles) process.kill(runnerPid, "SIGKILL");
           if (scenario === "stopped with its sandbox") sandboxGone = true;
           await cancelNativeSession(runId, "Stopped by a person").catch(() => undefined);
+          if (slowFiles) {
+            // Its Runner has ended in good order. This server still brings the files of the stopped sandbox in, so it says nothing yet.
+            await collectionStarted;
+            await requestHandover(runId);
+            await expect(waitForCondition("a record of the close", async () => {
+              const [own] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+              return (own!.failureDetail as Record<string, unknown> | null)?.warmSessionClosed !== undefined;
+            }, 1_000)).rejects.toThrow("Timed out waiting for a record of the close");
+            collected();
+          }
           await ended;
           await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
           expect(idleWarmNativeSessionOwners().some(owner => owner.runId === runId)).toBe(false);
         } else if (lost) await expect(turn).rejects.toThrow("runner did not durably suspend before checkpoint");
         else {
-          expect(await turn).toMatchObject({ exitCode: scenario === "turn failed" ? 1 : 0, timedOut: false });
-          // Settlement clears what the coordinator row said of the close, and only then does a waiting run ask for it.
+          expect(await turn).toMatchObject({ exitCode: turnFailed ? 1 : 0, timedOut: false });
           await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
           expect(readNativeSessionIdleWork()).toBe("none");
         }
@@ -301,10 +325,10 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         // last run that succeeded. After a failed turn or a lost Runner that is an earlier one.
         const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         const [settled] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-        const askedId = lost || stopped || scenario === "turn failed" ? randomUUID() : runId;
+        const askedId = lost || stopped || turnFailed ? randomUUID() : runId;
         const row = { ...ended!, wakeupRequestId: null, errorCode: null, error: null };
         const thread = (ended!.runnerProfileJson as { sessionCheckpoint?: { providerSessionId?: string } }).sessionCheckpoint?.providerSessionId;
-        if (askedId !== runId) {
+        if (askedId !== runId && !before) {
           const earlier = new Date(Date.now() - 60_000);
           await db.insert(heartbeatRuns).values({ ...row, id: askedId, status: "succeeded", createdAt: earlier, startedAt: earlier, finishedAt: new Date() });
           await db.insert(nativeRunFinalizations).values({ runId: askedId, companyId, issueId, phase: "committed", controllerBootId: settled!.controllerBootId,
@@ -328,6 +352,16 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
           return owner;
         };
         const waitEnds = (ms: number) => waitForCondition("the end of the wait", async () => await waitsOn() === null, ms);
+        if (before) {
+          await db.update(heartbeatRuns).set({ runnerProfileJson: row.runnerProfileJson }).where(eq(heartbeatRuns.id, before));
+          await db.update(nativeRunFinalizations).set({ controllerPid: settled!.controllerPid, controllerHostHash: settled!.controllerHostHash,
+            controllerProcessStartedAt: settled!.controllerProcessStartedAt }).where(eq(nativeRunFinalizations.runId, before));
+          // The next message needs no question to this server: both rows say already that the session is over.
+          await waitEnds(1_000);
+          for (const id of [before, runId]) expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id)))[0]!.failureDetail)
+            .toMatchObject({ warmSessionClosed: { controllerBootId: currentControllerBootId() } });
+          return;
+        }
         if (stopped) {
           if (scenario === "stopped with its sandbox") {
             // Nobody can look into a sandbox that is gone. The provider's receipt that it stopped is the proof, once it is there.
@@ -343,10 +377,16 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
           await waitEnds(2_000);
           return;
         }
-        expect(await waitsOn()).toBe(askedId);
-        await requestHandover(askedId);
-        // A lost Runner saved nothing, so nobody may take the session for closed.
-        if (lost) return void await expect(waitEnds(2_000)).rejects.toThrow("Timed out waiting for the end of the wait");
+        // The run that is named closed its session itself: its own row says so, and the settlement left that record there.
+        if (askedId !== runId) {
+          expect(await waitsOn()).toBe(askedId);
+          // The same run has a new claim here, which may open the session again before it is registered: the remembered close is not its.
+          if (claimedAgain) await db.update(nativeRunFinalizations).set({ phase: "observed", failureDetail: null,
+            controllerGeneration: settled!.controllerGeneration + 1 }).where(eq(nativeRunFinalizations.runId, runId));
+          await requestHandover(askedId);
+          // A lost Runner saved nothing, so nobody may take the session for closed.
+          if (lost || claimedAgain) return void await expect(waitEnds(2_000)).rejects.toThrow("Timed out waiting for the end of the wait");
+        }
         await waitEnds(5_000);
         if (scenario === "opened again") {
           // The session's next run opens it in this process again and ends without success, so the last run that succeeded stays

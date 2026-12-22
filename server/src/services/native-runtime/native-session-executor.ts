@@ -1382,6 +1382,8 @@ type WarmNativeSession = {
   retirementUnproven?: boolean;
   observabilityCompatibilityKey?: string;
   runId: string;
+  /** Fork: the claim of that run which holds this session. */
+  controllerGeneration?: number;
   /** Re-enters the scope of the attempt that set runId: what this owner writes to that run is that attempt's write. */
   inRunAttempt?: <T>(fn: () => Promise<T>) => Promise<T>;
   issueId: string;
@@ -1692,7 +1694,7 @@ function isDifferentSandboxTarget(entry: WarmNativeSession, target?: AdapterExec
 async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
   if (!entry.sandboxLeaseDb) return;
   await recordWarmSessionOwnerClosed(entry.sandboxLeaseDb, { companyId: entry.companyId, runId: entry.runId,
-    controllerBootId: currentControllerBootId() }).catch(error => {
+    controllerBootId: currentControllerBootId(), controllerGeneration: entry.controllerGeneration }).catch(error => {
     logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "could not record that the warm native session closed");
   });
 }
@@ -1703,10 +1705,10 @@ async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
 // a close is remembered here and recorded when a waiting run asks this process for the session. The waiting run names the
 // conversation's last run that succeeded, not always the run whose turn closed the session: the memory is kept by conversation.
 const PROVEN_WARM_OWNER_CLOSES_MAX = 1_000;
-const provenWarmOwnerCloses = new WeakMap<object, Map<string, { runId: string; at: Date }>>();
+const provenWarmOwnerCloses = new WeakMap<object, Map<string, { runId: string; at: Date; controllerGeneration?: number }>>();
 const warmConversationKey = (session: { companyId: string; normalizedSessionId: string }) => `${session.companyId}:${session.normalizedSessionId}`;
 // Fork: the sessions this process gave up at the end of a run that failed or was stopped, until their close is proven.
-type GivenUpWarmOwner = Pick<WarmNativeSession, "companyId" | "environmentId" | "providerLeaseId" | "runId" | "normalizedSessionId" | "sandboxLeaseDb">;
+type GivenUpWarmOwner = Pick<WarmNativeSession, "companyId" | "environmentId" | "providerLeaseId" | "runId" | "normalizedSessionId" | "sandboxLeaseDb" | "controllerGeneration">;
 const givenUpWarmOwners = new WeakMap<object, Map<string, GivenUpWarmOwner>>();
 
 function keepByConversation<T>(kept: WeakMap<object, Map<string, T>>, entry: GivenUpWarmOwner, value: T): void {
@@ -1718,7 +1720,7 @@ function keepByConversation<T>(kept: WeakMap<object, Map<string, T>>, entry: Giv
 }
 
 function rememberProvenWarmOwnerClose(entry: GivenUpWarmOwner): void {
-  keepByConversation(provenWarmOwnerCloses, entry, { runId: entry.runId, at: new Date() });
+  keepByConversation(provenWarmOwnerCloses, entry, { runId: entry.runId, at: new Date(), controllerGeneration: entry.controllerGeneration });
 }
 
 function forgetProvenWarmOwnerClose(db: Db | undefined, session: { companyId: string; normalizedSessionId: string }): void {
@@ -1730,8 +1732,8 @@ function forgetProvenWarmOwnerClose(db: Db | undefined, session: { companyId: st
  * ends the session as well when its transport proves it, or finds the Runner gone; `over` is told then. A sandbox that was
  * stopped with the Runner in it is read when a waiting run asks. */
 function giveUpWarmOwner(entry: WarmNativeSession, over: () => void): void {
-  const { companyId, environmentId, providerLeaseId, runId, normalizedSessionId, sandboxLeaseDb } = entry;
-  const owner: GivenUpWarmOwner = { companyId, environmentId, providerLeaseId, runId, normalizedSessionId, sandboxLeaseDb };
+  const { companyId, environmentId, providerLeaseId, runId, normalizedSessionId, sandboxLeaseDb, controllerGeneration } = entry;
+  const owner: GivenUpWarmOwner = { companyId, environmentId, providerLeaseId, runId, normalizedSessionId, sandboxLeaseDb, controllerGeneration };
   keepByConversation(givenUpWarmOwners, owner, owner);
   nativeSessionDiagnostics(entry.session)?.whenSessionOver(() => {
     // The word can come late. Once a later session of this conversation was opened here, it says nothing about that one.
@@ -1742,11 +1744,12 @@ function giveUpWarmOwner(entry: WarmNativeSession, over: () => void): void {
 }
 
 /** Fork: answers a waiting run that names a session this process has already closed: the wait ends at its next re-check,
- * not at the idle timeout. A session still held, or one whose close was never proven, is not answered here. */
-async function recordClosedWarmOwnersAsked(db: Db, owners: readonly { companyId: string; runId: string; controllerGeneration?: number }[]): Promise<void> {
+ * not at the idle timeout. A session still held, or one whose close was never proven, is not answered here. Nor is one whose
+ * run is still ending here: it may be collecting the files its stopped Runner left. The waiting run asks again. */
+async function recordClosedWarmOwnersAsked(db: Db, owners: readonly { companyId: string; runId: string }[]): Promise<void> {
   const scope = databaseWorkScopeKey(db);
   if (!provenWarmOwnerCloses.get(scope)?.size && !givenUpWarmOwners.get(scope)?.size) return;
-  for (const { companyId, runId, controllerGeneration } of owners) {
+  for (const { companyId, runId } of owners) {
     const [run] = await db.select({ normalizedSessionId: heartbeatRuns.nativeSessionId, startedAt: heartbeatRuns.startedAt }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
     if (!run?.normalizedSessionId || !run.startedAt) continue;
@@ -1756,11 +1759,26 @@ async function recordClosedWarmOwnersAsked(db: Db, owners: readonly { companyId:
       && givenUpWarmOwners.get(scope)?.get(key) === givenUp) rememberProvenWarmOwnerClose(givenUp);
     const closedBy = provenWarmOwnerCloses.get(scope)?.get(key);
     // A close from before the named run started is an earlier session's.
-    if (!closedBy || closedBy.at < run.startedAt) continue;
+    if (!closedBy || closedBy.at < run.startedAt || nativeSessionStartups.has(closedBy.runId)) continue;
     if ([...warmNativeSessions.values()].some(held => warmConversationKey(held) === key
       && (!held.sandboxLeaseDb || databaseWorkScopeKey(held.sandboxLeaseDb) === scope))) continue;
     // The session may open again while this is written, or later: whoever reads the record checks that (liveWarmConversationOwner).
-    await recordWarmSessionOwnerClosed(db, { companyId, runId, controllerBootId: currentControllerBootId(), controllerGeneration, closedBy });
+    await recordWarmSessionOwnerClosed(db, { companyId, runId, controllerBootId: currentControllerBootId(), closedBy });
+  }
+}
+
+/** Fork: writes that the session of a run that has ended here was closed with it, so that a run on another server need not wait
+ * and ask first: on that run's row, and on the row of the conversation's last run that succeeded, which a waiting run names. */
+async function recordOwnWarmSessionClosed(db: Db, session: { companyId: string; normalizedSessionId: string }, runId: string): Promise<void> {
+  if (provenWarmOwnerCloses.get(databaseWorkScopeKey(db))?.get(warmConversationKey(session))?.runId !== runId) return;
+  const { companyId, normalizedSessionId } = session;
+  try {
+    const named = await db.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.nativeSessionId, normalizedSessionId), eq(heartbeatRuns.status, "succeeded"),
+        ne(heartbeatRuns.id, runId))).orderBy(desc(heartbeatRuns.finishedAt)).limit(1);
+    await recordClosedWarmOwnersAsked(db, [{ runId }, ...named].map(owner => ({ companyId, runId: owner.runId })));
+  } catch (error) {
+    logger.warn({ ...boundedErrorFields(error), runId }, "could not record that the ended run's session closed");
   }
 }
 
@@ -14784,6 +14802,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       if (startupUnsettled) throw new NativeStartupCleanupPendingError(startup.executionContext!.id,
         startup.executionContext!.deadlineAtMs, startup.leaseOwner!, startup.executionContext!.pluginSupported,
         input.runnerExecutionTarget?.kind === "remote" ? input.runnerExecutionTarget.leaseId ?? undefined : undefined);
+      // Fork: only now has everything of this execution ended, the collection of a stopped Runner's files with it.
+      await recordOwnWarmSessionClosed(input.db, { companyId: input.execution.binding.companyId, normalizedSessionId: nativeSessionKey(input.execution) }, runId);
     } finally {
       // Always hand the settling mark back, even if a cleanup step throws.
       const settledScope = nativeSessionScopeKey(input.execution);
@@ -16020,15 +16040,6 @@ async function executePaperclipNativeSessionAttempt(
     lifecyclePolicy.mode === "warm"
       ? controllerCompatibility.configDigest
       : null;
-  // Fork: writes on this run's own row that its session was closed (giveUpWarmOwner), so that a run on another server need not
-  // wait and ask first. The settlement may clear the row after that, so it is written again when this execution ends.
-  const recordOwnSessionClosed = async () => {
-    const { companyId, runId } = input.execution.binding;
-    if (provenWarmOwnerCloses.get(databaseWorkScopeKey(input.db))?.get(warmConversationKey({ companyId, normalizedSessionId: nativeSessionKey(input.execution) }))?.runId !== runId) return;
-    await recordClosedWarmOwnersAsked(input.db, [{ companyId, runId, controllerGeneration }]).catch(error => {
-      logger.warn({ ...boundedErrorFields(error), runId }, "could not record that the ended run's session closed");
-    });
-  };
   const warmSessionOwnerToken = Symbol(
     `native-warm-session:${input.execution.binding.runId}`,
   );
@@ -18323,6 +18334,7 @@ async function executePaperclipNativeSessionAttempt(
                   existing.sandboxRunner = warmSandboxRunner(input.runnerExecutionTarget);
                   existing.closeFailureEvidenceLogged = false;
                   existing.runId = input.execution.binding.runId;
+                  existing.controllerGeneration = controllerGeneration;
                   existing.inRunAttempt = inRunAttempt;
                   existing.issueId = input.execution.binding.issueId;
                 } else
@@ -18345,6 +18357,7 @@ async function executePaperclipNativeSessionAttempt(
                     sandboxLeaseDb: input.db,
                     sandboxRunner: warmSandboxRunner(input.runnerExecutionTarget),
                     runId: input.execution.binding.runId,
+                    controllerGeneration,
                     inRunAttempt,
                     issueId: input.execution.binding.issueId,
                     instructionWorkingCopy: input.instructionWorkingCopy?.checkpointWarm ? undefined : input.instructionWorkingCopy,
@@ -18382,7 +18395,8 @@ async function executePaperclipNativeSessionAttempt(
                     clearTimeout(existing.idleTimer);
                   }
                   forgetWarmNativeSession(warmSessionId, existing);
-                  giveUpWarmOwner(existing, () => { void recordOwnSessionClosed(); });
+                  // Told during this execution, it is written when that has ended (executePaperclipNativeSession).
+                  giveUpWarmOwner(existing, () => { void recordOwnWarmSessionClosed(input.db, existing, existing.runId); });
                 }
               }
               if (session) {
@@ -19829,7 +19843,6 @@ async function executePaperclipNativeSessionAttempt(
     // stayed registered after the turn and held the session. The broker is used
     // only while a run is active: release it here, with the held observer.
     releaseRegisteredGoalController();
-    if (warmSessionId !== null) await recordOwnSessionClosed();
     // The provider turn is over, whether it succeeded or threw: what follows is
     // release and hand-back, which a follow-up's admission may wait for
     // (`warmSessionReleaseWait`). The outer execution's finally clears it.
