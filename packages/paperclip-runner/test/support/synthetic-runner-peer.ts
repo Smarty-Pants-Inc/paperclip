@@ -53,6 +53,8 @@ export class SyntheticRunnerPeer {
   cutAfterSourceSeq: number | null = null;
   /** The last event of each run this Runner has left by a warm attachment, as acknowledged then. */
   readonly leftRunsAt: number[] = [];
+  /** Run once every event is acknowledged: runnerd takes nothing more from its provider before that, not even the end of a turn. */
+  onAllAcknowledged: (() => void) | null = null;
   /** The old run's last events, which the Runner reports while it attaches the next run. */
   onAttach: (() => SyntheticEvent[]) | null = null;
   /** Awaited between the acknowledgement of run.attach and the sign-in for the new run. */
@@ -153,6 +155,10 @@ export class SyntheticRunnerPeer {
     this.#acked = Math.max(this.#acked, Number(ackedSourceSeq));
     const kept = this.#outbox.findIndex(entry => entry.sourceSeq > this.#acked);
     this.#outbox = kept < 0 ? [] : this.#outbox.slice(kept);
+    const next = this.onAllAcknowledged;
+    if (next === null || this.#outbox.length > 0) return;
+    this.onAllAcknowledged = null;
+    next();
   }
 
   #answerAttachment(channel: Channel): void {

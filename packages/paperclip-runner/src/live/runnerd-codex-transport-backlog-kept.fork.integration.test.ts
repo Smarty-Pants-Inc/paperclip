@@ -126,6 +126,21 @@ describe("the next run attaches before the driver has read the last one's backlo
   }, 40_000);
 });
 
+describe("the next run attaches while the Runner cannot tell yet that the last one's turn has ended", () => {
+  it("takes the Runner's outbox first, and delivers all of it", async () => {
+    const { runner, second, acked, notifications } = await absence(items(6_000), false);
+    await second.transport.request("thread/read", {});
+    await cursorAtRest(runner);
+    const working = runner.lastSourceSeq;
+    expect(runner.ackedSourceSeq).toBeLessThan(working);
+    runner.onAllAcknowledged = () => runner.completeTurn();
+    await second.transport.attachRun!(nextRun);
+    expect(runner.leftRunsAt).toEqual([working + 1]);
+    runner.emit(...items(1));
+    expect(await readThrough(notifications, 1)).toEqual([...range(acked, working + 1), 1]);
+  }, 40_000);
+});
+
 describe("a finish call that is mapped again after a take-over", () => {
   it("does not keep the events behind it from the driver when the next run attaches first", async () => {
     const { runner, first, attach, applied, restore, core } = await session();

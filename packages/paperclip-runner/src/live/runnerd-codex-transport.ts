@@ -4761,6 +4761,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /** Fork: the event of a backlog that has to be read and kept before the next one is committed (#holdEventEviction). */
   #heldForSourceSeq = 0;
   readonly #heldEventWaiters = createStateChangeWaiterSet();
+  /** Fork: the next run is being attached. */
+  #leavingRun = false;
   /** Fork: the oldest Runner event with something in the driver's hands that the transcript has not kept yet. */
   #oldestUnkeptSourceSeq: () => number | undefined = () => undefined;
   #eventIdentity: DurableRecoveryIdentity | null = null;
@@ -5953,7 +5955,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (this.#closed || this.#failure !== null) throw new NativeRunnerClosedBeforeAttachmentError();
       this.#assertStartupOpen();
       return this.#attachRun(input, earlyClaim);
-    }).finally(() => { this.#attachmentOperation = null; });
+    }).finally(() => { this.#attachmentOperation = null; this.#leavingRun = false; });
     this.#attachmentOperation = operation;
     return operation;
   }
@@ -5996,6 +5998,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }, earlyClaim?: Promise<void>): Promise<void> {
     const { core, retainingSource } = this.#assertRunAttachmentAdmission();
+    // Fork: nothing of the old run is held from here on (#holdEventEviction).
+    this.#leavingRun = true;
+    this.#heldEventWaiters.notify();
     try { this.options.onRunAttachmentStart?.(input.runId); } catch { /* An early request never changes attachment. */ }
     if (earlyClaim) {
       await earlyClaim;
@@ -6169,8 +6174,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       };
       if (this.options.recordAttachTiming) core.timeCommand(commandId);
       core.queueCommand("run.attach", payload, commandId, true);
-      // Fork: nothing of the old run is held from here on (#holdEventEviction).
-      this.#heldEventWaiters.notify();
       // From here the Runner may already hold this attachment, and nothing can
       // recall it. A warm transition it prepares admits no other command, not
       // even close's drain or suspend, until its new authority activates. So a
@@ -10477,23 +10480,21 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
    * Fork: one rule decides what the Runner may forget. An event of a backlog leaves the journal, and so makes room for the next
    * one to be acknowledged, once the driver has mapped it and the run's transcript has kept what it became. Until then the next
    * event waits uncommitted: the Runner keeps it, and a controller that takes over finds everything here or there.
-   * There are two exceptions. The Runner answers run.attach only when its whole outbox is acknowledged, and a driver may read only
-   * after that, so the unread rest is held in memory for that moment: at most what the outbox held. And a driver that closes the
-   * session reads no further.
+   * There are two exceptions. The Runner goes to its next run, and before that tells of the end of its turn, only when its whole
+   * outbox is acknowledged, and a driver may read only after that. So the unread rest is held in memory while the next run is
+   * attached: at most what the outbox held. And a driver that closes the session reads no further.
    */
   #holdEventEviction(sourceSeq: number): Promise<void> | null {
     const core = this.#core;
     if (core === null || (this.#closed && !this.#controllerDetachedForRestart) || !this.#eventIdentity
       || !recoveryIdentityMatches(core.store.state.identity, this.#eventIdentity)
       || (sourceSeq > core.replayedThroughSourceSeq && !this.#queue.holdsBacklog)) return null;
-    const leavingRun = () => core.store.state.commands.some(command =>
-      command.type === "run.attach" && command.status === "pending" && command.payload.paperclipNextAuthority !== undefined);
     // Events can arrive faster than the pump's task comes round; an event is mapped before it leaves the journal.
     if (sourceSeq > this.#eventSourceSeq && this.#pumpActive) {
-      if (leavingRun()) this.#deliverLeftRun();
+      if (this.#leavingRun) this.#deliverLeftRun();
       else this.#pumpEventsSafely();
     }
-    if (sourceSeq <= this.#eventSourceSeq && (sourceSeq + KEPT_EVENT_MARGIN <= this.#keptThroughSourceSeq() || leavingRun())) return null;
+    if (sourceSeq <= this.#eventSourceSeq && (sourceSeq + KEPT_EVENT_MARGIN <= this.#keptThroughSourceSeq() || this.#leavingRun)) return null;
     this.#heldForSourceSeq = sourceSeq;
     return this.#heldEventWaiters.wait(HELD_EVENT_RECHECK_MS);
   }
