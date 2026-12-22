@@ -28,7 +28,7 @@ const CAP = "pi_tool_call_limit_reached";
 describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () => {
   const environment = nativeRestartFixture();
   realProcessIt.each(["ordinary", "Stop", "permitted", "trigger revoked", "co-blocker revoked",
-    "cap quiet", "cap source Stop", "cap question", "cap block", "cap done", "cap approval", "cap child",
+    "cap quiet", "cap source Stop", "cap source Stop pending", "cap question", "cap block", "cap done", "cap approval", "cap child",
     "resume refused", "cap refused approval", "cap refused account", "cap refused block", "cap exited approval"])("checks authority after opening: %s", async scenario => {
     const cap = scenario.startsWith("cap ");
     const refusal = scenario.includes("refused"), exited = scenario === "cap exited approval";
@@ -145,9 +145,10 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
             throw new Error(`runner_task_admission_rejected: ${reason}`);
           }
           if (exited) throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "process_not_running", providerTurnIssued: false });
-          if (scenario === "cap source Stop") await db.update(heartbeatRuns).set({ resultJson: {
-            personStopHeld: { userId: person, pressedAt: new Date().toISOString() },
-          } }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, source)));
+          if (scenario.startsWith("cap source Stop")) await db.update(heartbeatRuns).set({ resultJson: scenario.endsWith("pending")
+            ? { personStop: { userId: person, requestedAt: new Date().toISOString(), pending: [randomUUID()] } }
+            : { personStopHeld: { userId: person, pressedAt: new Date().toISOString() } },
+          }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, source)));
           if (scenario === "Stop") await db.update(heartbeatRuns).set({ resultJson: { cancelledByActorType: "user",
             executionCancellation: { state: "requested", requestedAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, runId));
           return null;
@@ -184,7 +185,7 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
       }
       if (cap && stopped) {
         const [current] = await db.select().from(issues).where(eq(issues.id, issueId));
-        if (scenario === "cap source Stop") {
+        if (scenario.startsWith("cap source Stop")) {
           expect(current).toMatchObject({ status: "in_progress", unblockDescriptor: null });
           expect(run!.resultJson?.startupCancellation).toMatchObject({ errorCode: "operator_interrupted" });
           await heartbeatService(db).cancelRun(runId, "Recovered durable native run cancellation", {

@@ -583,6 +583,23 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     expect((await w.comment(next, w.targets[0]!.id)).status).toBe(201);
   }, 120_000);
 
+  it.each(["promotion", "queued"])("a pending source Stop holds the continuation at %s and stays stopped after confirmation", async stage => {
+    const w = await world(), t = await w.task();
+    const { run, retries } = await w.cappedRun(t);
+    const cap = retries[0]!, { db, companyId } = w;
+    if (stage === "queued") expect(await w.promote(cap)).toMatchObject({ outcome: "promoted" });
+    const source = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.runId));
+    const press = { personStop: { requestedAt: new Date().toISOString(), userId, pending: [randomUUID()] } };
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(press)}::jsonb` }).where(source);
+    if (stage === "promotion") expect(await w.promote(cap)).toMatchObject({ outcome: "gate_suppressed", errorCode: "operator_interrupted" });
+    else expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: cap.id,
+      expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled", errorCode: "operator_interrupted" });
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} #- '{personStop,pending}'` }).where(source);
+    expect(await w.promote(cap)).toMatchObject({ outcome: "not_promoted" });
+    await expectStopped(w, t);
+    expect((await w.outcome(t, run.runId)).retries).toMatchObject([{ status: "cancelled", startedAt: null }]);
+  }, 120_000);
+
   it.each(["source", "older run", "system"])("after queueing the cap continuation, check the Stop on: %s", async scenario => {
     const w = await world(), t = await w.task();
     const { db, companyId } = w;

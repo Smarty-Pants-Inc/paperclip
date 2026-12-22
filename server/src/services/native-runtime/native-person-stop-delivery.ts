@@ -84,7 +84,7 @@ function holdsStop(press: Press, attempts: Attempt[]) {
  * fallback cutoff for returning a person's messages. */
 export function capSourceTurnStopped(runId: string, result: Run["resultJson"]) {
   const { mark, presses, attempts } = readRecords(result, runId);
-  if (mark && personStopOutcome(result) !== "confirmed") return false;
+  if (mark?.pending !== undefined) return personStopOutcome(result) !== null;
   if (!presses.length) return Boolean(result?.personStopHeld || mark?.requestedAt);
   return presses.some(press => press.target === "startup" || holdsStop(press, attempts));
 }
