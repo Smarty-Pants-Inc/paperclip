@@ -11,7 +11,8 @@ import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
-import { verifyIssueMonitorWake } from "../issue-monitors.js";
+import { eligibleIssueMonitorWait, verifyIssueMonitorWake } from "../issue-monitors.js";
+import { buildIssueMonitorTriggeredPatch, normalizeIssueExecutionPolicy } from "../issue-execution-policy.js";
 import { pendingHeldReview } from "../held-github-review.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import {
@@ -22,7 +23,7 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, crashSourceStillSaved, piCutDecisionPending } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
@@ -5719,11 +5720,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
+          let automaticCut = false;
+          let missedMonitor: string | null = null;
           delete enrichedContextSnapshot.requireSameSession;
           delete enrichedContextSnapshot.settledDependencyDecision;
           delete enrichedContextSnapshot.savedPersonDecision;
           delete enrichedContextSnapshot.crashStatusVersion;
           delete enrichedContextSnapshot.crashStatusDecisionId;
+          delete enrichedContextSnapshot.piCutDecisionId;
           let reconciledRecoveryActionId: string | null = null;
           let reconciledRestoreRetryCount: number | null = null;
           if (executionReconciliationWake) {
@@ -5835,7 +5839,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // recorded (active or already finished, from a person's Retry or
             // saved input) consumes it, and a task that moved to review gets none.
             keptCrash = requiresCrashResume(action.evidence);
-            const staleCrash = keptCrash && !crashDecisionCurrent(issue, action.evidence);
+            const cut = typeof action.evidence.piCutDecisionId === "string";
+            const staleCrash = (keptCrash || cut) && !crashDecisionCurrent(issue, action.evidence);
+            if (cut && !staleCrash && typeof action.evidence.piCutMonitorAt === "string" &&
+                issue.monitorNextCheckAt?.toISOString() === action.evidence.piCutMonitorAt) {
+              if (issue.monitorNextCheckAt.getTime() > Date.now()) return { kind: "deferred" as const };
+              missedMonitor = action.evidence.piCutMonitorAt;
+            }
             // A run stood down before any work (a dispatch refusal or a
             // pre-dispatch resource wait) never continued it.
             const freshRecordedAt = readNonEmptyString(parseObject(action.evidence.freshContinuation).recordedAt);
@@ -5855,6 +5865,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   delivery: intervening ? "delivered" : "invalidated", continuationRunId: intervening?.id ?? null });
                 return { kind: "skipped" as const };
               }
+            }
+            if (cut) {
+              if ((!keptCrash && action.evidence.piCutNoCheckpoint !== true) ||
+                  await piCutDecisionPending(tx as unknown as Db, issue.companyId, issue.id)) return { kind: "deferred" as const };
+              automaticCut = true;
+              enrichedContextSnapshot.piCutDecisionId = action.evidence.piCutDecisionId;
             }
             const [reconciledRun] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sourceRunId),
@@ -5881,6 +5897,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   primaryId: action.id, delivery: "invalidated" });
                 return { kind: "skipped" as const };
               }
+            }
+            if (keptCrash || cut) {
               // The task lock validated this watchdog's receipt. Carry it through checkout and final dispatch.
               enrichedContextSnapshot.crashStatusVersion = issue.statusVersion;
               enrichedContextSnapshot.crashStatusDecisionId = issue.lastStatusDecisionId;
@@ -5949,7 +5967,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A maintenance run cannot deliver task work. Check its recovery owner
           // before locking a pending continuation for delivery.
           const maintenance = submitsNoTaskOpening(enrichedContextSnapshot);
-          const shouldCheckUndeliveredContinuation = !systemWake && !executionReconciliationWake && !executionBlocker;
+          // Fork: the scheduler's claimed check may be the cut turn's own follow-up.
+          // Its exact deadline and claim are verified under this task lock above.
+          const monitorAt = systemWake && reason === "issue_monitor_due" && opts.requestedByActorType === "system" &&
+            opts.requestedByActorId === "heartbeat_scheduler" ? issueStateGuard?.monitorNextCheckAt : undefined;
+          const shouldCheckUndeliveredContinuation = (!systemWake || !!monitorAt) && !executionReconciliationWake && !executionBlocker;
           const readPending = () => undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId });
           const [, readyContinuation] = await Promise.all([
             shouldRearmFreshContinuation
@@ -5957,7 +5979,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               : null,
             shouldCheckUndeliveredContinuation && !maintenance ? readPending() : null,
           ]);
-          if ((systemWake || maintenance) && await recoveryOwnsAutomaticWake(tx as unknown as Db,
+          const scheduledDelivery = !!monitorAt && readyContinuation?.monitorAt === monitorAt;
+          if (((systemWake && !scheduledDelivery) || maintenance) && await recoveryOwnsAutomaticWake(tx as unknown as Db,
               issue.companyId, issue.id, agentId, maintenance || !executionBlocker)) {
             if (isManualContextCompactionWake()) throw new ContextCompactionError("agent_busy",
               "Available when the agent finishes recovering this task.");
@@ -5969,7 +5992,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             return { kind: "skipped" as const };
           }
-          const pendingContinuation = maintenance && shouldCheckUndeliveredContinuation ? await readPending() : readyContinuation;
+          const pendingContinuation = systemWake && !scheduledDelivery ? null
+            : maintenance && shouldCheckUndeliveredContinuation ? await readPending() : readyContinuation;
           // Run detail names one failed run. Never substitute another run's crash decision.
           const continuationToDeliver = pendingContinuation?.requireSameSession && opts.failedRunId &&
             opts.failedRunId !== pendingContinuation.sourceRunId ? null : pendingContinuation;
@@ -5981,6 +6005,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               delete enrichedContextSnapshot.forceFreshSession;
             const explicitReset = opts.requestedByActorType === "user" && !opts.taskRetryRequestId && opts.contextSnapshot?.forceFreshSession === true;
             keptCrash = continuationToDeliver.requireSameSession === true && !explicitReset;
+            if (scheduledDelivery) {
+              if (await piCutDecisionPending(tx as unknown as Db, issue.companyId, issue.id)) return { kind: "deferred" as const };
+              enrichedContextSnapshot.piCutDecisionId = continuationToDeliver.piCutDecisionId;
+              enrichedContextSnapshot.crashStatusVersion = issue.statusVersion;
+              enrichedContextSnapshot.crashStatusDecisionId = issue.lastStatusDecisionId;
+            }
           }
           if (keptCrash) enrichedContextSnapshot.requireSameSession = true;
           // Fork: recheck while holding the task lock. A message or Retry
@@ -7392,7 +7422,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             resolveResponsibleUserId: () => resolveQueuedResponsibleUserId(issue, tx),
             async recordContinuationDelivery(runId) {
               // Bind an automatic crash continuation to its run before dispatch can read the decision.
-              if (ownsReconstructionContinuation || (keptCrash && reconciledSourceRunId)) {
+              if (ownsReconstructionContinuation || ((keptCrash || automaticCut) && reconciledSourceRunId)) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
                   continuationDelivery: "delivered", continuationRunId: runId,
                 })}::jsonb` }).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
@@ -7408,6 +7438,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          // Fork: once the watchdog supplied a missed check, a late scheduler must
+          // not deliver it again. Consume only this monitor under the admission lock.
+          if (missedMonitor) {
+            const [current] = await tx.select().from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+            const now = new Date();
+            if (current && eligibleIssueMonitorWait(current, agentId, now) === missedMonitor) {
+              const patch = buildIssueMonitorTriggeredPatch({ issue: current, policy: normalizeIssueExecutionPolicy(current.executionPolicy), triggeredAt: now });
+              await tx.update(issues).set({ ...patch, updatedAt: now }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+              await notifyStatusCardIssueChange(tx, issue.companyId);
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+              await logActivity(tx as unknown as Db, { companyId: issue.companyId, actorType: "system", actorId: "execution-recovery",
+                action: "issue.monitor_triggered", entityType: "issue", entityId: issue.id, runId: newRun.id,
+                details: { source: "execution.reconciled", nextCheckAt: missedMonitor, attemptCount: patch.monitorAttemptCount } }, issueActivityPublications);
+            }
+          }
           // The new run is now the latest attempt under this issue lock. Leave
           // one visible record for the person, not a wake or a task-wide hold.
           if (heldRunId && liveRestartIds.length) {

@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
-import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, piCutWatchdog } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
@@ -148,7 +148,7 @@ export async function invalidateReassignedCrash(tx: Db, companyId: string, issue
     || '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"reassigned"}'::jsonb` })
     .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.returnOwnerAgentId, agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
-      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.status, "resolved"),
+      or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), piCutWatchdog()), eq(issueRecoveryActions.status, "resolved"),
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`))
     .returning({ id: issueRecoveryActions.id });
   for (const row of retired) await settleCoalescedFreshContinuationHolds(tx, { companyId, primaryId: row.id, delivery: "invalidated" });
@@ -156,7 +156,7 @@ export async function invalidateReassignedCrash(tx: Db, companyId: string, issue
 
 export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
   /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
-  sessionKept: boolean; requireSameSession?: true };
+  sessionKept: boolean; requireSameSession?: true; monitorAt?: string; piCutDecisionId?: string };
 
 /** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
 export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string }): Promise<UndeliveredContinuation | null> {
@@ -169,7 +169,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   if (!record) return null;
   // A person can still send a message or press Retry after parking a task. The old
   // system continuation no longer supplies the lineage or policy for that request.
-  if (requiresCrashResume(record.evidence)) {
+  if (requiresCrashResume(record.evidence) || record.evidence.piCutDecisionId) {
     const [task] = await tx.select({ status: issues.status, statusVersion: issues.statusVersion,
       lastStatusDecisionId: issues.lastStatusDecisionId }).from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId)));
@@ -186,6 +186,9 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
     sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
   if (intervening) return null;
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
+    // Fork: only the matching scheduled check can take this cut's delayed delivery.
+    ...(typeof record.evidence.piCutDecisionId === "string" && typeof record.evidence.piCutMonitorAt === "string"
+      ? { monitorAt: record.evidence.piCutMonitorAt, piCutDecisionId: record.evidence.piCutDecisionId } : {}),
     sessionKept: freshContinuationKeepsSession(record.evidence),
     ...(requiresCrashResume(record.evidence) ? { requireSameSession: true } : {}) };
 }
