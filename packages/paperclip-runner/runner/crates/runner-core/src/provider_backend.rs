@@ -4220,6 +4220,17 @@ impl CodexCommandExecutor {
                 {
                     next_state.config.model = config.model.clone();
                 }
+                // Fork: a kept Pi session can move to a successor provider pack, whose driver
+                // has its own path. On the same condition as the model (a fresh run, and no
+                // provider process), the next launch runs the controller's command. A relative
+                // path is not taken, so the profile check below refuses it like any other change.
+                if config.provider == "pi_rpc"
+                    && self.awaiting_new_run_attach
+                    && next_state.provider_process_generation > 0
+                    && config.command.is_absolute()
+                {
+                    next_state.config.command = config.command.clone();
+                }
             }
             if config != next_state.config {
                 return Err(DurableRunnerError::invalid(
