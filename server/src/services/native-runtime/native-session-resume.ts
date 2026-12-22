@@ -25,6 +25,7 @@ import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { preTurnFailure } from "./pre-turn-session.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import type { KeptPiCrash } from "./native-terminal-hold.js";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
@@ -567,7 +568,6 @@ async function isUnstartedInheritedFollowUp(
     processPid: number | null; processGroupId: number | null; processStartedAt: Date | null;
     runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
 ): Promise<boolean> {
-  if (run.supersededByFreshContinuation) return false;
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
   const identity = record(checkpoint.identity);
   if (run.runtimeMode !== "native" || !["failed", "cancelled"].includes(run.status) ||
@@ -575,6 +575,12 @@ async function isUnstartedInheritedFollowUp(
       record(run.runnerProfileJson.nativeControllerRecovery).schema === "paperclip.native-controller-recovery.v1" ||
       identity.sessionId !== input.normalizedSessionId || typeof identity.runId !== "string" ||
       checkpoint.activeTurnId != null || (Array.isArray(checkpoint.pendingRuntimeRequests) && checkpoint.pendingRuntimeRequests.length > 0)) return false;
+  // A recorded continuation revokes the failed writer, not the predecessor's conversation.
+  // Only skip it to the exact inherited checkpoint (source fields and cursor checked above).
+  if (run.status === "failed" && identity.runId === run.id && identity.companyId === input.companyId
+    && identity.agentId === input.agentId && identity.issueId === input.issueId && checkpoint.cursor == null
+    && await preTurnFailure(db, { ...input, runId: run.id })) return true;
+  if (run.supersededByFreshContinuation) return false;
   // Upstream: a failed run that never opened its session left no provider work. Upstream takes this shortcut only for
   // a run with no process identity, its own session identity, no cursor and no controller recovery; any of those may
   // mean a turn started.
