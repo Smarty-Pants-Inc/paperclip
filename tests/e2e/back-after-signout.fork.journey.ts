@@ -76,19 +76,21 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       heard.add(told);
       seen.push(told.split(" ").slice(2).join(" "));
     });
-    // Until it is loaded anew, a request comes from the kept page itself.
-    page.on("request", request => {
-      const { pathname } = new URL(request.url());
-      if (seen[0]?.startsWith("returned") && !seen.includes("loaded anew") && pathname.startsWith("/api/")) seen.push(`asked for ${pathname.split("/").at(-1)}`);
-    });
     await context.addInitScript(body => {
       if (window !== window.top) return;
       const tell = (line: string) => console.log(`kept-page ${performance.timeOrigin + performance.now()} ${line}`);
       tell("loaded anew"); // A page from the browser's memory does not run this again.
       const visible = () => [...document.querySelectorAll("p, span, div")].some(node =>
         node.textContent === body && (node as HTMLElement).checkVisibility({ visibilityProperty: true }));
+      let back = false;
+      const post = BroadcastChannel.prototype.postMessage;
+      BroadcastChannel.prototype.postMessage = function (message) {
+        if (back) { back = false; tell("spoke to the other tabs"); } // Once is enough.
+        return post.call(this, message);
+      };
       window.addEventListener("pageshow", event => {
         if (!event.persisted) return;
+        back = true;
         const start = performance.now();
         // The very first moment: what the browser may draw before any other code of the page has run.
         tell(`returned ${visible() ? "shown" : "hidden"}`);
@@ -119,7 +121,7 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     const nothingShown = async (scenario: string) => {
       await back(scenario);
       expect.soft(seen.filter(line => /shown|^text/.test(line)), `${scenario}: nothing of the kept page is shown`).toEqual([]);
-      expect.soft(seen.filter(line => line.startsWith("asked")), `${scenario}: the kept page asks the server for nothing`).toEqual([]);
+      expect.soft(seen.filter(line => line.startsWith("spoke")), `${scenario}: the kept page shares no reads any more`).toEqual([]);
     };
     const leave = async (tab: Page) => {
       await openTask(tab);
@@ -131,7 +133,8 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     await leave(page);
     await context.route(`${origin}/api/**`, () => {});
     await back("signed in, no answer from the server");
-    expect(seen.some(line => line.startsWith("text after")), "the kept page shows the text without an answer from the server").toBe(true);
+    expect(seen, "the kept page shows the text without an answer from the server").toContainEqual(expect.stringMatching(/^text after/));
+    await expect.poll(() => seen, { message: "and shares its reads with the other tabs again", timeout: 10_000 }).toContain("spoke to the other tabs");
     await context.unroute(`${origin}/api/**`);
     const owner = await page.evaluate(() => localStorage.getItem("paperclip:browser-data-owner"));
 
