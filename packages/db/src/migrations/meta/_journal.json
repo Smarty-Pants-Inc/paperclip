@@ -4149,8 +4149,15 @@
     {
       "idx": 601,
       "version": "7",
-      "when": 1797876182517,
-      "tag": "0601_invite_primary_agent",
+      "when": 1797911737899,
+      "tag": "0601_human_assignment_wake_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 608,
+      "version": "7",
+      "when": 1797911737906,
+      "tag": "0608_invite_primary_agent",
       "breakpoints": true
     }
   ]

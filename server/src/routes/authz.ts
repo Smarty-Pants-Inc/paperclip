@@ -4,7 +4,7 @@ import { forbidden, HttpError, unauthorized } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { ownerPrimaryAccess, responsibleUserAuthzShadowMode } from "../services/authorization.js";
 import { assertNotSupportSession, isSkillTestTaskHiddenFrom } from "../services/cloud-support-session.js";
-import { dashboardConversationReadable, type DashboardConversationFields } from "../services/responsibility-privacy.js";
+import { dashboardConversationReadable, ownerRuleCoversTask, type DashboardConversationFields } from "../services/responsibility-privacy.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
 function throwOrShadowResponsibleUserCompanyAccessDeny(
@@ -171,6 +171,10 @@ export function assertBoard(req: Request, controlPage?: BoardControlPage) {
   if (req.actor.type !== "board") {
     throw boardAccessRequired(req, controlPage);
   }
+}
+
+export function isProfileLockedBoardKey(req: Request): boolean {
+  return req.actor.source === "board_key" && Boolean(req.actor.keyLockedProfile);
 }
 
 export function hasBoardOrgAccess(req: Request) {
@@ -382,7 +386,7 @@ export async function getAccessibleResource<T extends { companyId: string } & Da
   // Say why, rather than that the task is missing. Lists leave it out by the same rule.
   if (resolved && hasCompanyAccess(req, resolved.companyId) && isSkillTestTaskHiddenFrom(req.actor, resolved)) assertNotSupportSession(req.actor);
   if (!resolved || !hasCompanyAccess(req, resolved.companyId) || (!dashboardConversationReadable(req.actor, resolved)
-      && !(req.app?.locals.paperclipDb && await ownerPrimaryAccess(req.app.locals.paperclipDb, req.actor, resolved.companyId)))) {
+      && !(ownerRuleCoversTask(resolved) && req.app?.locals.paperclipDb && await ownerPrimaryAccess(req.app.locals.paperclipDb, req.actor, resolved.companyId)))) {
     res.status(404).json(notFoundBody);
     return null;
   }
