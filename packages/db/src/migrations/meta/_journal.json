@@ -4149,8 +4149,15 @@
     {
       "idx": 601,
       "version": "7",
-      "when": 1797909952853,
-      "tag": "0601_onepassword_pointer_index",
+      "when": 1797911737899,
+      "tag": "0601_human_assignment_wake_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 602,
+      "version": "7",
+      "when": 1797939586208,
+      "tag": "0602_onepassword_pointer_index",
       "breakpoints": true
     }
   ]

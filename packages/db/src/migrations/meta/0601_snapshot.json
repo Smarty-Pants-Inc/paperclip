@@ -1,5 +1,5 @@
 {
-  "id": "ecc85f15-5e06-4ac6-95ab-7bd9f6b2c4a5",
+  "id": "5f6b140b-8eb4-4b5c-9327-31f31833f18e",
   "prevId": "321f8c01-6cf6-4646-8b43-a01d2004a29a",
   "version": "7",
   "dialect": "postgresql",
@@ -4450,6 +4450,34 @@
           ],
           "isUnique": false,
           "where": "\"agent_wakeup_requests\".\"run_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_human_assignment_idx": {
+          "name": "agent_wakeup_requests_human_assignment_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "left(coalesce(\"payload\"->>'issueId', \"payload\"->>'taskId',\n        \"payload\"->'_paperclipWakeContext'->>'issueId', \"payload\"->'_paperclipWakeContext'->>'taskId'), 36)",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"run_id\" IS NULL AND \"agent_wakeup_requests\".\"reason\" = 'issue_human_assignment' AND \"agent_wakeup_requests\".\"status\" = 'completed'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -21983,28 +22011,6 @@
           "isUnique": true,
           "where": "\"company_secrets\".\"scope\" = 'user' and \"company_secrets\".\"deleted_at\" is null",
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "company_secrets_onepassword_reference_uq": {
-          "name": "company_secrets_onepassword_reference_uq",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "external_ref",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"company_secrets\".\"provider\" = 'onepassword' and \"company_secrets\".\"scope\" = 'company' and \"company_secrets\".\"deleted_at\" is null",
-          "concurrently": true,
           "method": "btree",
           "with": {}
         }

@@ -980,6 +980,8 @@
     "server/src/__tests__/privacy-production-review.test.ts": 16213,
     "server/src/__tests__/private-hostname-guard.test.ts": 929,
     "server/src/__tests__/private-json-etag.test.ts": 1032,
+    "server/src/__tests__/private-work-switch-races.fork.integration.test.ts": 75060,
+    "server/src/__tests__/private-work-switch.fork.integration.test.ts": 78260,
     "server/src/__tests__/product-telemetry.test.ts": 9385,
     "server/src/__tests__/project-delete-references.test.ts": 9138,
     "server/src/__tests__/project-environments-perf.test.ts": 2189,

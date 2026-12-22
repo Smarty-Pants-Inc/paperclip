@@ -1133,12 +1133,17 @@ export function TaskChatComposer({
     return () => { mutations?.disconnect(); sizes?.disconnect(); };
   }, [phoneRowElement, fitPhoneRow]);
   const previousTakeoverVisibleRef = useRef(takeoverVisible);
+  // Ours: a card can leave by itself (a Seen card moves under its note). Take focus only when the person used this card and nothing else has focus.
+  const usedTakeoverIdRef = useRef<string | null>(null);
+  const markTakeoverUsed = () => { usedTakeoverIdRef.current = takeover?.id ?? null; };
+  const previousTakeoverIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit) {
-      requestAnimationFrame(() => editorRef.current?.focus());
+    if (previousTakeoverVisibleRef.current && !takeoverVisible && !queuedEdit && usedTakeoverIdRef.current === previousTakeoverIdRef.current) {
+      requestAnimationFrame(() => { if (!document.activeElement || document.activeElement === document.body) editorRef.current?.focus(); });
     }
     previousTakeoverVisibleRef.current = takeoverVisible;
-  }, [queuedEdit, takeoverVisible]);
+    previousTakeoverIdRef.current = takeoverVisible ? takeover?.id ?? null : null;
+  }, [queuedEdit, takeover?.id, takeoverVisible]);
 
   const canResetPausedConversation = conversationMode && !queuedEdit && body.trim() === "/new" && attachments.length === 0;
 
@@ -1771,6 +1776,8 @@ export function TaskChatComposer({
           inert={Boolean(onWelcomeChoicesRevealed) && !revealChoices}
           data-onboarding-choices-animation={onWelcomeChoicesRevealed ? "true" : undefined}
           onClick={scrubbedCompact ? expandFromScrub : undefined}
+          onClickCapture={markTakeoverUsed}
+          onKeyDownCapture={markTakeoverUsed}
           onAnimationEnd={event => {
             if (revealChoices && event.target === event.currentTarget && document.visibilityState === "visible") {
               onWelcomeChoicesRevealed?.();
