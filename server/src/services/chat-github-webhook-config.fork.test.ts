@@ -27,18 +27,22 @@ describe("GitHub App webhook recovery beside the app's other events", () => {
       { ...delivery, event: "projects_v2_item", action: "edited", repository_id: null },
       { ...delivery, event: "repository_dispatch", action: "Deploy-42.production" },
       { ...delivery, event: "check_run", guid: "not-a-guid", status_code: "OK", installation_id: "none" },
+      { ...delivery, id: 0, event: "check_run", installation_id: 0, repository_id: 1.5 },
     ];
-    const fetch = vi.fn(async () => losslessJson([others[0], delivery, others[1], others[2]]));
+    const fetch = vi.fn(async () => losslessJson([others[0], delivery, ...others.slice(1)]));
     const result = await listGitHubAppWebhookDeliveries({ fetch, appToken });
-    expect(result.deliveries.map((item) => [item.event, item.statusCode])).toEqual([["other", null], ["issue_comment", 502], ["other", null], ["other", null]]);
+    expect(result.deliveries.map((item) => [item.event, item.statusCode])).toEqual([["other", null], ["issue_comment", 502], ["other", null], ["other", null], ["other", null]]);
     // Their times still move the scan on.
-    expect(result.deliveries.map((item) => item.deliveredAt)).toEqual([deliveredAt, deliveredAt, deliveredAt, deliveredAt]);
+    expect(result.deliveries.map((item) => item.deliveredAt)).toEqual(Array(5).fill(deliveredAt));
   });
 
   it("says which call and which field of an answer it could not read, and nothing of its content", async () => {
     const failure = async (work: Promise<unknown>) => await work.then(() => null, (error: Error) => error);
     const list = await failure(listGitHubAppWebhookDeliveries({ fetch: vi.fn(async () => losslessJson([{ ...delivery, installation_id: "private-value" }])), appToken }));
     expect(list?.message).toBe("GitHub webhook recovery could not be confirmed (github_webhook_recovery_invalid_response; call deliveries; field installation_id).");
+    // A number that is no id is refused on a row that counts.
+    const zero = await failure(listGitHubAppWebhookDeliveries({ fetch: vi.fn(async () => losslessJson([{ ...delivery, installation_id: 0 }])), appToken }));
+    expect(zero?.message).toBe("GitHub webhook recovery could not be confirmed (github_webhook_recovery_invalid_response; call deliveries; field installation_id).");
     const page = await failure(listGitHubAppWebhookDeliveries({ fetch: vi.fn(async () => losslessJson([], { link: "<https://private.example/x>; rel=\"next\"" })), appToken }));
     expect(page?.message).toBe("GitHub webhook recovery could not be confirmed (github_webhook_recovery_invalid_response; call deliveries; field link).");
     const config = await failure(readGitHubAppWebhookConfig({ fetch: vi.fn(async () => losslessJson({ url: "http://private.example", content_type: "json", insecure_ssl: "0" })), appToken }));

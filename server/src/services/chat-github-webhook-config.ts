@@ -309,7 +309,8 @@ async function readLosslessJson(
       new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)),
       (key: string, value: unknown, context?: { source?: string }) => {
         if (ID_KEYS.has(key) && typeof value === "number") {
-          return decimalId(context?.source);
+          // The digits as they came. Whether they are an id is asked where one is used, not of rows and fields nobody reads.
+          return typeof context?.source === "string" ? context.source : invalidResponse();
         }
         return value;
       },
