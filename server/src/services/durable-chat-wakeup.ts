@@ -80,6 +80,22 @@ export async function authorizeCommittedChatResponse(
   await authority(tx, input);
 }
 
+type InboundChatSenderAuthority = (tx: Db, input: { companyId: string; issueId: string; commentId: string }) => Promise<boolean>;
+
+const inboundChatSenderAuthorities = new WeakMap<Db, InboundChatSenderAuthority>();
+
+/** The live chat service answers whether the sender of an inbound chat message may still start work. */
+export function registerInboundChatSenderAuthority(db: Db, authority: InboundChatSenderAuthority): () => void {
+  inboundChatSenderAuthorities.set(db, authority);
+  return () => {
+    if (inboundChatSenderAuthorities.get(db) === authority) inboundChatSenderAuthorities.delete(db);
+  };
+}
+
+export function inboundChatSenderAuthority(db: Db): InboundChatSenderAuthority | undefined {
+  return inboundChatSenderAuthorities.get(db);
+}
+
 export interface FailedChatRunRetryAuthorizationInput {
   phase: "admission" | "promotion" | "execution";
   wakeupRequestId: string | null;
