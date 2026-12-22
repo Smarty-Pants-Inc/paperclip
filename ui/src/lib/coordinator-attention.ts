@@ -1,4 +1,4 @@
-import { attentionReceiptText, type AttentionItem, type AttentionFeedView, type AttentionPersonalView, type DecisionHistoryItem, type DecisionHistoryOutcomeFilter, type DecisionHistoryScope } from "@paperclipai/shared";
+import { attentionReceiptText, STUCK_TASK_CARD_REASON, type AttentionItem, type AttentionFeedView, type AttentionPersonalView, type DecisionHistoryItem, type DecisionHistoryOutcomeFilter, type DecisionHistoryScope } from "@paperclipai/shared";
 import { queryKeys } from "./queryKeys";
 import { isInlineResolvable } from "./attention";
 
@@ -49,6 +49,10 @@ function coordinatorCardAsk(item: AttentionItem, taskTitle: string | null): stri
 
 /** The context under a card's heading: what happened and what you can do about it. */
 export function coordinatorCardDetail(item: AttentionItem, detailLine: string | null): string | null {
+  if (item.whyNow === STUCK_TASK_CARD_REASON) {
+    const count = item.detail?.kind === "blocker" ? item.detail.blockedTaskCount ?? 0 : 0;
+    return count > 0 ? `It's holding up ${count} ${count === 1 ? "task" : "tasks"}. ${STUCK_TASK_CARD_REASON}` : STUCK_TASK_CARD_REASON;
+  }
   if (item.sourceKind === "blocker_attention" && item.detail?.kind === "blocker" && !item.detail.blockingIssue) {
     const count = item.detail.blockedTaskCount ?? 0;
     const holding = count > 0 ? `It's holding up ${count} ${count === 1 ? "task" : "tasks"}, and no` : "No";
