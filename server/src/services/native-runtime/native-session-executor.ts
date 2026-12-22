@@ -25720,7 +25720,17 @@ async function createRunnerdBackendWithinSessionClaim(
     return true;
   };
 
+  // Fork: make up for a skipped early load before any local copy is trusted, so that an outdated
+  // copy cannot stand in for the stored backup. It loads once, and only if this run skipped it.
+  const loadDeferredDurableHarness = async (): Promise<void> => {
+    if (!durableHarnessDeferred) return;
+    durableHarnessDeferred = false;
+    await (input.restartRecovery && startsInOwnSandbox(remoteTarget)
+      ? restoreInterruptedStartHarness(input, root) : restoreDurableHarnessForExecution(input.db, input.execution, root));
+  };
+
   const loadInterruptedStartBackup = async (): Promise<VerifiedHarnessBackup | null> => {
+    await loadDeferredDurableHarness();
     const verify = () => verifyNativeHarnessBackupStreamed({ root, execution: input.execution, runnerInstanceId: input.runnerInstanceId });
     const local = await verify();
     if (local) return local;
@@ -26275,20 +26285,16 @@ async function createRunnerdBackendWithinSessionClaim(
                       if (unsentAttachPending()) {
                         throw new Error("runner_harness_state_mismatch: retired_attachment_source_unproven");
                       }
+                      // Only for a state that a backup can decide.
+                      if (state.incompleteReason === "unavailable" || restartableBootstrapState(state)) await loadDeferredDurableHarness();
                       const decision = await resolveResumedIncompleteHarnessRecovery({
                         root,
-                        backupAvailable,
+                        backupAvailable: harnessBackupHoldsSession(root, undefined),
                         incompleteReason: state.incompleteReason,
                         reusableLeaseConfigured: remoteTarget.reusableLeaseConfigured,
                         restartableBootstrap: restartableBootstrapState(state),
-                        // Fork: only when this run skipped the early load, and only for a state that a backup can decide.
-                        restoreDurableBackup: async () => {
-                          if (!durableHarnessDeferred
-                            || (state.incompleteReason !== "unavailable" && !restartableBootstrapState(state))) return;
-                          durableHarnessDeferred = false;
-                          await (input.restartRecovery && startsInOwnSandbox(remoteTarget)
-                            ? restoreInterruptedStartHarness(input, root) : restoreDurableHarnessForExecution(input.db, input.execution, root));
-                        },
+                        // Fork: loaded above if this run skipped its early load; otherwise the early load has already read it.
+                        restoreDurableBackup: async () => undefined,
                         takeProvenBootstrapRestart: async () =>
                           await moveInterruptedBootstrapSessionAside()
                           && takeRemoteBootstrapRestartProof(input.execution.binding.runId),
