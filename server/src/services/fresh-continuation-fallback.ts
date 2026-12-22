@@ -1217,16 +1217,19 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: an earlier failed upload may now be a refused controller
   // recovery. Use the first attempt's timing, never as permission to retry.
   const transfer = coordinator?.failureDetail?.transferRetryAfterMs;
+  const personDelivery = personInput && delivery === "saved_input";
   if (signIn || ((typeof transfer === "number" || failedAtRunnerStageUpload(run))
     && await readProviderAttemptOutcome(tx, { companyId, runId: run.id, sinceSeq: 0 }) === "provider_not_started")) {
-    const retryAt = transferRetryAt({ failedAt: run.finishedAt, runId: run.id, attempt: consecutive + 1,
-      retryAfterMs: typeof transfer === "number" ? transfer : undefined });
+    // Fork: a waiting person owes the provider's delay, not our spread.
+    const requested = typeof transfer === "number" && Number.isInteger(transfer) && transfer >= 0 && transfer <= 600_000 ? transfer : 0;
+    const retryAt = personDelivery ? new Date(run.finishedAt.getTime() + requested)
+      : transferRetryAt({ failedAt: run.finishedAt, runId: run.id, attempt: consecutive + 1, retryAfterMs: requested });
     if (retryAt > now) return { kind: "backoff", retryAt };
   }
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
     ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
-  if (hourlyBackoff && (!personInput || delivery !== "saved_input")) return hourlyBackoff;
+  if (hourlyBackoff && !personDelivery) return hourlyBackoff;
 
   // (d) Continue: fence the old workspace epoch, settle every hold of the run,
   // release the Blocked status this failure owns, and record one continuation.

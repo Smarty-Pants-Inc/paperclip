@@ -416,11 +416,11 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
   realProcessIt.each(["recorded", "waiting comment", "later Send", "foreign events", "provider started", "superseded writer", "late work",
     "writer changed", "late settlement", "controller checkpoint", "provider event", "reset", "pointer B",
     "no copy on another session", "unrelated pointer", "wrong session", "repeat recorded", "repeat waiting comment", "repeat with work",
-    "four upload losses"])(
+    "four upload losses", "four then waiting comment", "provider delay waiting comment"])(
     "passes a refused Runner-stage upload only to the last committed writer: %s", async mode => {
     const waiting = mode.endsWith("waiting comment") || mode === "later Send";
     const actor = waiting ? commenter : owner;
-    const lost = await lostUpload(actor, mode === "four upload losses" ? 4 : mode.startsWith("repeat") ? 2 : 1);
+    const lost = await lostUpload(actor, mode.startsWith("four") ? 4 : mode.startsWith("repeat") ? 2 : 1);
     const previous = lost.prior;
     const f = { ...lost, commentId: randomUUID() };
     if (mode === "pointer B" || mode === "unrelated pointer") {
@@ -459,8 +459,17 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       await park(f);
     }
     const release = await occupySlot();
-    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused",
-      now: new Date(Date.now() + 8 * 60_000) }))
+    let now = new Date(Date.now() + 8 * 60_000);
+    if (mode === "four then waiting comment") now = new Date();
+    if (mode === "provider delay waiting comment") {
+      const ended = (await runs(f.issueId)).at(-1)!.finishedAt!;
+      await db.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
+        || '{"transferRetryAfterMs":93000}'::jsonb` }).where(eq(nativeRunFinalizations.runId, f.runId));
+      const wait = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now: ended });
+      now = new Date(ended.getTime() + 93_000);
+      expect(wait).toEqual({ kind: "backoff", retryAt: now });
+    }
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
       .toMatchObject({ kind: "continued", delivery: waiting ? "saved_input" : "recorded" });
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     if (waiting) await drain();
@@ -495,7 +504,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const selected = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: f.issueId, normalizedSessionId: previous.nativeSessionId!,
       currentRunId: carrier.id, beforeCreatedAt: carrier.createdAt });
     const keep = ["waiting comment", "recorded", "foreign events", "pointer B", "no copy on another session", "repeat recorded", "repeat waiting comment",
-      "four upload losses"].includes(mode);
+      "four upload losses", "four then waiting comment", "provider delay waiting comment"].includes(mode);
     expect.soft(selected?.id).toBe(keep ? previous.id : f.runId);
     await release();
     await drain();
