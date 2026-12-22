@@ -1226,6 +1226,27 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
 }
 
+/**
+ * Whether this actor may use a primary agent link half as its sender: an agent on a live run in the half's
+ * company, with a standard credential, not narrowed to anyone but the link's person, that is now the current
+ * primary agent of the link's person as an active member. Never `decidePrimaryAgentControl`: a worker acting for
+ * the person, another person's primary agent and an agent with no person are all refused here. The messaging
+ * layer adds the run's own responsible person and its post-lock checks on top.
+ */
+export async function currentPrimaryAgentLinkSender(
+  db: Db | DbTransaction,
+  actor: AuthorizationActor,
+  companyId: string,
+  link: { companyId: string; userId: string },
+): Promise<boolean> {
+  if (actor.type !== "agent" || !actor.agentId || !actor.runId || actor.companyId !== companyId) return false;
+  if (link.companyId !== companyId) return false;
+  if (actor.keyScope && actor.keyScope.kind !== "standard") return false;
+  if (actor.authorizingUserId && actor.authorizingUserId !== link.userId) return false;
+  const owners = await primaryAgentOwners(db, companyId, actor.agentId);
+  return owners.some((owner) => owner.userId === link.userId);
+}
+
 /** Resolve the agent's current primary binding, never the person who happened to start its run.
  * Management and redacted session reads additionally require the primary agent of an owner or admin. */
 export async function agentPeerAccess(db: Db | DbTransaction, actor: AuthorizationActor, companyId: string,
