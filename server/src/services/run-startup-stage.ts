@@ -55,6 +55,8 @@ interface RunStartupEntry {
 }
 
 const entriesByRunId = new Map<string, RunStartupEntry>();
+/** Fork: runs that wait until the turn before them is saved, across the attempts of one run. */
+const savesOwed = new Set<string>();
 
 /** Plugin task operations in flight, by plugin and task: the only time a plugin may report. */
 const pluginWindows = new Map<string, { runId: string; open: number }>();
@@ -103,7 +105,7 @@ export function beginRunStartupStages(run: { id: string; companyId: string; agen
   entriesByRunId.delete(run.id);
   const entry: RunStartupEntry = {
     companyId: run.companyId, agentId: run.agentId, issueId: run.issueId,
-    stage: "getting_ready", pluginStage: null, sessionResumed: false, updatedAt: new Date(),
+    stage: "getting_ready", pluginStage: null, waitsForSave: savesOwed.has(run.id), sessionResumed: false, updatedAt: new Date(),
   };
   entriesByRunId.set(run.id, entry);
   publish(run.id, entry);
@@ -128,6 +130,9 @@ export function noteRunStartupStep(runId: string, stepName: string) {
 
 /** Fork: the page reads a run's own events only once the run is native, and this wait comes before that. The stage reaches it. */
 export function noteRunWaitsForSave(runId: string, waits: boolean) {
+  // A run that waits for another server is tried again every few seconds; each try begins its stages anew.
+  if (waits) { if (savesOwed.size >= MAX_TRACKED_RUN_STARTUPS) savesOwed.delete(savesOwed.values().next().value!); savesOwed.add(runId); }
+  else savesOwed.delete(runId);
   const entry = entriesByRunId.get(runId);
   if (!entry || entry.stage === null || (entry.waitsForSave ?? false) === waits) return;
   entry.waitsForSave = waits;
@@ -231,10 +236,12 @@ export function getRunStartupStage(
 
 /** Forgets a run without publishing, e.g. once a terminal status is observed. */
 export function clearRunStartupStage(runId: string) {
+  savesOwed.delete(runId);
   entriesByRunId.delete(runId);
 }
 
 export function clearAllRunStartupStages() {
+  savesOwed.clear();
   entriesByRunId.clear();
   pluginWindows.clear();
 }

@@ -15,6 +15,7 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { settleStartupStop } from "../services/person-stop-before-turn.js";
 import { liveAppsForExecution } from "../services/native-runtime/live-assigned-mcp-tools.js";
 import { warmIdleCloseRetryTiming, warmRetirementSaveWait } from "../services/native-runtime/native-session-executor.js";
+import { writeSaveWait } from "../services/native-runtime/owner-wait-line.fork.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { ENV_KEY, settingsChangeFixture, support, toldAbout, type Ran, type Seeded } from "./helpers/settings-change-conversation.fork.js";
 
@@ -371,6 +372,24 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       expect(next, "the next message gets its run").not.toBeNull();
       expectSameConversation(first, next!, t.first);
     } finally { warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; }
+  }, 120_000);
+
+  it("a wait that another server's save had caused is over for the person before the turn starts", async () => {
+    const t = await seed({ warm: true });
+    const first = await t.run();
+    expectStarted(first, t.first);
+    await t.saveSettings({ idleTimeoutMs: 200_000 });
+    // The line stands on the run as the server that asked before wrote it.
+    t.gate.duringSave = async () => {
+      t.gate.duringSave = undefined;
+      const run = (await t.runs()).at(-1)!;
+      await writeSaveWait(t.db, { companyId: t.companyId, agentId: t.agentId, runId: run.id }, "saving_last_turn");
+    };
+    const second = await t.run();
+    expectSameConversation(first, second, t.first);
+    const events = await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, second.row.id)).orderBy(heartbeatRunEvents.seq);
+    expect(events.filter(event => event.eventType === "native.runner_connection").map(event => event.payload?.state)).toEqual(["saving_last_turn", "restored"]);
+    expect(events.findIndex(event => event.payload?.state === "restored")).toBeLessThan(events.findIndex(event => event.eventType === "session.resumed" || event.eventType === "turn.started"));
   }, 120_000);
 
   it.each([true, false])("a conversation lost only when the program starts: the person reads that the last turn could not be saved, where that is so (%s)", async unsaved => {

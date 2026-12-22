@@ -156,7 +156,7 @@ import {
 import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase } from "../execution-preparation-timing.js";
 import { measureNativeCloseWait } from "./native-close-timing.js";
 import { recordUnscopedControllerTimings } from "./native-controller-unscoped-timings.js";
-import { endRunStartup, noteRunStartupSessionResumed, noteRunWaitsForSave } from "../run-startup-stage.js";
+import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { parseProviderPerformanceSpans } from "../../vendor/paperclip-runner/index.js";
 import { apiKeyBillingType } from "@paperclipai/adapter-utils/api-billing-type";
@@ -231,6 +231,7 @@ import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PREDECESSOR_WAIT_ENDED, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
+import { endSaidWait, writeSaveWait, type SaveWaitState } from "./owner-wait-line.fork.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
 import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
@@ -1811,20 +1812,9 @@ async function retireWarmPredecessorSteps(
 
 type RunWaitingForSave = { db?: Db; companyId: string; agentId: string; runId: string; /** The conversation it waits for is not its own. */ quiet?: boolean };
 
-const PREDECESSOR_SAVE_STATES = {
-  saving_last_turn: "The last turn of this conversation is not saved yet. This turn starts once it is.",
-  restored: "The last turn of this conversation is saved.",
-  save_not_finished: "The last turn of this conversation could not be saved in time.",
-} as const;
-
-/** Fork: the chat's status line. While files are prepared the run is not native yet and the page reads its startup stage; later
- * it reads this event. A page that does not know a state draws nothing. */
-async function sayPredecessorSave(waiting: RunWaitingForSave | undefined, state: keyof typeof PREDECESSOR_SAVE_STATES): Promise<void> {
+async function sayPredecessorSave(waiting: RunWaitingForSave | undefined, state: SaveWaitState): Promise<void> {
   if (!waiting?.db || waiting.quiet) return;
-  noteRunWaitsForSave(waiting.runId, state === "saving_last_turn");
-  await appendHeartbeatRunEvent(waiting.db, { companyId: waiting.companyId, runId: waiting.runId, agentId: waiting.agentId,
-    eventType: "native.runner_connection", stream: "system", level: state === "restored" ? "info" : "warn",
-    message: PREDECESSOR_SAVE_STATES[state], payload: { state } }).catch(() => undefined);
+  await writeSaveWait(waiting.db, { companyId: waiting.companyId, agentId: waiting.agentId, runId: waiting.runId }, state).catch(() => undefined);
 }
 
 /** Fork: this run ends here, before it asked for any Runner. The person's next message reads this event as proof that the run
@@ -18130,6 +18120,9 @@ async function executePaperclipNativeSessionAttempt(
               issueId: input.execution.binding.issueId,
             }),
             onSessionAdmission: async () => {
+              // Fork: past every wait for the turn before, also for one that another server had to save.
+              await endSaidWait(input.db, { companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
+                runId: input.execution.binding.runId }, "restored").catch(() => undefined);
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // A new Runner receives the consumed environment now, not at the gate: re-admit it first.
               else await input.admitFreshRunnerLaunch?.();
