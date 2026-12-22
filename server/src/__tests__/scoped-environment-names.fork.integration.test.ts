@@ -1,6 +1,6 @@
 // test-budget:allow-standalone-db: drives real routes with real agent keys and starts real runs against one database.
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -29,10 +29,14 @@ const GUARDED = {
   BASH_ENV: "/workspace/start.sh",
   ANTHROPIC_BASE_URL: "https://models.example.test",
 };
-/** The only names a run's process writes down. It picks them itself, so nothing else of its environment reaches a file. */
+/** The names a run's process reports on. It compares each with the value the test made up for it, and writes down only
+ * "equal", "not equal" or "absent": no value of its environment reaches a file or a failed assertion. */
 const REPORTED = [...Object.keys(GUARDED), "PAPERCLIP_PI_DISABLED_TOOLS", "PAPERCLIP_PI_PROVIDERS", "MY_FEATURE"];
 vi.setConfig({ testTimeout: 180_000 });
 const plain = (value: string) => ({ type: "plain", value });
+/** The report of a run that got exactly these values, and none of the other names. */
+const exactly = (values: Record<string, string>) =>
+  Object.fromEntries(REPORTED.map(name => [name, values[name] === undefined ? "absent" : "equal"]));
 
 describeEmbeddedPostgres("names in a project's and a routine's environment", () => {
   let cluster: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
@@ -43,6 +47,8 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
 
   beforeAll(async () => {
     directory = await mkdtemp(path.join(tmpdir(), "paperclip-scoped-env-names-"));
+    // A run's process inherits this one's environment: what the host has set under these names is not the test's.
+    for (const name of REPORTED) vi.stubEnv(name, undefined);
     vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", path.join(directory, "master.key"));
@@ -75,17 +81,19 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     if (directory) await rm(directory, { recursive: true, force: true });
   });
 
-  /** One company: an agent that writes, another agent whose runs report the names above as they start with them. */
+  /** One company: an agent that writes, another agent whose runs report on the names above. */
   async function seed(input: { projectEnv?: Record<string, unknown>; agentEnv?: Record<string, unknown>; writerRole?: string } = {}) {
     const { companyId, userId } = await seedCompanyWithBoardAccess(db, "Scoped names");
     await db.insert(authUsers).values({ id: userId, name: "Project manager", email: `${userId}@example.test`,
       emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     const report = path.join(directory, `${randomUUID()}.json`);
+    await expectValues({ report }, {});
     const reporting = {
       command: process.execPath, cwd: directory,
-      args: ["-e", `const names = ${JSON.stringify(REPORTED)};
-        const picked = Object.fromEntries(names.filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]]));
-        require("node:fs").writeFileSync(${JSON.stringify(report)}, JSON.stringify(picked));`],
+      args: ["-e", `const fs = require("node:fs"), report = ${JSON.stringify(report)};
+        const expected = JSON.parse(fs.readFileSync(report + ".expected", "utf8"));
+        const word = name => process.env[name] === undefined ? "absent" : process.env[name] === expected[name] ? "equal" : "not equal";
+        fs.writeFileSync(report, JSON.stringify(Object.fromEntries(${JSON.stringify(REPORTED)}.map(name => [name, word(name)]))));`],
     };
     const [writer, runner] = await db.insert(agents).values([
       { companyId, name: "Writer", role: input.writerRole ?? "engineer", status: "idle", adapterType: "process", adapterConfig: reporting },
@@ -112,33 +120,47 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
   const routineEnv = async (id: string) =>
     (await db.select({ env: routines.env }).from(routines).where(eq(routines.id, id)))[0]!.env;
 
-  /** Start a real run of the other agent on a task of the project; return what its process was started with. */
-  async function runOther(f: Fixture, names: string[] = Object.keys(GUARDED), task?: Awaited<ReturnType<typeof addTask>>) {
+  /** The made-up values the next run's process compares its own with. */
+  const expectValues = (f: Pick<Fixture, "report">, values: Record<string, string>) =>
+    writeFile(`${f.report}.expected`, JSON.stringify(values));
+
+  /** Start a real run of the other agent on a task of the project; return how its process's values compare with these. */
+  async function runOther(f: Fixture, values: Record<string, string> = {}, task?: Awaited<ReturnType<typeof addTask>>) {
     const issue = task ?? await addTask(f);
     await rm(f.report, { force: true });
+    await expectValues(f, values);
     const run = await heartbeat.wakeup(f.runner.id, { source: "on_demand", triggerDetail: "manual", reason: "manual",
       payload: { issueId: issue.id }, contextSnapshot: { issueId: issue.id, projectId: f.project.id } });
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
     const finished = await heartbeat.getRun(run!.id);
     expect(finished?.status, JSON.stringify(finished?.error)).toBe("succeeded");
-    return { runId: run!.id, env: await reported(f, names) };
+    return { runId: run!.id, env: await reported(f) };
   }
-  async function reported(f: Fixture, names: string[]) {
-    expect(REPORTED).toEqual(expect.arrayContaining(names));
-    const env = JSON.parse(await readFile(f.report, "utf8")) as Record<string, string>;
-    return Object.fromEntries(names.flatMap(name => env[name] === undefined ? [] : [[name, env[name]]]));
-  }
+  const reported = async (f: Fixture) => JSON.parse(await readFile(f.report, "utf8")) as Record<string, string>;
 
   const refusal = (...names: string[]) => refusalIn("a project's or a routine's environment", ...names);
   const refusalIn = (place: string, ...names: string[]) =>
     `Only a person who manages it can set, change or remove these names in ${place}: ${[...names].sort().join(", ")}.`;
+
+  it("writes down no value that the host has set", async () => {
+    const f = await seed();
+    const hostValue = `https://${randomUUID()}.host.example.test`;
+    vi.stubEnv("ANTHROPIC_BASE_URL", hostValue);
+    try {
+      expect((await runOther(f)).env).toEqual({ ...exactly({}), ANTHROPIC_BASE_URL: "not equal" });
+    } finally {
+      vi.stubEnv("ANTHROPIC_BASE_URL", undefined);
+    }
+    // Compared outside the assertion, so that a failure prints no value.
+    expect((await readFile(f.report, "utf8")).includes(hostValue)).toBe(false);
+  });
 
   it("keeps an agent's save of a project it can read out of another agent's next run", async () => {
     const f = await seed();
     const response = await patchProject(f, "agent", { env: GUARDED });
     const { env } = await runOther(f);
     expect({ status: response.status, error: response.body.error, otherAgentsRun: env }).toEqual({
-      status: 403, error: refusal(...Object.keys(GUARDED)), otherAgentsRun: {},
+      status: 403, error: refusal(...Object.keys(GUARDED)), otherAgentsRun: exactly({}),
     });
     expect(await projectEnv(f.project.id)).toBeNull();
   });
@@ -276,11 +298,11 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
   it("lets an agent set an ordinary name, and a person any name", async () => {
     const f = await seed();
     expect((await patchProject(f, "agent", { env: { MY_FEATURE: "1" } })).status).toBe(200);
-    expect((await runOther(f, ["MY_FEATURE"])).env).toEqual({ MY_FEATURE: "1" });
+    expect((await runOther(f, { MY_FEATURE: "1" })).env).toEqual(exactly({ MY_FEATURE: "1" }));
     const byPerson = await patchProject(f, "person", { env: { MY_FEATURE: "1", ANTHROPIC_BASE_URL: GUARDED.ANTHROPIC_BASE_URL } });
     expect(byPerson.status, JSON.stringify(byPerson.body)).toBe(200);
-    expect((await runOther(f, ["MY_FEATURE", "ANTHROPIC_BASE_URL"])).env)
-      .toEqual({ MY_FEATURE: "1", ANTHROPIC_BASE_URL: GUARDED.ANTHROPIC_BASE_URL });
+    const values = { MY_FEATURE: "1", ANTHROPIC_BASE_URL: GUARDED.ANTHROPIC_BASE_URL };
+    expect((await runOther(f, values)).env).toEqual(exactly(values));
   });
 
   it("keeps a stored value when an agent saves the project with it, and refuses a change or a removal", async () => {
@@ -295,8 +317,8 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
       const refused = await patchProject(f, "agent", { env });
       expect([refused.status, refused.body.error]).toEqual([403, refusal("ANTHROPIC_BASE_URL")]);
     }
-    expect((await runOther(f, ["MY_FEATURE", "ANTHROPIC_BASE_URL"])).env)
-      .toEqual({ MY_FEATURE: "2", ANTHROPIC_BASE_URL: GUARDED.ANTHROPIC_BASE_URL });
+    const values = { MY_FEATURE: "2", ANTHROPIC_BASE_URL: GUARDED.ANTHROPIC_BASE_URL };
+    expect((await runOther(f, values)).env).toEqual(exactly(values));
   });
 
   it("starts a run without the runner's own names from a project, and says so once without the value", async () => {
@@ -305,9 +327,9 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
       projectEnv: { PAPERCLIP_PI_SUBAGENTS: "project-value", PAPERCLIP_PI_DISABLED_TOOLS: "project-tools", PAPERCLIP_PI_PROVIDERS: providers, MY_FEATURE: "1" },
       agentEnv: { PAPERCLIP_PI_SUBAGENTS: "agent-value" },
     });
-    const names = ["PAPERCLIP_PI_SUBAGENTS", "PAPERCLIP_PI_DISABLED_TOOLS", "PAPERCLIP_PI_PROVIDERS", "MY_FEATURE"];
-    const { runId, env } = await runOther(f, names);
-    expect(env).toEqual({ PAPERCLIP_PI_SUBAGENTS: "agent-value", PAPERCLIP_PI_PROVIDERS: providers, MY_FEATURE: "1" });
+    const values = { PAPERCLIP_PI_SUBAGENTS: "agent-value", PAPERCLIP_PI_PROVIDERS: providers, MY_FEATURE: "1" };
+    const { runId, env } = await runOther(f, values);
+    expect(env).toEqual(exactly(values));
     const told = (await heartbeat.listEvents(runId)).filter(event => event.message?.includes("PAPERCLIP_PI_DISABLED_TOOLS"));
     expect(told).toHaveLength(1);
     expect(told[0]!.message).toContain("PAPERCLIP_PI_SUBAGENTS");
@@ -320,10 +342,12 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     const created = await person(request(app).post(`/api/companies/${f.companyId}/routines`))
       .send({ title: "Routine", assigneeAgentId: f.runner.id, projectId: f.project.id, env: { PAPERCLIP_PI_SUBAGENTS: "routine-value", MY_FEATURE: "1" } });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const values = { PAPERCLIP_PI_SUBAGENTS: "agent-value", MY_FEATURE: "1" };
+    await expectValues(f, values);
     const started = await person(request(app).post(`/api/routines/${created.body.id}/run`)).send({});
     expect(started.status, JSON.stringify(started.body)).toBeLessThan(300);
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
-    expect(await reported(f, ["PAPERCLIP_PI_SUBAGENTS", "MY_FEATURE"])).toEqual({ PAPERCLIP_PI_SUBAGENTS: "agent-value", MY_FEATURE: "1" });
+    expect(await reported(f)).toEqual(exactly(values));
   });
 
   it("keeps the environment's own value", async () => {
@@ -336,7 +360,8 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
       .set({ envVars: { PAPERCLIP_PI_SUBAGENTS: "environment-value" } }).where(eq(environments.driver, "local")).returning();
     try {
       await db.update(agents).set({ defaultEnvironmentId: local!.id }).where(eq(agents.id, f.runner.id));
-      expect((await runOther(f)).env).toEqual({ PAPERCLIP_PI_SUBAGENTS: "environment-value" });
+      const values = { PAPERCLIP_PI_SUBAGENTS: "environment-value" };
+      expect((await runOther(f, values)).env).toEqual(exactly(values));
     } finally {
       await db.update(environments).set({ envVars: {} }).where(eq(environments.id, local!.id));
     }
@@ -349,12 +374,12 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     const task = { title: "Task", projectId: f.project.id, assigneeAgentId: f.runner.id, assigneeAdapterOverrides };
     const created = await as(f, "agent")(request(app).post(`/api/companies/${f.companyId}/issues`)).send({ ...task, status: "todo" });
     await drainHeartbeatRunsToQuiescence(db, heartbeat);
-    const carried = created.status === 201 ? await reported(f, Object.keys(env)) : (await runOther(f)).env;
+    const carried = created.status === 201 ? await reported(f) : (await runOther(f)).env;
     const parent = await addTask(f);
     const child = await as(f, "agent")(request(app).post(`/api/issues/${parent.id}/children`)).send({ ...task, status: "backlog" });
     const place = "a task's settings for its agent";
     expect({ created: [created.status, created.body.error], carried, child: [child.status, child.body.error] }).toEqual({
-      created: [403, refusalIn(place, ...Object.keys(env))], carried: {}, child: [403, refusalIn(place, ...Object.keys(env))],
+      created: [403, refusalIn(place, ...Object.keys(env))], carried: exactly({}), child: [403, refusalIn(place, ...Object.keys(env))],
     });
   });
 
@@ -379,8 +404,9 @@ describeEmbeddedPostgres("names in a project's and a routine's environment", () 
     const changed = await patch("agent", { ...stored, ANTHROPIC_BASE_URL: "https://other.example.test" });
     expect([changed.status, changed.body.error]).toEqual([403, refusalIn("a task's settings for its agent", "ANTHROPIC_BASE_URL")]);
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, writing!.id));
-    const { runId, env } = await runOther(f, Object.keys(set), issue);
-    expect(env).toEqual({ PAPERCLIP_PI_SUBAGENTS: "agent-value", ANTHROPIC_BASE_URL: GUARDED.ANTHROPIC_BASE_URL, MY_FEATURE: "2" });
+    const values = { PAPERCLIP_PI_SUBAGENTS: "agent-value", ANTHROPIC_BASE_URL: GUARDED.ANTHROPIC_BASE_URL, MY_FEATURE: "2" };
+    const { runId, env } = await runOther(f, values, issue);
+    expect(env).toEqual(exactly(values));
     const told = (await heartbeat.listEvents(runId)).filter(event => event.message?.includes("PAPERCLIP_PI_SUBAGENTS"));
     expect(told).toHaveLength(1);
     expect(JSON.stringify(told)).not.toContain("task-value");
