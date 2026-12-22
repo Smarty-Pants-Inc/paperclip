@@ -9,7 +9,7 @@ import {
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity, TaskChatNewestMessage, TaskChatOwnMessageActions, TaskChatQueuedLabel } from "./task-chat/TaskChatBubble";
-import { TaskChatSendWaitingMessage, TaskChatWaitingMessageActions } from "./task-chat/TaskChatWaitingMessageActions";
+import { TaskChatSendCountdown, TaskChatSendWaitingMessage, TaskChatWaitingMessageActions } from "./task-chat/TaskChatWaitingMessageActions";
 import type { QueuedRowActions } from "./task-chat/TaskChatQueuedMessages";
 import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
 import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
@@ -6885,8 +6885,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       // Only the next message in line can be delivered by hand. One with a file always needs a reply of its own.
       const offered = item.id === nextQueuedId ? queuedRowActions.delivery(item.id) : null;
       const delivery = offered === "steer" && nextQueuedHasFiles ? "interrupt" : offered;
+      const countdown = queuedRowActions.countdown(item.id);
       return {
-        always: delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
+        always: countdown ? <TaskChatSendCountdown messageId={item.id} deadline={countdown.deadline} onCancel={countdown.cancel} />
+          : delivery === "send" ? <TaskChatSendWaitingMessage messageId={item.id} busy={busy} atOnce={isUserStop(newestLinkedRunId ?? "")}
           onSend={() => run(item.id, "interrupt")} /> : undefined,
         onHover: <TaskChatWaitingMessageActions messageId={item.id} busy={busy}
           onSteer={delivery === "steer" ? () => run(item.id, "steer") : undefined}

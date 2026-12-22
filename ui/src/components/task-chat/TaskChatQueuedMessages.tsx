@@ -282,6 +282,8 @@ export type QueuedRowActions = {
   run: (commentId: string, action: "steer" | "interrupt" | "discard") => Promise<string | null>;
   /** Puts the message before the one above it. Null when the strip would not let it be dragged there. */
   moveUp: (commentId: string) => (() => Promise<string | null>) | null;
+  /** While the opt-in timer runs for this message: when it goes into the running reply, and how the person keeps it back. */
+  countdown: (commentId: string) => { deadline: number; cancel: () => void } | null;
 };
 
 function queuedThumbnails(images: { url: string; name: string }[]) {
@@ -996,7 +998,15 @@ function TaskChatQueuedMessageQueue({
       const above = queue.entries[queue.entries.findIndex(({ comment }) => comment.id === commentId) - 1];
       return queue.queueId && above && reorderQueuedMessageEntries(queue.entries, commentId, above.comment.id) ? () => moveRowUpRef.current(commentId) : null;
     },
-  }), [onRowActions, rowActionsBusy, queue, stopPending, waitingForRun, agentStarting, conversationMode, joinsLiveReply, autoSteerDeadlines, canInterrupt]);
+    countdown: commentId => {
+      const deadline = autoSteerDeadlines.get(commentId);
+      return deadline === undefined || !autoSteerDelayMs ? null : { deadline, cancel: () => {
+        cancelledAutoSteer.add(commentId);
+        setAutoSteerChoiceVersion((version) => version + 1);
+      } };
+    },
+  }), [onRowActions, rowActionsBusy, queue, stopPending, waitingForRun, agentStarting, conversationMode, joinsLiveReply, autoSteerDeadlines, autoSteerDelayMs,
+    cancelledAutoSteer, canInterrupt]);
   useLayoutEffect(() => () => onRowActions?.(null), [onRowActions]);
 
   // Explain a server hold once for the whole strip, including receipt-backed waits.

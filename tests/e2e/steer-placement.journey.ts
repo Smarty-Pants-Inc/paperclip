@@ -242,6 +242,40 @@ test("a waiting message the person deletes is gone for the agent, and nothing el
   }
 });
 
+test("the opt-in countdown stands on the message, and Cancel keeps the message back", async ({ page }) => {
+  const setCountdown = async (on: boolean) => json(await page.request.patch("/api/instance/settings/experimental", { data: { enableQueuedMessageSteerCountdown: on } }));
+  await setCountdown(true);
+  const chat = await openChat(page, { queued, text });
+  const history = page.getByTestId("task-chat-history-content");
+  try {
+    await chat.send("Please review the plan.");
+    await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 60_000 });
+    const { id } = await chat.conversation();
+    const waiting = async () => (await json(await page.request.get(`/api/issues/${id}/queued-comments`))).entries
+      .map((entry: { comment: { body: string } }) => entry.comment.body);
+    await chat.send(queued);
+    await expect(history.getByText(/^Sending in [1-5]s$/)).toBeVisible({ timeout: 20_000 });
+    await history.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(history.getByText(/^Sending in \d+s$/)).toHaveCount(0);
+    await page.waitForTimeout(7_000);
+    expect(await waiting(), "kept back, not sent and not deleted").toEqual([queued]);
+    await expect(history.getByText(queued, { exact: true })).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(1);
+
+    // Another one that nobody keeps back goes into the reply when its time is up.
+    await page.getByRole("button", { name: "Delete message" }).click();
+    await expect.poll(waiting).toEqual([]);
+    await chat.send(text);
+    await expect(history.getByText(/^Sending in [1-5]s$/)).toBeVisible({ timeout: 20_000 });
+    await chat.expectSteered();
+    await expect(history.getByText(/^Sending in \d+s$/)).toHaveCount(0);
+    expect(await placements(page)).toEqual({ queued: ["feed"], text: ["feed"] });
+  } finally {
+    await chat.stop();
+    await setCountdown(false);
+  }
+});
+
 for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the first is deleted elsewhere", "Stop, and the first is edited elsewhere"]) {
   test(`messages waiting for the next reply keep their place: ${ending}`, async ({ page }, info) => {
     const next = "Then list the open points.";

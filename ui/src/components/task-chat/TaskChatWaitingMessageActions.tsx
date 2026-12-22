@@ -41,6 +41,19 @@ export function TaskChatWaitingMessageActions({ messageId, busy, onSteer, onInte
   </>;
 }
 
+/** Fork: the opt-in timer runs for this message. It says when the message goes into the running reply, and keeps it back on Cancel. */
+export function TaskChatSendCountdown({ messageId, deadline, onCancel }: { messageId: string; deadline: number; onCancel: () => void }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, []);
+  return <span className="inline-flex items-center gap-1" data-testid={`task-chat-queued-auto-steer-${messageId}`}>
+    <span className="px-1 text-xs text-muted-foreground tabular-nums">Sending in {Math.max(0, Math.ceil((deadline - now) / 1_000))}s</span>
+    <button type="button" className={TEXT_BUTTON} data-testid={`task-chat-queued-auto-steer-cancel-${messageId}`} title="Keep this message waiting" onClick={onCancel}>Cancel</button>
+  </span>;
+}
+
 /** Fork: nothing runs and the message waits for the person, so the way on is always on screen: after Stop at once, otherwise
  * only when the message has not gone out by itself, as it does within moments between two replies. */
 export function TaskChatSendWaitingMessage({ messageId, busy, atOnce, onSend }: { messageId: string; busy: boolean; atOnce: boolean; onSend: Action }) {
