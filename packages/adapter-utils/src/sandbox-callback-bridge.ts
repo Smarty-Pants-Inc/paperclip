@@ -768,7 +768,8 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
         "    size=$(wc -c < \"$file\" 2>/dev/null) || continue",
         `    [ "$((size))" -le ${BRIDGE_LISTED_REQUEST_MAX_BYTES} ] || continue`,
         "    taken=$((taken + 1))",
-        "    printf '\\t%s %s\\n' \"$((size))\" \"$(base64 < \"$file\" 2>/dev/null | tr -d '\\n')\"",
+        // The file may have grown since: never read more than the poll has room for. The length then tells, below.
+        `    printf '\\t%s %s\\n' "$((size))" "$(head -c ${BRIDGE_LISTED_REQUEST_MAX_BYTES} "$file" 2>/dev/null | base64 | tr -d '\\n')"`,
         "  done",
         "fi",
       ].join("\n"), timeoutMs, shellCommand);
@@ -1104,6 +1105,13 @@ export async function startSandboxCallbackBridgeWorker(input: {
     listedReservation.release();
     listedReservation = createBridgeBodyReservation();
     return listedReservation.reserve(BRIDGE_LISTED_REQUEST_COPIES * bytes);
+  };
+  // Fork: a poll that is given up on may still bring its copies: its share stays held until its command has really ended.
+  const pollWithText = () => {
+    if (!input.client.listJsonFilesWithText || !holdListed(BRIDGE_LISTED_REQUEST_MAX_COUNT * BRIDGE_LISTED_REQUEST_MAX_BYTES)) return null;
+    const held = listedReservation;
+    listedReservation = createBridgeBodyReservation();
+    return input.client.listJsonFilesWithText(directories.requestsDir).finally(() => held.release());
   };
 
   // Fork: `listed` is the request's text as the poll brought it, with the time that poll began.
@@ -1679,10 +1687,8 @@ export async function startSandboxCallbackBridgeWorker(input: {
         try {
           // Fork: the poll may copy requests only when the shared body budget has room for the most it can bring. Without
           // room it brings the names alone, and each request is measured and admitted by itself, as before.
-          const copies = input.client.listJsonFilesWithText && holdListed(BRIDGE_LISTED_REQUEST_MAX_COUNT * BRIDGE_LISTED_REQUEST_MAX_BYTES)
-            ? input.client.listJsonFilesWithText(directories.requestsDir) : null;
           const listed = await withTimeout(
-            copies ?? input.client.listJsonFiles(directories.requestsDir).then(names => names.map((name): { name: string; text?: string } => ({ name }))),
+            pollWithText() ?? input.client.listJsonFiles(directories.requestsDir).then(names => names.map((name): { name: string; text?: string } => ({ name }))),
             iterationTimeoutMs,
             "Sandbox callback bridge list requests",
           );

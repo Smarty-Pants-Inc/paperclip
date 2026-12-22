@@ -242,6 +242,46 @@ describe("what a request on the file bridge costs in commands", () => {
     expect(stderr).not.toContain(Buffer.from(text).toString("base64").slice(0, 12));
   });
 
+  it("a request that grows between its measuring and its reading is not read beyond a poll's room, and is served as a large one", async () => {
+    const { createCommandManagedSandboxCallbackBridgeQueueClient } = await import("./sandbox-callback-bridge.js");
+    const { mkdir, writeFile } = await import("node:fs/promises");
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-growing-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const queue = path.join(root, "requests"), bin = path.join(root, "bin");
+    await mkdir(queue); await mkdir(bin);
+    await writeFile(path.join(queue, "one.json"), "{\"text\":\"small\"}");
+    // The sandbox's own wc, after which the file has a megabyte more.
+    await writeFile(path.join(bin, "wc"), "#!/bin/sh\nfile=$(readlink /proc/self/fd/0)\n/usr/bin/wc \"$@\"\nhead -c 1000000 /dev/zero | tr '\\0' x >> \"$file\"\n", { mode: 0o755 });
+    let printed = 0;
+    const client = createCommandManagedSandboxCallbackBridgeQueueClient({ remoteCwd: root, shellCommand: "sh",
+      runner: { execute: async (input) => { const result = await run(input.command, input.args ?? [], { ...input, env: { PATH: `${bin}:${process.env.PATH}` } }); printed += result.stdout.length; return result; } } });
+    expect(await client.listJsonFilesWithText!(queue)).toEqual([{ name: "one.json" }]);
+    expect(printed).toBeLessThan(8 * 1024 * 4 / 3 + 100);
+  });
+
+  it("a poll that is given up on keeps its share of the budget until its command has ended", async () => {
+    const { createCommandManagedSandboxCallbackBridgeQueueClient, startSandboxCallbackBridgeWorker } = await import("./sandbox-callback-bridge.js");
+    const { getBridgeBodyReservedBytesForTest } = await import("./http2-bridge-server.js");
+    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-given-up-"));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const share = 6 * 4 * 8 * 1024, held = getBridgeBodyReservedBytesForTest();
+    let begun = 0, ended = 0;
+    const client = createCommandManagedSandboxCallbackBridgeQueueClient({ remoteCwd: root, shellCommand: "sh",
+      runner: { execute: async (input) => {
+        const args = [...(input.args ?? [])], polls = args.at(-1)!.includes("taken=0");
+        if (polls) { begun += 1; args.push(`${args.pop()}\nexec sleep 3`); }
+        const result = await run(input.command, args, input);
+        if (polls) ended += 1;
+        return result;
+      } } });
+    const worker = await startSandboxCallbackBridgeWorker({ client, queueDir: path.join(root, "queue"), iterationTimeoutMs: 300, watchdogTimeoutMs: 60_000,
+      authorizeRequest: () => null, handleRequest: async () => ({ status: 200 }) });
+    expect(await until(() => begun === 2)).toBe(true);
+    expect([ended, getBridgeBodyReservedBytesForTest() - held]).toEqual([0, 2 * share]);
+    await worker.stop({ drainTimeoutMs: 100 });
+    expect(await until(() => ended === begun && getBridgeBodyReservedBytesForTest() === held)).toBe(true);
+  }, 60_000);
+
   // The real script prints the queue, and then its shell ends with an error, or never ends and is stopped at the time limit.
   it.each([["failed with exit code 3", "exit 3"], ["timed out", "exec tail -f /dev/null"]])(
     "a poll that %s after it had printed a request says so without the request", async (words, end) => {
