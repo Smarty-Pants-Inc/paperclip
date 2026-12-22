@@ -27,7 +27,7 @@ import { requestTaskRetry } from "../task-retry.js";
 import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
-import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
+import { closeWarmNativeSessionsForEnvironment, warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
 const WORDS = "Check April too.";
 /** How long the provider's edge holds a transfer before it answers that the provider's own server cannot be reached. */
@@ -232,7 +232,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
 
   boxIt.each(["upload without input", "upload and comment", "upload and Retry", "upload without a copy and comment",
     "upload without a copy and without input", "sign-in and comment", "sign-in and Retry", "upload and card", "sign-in and card",
-    "upload and other person", "upload and other person's card", "upload and accept", "upload and reject"] as const)(
+    "upload and other person", "upload and other person's card", "upload and accept", "upload and reject", "refused read and comment"] as const)(
     "file recovery runs first during the wait: %s", async shape => {
     const first = await firstTurn();
     const box = [...t.boxes.keys()][0];
@@ -250,10 +250,14 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: actor, principalType: "user", status: "active", membershipRole: "owner" });
     }
     let refused = false;
-    if (shape.startsWith("upload")) t.provider.refuse = ({ direction, to }) =>
+    const readFailed = shape === "refused read and comment";
+    if (readFailed) {
+      await closeWarmNativeSessionsForEnvironment({ db: t.db, environmentId: t.environmentId, reason: "warm native session idle timeout" });
+      t.provider.refuse = tr => tr.direction === "out" && tr.providerLeaseId === box && tr.from.endsWith("/codex-provider-state.json");
+    } else if (shape.startsWith("upload")) t.provider.refuse = ({ direction, to }) =>
       direction === "in" && to.includes("/sessions/") && !refused && (refused = true);
     else t.provider.answers = () => false;
-    await t.say(WORDS, { refreshTools: true });
+    await t.say(WORDS, readFailed ? {} : { refreshTools: true });
     const failed = (await t.drain())[1]!;
     expect(failed.status).toBe("failed");
     expect(await t.heard(WORDS)).toBe(0);
@@ -272,7 +276,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     app.use("/api", issueRoutes(t.db, storage, { pluginWorkerManager: t.pluginWorkerManager }));
     app.use(errorHandler);
     const retry = shape.endsWith("Retry");
-    if (card) {
+    if (readFailed) {
+      expect(failed.error).toContain("provider_state_unreadable");
+      await t.say(more);
+    } else if (card) {
       const action = confirmation ? (shape.endsWith("accept") ? "accept" : "reject") : "respond";
       const response = await request(app).post(`/api/issues/${t.issueId}/interactions/${card.id}/${action}`)
         .send(confirmation ? {} : { answers: [{ questionId: "ledger", optionIds: ["plum"] }] });
@@ -289,7 +296,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
     const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
     // Let the file worker run on each side of the interruption's hand-off.
-    for (const minute of [2, 5, 12, 18, 32]) {
+    for (const minute of readFailed ? [60] : [2, 5, 12, 18, 32]) {
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
         .where(sql`${nativeRunFinalizations.runId} = ${failed.id} and ${nativeRunFinalizations.phase} = 'retryable_failure'`);
       await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
@@ -297,6 +304,10 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
       await Promise.all(await reconcileRetainedWorkspaces(t.db, runtime, t.heartbeat.resumeRemoteStopComments, true) ?? []);
       const now = new Date(Date.now() + minute * 60_000);
+      if (readFailed) {
+        await t.heartbeat.drainActiveRunExecutions();
+        await settleUnrecoverableExecutions(t.db, new Date());
+      }
       await settleUnrecoverableExecutions(t.db, now);
       await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
       await t.db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 120_000) })
@@ -325,17 +336,23 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       expect(await t.answerCount()).toBe(2);
       return;
     }
-    if (unavailable) {
+    if (unavailable || readFailed) {
       const last = (await t.runs()).at(-1)!;
       expect(last.status, last.error ?? "no replacement").toBe("succeeded");
       expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
       expect(await t.heard(WORDS)).toBe(1);
       const notices = await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
         and ${issueComments.metadata}->>'sourceRunId' = ${last.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`);
-      expect(notices.map(n => n.body)).toEqual([expect.stringContaining("last turn couldn't be saved")]);
+      expect(notices).toHaveLength(1);
+      if (readFailed) {
+        expect(await t.runs()).toHaveLength(3);
+        const original = first.runnerProfileJson?.remoteWorkspace as { remoteCwd: string };
+        const replacement = last.runnerProfileJson?.remoteWorkspace as { remoteCwd: string };
+        expect(replacement.remoteCwd).not.toBe(original.remoteCwd);
+      } else expect(notices[0]!.body).toContain("last turn couldn't be saved");
     } else await expectSameConversation(first);
     expect(t.boxes.has(box!)).toBe(true);
-    expect(t.boxes.size).toBe(shape.startsWith("upload") ? 2 : 1);
+    expect(t.boxes.size).toBe(shape.startsWith("sign-in") ? 1 : 2);
     expect(await t.answerCount()).toBe(2);
     if (shape.endsWith("comment")) expect(await t.heard(more)).toBe(1);
   }, 300_000);

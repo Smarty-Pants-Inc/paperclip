@@ -23,6 +23,7 @@ import { nativeExecutionUsesTaskWorkspace } from "./heartbeat/external-provider.
 import { preparePluginWorkspace, type WorkspaceWorkers } from "./plugin-workspaces.js";
 import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readFreshContinuationReadiness } from "./fresh-continuation-fallback.js";
+import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 
 export type ContinuationReadiness =
   | { mode: "resume_preserved_workspace"; preservationReceiptId: string }
@@ -646,7 +647,7 @@ async function retainedOpening(db: Db, run: Pick<typeof heartbeatRuns.$inferSele
 // the unchanged release. An older copy is not the saved writer's thread.
 export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId">,
   lease: Pick<typeof environmentLeases.$inferSelect, "companyId" | "heartbeatRunId" | "issueId" | "providerLeaseId" | "executionWorkspaceId">,
-  pin: Record<string, unknown>, previous: unknown) {
+  pin: Record<string, unknown>, previous: unknown, assignedRoot: string | null | undefined) {
   const { companyId, agentId } = run;
   const { issueId } = lease;
   if (pin.receivingRunId !== run.id || pin.driverKind !== "pi_rpc" || lease.companyId !== companyId || lease.heartbeatRunId !== run.id ||
@@ -655,20 +656,32 @@ export async function retiredOpeningReset(db: Db, run: Pick<typeof heartbeatRuns
     const binding = { companyId, issueId, agentId, runId: previous };
     const { preTurnFailure, preTurnRetrySession, samePreTurnWriter } = await import("./native-runtime/pre-turn-session.js");
     const source = await preTurnFailure(tx, binding);
-    if (!source || !("retiredLeases" in source) || source.retiredLeases.length !== 1) return false;
+    if (!source) return false;
+    const retired = "retiredLeases" in source ? source.retiredLeases : null;
+    // Fork: a refused read can precede registration. The stopped lease
+    // proves the old box is not a writer; it grants no right to reuse it.
+    if (!retired) {
+      if (source.journal || source.phase !== "terminal_failure" || source.errorCode !== "native_session_interrupted" ||
+          source.detail?.beforeFirstTurn !== true || source.detail.providerEventsExist !== false) return false;
+      const [old, other] = await tx.select().from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, previous))).limit(2);
+      if (!old || other || old.issueId !== issueId || old.providerLeaseId === lease.providerLeaseId || !hasRemoteTerminationReceipt(old)) return false;
+    } else if (retired.length !== 1) return false;
     const writer = await preTurnRetrySession(tx, binding, true);
     if (!writer?.lastRunId || !samePreTurnWriter(pin, writer)) return false;
     // Fork: an isolated replacement cannot open the writer's old managed
     // folder. Do not turn that deliberate isolation into an impossible pin.
-    const [prior] = await tx.select({ folder: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,binding,executionWorkspaceId}'` })
+    const [prior] = await tx.select({ folder: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{nativeExecutionInput,binding,executionWorkspaceId}'`,
+      root: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,workingDirectory}'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
         eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.id, writer.lastRunId)));
     if (prior?.folder && prior.folder !== writer.lastRunId && lease.executionWorkspaceId && prior.folder !== lease.executionWorkspaceId) return "moved";
-    if (source.person !== run.responsibleUserId || source.retiredLeases[0]!.providerLeaseId === lease.providerLeaseId) return false;
+    if (prior?.root?.startsWith("/") && assignedRoot?.startsWith("/") && prior.root !== assignedRoot) return "moved";
+    if (!retired || source.person !== run.responsibleUserId || retired[0]!.providerLeaseId === lease.providerLeaseId) return false;
     const [saved] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, previous),
       sql`${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,state}' = 'saved'
-        and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}' = ${source.retiredLeases[0]!.id}`));
+        and ${heartbeatRuns.runnerProfileJson}#>>'{remoteWorkspace,leaseId}' = ${retired[0]!.id}`));
     if (!saved) return false;
     const [copy] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups).where(and(
       eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId),

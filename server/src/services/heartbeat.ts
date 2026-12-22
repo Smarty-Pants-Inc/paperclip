@@ -3809,7 +3809,8 @@ export function heartbeatService(
       if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId && acquired) {
         const pin = parseObject(context.preTurnRetrySession);
         const reset = await replacedUnsavedWriter(db, acquired, agent.id, pin) ? "missing"
-          : await retiredOpeningReset(db, run, acquired, pin, context.previousRunId);
+          : await retiredOpeningReset(db, run, acquired, pin, context.previousRunId,
+            preparedWorkspace.executionTarget?.kind === "remote" ? preparedWorkspace.executionTarget.remoteCwd : null);
         if (reset) {
           delete context.preTurnRetrySession;
           context.forceFreshSession = true;
