@@ -26,6 +26,7 @@ import {
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
+import { loadSupersededSnapshotGraceMs } from "../storage/config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { createGitRemoteAuthProvider } from "./git-credentials.js";
@@ -869,7 +870,12 @@ export async function prepareRemoteWorkspace(input: {
     // Files published here equal the saved version only when this preparation
     // started from a clean saved version and added nothing to it. Later writes
     // (provisioning, runner commands, saves) leave their own durable records.
-    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && !initial.dirty && migration === null
+    // Fork: preparing the same writer again on the exact locked allocation
+    // must not erase its original baseline. Never infer one from dirty files.
+    const original = readUnchangedBaseline(workspace.metadata);
+    const samePreparation = initial.dirty && current.dirty && current.location && original && !original.releasedAt
+      && original.epoch === authority.epoch && original.runId === input.runId && original.snapshotId === initial.snapshotId;
+    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && (!initial.dirty || samePreparation) && migration === null
       && current.snapshotId === initial.snapshotId && recoveredFiles.length === 0
       && ((input.source ?? initial.source).repositories ?? []).every(repository => isSavedWorkspaceRepository(input.workspace, initial, repository))
       ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: authority.epoch, runId: input.runId, snapshotId: initial.snapshotId } : undefined;
@@ -1403,7 +1409,7 @@ export async function saveRemoteWorkspace(input: {
         action: unchanged ? "workspace.snapshot_skipped_unchanged" : "workspace.snapshot_saved", entityType: "execution_workspace", entityId: workspace.id, runId: input.runId,
         details: { snapshotId: saved.id, generation: saved.generation, epoch: current.epoch, boundary } });
       if (snapshot.parentSnapshotId && !unchanged) await tx.update(executionWorkspaceSnapshots).set({ status: "superseded",
-        deleteAfter: new Date(at.getTime() + 7 * 86400_000), updatedAt: at }).where(and(eq(executionWorkspaceSnapshots.id, snapshot.parentSnapshotId),
+        deleteAfter: new Date(at.getTime() + loadSupersededSnapshotGraceMs()), updatedAt: at }).where(and(eq(executionWorkspaceSnapshots.id, snapshot.parentSnapshotId),
         eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id)));
     });
     timing.publishMs = Math.max(0, Math.round(performance.now() - publishStarted));

@@ -12,7 +12,7 @@ import { createServer, getCACertificates, setDefaultCACertificates } from "node:
 import { and, asc, desc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
-import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { environmentSyncErrorData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { agents, authUsers, companies, companyMemberships, completionContracts, createDb, environments, heartbeatRuns,
   issueComments, issueRecoveryActions, issues, plugins, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { canonicalProviderPackJson } from "../../services/native-runtime/remote-provider-pack-verification.js";
@@ -61,7 +61,7 @@ async function sealPack(root: string, shared: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
@@ -76,7 +76,10 @@ let thread = lines()[0]?.id;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
-  if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
+  if (frame.method === "turn/completed") {
+    write({ type: "message", message: { role: "assistant", content: "Checked." } });
+    appendFileSync(shared + "/answers", "answer\\n");
+  }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
 });
 createInterface({ input: process.stdin }).on("line", line => {
@@ -88,6 +91,10 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
+    if (existsSync(shared + "/hold-next-resume")) {
+      renameSync(shared + "/hold-next-resume", shared + "/held");
+      return;
+    }
     if (params.threadId !== thread) {
       const message = "pi_startup_refused: Pi requires a settled, complete owned session identity";
       process.stdout.write(JSON.stringify({ id, error: { code: -32000, message, data: { providerFailure: { schema: "paperclip.provider-failure.v1",
@@ -99,6 +106,10 @@ createInterface({ input: process.stdin }).on("line", line => {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before });
+    if (existsSync(shared + "/hold-next-turn")) {
+      renameSync(shared + "/hold-next-turn", shared + "/turn-held");
+      return;
+    }
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
@@ -177,7 +188,8 @@ type Box = Awaited<ReturnType<typeof startBox>>;
 type Transfer = { direction: "in" | "out"; from: string; to: string; at: number; refused: boolean };
 
 /** Boat's own words, as its plug-in reports a transfer its storage answered with 429. It keeps no HTTP status. */
-export const refusal = (direction: "in" | "out") => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+export const refusal = (direction: "in" | "out", retryAfterMs?: number) => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+  ...(retryAfterMs !== undefined ? { data: environmentSyncErrorData({ status: 429, retryAfterMs }) } : {}),
   message: `Boat signed ${direction === "in" ? "upload" : "download"} failed: the transfer was refused` });
 
 /** Saved files and conversations live in object storage, so a new box can open what an earlier one saved.
@@ -224,7 +236,10 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   /** Decides each transfer. True refuses it. */
   const provider: { refuse: (transfer: Omit<Transfer, "at" | "refused">) => boolean | Promise<boolean>;
     /** Whether a Runner in a box answers a new connection. */
-    answers: () => boolean } = { refuse: () => false, answers: () => true };
+    answers: () => boolean;
+    beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
+    retryAfterMs?: number;
+    resume?: () => "expired" | "refused" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -239,7 +254,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
         const transfer = { direction, from: file.sourcePath, to: file.targetPath };
         const refused = await provider.refuse(transfer);
         transfers.push({ ...transfer, at: Date.now(), refused });
-        if (refused) throw refusal(direction);
+        if (refused) throw refusal(direction, provider.retryAfterMs);
         const source = direction === "in" ? file.sourcePath : box.outside(file.sourcePath);
         const target = direction === "in" ? box.outside(file.targetPath) : file.targetPath;
         await mkdir(dirname(target), { recursive: true });
@@ -259,6 +274,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
     env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
     stdout: string; stderr: string; timedOut: boolean }> {
+    if (args[2] === "paperclip-runner-authority-archive") {
+      await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
+    }
     const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
       `--wdns=${cwd ?? HOME}`, "--", command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "", stderr = "", timedOut = false;
@@ -298,6 +316,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     }
     if (method === "environmentResumeLease") {
       boxOf(id);
+      const unavailable = provider.resume?.();
+      if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
+      if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       return { providerLeaseId: id, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentReleaseLease") return undefined;
@@ -379,6 +400,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
   return { db, heartbeat, pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, runs, drain, wake, say, model,
+    holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
     /** How often these words reached the model. */

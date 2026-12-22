@@ -9,6 +9,7 @@ import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { taskDecisionWait } from "./native-runtime/native-terminal-hold.js";
 
 type Wake = typeof agentWakeupRequests.$inferSelect;
 type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId">;
@@ -17,6 +18,7 @@ type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "st
 export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusDecisionId"> & {
   wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency";
   wait?: Record<string, unknown>;
+  liftedForAnswer?: true;
   originalReason?: string | null;
   explicitRetryRunId?: string;
   explicitRetryAt?: string;
@@ -99,12 +101,27 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     )).limit(1);
     if (veto) return false;
   }
+  if (!await savedInputFollowsStops(tx, task, agentId, cutoff, decision.sourceRunId)) return false;
+  if (decision.kind === "dependency") {
+    const { listIssueDependencyReadinessMap } = await import("./issues.js");
+    return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
+  }
+  if (task.status !== "blocked") return true;
+  return Boolean((decision.kind === "answer" && await agentBlockingQuestionState(tx, {
+    companyId: task.companyId, issueId: task.id, agentId, context: wake.payload,
+  })) || await hasCurrentDependencyBlock(tx, task.companyId, task.id));
+}
+
+// Fork: a saved answer awaiting an earlier run's files must also respect a
+// Stop on an intervening run even when that run left no recovery hold.
+export async function savedInputFollowsStops(tx: Db, task: Pick<Task, "companyId" | "id">, agentId: string,
+  cutoff: Date, sourceRunId?: string | null): Promise<boolean> {
   const stops = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
     resultJson: sql<Record<string, unknown>>`jsonb_build_object('cancellation', ${heartbeatRuns.resultJson}->'cancellation',
       'personStop', ${heartbeatRuns.resultJson}->'personStop')` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, task.companyId), eq(boundRunIssueIdSql(), task.id),
     eq(heartbeatRuns.agentId, agentId),
-    or(decision.sourceRunId ? eq(heartbeatRuns.id, decision.sourceRunId) : undefined,
+    or(sourceRunId ? eq(heartbeatRuns.id, sourceRunId) : undefined,
       gte(heartbeatRuns.finishedAt, cutoff), isNull(heartbeatRuns.finishedAt)),
     sql`${heartbeatRuns.resultJson} ?| array['cancellation', 'personStop']`,
   ));
@@ -114,14 +131,7 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     const pressed = parseObject(run.resultJson.personStop).requestedAt;
     if (typeof pressed !== "string" || !(cutoff.getTime() > Date.parse(pressed))) return false;
   }
-  if (decision.kind === "dependency") {
-    const { listIssueDependencyReadinessMap } = await import("./issues.js");
-    return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
-  }
-  if (task.status !== "blocked") return true;
-  return Boolean((decision.kind === "answer" && await agentBlockingQuestionState(tx, {
-    companyId: task.companyId, issueId: task.id, agentId, context: wake.payload,
-  })) || await hasCurrentDependencyBlock(tx, task.companyId, task.id));
+  return true;
 }
 
 /** Only the successful run of an actual person Retry can resume older input.
@@ -141,7 +151,12 @@ export async function explicitRetryAt(tx: Db, run: Omit<Run, "wakeupRequestId">,
   return receipt?.at.toISOString();
 }
 
-export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checkout" | "dispatch") {
+export async function savedRunCurrent(tx: Db, run: Run & Pick<typeof heartbeatRuns.$inferSelect, "retryOfRunId">,
+  stage: "claim" | "checkout" | "dispatch") {
+  // Fork: claim already waits without cancelling the queued receipt. Recheck
+  // both carriers at checkout, Runner launch and the first-turn reservation.
+  if (stage !== "claim" && run.contextSnapshot?.piCutDecisionId &&
+      (!run.retryOfRunId || await taskDecisionWait(tx, run.companyId, String(run.contextSnapshot.issueId), run.retryOfRunId))) return false;
   const decision = savedDecision(run);
   if (!decision) return true;
   const [task] = await tx.select({ id: issues.id, companyId: issues.companyId, status: issues.status, statusVersion: issues.statusVersion,

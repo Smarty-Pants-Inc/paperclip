@@ -11,11 +11,11 @@ import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
 import { crashDecisionCurrent, isAmbiguousNativeInterruption, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
-  systemHeldNativeTerminalHoldCondition, systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
+  piCutWatchdog, systemHeldNativeTerminalHoldCondition, systemHeldProviderCrashCondition, systemSignInWait, systemSignInWaitCondition, SIGN_IN_HANDOFF } from "./native-runtime/native-terminal-hold.js";
 
 export function nativeInterruptionHold() {
   return and(
-    or(inArray(issueRecoveryActions.cause, [...RESTART_CLASS_FAILURE_CODES]), systemHeldProviderCrashCondition(),
+    or(inArray(issueRecoveryActions.cause, [...RESTART_CLASS_FAILURE_CODES]), systemHeldProviderCrashCondition(), systemSignInWaitCondition(),
       and(eq(issueRecoveryActions.cause, LEGACY_LAUNCH_UNPREPARED_FAILURE.code),
         sql`strpos(coalesce(${heartbeatRuns.error}, ''), ${LEGACY_LAUNCH_UNPREPARED_FAILURE.marker}) > 0`)),
     eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.nativePhase, "terminal_failure"),
@@ -60,7 +60,8 @@ export async function handOffChangedCrashProvider(db: Db, run: typeof heartbeatR
     if (!current || await hasNewerIssueRun(tx as unknown as Db, { companyId, issueId, runId: run.id })) return;
     const [action] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.returnOwnerAgentId, agentId),
-      eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
+      // Fork: the automatic cut follow-up also refuses a provider change.
+      eq(issueRecoveryActions.kind, "active_run_watchdog"), or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), piCutWatchdog()),
       eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.status, "resolved"),
       sql`${issueRecoveryActions.id}::text = ${run.contextSnapshot?.recoveryActionId}`,
       sql`${issueRecoveryActions.evidence}->>'runId' = ${retryOfRunId}`,
@@ -101,7 +102,7 @@ export async function continueNativeInterruption(tx: Db, input: {
   now: Date;
 }): Promise<boolean> {
   const { action, run, coordinator, now } = input;
-  if ((!isRestartClassFailureCode(action.cause) && !isSystemHeldProviderCrash(action) && !isLegacyLaunchUnpreparedFailure(action.cause, run))
+  if ((!isRestartClassFailureCode(action.cause) && !isSystemHeldProviderCrash(action) && !systemSignInWait(action) && !isLegacyLaunchUnpreparedFailure(action.cause, run))
     || run.runtimeMode !== "native" || run.nativePhase !== "terminal_failure"
     || coordinator?.phase !== "terminal_failure" || coordinator.nextAttemptAt || coordinator.leaseOwner || coordinator.resultId)
     return false;
@@ -115,9 +116,10 @@ export async function continueNativeInterruption(tx: Db, input: {
   await recordFreshContinuationCheck(tx, { companyId: action.companyId, actionId: action.id }, fresh, now);
   // A changed task can itself cause a refusal. Only hand off a hold the
   // stopped run still owns, under the disposition pass's task and run locks.
-  if (input.current && action.ownerType === "system" && isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode) &&
+  if (input.current && action.ownerType === "system" && (systemSignInWait(action) || isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode)) &&
       (fresh.kind === "person_owned" || fresh.kind === "dependency_wait" || fresh.kind === "not_applicable")) {
-    const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
+    const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
+      ...(systemSignInWait(action) ? { nextAction: SIGN_IN_HANDOFF } : {}) })
       .where(and(eq(issueRecoveryActions.id, action.id), systemHeldNativeTerminalHoldCondition())).returning();
     if (assigned) {
       await notifyIssueGraphRecovery(tx, { companyId: action.companyId, issueId: action.sourceIssueId });

@@ -864,6 +864,10 @@ export function createPostgresRunDispatchAdapter(
       isAgentBlockingQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "blocked"
         && await agentBlockingQuestionState(dbOrTx, { companyId: input.companyId, issueId,
           agentId: input.agentId, context })),
+      // Fork: only the verified answer whose own settlement moved the task
+      // to todo. A later decision, version change, or Stop still vetoes it.
+      liftedForAnswer: isResolvedInteractionContinuation && !decisionChanged && input.saved?.kind === "answer"
+        && input.saved.status === "todo" && input.saved.liftedForAnswer === true,
       isUnstartedTaskQuestionAnswer: Boolean(isResolvedInteractionContinuation && issue?.status === "todo" &&
         await isUnstartedTaskQuestionAnswer(dbOrTx, { companyId: input.companyId, issueId, interactionId: context.interactionId })),
       isConnectionContinuation: (isResolvedInteractionContinuation && context.interactionKind === "connection_intent")
@@ -1948,7 +1952,8 @@ export function createPostgresRunDispatchAdapter(
         if (run.status !== input.expectedStatus || run.costAccountedAt || dispatchStopped(run) || !claim.handedOffAt
           || (claim.recoveryLeaseOwner ?? null) !== (input.recoveryLeaseOwner ?? null))
           return { admitted: false as const, reason: "Provider dispatch no longer owns this run" };
-        if (input.enforceContinuationOwnership && (automaticCrashResume(run.contextSnapshot ?? {}) || savedDecision(run))) {
+        // Fork: a cut can be carried by a new message, not just its automatic wake.
+        if (input.enforceContinuationOwnership && (automaticCrashResume(run.contextSnapshot ?? {}) || savedDecision(run) || run.contextSnapshot?.piCutDecisionId)) {
           const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
             eq(issues.companyId, run.companyId), eq(issues.id, String(run.contextSnapshot?.issueId))));
           if (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx, run, "dispatch")) return { admitted: false as const, reason: "The task changed before Runner launch." };

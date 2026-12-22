@@ -1,6 +1,6 @@
 import type { DbOrTransaction } from "../runtime-types.js";
 import { notifyChatPublicationWork } from "../../chat-work-notifications.js";
-import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, getTableName, inArray, isNull, or, sql, Subquery, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatMessageLinks, chatPublications, issueComments, issues } from "@paperclipai/db";
@@ -185,12 +185,22 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       .as("chat_notice_visible_queue");
     const noticeSourceRemoved = sql<boolean>`coalesce(${removedCommentState.ok}, false)`;
     const noticeHasVisibleQueue = sql<boolean>`coalesce(${visibleQueueState.ok}, false)`;
+    // Fork: read the settled wakes first, once, and join their tasks, conversations and receipts to them by key.
+    // The conditions below look far more selective to the planner than they are. Joined freely, it reads every wake
+    // again for each conversation, or pairs every wake with every receipt of the company. MATERIALIZED keeps the
+    // read apart from the joins. One task's wakes are few and indexed, so that scope reads the table directly.
+    const settledWakes = scope?.issueId ? chatActions : new Subquery(sql`
+      with settled_wakes as materialized (
+        select * from ${chatActions}
+        where ${chatActions.kind} = 'inbound_wakeup' and ${chatActions.status} in ('processed', 'failed')
+          ${scope ? sql`and ${chatActions.companyId} = ${scope.companyId}` : sql``}
+      ) select * from settled_wakes`, getTableColumns(chatActions), getTableName(chatActions)) as unknown as typeof chatActions;
     // A bounded keyset sweep, not an in-memory work queue. Advancing even past
     // revoked candidates prevents an inaccessible old message starving others.
     return db
       .select({ action: chatActions, cursorCreatedAt: sql<string>`${chatActions.createdAt}::text`,
         issueId: payloadIssueId.as("notice_issue_id") })
-      .from(chatActions)
+      .from(settledWakes)
       .innerJoin(
         agentWakeupRequests,
         eq(agentWakeupRequests.id, chatActions.id),
