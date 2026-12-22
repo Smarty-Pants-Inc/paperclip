@@ -936,7 +936,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     await api("POST", "/heartbeat-runs/" + stopped.id + "/cancel", {});
     await making.remove();
     await waitForCondition("the stop to settle", async () => (await c.runs(c.issueId))[0]?.status === "cancelled", STEP_MS);
-    expect((await records(stopped.id)).opens).toHaveLength(0);
+    expect((await records(stopped.id)).processes).toHaveLength(0);
     await c.comment("Inspect the next span.");
     const next = await c.ended(c.issueId, 2), after = await records(next.id);
     expect(after.opens.map(row => row.offered)).toEqual([false]);
