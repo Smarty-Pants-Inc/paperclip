@@ -334,6 +334,26 @@ export function assertPersonalCompanyAccess(req: Request, companyId: string) {
 }
 
 /**
+ * The companies in which a read passes `assertPersonalCompanyAccess`, for personal
+ * data that names a company's records. The local implicit board passes in every
+ * company; a board key restricted by channels or actions passes in none.
+ */
+export function personalCompanyReadScope(req: Request): readonly string[] | "local_implicit" {
+  if (req.actor.type === "board" && req.actor.source === "local_implicit") return "local_implicit";
+  // Judge a read whatever the request's own method, so a write's answer shows what a read shows.
+  const read = Object.create(req, { method: { value: "GET" } }) as Request;
+  return (req.actor.companyIds ?? []).filter((companyId) => {
+    try {
+      assertPersonalCompanyAccess(read, companyId);
+      return true;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) return false;
+      throw error;
+    }
+  });
+}
+
+/**
  * Preferred way to fetch a company-scoped resource by id inside a route
  * handler. Wraps the two-step pattern described on `hasCompanyAccess` so
  * new routes cannot accidentally reintroduce the existence oracle:
