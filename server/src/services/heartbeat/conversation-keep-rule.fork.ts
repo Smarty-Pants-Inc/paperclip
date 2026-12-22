@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, sql } from "drizzle-orm";
-import { agentConfigRevisions, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agentConfigRevisions, heartbeatRuns, runIdentityContexts, type Db } from "@paperclipai/db";
 import { DEFAULT_TRUST_PRESET, LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { parseObject } from "../../adapters/utils.js";
 import { GENERATED_RUNTIME_ENVIRONMENT_KEYS, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
@@ -24,7 +24,9 @@ import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner
  *    WHERE: the task session's own key, shouldResetTaskSessionForWake, runContentDeleted.
  * 2. Another person than the one it answers to.
  *    WHY: it can hold what was read with the first person's own access.
- *    WHERE: managedAiTaskSessionCompatible, word for word as before this rule, which keeps nothing without its yes.
+ *    WHERE: on a managed account managedAiTaskSessionCompatible, word for word as before this rule, which keeps nothing
+ *    without its yes. On every account samePerson below: a change of settings keeps the conversation only for the one person
+ *    its last run acted for. For another person it ends, as before; where nothing differs it goes on, as before.
  * 3. Another AI account: another login, key, address or route.
  *    WHY: the provider keeps the thread for the account and the program that wrote it. Another model or effort on the same
  *    route and login continues it: Pi opens the saved file and switches before the turn starts.
@@ -55,6 +57,7 @@ export const CONVERSATION_KEEP_RULE_ENV = "PAPERCLIP_KEEP_CONVERSATION_ON_SETTIN
 const ruleIsOn = !/^(?:off|false|0|no)$/i.test((process.env[CONVERSATION_KEEP_RULE_ENV] ?? "").trim());
 export function conversationKeepRuleIsOn() { return ruleIsOn; }
 
+export const PERSON_RESET_REASON = "another person works on this task now";
 export const TRUST_RESET_REASON = "the agent's trust level changed";
 export const PROVIDER_RESET_REASON = "the agent now uses another AI provider";
 export const FOLDER_RESET_REASON = "the task now works in another folder";
@@ -76,6 +79,7 @@ export function resetReasonForPerson(input: {
   if (wake.forceFresh) return wake.byServer ? "the saved conversation could not be continued" : "a new session was asked for";
   // Another person or managed account has a reason of its own (nameCredentialIdentityReset).
   if (!input.credentialCompatible) return null;
+  if (!decision.samePerson) return PERSON_RESET_REASON;
   if (changedCategories.includes("environment")) return "the agent now works in another environment";
   if (changedCategories.includes("issueOverrides")) return "the task's own agent settings changed";
   if (changedCategories.includes("adapter")) return "the agent runs on another program";
@@ -96,7 +100,7 @@ export function sameModelRoute(before: string | null, after: string | null): boo
 type Trust = "standard" | "low";
 /** Saved with the task session by the run that wrote it. `runId` ties it to that save: a server from before it existed can
  * carry the field through its own save, and the field then says nothing about that server's run. */
-export type SavedConversationIdentity = { runId: string; trust: Trust; account: string };
+export type SavedConversationIdentity = { runId: string; trust: Trust; account: string; person: string | null };
 const MANAGED_ACCOUNT = "managed";
 
 const text = (value: unknown) => typeof value === "string" && value.trim().length > 0 ? value : null;
@@ -153,19 +157,22 @@ function accountOf(input: { managed: boolean; routing: unknown; env: unknown; ma
 }
 
 export function conversationIdentityOf(input: {
-  runId: string; context: unknown; managed: boolean; routing: unknown; env: unknown; manifest: unknown;
+  runId: string; person: string | null; context: unknown; managed: boolean; routing: unknown; env: unknown; manifest: unknown;
 }): SavedConversationIdentity {
-  return { runId: input.runId, trust: trustOfRunContext(input.context), account: accountOf(input) };
+  return { runId: input.runId, person: input.person, trust: trustOfRunContext(input.context), account: accountOf(input) };
 }
 
 function readSavedIdentity(value: unknown, lastRunId: string | null): SavedConversationIdentity | null {
   const saved = parseObject(value);
   return lastRunId && saved.runId === lastRunId && (saved.trust === "standard" || saved.trust === "low") && text(saved.account)
+    && (saved.person === null || text(saved.person))
     ? saved as SavedConversationIdentity : null;
 }
 
 /** What the saved conversation's last run was started with, from the run's own record. No value of a secret is in it. */
 export type LastRunRecord = {
+  /** Everyone the run acted for: at its launch, now, and after each accepted steering. Null is nobody in particular. */
+  persons: (string | null)[];
   executionPolicy: unknown; manifest: unknown; agentEnvFingerprint: string | null; provider: string | null;
   skills: NativeRuntimeContextSnapshot["skills"] | null; connectionInstructions: { text: string } | null; hasRuntimeContext: boolean;
 };
@@ -173,6 +180,11 @@ export type LastRunRecord = {
 async function readLastRun(db: Db, input: { companyId: string; agentId: string; runId: string }): Promise<LastRunRecord | null> {
   const context = sql`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,runtimeContext}'`;
   const [row] = await db.select({
+    person: heartbeatRuns.responsibleUserId,
+    launchedFor: sql<{ responsibleUserId?: string | null } | null>`${heartbeatRuns.contextSnapshot} -> 'paperclipSecretIdentity'`,
+    actedFor: sql<(string | null)[]>`array(select ${runIdentityContexts.responsibleUserId} from ${runIdentityContexts}
+      where ${runIdentityContexts.companyId} = ${input.companyId}::uuid and ${runIdentityContexts.runId} = ${input.runId}::uuid
+        and ${runIdentityContexts.status} = 'accepted')`,
     executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot} -> 'executionPolicy'`,
     manifest: sql<unknown>`${heartbeatRuns.contextSnapshot} #> '{paperclipSecrets,manifest}'`,
     agentEnvFingerprint: sql<string | null>`${heartbeatRuns.contextSnapshot} #>> '{paperclipHeldConfiguration,agentEnvFingerprint}'`,
@@ -182,7 +194,9 @@ async function readLastRun(db: Db, input: { companyId: string; agentId: string; 
     hasRuntimeContext: sql<boolean>`coalesce(jsonb_typeof(${context}) = 'object', false)`,
   }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId)));
-  return row ?? null;
+  if (!row) return null;
+  const { person, launchedFor, actedFor, ...record } = row;
+  return { ...record, persons: [person, ...(launchedFor ? [launchedFor.responsibleUserId ?? null] : []), ...actedFor] };
 }
 
 /** The agent's own variables when the last run was admitted, if they can be proven: today's, or those of a saved revision, with
@@ -216,7 +230,7 @@ async function sameAccountByRecord(db: Db, input: { companyId: string; agentId: 
 
 export type ConversationKeepDecision = {
   keptCategories: readonly KeptSettingsCategory[]; lastRun: LastRunRecord | null;
-  trustReset: boolean; providerReset: boolean; lowTrust: boolean; sameAccount: boolean | null; sameProvider: boolean;
+  trustReset: boolean; providerReset: boolean; samePerson: boolean; lowTrust: boolean; sameAccount: boolean | null; sameProvider: boolean;
 };
 
 /**
@@ -231,7 +245,7 @@ export async function decideConversationKeep(db: Db, input: {
   credentialCompatible: boolean; savedIdentity: unknown; storedManagedIdentity: boolean; current: SavedConversationIdentity;
   managed: boolean; env: unknown; manifest: readonly EffectiveRunConfigSecretManifestEntry[] | undefined; agentEnv: unknown;
 }): Promise<ConversationKeepDecision> {
-  if (!ruleIsOn) return { keptCategories: CATEGORIES_THAT_KEPT_BEFORE, lastRun: null, trustReset: false, providerReset: false, lowTrust: false, sameAccount: true, sameProvider: true };
+  if (!ruleIsOn) return { keptCategories: CATEGORIES_THAT_KEPT_BEFORE, lastRun: null, trustReset: false, providerReset: false, samePerson: true, lowTrust: false, sameAccount: true, sameProvider: true };
   const saved = readSavedIdentity(input.savedIdentity, input.lastRunId);
   const lastRun = input.lastRunId && (!saved || input.settingsDiffer)
     ? await readLastRun(db, { companyId: input.companyId, agentId: input.agentId, runId: input.lastRunId }) : null;
@@ -239,11 +253,14 @@ export async function decideConversationKeep(db: Db, input: {
   const sameAccount = saved ? saved.account === input.current.account : lastRun && await sameAccountByRecord(db, input, lastRun);
   const sameProvider = lastRun === null || lastRun.provider === null || lastRun.provider === "pi_rpc";
   const lowTrust = savedTrust === "low" || input.current.trust === "low";
-  const everyCategory = input.credentialCompatible && savedTrust === "standard" && !lowTrust && sameAccount === true && sameProvider && input.sameModelRule;
+  // The run's own record goes first: somebody can have steered into it after the row's field was written. Two runs for nobody
+  // in particular had no person's own access either.
+  const samePerson = lastRun ? lastRun.persons.every(person => person === input.current.person) : saved?.person === input.current.person;
+  const everyCategory = input.credentialCompatible && samePerson && savedTrust === "standard" && !lowTrust && sameAccount === true && sameProvider && input.sameModelRule;
   return {
     keptCategories: everyCategory ? CATEGORIES_THAT_KEEP : CATEGORIES_THAT_KEPT_BEFORE,
     providerReset: !sameModelRoute(input.storedModel, input.configuredModel),
     trustReset: savedTrust !== null && savedTrust !== input.current.trust,
-    lastRun, lowTrust, sameAccount, sameProvider,
+    lastRun, samePerson, lowTrust, sameAccount, sameProvider,
   };
 }

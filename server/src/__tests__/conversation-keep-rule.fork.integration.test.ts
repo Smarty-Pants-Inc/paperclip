@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentConfigRevisions, agents, agentTaskSessions, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agentConfigRevisions, agents, agentTaskSessions, companies, createDb, heartbeatRuns, issues, runIdentityContexts } from "@paperclipai/db";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/heartbeat/run-state.js";
 import { prepareHeartbeatSession } from "../services/heartbeat/session-preparation.js";
 import { attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "../services/heartbeat/workspaces.js";
@@ -14,12 +14,16 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 const support = await getEmbeddedPostgresTestSupport();
 type Settings = {
   config?: Record<string, unknown>; env?: Record<string, unknown>; secrets?: unknown[]; policy?: unknown; low?: boolean;
-  managed?: { grant: string; person: string }; skills?: unknown[]; workspaceId?: string | null; reuse?: boolean; projectPolicy?: unknown; overrides?: Record<string, unknown>;
+  managed?: { grant: string; person: string }; person?: string; steeredBy?: string[]; skills?: unknown[]; workspaceId?: string | null; reuse?: boolean; projectPolicy?: unknown; overrides?: Record<string, unknown>;
   projectEnv?: Record<string, unknown>; context?: Record<string, unknown>; permissions?: unknown;
 };
 const secret = (envKey: string, version = 1, over: Record<string, unknown> = {}) => ({ configPath: `env.${envKey}`, envKey, secretId: `secret-${envKey}`,
   bindingId: randomUUID(), version, provider: "local_encrypted", outcome: "success", ...over });
 const PROVIDER = "the agent now uses another AI provider";
+const PERSON = "another person works on this task now";
+/** What the first and the second person bring along: a secret of their own, or the note of a connection of their own. */
+const personal = (person: string): Settings => ({ person, env: { MAIL_TOKEN: `value-of-${person}` }, secrets: [secret("MAIL_TOKEN", 1, { secretId: `of-${person}` })] });
+const noted = (person: string): Settings => ({ person, config: { paperclipConnectionInstructions: { text: `## Mail\nThe mailbox of ${person}.`, digest: person } } });
 const LOW = { trustPreset: "low_trust_review", authorizationPolicy: { trustPreset: "low_trust_review", trustBoundary: { mode: "low_trust_review", issueIds: ["x"] } } };
 
 describe.skipIf(!support.supported)("the closed list of reasons that end a saved conversation (fork)", () => {
@@ -45,11 +49,14 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
       await db.update(agents).set({ adapterConfig: { ...config, env: agentEnv } }).where(eq(agents.id, agentId));
       const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
       const context = { issueId, taskKey: issueId, ...(settings.low ? { executionPolicy: LOW } : {}), ...settings.context };
-      const workspaceId = settings.workspaceId ?? null;
+      const workspaceId = settings.workspaceId ?? null, person = settings.person ?? settings.managed?.person ?? null;
       const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId, nativeSessionId: sessionId, scopeKind: "issue",
+        responsibleUserId: person,
         status: "running", contextSnapshot: { ...context, paperclipHeldConfiguration: { agentEnvFingerprint: stableHash(agentEnv) },
           paperclipSecrets: { manifest: settings.secrets ?? [] } } }).returning();
       const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId));
+      for (const [index, steering] of (settings.steeredBy ?? []).entries()) await db.insert(runIdentityContexts).values({ companyId, runId: run!.id,
+        revision: index + 1, responsibleUserId: steering, cause: "steering", correlationId: `steer-${index}`, status: "accepted" });
       const identity = settings.managed ? `${settings.managed.grant}:${settings.managed.person}:account:0` : null;
       const runtimeConfig = { ...config, ...(settings.managed ? { managedAiConnection: { ...settings.managed, identity } } : {}) };
       const session = await prepareHeartbeatSession(db, {
@@ -58,7 +65,7 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
         session: { taskSession: row ?? null, taskSessionDecodedParams: row?.sessionParamsJson ?? null, explicitResumeSessionParams: null,
           explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec("paperclip_runner") },
         config: { runtimeConfig, agentIdentity: undefined, issueAssigneeOverrides: settings.overrides ?? null, originalAiIssueOverrides: null,
-          managedAiRuntime: identity ? { home: "/managed", identity, sessionIdentity: identity } : undefined, responsibleUserId: settings.managed?.person ?? null,
+          managedAiRuntime: identity ? { home: "/managed", identity, sessionIdentity: identity } : undefined, responsibleUserId: person,
           aiBinding: undefined, requestedAiBinding: undefined, secretManifest: settings.secrets ?? [], runtimeSkillEntries: settings.skills ?? [], routineEnvContext: { env: null } },
         workspace: { requestedExecutionWorkspaceMode: "shared_workspace", effectiveExecutionWorkspaceMode: "shared_workspace",
           projectExecutionWorkspacePolicy: settings.projectPolicy ?? null, issueExecutionWorkspaceSettings: null, executionPolicy: null,
@@ -98,7 +105,7 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
     ["another person on a managed account", { managed: { grant: "g", person: "ann" } }, { managed: { grant: "g", person: "ben" } }, { kept: false, reason: null }],
     ["the same person, with another variable", { managed: { grant: "g", person: "ann" } }, { managed: { grant: "g", person: "ann" }, env: { A: "1" } }, { kept: true }],
     ["another managed account", { managed: { grant: "g", person: "ann" } }, { managed: { grant: "h", person: "ann" } }, { kept: false, reason: null }],
-    ["from a managed account to the agent's own", { managed: { grant: "g", person: "ann" } }, {}, { kept: false, reason: "the agent's AI account changed" }],
+    ["from a managed account to the agent's own", { managed: { grant: "g", person: "ann" } }, { person: "ann" }, { kept: false, reason: "the agent's AI account changed" }],
     ["from the agent's own account to a managed one", {}, { managed: { grant: "g", person: "ann" } }, { kept: false }],
     ["another key of the agent's own account", { env: { OPENROUTER_API_KEY: "one" } }, { env: { OPENROUTER_API_KEY: "two" } }, { kept: false }],
     ["a new version of that account's secret", { env: { OPENROUTER_API_KEY: "a" }, secrets: [secret("OPENROUTER_API_KEY")] },
@@ -119,6 +126,14 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
     // 4. the project's settings are not the folder
     ["another workspace policy; the native check then judges the folder itself", { projectPolicy: { enabled: true } }, { projectPolicy: null, projectEnv: { A: "1" } }, { kept: true }],
     ["the task's own choice of agent settings", {}, { overrides: { adapterConfig: { maxTurns: 3 } } }, { kept: false, reason: "the task's own agent settings changed" }],
+    // 2. again, on the agent's own account: no managed account asks about the person there
+    ["another person whose own secret takes the place of the first one's", personal("ann"), personal("ben"), { kept: false, reason: PERSON }],
+    ["another person with the note of a connection of their own", noted("ann"), noted("ben"), { kept: false, reason: PERSON }],
+    ["another person, where nothing differs", { person: "ann" }, { person: "ben" }, { kept: true }],
+    ["another person, and a setting of the agent changed", { person: "ann" }, { person: "ben", env: { A: "1" } }, { kept: false, reason: PERSON }],
+    ["the same person after somebody else had steered the last turn", { person: "ann", steeredBy: ["ben", "ann"] }, { person: "ann", env: { A: "1" } }, { kept: false, reason: PERSON }],
+    ["the same person, with a new version of their own secret", personal("ann"), { ...personal("ann"), secrets: [secret("MAIL_TOKEN", 2, { secretId: "of-ann" })] }, { kept: true }],
+    ["nobody in particular before, and a person now, with a change", {}, { person: "ann", env: { A: "1" } }, { kept: false, reason: PERSON }],
     // 5. trust
     ["to low trust, settings unchanged", {}, { low: true }, { kept: false, reason: "the agent's trust level changed" }],
     ["from low trust, settings unchanged", { low: true }, {}, { kept: false, reason: "the agent's trust level changed" }],
@@ -171,6 +186,19 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
     await t.savedByEarlierServer(field);
     const next = await t.turn({ config: { maxTurns: 3 } });
     expect(next.kept, String(next.sessionResetReason)).toBe(true);
+  }, 60_000);
+
+  it("two persons in turn, each with a secret of their own: neither goes on in the other's conversation, and nobody returns to an old one", async () => {
+    const t = await conversation();
+    await t.turn(personal("ann"));
+    expect((await t.turn(personal("ann"))).kept).toBe(true);
+    for (const person of ["ben", "ann"]) {
+      const next = await t.turn(personal(person));
+      expect(next.kept).toBe(false);
+      expect(next.personResetReason).toBe(PERSON);
+      expect(next.previousSessionParams).toBeNull();
+      expect((await t.turn(personal(person))).kept).toBe(true);
+    }
   }, 60_000);
 
   it("a run that failed before its turn leaves the line owed, once, and names every change since", async () => {

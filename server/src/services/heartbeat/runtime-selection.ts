@@ -1391,7 +1391,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           savedExecution.runtimeContext.mcp?.assignmentSetId?.startsWith("sha256:")) {
         piLegacyMcpDigest = savedExecution.runtimeContext.mcp.digest;
       }
-      const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+      // One input for both selections below: a field that only one of them had would make the second refuse the checkpoint.
+      const checkpointSelection = {
         piLegacyMcpDigest, vetoPiPromptComposition,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
@@ -1406,7 +1407,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
         codeModeEnabled: input.config.codeModeEnabled === true,
         buildExecution,
-      });
+      };
+      const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint(checkpointSelection);
       let selectedNativeExecution = nativeExecutionWithCheckpoint;
       nativeExecution = nativeExecutionWithCheckpoint.execution;
       nativeResumeCheckpoint = nativeExecutionWithCheckpoint.checkpoint;
@@ -1424,21 +1426,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         context.paperclipWake = { ...parseObject(context.paperclipWake), agentInstructionsUpdate: updateNotice };
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
-        selectedNativeExecution = buildNativeExecutionWithCheckpoint({
-          piLegacyMcpDigest, vetoPiPromptComposition,
-          allowPiSkillVersionChange,
-          allowPiInstructionChange,
-          allowPiSettingsChange,
-          allowPiConnectionNotice,
-          previousRun: previousNativeRun,
-          normalizedSessionId: nativeSessionId,
-          executionTargetKind: executionTarget?.kind ?? "local",
-          assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
-          toolRefreshOnResume,
-          refreshTools: context.refreshTools === true,
-          requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
-          buildExecution,
-        });
+        selectedNativeExecution = buildNativeExecutionWithCheckpoint(checkpointSelection);
         nativeExecution = selectedNativeExecution.execution;
         nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
       }

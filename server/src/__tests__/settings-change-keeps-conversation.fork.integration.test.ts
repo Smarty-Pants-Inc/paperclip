@@ -3,8 +3,8 @@
 // conversation-keep-rule.fork.integration.test.ts has the closed list of reasons that end a conversation.
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
-import { agents, agentTaskSessions, companySecretVersions, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
+import { describe, expect, it, vi } from "vitest";
+import { agents, agentTaskSessions, authUsers, companyMemberships, companySecretVersions, environments, heartbeatRunEvents, heartbeatRuns, issueComments, issues, projects } from "@paperclipai/db";
 import { agentService } from "../services/agents.js";
 import { environmentService } from "../services/environments.js";
 import { buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
@@ -453,6 +453,106 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     expect(third.row.nativeSessionId).not.toBe(second.row.nativeSessionId);
     expect(third.turn).toMatchObject({ value: next });
     expect(third.turn!.message).not.toContain("And tomorrow?");
+  }, 120_000);
+
+  const another = async (t: Seeded) => {
+    const other = randomUUID();
+    await t.db.insert(authUsers).values({ id: other, name: "Other", email: `other-${other.slice(0, 8)}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await t.db.insert(companyMemberships).values({ companyId: t.companyId, principalId: other, principalType: "user", status: "active", membershipRole: "owner" });
+    return other;
+  };
+  /** One person's message on the task, and the run that acts for them. */
+  const say = async (t: Seeded, userId: string) => {
+    const comment = await issueService(t.db).addComment(t.issueId, "Please go on.", { userId }, { clientRequestId: randomUUID(), authorType: "user" });
+    const ran = await t.run({ wakeCommentId: comment.id, commentId: comment.id, wakeReason: "issue_commented" });
+    expect(ran.row.responsibleUserId).toBe(userId);
+    return ran;
+  };
+  const storedText = async (t: Seeded, ran: Ran) => {
+    const events = await t.db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, ran.row.id));
+    const comments = await t.db.select().from(issueComments).where(eq(issueComments.issueId, t.issueId));
+    return JSON.stringify([events.map(event => [event.message, event.payload]), comments.map(comment => comment.body), ran.row.resultJson, ran.row.stdoutExcerpt, ran.row.stderrExcerpt]);
+  };
+
+  it("a secret of one's own: the other person gets a conversation of their own, and never reads the first one's value", async () => {
+    const t = await seed({ bindAgent: false });
+    const other = await another(t);
+    const definition = await t.secrets.createUserSecretDefinition(t.companyId, { key: "mail_token", name: "Mail token", provider: "local_encrypted" });
+    const values = { [t.owner]: `value-of-the-owner-${randomUUID()}`, [other]: `value-of-the-other-${randomUUID()}` };
+    for (const [person, value] of Object.entries(values)) await t.secrets.createCurrentUserSecretValue(t.companyId, person, { definitionId: definition.id, value });
+    await t.saveSettings({ env: { [ENV_KEY]: { type: "user_secret_ref", key: "mail_token", version: "latest", required: true } } });
+    const first = await say(t, t.owner);
+    expectStarted(first, values[t.owner]!);
+    expectSameConversation(first, await say(t, t.owner), values[t.owner]!);
+    // Even a file of the task that still holds the first person's value does not show it to the second.
+    t.gate.says = `The file holds ${values[t.owner]}.`;
+    const second = await say(t, other);
+    expectNewConversation(first, second, values[other]!);
+    await expect.poll(() => plainReason(t, second.row.id), { timeout: 10_000 }).toBe("another person works on this task now");
+    const stored = await storedText(t, second);
+    expect(stored).toContain("The file holds");
+    expect(stored.includes(values[t.owner]!), "the first person's value is masked").toBe(false);
+    t.gate.says = undefined;
+    const third = await say(t, t.owner);
+    expectNewConversation(second, third, values[t.owner]!);
+    expect(third.row.nativeSessionId).not.toBe(first.row.nativeSessionId);
+  }, 180_000);
+
+  it("the value of a secret that was taken out of the settings stays masked", async () => {
+    const t = await seed();
+    const first = await t.run();
+    expectStarted(first, t.first);
+    await t.saveSettings({ env: {} });
+    t.gate.says = `The file holds ${t.first}.`;
+    let previous = first;
+    for (let turn = 0; turn < 2; turn++) {
+      const next = await t.run();
+      expectSameConversation(previous, next, null);
+      const stored = await storedText(t, next);
+      expect(stored).toContain("The file holds");
+      expect(stored.includes(t.first), `masked in turn ${turn + 2}`).toBe(false);
+      previous = next;
+    }
+  }, 120_000);
+
+  it("a changed setting keeps the conversation with code mode switched on too, the line about it included", async () => {
+    vi.stubEnv("PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT", "true");
+    try {
+      const t = await seed({ skill: true, instructions: true });
+      await instanceSettingsService(t.db).updateExperimental({ enableCodeMode: true });
+      const first = await t.run();
+      expectStarted(first, t.first);
+      expect(first.row.contextSnapshot).toMatchObject({ paperclipCodeModeEnabled: true });
+      const value = await t.rotate();
+      const second = await t.run();
+      expectSameConversation(first, second, value);
+      expect(toldAbout(second)).toMatch(/given a new value/);
+      await t.saveSettings({ model: "example/other" });
+      const third = await t.run();
+      expectSameConversation(second, third, value);
+      expect(toldAbout(third)).toBe('your model is now "example/other"');
+      await t.editInstructions();
+      expectSameConversation(third, await t.run(), value);
+      await instanceSettingsService(t.db).updateExperimental({ enableCodeMode: false }); // the tests of this file share the settings
+    } finally { vi.unstubAllEnvs(); }
+  }, 180_000);
+
+  it("two people on one task: a changed setting keeps the conversation of the one it acted for, and ends it for the other", async () => {
+    const t = await seed();
+    const other = await another(t);
+    const first = await say(t, t.owner);
+    expectStarted(first, t.first);
+    const next = await t.rotate();
+    const second = await say(t, t.owner);
+    expectSameConversation(first, second, next);
+    // Where nothing differs, the other person's message goes on in it, as before.
+    const third = await say(t, other);
+    expectSameConversation(second, third, next);
+    const later = await t.rotate();
+    const fourth = await say(t, t.owner);
+    expectNewConversation(third, fourth, later);
+    await expect.poll(() => plainReason(t, fourth.row.id), { timeout: 10_000 }).toBe("another person works on this task now");
+    expect(fourth.turn!.message).not.toContain("Changed since your last turn");
   }, 120_000);
 
   it("a run a person stopped leaves the conversation to the next message", async () => {
