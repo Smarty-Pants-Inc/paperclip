@@ -2533,7 +2533,8 @@ export function heartbeatService(
     // the failure is not written (yieldToRecordedUserStop) and the Stop is settled here. A failure in its place would
     // lose the Stop, and recovery would continue the work the person stopped.
     const settleRecordedUserStop = async () => {
-      const stopped = stillPreparing() ? await getRun(run.id).catch(() => null) : null;
+      // The plain read drops the Stop's record on SQL_ASCII and when the saved result is oversized.
+      const stopped = stillPreparing() ? await getRun(run.id, { includeExecutionEvidence: true }).catch(() => null) : null;
       if (stopped?.status !== "running" || !hasRecordedUserStopRequest(stopped)) return;
       const request = recordedStopRequest(stopped);
       await cancelRunInternal(run.id, request?.reason ?? "Cancelled by a user", { ...request,
