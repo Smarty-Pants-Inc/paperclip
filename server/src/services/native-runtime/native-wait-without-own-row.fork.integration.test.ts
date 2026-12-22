@@ -1,14 +1,16 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { cp, mkdir, mkdtemp, realpath, writeFile } from "node:fs/promises";
+import { createServer, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { agents, authUsers, companyMemberships, companySkills, companySkillSources, companySkillVersions, createDb, heartbeatRuns, issues, nativeRunFinalizations, projectAccessMembers, projects, projectSkillSources, projectWorkspaces } from "@paperclipai/db";
+import { agentInstructionWorkingCopies, agents, authUsers, companyMemberships, companySkills, companySkillSources, companySkillVersions, createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots,
+  heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, projectAccessMembers, projects, projectSkillSources,
+  projectWorkspaces, workspaceOperations } from "@paperclipai/db";
 import { hasDatabaseRequestFence } from "@paperclipai/db/request-fence";
 import { describeEmbeddedPostgres, nativeRestartFixture, remotePreparedWorkspace, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { registerServerAdapter, unregisterServerAdapter } from "../../adapters/index.js";
@@ -16,8 +18,12 @@ import { createLocalAgentJwt } from "../../agent-auth-jwt.js";
 import { invokeRunCallHandler, withLiveRunCallAdmission } from "../../http/live-run-call-admission.js";
 import { requestIsPerson, runWithAttribution } from "../../lib/request-attribution.js";
 import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
+import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
+import { resolveManagedInstructionsRoot } from "../agent-instructions.js";
 import { holdOwnControllerInstanceForClaim } from "../controller-instance-lease.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
+import type { EnvironmentRuntimeService } from "../environment-runtime.js";
 import { heartbeatService } from "../heartbeat.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { currentPluginActingUser, currentPluginInteractionOrigin, withPluginActingUser, withPluginInteractionOrigin } from "../plugin-interaction-context.js";
@@ -28,6 +34,8 @@ import { bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeEx
 import { renewNativeExecutionLeasesNow, renewNativeSessionExecutionLease, startNativeSessionExecutionLeaseRenewal } from "./native-execution-lease.js";
 import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { registerNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
+import { attemptNativeWorkspaceFinalization } from "./native-workspace-finalizer.js";
 
 /** A promise that the test settles itself. */
 function deferred<T = void>() {
@@ -124,6 +132,163 @@ describeEmbeddedPostgres("a wait inside a running run's own call and the row of 
     return { ...lease, outside, call, rowIs, renewed, takeOver, endLease };
   }
   type Run = Awaited<ReturnType<typeof liveRun>>;
+
+  /** A sandbox that answers late: its first command tells the test that it's there, and every command waits to be let go.
+   * Then each really runs, in a directory of its own with one file in it. */
+  async function lateSandbox() {
+    const remoteCwd = await realpath(await mkdtemp(join(fixture.current.runtimeRoot, "sandbox-")));
+    await writeFile(join(remoteCwd, "note"), "written by the finished run\n");
+    const asked = deferred(), answer = deferred();
+    const execute = async (input: { command: string; args?: string[]; cwd?: string; env?: Record<string, string>; stdin?: string }) => {
+      asked.resolve();
+      await answer.promise;
+      return new Promise((resolve, reject) => {
+        const child = spawn(input.command, input.args ?? [], { cwd: input.cwd ?? remoteCwd,
+          env: { PATH: process.env.PATH, HOME: remoteCwd, ...input.env } });
+        let stdout = "", stderr = "";
+        child.stdout.setEncoding("utf8").on("data", text => { stdout += text; });
+        child.stderr.setEncoding("utf8").on("data", text => { stderr += text; });
+        child.stdin.on("error", () => undefined).end(input.stdin ?? "");
+        child.on("error", reject).on("close", (exitCode, signal) => resolve({ exitCode, signal, timedOut: false, stdout, stderr }));
+      });
+    };
+    const sync = async ({ operations }: { operations: Array<{ operationId: string; files: Array<{ kind: string; sourcePath: string; targetPath: string }> }> }) => {
+      asked.resolve();
+      await answer.promise;
+      for (const { files } of operations) for (const file of files) {
+        await mkdir(dirname(file.targetPath), { recursive: true });
+        await cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory" });
+      }
+      return { operations: operations.map(({ operationId, files }) => ({ operationId, filesTransferred: files.length, bytesTransferred: 1 })) };
+    };
+    closing.push(async () => answer.resolve());
+    return { remoteCwd, asked: asked.promise, answer: () => answer.resolve(),
+      runtime: { execute, syncIn: sync, syncOut: sync, supportsSync: () => true } as unknown as EnvironmentRuntimeService };
+  }
+
+  /** Another run of the same company: its result is accepted, its files are still in the sandbox. */
+  async function finishedRun({ db }: Run, remoteCwd = "/workspace") {
+    const { companyId } = fixture.current;
+    const { runId, issueId } = await fixture.seedRun(`DONE${++runs}`, db);
+    const [prepared] = await db.select({ contractId: heartbeatRuns.completionContractId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [project] = await db.insert(projects).values({ companyId, name: "Sandbox work", status: "active" }).returning();
+    const [environment] = await db.insert(environments).values({ name: `Sandbox ${runId}`, driver: "sandbox", status: "active",
+      config: { provider: "daytona" } }).returning();
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, projectId: project!.id, name: "Sandbox files",
+      mode: "isolated_workspace", strategyType: "project_primary" }).returning();
+    const location = { environmentId: environment!.id, providerLeaseId: `sandbox-${runId}`, remoteCwd };
+    const [lease] = await db.insert(environmentLeases).values({ companyId, environmentId: environment!.id, heartbeatRunId: runId, issueId,
+      executionWorkspaceId: workspace!.id, provider: "daytona", providerLeaseId: location.providerLeaseId, status: "active",
+      leasePolicy: "ephemeral", metadata: { remoteCwd: location.remoteCwd } }).returning();
+    const [saved] = await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspace!.id, heartbeatRunId: runId, issueId,
+      phase: "remote_workspace_snapshot", status: "succeeded", metadata: { boundary: "initial", epoch: 1, generation: 1 } }).returning();
+    const [snapshot] = await db.insert(executionWorkspaceSnapshots).values({ companyId, executionWorkspaceId: workspace!.id,
+      sourceOperationId: saved!.id, sourceRunId: runId, generation: 1, epoch: 1, status: "committed",
+      objectKey: `workspace-snapshots/${workspace!.id}/1`, sha256: "c".repeat(64), byteSize: 1, manifestDigest: "d".repeat(64) }).returning();
+    await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1,
+      snapshotId: snapshot!.id, source: { kind: "empty" }, location: { ...location, leaseId: lease!.id }, writerRunId: runId, dirty: true } } })
+      .where(eq(executionWorkspaces.id, workspace!.id));
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, issueId));
+    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId, completionContractId: prepared!.contractId!,
+      serverFingerprint: `result-${runId}`, schemaStatus: "accepted", resultJson: {}, canonicalSha256: `result-${runId}` }).returning();
+    await db.update(nativeRunFinalizations).set({ phase: "result_accepted", resultId: result!.id }).where(eq(nativeRunFinalizations.runId, runId));
+    /** What the database holds of the save: the finalization's receipts, the saved versions, and who owns the workspace. */
+    const state = async (from = db) => ({
+      receipts: (await from.select({ status: workspaceOperations.status }).from(workspaceOperations)
+        .where(and(eq(workspaceOperations.heartbeatRunId, runId), eq(workspaceOperations.phase, "workspace_finalize")))
+        .orderBy(workspaceOperations.createdAt)).map(({ status }) => status),
+      versions: (await from.select({ status: executionWorkspaceSnapshots.status }).from(executionWorkspaceSnapshots)
+        .where(eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace!.id)).orderBy(executionWorkspaceSnapshots.generation)).map(({ status }) => status),
+      owned: (await from.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId)))[0]!.profile?.nativeWorkspaceFinalizationOwner !== undefined,
+    });
+    return { runId, companyId, environmentId: environment!.id, state };
+  }
+
+  it("renews the lease while the call saves another run's files from a sandbox that answers late", async () => {
+    const run = await liveRun(), sandbox = await lateSandbox(), done = await finishedRun(run, sandbox.remoteCwd);
+    const outcomes: unknown[] = [], woken: string[] = [];
+    const answer = run.call(async () => outcomes.push(await attemptNativeWorkspaceFinalization({ db: run.db, runId: done.runId,
+      environmentRuntime: sandbox.runtime })));
+    await Promise.race([sandbox.asked, answer.then(text => { throw new Error(`the call ended first: ${text}`); })]);
+    // One owner at a time, as before: another session doesn't get the same workspace now.
+    const second = await attemptNativeWorkspaceFinalization({ db: run.outside, runId: done.runId, environmentRuntime: sandbox.runtime });
+    const row = await run.rowIs(), moved = await run.renewed(), during = await done.state();
+    for (const queue of [DELIVERY_QUEUES.nativeResultCommit, DELIVERY_QUEUES.nativeWorkspaceFinalization, DELIVERY_QUEUES.queuedRunDispatch] as const) {
+      const stop = subscribeDeliveryWork(run.db, queue, () => { woken.push(queue); });
+      closing.push(async () => stop());
+    }
+    sandbox.answer();
+    expect(await answer).toBe("done");
+    expect({ row, renewed: moved > 0, second }).toEqual({ row: "free", renewed: true, second: { kind: "waiting", reason: "busy" } });
+    // The save itself is whole: a new version, one receipt, no owner left, and the waiting queues woken.
+    expect(outcomes).toMatchObject([{ kind: "completed", operation: { status: "succeeded" } }]);
+    expect(during).toEqual({ receipts: ["running"], versions: ["committed", "pending"], owned: true });
+    expect(await done.state()).toEqual({ receipts: ["succeeded"], versions: ["superseded", "committed"], owned: false });
+    expect(new Set(woken)).toEqual(new Set([DELIVERY_QUEUES.nativeResultCommit, DELIVERY_QUEUES.nativeWorkspaceFinalization, DELIVERY_QUEUES.queuedRunDispatch]));
+  }, 60_000);
+
+  it("saves nothing more for a call whose run was taken over during the wait, and leaves the workspace to the next owner", async () => {
+    const run = await liveRun(), sandbox = await lateSandbox(), done = await finishedRun(run, sandbox.remoteCwd);
+    const answer = run.call(() => attemptNativeWorkspaceFinalization({ db: run.db, runId: done.runId, environmentRuntime: sandbox.runtime }));
+    await Promise.race([sandbox.asked, answer]);
+    const before = await done.state(run.outside);
+    await run.endLease();
+    const claim = await run.takeOver();
+    sandbox.answer();
+    expect(claim).toMatchObject({ controllerGeneration: 2 });
+    expect(await answer).not.toBe("done");
+    expect(await done.state(run.outside)).toEqual(before);
+    expect(await attemptNativeWorkspaceFinalization({ db: run.outside, runId: done.runId, environmentRuntime: sandbox.runtime }))
+      .toMatchObject({ kind: "completed", operation: { status: "succeeded" } });
+    expect(await done.state(run.outside)).toMatchObject({ owned: false });
+  }, 60_000);
+
+  it("makes a takeover wait for the commit of a write made under the workspace lock", async () => {
+    const run = await liveRun(), done = await finishedRun(run);
+    await renewNativeSessionExecutionLease({ ...run, leaseTtlMs: 5_000 });
+    const written = deferred(), commit = deferred();
+    closing.push(async () => commit.resolve());
+    const answer = run.call(() => withNativeWorkspaceFinalizationOwnership({ db: run.db, companyId: done.companyId, runId: done.runId }, () =>
+      run.db.transaction(async tx => {
+        await tx.update(heartbeatRuns).set({ logRef: "under the lock" }).where(eq(heartbeatRuns.id, done.runId));
+        written.resolve();
+        await commit.promise;
+      })));
+    await Promise.race([written.promise, answer]);
+    await waitForCondition("the lease to run out", async () => (await run.outside.execute(sql`select 1 from native_run_finalizations
+      where run_id = ${run.runId} and lease_expires_at < clock_timestamp()`)).length > 0);
+    expect(await run.takeOver()).toMatchObject({ kind: "awaiting_evidence", reason: "recovery_rows_busy" });
+    commit.resolve();
+    // The write was made in time and is kept; the next one of the same call finds the lease gone.
+    expect(await answer).toBe("native_run_call_lease_lost");
+    expect(await run.outside.select({ logRef: heartbeatRuns.logRef }).from(heartbeatRuns).where(eq(heartbeatRuns.id, done.runId)))
+      .toEqual([{ logRef: "under the lock" }]);
+    expect(await run.takeOver()).toMatchObject({ controllerGeneration: 2 });
+  }, 60_000);
+
+  it("renews the lease while the call removes another run's agent files from a sandbox that answers late", async () => {
+    vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true");
+    const run = await liveRun(), sandbox = await lateSandbox(), done = await finishedRun(run, sandbox.remoteCwd);
+    const { companyId, agentId } = fixture.current;
+    const executionRoot = join(sandbox.remoteCwd, ".paperclip-runtime", "agent-files", agentId, done.runId);
+    await mkdir(executionRoot, { recursive: true });
+    await run.db.insert(agentInstructionWorkingCopies).values({ runId: done.runId, companyId, agentId, responsibleUserId: "fixture", entryFile: "AGENTS.md",
+      baseHash: "a".repeat(64), executionRoot, location: `remote:${done.environmentId}`, state: "saved", processStoppedAt: new Date(),
+      localRoot: join(resolveManagedInstructionsRoot({ id: agentId, companyId, name: "", adapterConfig: {} }), "../file-sync/runs", done.runId, "live"),
+      receipt: { schema: "paperclip.agent-files.v1", state: "saved", cleanupPending: true } });
+    const copies = agentInstructionWorkingCopyService(run.db, { environmentRuntime: sandbox.runtime });
+    const answer = run.call(() => copies.release(companyId, done.runId));
+    await Promise.race([sandbox.asked, answer.then(text => { throw new Error(`the call ended first: ${text}`); })]);
+    const second = await agentInstructionWorkingCopyService(run.outside, { environmentRuntime: sandbox.runtime }).release(companyId, done.runId)
+      .then(() => "released", (error: Error) => error.message);
+    const row = await run.rowIs(), moved = await run.renewed();
+    sandbox.answer();
+    expect(await answer).toBe("done");
+    expect({ row, renewed: moved > 0, second }).toEqual({ row: "free", renewed: true, second: "Agent directory operation is already active" });
+    expect(existsSync(executionRoot)).toBe(false);
+    expect((await copies.get(companyId, done.runId))?.receipt).toMatchObject({ state: "saved", cleanupPending: false });
+  }, 60_000);
 
   /** Lets this server start runs, as one that serves run calls does. */
   async function startsRuns({ db }: Run) {
