@@ -8,7 +8,6 @@ import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/com
 import { logger } from "../middleware/logger.js";
 import { PROVIDER_PACK_EXTRACTION_PAUSES_MS } from "../services/native-runtime/provider-pack-extraction-retry.fork.js";
 import { uploadVerifiedProviderPack } from "../services/native-runtime/provider-pack-upload.js";
-// @ts-expect-error Build-time script has no TypeScript declaration.
 import { createProviderPackArchive, createProviderPackLayers } from "../../../scripts/create-provider-pack-archive.mjs";
 
 // The pauses are the only thing not real here: real archives, a real shell, a real tar.
