@@ -39,8 +39,8 @@ export function OwnerAgentAnswersControl({ agent }: { agent: Pick<Agent, "id" | 
           <p>
             When you write to your main agent in its chat, in that turn it may read your Inbox and answer the cards and
             approvals that are yours. It does not do this from a routine, a monitor or another agent&apos;s request.
-            Cards that need your own click, governed decisions, a connected app&apos;s questions and other people&apos;s
-            decisions stay with you. Turn this off to stop it at once.
+            Cards that need your own click, suggested tasks, governed decisions, a connected app&apos;s questions and
+            other people&apos;s decisions stay with you. Turn this off to stop it at once.
           </p>
           <p>Rights given another way, such as an admin&apos;s grant or the org&apos;s Inbox policy, are separate from this switch.</p>
         </div>

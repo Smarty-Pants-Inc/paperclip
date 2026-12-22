@@ -76,7 +76,7 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
         eq(activityLog.entityId, issueId)))).filter(row => row.action.startsWith("issue.thread_interaction_"));
       return { id, issueId, answer, read, events };
     }
-    return { companyId, userId, agentId, runId, commentId, person, agent, card };
+    return { companyId, userId, agentId, askerId, runId, commentId, person, agent, card };
   }
   type World = Awaited<ReturnType<typeof setup>>;
 
@@ -166,5 +166,21 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
     await asked.answer(w.agent, "accept").expect(409);
     expect((await asked.read()).status).toBe("expired");
     expect(await asked.events()).toEqual([]);
+  }, 60_000);
+
+  it.each(["accept", "reject"])("leaves suggested tasks to the person: the agent's %s is refused, the person's own is not", async (verb) => {
+    const w = await setup();
+    const asked = await w.card("suggest_tasks", { tasks: [{ clientKey: "step", title: "Suggested step", assigneeAgentId: w.askerId }] });
+    const pending = await asked.read();
+    const written = async () => ({ events: (await asked.events()).length,
+      tasks: (await ctx.db.select().from(issues).where(and(eq(issues.companyId, w.companyId), eq(issues.title, "Suggested step")))).length,
+      wakes: (await ctx.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, w.askerId))).length });
+    const refused = await asked.answer(w.agent, verb);
+    expect({ http: refused.status, code: refused.body.code, ...await written() })
+      .toEqual({ http: 403, code: "interaction_human_only", events: 0, tasks: 0, wakes: 0 });
+    expect(await asked.read()).toEqual(pending);
+    await asked.answer(w.person, verb).expect(200);
+    expect(await asked.read()).toMatchObject({ status: `${verb}ed`, resolvedByUserId: w.userId, resolvedForUserId: null });
+    expect(await written()).toMatchObject({ events: 1, tasks: verb === "accept" ? 1 : 0 });
   }, 60_000);
 });

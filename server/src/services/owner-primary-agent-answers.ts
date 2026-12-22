@@ -69,7 +69,8 @@ export const OWNER_PRIMARY_AGENT_AUDIENCE_REASONS = [
 
 /**
  * Interaction kinds on the first list. A confirmation that carries a governed action is never on it, and neither is a
- * question that a connected app asks through the tool gateway (refused with `app_question_his_own`).
+ * question that a connected app asks through the tool gateway (refused with `app_question_his_own`). Suggested tasks
+ * are not on it either: a task that the agent accepts would not take the person as the one its work runs for.
  */
 export const OWNER_PRIMARY_AGENT_INTERACTION_KINDS: readonly IssueThreadInteractionKind[] = [
   "ask_user_questions",
@@ -77,7 +78,6 @@ export const OWNER_PRIMARY_AGENT_INTERACTION_KINDS: readonly IssueThreadInteract
   "request_checkbox_confirmation",
   "request_item_verdicts",
   "request_decision_view",
-  "suggest_tasks",
 ];
 
 /** Approval types on the first list, when a plain site made the approval (see approvalFromPlainSite). */
