@@ -689,6 +689,8 @@ async function recordRetryableFailure(input: {
       && input.failureScope !== "workspace" && Boolean(input.coordinator.resultId)
       && acceptedRunTerminalState === "succeeded" && input.run.status !== "cancelled"
       && !preservedResultHasStop(input.run.resultJson)
+      // Fork: nor after any Stop of a person, also one that came after the answer.
+      && record(input.run.resultJson?.personStop).requestedAt === undefined
       && TRANSIENT_FINALIZATION_FAILURE_CODES.has(input.failureCode)
       ? NATIVE_FINALIZATION_AUTOMATIC_BACKOFF_MS[automaticBackoffsUsed] ?? null
       : null;
