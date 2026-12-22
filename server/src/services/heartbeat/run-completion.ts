@@ -77,6 +77,7 @@ import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, 
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
+import { codexDecision } from "../native-runtime/codex-resume-decision.fork.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
@@ -2359,7 +2360,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // run's own wake asked for a fresh session.
           // A refused crash resume never opened a turn. Re-publishing the pointer
           // from preparation would undo a concurrent Reset Sessions or a new writer.
-          const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
+          // Fork: a refused Codex recovery must not republish the pointer Reset Sessions removed.
+          const sessionUntouched = ((livenessRun.contextSnapshot?.requireSameSession === true || codexDecision(livenessRun)) &&
             nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));

@@ -379,6 +379,8 @@ export interface ExecuteNativeSessionOptions {
   getUnreadSteeredMessages?: () => Promise<Array<{ id: string; text: string }>>;
   /** Durable launch intent, after cleanup admission and before provider calls. */
   onSessionAdmission?: () => Promise<void>;
+  /** Fork: revalidate a revocable recovery before archiving or replacing its session. */
+  beforeSessionReplacement?: () => Promise<void>;
   input: NativeExecutionInput;
   backend: NativeSessionBackend;
   controlPlane: ControlPlanePort;
@@ -447,6 +449,7 @@ export interface ExecuteNativeSessionOptions {
   /** Called when exact provider recovery failed and policy opened a new provider session. */
   onContinuityBreak?: (input: {
     reason: string;
+    replacementCause?: "state_unavailable" | "repeated_codex_timeout";
     previousDriverSessionId: string;
     previousProviderSessionId: string | null;
     replacementDriverSessionId: string;
@@ -2856,6 +2859,7 @@ export async function executeNativeSession(
   let session: NativeSession | null = null;
   let continuityBreak: {
     reason: string;
+    replacementCause?: "state_unavailable" | "repeated_codex_timeout";
     previousDriverSessionId: string;
     previousProviderSessionId: string | null;
     providerFailure?: NativeSessionRecoveryResult["providerFailure"];
@@ -3068,6 +3072,10 @@ export async function executeNativeSession(
         throw withProviderFailure(failure);
       }
       continuityBreak = {
+        // Fork: give the host a closed cause, never provider text for the notice.
+        ...(input.provider.kind === "codex" && recovery.repeatedProviderCrash && recovery.providerStartFailureKind === "timeout"
+          ? { replacementCause: "repeated_codex_timeout" as const }
+          : replacementAllowed && recovery.resumeStateUnavailable ? { replacementCause: "state_unavailable" as const } : {}),
         reason: governedWaitFollowUpLostState || confirmedStateLoss
           ? `saved provider state is unavailable, so the follow-up continues in a fresh provider session without the earlier conversation context (${recovery.reason ?? "unknown"})`
           : recovery.reason ?? "provider session is no longer recoverable",
@@ -3084,7 +3092,12 @@ export async function executeNativeSession(
       session = await runAbortableOperationWithin({
         timeoutMs: recoveryTimeoutMs,
         timeoutMessage: `native session replacement bootstrap timed out after ${recoveryTimeoutMs}ms`,
-        operation: (signal) => {
+        operation: async (signal) => {
+          // Fork: the failed resume may have outlasted the decision authorizing this run.
+          if (options.beforeSessionReplacement) {
+            await options.beforeSessionReplacement();
+            signal.throwIfAborted();
+          }
           const abortableReplacementInput = { ...replacementInput, signal };
           return options.backend.openReplacementSession
             ? options.backend.openReplacementSession(

@@ -43,6 +43,14 @@ export function providerAttemptChargesBudget(outcome: ProviderAttemptOutcome): b
   return outcome === "provider_started_without_progress";
 }
 
+// Fork: only the server's classified Codex resume timeout is eligible. The
+// caller must separately prove no provider turn was accepted on this run.
+export function codexResumeTimedOut(run: { errorCode: string | null; resultJson: Record<string, unknown> | null }) {
+  const crash = run.resultJson?.providerCrash as { provider?: unknown; kind?: unknown; failedStage?: unknown } | undefined;
+  return run.errorCode === "native_session_interrupted" && crash?.provider === "codex" && crash.kind === "timeout"
+    && crash.failedStage === "thread_open";
+}
+
 /**
  * Where the outcome window of `providerAttempt` starts, after `sinceSeq`. The
  * executor records `native.process_start_requested` with its provider attempt

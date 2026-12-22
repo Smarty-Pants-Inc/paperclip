@@ -199,6 +199,10 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       ? { kind: "promote", wakeId: savedId, agentId, payload }
       : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
     if (!primary) return undefined;
+    // Fork: only this exact automatic receipt can exercise the saved decision.
+    if (input.reconciledSourceRunId && contextSnapshot.codexResumeDecision) {
+      contextSnapshot.codexResumeDecision = { ...parseObject(contextSnapshot.codexResumeDecision), wakeId: primary.id };
+    }
     let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
     // not become A, A, B: the last instruction selects the active user. Leave other

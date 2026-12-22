@@ -38,7 +38,8 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
+import { codexResumeTimedOut, readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
+import { codexRelease, codexResumeTimeoutEnabled } from "./native-runtime/codex-resume-decision.fork.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
@@ -212,7 +213,8 @@ export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot" | "resultJson">): Promise<boolean> {
   // Fork: a failed upload does not cancel the request to start a new conversation.
   if (run.contextSnapshot?.forceFreshSession === true && failedAtRunnerStageUpload(run)) return false;
-  if (run.runtimeMode !== "native" || !(failedOnlyOnControllerLease(run) || failedAtRunnerStageUpload(run))) return false;
+  // Fork: a timed-out Codex resume did not start a turn. Keep the accepted writer's pointer.
+  if (run.runtimeMode !== "native" || !(failedOnlyOnControllerLease(run) || failedAtRunnerStageUpload(run) || codexResumeTimedOut(run))) return false;
   return await readProviderAttemptOutcome(tx, { companyId: run.companyId, runId: run.id, sinceSeq: 0 }) === "provider_not_started";
 }
 
@@ -993,6 +995,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     if (readiness.get(issue.id)?.isDependencyReady === false) return { kind: "dependency_wait" };
   }
 
+  // Fork: the switch can be withdrawn after the attachment failed. Never
+  // convert such a timeout to a fresh run or publish a new automatic release.
+  if (codexResumeTimedOut(run) && !await codexResumeTimeoutEnabled(tx)) {
+    const action = ownedHolds.find(hold => hold.kind === "active_run_watchdog" && hold.cause === "native_session_interrupted"
+      && hold.ownerType === "system" && hold.status === "active" && hold.evidence.runId === run.id);
+    if (action && (ownsBlock || issue.status === "in_progress" || issue.status === "todo")) {
+      const { blockForProviderCrash } = await import("./native-interruption-continuation.js");
+      await blockForProviderCrash(tx, issue, action, run.id, "automatic_resume_disabled", now);
+    }
+    return { kind: "person_owned", reason: "automatic_resume_disabled" };
+  }
+
   // Saved user input (a message or a Retry the person pressed) continues the
   // task through normal admission once nothing blocks it; a second, automatic
   // continuation would run after it.
@@ -1146,6 +1160,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     ...(restart ? { restartWithoutSavedInput: true } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
+    // Fork: a recorded automatic attempt owns only the decision settlement releases.
+    ...(sessionKept && delivery === "recorded" && codexResumeTimedOut(run)
+      ? { codexRelease: await codexRelease(tx, issue, run) } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };

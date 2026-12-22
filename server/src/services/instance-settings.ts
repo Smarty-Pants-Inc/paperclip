@@ -58,11 +58,11 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq, is } from "drizzle-orm";
+import { eq, is, sql } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
-import { forbidden } from "../errors.js";
+import { conflict, forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
@@ -666,7 +666,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return Object.hasOwn(patch, "executionMode") ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db);
     },
 
-    updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
+    // Fork: store the operator-only switch beside, not in, the public feature catalog.
+    updateExperimental: async (patch: PatchInstanceExperimentalSettings & {
+      enableCodexResumeTimeoutRecovery?: boolean;
+    }): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
         // Retired always-on keys are ignored on read, so an old client's write must not be rejected.
         if (key === "enablePublicMcp" || key === "enableAwsConnector" || key === "enableGitHubReviewBots") continue;
@@ -738,12 +741,20 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         const rows = await tx
           .update(instanceSettings)
           .set({
-            experimental: { ...nextExperimental },
+            experimental: {
+              ...nextExperimental,
+              ...((patch.enableCodexResumeTimeoutRecovery ?? current.experimental.enableCodexResumeTimeoutRecovery) === true
+                ? { enableCodexResumeTimeoutRecovery: true } : {}),
+            },
             updatedAt: now,
           })
-          .where(eq(instanceSettings.id, current.id))
+          // Fork: an unrelated edit must not restore a stale rollout choice.
+          .where(sql`${instanceSettings.id} = ${current.id} and
+            ((${instanceSettings.experimental}->'enableCodexResumeTimeoutRecovery' = 'true'::jsonb) is true)
+              = ${current.experimental.enableCodexResumeTimeoutRecovery === true}`)
           .returning();
-        const row = rows[0] ?? current;
+        const row = rows[0];
+        if (!row) throw conflict("The Codex recovery setting changed. Refresh settings and try again.");
         const settings = toInstanceSettings(row, projectExperimental(row.experimental));
         if (Object.hasOwn(patch, "enableManagedSandboxOnly") ||
           currentView.enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
