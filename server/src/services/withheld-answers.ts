@@ -1,6 +1,6 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
-import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import type { ExecutionContinuationEnvelope, IssueThreadInteraction } from "@paperclipai/shared";
 import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
 import { PROVIDER_INPUT_ANSWER_WITHHELD, PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice, type ProviderExcerpts } from "./provider-input-redaction.js";
@@ -274,17 +274,42 @@ export async function withholdLegacyAnswer(db: Db, scope: { companyId: string; i
   await tellWithheld(db, { companyId: scope.companyId, issueId: scope.issueId, interactionIds: [scope.interactionId] });
 }
 
+/** The fields of a card that the server itself writes: none of them comes from the card's text or payload. */
+type ServerCardFields = Pick<IssueThreadInteraction, "id" | "companyId" | "issueId" | "kind" | "status" | "createdByAgentId"
+  | "createdByUserId" | "resolvedByAgentId" | "resolvedByUserId" | "createdAt" | "updatedAt" | "resolvedAt" | "dismissedAt">;
+
+/** What an agent reads where a withheld card stood. It is not a read card or answer. */
+export type WithheldCard = ServerCardFields & { withheld: true; withheldReason: typeof PROVIDER_INPUT_ID_HOLDS_VALUE };
+
+export function isWithheldCard(card: object): card is WithheldCard {
+  return "withheld" in card;
+}
+
 /**
  * What an agent reads of a task's cards (GET /issues/:id/interactions): each card masked with the values registered for
  * the task's runs and the reading run, as its provider input is. A card whose question or choice id holds one of them is
- * left out, so an agent never reads back an id the provider input refused to send.
+ * replaced, in its place, by a placeholder (WithheldCard), so an agent never reads back an id the provider input refused
+ * to send, and can still tell a withheld card from one that never existed.
  */
-export async function agentVisibleInteractions<T extends { id: string }>(db: Db, interactions: T[],
-  scope: { companyId: string; issueId: string; runId: string | null }): Promise<T[]> {
+export async function agentVisibleInteractions<T extends ServerCardFields>(db: Db, interactions: T[],
+  scope: { companyId: string; issueId: string; runId: string | null }): Promise<Array<T | WithheldCard>> {
   if (interactions.length === 0) return interactions;
   const mask = await providerInputRedactor(db, scope);
   if (mask.values.length === 0) return interactions;
-  return maskEachLeavingOutRefused(mask, interactions as unknown as Array<T & Record<string, unknown>>, item => item.id).kept;
+  return interactions.map(card => maskEachLeavingOutRefused(mask, [card as T & Record<string, unknown>], item => item.id).kept[0]
+    ?? withheldCard(mask, card));
+}
+
+/** The server's own fields of a withheld card, named one by one: nothing else of the card is ever copied. */
+function withheldCard(mask: <V>(value: V) => V, card: ServerCardFields): WithheldCard {
+  // The id of a person or agent can itself be what holds the value: it is not repeated then.
+  const actor = (key: "createdByAgentId" | "createdByUserId" | "resolvedByAgentId" | "resolvedByUserId") =>
+    maskEachLeavingOutRefused(mask, [{ [key]: card[key] ?? null }], () => key).kept[0]?.[key] ?? null;
+  return { id: card.id, companyId: card.companyId, issueId: card.issueId, kind: card.kind, status: card.status,
+    createdByAgentId: actor("createdByAgentId"), createdByUserId: actor("createdByUserId"),
+    resolvedByAgentId: actor("resolvedByAgentId"), resolvedByUserId: actor("resolvedByUserId"),
+    createdAt: card.createdAt, updatedAt: card.updatedAt, resolvedAt: card.resolvedAt ?? null,
+    dismissedAt: card.dismissedAt ?? null, withheld: true, withheldReason: PROVIDER_INPUT_ID_HOLDS_VALUE };
 }
 
 /**
