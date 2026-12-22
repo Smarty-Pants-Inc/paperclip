@@ -83,11 +83,21 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
         response.end(bytes);
         return;
       }
+      // The same edge answers the role the server assumes to read the list.
+      if (request.method === "POST") {
+        response.writeHead(200, { "content-type": "text/xml" });
+        response.end(`<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult><Credentials>`
+          + `<AccessKeyId>test-query-key</AccessKeyId><SecretAccessKey>test-query-secret</SecretAccessKey>`
+          + `<SessionToken>test-query-token</SessionToken><Expiration>2030-01-01T00:00:00Z</Expiration>`
+          + `</Credentials></AssumeRoleResult></AssumeRoleResponse>`);
+        return;
+      }
       response.writeHead(404, { "content-type": "application/xml" });
       response.end("<Error><Code>NoSuchKey</Code><Message>Not found</Message></Error>");
     });
     const s3Url = await listen(s3Server);
     vi.stubEnv("AWS_ENDPOINT_URL_S3", s3Url);
+    vi.stubEnv("AWS_ENDPOINT_URL_STS", s3Url);
     vi.stubEnv("AWS_ACCESS_KEY_ID", "test-access-key");
     vi.stubEnv("AWS_SECRET_ACCESS_KEY", "test-secret-key");
     vi.stubEnv("PAPERCLIP_HOME", directory);
@@ -96,7 +106,7 @@ describe("search_traces withholds hits that hold a value registered anywhere in 
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_ENABLED", "true");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_BUCKET", "trace-search-test-bucket");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_REGION", "eu-central-1");
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "arn:aws:iam::000000000000:role/test-trace-query");
     vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
     vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(directory, "storage"));
     database = await startEmbeddedPostgresTestDatabase("trace-search-registered-");

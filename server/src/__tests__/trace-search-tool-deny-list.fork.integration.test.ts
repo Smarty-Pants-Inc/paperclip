@@ -334,6 +334,7 @@ describe("search_traces honors the company deny list and fails closed", () => {
   let objectStore: ReturnType<typeof createLocalS3>;
   let sts: ReturnType<typeof createLocalSts>;
   const generalRequests: string[] = [];
+  let assumedRoles: ReturnType<typeof createLocalSts>["assumeRoles"];
   let companyId: string;
   let agentId: string;
   let pkg: NonNullable<Awaited<ReturnType<typeof traceSearchReady>>>;
@@ -389,6 +390,7 @@ describe("search_traces honors the company deny list and fails closed", () => {
     vectorStore = createLocalS3Vectors();
     objectStore = createLocalS3();
     sts = createLocalSts();
+    assumedRoles = sts.assumeRoles;
     vectorsServer = vectorStore.server;
     s3Server = objectStore.server;
     generalServer = createServer((request, response) => {
@@ -406,7 +408,7 @@ describe("search_traces honors the company deny list and fails closed", () => {
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_ENABLED", "true");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_BUCKET", "trace-search-test-bucket");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_REGION", "eu-central-1");
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", QUERY_ROLE_ARN);
     vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "general-storage-bucket");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
@@ -455,8 +457,7 @@ describe("search_traces honors the company deny list and fails closed", () => {
     vectorStore.clear();
     generalRequests.length = 0;
     objectStore.requests.length = 0;
-    sts.assumeRoles.length = 0;
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", QUERY_ROLE_ARN);
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", `${companyId}=${DENY_URI(companyId)}`);
     await writeDenyObject(denyList([]));
   });
@@ -470,7 +471,7 @@ describe("search_traces honors the company deny list and fails closed", () => {
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_ENABLED", "true");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_BUCKET", "trace-search-test-bucket");
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_REGION", "eu-central-1");
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", "");
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", QUERY_ROLE_ARN);
     vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "general-storage-bucket");
     vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
@@ -570,15 +571,14 @@ describe("search_traces honors the company deny list and fails closed", () => {
   it("reads the deny list with the trace search query identity, not through the general storage provider", async () => {
     await seed([listedPassage(), unlistedPassage()]);
     await writeDenyObject(denyList([runs.listed]));
-    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", QUERY_ROLE_ARN);
     objectStore.requests.length = 0;
     generalRequests.length = 0;
-    sts.assumeRoles.length = 0;
     const result = await search({ mode: "bm25", limit: 1 });
     expect(result.results?.map(hit => hit.entry_id)).toEqual([`${runs.unlisted}#2`]);
     expect(generalRequests).toEqual([]);
-    expect(sts.assumeRoles.some(call => call.roleArn === QUERY_ROLE_ARN
-      && call.roleSessionName.startsWith("pi-trace-query-"))).toBe(true);
+    // The assumed credentials are cached for the process, so the role may have been assumed in an earlier case.
+    expect(assumedRoles.length).toBeGreaterThan(0);
+    expect(assumedRoles.every(call => call.roleArn === QUERY_ROLE_ARN && call.roleSessionName.startsWith("pi-trace-query-"))).toBe(true);
     const get = objectStore.requests.find(request => request.method === "GET"
       && request.path === `/${DENY_BUCKET}/${DENY_KEY(companyId)}`);
     expect(get).toBeDefined();
@@ -602,5 +602,23 @@ describe("search_traces honors the company deny list and fails closed", () => {
       expect(traceSearchDefinition(companyId)).toBeNull();
       await expectUnavailable();
     }
+  });
+
+  it("refuses without a query role instead of reading the deny list with the host's own credentials", async () => {
+    await seed([listedPassage(), unlistedPassage()]);
+    await writeDenyObject(denyList([runs.listed]));
+    for (const role of ["", "   "]) {
+      vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", role);
+      objectStore.requests.length = 0;
+      expect.soft(traceSearchDefinition(companyId), "the tool is hidden").toBeNull();
+      const result = await search();
+      expect.soft(result).toEqual({ outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." });
+      expect.soft(objectStore.requests.map(request => `${request.method} ${request.path}`), "no read with other credentials").toEqual([]);
+    }
+    // Control: with the role set again, the list is read and honored.
+    vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", QUERY_ROLE_ARN);
+    expect(traceSearchDefinition(companyId)).not.toBeNull();
+    const result = await search({ mode: "bm25", limit: 1 });
+    expect(result.results?.map(hit => hit.entry_id)).toEqual([`${runs.unlisted}#2`]);
   });
 });
