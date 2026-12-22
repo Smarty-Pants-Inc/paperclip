@@ -260,12 +260,16 @@ describe("a workspace's save, before its box is given up", () => {
     const { snapshotId } = await run.save();
     const restore = await outage(snapshotId);
     await kept.finish();
-    expect(await lease(run.leaseId)).toMatchObject({ status: "pending_cleanup" });
-    await sweep();
-    const waiting = await lease(run.leaseId);
-    expect(waiting).toMatchObject({ status: "pending_cleanup" });
+    const waiting = await lease(run.leaseId), hold = readSavedCopyHold(waiting.metadata)!;
+    expect(waiting).toMatchObject({ status: "pending_cleanup", metadata: { savedCopyHold: { state: "unknown" } } });
     expect(waiting.metadata).not.toHaveProperty("sandboxStopAndRetain");
-    expect(waiting.metadata).not.toHaveProperty("savedCopyHold");
+    // Another finish waits for the time that the hold names. The operator hears of the box when nobody has decided by its date.
+    await kept.finish();
+    expect(await lease(run.leaseId)).toEqual(waiting);
+    expect(await reported("environment_saved_copy_hold", new Date())).toEqual({ listed: [run.leaseId], overdue: [] });
+    expect((await reported("environment_saved_copy_hold", new Date(Date.parse(hold.decideBy) + 1))).overdue).toEqual([run.leaseId]);
+    await sweep();
+    expect(await lease(run.leaseId)).toMatchObject({ status: "pending_cleanup", metadata: { savedCopyHold: { decideBy: hold.decideBy } } });
     await restore();
     await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || '{"pendingCleanupRetryAfterMs":0}'::jsonb` })
       .where(eq(environmentLeases.id, run.leaseId));

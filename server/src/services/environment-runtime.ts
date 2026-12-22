@@ -52,7 +52,7 @@ import { allowLegacyShutdownWorkspaceCleanup, legacyShutdownWorkspaceResourcePro
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
 import { abandonedWorkspaceFilesHeldOnLease, abandonedWorkspaceFilesParked, parkAbandonedWorkspaceFilesLease } from "./remote-workspace-abandoned-files-hold.js";
 import { savedCopyBehindBox } from "./remote-workspace-saved-copy.js";
-import { readSavedCopyHold, SAVED_COPY_UNAVAILABLE, savedCopyHold, savedCopyHoldTimeSql } from "./remote-workspace-saved-copy-hold.js";
+import { readSavedCopyHold, SAVED_COPY_HOLD_KEY, SAVED_COPY_UNAVAILABLE, savedCopyHold, savedCopyHoldTimeSql } from "./remote-workspace-saved-copy-hold.js";
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { historicalProviderCredentials } from "./historical-provider-credentials.js";
 import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
@@ -60,7 +60,7 @@ import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/nati
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, prepareUnreadableSaveSandboxStop, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
-import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasRecoveredCleanupStopReceipt, remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../vendor/paperclip-runner/index.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
@@ -4803,15 +4803,23 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
 async function keepSandboxWithoutReadableSave(db: Db, lease: EnvironmentLease, savedCopy: "gone" | "unknown",
   failureReason: string): Promise<EnvironmentLease | null> {
   const attemptId = lease.status === "pending_cleanup" ? readString(lease.metadata?.pendingCleanupAttemptId) : null;
-  if (savedCopy === "unknown") {
-    return await environmentService(db).releaseLease(lease.id, "pending_cleanup", { failureReason, cleanupStatus: "failed",
-      ...(attemptId ? { expectedPendingCleanupAttemptId: attemptId } : { expectedState: selectedLeaseState(lease) }) });
-  }
   const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId)));
   if (!row) return null;
-  const opened = !readSavedCopyHold(row.metadata), hold = savedCopyHold(savedCopy, new Date(), row.metadata);
-  const kept = await prepareUnreadableSaveSandboxStop(db, row, { claimAttemptId: attemptId, hold });
+  const hold = savedCopyHold(savedCopy, new Date(), row.metadata), opened = readSavedCopyHold(row.metadata)?.state !== "gone";
+  const release = environmentService(db).releaseLease;
+  if (savedCopy === "unknown") {
+    // The destroy counts as failed and is retried. The hold says why, when a later finish may ask again, and by when to decide.
+    return await release(lease.id, "pending_cleanup", { failureReason, cleanupStatus: "failed", metadataChange: { set: { [SAVED_COPY_HOLD_KEY]: hold } },
+      ...(attemptId ? { expectedPendingCleanupAttemptId: attemptId } : { expectedState: selectedLeaseState(lease) }) });
+  }
+  const queued = row.metadata?.workspaceRecoveryCleanup as { stopReceipt?: Record<string, unknown> } | undefined;
+  const kept = attemptId && queued?.stopReceipt?.state === "stopped" && hasRecoveredCleanupStopReceipt(row)
+    // The sandbox was stopped already and only queued to be destroyed. Release it as stopped, with the receipt that it
+    // carried: the marker of a queued destroy would hide it from every later check.
+    ? await release(lease.id, "released", { expectedPendingCleanupAttemptId: attemptId, cleanupStatus: "success",
+      remoteExecutionTermination: queued.stopReceipt, metadataChange: { drop: "workspaceRecoveryCleanup", set: { [SAVED_COPY_HOLD_KEY]: hold } } })
+    : await prepareUnreadableSaveSandboxStop(db, row, { claimAttemptId: attemptId, hold });
   if (kept && opened) logger.error({ code: SAVED_COPY_UNAVAILABLE, companyId: row.companyId, leaseId: row.id, runId: row.heartbeatRunId,
     workspaceId: row.executionWorkspaceId, failureReason, decideBy: hold.decideBy },
   "kept a sandbox instead of destroying it, because its workspace's save can't be read back; it needs an owner's decision");
@@ -5744,8 +5752,8 @@ export function environmentRuntimeService(
             inArray(environmentLeases.status, ["active", "released", "retained", "failed", "pending_cleanup"]),
             ...scopeConditions,
             input.leaseId ? eq(environmentLeases.id, input.leaseId) : undefined,
-            // A stopped sandbox whose save was lost is asked about at the time its hold names, not at every finish.
-            sql`(${environmentLeases.status} <> 'released' or coalesce(${savedCopyHoldTimeSql(environmentLeases.metadata, "nextCheckAt")} <= now(), true))`,
+            // A sandbox that is kept for its save is asked about at the time its hold names, not at every finish.
+            sql`(${environmentLeases.status} not in ('released', 'pending_cleanup') or coalesce(${savedCopyHoldTimeSql(environmentLeases.metadata, "nextCheckAt")} <= now(), true))`,
           ),
         );
 

@@ -1811,12 +1811,17 @@ export function environmentService(db: Db) {
         failureReason?: string;
         cleanupStatus?: EnvironmentLeaseCleanupStatus;
         remoteExecutionTermination?: Record<string, unknown>;
+        /** Written with the release: one key to drop, and entries to set. */
+        metadataChange?: { drop?: string; set: Record<string, unknown> };
       },
     ) => {
       const now = new Date();
-      const releaseMetadata = options?.remoteExecutionTermination
+      const releasedMetadata = options?.remoteExecutionTermination
         ? sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ remoteExecutionTermination: options.remoteExecutionTermination })}::jsonb`
         : sql`${environmentLeases.metadata} - 'remoteExecutionTermination'`;
+      const change = options?.metadataChange;
+      const releaseMetadata = change
+        ? sql`(coalesce(${releasedMetadata}, '{}'::jsonb) - ${change.drop ?? ""}::text) || ${JSON.stringify(change.set)}::jsonb` : releasedMetadata;
       const cleanupSettled = options?.expectedPendingCleanupAttemptId && options.cleanupStatus === "success"
         && status !== "pending_cleanup";
       const row = await db.transaction(async tx => {

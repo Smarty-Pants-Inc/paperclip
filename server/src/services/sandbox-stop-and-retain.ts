@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRuns, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { isBuiltinSandboxProvider } from "./sandbox-provider-runtime.js";
-import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { hasNativeWorkspaceExportResume, readNativeWorkspaceExportResume, settleNativeWorkspaceExportResume } from "./native-runtime/native-workspace-export-resume.js";
 import type { SandboxAbsenceProof } from "./sandbox-absence-proof.js";
 import { SAVED_COPY_HOLD_KEY, type SavedCopyHold } from "./remote-workspace-saved-copy-hold.js";
@@ -252,19 +252,6 @@ export async function prepareUnreadableSaveSandboxStop(db: Db, lease: typeof env
   const metadata = { [SAVED_COPY_HOLD_KEY]: options.hold,
     ...(lease.leasePolicy === "ephemeral" ? { [ORPHANED_SANDBOX_RECOVERY_KEY]: { workspaceSaveUnreadable: true,
       runId: lease.heartbeatRunId, recoveredAt: options.hold.since } } : {}) };
-  // The sandbox was stopped already and only queued to be destroyed. Take the queued destroy back, with the stop receipt
-  // that it carried: the marker of a queued destroy would hide the sandbox from every later check.
-  if (claimed && hasRecoveredCleanupStopReceipt(lease)) {
-    const { stopReceipt } = lease.metadata!.workspaceRecoveryCleanup as { stopReceipt: unknown };
-    const [held] = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
-      status: "released", cleanupStatus: "success", failureReason: null, updatedAt: new Date(),
-      metadata: sql`(${environmentLeases.metadata} - 'workspaceRecoveryCleanup') || ${JSON.stringify({ ...metadata,
-        remoteExecutionTermination: stopReceipt, pendingCleanupInFlight: false, pendingCleanupLeaseExpiresAtMs: 0 })}::jsonb`,
-    }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.status, "pending_cleanup"),
-      sql`${environmentLeases.metadata} = ${JSON.stringify(lease.metadata)}::jsonb`)).returning(),
-    { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined });
-    return held ?? null;
-  }
   if (hasRemoteTerminationReceipt(lease)) {
     const [held] = await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify(metadata)}::jsonb` })
       .where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.status, lease.status),

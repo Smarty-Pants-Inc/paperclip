@@ -42,9 +42,10 @@ function finishedSavedCopyHoldCondition() {
       and task.company_id = ${environmentLeases.companyId} and task.status in ('done', 'cancelled'))`);
 }
 
-/** Every stopped sandbox that is still there because a save can't be read back, for the operator's report. */
+/** Every sandbox that is still there because a save can't be read back or checked, for the operator's report. */
 export function savedCopyHeldSandboxCondition() {
-  return and(retainedOrphanCandidateCondition(), sql`${environmentLeases.metadata} ? ${SAVED_COPY_HOLD_KEY}`, newestRowForSandbox(true));
+  return and(or(retainedOrphanCandidateCondition(), sql`${environmentLeases.status} = 'pending_cleanup'`),
+    sql`${environmentLeases.metadata} ? ${SAVED_COPY_HOLD_KEY}`, newestRowForSandbox(true));
 }
 
 /** The newest lease row for its sandbox: an older row was handed on. */
@@ -229,18 +230,13 @@ function onlyForRetainedOrphans(
  * references hold it, or its save is due to be asked for again; the
  * reconciler wakes then to release it. */
 export async function nextRetainedOrphanDueAt(db: Db, now: Date): Promise<Date | null> {
-  const [row] = await db.select({ due: sql<string | null>`min(${environmentLeases.expiresAt})` }).from(environmentLeases)
-    .where(onlyForRetainedOrphans(
-      sql`not ${alwaysHeldSql()} and ${softlyHeldSql(now)}`,
-      retainedOrphanSandboxCondition(),
-      sql`${environmentLeases.expiresAt} is not null`,
-    ));
-  const [check] = await db.select({ due: sql<string | null>`min(${savedCopyHoldTimeSql(environmentLeases.metadata, "nextCheckAt")})` })
-    .from(environmentLeases).where(onlyForRetainedOrphans(
-      sql`${savedCopyHoldTimeSql(environmentLeases.metadata, "nextCheckAt")} > ${now.toISOString()}::timestamptz`,
-      retainedOrphanSandboxCondition(), sql`${environmentLeases.metadata} ? ${SAVED_COPY_HOLD_KEY}`));
-  const due = [row?.due, check?.due].flatMap(at => at ? [new Date(at).getTime()] : []);
-  return due.length ? new Date(Math.min(...due)) : null;
+  const expiry = sql`case when not ${alwaysHeldSql()} and ${softlyHeldSql(now)} then ${environmentLeases.expiresAt} end`;
+  const nextCheck = savedCopyHoldTimeSql(environmentLeases.metadata, "nextCheckAt");
+  const check = sql`case when ${nextCheck} > ${now.toISOString()}::timestamptz then ${nextCheck} end`;
+  const [row] = await db.select({ due: sql<string | null>`min(least(${expiry}, ${check}))` }).from(environmentLeases)
+    .where(onlyForRetainedOrphans(sql`true`, retainedOrphanSandboxCondition(),
+      sql`(${environmentLeases.expiresAt} is not null or ${environmentLeases.metadata} ? ${SAVED_COPY_HOLD_KEY})`));
+  return row?.due ? new Date(row.due) : null;
 }
 
 /**
