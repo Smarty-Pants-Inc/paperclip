@@ -16,10 +16,10 @@ const discoveryPageSize = 200;
  * only unfinished batches, contention, and failed reconciliation. */
 export function chatInboundWakeNoticeWork(service: Pick<ChatChannelService,
   "loadInboundWakeNoticeScopes" | "reconcileInboundWakeNotices">) {
-  // Fork: retain the unscoped discovery keyset cursor per scope so each load()
-  // pass does one bounded page and returns { rows, complete: false } until the
-  // sweep has visited every candidate scope.
-  const discoveryCursors = new Map<string, InboundWakeNoticeCursor | null>();
+  // Fork: a wider discovery sweep spans bounded pages across load() passes. Keep
+  // its keyset cursor per scope, and the tasks it has already given: giving one
+  // again would replace the progress of its walk with an empty cursor.
+  const sweeps = new Map<string, { cursor: InboundWakeNoticeCursor; given: Set<string> }>();
   const scopeKey = (scope?: InboundWakeNoticeScope) =>
     scope ? `${scope.companyId}:${scope.issueId ?? ""}` : "*";
   // Fork: a scope naming one task is always complete (one row), so callers that pass it get the plain list.
@@ -27,14 +27,23 @@ export function chatInboundWakeNoticeWork(service: Pick<ChatChannelService,
   function load(scope?: InboundWakeNoticeScope, signal?: AbortSignal): Promise<Entry[] | { rows: Entry[]; complete: false }>;
   async function load(scope?: InboundWakeNoticeScope, signal?: AbortSignal): Promise<Entry[] | { rows: Entry[]; complete: false }> {
     const key = scopeKey(scope);
-    const cursor = discoveryCursors.get(key) ?? null;
-    const page = await service.loadInboundWakeNoticeScopes(scope, signal, { cursor, limit: discoveryPageSize });
+    // A load that names one task follows a change to it: running sweeps may give it again.
+    if (scope?.issueId) for (const sweep of sweeps.values()) sweep.given.delete(key);
+    const sweep = sweeps.get(key);
+    const page = await service.loadInboundWakeNoticeScopes(scope, signal, {
+      cursor: sweep?.cursor ?? null, limit: discoveryPageSize,
+    });
+    const given = sweep?.given ?? new Set<string>();
     const rows = page.rows.map(row => ({
       ...row, id: `${row.companyId}:${row.issueId}`, dueAt: 0, cursor: null, contended: false,
-    }));
-    if (page.complete) discoveryCursors.delete(key);
-    else if (page.nextCursor) discoveryCursors.set(key, page.nextCursor);
-    return page.complete ? rows : { rows, complete: false };
+    })).filter(row => !given.has(row.id));
+    if (page.complete) {
+      sweeps.delete(key);
+      return rows;
+    }
+    for (const row of rows) given.add(row.id);
+    if (page.nextCursor) sweeps.set(key, { cursor: page.nextCursor, given });
+    return { rows, complete: false };
   }
   async function check(entry: Entry, signal?: AbortSignal): Promise<Entry | null> {
     const result = await service.reconcileInboundWakeNotices({

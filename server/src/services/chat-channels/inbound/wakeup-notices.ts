@@ -356,7 +356,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       : null;
   }
 
-  async function projectNotices(candidates: NoticeCandidate[], signal?: AbortSignal) {
+  async function projectNotices(candidates: Pick<NoticeCandidate, "action">[], signal?: AbortSignal) {
     let inserted = 0;
     let contended = false;
     for (const { action } of candidates) {
@@ -450,27 +450,33 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
   }
 
   /** The explicit/manual API keeps its bounded cursor and combined retry-notice
-   * behavior. Background owners reconcile the two duties independently. */
+   * behavior. Background owners reconcile the two duties independently. A person's
+   * send waits for this call, so it reads one page and qualifies only that page. */
   async function enqueueInboundWakeupPublications(limit = 50): Promise<number> {
     if (options.isShuttingDown()) return 0;
     const retryInserted = await enqueueFailedChatRetryPublications(limit);
     const pageSize = Math.max(1, Math.min(limit, 200));
-    const candidates = await noticeCandidates(pageSize, inboundWakeNoticeCursor);
-    inboundWakeNoticeCursor = continuation(candidates, pageSize);
+    const page = await readNoticePage(undefined, inboundWakeNoticeCursor, pageSize);
+    inboundWakeNoticeCursor = page.nextCursor;
+    const ids = page.rows.filter((row) => row.qualifies).map((row) => row.id);
+    const candidates = ids.length
+      ? await db.select({ action: chatActions }).from(chatActions).where(inArray(chatActions.id, ids))
+        .orderBy(asc(chatActions.createdAt), asc(chatActions.id))
+      : [];
     return retryInserted + (await projectNotices(candidates)).inserted;
   }
 
-  // Fork: the unscoped discovery is a bounded keyset page. The candidate page
-  // is materialized from chat_actions_wake_notice_created_idx with literal
-  // predicates, ordered by (created_at, id), and limited to one page; the
-  // remaining joins then qualify only that page. Callers that need the page
-  // contract pass the page options; the two-argument API keeps its array result.
-  async function loadInboundWakeNoticeScopePage(
+  // Fork: one bounded keyset page of settled inbound actions, shared by paged
+  // discovery and a person's send. The page is materialized from
+  // chat_actions_wake_notice_created_idx with literal predicates, ordered by
+  // (created_at, id) and limited inside; the remaining joins qualify only that
+  // page. The next cursor is the last row read, qualified or not, so a page of
+  // rows that don't qualify never holds the sweep.
+  async function readNoticePage(
     scope: InboundWakeNoticeScope | undefined,
-    page: { cursor?: InboundWakeNoticeCursor | null; limit?: number },
-  ): Promise<InboundWakeNoticeScopePage> {
-    const limit = Math.max(1, Math.min(page.limit ?? 200, 200));
-    const cursor = page.cursor ?? null;
+    cursor: InboundWakeNoticeCursor | null,
+    limit: number,
+  ) {
     const pageCursorFilter = cursor
       ? sql`and (${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
       : sql``;
@@ -507,23 +513,29 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       qualifies: boolean;
     }>;
     const pageRows = raw.slice(0, limit);
+    const last = pageRows.at(-1);
+    return {
+      rows: pageRows,
+      nextCursor: raw.length > limit && last ? { createdAt: last.cursor_created_at, id: last.id } : null,
+    };
+  }
+
+  // Callers that need the page contract pass the page options; the two-argument
+  // API keeps its array result.
+  async function loadInboundWakeNoticeScopePage(
+    scope: InboundWakeNoticeScope | undefined,
+    page: { cursor?: InboundWakeNoticeCursor | null; limit?: number },
+  ): Promise<InboundWakeNoticeScopePage> {
+    const { rows, nextCursor } = await readNoticePage(scope, page.cursor ?? null, Math.max(1, Math.min(page.limit ?? 200, 200)));
     const scopes = new Map<string, InboundWakeNoticeScopeRow>();
-    for (const row of pageRows) {
+    for (const row of rows) {
       if (!row.qualifies || !row.notice_issue_id) continue;
       scopes.set(`${row.company_id}:${row.notice_issue_id}`, {
         companyId: row.company_id,
         issueId: row.notice_issue_id,
       });
     }
-    const hasMore = raw.length > limit;
-    const last = pageRows.at(-1);
-    return {
-      rows: [...scopes.values()],
-      complete: !hasMore,
-      nextCursor: hasMore && last
-        ? { createdAt: last.cursor_created_at, id: last.id }
-        : null,
-    };
+    return { rows: [...scopes.values()], complete: nextCursor === null, nextCursor };
   }
 
   async function loadInboundWakeNoticeScopes(scope?: InboundWakeNoticeScope, signal?: AbortSignal): Promise<InboundWakeNoticeScopeRow[]>;

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -10,9 +10,11 @@ import {
   chatDeliveries,
   chatEndpoints,
   chatExternalPrincipals,
+  chatIdentityLinks,
   chatMessageLinks,
   chatPublications,
   companies,
+  companyMemberships,
   createDb,
   issueComments,
   issues,
@@ -21,15 +23,20 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { createInboundWakeNotices } from "../services/chat-channels/inbound/wakeup-notices.js";
+import { credentialFingerprint } from "../services/chat-channels/credential-fingerprint.js";
+import { chatChannelService } from "../services/chat-channels.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { chatInboundWakeNoticeWork } from "../services/chat-inbound-wake-notice-work.js";
 import { inboundWakePublicationKey } from "../services/chat-inbound-wakeup-publications.js";
-import { SILENT_CHAT_WAKE_SETTLEMENT_KEY } from "../services/durable-chat-wakeup.js";
+import { createDurableChatWakeupRequest, SILENT_CHAT_WAKE_SETTLEMENT_KEY } from "../services/durable-chat-wakeup.js";
 
 // Fork: the discovery sweep is driven by chat_actions_wake_notice_created_idx and
-// bounded by a keyset page. This suite seeds one endpoint with many tasks,
-// conversations and endpoint actions, checks candidate-row parity with the base-A
-// statement, and asserts the generic plan for the discovery statement.
+// bounded by a keyset page. This suite seeds endpoints with many tasks,
+// conversations and endpoint actions, runs the real channel service's sweep to the
+// end, checks the published notices page by page and against the base-A statement's
+// candidate rows, and asserts the generic plan for the discovery statement. It also
+// bounds what a person's send reads, and checks that one sweep gives a task once.
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
@@ -39,6 +46,35 @@ type TestEntry = { id: string; companyId: string; issueId: string };
 
 const GENERATED_TASKS = 400;
 const ENDPOINT_ACTIONS = 20_000;
+/** What a delivery must carry for the real authorization to accept it. */
+const DELIVERED_EVENT = { runtimeContext: { generation: 0, credentialFingerprint: credentialFingerprint([]) } };
+
+/** The saved wake receipt that admission writes for an inbound chat action. */
+function wakeReceipt(action: { id: string; companyId: string; payload: Record<string, unknown> }, settled: Record<string, unknown> = {}) {
+  const payload = action.payload as Record<"agentId" | "issueId" | "commentId" | "requestedByActorId", string>;
+  const requestedByActorType = action.payload.requestedByActorType as "user";
+  const identity = {
+    id: action.id,
+    companyId: action.companyId,
+    agentId: payload.agentId,
+    requestedByActorType,
+    requestedByActorId: payload.requestedByActorId,
+  };
+  const { idempotencyKey } = createDurableChatWakeupRequest({
+    ...identity,
+    issueId: payload.issueId,
+    commentId: payload.commentId,
+    requestedAt: new Date(),
+    authorize: async () => {},
+  });
+  return {
+    ...identity,
+    idempotencyKey,
+    source: "on_demand",
+    status: "deferred_issue_execution",
+    payload: { issueId: payload.issueId, commentId: (action.payload as { commentId: string }).commentId, ...settled },
+  };
+}
 
 /** Base A's candidate query, kept as a row-parity oracle. */
 async function legacyCandidateRows(db: Db, companyId: string, limit = 200) {
@@ -150,18 +186,22 @@ async function legacyCandidateRows(db: Db, companyId: string, limit = 200) {
 describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", () => {
   let db: Db;
   let cleanup: () => Promise<void>;
+  let service: ReturnType<typeof chatChannelService> | undefined;
 
-  beforeAll(async () => {
+  // A database per case: the sweep is instance-wide, so another case's history would move its pages.
+  beforeEach(async () => {
     const tempDb = await startEmbeddedPostgresTestDatabase("paperclip-wake-notice-discovery-");
     db = createDb(tempDb.connectionString);
     cleanup = tempDb.cleanup;
   }, 60_000);
 
-  afterAll(async () => {
+  afterEach(async () => {
+    await service?.shutdown();
+    service = undefined;
     await cleanup?.();
   });
 
-  async function seed() {
+  async function seedEndpoint() {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const appId = randomUUID();
@@ -200,6 +240,13 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
       externalId: "U12345",
       displayName: "Alice",
     });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: "user-1", status: "active", membershipRole: "member" });
+    await db.insert(chatIdentityLinks).values({ companyId, endpointId, principalId, paperclipUserId: "user-1", status: "linked" });
+    return { companyId, agentId, endpointId, principalId };
+  }
+
+  async function seed({ tasks, noise, afterSeconds = 0 }: { tasks: number; noise: number; afterSeconds?: number }) {
+    const { companyId, agentId, endpointId, principalId } = await seedEndpoint();
 
     const mix: Array<{ kind: string; issueId: string; actionId: string; conversationId: string }> = [];
     for (const [index, kind] of ["qualifying", "published", "removed", "silent"].entries()) {
@@ -220,6 +267,7 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
         issueId,
         state: "active",
         sessionGeneration: 1,
+        isDirectMessage: true,
       });
       await db.insert(chatDeliveries).values({
         id: deliveryId,
@@ -231,7 +279,7 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
         deduplicationKey: `dedup-${deliveryId.slice(0, 8)}`,
         eventKind: "message",
         state: "processed",
-        normalizedEvent: {},
+        normalizedEvent: DELIVERED_EVENT,
       });
       await db.insert(issueComments).values({
         id: commentId,
@@ -241,6 +289,15 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
         authorUserId: "user-1",
         body: "hello",
         ...(kind === "removed" ? { deletedAt: new Date() } : {}),
+      });
+      await db.insert(chatMessageLinks).values({
+        companyId,
+        endpointId,
+        conversationId,
+        deliveryId,
+        commentId,
+        providerMessageId: `in-${commentId}`,
+        direction: "inbound",
       });
       await db.insert(chatActions).values({
         id: actionId,
@@ -263,17 +320,10 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
           requestedByActorId: "user-1",
         },
       });
-      await db.insert(agentWakeupRequests).values({
-        id: actionId,
-        companyId,
-        agentId,
-        source: "on_demand",
-        status: "deferred_issue_execution",
-        payload: {
-          issueId,
-          ...(kind === "silent" ? { [SILENT_CHAT_WAKE_SETTLEMENT_KEY]: true } : {}),
-        },
-      });
+      const [action] = await db.select().from(chatActions).where(eq(chatActions.id, actionId));
+      await db.insert(agentWakeupRequests).values(
+        wakeReceipt(action!, kind === "silent" ? { [SILENT_CHAT_WAKE_SETTLEMENT_KEY]: true } : {}),
+      );
       if (kind === "published") {
         await db.insert(chatPublications).values({
           id: randomUUID(),
@@ -295,20 +345,21 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
     await db.$client.unsafe(
       `insert into issues (id, company_id, title, status, assignee_agent_id)
        select gen_random_uuid(), $1::uuid, 'Batch ' || g, 'in_progress', $2::uuid
-       from generate_series(1, ${GENERATED_TASKS}) g`,
+       from generate_series(1, ${tasks}) g`,
       [companyId, agentId],
     );
     await db.$client.unsafe(
-      `insert into chat_conversations (id, company_id, endpoint_id, external_conversation_id, external_thread_id, external_label, issue_id, state, session_generation)
-       select gen_random_uuid(), $1::uuid, $2::uuid, 'C-' || i.id, 'thread-' || i.id, '#general', i.id, 'active', 1
+      `insert into chat_conversations (id, company_id, endpoint_id, external_conversation_id, external_thread_id, external_label, issue_id, state, session_generation, is_direct_message)
+       select gen_random_uuid(), $1::uuid, $2::uuid, 'C-' || i.id, 'thread-' || i.id, '#general', i.id, 'active', 1, true
        from issues i where i.company_id = $1::uuid and i.title like 'Batch %'`,
       [companyId, endpointId],
     );
     await db.$client.unsafe(
       `insert into chat_deliveries (id, company_id, endpoint_id, conversation_id, principal_id, provider_event_id, deduplication_key, event_kind, state, normalized_event)
-       select gen_random_uuid(), $1::uuid, $2::uuid, c.id, $3::uuid, 'evt-' || c.id, 'dedup-' || c.id, 'message', 'processed', '{}'::jsonb
-       from chat_conversations c where c.company_id = $1::uuid and c.external_conversation_id like 'C-%'`,
-      [companyId, endpointId, principalId],
+       select gen_random_uuid(), $1::uuid, $2::uuid, c.id, $3::uuid, 'evt-' || c.id, 'dedup-' || c.id, 'message', 'processed', $4::text::jsonb
+       from chat_conversations c join issues i on i.id = c.issue_id
+       where c.company_id = $1::uuid and i.title like 'Batch %'`,
+      [companyId, endpointId, principalId, JSON.stringify(DELIVERED_EVENT)],
     );
     await db.$client.unsafe(
       `insert into issue_comments (id, company_id, issue_id, author_type, author_user_id, body)
@@ -317,10 +368,20 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
       [companyId],
     );
     await db.$client.unsafe(
+      `insert into chat_message_links (company_id, endpoint_id, conversation_id, delivery_id, comment_id, provider_message_id, direction)
+       select c.company_id, c.endpoint_id, c.id, d.id, ic.id, 'in-' || ic.id, 'inbound'
+       from chat_conversations c
+       join issues i on i.id = c.issue_id and i.title like 'Batch %'
+       join chat_deliveries d on d.conversation_id = c.id
+       join issue_comments ic on ic.issue_id = i.id
+       where c.company_id = $1::uuid`,
+      [companyId],
+    );
+    await db.$client.unsafe(
       `insert into chat_actions (id, company_id, endpoint_id, delivery_id, conversation_id, principal_id, kind, provider_action_id, status, payload, created_at)
        select gen_random_uuid(), i.company_id, $2::uuid, d.id, c.id, $3::uuid, 'inbound_wakeup', 'iw-' || i.id, 'processed',
-         jsonb_build_object('version','1','issueId',i.id::text,'agentId',i.assignee_agent_id::text,'commentId',ic.id::text,'sessionGeneration',c.session_generation,'requestedByActorType','user','requestedByActorId','user-1'),
-         now() + (g * interval '1 second')
+         jsonb_build_object('version',1,'issueId',i.id::text,'agentId',i.assignee_agent_id::text,'commentId',ic.id::text,'sessionGeneration',c.session_generation,'requestedByActorType','user','requestedByActorId','user-1'),
+         now() + ((g + ${afterSeconds}) * interval '1 second')
        from (select i.*, row_number() over (order by i.id) g from issues i where i.company_id = $1::uuid and i.title like 'Batch %') i
        join chat_conversations c on c.company_id = i.company_id and c.issue_id = i.id
        join chat_deliveries d on d.company_id = c.company_id and d.conversation_id = c.id
@@ -328,14 +389,10 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
        where i.company_id = $1::uuid`,
       [companyId, endpointId, principalId],
     );
-    await db.$client.unsafe(
-      `insert into agent_wakeup_requests (id, company_id, agent_id, source, status, payload)
-       select ca.id, ca.company_id, $2::uuid, 'on_demand', 'deferred_issue_execution', jsonb_build_object('issueId', ca.payload->>'issueId')
-       from chat_actions ca
-       where ca.company_id = $1::uuid and ca.kind = 'inbound_wakeup'
-         and not exists (select 1 from agent_wakeup_requests awr where awr.id = ca.id)`,
-      [companyId, agentId],
-    );
+    const mixed = new Set(mix.map((row) => row.actionId));
+    const batch = await db.select().from(chatActions)
+      .where(and(eq(chatActions.companyId, companyId), eq(chatActions.kind, "inbound_wakeup")));
+    await db.insert(agentWakeupRequests).values(batch.filter((row) => !mixed.has(row.id)).map((row) => wakeReceipt(row)));
     await db.$client.unsafe(
       `insert into chat_actions (company_id, endpoint_id, kind, provider_action_id, status, payload, result)
        select $1::uuid, $2::uuid,
@@ -343,7 +400,7 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
          'endpoint-noise-' || g, 'processed',
          jsonb_build_object('issueId', gen_random_uuid()::text, 'body', repeat('x', 200)),
          jsonb_build_object('final', true)
-       from generate_series(1, ${ENDPOINT_ACTIONS}) g`,
+       from generate_series(1, ${noise}) g`,
       [companyId, endpointId],
     );
     await db.$client.unsafe(
@@ -374,82 +431,324 @@ describeEmbeddedPostgres("inbound wake-notice discovery under a generic plan", (
     return rows.map((row: Record<string, unknown>) => String(row["QUERY PLAN"] ?? "")).join("\n");
   }
 
-  it("matches base-A candidate rows, pages discovery, and drives it from chat_actions_wake_notice_created_idx", async () => {
-    const { companyId } = await seed();
-    const notices = createInboundWakeNotices(db, {
-      authorizeInboundWakeup: (async () => {
-        throw new Error("unused");
-      }) as never,
-      enqueueFailedChatRetryPublications: async () => 0,
-      authorizeRetainedChatSourcePublication: async () => false,
-      isExternalActionAuthorizationChange: () => false,
-      isShuttingDown: () => true,
-    });
+  type Endpoint = Awaited<ReturnType<typeof seedEndpoint>>;
 
-    // (a) Candidate rows equal base A's statement on the seeded mix.
-    const candidateSelects = await captureChatActionSelects(async () => {
-      // These notices are built as stopping, so the pass ends at its first candidate: this test reads the statement only.
-      await expect(notices.reconcileInboundWakeNotices({ scope: { companyId }, limit: 200 }))
-        .rejects.toThrow("Inbound wake notice reconciliation stopped");
-    });
-    const candidate = candidateSelects.find(
-      (statement) => statement.sql.includes("notice_issue_id") && /order by/i.test(statement.sql),
-    );
-    expect(candidate).toBeDefined();
-    const actualRows = await db.$client.unsafe(candidate!.sql, candidate!.params as never[]) as unknown as Array<{
-      id: string; company_id: string; notice_issue_id: string | null;
-    }>;
-    const normalize = (rows: Array<{ id: string; companyId: string; issueId: string | null }>) =>
-      rows
-        .map((row) => ({ id: row.id, companyId: row.companyId, issueId: row.issueId }))
-        .sort((a, b) => a.id.localeCompare(b.id));
-    const actual = normalize(actualRows.map((row) => ({
-      id: row.id, companyId: row.company_id, issueId: row.notice_issue_id,
-    })));
-    const legacy = normalize((await legacyCandidateRows(db, companyId)).map((row) => ({
-      id: row.action.id, companyId: row.action.companyId, issueId: row.issueId,
-    })));
-    expect(actual).toEqual(legacy);
-    expect(actual.length).toBeGreaterThan(0);
-    expect(legacy.every((row) => row.issueId !== null)).toBe(true);
+  function startService() {
+    return service = chatChannelService(db, { heartbeat: heartbeatService(db), publicBaseUrl: "https://paperclip.example" });
+  }
 
-    // (b) The discovery is a bounded keyset page with a retained cursor.
-    const worker = chatInboundWakeNoticeWork(notices);
+  async function addTask({ companyId, agentId, endpointId }: Endpoint) {
+    const issueId = randomUUID();
+    const conversationId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Chat task", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(chatConversations).values({
+      id: conversationId,
+      companyId,
+      endpointId,
+      externalConversationId: `C-${conversationId}`,
+      externalThreadId: `thread-${conversationId}`,
+      externalLabel: "#general",
+      issueId,
+      state: "active",
+      sessionGeneration: 1,
+      isDirectMessage: true,
+    });
+    return { issueId, conversationId };
+  }
+
+  const at = (second: number) => new Date(Date.UTC(2026, 0, 1) + second * 1000);
+
+  /** Accepted messages still waiting for the agent. Without its inbound message link a message stays
+   * a candidate for the sweep, and authorization refuses it on every check. */
+  async function addMessages(
+    { companyId, agentId, endpointId, principalId }: Endpoint,
+    { issueId, conversationId }: Awaited<ReturnType<typeof addTask>>,
+    seconds: number[],
+    { refused }: { refused: boolean },
+  ) {
+    const rows = seconds.map((second) => ({ second, deliveryId: randomUUID(), commentId: randomUUID(), id: randomUUID() }));
+    await db.insert(chatDeliveries).values(rows.map((row) => ({
+      id: row.deliveryId, companyId, endpointId, conversationId, principalId,
+      providerEventId: `evt-${row.deliveryId}`, deduplicationKey: `dedup-${row.deliveryId}`,
+      eventKind: "message" as const, state: "processed" as const, normalizedEvent: DELIVERED_EVENT,
+    })));
+    await db.insert(issueComments).values(rows.map((row) => ({
+      id: row.commentId, companyId, issueId, authorType: "user" as const, authorUserId: "user-1", body: "hello",
+    })));
+    if (!refused) await db.insert(chatMessageLinks).values(rows.map((row) => ({
+      companyId, endpointId, conversationId, deliveryId: row.deliveryId, commentId: row.commentId,
+      providerMessageId: `in-${row.commentId}`, direction: "inbound" as const,
+    })));
+    const actions = await db.insert(chatActions).values(rows.map((row) => ({
+      id: row.id, companyId, endpointId, deliveryId: row.deliveryId, conversationId, principalId,
+      kind: "inbound_wakeup" as const, providerActionId: `inbound_wakeup:${row.deliveryId}`,
+      status: "processed" as const, createdAt: at(row.second),
+      payload: {
+        version: 1, issueId, agentId, commentId: row.commentId, sessionGeneration: 1,
+        requestedByActorType: "user", requestedByActorId: "user-1",
+      },
+    }))).returning();
+    await db.insert(agentWakeupRequests).values(actions.map((action) => wakeReceipt(action)));
+    return actions.map((action) => ({ id: action.id, commentId: String(action.payload.commentId) }));
+  }
+
+  /** Settled inbound rows with no wake receipt: they take places in a discovery page and give no task. */
+  async function addHistory({ companyId, endpointId }: Endpoint, seconds: number[]) {
+    await db.insert(chatActions).values(seconds.map((second) => ({
+      companyId, endpointId, kind: "inbound_wakeup" as const, providerActionId: `history-${randomUUID()}`,
+      status: "processed" as const, payload: {}, createdAt: at(second),
+    })));
+  }
+
+  const range = (from: number, count: number) => Array.from({ length: count }, (_, index) => from + index);
+
+  /** chat_actions rows the statement reads, as a prepared statement under a forced generic plan. */
+  async function chatActionRowsRead(statement: Captured) {
+    const literal = (value: unknown) => typeof value === "number" ? String(value)
+      : value === null || value === undefined ? "NULL"
+        : `'${(value instanceof Date ? value.toISOString() : String(value)).replace(/'/g, "''")}'`;
+    const name = `wake_notice_${randomUUID().replace(/-/g, "_")}`;
+    const args = statement.params.length ? `(${statement.params.map(literal).join(", ")})` : "";
+    const [row] = await db.$client.begin(async (tx) => {
+      await tx.unsafe("SET LOCAL plan_cache_mode = force_generic_plan");
+      await tx.unsafe(`PREPARE ${name} AS ${statement.sql}`);
+      const plan = await tx.unsafe(`EXPLAIN (ANALYZE, FORMAT JSON) EXECUTE ${name}${args}`);
+      await tx.unsafe(`DEALLOCATE ${name}`);
+      return plan;
+    });
+    let rows = 0;
+    const walk = (node: Record<string, unknown>) => {
+      if (node["Relation Name"] === "chat_actions") {
+        rows += (Number(node["Actual Rows"] ?? 0) + Number(node["Rows Removed by Filter"] ?? 0)) * Number(node["Actual Loops"] ?? 1);
+      }
+      for (const child of (node.Plans as Record<string, unknown>[] | undefined) ?? []) walk(child);
+    };
+    walk((row!["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan);
+    return rows;
+  }
+
+  /** Queued notices as stored, the seeded already-published one included. */
+  async function queuedNotices() {
+    const rows = await db
+      .select({
+        companyId: chatPublications.companyId,
+        issueId: chatPublications.issueId,
+        conversationId: chatPublications.conversationId,
+        idempotencyKey: chatPublications.idempotencyKey,
+      })
+      .from(chatPublications)
+      .where(sql`${chatPublications.idempotencyKey} like 'wake:%:queued:%'`);
+    return rows.map((row) => ({ ...row, wakeId: row.idempotencyKey.split(":")[1]! }));
+  }
+
+  /** Base A's candidate rows. Read them before a sweep: a published notice ends candidacy. */
+  async function expectedRows(companyIds: string[]) {
+    const rows = [];
+    for (const companyId of companyIds) rows.push(...await legacyCandidateRows(db, companyId, 1000));
+    return rows.map((row) => ({ wakeId: row.action.id, companyId: row.action.companyId, issueId: row.issueId! }));
+  }
+
+  const scopeKey = (row: { companyId: string; issueId: string | null }) => `${row.companyId}:${row.issueId}`;
+
+  /** Every conversation has at most one queued notice, and the sweep added exactly base A's rows. */
+  async function expectExactlyTheCandidateNotices(
+    before: Awaited<ReturnType<typeof queuedNotices>>,
+    expected: Awaited<ReturnType<typeof expectedRows>>,
+  ) {
+    const after = await queuedNotices();
+    expect(new Set(after.map((row) => row.conversationId)).size).toBe(after.length);
+    const old = new Set(before.map((row) => row.idempotencyKey));
+    const byWake = <Row extends { wakeId: string }>(rows: Row[]) => rows.sort((a, b) => a.wakeId.localeCompare(b.wakeId));
+    expect(byWake(after.filter((row) => !old.has(row.idempotencyKey))
+      .map((row) => ({ wakeId: row.wakeId, companyId: row.companyId, issueId: row.issueId }))))
+      .toEqual(byWake([...expected]));
+  }
+
+  it("publishes one queued notice per conversation on every bounded page, matching base-A rows, and drives discovery from chat_actions_wake_notice_created_idx", async () => {
+    const first = await seed({ tasks: GENERATED_TASKS, noise: ENDPOINT_ACTIONS });
+    // A second company whose batch sorts after the first one's, so only a later page reaches it.
+    const second = await seed({ tasks: 10, noise: 0, afterSeconds: 3_600 });
+    const service = startService();
+    const worker = chatInboundWakeNoticeWork(service);
+    type Loaded = TestEntry[] | { rows: TestEntry[]; complete: boolean };
+    type Entry = Parameters<typeof worker.check>[0];
+
+    // The unscoped sweep, as the scheduler runs it: load a page, check each entry, load the next.
+    async function sweep() {
+      const pages: TestEntry[][] = [];
+      for (;;) {
+        expect(pages.length).toBeLessThan(10);
+        const loaded = (await worker.load()) as unknown as Loaded;
+        const rows = Array.isArray(loaded) ? loaded : loaded.rows;
+        const before = await queuedNotices();
+        const noticed = new Set(before.map(scopeKey));
+        for (const entry of rows) expect(await worker.check(entry as unknown as Entry)).toBeNull();
+        const after = await queuedNotices();
+        for (const entry of rows) expect(after.filter((row) => scopeKey(row) === scopeKey(entry))).toHaveLength(1);
+        expect(after.length - before.length).toBe(rows.filter((entry) => !noticed.has(scopeKey(entry))).length);
+        pages.push(rows);
+        if (Array.isArray(loaded) || loaded.complete) return pages;
+      }
+    }
+
+    // (a) Publications equal base A's candidate rows: none missing, none extra, none twice.
+    const expected = await expectedRows([first.companyId, second.companyId]);
+    expect(expected).toHaveLength(GENERATED_TASKS + 10 + 2);
+    const seeded = await queuedNotices();
+    let pages: TestEntry[][] = [];
     const discoverySelects = await captureChatActionSelects(async () => {
-      const firstRaw = await worker.load({ companyId });
-      const first = firstRaw as unknown as TestEntry[] | { rows: TestEntry[]; complete: boolean };
-      expect.soft(Array.isArray(first)).toBe(false);
-      if (!Array.isArray(first)) {
-        expect.soft(first.complete).toBe(false);
-        expect.soft(first.rows.length).toBeGreaterThan(0);
-        expect.soft(first.rows.length).toBeLessThanOrEqual(200);
-      }
-      const seen = new Set<string>();
-      let current: TestEntry[] | { rows: TestEntry[]; complete: boolean } = first;
-      let pages = 0;
-      while (pages < 10) {
-        pages += 1;
-        const rows = Array.isArray(current) ? current : current.rows;
-        for (const row of rows) seen.add(row.id);
-        if (Array.isArray(current) || current.complete) break;
-        current = (await worker.load({ companyId })) as unknown as TestEntry[] | { rows: TestEntry[]; complete: boolean };
-      }
-      const allLegacy = await legacyCandidateRows(db, companyId, 1000);
-      const expectedScopes = new Set(allLegacy.map((row) => `${row.action.companyId}:${row.issueId}`));
-      expect.soft(seen.size).toBe(expectedScopes.size);
-      expect.soft(pages).toBeGreaterThan(1);
+      pages = await sweep();
     });
+    await expectExactlyTheCandidateNotices(seeded, expected);
+
+    // (b) The discovery is a bounded keyset page with a retained cursor, across both companies.
+    expect.soft(pages.length).toBeGreaterThan(1);
+    for (const rows of pages) expect.soft(rows.length).toBeLessThanOrEqual(200);
+    expect.soft(pages.at(-1)!.some((row) => row.companyId === second.companyId)).toBe(true);
+    expect(pages.flat().map(scopeKey).sort()).toEqual(expected.map(scopeKey).sort());
+
+    // A second full sweep finds nothing left and adds no notice.
+    const settled = await queuedNotices();
+    expect((await sweep()).flat()).toEqual([]);
+    expect(await queuedNotices()).toHaveLength(settled.length);
+
+    // The company-wide reconcile pages its own candidate read; it publishes the same rows.
+    const third = await seed({ tasks: 250, noise: 0 });
+    const thirdExpected = await expectedRows([third.companyId]);
+    const thirdSeeded = await queuedNotices();
+    let cursor: Awaited<ReturnType<typeof service.reconcileInboundWakeNotices>>["nextCursor"] = null;
+    let passes = 0;
+    do {
+      const result = await service.reconcileInboundWakeNotices({ scope: { companyId: third.companyId }, limit: 200, cursor });
+      expect(result.contended).toBe(false);
+      expect(result.inserted).toBeLessThanOrEqual(200);
+      cursor = result.nextCursor;
+      passes += 1;
+    } while (cursor && passes < 10);
+    expect(passes).toBe(2);
+    await expectExactlyTheCandidateNotices(thirdSeeded, thirdExpected);
+
+    // (c) EXPLAIN (GENERIC_PLAN): chat_actions_wake_notice_created_idx drives the
+    // discovery scan, with no per-conversation BitmapAnd on chat_actions_provider_action_uq.
     const discovery = discoverySelects.find(
       (statement) => statement.sql.includes("inbound_notice_page") || /^\s*select distinct/i.test(statement.sql),
     );
     expect(discovery).toBeDefined();
-
-    // (c) EXPLAIN (GENERIC_PLAN): chat_actions_wake_notice_created_idx drives the
-    // discovery scan, with no per-conversation BitmapAnd on chat_actions_provider_action_uq.
     const plan = await genericPlanText(discovery!);
     const scanLines = plan.split("\n").filter((line) =>
       /\b(?:Index Only Scan|Index Scan|Bitmap Heap Scan|Bitmap Index Scan|Seq Scan)\b.*\bon chat_actions\b/.test(line));
     expect.soft(scanLines[0], plan).toContain("chat_actions_wake_notice_created_idx");
     expect.soft(plan, plan).not.toContain("chat_actions_provider_action_uq");
-  }, 120_000);
+  }, 180_000);
+
+  it("reads one page per send, and still reaches a waiting message behind a page of settled ones", async () => {
+    const endpoint = await seedEndpoint();
+    const task = await addTask(endpoint);
+    // Two send pages of rows that don't qualify lie ahead of the waiting message.
+    await addHistory(endpoint, range(0, 120));
+    const [waiting] = await addMessages(endpoint, task, [120], { refused: false });
+    for (let from = 121; from < 1_121; from += 500) await addMessages(endpoint, task, range(from, 500), { refused: true });
+    // Most chat actions are other kinds, as in a real history.
+    await db.$client.unsafe(
+      `insert into chat_actions (company_id, endpoint_id, kind, provider_action_id, status, payload)
+       select $1::uuid, $2::uuid, 'slack_board_message', 'noise-' || g, 'processed', jsonb_build_object('body', repeat('x', 200))
+       from generate_series(1, 5000) g`,
+      [endpoint.companyId, endpoint.endpointId],
+    );
+    await db.$client.unsafe("analyze");
+    const service = startService();
+
+    const selects = await captureChatActionSelects(async () => {
+      for (let send = 1; send <= 3; send++) {
+        const reply = randomUUID();
+        await db.insert(issueComments).values({ id: reply, companyId: endpoint.companyId, issueId: task.issueId, authorType: "user", authorUserId: "user-1", body: "a reply" });
+        await service.publishComment(endpoint.endpointId, task.conversationId, reply);
+      }
+    });
+
+    expect((await queuedNotices()).map((row) => row.wakeId)).toEqual([waiting!.id]);
+    const sweeps = selects.filter((statement) => /order by/i.test(statement.sql) && /limit/i.test(statement.sql));
+    expect(sweeps.length).toBeGreaterThanOrEqual(3);
+    const read: number[] = [];
+    for (const statement of sweeps) read.push(await chatActionRowsRead(statement));
+    expect(Math.max(...read), `chat_actions rows read by each send: ${read.join(", ")}`).toBeLessThanOrEqual(100);
+  }, 180_000);
+
+  it("keeps a task's walk when a later discovery page names the same task", async () => {
+    const endpoint = await seedEndpoint();
+    const task = await addTask(endpoint);
+    const refused = await addMessages(endpoint, task, range(0, 100), { refused: true });
+    await addHistory(endpoint, range(100, 100));
+    const [accepted] = await addMessages(endpoint, task, [200], { refused: false });
+    await db.$client.unsafe("analyze");
+    const service = startService();
+
+    // The committed notice is the event: no polling.
+    await db.$client.unsafe(`
+      create function tell_queued_notice() returns trigger language plpgsql as
+        $$ begin perform pg_notify('queued_notice', new.comment_id::text); return new; end $$;
+      create trigger tell_queued_notice after insert on chat_publications for each row execute function tell_queued_notice();`);
+    let published!: () => void;
+    const notice = new Promise<void>((resolve) => { published = resolve; });
+    await db.$client.listen("queued_notice", (commentId) => { if (commentId === accepted!.commentId) published(); });
+
+    const checks = new Map(refused.map((message) => [message.id, 0]));
+    const previousDebug = db.$client.options.debug;
+    db.$client.options.debug = (_connection: number, text: string, params: unknown[]) => {
+      const id = String(params[0]);
+      if (/^select .* from "agent_wakeup_requests" where "agent_wakeup_requests"\."id" = \$1$/.test(text) && checks.has(id)) {
+        checks.set(id, checks.get(id)! + 1);
+      }
+    };
+    const errors: unknown[] = [];
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: (error) => errors.push(error) });
+    try {
+      // The wiring app.ts uses.
+      chatInboundWakeNoticeWork(service).register(coordinator, () => true);
+      await notice;
+    } finally {
+      await coordinator.stop();
+      db.$client.options.debug = previousDebug;
+    }
+    expect(errors).toEqual([]);
+    // Each refused candidate was checked once on the way to the accepted one behind them.
+    expect([...new Set(checks.values())]).toEqual([1]);
+  }, 180_000);
+
+  it("gives a task once per sweep, and again after a change to it or a new sweep", async () => {
+    const endpoint = await seedEndpoint();
+    const unchanged = await addTask(endpoint);
+    const changed = await addTask(endpoint);
+    await addMessages(endpoint, unchanged, [0], { refused: true });
+    await addMessages(endpoint, changed, [1], { refused: true });
+    await addHistory(endpoint, range(2, 198));
+    await addMessages(endpoint, unchanged, [200], { refused: true });
+    await addMessages(endpoint, changed, [201], { refused: true });
+    await db.$client.unsafe("analyze");
+    const worker = chatInboundWakeNoticeWork(startService());
+    type Entry = Parameters<typeof worker.check>[0];
+    const load = async (scope?: { companyId: string; issueId?: string }) => {
+      const loaded = (await worker.load(scope)) as unknown as Entry[] | { rows: Entry[]; complete: boolean };
+      return Array.isArray(loaded) ? { rows: loaded, complete: true } : loaded;
+    };
+    const tasks = (rows: Entry[]) => rows.map((row) => row.issueId).sort();
+    const both = [unchanged.issueId, changed.issueId].sort();
+
+    const first = await load();
+    expect({ tasks: tasks(first.rows), complete: first.complete }).toEqual({ tasks: both, complete: false });
+    for (const entry of first.rows) expect(await worker.check(entry)).toBeNull();
+
+    // A new message arrives for one task before the second page is read.
+    const [message] = await addMessages(endpoint, changed, [202], { refused: false });
+    const change = await load({ companyId: endpoint.companyId, issueId: changed.issueId });
+    expect(tasks(change.rows)).toEqual([changed.issueId]);
+    expect(await worker.check(change.rows[0]!)).toBeNull();
+    expect((await queuedNotices()).map((row) => row.wakeId)).toEqual([message!.id]);
+
+    const second = await load();
+    expect({ tasks: tasks(second.rows), complete: second.complete }).toEqual({ tasks: [changed.issueId], complete: true });
+
+    // The sweep ended, so the next one gives both again.
+    expect(tasks((await load()).rows)).toEqual(both);
+  }, 180_000);
 });
