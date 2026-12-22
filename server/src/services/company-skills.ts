@@ -3812,12 +3812,14 @@ export function companySkillService(db: Db, options: { actor?: AuthorizationActo
   }
 
   async function auditVersion(skill: CompanySkill, version: StoredSkillVersion) {
-    const { publishSkillVersion } = await import("./native-runtime/runtime-context.js");
-    const { source } = await publishSkillVersion(packageDb, version);
+    // Audit the committed version, not unverified bytes in its disposable projection.
+    const { describeSkillVersion, installSkillVersion } = await import("./native-runtime/runtime-context.js");
+    const identity = await describeSkillVersion(packageDb, version);
+    const bundle = await installSkillVersion(packageDb, version, identity);
     return auditInstalledSkillBytes({
       ...skill,
       sourceType: "local_path",
-      sourceLocator: source,
+      sourceLocator: bundle.rootPath,
       fileInventory: version.repositorySnapshotId || version.packageSnapshotId
         ? await packageRuntime.inventory(version) : await packages.versionFiles(version),
     });

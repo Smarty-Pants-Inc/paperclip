@@ -588,7 +588,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (!aiAuthRepaired && input.automaticDispositionAt !== undefined && ["failed", "timed_out", "interrupted", "cancelled"].includes(run.status)
       && now - Math.max(input.automaticDispositionAt, run.finishedAt?.getTime() ?? 0) < AUTOMATIC_DISPOSITION_GRACE_MS)
     return { ...base, state: "working", canRetry: false };
-  if (run.status === "failed"
+  // The handoff grace is not a delivery owner for an unanswered chat message.
+  if (run.status === "failed" && input.owedInput?.deliveryOwner !== false
       && (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE
         || NO_WORK_CONTINUATION_CAUSES.has(String(run.resultJson?.failureCause)))
       && run.resultJson?.continuationScheduling !== "refused" && run.finishedAt

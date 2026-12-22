@@ -722,6 +722,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
           runtimeSkillPackagesVersion: driver === "plugin" && run.contextSnapshot?.deferredPluginSkills === true ? 1 : undefined }
       : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, false, true);
     const stageOnRunner = driver === "ssh" || driver === "sandbox" || runtimeSkillPackagesVersion !== undefined;
+    // A saved JSONB map can enumerate the same pins in a different order. Both
+    // arrays enter the native session fingerprint; keep their order stable.
+    const bySkillKey = (a: { key: string }, b: { key: string }) => a.key.localeCompare(b.key);
     resolvedShadowedSkills = shadowedSkills ?? [];
     skillDeliveryConfig = effectiveResolvedConfig;
     const runtimeSkillPreference = readPaperclipSkillSyncPreference(effectiveResolvedConfig);
@@ -755,6 +758,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
               configurationIncomplete: { reason: "skill_unavailable", actionUrl: "/skills" },
             });
           }
+          if (agent.adapterType === "paperclip_runner") resolved.sort(bySkillKey);
           skillDeliveryConfig = writePaperclipSkillSyncPreference(effectiveResolvedConfig,
             resolved.map(entry => ({ key: entry.key, versionId: entry.versionId ?? null })));
           if (!hasStoredVersions) {
@@ -769,6 +773,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           return availableKeys;
         },
       }, async entries => {
+        if (agent.adapterType === "paperclip_runner") entries.sort(bySkillKey);
         // Native execution inputs already pin their bundles. A directory adapter
         // can keep using its source past the asset lease, including after restart.
         if (agent.adapterType !== "paperclip_runner" && entries.length) {

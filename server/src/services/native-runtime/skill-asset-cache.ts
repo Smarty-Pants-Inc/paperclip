@@ -22,12 +22,16 @@ export function preparedSkillBundle(entry: { source: string; [prepared]?: Native
   return bundle?.rootPath === entry.source ? bundle : undefined;
 }
 
-export async function preparedSkillAvailable(entry: { source: string; [prepared]?: NativeRuntimeAssetReference }) {
+export async function preparedSkillAvailable(entry: { source: string; versionId?: string | null; [prepared]?: NativeRuntimeAssetReference }) {
   // A remote receipt is reauthorized and resolved by the launch transport.
   // It deliberately has no Core-side installation to check in a warm turn.
   const bundle = preparedSkillBundle(entry);
   if (!bundle || remoteBundles.has(bundle)) return true;
-  return withRuntimeAssetUse(bundle.digest, () => installedSkillAvailable(bundle));
+  // Generated connector and MCP skills have no version to reinstall at launch.
+  // Invalidate the warm preparation if any file changed or its snapshot was evicted.
+  return withRuntimeAssetUse(bundle.digest, async () => entry.versionId
+    ? installedSkillAvailable(bundle)
+    : Boolean(await verifyCachedPublishedAsset(bundle.digest, bundle.manifestDigest)));
 }
 
 export type TreeSnapshotEntry = { path: string; signature: string };
