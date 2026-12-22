@@ -13,7 +13,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "../../..
 import type { createDeliveryWorkCoordinator } from "../../../services/delivery-work-coordinator.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
 import { acknowledgeNativeSteering, assertNativeSteeringOwnerLive, assertNativeSteeringSession, enqueueNativeSteering, lockNativeSteeringOwner,
-  nativeSteeringAttemptPending, pendingAutomaticSteeringSend, pendingRoutedSteering, readNativeSteeringOwner, readRemoteSteeringDisposition,
+  pendingAutomaticSteeringSend, pendingNativeSteeringAttempt, pendingRoutedSteering, readNativeSteeringOwner, readRemoteSteeringDisposition,
   registerNativeSteeringDelivery, reserveNativeSteering, settleAutomaticSteeringSends, steeringMessageDigest, waitForNativeSteering,
   automaticSteeringSends, type AutomaticSteeringSend, type NativeSteeringCommand,
   type SteeringAuthority } from "../../../services/native-runtime/native-steering-delivery.js";
@@ -1095,7 +1095,11 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
             if (!acknowledgedRun || !runTargetsIssue(acknowledgedRun, issue.id)) return null;
             if (command && turnId !== command.turnId) throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering receipt targets a different turn");
             // Only this still-pending attempt, under a live owner, takes the receipt and its effects.
-            if (command && !nativeSteeringAttemptPending(acknowledgedRun.resultJson, command)) return null;
+            if (command) {
+              const pending = pendingNativeSteeringAttempt(acknowledgedRun.resultJson, command);
+              if (!pending) return null;
+              combinedOpeningId = pending.combinedOpeningId;
+            }
             // An automatic receipt is for its own attempt only: still pending, and for the turn it was recorded for.
             if (automaticSend && (turnId !== automaticSend.turnId || !automaticSteeringSends(acknowledgedRun.resultJson).some(send =>
               send.attemptId === automaticSend.attemptId && send.state === "pending"))) return null;
@@ -1109,7 +1113,6 @@ export function createQueuedCommentSteeringAdapter(db: Db, options: SteeringQueu
               result.queuedSteeringReservations = reservations;
             }
             const providerAck = await storedSteeringAcknowledgement(tx, { companyId, runId: targetRunId, messageId: commentId }, turnId);
-            combinedOpeningId ??= (await steeredOpeningInstruction(tx, { companyId, runId: targetRunId, messageId: commentId }))?.combinedOpeningId; // a replayed receipt brings none
             if (identity) await acceptSteeredIdentity(tx, identity);
 
             const now = new Date();
@@ -1419,6 +1422,8 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
     let alreadyDispatching = false;
     let reservation: Record<string, unknown> | null = null;
     try {
+      // Reserve and deliver the same copy. A failed read means no note, including on replay.
+      const openingInstruction = preflightAck ? null : await steeredOpeningInstruction(db, identityScope).catch(() => null);
       const prepared = await adapter.withLockedTarget(input, async (locked, tx, wake) => {
         const prior = locked.previousAcknowledgement;
         if (prior.status === "acknowledged" && prior.queueId === input.queueId) {
@@ -1510,11 +1515,13 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
             throw new QueuedCommentMutationError("queued_comment_stale_target", "The saved receipt does not match this steering reservation");
           }
           const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
-          const recoveredQueue = await locked.acceptAcknowledgement({ identity, turnId: savedAck.turnId, remainingIds });
+          const recoveredQueue = await locked.acceptAcknowledgement({ identity, turnId: savedAck.turnId, remainingIds,
+            combinedOpeningId: typeof existing.combinedOpeningId === "string" ? existing.combinedOpeningId : undefined });
           if (!recoveredQueue) throw new QueuedCommentMutationError("queued_comment_stale_target", "The queued message targets a stopped run");
           return { queue: recoveredQueue, turnId: savedAck.turnId, duplicate: true as const };
         }
         reservation = { queueId: input.queueId, messageDigest, commentUpdatedAt,
+          ...(openingInstruction?.combinedOpeningId ? { combinedOpeningId: openingInstruction.combinedOpeningId } : {}),
           ...(expectedTurnId !== undefined ? { expectedTurnId } : {}), targetRunId: input.targetRunId, ownerId: localSteeringOwnerId };
         reservations[input.commentId] = reservation;
         await tx.update(agentWakeupRequests).set({
@@ -1526,7 +1533,7 @@ export function createBoardQueuedCommentSteering(db: Db, options: SteeringQueueO
       attempted = true;
       const acknowledgement = await deliverSteeredMessage(db, {
         companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId,
-        message: prepared.message, identity, expectedTurnId: prepared.turnId ?? undefined,
+        message: prepared.message, identity, expectedTurnId: prepared.turnId ?? undefined, openingInstruction,
       });
       if (!acknowledgement.turnId || (prepared.turnId && acknowledgement.turnId !== prepared.turnId)) {
         throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering receipt targets a different turn");
@@ -1646,24 +1653,31 @@ async function deliverBoardSteeringCommand(db: Db, command: NativeSteeringComman
   const identity = await adapter.reserveIdentity(input);
   let attempted = false;
   try {
-    const message = await adapter.withLockedTarget(input, async (locked, tx) => {
+    const openingInstruction = await steeredOpeningInstruction(db, {
+      companyId: input.issue.companyId, runId: input.targetRunId, messageId: input.commentId,
+    }).catch(() => null);
+    const message = await adapter.withLockedTarget(input, async (locked, tx, wake) => {
       const ack = locked.previousAcknowledgement;
       if (ack.status === "acknowledged" && ack.queueId === input.queueId) return null;
       const selected = await readSteeringTarget(locked, input, body => steeringMessageDigest(body) === command.messageDigest);
+      const local = parseObject(parseObject(wake?.payload?.queuedSteeringReservations)[input.commentId]);
+      const reservation = local.queueId === input.queueId && local.targetRunId === input.targetRunId
+        && local.messageDigest === command.messageDigest && (!local.expectedTurnId || local.expectedTurnId === command.turnId)
+        ? { combinedOpeningId: typeof local.combinedOpeningId === "string" ? local.combinedOpeningId : undefined } : undefined;
       // Nothing was reserved (the run ended or this attempt settled): that is not a receipt.
-      if (!await reserveNativeSteering(tx, command, owner)) {
+      if (!await reserveNativeSteering(tx, command, owner, openingInstruction?.combinedOpeningId, reservation)) {
         throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering target is no longer available");
       }
       return selected;
     });
     if (message === null) return;
     attempted = true;
-    const { turnId, combinedOpeningId } = await deliverSteeredMessage(db, { companyId: input.issue.companyId, runId: input.targetRunId,
-      messageId: input.commentId, message, identity, expectedTurnId: command.turnId });
+    const { turnId } = await deliverSteeredMessage(db, { companyId: input.issue.companyId, runId: input.targetRunId,
+      messageId: input.commentId, message, identity, expectedTurnId: command.turnId, openingInstruction });
     await adapter.withLockedTarget(input, async (locked, _tx, wake) => {
       if (locked.previousAcknowledgement.status === "acknowledged" && locked.previousAcknowledgement.queueId === input.queueId) return;
       const remainingIds = queuedCommentIdsFromWakePayload(wake?.payload).filter(id => id !== input.commentId);
-      if (!await locked.acceptAcknowledgement({ identity, turnId, combinedOpeningId, remainingIds })) {
+      if (!await locked.acceptAcknowledgement({ identity, turnId, remainingIds })) {
         throw new QueuedCommentMutationError("queued_comment_stale_target", "The steering target is no longer available");
       }
     });
