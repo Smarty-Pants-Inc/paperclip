@@ -174,9 +174,11 @@ export function SidebarPrimaryAgents({ companyId, userId, agents, unreadAgentIds
   const hidden = rows.length - shown.length;
   // Fork: while restored names are held, the section keeps one loading row for each row it is about to
   // show, so nothing below it moves when they arrive. Only the number of rows is used, never a name.
+  const heldRows = (own || primary?.loading ? 1 : 0) + (others.isPending ? 1 : 0) + shown.length
+    + (rows.length > OTHER_PRIMARY_AGENTS_VISIBLE ? 1 : 0);
   if (holdSavedPaint) return <SidebarSection label="Smarties" collapsible={{ open, onOpenChange: setOpen }}>
     <div role="status" aria-label="Loading Smarties">
-      {Array.from({ length: Math.max(1, (own ? 1 : 0) + shown.length + (rows.length > OTHER_PRIMARY_AGENTS_VISIBLE ? 1 : 0)) }, (_, index) =>
+      {Array.from({ length: Math.max(1, heldRows) }, (_, index) =>
         <div key={index} className="mx-4 flex h-8 items-center gap-2.5" aria-hidden><Skeleton className="size-4 rounded-full" /><Skeleton className="h-3 w-24" /></div>)}
     </div>
   </SidebarSection>;

@@ -174,7 +174,8 @@ function RecentNavigationList({
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const queryClient = useQueryClient();
   // Fork: while restored content is held, only the page links show: no saved agent, chat, task or
-  // project name reaches the rows below.
+  // project name reaches the rows below. The main-agents section holds its own names, and needs the
+  // agents to keep the right number of loading rows.
   const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar");
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
   const pinnedNavigation = usePinnedNavigation(userId);
@@ -321,7 +322,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>
     </div>
     <nav className="design-sidebar-navigation" aria-label="Workspace navigation">
-      <SidebarPrimaryAgents companyId={companyId} userId={userId} agents={agentList} unreadAgentIds={unreadChatAgentIds}
+      <SidebarPrimaryAgents companyId={companyId} userId={userId} agents={agents.data ?? NO_AGENTS} unreadAgentIds={unreadChatAgentIds}
         open={smartiesOpen} onOpenChange={setSmartiesOpen} />
       {unreadWithoutMark > 0 && <div className="design-sidebar-primary">
         <SidebarNavItem className="design-sidebar-item font-semibold !text-foreground" to="/chats" icon={MessageCircle} label={`${unreadWithoutMark} unread chats`} />
