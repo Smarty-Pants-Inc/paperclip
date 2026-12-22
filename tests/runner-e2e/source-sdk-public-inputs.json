@@ -47,7 +47,7 @@
     "packages/shared/src/adapter-type.ts": "5af29dfc580ef18d53404b679cbe32a53587098e",
     "packages/shared/src/adapter-types.test.ts": "49646cb8f85f86cb45d9dd0efda6b84ed0599341",
     "packages/shared/src/agent-appearance.test.ts": "709173240aad4df58d5d6fb0f4d94bef36ac3911",
-    "packages/shared/src/agent-appearance.ts": "776fc2c1603d7df71807de499cd042f5e9bd3fdc",
+    "packages/shared/src/agent-appearance.ts": "150c9d85ece10c906c5c4f6c0401fb4b5e324f20",
     "packages/shared/src/agent-avatar-upload.ts": "7146d88adf363161494bddca0f1074c1aa4d7b52",
     "packages/shared/src/agent-commentary.test.ts": "d8eb09c29f30023705de111639054e35d98bc5bf",
     "packages/shared/src/agent-configuration-resources.ts": "a71afc1c1a4a617f2fbbf0fc5aed4f462e9aacf1",
