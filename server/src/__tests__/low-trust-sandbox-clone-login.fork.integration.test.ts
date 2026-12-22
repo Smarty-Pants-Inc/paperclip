@@ -9,8 +9,8 @@ import path from "node:path";
 import tls from "node:tls";
 import { promisify } from "node:util";
 import {
-  activityLog, agents, authUsers, companies, companyMemberships, connectionGrants, createDb, environments, heartbeatRuns, issues, projects,
-  projectWorkspaces, toolApplications, toolConnectionInstalls, toolConnections,
+  activityLog, agents, authUsers, companies, companyMemberships, companySecretVersions, connectionGrants, createDb, environments,
+  heartbeatRunEvents, heartbeatRuns, issues, projects, projectWorkspaces, runIdentityContexts, toolApplications, toolConnectionInstalls, toolConnections,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { eq } from "drizzle-orm";
@@ -19,6 +19,7 @@ import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { writeConnectionCredential } from "../services/connection-credentials.js";
 import { isPersonOwnedFailureCode } from "../services/continuation-cause.js";
+import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { resolveGitHubOperationCredentials } from "../services/github-operation-credentials.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -53,7 +54,7 @@ async function startGitHub(directory: string) {
     "-subj", "/CN=github.com", "-addext", "subjectAltName=DNS:github.com,DNS:api.github.com"], { stdio: "ignore" });
   const cert = await readFile(certFile, "utf8");
   const made: Login[] = [], live = new Map<string, Login>(), ended: string[] = [], cloned: (string | null)[] = [];
-  const answer: { wider?: Partial<Login>; revokeFails?: boolean } = {};
+  const answer: { wider?: Partial<Login>; revokeFails?: boolean; failingInstallation?: string; visibilityLimited?: boolean } = {};
 
   const api = (request: http.IncomingMessage, body: string): [number, unknown?] => {
     const bearer = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1];
@@ -63,10 +64,13 @@ async function startGitHub(directory: string) {
       ended.push(bearer);
       return [204];
     }
+    if (answer.visibilityLimited && request.url?.startsWith("/repos/")) return [403, { message: "You have exceeded a secondary rate limit." }];
     if (request.url === `/repos/${PUBLIC}`) return [200, { full_name: PUBLIC, private: false }];
     const [, installation, mint] = /^\/app\/installations\/(\d+)(\/access_tokens)?$/.exec(request.url ?? "") ?? [];
     if (!installation) return [404, { message: "Not Found" }];
-    if (!mint) return [200, { id: Number(installation), account: { login: "acme" }, app_slug: "made-up-app", repository_selection: "selected" }];
+    if (!mint && answer.failingInstallation === installation) return [503, { message: "Service unavailable" }];
+    if (!mint) return [200, { id: Number(installation), account: { login: "acme" }, app_slug: "made-up-app",
+      repository_selection: installation === "101" ? "all" : "selected" }];
     const asked = JSON.parse(body) as { repositories: string[]; permissions: Record<string, string> };
     const login = { token: `ghs_made_up_${installation}_${randomUUID()}`, installation, ...asked };
     const given = { ...login, ...answer.wider };
@@ -173,6 +177,8 @@ async function startGitHub(directory: string) {
     github.live.clear();
     delete github.answer.wider;
     delete github.answer.revokeFails;
+    delete github.answer.failingInstallation;
+    delete github.answer.visibilityLimited;
     await instanceSettingsService(db).updateExperimental({ lowTrustCloneRepositories: ["Acme/Private-Repo", OUTSIDE] });
   });
 
@@ -193,6 +199,9 @@ async function startGitHub(directory: string) {
     const [project] = await db.insert(projects).values({ companyId, name: "Private project", status: "in_progress" }).returning();
     await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "repository",
       sourceType: "git_repo", repoUrl: `https://github.com/${input.repository ?? PRIVATE}`, isPrimary: true });
+    const [other] = await db.insert(projects).values({ companyId, name: "Another project", status: "in_progress" }).returning();
+    await db.insert(projectWorkspaces).values({ companyId, projectId: other!.id, name: "outside",
+      sourceType: "git_repo", repoUrl: `https://github.com/${OUTSIDE}`, isPrimary: true });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", adapterType: "codex_local",
       ...(input.trust === "low" ? { permissions: { trustPreset: LOW_TRUST_REVIEW_PRESET, authorizationPolicy: {
         trustPreset: LOW_TRUST_REVIEW_PRESET, trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId,
@@ -204,6 +213,11 @@ async function startGitHub(directory: string) {
     return { companyId, agentId, runId, userId };
   }
   type Run = Awaited<ReturnType<typeof seedRun>>;
+
+  /** What the run's record says about its agent's own GitHub login. */
+  const agentLogin = async ({ runId }: Run) =>
+    (await db.select({ github: runIdentityContexts.github }).from(runIdentityContexts).where(eq(runIdentityContexts.runId, runId)))[0]?.github;
+  const NO_LOGIN = { status: "unavailable", reason: expect.stringContaining("not available to low-trust") };
 
   async function addOwnerLogin({ companyId, agentId, userId }: Run) {
     const applicationId = randomUUID(), connectionId = randomUUID();
@@ -241,7 +255,7 @@ async function startGitHub(directory: string) {
       credentialSecretRefs: [{ configPath: "credentials.privateKey", secretId: stored.secret.id, versionSelector: "latest" }] });
   }
 
-  /** The older App serves another repository; the newer one serves the task's repository and two more. */
+  /** The older App is installed on all repositories but saved for another one; the newer one serves the task's repository and two more. */
   async function addTwoSharedApps(run: Run) {
     await addSharedApp(run, { installationId: "101", repositories: ["acme/other-repo"], createdAt: new Date("2026-01-01") });
     await addSharedApp(run, { installationId: "202", repositories: [PRIVATE, UNLISTED, OUTSIDE], createdAt: new Date("2026-02-01") });
@@ -288,11 +302,10 @@ async function startGitHub(directory: string) {
   const push = (login: Record<string, string>, { run, folder }: Sandbox) =>
     run("git", ["push", "-q", "origin", `HEAD:refs/heads/${randomUUID()}`], login, folder);
 
-  /** Nothing in the sandbox holds the login: no file, no Git setting, no command line, no later process. */
+  /** Nothing in the sandbox holds the login: no file, no Git setting, no command line. */
   async function expectNoLoginLeft(sandbox: Sandbox, token: string) {
-    expect((await sandbox.run("grep", ["-rlaF", "--", token.slice(4), sandbox.box])).stdout).toBe("");
-    const git = await sandbox.run("git", ["config", "--list", "--show-origin"], {}, path.join(sandbox.box, "work"));
-    expect(git.stdout + (await sandbox.run("env", [])).stdout).not.toContain(token);
+    // Exit 1: grep read every file, .git/config too, and found nothing. An unreadable file is exit 2.
+    expect(await sandbox.run("grep", ["-rlaF", "--", token.slice(4), sandbox.box])).toMatchObject({ exitCode: 1, stdout: "", stderr: "" });
     expect(sandbox.commands.filter(command => command.includes(token))).toEqual([]);
   }
 
@@ -318,7 +331,8 @@ async function startGitHub(directory: string) {
         expect((await sandbox.run("git", ["ls-remote", "origin"], logins[index], sandbox.folder)).exitCode).toBe(128);
         await expectNoLoginLeft(sandbox, tokens[index]!);
       }
-      // The agent's own GitHub requests stay refused.
+      // The run's record says that its agent has no login, and the agent's own GitHub requests stay refused.
+      expect(await agentLogin(run)).toEqual(NO_LOGIN);
       expect(await resolveGitHubOperationCredentials(db, { companyId: run.companyId, agentId: run.agentId,
         runId: run.runId, repository: PRIVATE })).toMatchObject({ status: "unavailable", env: {} });
     });
@@ -351,9 +365,11 @@ async function startGitHub(directory: string) {
     const run = await seedRun({ trust: "low" });
     await addTwoSharedApps(run);
     github.answer.wider = wider;
-    await expect(cloneIntoSandbox(run)).rejects.toMatchObject(REFUSED);
-    expect(github.cloned).toEqual([]);
-    expect(github.ended).toEqual(github.made.map(login => login.token));
+    const sandbox = await newSandbox();
+    await expect(cloneIntoSandbox(run, { sandbox })).rejects.toMatchObject(REFUSED);
+    expect(sandbox.commands).toEqual([expect.stringContaining('"probeOnly":true')]);
+    expect(github.made).toHaveLength(1);
+    expect(github.ended).toEqual([github.made[0]!.token]);
   });
 
   it.each([
@@ -366,9 +382,22 @@ async function startGitHub(directory: string) {
     const { repository, clone, allowedToolClasses } = input as { repository?: string; clone?: string; allowedToolClasses?: string[] };
     const run = await seedRun({ trust: "low", repository, allowedToolClasses });
     await connect(run);
-    await expect(cloneIntoSandbox(run, { repository: clone ?? repository })).rejects.toMatchObject(REFUSED);
+    const sandbox = await newSandbox();
+    await expect(cloneIntoSandbox(run, { sandbox, repository: clone ?? repository })).rejects.toMatchObject(REFUSED);
     expect(github.made).toEqual([]);
+    // The sandbox ran one command, which only looks whether the folder is there.
+    expect(sandbox.commands).toEqual([expect.stringContaining('"probeOnly":true')]);
     expect(github.cloned).toEqual([]);
+    expect(await agentLogin(run)).toEqual(NO_LOGIN);
+  });
+
+  it("uses the App that serves the repository when the responsible person has a login too", async () => {
+    const run = await seedRun({ trust: "low" });
+    await addOwnerLogin(run);
+    await addTwoSharedApps(run);
+    await cloneIntoSandbox(run);
+    expect(github.made).toMatchObject([{ installation: "202", repositories: ["private-repo"], permissions: { contents: "read" } }]);
+    expect([...new Set(github.cloned)]).toEqual([github.made[0]!.token]);
   });
 
   it("lets only an instance admin set and see the list, and refuses every private clone without one", async () => {
@@ -408,6 +437,7 @@ async function startGitHub(directory: string) {
     await cloneIntoSandbox(run, { repository: PUBLIC });
     expect(github.made).toEqual([]);
     expect([...new Set(github.cloned)]).toEqual([null]);
+    expect(await agentLogin(run)).toEqual(NO_LOGIN);
   });
 
   it("still signs a standard run in with its responsible person's login", async () => {
@@ -430,15 +460,32 @@ async function startGitHub(directory: string) {
     expect(github.ended).toEqual([]);
   });
 
-  it("records a refused clone under a code of its own that does not wait for a person", async () => {
-    const { companyId, runId, userId } = await seedRun({ trust: "low" });
-    // Another worker's real heartbeat meets the refused clone while it sets its sandbox up, so the real setup catch records it.
+  it.each([
+    ["stops at a refused clone, under a code of its own, and starts no further run", "refused"],
+    ["tries again when GitHub did not answer for the App that serves the repository, instead of refusing", "no answer"],
+    ["tries again when GitHub limits the question whether the repository is public, instead of refusing", "limited"],
+    ["tries again when the App's key cannot be read, and records nothing of the key store's own error", "unreadable key"],
+  ] as const)("%s", async (_label, cause) => {
+    const { companyId, runId, userId, ...run } = await seedRun({ trust: "low" });
+    const noApp = cause === "refused" || cause === "limited";
+    if (!noApp) await addTwoSharedApps({ companyId, runId, userId, ...run });
+    if (cause === "no answer") github.answer.failingInstallation = "202";
+    github.answer.visibilityLimited = cause === "limited";
+    // Another worker's real heartbeat meets the clone while it sets its sandbox up, so the real setup catch records it.
     const local = environmentRuntimeService(db).getDriver("local")!;
     const heartbeat = heartbeatService(db, { environmentRuntime: environmentRuntimeService(db, { drivers: [{ ...local,
       async realizeWorkspace(request) {
         await cloneIntoSandbox({ companyId, runId });
         return local.realizeWorkspace!(request);
       } }] }) });
+    if (cause === "unreadable key") {
+      // GitHub knows the installation already; then the stored key no longer decrypts.
+      await cloneIntoSandbox({ companyId, runId });
+      const versions = await db.select().from(companySecretVersions);
+      for (const { id, material } of versions) await db.update(companySecretVersions).set({ material: { ...material,
+        ciphertext: Buffer.from("not the key").toString("base64") } }).where(eq(companySecretVersions.id, id));
+      github.cloned.length = 0;
+    }
     const [environment] = await db.select().from(environments).where(eq(environments.driver, "local"));
     const [agent] = await db.insert(agents).values({ companyId, name: "Local worker", status: "idle", defaultEnvironmentId: environment!.id,
       adapterType: "process", adapterConfig: { command: "false", cwd: root } }).returning();
@@ -448,9 +495,31 @@ async function startGitHub(directory: string) {
       payload: { issueId: task!.id }, contextSnapshot: { issueId: task!.id, taskId: task!.id } });
     await heartbeat.drainActiveRunExecutions();
     const failed = await heartbeat.getRun(wake!.id);
-    expect(failed).toMatchObject({ status: "failed", errorCode: "low_trust_clone_login_refused",
+    expect(failed).toMatchObject({ status: "failed", errorCode: cause === "refused" ? "low_trust_clone_login_refused" : "setup_failed",
+      error: expect.stringContaining(cause === "refused" ? "Paperclip did not start the clone."
+        : cause === "limited" ? "GitHub did not say whether this repository is public." : "The GitHub login for this clone is temporarily unavailable."),
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     expect(isPersonOwnedFailureCode(failed!.errorCode)).toBe(false);
     expect(github.cloned).toEqual([]);
-  });
+    const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, wake!.id));
+    expect(events.map(event => event.message)).toContain(failed!.error);
+    expect(JSON.stringify([failed, events])).not.toMatch(/master key|decryption/i);
+    // The sweep that restarts work which stopped for a passing cause, for the next three hours.
+    const sweep = (minutes: number) => assignedWorkSweep(db, { enqueueWakeup: heartbeat.wakeup,
+      now: () => new Date(Date.now() + minutes * 60_000) }).checkIssue({ companyId, issueId: task!.id });
+    const outcomes: (string | undefined)[] = [];
+    for (const minutes of [20, 90, 180]) {
+      await heartbeat.reconcileStrandedAssignedIssues();
+      outcomes.push((await sweep(minutes))?.outcome);
+      await heartbeat.drainActiveRunExecutions();
+    }
+    const runs = await db.select({ code: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.issueId, task!.id));
+    if (cause === "refused") {
+      expect(runs).toEqual([{ code: "low_trust_clone_login_refused" }]);
+      expect(outcomes).toEqual(["left_to_hold_owner", "left_to_hold_owner", "left_to_hold_owner"]);
+    } else {
+      expect(runs.length).toBeGreaterThan(1);
+      expect(outcomes[0]).toBe("repaired");
+    }
+  }, 120_000);
 });

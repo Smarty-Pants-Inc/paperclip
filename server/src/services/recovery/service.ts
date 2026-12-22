@@ -957,6 +957,9 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment",
   "low_trust_runtime_services_denied",
+  // A refused clone login repeats until the boundary, the instance's list or
+  // the GitHub connection changes. A GitHub outage has its own codes.
+  "low_trust_clone_login_refused",
   // A low-trust secret binding denial repeats until a person changes the
   // agent's secrets or its trust preset.
   "binding_not_allowed",

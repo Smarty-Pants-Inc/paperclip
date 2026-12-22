@@ -91,12 +91,14 @@ must allow `git.read`. It must also be in the instance setting
 `experimental.lowTrustCloneRepositories`, a list of `owner/name` entries that
 only an instance admin can read or change. An empty or missing list allows none.
 The clone then gets a new GitHub App token that can only read that repository.
-The controller revokes the token when the clone ends, also when it fails. A
-personal login or a personal access token cannot be limited this way, so it is
-not used. A public repository that these rules do not allow is cloned without a
-login. Every other repository is refused before Git starts, and the run fails
-with `low_trust_clone_login_refused`. The agent has no login after the clone, so
-a later command in a partial clone cannot fetch file contents that the checkout
+When the clone ends, also when it fails, the controller asks GitHub to revoke
+the token. If GitHub does not confirm this, the token stays valid until it
+expires, within one hour. A personal login or a personal access token cannot be
+limited this way, so it is not used, also when the run has one. A public
+repository that these rules do not allow is cloned without a login. Every other
+repository is refused before Git starts, and the run fails with
+`low_trust_clone_login_refused`. The agent has no login after the clone, so a
+later command in a partial clone cannot fetch file contents that the checkout
 did not need.
 
 Server-side Git operations and GitHub gateway calls follow the same selection rules. Approved gateway operations retain their signed originating identity. Connection audience and tool policies continue to apply to the selected person's connection. Native catalogs remain stable across identity changes, but each invocation resolves the selected grant again. Personal OAuth secret declarations survive connection pauses and metadata edits.

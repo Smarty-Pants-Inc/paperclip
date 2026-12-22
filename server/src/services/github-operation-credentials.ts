@@ -18,7 +18,7 @@ import {
 } from "@paperclipai/db";
 import { forbidden, HttpError, unprocessable } from "../errors.js";
 import { connectionGrantCredentialRef } from "./connection-credentials.js";
-import { isGitHubAppConnection, resolveGitHubAppCredential, revokeGitHubAppToken } from "./github-app-credentials.js";
+import { resolveGitHubAppCredential, revokeGitHubAppToken } from "./github-app-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { captureRunCompletionIdentity, captureRunIdentityWithRetry, type RunIdentityContext } from "./run-identity.js";
 import {
@@ -37,6 +37,7 @@ import { secretService } from "./secrets.js";
 import { sharedAgentGrantIds } from "./tool-access/connections/agent-grant.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 import { isLowTrustQuarantined } from "./source-trust.js";
+import { logger } from "../middleware/logger.js";
 
 export type GitHubCredentialSummary = {
   status: "available" | "absent" | "unavailable";
@@ -311,38 +312,42 @@ async function allowsLowTrustWorkspacePrepareCheckout(
 const detailsOf = (error: unknown) =>
   (error instanceof HttpError && error.details && typeof error.details === "object" ? error.details : {}) as { code?: string; retryable?: boolean };
 
-/** A new App token that can only read this repository, or why none can be made. A GitHub outage throws instead. */
+/** A new App token that can only read this repository, or why none can be made. A fault that can pass (GitHub, the
+ * secret store) throws a fixed message instead: the original can hold a provider's text, so only its name is logged. */
 async function lowTrustCloneLogin(
   db: Db,
-  input: { companyId: string; agentId: string; runId: string },
+  run: GitHubCredentialRun,
+  context: RunIdentityContext,
   repository: string,
 ): Promise<GitAuthInvocation | string> {
-  const { context } = await captureRunIdentityWithRetry(db, input, { readScope: "github_credentials" });
-  if (!context) return "This run predates managed GitHub credentials.";
-  const select = () => resolveManagedGitHubIdentitySelection(db, input.companyId, {
-    agentId: input.agentId,
+  const unavailable = (connectionId: string | undefined, error?: unknown) => {
+    logger.warn({ runId: run.id, connectionId, reason: error instanceof Error ? error.name : "no_answer" }, "GitHub login for a sandbox clone unavailable");
+    return unprocessable("The GitHub login for this clone is temporarily unavailable.", { retryable: true });
+  };
+  // A person's connection never serves this clone, so it does not hide an App that does.
+  const select = () => resolveManagedGitHubIdentitySelection(db, run.companyId, {
+    agentId: run.agentId,
     responsibleUserId: context.cause === "company_default" ? null : (context.responsibleUserId ?? null),
     allowStandingDelegation: false,
     repository,
+    servingAppsOnly: true,
   });
-  const { grant, connection } = await select();
+  const { grant, connection, temporary } = await select();
+  if (temporary) throw unavailable(undefined);
   if (!grant || !connection) return "No GitHub App connection of this run serves the repository.";
-  // Only an App installation can make a token for one repository. A person's login or a PAT cannot be narrowed.
-  if (grant.kind === "user" || !isGitHubAppConnection(connection))
-    return "This run's GitHub login cannot be limited to reading one repository.";
   let token: string;
   try {
     ({ token } = await resolveGitHubAppCredential(db, connection, grant, { cloneRepository: repository }));
   } catch (error) {
-    if (!(error instanceof HttpError) || detailsOf(error).retryable) throw error;
-    return "The GitHub App connection cannot make a login that only reads this repository.";
+    if (error instanceof HttpError && error.status < 500 && !detailsOf(error).retryable)
+      return "The GitHub App connection cannot make a login that only reads this repository.";
+    throw unavailable(connection.id, error);
   }
   const release = () => revokeGitHubAppToken(connection.id, token);
-  try {
-    if ((await select()).grant?.id !== grant.id) throw new Error("The GitHub App audience changed during acquisition");
-  } catch (error) {
+  const current = await select().catch(() => null);
+  if (current?.grant?.id !== grant.id) {
     await release();
-    throw error;
+    throw unavailable(connection.id);
   }
   return { ...buildGitAuthInvocation({ token, source: "managed_connection", secretName: null }, repository), release };
 }
@@ -377,19 +382,27 @@ export async function resolveLowTrustSandboxCloneAuth(
     .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId)));
   const trustContext = run ? await loadRunTrustContext(db, run) : null;
   if (trustContext?.trust.kind === "standard") return undefined;
+  // As for any other Git request of this run: fence it to the live run and its accepted identity, and record that the
+  // agent itself has no GitHub login. The clone's own login is never reported as the agent's.
+  const { run: live, context } = await captureRunIdentityWithRetry(db, input, { readScope: "github_credentials" });
+  if (context) await resolveCapturedGitHubCredentials(db, live, context, { authorized: false });
   const repository = gitHubRepositoryHint(input.remoteUrl);
   const inBoundary = repository && trustContext
     && await allowsLowTrustWorkspacePrepareCheckout(db, run!, input.remoteUrl, trustContext);
   // Read past the settings cache, so a repository taken off the list is refused at once.
   const listed = inBoundary && (await instanceSettingsService(db).getExperimentalReadOnly())
     .lowTrustCloneRepositories?.some(entry => entry.toLowerCase() === repository);
-  const login = listed ? await lowTrustCloneLogin(db, input, repository)
+  const login = listed && context ? await lowTrustCloneLogin(db, live, context, repository)
+    : listed ? "This run predates managed GitHub credentials."
     : inBoundary ? "The repository is not on this instance's list for low-trust clones."
     : "The repository is not one that this run's trust boundary may read.";
   if (typeof login !== "string") return login;
   const isPrivate = !repository || await projectRepositoryIsPrivate(db, input.companyId,
     { repoUrl: `https://github.com/${repository}`, metadata: null }).catch((error: unknown) => {
-    if (["github_repo_not_accessible", "github_auth_required"].includes(detailsOf(error).code ?? "")) return true;
+    const { code } = detailsOf(error);
+    if (code === "github_repo_not_accessible") return true;
+    // GitHub answers 404 for a private repository. Its 401 or 403, also used for its limits, says nothing about this one.
+    if (code === "github_auth_required") throw unprocessable("GitHub did not say whether this repository is public.", { retryable: true });
     throw error;
   });
   if (isPrivate) {

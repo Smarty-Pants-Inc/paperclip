@@ -12,6 +12,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { HttpError } from "../errors.js";
 import { gitHubAppBotIdentity, isGitHubAppConnection, resolveGitHubAppCredential, resolveGitHubAppInstallation } from "./github-app-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { secretService } from "./secrets.js";
@@ -406,6 +407,8 @@ export async function resolveManagedGitHubIdentitySelection(
     excludeGrantId?: string;
     explicitGrantId?: string;
     repository?: string;
+    /** Only Apps whose saved list names `repository`, never a person's grant: a login that can be narrowed to it. */
+    servingAppsOnly?: boolean;
   },
   // Separate from run context: only the gateway supplies this after matching an operator binding.
   gatewayIssueReadConnectionId?: string,
@@ -415,6 +418,8 @@ export async function resolveManagedGitHubIdentitySelection(
   grant?: typeof connectionGrants.$inferSelect;
   connection?: typeof toolConnections.$inferSelect;
   error?: string;
+  /** GitHub did not answer for an installation whose saved list names the repository, so it may still serve it. */
+  temporary?: true;
 }> {
   const connections = await db.select().from(toolConnections).where(and(
     eq(toolConnections.companyId, companyId),
@@ -429,7 +434,11 @@ export async function resolveManagedGitHubIdentitySelection(
     const transportConfig = connection.transportConfig && typeof connection.transportConfig === "object"
       ? connection.transportConfig as Record<string, unknown>
       : {};
-    return config.sourceTemplateKey === "github" || transportConfig.sourceTemplateKey === "github";
+    if (config.sourceTemplateKey !== "github" && transportConfig.sourceTemplateKey !== "github") return false;
+    if (!context.servingAppsOnly) return true;
+    const saved = (config.methodConfig as Record<string, unknown> | undefined)?.repositories;
+    return isGitHubAppConnection(connection) && typeof saved === "string"
+      && saved.split(/[,\n]/).some(repo => repo.trim().toLowerCase() === context.repository?.trim().toLowerCase());
   });
   if (githubConnections.length === 0) return { configured: false };
 
@@ -478,7 +487,7 @@ export async function resolveManagedGitHubIdentitySelection(
   // Connections are already restricted above to the owner-selected install
   // targets. Within that consent boundary the server-resolved responsible user
   // is authoritative; standing delegation is only an ownerless-run fallback.
-  const personal = context.responsibleUserId
+  const personal = context.responsibleUserId && !context.servingAppsOnly
     ? grants.filter((grant) => grant.kind === "user" && grant.subjectUserId === context.responsibleUserId)
     : [];
   const delegated = context.allowStandingDelegation !== false && !context.responsibleUserId && context.agentId
@@ -539,6 +548,7 @@ export async function resolveManagedGitHubIdentitySelection(
     && new Set(candidates.map(grant => grant.connectionId)).size === candidates.length) {
     const repository = context.repository?.trim().toLowerCase();
     let matching = candidates;
+    let unanswered = false;
     if (repository) {
       const owner = repository.split("/")[0];
       const matches = await Promise.all(candidates.map(async grant => {
@@ -546,7 +556,10 @@ export async function resolveManagedGitHubIdentitySelection(
         const config = connection.config.methodConfig as Record<string, unknown> | undefined;
         const listed = typeof config?.repositories === "string"
           && config.repositories.split(/[,\n]/).some(repo => repo.trim().toLowerCase() === repository);
-        const installation = await resolveGitHubAppInstallation(db, connection, grant).catch(() => null);
+        const installation = await resolveGitHubAppInstallation(db, connection, grant).catch((error: unknown) => {
+          if (listed && error instanceof HttpError && (error.details as { retryable?: boolean } | undefined)?.retryable) unanswered = true;
+          return null;
+        });
         return { grant, listed, eligible: installation?.account?.login?.toLowerCase() === owner
           && (!repository.includes("/") || installation.repository_selection === "all" || listed) };
       }));
@@ -555,7 +568,8 @@ export async function resolveManagedGitHubIdentitySelection(
       matching = eligible.filter(match => !hasSavedMatch || match.listed).map(match => match.grant);
     }
     if (repository && matching.length === 0 && dedicated.length === 0) return { configured: true, identitySource,
-      error: `No managed GitHub identity is available for this run for repository ${repository}` };
+      error: `No managed GitHub identity is available for this run for repository ${repository}`,
+      ...(unanswered ? { temporary: true as const } : {}) };
     candidates = matching.length === 0 ? dedicated : matching.filter(grant => grant.id !== context.excludeGrantId).sort((a, b) => {
       const left = connectionsById.get(a.connectionId)!;
       const right = connectionsById.get(b.connectionId)!;
