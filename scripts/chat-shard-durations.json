@@ -6,8 +6,8 @@
     "github-actions:50250299599@3bc3cb20a5f6"
   ],
   "coverage": {
-    "measured": 28,
-    "inventory": 28
+    "measured": 31,
+    "inventory": 31
   },
   "durations": {
     "server/src/__tests__/chat-channels/board-and-shared-core.integration.test.ts": 62795,
@@ -48,6 +48,9 @@
     "server/src/__tests__/chat-channels/telegram-first-seen-controls.integration.test.ts": 27400,
     "server/src/__tests__/chat-channels/telegram-ingress-and-callbacks.integration.test.ts": 43737,
     "server/src/__tests__/chat-channels/telegram-media-and-recovery.integration.test.ts": 52158,
-    "server/src/__tests__/chat-channels/telegram-parity-and-questions.integration.test.ts": 45000
+    "server/src/__tests__/chat-channels/telegram-parity-and-questions.integration.test.ts": 45000,
+    "server/src/__tests__/chat-channels/failed-retry-backup-exhausted.integration.test.ts": 5689,
+    "server/src/__tests__/chat-channels/native-retry-production-restore.fork.integration.test.ts": 40115,
+    "server/src/__tests__/chat-channels/native-retry-restored-thread.fork.integration.test.ts": 310880
   }
 }
