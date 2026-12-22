@@ -550,6 +550,8 @@ type ActiveNativeSession = {
   cancelRequested: boolean;
   /** Fork: the Runner refused this session's Stop, and the Stop closed the session instead. */
   closedAfterRefusedStop?: boolean;
+  /** Fork: adds a line to this run's own log. */
+  appendRunLog?: (line: string) => Promise<void>;
   /** The claim this session runs under; its owner writes name it across processes. */
   claim?: { leaseOwner: string; generation: number };
   /** A continuous Pi final was published, with no later provider work or steer. */
@@ -13623,7 +13625,16 @@ function closeSessionThatRefusedStop(runId: string, active: ActiveNativeSession,
     await new Promise<void>(resolve => { setTimeout(resolve, NATIVE_SESSION_CANCELLATION_CLEANUP_GRACE_MS).unref?.(); });
     if (activeNativeSessions.get(runId) !== active) return;
     active.closedAfterRefusedStop = true;
-    await active.session.close({ reason });
+    const note = async (message: string, detail: Record<string, unknown> = {}) => {
+      logger.warn({ ...detail, runId }, message);
+      await active.appendRunLog?.(`[paperclip-runner] ${message}\n`).catch(() => undefined);
+    };
+    // The close does not wait for the log.
+    const noted = note("the Runner refused the Stop; closing the session to end the run");
+    await active.session.close({ reason }).catch(async (closeError: unknown) => {
+      await noted;
+      await note("the session of a refused Stop could not be closed", boundedErrorFields(closeError));
+    });
   }).catch(() => undefined);
 }
 
@@ -18316,7 +18327,8 @@ async function executePaperclipNativeSessionAttempt(
               }
               if (session) {
                 const active: ActiveNativeSession = { session, providerKind: input.execution.provider.kind, cancelRequested: false, admissionAbort: new AbortController(),
-                  claim: { leaseOwner, generation: controllerGeneration } };
+                  claim: { leaseOwner, generation: controllerGeneration },
+                  appendRunLog: async line => { await input.onLog?.("stderr", line); } };
                 if (input.execution.provider.kind === "pi_rpc" && input.conversationMode !== true &&
                     input.execution.provider.conversationMode !== true) {
                   // Reattachment restores only the latest unrejected claim before publication.

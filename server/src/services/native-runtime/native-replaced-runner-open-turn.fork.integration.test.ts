@@ -25,16 +25,17 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
 
   /**
    * `turnQuietMs`: how long the controller waits before it ends the open turn by itself. `turn`: the turn that is left
-   * open; the runs before it end normally.
+   * open; the runs before it end normally. `liveProvider`: no Runner is lost; the provider holds that turn and does not
+   * know the interrupt.
    */
-  async function openTurn(turnQuietMs: number, options: { turn?: number; refuseTurnStop?: boolean } = {}) {
+  async function openTurn(turnQuietMs: number, options: { turn?: number; liveProvider?: boolean; refuseTurnStop?: boolean } = {}) {
     const turn = options.turn ?? 1;
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), proxy = join(root, "pi-proxy"), report = join(root, "result.json"), state = join(root, "provider.json");
     await mkdir(root);
-    await writeFile(proxy, `#!/bin/sh\nexec ${[process.execPath, provider, state, "result", report, String(turn)].map(quote).join(" ")}\n`, { mode: 0o700 });
+    await writeFile(proxy, `#!/bin/sh\nexec ${[process.execPath, provider, state, options.liveProvider ? "held" : "result", report, String(turn)].map(quote).join(" ")}\n`, { mode: 0o700 });
     await db.insert(authUsers).values({ id: owner, name: "Owner", email: `owner-${randomUUID().slice(0, 8)}@example.test`, emailVerified: true,
       createdAt: new Date(), updatedAt: new Date() });
     await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
@@ -119,8 +120,10 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
       await message("Check April too.");
       await heartbeat.resumeQueuedRuns();
     }
-    await waitForCondition("the replacement Runner to stand ready", () => diagnostics.includes("runner process restored its durable PRP session"), 30_000);
     const run = (await runs()).at(-1);
+    if (options.liveProvider) await waitForCondition("the provider's turn to start", async () => (await db.select({ type: heartbeatRunEvents.eventType })
+      .from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run!.id))).some(event => event.type === "turn.accepted"), 30_000);
+    else await waitForCondition("the replacement Runner to stand ready", () => diagnostics.includes("runner process restored its durable PRP session"), 30_000);
     return {
       db, heartbeat, issueId, runId: run!.id, runs, coordinator, commands, diagnostics,
       provider: async () => JSON.parse(await readFile(state, "utf8")) as { processes: number; resumed: string[]; turns: Record<string, string> },
@@ -179,6 +182,7 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
   realProcessIt.each([
     ["a Stop the Runner refuses goes on to stop the turn", { refuseTurnStop: false }],
     ["a Stop whose turn the Runner refuses to stop as well ends the execution", { refuseTurnStop: true }],
+    ["a Stop a live provider refuses ends the execution", { liveProvider: true }],
   ])("%s, and the next message continues the conversation", async (_name, options) => {
     // The person stops the run long before the controller would end the open turn by itself.
     const t = await openTurn(600_000, { turn: 2, ...options });
@@ -189,7 +193,11 @@ describeEmbeddedPostgres("a native run whose replaced Runner left its turn open"
       expect(await t.coordinator(t.runId)).toMatchObject({ leaseOwner: null, leaseExpiresAt: null });
       expect(t.commands).toContain("turn.interrupt");
       // The stopped turn's end reached this run's own events. Without one, the Stop closed the session instead.
-      expect(await t.turnEnds()).toEqual(options.refuseTurnStop ? [] : ["turn.interrupted"]);
+      const closed = "refuseTurnStop" in options && options.refuseTurnStop || "liveProvider" in options;
+      expect(await t.turnEnds()).toEqual(closed ? [] : ["turn.interrupted"]);
+      const log = (await t.heartbeat.readLog(t.runId)).content;
+      expect(log.split("the Runner refused the Stop; closing the session to end the run")).toHaveLength(closed ? 2 : 1);
+      expect(log).not.toContain("could not be closed");
       const next = await t.nextMessage();
       expect(next).toMatchObject({ status: "succeeded", nativeSessionId: (await t.run()).nativeSessionId });
       expect(await t.provider()).toMatchObject({ resumed: ["late-accounting-thread", "late-accounting-thread"], turns: { "late-turn-3": "completed" } });

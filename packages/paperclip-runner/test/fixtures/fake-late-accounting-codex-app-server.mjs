@@ -3,16 +3,18 @@
 // quiet. No network, model, tool execution, or user files are used.
 // "working" instead keeps its first turn open until a second process resumes
 // it, stays quiet for a while and then finishes it.
-// Usage: node fake-late-accounting-codex-app-server.mjs <stateFile> <result|no-result|working> [resultFile] [turn]
+// Usage: node fake-late-accounting-codex-app-server.mjs <stateFile> <result|no-result|working|held> [resultFile] [turn]
+// "held" keeps the turn open as long as its process lives. No mode knows turn/interrupt.
 // [turn] is the number of the turn this happens to; every other turn is ordinary.
 import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
+const LATE_USAGE_FIRST = 300;
 const LATE_USAGE_INTERVAL_MS = 5;
 const LATE_USAGE_DURATION_MS = 300;
 const RESUMED_TURN_QUIET_MS = 1_500;
 const [statePath, mode, resultPath, turnNumber = "1"] = process.argv.slice(2);
-if (!statePath || !["result", "no-result", "working"].includes(mode)) {
+if (!statePath || !["result", "no-result", "working", "held"].includes(mode)) {
   throw new Error("late_accounting_fixture_invalid_arguments");
 }
 const LATE_TURN = `late-turn-${turnNumber}`;
@@ -23,6 +25,8 @@ try {
   if (error.code !== "ENOENT") throw error;
   state = { threadId: "late-accounting-thread", processes: 0, resumed: [], turns: {} };
 }
+// A turn does not outlive the process that ran it, except where a test resumes it.
+if (mode !== "working") for (const turnId of Object.keys(state.turns)) if (state.turns[turnId] === "inProgress") state.turns[turnId] = "interrupted";
 state.processes += 1;
 const save = () => writeFileSync(statePath, JSON.stringify(state), { mode: 0o600 });
 save();
@@ -32,7 +36,7 @@ process.stdout.on("error", () => process.exit(0));
 
 const pending = new Map();
 let model = "fixture-no-model";
-const usage = (turnId, outputTokens) => send({
+const usage = (turnId, outputTokens) => ({
   method: "thread/tokenUsage/updated",
   params: {
     threadId: state.threadId, turnId,
@@ -47,12 +51,20 @@ function complete(turnId) {
   });
   state.turns[turnId] = "completed";
   save();
-  send({ method: "turn/completed", params: { threadId: state.threadId, turn: { id: turnId, status: "completed" } } });
-  if (turnId !== LATE_TURN || mode === "working") return;
-  const until = Date.now() + LATE_USAGE_DURATION_MS;
+  const completed = { method: "turn/completed", params: { threadId: state.threadId, turn: { id: turnId, status: "completed" } } };
+  if (turnId !== LATE_TURN || mode === "working") {
+    send(completed);
+    return;
+  }
+  // The first reports leave in one write with the completion, more than the
+  // Runner takes for a completed turn (256). On a busy host the later ones can
+  // come too far apart to keep its accounting from getting quiet.
   let outputTokens = 10;
+  const first = Array.from({ length: LATE_USAGE_FIRST }, () => usage(turnId, outputTokens += 1));
+  process.stdout.write([completed, ...first].map(value => `${JSON.stringify(value)}\n`).join(""));
+  const until = Date.now() + LATE_USAGE_DURATION_MS;
   const timer = setInterval(() => {
-    usage(turnId, outputTokens += 1);
+    send(usage(turnId, outputTokens += 1));
     if (Date.now() >= until) clearInterval(timer);
   }, LATE_USAGE_INTERVAL_MS);
 }
@@ -117,7 +129,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
       complete(turnId);
       return;
     }
-    if (turnId !== LATE_TURN || mode !== "working") finish(turnId);
+    if (turnId !== LATE_TURN || !["working", "held"].includes(mode)) finish(turnId);
   } else {
     send({ id, error: { code: -32601, message: "late_accounting_fixture_unsupported_method" } });
   }

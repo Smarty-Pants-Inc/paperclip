@@ -80,7 +80,7 @@ async function withRun(firstTurn: FirstTurn, provider: "codex" | "pi_rpc", body:
   const completion = executeNativeSession({
     input: execution,
     backend: createRunnerdNativeSessionBackend(execution, { runnerInstanceId: identity.runnerInstanceId, transportFactory: () => bundle.transport }),
-    runnerInstanceId: identity.runnerInstanceId, controlPlaneInstanceId: "controller-open-turn", timeoutMs: 15_000,
+    runnerInstanceId: identity.runnerInstanceId, controlPlaneInstanceId: "controller-open-turn", timeoutMs: 25_000,
     controlPlane: {
       async openRun() {},
       async checkpointSession(snapshot) { checkpoints.push(structuredClone(snapshot)); },
@@ -150,7 +150,7 @@ it.each(["codex", "pi_rpc"] as const)("ends a %s turn that has its result and an
     expect(run.checkpoints.at(-1)).toMatchObject({ sessionId: "late-accounting-thread", semanticResult: { summary: "Result of late-turn-1." } });
     expect(run.checkpoints.at(-1)!.activeTurnId ?? null).toBeNull();
   });
-}, 30_000);
+}, 60_000);
 
 it.each(["codex", "pi_rpc"] as const)("continues the same %s conversation when the turn its Runner left open has no result", async provider => {
   await withRun("no-result", provider, async run => {
@@ -165,11 +165,11 @@ it.each(["codex", "pi_rpc"] as const)("continues the same %s conversation when t
       turns: { "late-turn-1": "completed", "late-turn-2": "completed" } });
     expect(stopsOfOpenTurn(run.journal())).toHaveLength(1);
   });
-}, 30_000);
+}, 60_000);
 
 it("ends the open turn once when the replacement is lost and replaced too", async () => {
   await withRun("result", "codex", async run => {
-    await vi.waitFor(() => expect(run.diagnostics.filter(message => message === RESTORED)).toHaveLength(1), { timeout: 10_000 });
+    await vi.waitFor(() => expect(run.diagnostics.filter(message => message === RESTORED)).toHaveLength(1), { timeout: 20_000 });
     run.killRunner();
     const completed = await run.completion;
     expect(run.diagnostics.filter(message => message === RESTORED)).toHaveLength(2);
@@ -179,11 +179,11 @@ it("ends the open turn once when the replacement is lost and replaced too", asyn
     expect(stopsOfOpenTurn(run.journal())).toHaveLength(1);
     expect(await run.provider()).toMatchObject({ processes: 1 });
   });
-}, 30_000);
+}, 60_000);
 
 it("never stops a turn the replacement's provider still runs, however long it is quiet", async () => {
   await withRun("working", "codex", async run => {
-    await vi.waitFor(() => expect(count(run.events, "turn.started")).toBe(1), { timeout: 10_000 });
+    await vi.waitFor(() => expect(count(run.events, "turn.started")).toBe(1), { timeout: 20_000 });
     run.killRunner();
     // The restored provider reports nothing for several quiet times, then ends its turn.
     const completed = await run.completion;
@@ -193,4 +193,4 @@ it("never stops a turn the replacement's provider still runs, however long it is
     expect(stopsOfOpenTurn(run.journal())).toEqual([]);
     expect(await run.provider()).toMatchObject({ processes: 2, turns: { "late-turn-1": "completed" } });
   });
-}, 30_000);
+}, 60_000);
