@@ -1,24 +1,30 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { asc, eq } from "drizzle-orm";
-import { expect } from "vitest";
+import { asc, eq, sql } from "drizzle-orm";
+import { afterEach, expect, vi } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, environments, environmentLeases, heartbeatRuns,
   issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
+import { importNativeControllerRecovery } from "./native-controller-recovery.js";
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { heartbeatService } from "../heartbeat.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import * as nativeExecutor from "./native-session-executor.js";
 import { migrateRunnerdStateRootForExecution, scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 
 const question = "Check the violet parcel.";
 const original = "example/first";
 const changed = "example/second";
+
+// Plain bytes: on some disks a cloned copy of a file that was just written waits until the disk has synced.
+const copyFile = async (from: string, to: string) => writeFile(to, await readFile(from), { mode: 0o700 });
 
 // The synthetic app server uses a constant thread id. Give each new provider conversation
 // its own id on the wire, and count messages at turn/start, not in the prepared envelope.
@@ -63,7 +69,7 @@ createInterface({input:process.stdin}).on("line", line => {
         send({ id, error: { code: -32600, message: "thread not found: " + thread } });
         return;
       }
-      const category = ["authentication", "quota_exhausted"].includes(scenario) ? scenario : "model_unavailable";
+      const category = ["authentication", "quota_exhausted"].includes(scenario) ? scenario : scenario === "reason not saved" ? "authentication" : "model_unavailable";
       const message = category === "model_unavailable" ? "pi_model_not_in_catalog: " + params.model : category;
       const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "startup",
         category, retryability: "requires_action", message };
@@ -87,8 +93,13 @@ child.on("exit", code => process.exit(code ?? 0));
 
 describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
   const fixture = nativeRestartFixture();
-  realProcessIt.each(["resume only", "unavailable", "same pack", "successor pack", "reset", "missing", "authentication", "quota_exhausted", "policy", "started"])("selects the conversation: %s", async scenario => {
+  const executeNative = nativeExecutor.executePaperclipNativeSession;
+  afterEach(() => { vi.restoreAllMocks(); });
+  realProcessIt.each(["resume only", "unavailable", "same pack", "successor pack", "reset", "missing", "authentication", "quota_exhausted", "policy", "started",
+    "reason not saved", "warm", "warm, last answer on another server",
+    "warm, last answer on another server and without a record of its settings"])("selects the conversation: %s", async scenario => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
+    const warm = scenario.startsWith("warm"), moved = scenario.includes("on another server"), unrecorded = scenario.includes("without a record");
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId);
@@ -98,13 +109,72 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
     await db.insert(authUsers).values({ id: owner, name: "Member", email: owner + "@example.test", createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner", status: "active" });
     await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
-    const config = { provider: "pi_rpc", model: original, lifecycleMode: "per_turn" };
+    const config = { provider: "pi_rpc", model: original, lifecycleMode: warm ? "warm" : "per_turn" };
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active",
       adapterType: "paperclip_runner", adapterConfig: config, runtimeConfig: {}, permissions: {} });
     await db.insert(issues).values({ id: issueId, companyId, title: "Parcels", status: "in_progress", priority: "medium",
       assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
-    let directory = "";
+    const spans: Record<string, unknown>[] = [];
+    const resumed: Record<string, unknown>[] = [];
+    let directory = "", supervisor = "", projection = "", server = "one";
+    const environmentId = randomUUID(), providerLeaseId = randomUUID(), remoteCwd = join(root, "workspace");
+    const target = (leaseId: string, outcome: "created" | "resumed"): AdapterSandboxExecutionTarget => ({
+      kind: "remote", transport: "sandbox", providerKey: "boat", environmentId, leaseId, remoteCwd,
+      sandboxLeaseAcquisition: { outcome, providerLeaseId },
+      runner: { async execute({ command, args, timeoutMs }) {
+        const startedAt = new Date().toISOString();
+        const result = spawnSync(command, args ?? [], { cwd: remoteCwd, timeout: timeoutMs, encoding: "utf8" });
+        if (result.error) throw result.error;
+        return { pid: result.pid, startedAt, exitCode: result.status, signal: result.signal,
+          timedOut: false, stdout: result.stdout, stderr: result.stderr };
+      } },
+    });
+    if (warm) {
+      await mkdir(remoteCwd);
+      await db.insert(environments).values({ id: environmentId, name: "Retained " + environmentId, driver: "sandbox" });
+    }
+    vi.spyOn(nativeExecutor, "executePaperclipNativeSession").mockImplementation(async options => {
+      const { onEvent, onSpanEvent, onEventBatch } = options;
+      const seen = (event: { payload?: Record<string, unknown> }) => {
+        if (event.payload?.span === "provider.session.continuity_break") spans.push(event.payload);
+      };
+      options = { ...options,
+        onEvent: onEvent && (async event => { seen(event); await onEvent(event); }),
+        onSpanEvent: onSpanEvent && (async event => { seen(event); await onSpanEvent(event); }),
+        onEventBatch: onEventBatch && (async events => { events.forEach(seen); await onEventBatch(events); }) };
+      if (!warm) return executeNative(options);
+      // The retained box is a directory: the real Runner's own bytes, and nothing of the controller.
+      const { runId } = options.execution.binding, leaseId = randomUUID(), outcome = directory ? "resumed" : "created";
+      const state = join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
+        createHash("sha256").update(options.execution.session.normalizedSessionId!).digest("hex"), "runner");
+      if (directory) {
+        await mkdir(state, { recursive: true });
+        await copyFile(join(directory, "runner", "runner-state.json"), join(state, "runner-state.json"));
+      } else {
+        // The first turn runs on server one.
+        directory = scopedRunnerdStateRoot(options.execution);
+        supervisor = nativeExecutor.nativeControllerMigrationDescriptor(options.execution, `sha256:${"0".repeat(64)}`).supervisorPath;
+      }
+      await db.insert(environmentLeases).values({ id: leaseId, companyId, issueId, environmentId, heartbeatRunId: runId,
+        status: "active", provider: "boat", providerLeaseId, leasePolicy: "reuse_by_environment", metadata: { remoteCwd } });
+      const stateDirectory = process.env.PAPERCLIP_RUNNER_STATE_DIR;
+      // Each server has its own files: the Runner journal's projection and the warm supervisor's checkpoint.
+      const files = join(root, "server-" + server);
+      await mkdir(files, { recursive: true });
+      await rm(supervisor, { force: true });
+      if (existsSync(join(files, "supervisor.json"))) await copyFile(join(files, "supervisor.json"), supervisor);
+      process.env.PAPERCLIP_RUNNER_STATE_DIR = join(files, "state");
+      projection = scopedRunnerdStateRoot(options.execution);
+      try { return await executeNative({ ...options, runnerExecutionTarget: target(leaseId, outcome) }); }
+      finally {
+        await nativeExecutor.closeIdleWarmNativeSessionsForRestart();
+        if (existsSync(supervisor)) await copyFile(supervisor, join(files, "supervisor.json"));
+        await db.update(environmentLeases).set({ status: "released" }).where(eq(environmentLeases.id, leaseId));
+        if (stateDirectory === undefined) delete process.env.PAPERCLIP_RUNNER_STATE_DIR;
+        else process.env.PAPERCLIP_RUNNER_STATE_DIR = stateDirectory;
+      }
+    });
     let refusedRunId: string | undefined;
     const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
       const { runId } = execution.binding;
@@ -117,34 +187,23 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
           // same shell transport as a resumed sandbox, before the next attachment.
           const prior = refusedRunId;
           refusedRunId = undefined;
-          const remoteCwd = join(root, "workspace"), projection = join(root, "controller");
+          const projection = join(root, "controller");
           const state = join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
             createHash("sha256").update(normalizedSessionId).digest("hex"), "runner");
           await mkdir(state, { recursive: true });
           await copyFile(join(directory, "runner", "runner-state.json"), join(state, "runner-state.json"));
           await mkdir(projection);
           const priorStateDirectory = process.env.PAPERCLIP_RUNNER_STATE_DIR;
-          const environmentId = randomUUID(), providerLeaseId = randomUUID(), leaseId = randomUUID();
+          const leaseId = randomUUID();
           await db.insert(environments).values({ id: environmentId, name: "Retained " + environmentId, driver: "sandbox" });
           await db.insert(environmentLeases).values([prior, runId].map(id => ({
             id: id === prior ? randomUUID() : leaseId, companyId, issueId, environmentId, heartbeatRunId: id,
             status: id === prior ? "released" : "active", provider: "boat", providerLeaseId,
             leasePolicy: "reuse_by_environment", metadata: { remoteCwd },
           })));
-          const target: AdapterSandboxExecutionTarget = {
-            kind: "remote", transport: "sandbox", providerKey: "boat", environmentId, leaseId, remoteCwd,
-            sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId },
-            runner: { async execute({ command, args, timeoutMs }) {
-              const startedAt = new Date().toISOString();
-              const result = spawnSync(command, args ?? [], { cwd: remoteCwd, timeout: timeoutMs, encoding: "utf8" });
-              if (result.error) throw result.error;
-              return { pid: result.pid, startedAt, exitCode: result.status, signal: result.signal,
-                timedOut: false, stdout: result.stdout, stderr: result.stderr };
-            } },
-          };
           try {
             process.env.PAPERCLIP_RUNNER_STATE_DIR = projection;
-            await migrateRunnerdStateRootForExecution({ db, execution, runnerExecutionTarget: target,
+            await migrateRunnerdStateRootForExecution({ db, execution, runnerExecutionTarget: target(leaseId, "resumed"),
               allowVerifiedBackup: true, allowLocalRecovery: false });
             const receipt = await readFile(join(scopedRunnerdStateRoot(execution), "plugin-runner-state.json"), "utf8");
             expect(JSON.parse(receipt)).toMatchObject({ runId: prior, lifecycle: "suspended" });
@@ -163,7 +222,7 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
           evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
         const runnerInstanceId = run!.runnerInstanceId!;
         return createNativeSessionBackend(execution, { runnerInstanceId, codexTransportFactory: recovery => {
-          directory = recovery?.persistedSession || !transports.length ? scopedRunnerdStateRoot(execution) : join(root, runId);
+          if (!warm) directory = recovery?.persistedSession || !transports.length ? scopedRunnerdStateRoot(execution) : join(root, runId);
           const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: command, piRpcModel: execution.provider.model ?? undefined,
             runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [],
             stateDirectory: directory, lifecyclePolicy: execution.session.lifecyclePolicy,
@@ -182,12 +241,16 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
       })();
       return { descriptor: async () => (await ready).descriptor(), openSession: async input => (await ready).openSession(input),
         recoverSession: async (snapshot, options) => {
+          resumed.push({ cursor: snapshot.cursor, thread: snapshot.sessionId,
+            supervisor: warm && existsSync(supervisor) ? JSON.parse(await readFile(supervisor, "utf8")).snapshot.identity.runId : null });
+          console.info("RESUMED", JSON.stringify(resumed.at(-1)));
           const result = await (await ready).recoverSession!(snapshot, options);
           console.info("REC", JSON.stringify({ policy: snapshot.providerRecoveryPolicy, recovered: result.recovered, category: result.providerFailure?.category }));
           return result;
         } };
     } });
-    const frames = async () => (await readFile(join(root, "frames"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    let skip = 0;
+    const frames = async () => (await readFile(join(root, "frames"), "utf8")).trim().split("\n").slice(skip).map(line => JSON.parse(line));
     async function wake(body: string, model: string) {
       await db.update(agents).set({ adapterConfig: { ...config, model } }).where(eq(agents.id, agentId));
       await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
@@ -199,6 +262,10 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
       await heartbeat.drainActiveRunExecutions();
       const closes = await Promise.allSettled(transports.splice(0).map(bundle => bundle.transport.close()));
       expect.soft(closes.filter(close => close.status === "rejected")).toHaveLength(0);
+      if (projection) {
+        await mkdir(join(projection, "control-plane"), { recursive: true, mode: 0o700 });
+        await copyFile(join(directory, "control-plane", "control-plane-state.json"), join(projection, "control-plane", "control-plane-state.json"));
+      }
       const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId)).orderBy(asc(heartbeatRuns.createdAt));
       const run = runs.at(-1)!;
       // Local Runner, DB journal: restore its actual projection for the next cold rotation.
@@ -208,17 +275,54 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
         return [c.type, c.status];
       });
       console.info("LEDGER", JSON.stringify({ commands, lifecycle: JSON.parse(await readFile(join(directory, "runner", "runner-state.json"), "utf8")).lifecycle }));
+      if (warm) {
+        const envelope = JSON.parse(await readFile(supervisor, "utf8"));
+        // A test backend stands in for the Runner's launcher, so the server leaves its recovery record to the
+        // import that adopts the supervisor file.
+        if (run.status === "succeeded" && !(unrecorded && server === "two")) expect(await importNativeControllerRecovery(db, { companyId, agentId, issueId, runId: run.id,
+          normalizedSessionId: run.nativeSessionId!, expectedConfigDigest: envelope.configDigest, supervisor: envelope })).toEqual({ kind: "imported" });
+      }
       const [pointer] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
       console.info("OBS", JSON.stringify({ scenario, n: runs.length, id: run.id, status: run.status, code: run.errorCode,
         error: run.error?.slice(0,350), proof: run.runnerProfileJson?.failedBeforeProviderTurn, writer: pointer?.lastRunId,
         session: run.nativeSessionId, frames: await frames().catch(() => []) }));
       return { run, pointer };
     }
-    const first = await wake("Check the blue parcel.", original);
+    let first = await wake("Check the blue parcel.", original);
     expect(first.run.status, first.run.error ?? "first turn").toBe("succeeded");
     const thread = (await frames())[0].thread;
     expect(thread).toBeTruthy();
+    if (scenario === "reason not saved") {
+      // The database refuses exactly one statement: the write of the replacement's reason on this run.
+      // A sequence keeps its value when the statement is rolled back.
+      await db.execute(sql.raw(`create sequence reason_refusals;
+        create function refuse_reason() returns trigger language plpgsql as $$ begin
+          if nextval('reason_refusals') = 1 then raise exception 'reason write refused'; end if; return new; end $$;
+        create trigger refuse_reason before update on heartbeat_runs for each row
+          when (new.agent_id = '${agentId}' and new.result_json ? 'continuityBreak' and not coalesce(old.result_json, '{}'::jsonb) ? 'continuityBreak')
+          execute function refuse_reason();`));
+    }
+    if (moved) {
+      server = "two";
+      first = await wake("Check the green parcel.", original);
+      expect(first.run.status, first.run.error ?? "second turn").toBe("succeeded");
+      skip = 2;
+    }
     const second = await wake(question, changed);
+    if (scenario === "reason not saved") {
+      const observed = await frames();
+      const [counter] = await db.execute<{ n: string }>(sql`select last_value::text as n from reason_refusals where is_called`);
+      await db.execute(sql.raw("drop trigger refuse_reason on heartbeat_runs; drop function refuse_reason(); drop sequence reason_refusals;"));
+      expect(counter?.n).toBe("1");
+      expect.soft(spans).toHaveLength(1);
+      expect.soft(second.run.status, second.run.error ?? "replacement turn").toBe("succeeded");
+      expect.soft(observed.slice(2)).toMatchObject([{ method: "thread/resume", thread, refused: true },
+        { method: "thread/start" }, { method: "turn/start", messages: 1 }]);
+      expect(observed[3]?.thread).not.toBe(thread);
+      expect(observed[4]?.thread).toBe(observed[3]?.thread);
+      expect(second.run.resultJson?.continuityBreak).toBeUndefined();
+      return;
+    }
     if (["missing", "authentication", "quota_exhausted"].includes(scenario)) {
       const observed = await frames();
       expect(observed.slice(2)).toMatchObject([{ method: "thread/resume", thread, refused: true },
@@ -244,7 +348,7 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
     expect.soft(card).toMatchObject({ state: "waiting_for_user", userAction: "choose_model", rejectedModel: changed });
     expect.soft(second.pointer?.lastRunId).toBe(first.run.id);
     expect.soft(second.run.nativeSessionId).toBe(first.run.nativeSessionId);
-    expect(await frames()).toMatchObject([{ method: "thread/start", thread }, { method: "turn/start", thread },
+    expect(await frames()).toMatchObject([{ method: moved ? "thread/resume" : "thread/start", thread }, { method: "turn/start", thread },
       { method: "thread/resume", thread, refused: true }]);
     expect.soft(second.run.runnerProfileJson?.failedBeforeProviderTurn).toMatchObject({ proof: { noProviderTurn: true } });
     if (scenario === "reset") {
@@ -257,13 +361,19 @@ describeEmbeddedPostgres("model selection on a saved Pi conversation", () => {
     }
     refusedRunId = second.run.id;
     if (scenario === "successor pack") await writePack(root, "second", [original, changed], scenario);
+    server = "one";
     const third = await wake("Check the red parcel.", scenario === "successor pack" ? changed : original);
     expect.soft(third.run.status, third.run.error ?? "next turn").toBe("succeeded");
     expect(third.run.nativeSessionId).toBe(first.run.nativeSessionId);
     expect(third.pointer?.lastRunId).toBe(third.run.id);
     expect((await frames()).slice(3)).toMatchObject([{ method: "thread/resume", thread, refused: false,
       pack: scenario === "successor pack" ? "second" : "first" }, { method: "turn/start", thread, messages: 1 }]);
+    // Each turn resumes the conversation as the last answered turn left it, and nothing older.
+    const line = (run: typeof first.run) => ({ thread, supervisor: run.id,
+      cursor: unrecorded && run === first.run ? "0" : (run.runnerProfileJson?.sessionCheckpoint as { cursor?: string }).cursor });
+    if (warm) expect.soft(resumed.at(-1)).toEqual(line(first.run));
     const fourth = await wake("Anything else?", original);
+    if (warm) expect.soft(resumed.at(-1)).toEqual(line(third.run));
     expect(fourth.run.status).toBe("succeeded");
     expect((await frames()).slice(5)).toMatchObject([{ method: "thread/resume", thread }, { method: "turn/start", thread, messages: 0 }]);
   }, 120_000);

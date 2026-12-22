@@ -35,5 +35,5 @@ export async function piModelRefusalOwners(db: Db, binding: {
   if (!prior || prior.runId !== writer.id || prior.runnerInstanceId !== attachment.runnerInstanceId ||
       prior.environmentLeaseId !== attachment.environmentLeaseId ||
       prior.normalizedSessionId !== attachment.normalizedSessionId) return null;
-  return { writer: { ...prior }, checkpoint: journal };
+  return { writer: { ...prior }, saved: writer.runnerProfileJson, checkpoint: journal };
 }

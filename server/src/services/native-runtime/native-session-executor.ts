@@ -11178,8 +11178,18 @@ async function restoreNativeControllerProjections(
   // though this failed follow-up never published a supervisor snapshot.
   if (recovered.kind === "suspended_model_follower") {
     const prior = readRunnerdDurableIdentity(root) ?? readRunnerdDurableIdentity(root, true);
-    if (prior && prior.runId !== recovered.checkpoint.runId) throw new Error("native_runner_checkpoint_projection_held:source_changed");
+    // This server's files can still name an earlier turn when later ones ran on another server. They give way to the
+    // newest journal, as after any other finished run. This run's own files, or another session's, never do.
+    if (prior && prior.runId !== recovered.checkpoint.runId
+        && (prior.runId === execution.binding.runId || !durableIdentityMatchesSession(prior, execution))) {
+      throw new Error("native_runner_checkpoint_projection_held:source_changed");
+    }
     recovered.checkpoint.restoreSessionDirectory(root);
+    // The refused attachment saved no session, so a supervisor file here can be older than the last writer's session.
+    // Put the writer's in its place. Without a record of its settings no digest matches it, and the session that
+    // admission selected, the writer's too, is resumed.
+    if (execution.session.lifecyclePolicy.mode === "warm") persistWarmNativeCheckpoint(execution,
+      recovered.metadata?.configDigest ?? "unrecorded", recovered.snapshot, recovered.metadata?.processConfigDigest ?? undefined);
     return true;
   }
   if (recovered.kind === "no_prior_execution") return false;
@@ -18506,13 +18516,6 @@ async function executePaperclipNativeSessionAttempt(
               );
             },
             onContinuityBreak: async (continuity) => {
-              // Fork: the admission receipt describes the attempted resume, not the
-              // replacement actually opened. Keep a bounded reason on the run itself.
-              await input.db.update(heartbeatRuns).set({
-                resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
-                  || '{"continuityBreak":{"reason":"provider_session_replaced_after_resume_failure"}}'::jsonb`,
-              }).where(and(eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-                eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.status, "running")));
               const atMs = Date.now();
               await trace.record({
                 name: "provider.session.continuity_break",
@@ -18536,6 +18539,18 @@ async function executePaperclipNativeSessionAttempt(
                 "stderr",
                 `[paperclip-runner] provider session continuity break: exact resume failed (${continuity.reason})${nativeProviderRefusalEvidence(continuity)?.text ?? ""}; old driver session=${continuity.previousDriverSessionId}, old provider session=${continuity.previousProviderSessionId ?? "unavailable"}, replacement driver session=${continuity.replacementDriverSessionId}, replacement provider session=${continuity.replacementProviderSessionId ?? "unavailable"}\n`,
               );
+              // Fork: the admission receipt describes the attempted resume, not the
+              // replacement actually opened. Keep a bounded reason on the run itself, after
+              // the trace and the log. The replacement is already open: a failed write here
+              // must neither hide them nor end the turn.
+              await input.db.update(heartbeatRuns).set({
+                resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+                  || '{"continuityBreak":{"reason":"provider_session_replaced_after_resume_failure"}}'::jsonb`,
+              }).where(and(eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+                eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.status, "running"))).catch(async (error: unknown) => {
+                  await input.onLog?.("stderr", `[paperclip-runner] the continuity reason was not saved on the run: ${
+                    redactOutputText(error instanceof Error ? error.message : String(error)).slice(-1_000)}\n`);
+                });
             },
             onSession: async (session) => {
               if (session && requireSameSession) crashResumeOpened = true;
