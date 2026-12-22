@@ -135,6 +135,11 @@ describeEmbeddedPostgres("a running run's own call and the row of its lease", ()
         WITH comment_masks AS MATERIALIZED (SELECT n FROM own_call_gate), hits AS (SELECT count(*) AS n FROM comment_masks)
         SELECT n FROM hits`),
       "words like those of a write": text("select n as updated_at, 'x' as deleted from own_call_gate -- inserted"),
+      "prose in a line comment": text(`select n from own_call_gate
+        -- It's only a marker; an update of the text keeps it.
+        where n > 0 -- the person's; "always`),
+      "a comment mark inside a string and a name": text(`select n as "a -- name", 'it''s -- not one' from own_call_gate -- prose; more`),
+      "a check of a text": text("select pg_catalog.pg_input_is_valid(n::text, 'uuid') from own_call_gate"),
     };
     const found: Record<string, unknown> = {};
     for (const [name, work] of Object.entries(reads)) found[name] = await run.whileOpen(() => work(run), () => run.rowIs("update"));
@@ -153,6 +158,15 @@ describeEmbeddedPostgres("a running run's own call and the row of its lease", ()
       "a setting": text("select set_config('lock_timeout', '30s', true) from own_call_gate"),
       "explain analyze": text("explain analyze insert into own_call_notes select n from own_call_gate"),
       "several commands": ({ db }) => db.$client.unsafe("select n from own_call_gate; select 1"),
+      // A comment ends with its line, and a mark inside a string or a name is none: neither hides what follows.
+      "a second command after a comment": ({ db }) => db.$client.unsafe("select n from own_call_gate -- one\n; select 1"),
+      "a lock after a comment": text("select n from own_call_gate -- one\nfor update"),
+      "an advisory lock after a comment": text("select n, -- one\rpg_advisory_xact_lock(n) from own_call_gate"),
+      "a lock after a mark in a string": text("select n, 'it''s -- not one' from own_call_gate for update"),
+      "an advisory lock after a mark in a name": text(`select n as "--", pg_advisory_xact_lock(n) from own_call_gate`),
+      "an advisory lock after a mark in a dollar quote": text("select $t$'--$t$, pg_advisory_xact_lock(n) from own_call_gate"),
+      "an advisory lock after an escaped quote": text("select E'\\'--', pg_advisory_xact_lock(n) from own_call_gate"),
+      "an advisory lock after a mark in a block comment": text("select /* -- */ pg_advisory_xact_lock(n) from own_call_gate"),
       "a cursor": ({ db }) => db.$client.unsafe("declare c cursor with hold for select n from own_call_gate"),
       "a comment first": text("/* select */ select n from own_call_gate"),
       "the driver's own tag": ({ db }) => db.$client`select n from own_call_gate`,
