@@ -44,6 +44,7 @@ import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/hea
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import {
   attachPaperclipSessionMetadataToSessionParams,
+  readSecretIndependentFingerprintFromSessionParams,
   sessionConfigMetadataOwingNotice,
 } from "../services/heartbeat/workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -276,9 +277,13 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     const retryId = await db.transaction(tx => materialize({ tx: tx as unknown as Db, companyId, agentId, issueId, runId }));
     if (!retryId) throw new Error("Expected a blocker continuation");
     const retry = await prepareRun(f, { retryId, envChanged: rotate === "envBindings" });
+    const [savedTaskSession] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId));
+    const hasSecretIndependentFingerprint = readSecretIndependentFingerprintFromSessionParams(savedTaskSession?.sessionParamsJson) !== null;
+    // A rotated secret keeps a Pi session only when the row carries the second fingerprint; older rows keep base behavior.
+    const resets = Boolean(rotate) && !(rotate === true && hasSecretIndependentFingerprint);
     expect(retry.run.contextSnapshot).not.toHaveProperty("forceFreshSession");
-    expect(retry.session.resetTaskSession).toBe(Boolean(rotate));
-    expect(retry.session.taskResumeSessionId).toBe(rotate ? null : sessionId);
+    expect(retry.session.resetTaskSession).toBe(resets);
+    expect(retry.session.taskResumeSessionId).toBe(resets ? null : sessionId);
     const [taskSession] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId));
     const { configFreshnessResultMetadata } = await resolveHeartbeatAdapterSession({
       agent: agent!, task: { context: retry.run.contextSnapshot!, taskKey: issueId, issueId, continuationSummary: null, executionContinuation: null },
@@ -299,7 +304,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(next.nativeExecution.runtimeContext.mcp.digest !== saved.runtimeContext.mcp.digest).toBe(tools);
     expect(next.nativeExecution.runtimeContext.prompt.revision !== saved.runtimeContext.prompt.revision).toBe(release);
     const persisted = await read(retryId);
-    const fresh = rotate && release && tools;
+    const fresh = resets && release && tools;
     expect.soft(next.nativeExecution.session.normalizedSessionId === sessionId).toBe(!fresh);
     expect.soft(persisted.nativeSessionId === sessionId).toBe(!fresh);
     if (fresh) expect(persisted.runnerProfileJson?.sessionCheckpoint == null).toBe(true);

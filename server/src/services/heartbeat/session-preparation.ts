@@ -18,7 +18,8 @@ import {
   truncateDisplayId, type createHeartbeatRunState, type getAdapterSessionCodec,
 } from "./run-state.js";
 import {
-  buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams, readSessionNoticeOwed, type SessionNoticeOwedCategory,
+  buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams, readSecretIndependentBindingTokensFromSessionParams,
+  readSessionNoticeOwed, type SessionNoticeOwedCategory,
   readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
   sessionCatalogDigest, SESSION_OMITTED_CATALOG_KEY, stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
@@ -423,6 +424,15 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
     && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
     && canSwitchPiSessionModel(runtimeConfig, issueAssigneeOverrides);
+  // Fork: EL-76: replay the saved binding identities so a newly added binding does not reset, while a removed or rebound one does.
+  const storedSecretIndependentBindings = piSession && storedFingerprintDiffers
+    ? readSecretIndependentBindingTokensFromSessionParams(taskSession?.sessionParamsJson) : null;
+  const secretIndependentCandidateFingerprints = storedSecretIndependentBindings
+    ? [(await buildEffectiveRunSessionConfigMetadata({
+        ...sessionConfigMetadataInput,
+        secretIndependentAllowedBindings: storedSecretIndependentBindings,
+      })).secretIndependentFingerprint ?? null]
+    : [];
   const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
     hasTaskSession: taskSession != null,
     // The complete fingerprint still gates continuation. Keep the exact model for the writer.
@@ -442,6 +452,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // Every compatible candidate (a skill replay, an earlier hashing, an imported managed bundle, any combination) is also
     // compared with the saved session's categories: one that differs in the allowed category alone keeps it.
     candidateConfigMetadata: compatibleConfigMetadata,
+    // Fork: EL-76: on a primary miss only, a Pi session whose saved secret-independent fingerprint still matches is kept.
+    secretIndependentFingerprint: sessionConfigMetadata.secretIndependentFingerprint ?? null,
+    secretIndependentCandidateFingerprints,
+    allowSecretIndependentMatch: piSession,
   });
   // What each authorization needs is decided by the candidate that kept the session: the skill versions are nominated when it
   // replays the saved versions, the notice is told when it composes the previous connection instructions. Both can hold at once
