@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentTaskSessions, companies, companySecretBindings, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, agentTaskSessions, companies, companySecretBindings, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { agentInstructionsService } from "../services/agent-instructions.js";
 import { companySkillService } from "../services/company-skills.js";
 import { environmentService } from "../services/environments.js";
@@ -72,7 +72,7 @@ describePostgres("a saved session and changes to a secret-bound environment mani
     const [binding] = await db.insert(companySecretBindings).values({ companyId, secretId: serviceToken.id, targetType: "agent", targetId: agentId,
       configPath: "env.SERVICE_TOKEN" }).returning();
     // A real native session id: the kept session is resumed only when the id names a native session.
-    return { companyId, agentId, issueId, secretId: serviceToken.id, bindingId: binding!.id, sessionId: randomUUID() };
+    return { companyId, agentId, issueId, secretId: serviceToken.id, bindingId: binding!.id, sessionId: randomUUID(), projectId: null as string | null };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
 
@@ -100,6 +100,24 @@ describePostgres("a saved session and changes to a secret-bound environment mani
     return replacement;
   }
 
+  /** Save the agent's environment as an agent save does: the configuration and its environment bindings together. */
+  async function saveAgentEnv(f: Fixture, env: Record<string, unknown>) {
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ adapterConfig: { ...(agent!.adapterConfig as Record<string, unknown>), env } }).where(eq(agents.id, f.agentId));
+    await secretService(db).syncEnvBindingsForTarget(f.companyId, { targetType: "agent", targetId: f.agentId }, env);
+  }
+
+  /** The task's project binds the same environment key as the agent, to a secret of its own. */
+  async function bindProjectKey(f: Fixture, envKey = "SERVICE_TOKEN") {
+    const secret = await secretService(db).create(f.companyId, { name: `PROJECT_${envKey}`, provider: "local_encrypted", value: randomUUID() });
+    const env = { [envKey]: { type: "secret_ref" as const, secretId: secret.id, version: "latest" as const } };
+    const [project] = await db.insert(projects).values({ companyId: f.companyId, name: "Shared key project", env }).returning();
+    await db.update(issues).set({ projectId: project!.id }).where(eq(issues.id, f.issueId));
+    await secretService(db).syncEnvBindingsForTarget(f.companyId, { targetType: "project", targetId: project!.id }, env);
+    f.projectId = project!.id;
+    return secret;
+  }
+
   /** One heartbeat's real configuration and session selection; the provider is never started. */
   async function prepareRun(f: Fixture) {
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
@@ -107,12 +125,13 @@ describePostgres("a saved session and changes to a secret-bound environment mani
       scopeKind: "issue", status: "running", contextSnapshot: { issueId: f.issueId, taskKey: f.issueId } }).returning();
     const runState = createHeartbeatRunState(db);
     const environment = await environmentService(db).ensureLocalEnvironment();
+    const [taskProject = null] = f.projectId ? await db.select().from(projects).where(eq(projects.id, f.projectId)) : [];
     const resolvedInstanceSettings = await instanceSettingsService(db).get();
     const configured = await prepareHeartbeatExecutionConfiguration(db, {
       run: run!, agent: agent!,
       task: { issueId: f.issueId, context: { issueId: f.issueId }, responsibleUserId: null, adoptingLiveRunner: false,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null,
-        taskProjectContext: null, routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
+        taskProjectContext: taskProject, routineEnvContext: { routineId: null, env: null, responsibleUserId: null } },
       config: { sourceWorkspaceConfig: agent!.adapterConfig, aiBinding: undefined },
       policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} }, useIsolatedTaskDirectory: false,
         explicitTaskDirectory: false, requestedExecutionWorkspaceMode: "shared_workspace" },
@@ -130,7 +149,7 @@ describePostgres("a saved session and changes to a secret-bound environment mani
     const session = await prepareHeartbeatSession(db, {
       run: run!, agent: agent!,
       task: { context: { issueId: f.issueId }, issueRef: { id: f.issueId }, issueContext: { updatedAt: new Date("2026-12-13T00:00:00Z") },
-        taskProjectContext: null, workspaceProjectContext: null, wakeCommentId: null,
+        taskProjectContext: taskProject, workspaceProjectContext: null, wakeCommentId: null,
         acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
       session: { taskSession: taskSession ?? null, taskSessionDecodedParams: taskSession?.sessionParamsJson ?? null,
         explicitResumeSessionParams: null, explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec("paperclip_runner") },
@@ -214,6 +233,48 @@ describePostgres("a saved session and changes to a secret-bound environment mani
     report("pi-rebind-binding", rebound);
     expect.soft(rebound.session.resetTaskSession, `reset=${rebound.session.resetTaskSession}; reason=${rebound.session.sessionResetReason}`).toBe(true);
     expect.soft(rebound.session.taskResumeSessionId, `reset=${rebound.session.resetTaskSession}; reason=${rebound.session.sessionResetReason}`).toBeNull();
+  }, 90_000);
+
+  it("a Pi session resets when the agent's grant for a key the project also binds is REMOVED", async () => {
+    const f = await seed("pi");
+    await bindProjectKey(f);
+    await unchangedBaseline(f);
+    await saveAgentEnv(f, {});
+    const removed = await prepareRun(f);
+    report("pi-overlap-remove-agent-grant", removed);
+    // The project's own grant is all that is left; the saved conversation still held the agent's secret.
+    expect(removed.configured.secretManifest.map(entry => entry.dispatchRevision?.binding?.targetType)).toEqual(["project"]);
+    expect.soft(removed.session.resetTaskSession, `reset=${removed.session.resetTaskSession}; reason=${removed.session.sessionResetReason}`).toBe(true);
+    expect.soft(removed.session.taskResumeSessionId, `reset=${removed.session.resetTaskSession}; reason=${removed.session.sessionResetReason}`).toBeNull();
+  }, 90_000);
+
+  it("a Pi session resets when a binding moves from latest to an EARLIER explicit version", async () => {
+    const f = await seed("pi");
+    await secretService(db).rotate(f.secretId, { value: randomUUID(), preserveAiSessionEpoch: true });
+    await unchangedBaseline(f);
+    await saveAgentEnv(f, { SERVICE_TOKEN: { type: "secret_ref", secretId: f.secretId, version: 1 } });
+    const pinned = await prepareRun(f);
+    report("pi-latest-to-earlier-pin", pinned);
+    expect(pinned.configured.secretManifest.map(entry => [entry.version, entry.dispatchRevision?.versionSelector])).toEqual([[1, 1]]);
+    expect.soft(pinned.session.resetTaskSession, `reset=${pinned.session.resetTaskSession}; reason=${pinned.session.sessionResetReason}`).toBe(true);
+    expect.soft(pinned.session.taskResumeSessionId, `reset=${pinned.session.resetTaskSession}; reason=${pinned.session.sessionResetReason}`).toBeNull();
+  }, 90_000);
+
+  it("a Pi session resets when an API-only access grant is added beside an existing binding", async () => {
+    const f = await seed("pi");
+    await unchangedBaseline(f);
+    const reporting = await secretService(db).create(f.companyId, { name: "REPORTING", provider: "local_encrypted", value: randomUUID() });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    await db.update(agents).set({ adapterConfig: { ...(agent!.adapterConfig as Record<string, unknown>),
+      "access.REPORTING": { type: "secret_ref", secretId: reporting.id, version: "latest" } } }).where(eq(agents.id, f.agentId));
+    await secretService(db).createBinding({ companyId: f.companyId, secretId: reporting.id, targetType: "agent", targetId: f.agentId,
+      configPath: "access.REPORTING" });
+    const granted = await prepareRun(f);
+    report("pi-add-api-only-grant", granted);
+    // The grant is no environment variable: nothing about it reaches the environment manifest.
+    expect(granted.configured.secretManifest.map(entry => entry.configPath)).toEqual(["env.SERVICE_TOKEN"]);
+    expect.soft(granted.session.resetTaskSession, `reset=${granted.session.resetTaskSession}; reason=${granted.session.sessionResetReason}`).toBe(true);
+    expect.soft(granted.session.taskResumeSessionId, `reset=${granted.session.resetTaskSession}; reason=${granted.session.sessionResetReason}`).toBeNull();
   }, 90_000);
 
   it("a non-Pi session still resets when a bound secret's value rotates", async () => {

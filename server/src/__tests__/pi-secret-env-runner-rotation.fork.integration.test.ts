@@ -1,7 +1,9 @@
 // Fork integration test: a real embedded Postgres, real heartbeat, real runnerd and a
 // fixture Pi provider. It proves the conversation survives a secret rotation on a Pi
 // agent, the launched provider receives the CURRENT secret value (compared by hash,
-// never printed), and neither secret value reaches session metadata or logs.
+// never printed), and neither secret value reaches session metadata or logs. It also
+// proves the opposite: taking the agent's grant away for a key its project binds too
+// starts a new provider thread.
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -18,6 +20,7 @@ import {
   heartbeatRunEvents,
   heartbeatRuns,
   issues,
+  projects,
 } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "./helpers/native-restart.js";
 import {
@@ -35,7 +38,8 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("hex
 describeEmbeddedPostgres("a Pi conversation across a secret rotation through the real Runner (fork)", () => {
   const fixture = nativeRestartFixture();
 
-  realProcessIt("keeps the thread, delivers the current secret, and leaks no secret value", async () => {
+  /** One Pi agent bound to SERVICE_TOKEN, its task, and a wake that drives the real Runner; its project may bind the same key. */
+  async function startAgent(options: { projectSecret?: string } = {}) {
     const { companyId, runtimeRoot, paperclipHome, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -89,7 +93,7 @@ child.on('exit', code => process.exit(code ?? 0));
 
     const firstSecret = randomUUID(), secondSecret = randomUUID();
     const secrets = secretService(db);
-    const secret = await secrets.create(companyId, { name: "SERVICE_TOKEN", provider: "local_encrypted", value: firstSecret });
+    const secret = await secrets.create(companyId, { name: `SERVICE_TOKEN_${agentId}`, provider: "local_encrypted", value: firstSecret });
     await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, emailVerified: true,
       createdAt: new Date(), updatedAt: new Date() });
     await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
@@ -99,8 +103,16 @@ child.on('exit', code => process.exit(code ?? 0));
         env: { SERVICE_TOKEN: { type: "secret_ref", secretId: secret.id } } }, runtimeConfig: {}, permissions: {} });
     await db.insert(companySecretBindings).values({ companyId, secretId: secret.id, targetType: "agent", targetId: agentId,
       configPath: "env.SERVICE_TOKEN" });
+    let projectId: string | null = null;
+    if (options.projectSecret) {
+      const projectSecret = await secrets.create(companyId, { name: `PROJECT_SERVICE_TOKEN_${agentId}`, provider: "local_encrypted", value: options.projectSecret });
+      const env = { SERVICE_TOKEN: { type: "secret_ref" as const, secretId: projectSecret.id, version: "latest" as const } };
+      const [project] = await db.insert(projects).values({ companyId, name: "Shared key project", env }).returning();
+      projectId = project!.id;
+      await secrets.syncEnvBindingsForTarget(companyId, { targetType: "project", targetId: projectId }, env);
+    }
     await db.insert(issues).values({ id: issueId, companyId, title: "Secret rotation continuity", status: "in_progress", priority: "medium",
-      assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+      projectId, assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
 
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     async function driver(execution: NativeExecutionInput, environment: () => Readonly<Record<string, string>>) {
@@ -146,7 +158,17 @@ child.on('exit', code => process.exit(code ?? 0));
         contextSnapshot: { issueId, taskId: issueId } });
       return drain();
     }
+    async function providerRecord() {
+      const lines = async (file: string) => (await readFile(file, "utf8")).trim().split("\n").filter(Boolean);
+      return { calls: await lines(calls), starts: (await lines(envLog)).map(line => JSON.parse(line) as {
+        event: string; present: boolean; valueHash: string;
+      }) };
+    }
+    return { db, companyId, agentId, issueId, paperclipHome, root, calls, envLog, secret, secrets, firstSecret, secondSecret, wake, providerRecord };
+  }
 
+  realProcessIt("keeps the thread, delivers the current secret, and leaks no secret value", async () => {
+    const { db, companyId, agentId, issueId, paperclipHome, root, calls, envLog, secret, firstSecret, secondSecret, wake } = await startAgent();
     const [first] = await wake();
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     const firstCheckpoint = first!.runnerProfileJson!.sessionCheckpoint as { sessionId: string; providerSessionId: string };
@@ -204,5 +226,33 @@ child.on('exit', code => process.exit(code ?? 0));
     const fileLogs = `${await scanDirectory(root)}\n${await scanDirectory(paperclipHome)}`;
     expect(fileLogs).not.toContain(firstSecret);
     expect(fileLogs).not.toContain(secondSecret);
+  }, 180_000);
+
+  realProcessIt("starts a new thread when the agent's grant for a key its project also binds is removed", async () => {
+    const projectSecret = randomUUID();
+    const { db, companyId, agentId, issueId, secrets, wake, providerRecord } = await startAgent({ projectSecret });
+    const [first] = await wake();
+    expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
+    const before = await providerRecord();
+    expect(before.calls).toEqual(["thread/start:-"]);
+
+    // The agent save that takes the grant away: the configuration and its binding go together.
+    const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+    await db.update(agents).set({ adapterConfig: { ...(agent!.adapterConfig as Record<string, unknown>), env: {} } }).where(eq(agents.id, agentId));
+    await secrets.syncEnvBindingsForTarget(companyId, { targetType: "agent", targetId: agentId }, {});
+    await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+
+    const second = (await wake())[1];
+    expect(second?.status, second?.error ?? "second turn").toBe("succeeded");
+    const after = await providerRecord();
+    console.log("[secret-env-runner-overlap-removal]", JSON.stringify({
+      firstRunId: first!.id, secondRunId: second!.id,
+      firstNativeSessionId: first!.nativeSessionId, secondNativeSessionId: second!.nativeSessionId,
+      calls: after.calls, providerStarts: after.starts.map(({ present, valueHash }) => ({ present, valueHash })),
+    }));
+    // The project's secret is the delivered value on both turns; only the grants behind it changed.
+    expect(after.starts.map(entry => entry.valueHash)).toEqual([sha256(projectSecret), sha256(projectSecret)]);
+    expect.soft(after.calls).toEqual(["thread/start:-", "thread/start:-"]);
+    expect.soft(second!.nativeSessionId).not.toBe(first!.nativeSessionId);
   }, 180_000);
 });
