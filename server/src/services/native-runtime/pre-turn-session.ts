@@ -2,12 +2,14 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { inspectStagedRunAttachmentHeader, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
-import { agentTaskSessions, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
+import { agentTaskSessions, chatConversations, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { failedAtRunnerStageUpload } from "./kept-restart-source.fork.js";
 import { readFailedBeforeProviderTurnRecord } from "./failed-before-provider-turn.js";
-import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
+import { loadNativeRunnerCheckpointHeader, nativeRunnerNeverAuthenticated } from "./native-runner-checkpoint.js";
+import { readNativeRunnerRetirement } from "./native-runner-retirement.js";
+import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -30,6 +32,8 @@ export async function preTurnFailure(db: Reader, input: Source) {
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
     proof: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'failedBeforeProviderTurn'`,
     phase: nativeRunFinalizations.phase, detail: nativeRunFinalizations.failureDetail,
+    retirement: nativeRunFinalizations.runnerRetirement, decisionId: nativeRunFinalizations.decisionId,
+    inherited: sql<string | null>`${heartbeatRuns.runnerProfileJson}->>'inheritedProcessIdentityRunId'`,
     lease: nativeRunFinalizations.leaseOwner, resultId: nativeRunFinalizations.resultId,
     journal: sql<boolean>`exists (select 1 from ${nativeRunnerCheckpoints}
       where company_id = ${input.companyId} and run_id = ${input.runId})`,
@@ -80,6 +84,25 @@ export async function preTurnFailure(db: Reader, input: Source) {
   if (readFailedBeforeProviderTurnRecord({ failedBeforeProviderTurn: row.proof })) return row;
   if (!row.journal) return row.detail?.beforeFirstTurn === true && row.detail.providerEventsExist === false ? row : null;
   const binding = { companyId: row.companyId, issueId: row.issueId, runId: row.id };
+  // Fork: a retired follower can own a journal even though its Runner never
+  // received the attach. Neither missing turn events nor a closed lease alone
+  // proves this. Do not use the refused controller directory as a checkpoint.
+  if (row.phase === "terminal_failure" && !row.decisionId && row.detail?.providerEventsExist === false &&
+      row.errorCode === "native_continuation_requires_reconciliation" && row.inherited && row.inherited !== row.id &&
+      checkpoint.cursor == null && record(checkpoint.identity).runId === row.id) {
+    const retired = readNativeRunnerRetirement(row.retirement, row.runnerInstanceId);
+    const exit = retired?.stopEvidence;
+    if (!retired?.incarnation || exit?.kind !== "process_exit" || exit.nonce !== retired.incarnation.nonce ||
+        exit.pid !== retired.incarnation.pid || !["not_running", "stopped"].includes(exit.observed)) return null;
+    const leases = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, row.companyId),
+      eq(environmentLeases.heartbeatRunId, row.id)));
+    if (!leases.length || !leases.every(lease => lease.issueId === row.issueId && hasRemoteTerminationReceipt(lease))) return null;
+    const saved = await savedTaskSession(db, { ...row, issueId: row.issueId });
+    if (saved?.lastRunId !== row.inherited || saved.sessionId !== row.sessionId || !saved.providerSessionId ||
+        saved.providerSessionId !== checkpoint.providerSessionId || saved.threadId !== checkpoint.sessionId) return null;
+    return await nativeRunnerNeverAuthenticated(db, binding, { runId: row.id, normalizedSessionId: row.sessionId,
+      runnerInstanceId: row.runnerInstanceId }, "attach") ? row : null;
+  }
   // Until attachment the source owns the journal. Its old commands aren't this run's.
   // Check the bounded handover header rather than loading a conversation under the task lock.
   if (row.errorCode === "runner_ingress_startup_failed" && row.detail?.providerEventsExist === false
