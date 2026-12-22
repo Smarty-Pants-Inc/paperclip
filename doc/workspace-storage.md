@@ -537,7 +537,7 @@ again is safe: later saves are in the first format, and the compressed ones stay
 readable.
 
 Before writing anything, a restore expands each compressed file up to its
-listed size and checks its hash. It expands the files again as it writes them.
+listed size and checks its size and its hash. It expands the files again as it writes them.
 A compressed file that fails these checks gives
 `remote_workspace_archive_file_size_exceeded` or
 `remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
@@ -586,8 +586,16 @@ The restore runs without a row lock so a new save can publish while it runs.
 The locked checks must then find the same replacement and the same bytes. If
 a different save has taken its place, cleanup checks that save instead. At
 claim and again before deletion, cleanup allows two restores per candidate.
-If a third is needed, it keeps the object, records `snapshot_cleanup_failed`,
-sets a retry deadline 15 minutes from the start of the page and moves on.
+If a third is needed, it keeps the object, records `snapshot_cleanup_failed` and
+moves on. As after any other cleanup error, the rest depends on the save:
+
+- **It was due, or cleanup had already claimed it:** cleanup tries again 15
+  minutes from the start of the page.
+- **It was not due:** its status and its deadline stay as they were. That is a
+  committed save without a deadline, or a superseded one whose deadline lies
+  ahead. The error sets no timer. A later scan checks the save again. If a
+  replacement then passes, a committed save gets a fresh seven-day grace, and a
+  superseded one keeps its deadline.
 
 If no replacement passes verification, the older save returns to committed
 without a deadline. A worker caches restore results, including refusals, for
