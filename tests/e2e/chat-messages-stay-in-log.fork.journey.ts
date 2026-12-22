@@ -26,6 +26,20 @@ async function watchPlaces(page: Page, texts: string[]) {
   return () => page.evaluate(() => (window as any).__places as Record<string, string[]>);
 }
 
+/** Every line that matched, in any frame since the page was opened. */
+async function watchFor(page: Page, words: RegExp) {
+  await page.addInitScript(source => {
+    const seen = new Set<string>();
+    (window as any).__said = seen;
+    const look = () => {
+      for (const line of document.body?.innerText.split("\n") ?? []) if (new RegExp(source, "i").test(line)) seen.add(line);
+      requestAnimationFrame(look);
+    };
+    requestAnimationFrame(look);
+  }, words.source);
+  return () => page.evaluate(() => [...(window as any).__said as Set<string>]);
+}
+
 // The agent's reply is running and cannot take another message, so each message waits for the next run. The person sees
 // ordinary messages in the chat, in the order sent, from the moment they are sent, and no second place for them.
 test("messages sent while a reply is running stand in the chat at once, in order, and never move", async ({ page, request }) => {
@@ -144,6 +158,54 @@ for (const width of [393, 1280]) {
     }
   });
 }
+
+// Between two replies the queue waits for the last run to be settled. The messages are simply next: nothing failed.
+test("no line speaks of a recovery while three messages wait for their turn", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const said = await watchFor(page, /execution recovery|message is saved/);
+    await page.goto(f.route);
+    await send(page, { action: "delayed" });
+    await expect(log(page).getByText("Turn started before feature disable.")).toBeVisible({ timeout: 60_000 });
+    for (const text of ["First, the invoice.", "Second, the total.", "Third, the date."]) await send(page, text);
+    await expect(log(page).getByText(/Reply generation \d+: Third, the date\./)).toBeVisible({ timeout: 90_000 });
+    expect(await said()).toEqual([]);
+  } finally {
+    await f.restore();
+  }
+});
+
+// The queue holds the answer to a card as the text the agent gets, with its data. The person sees their answer, once.
+test("a card answered during a reply stands as the answer, not as the text for the agent", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const said = await watchFor(page, /"(interactionId|optionIds|questionId|schema)"/);
+    await page.goto(f.route);
+    await send(page, { action: "delayed" });
+    await expect(log(page).getByText("Turn started before feature disable.")).toBeVisible({ timeout: 60_000 });
+    const chat = await json(await request.get(f.chatPath));
+    await json(await request.post(`/api/issues/${chat.id}/interactions`, { data: {
+      kind: "ask_user_questions", title: "Lunch", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [{
+        id: "lunch", prompt: "Which lunch?", required: true, answerMode: "single_select", options: [{ id: "a", label: "Soup" }, { id: "b", label: "Salad" }],
+      }] } },
+    } }));
+    const card = page.getByTestId("task-chat-composer-takeover");
+    await card.getByText("Soup").click({ timeout: 20_000 });
+    await card.getByRole("button", { name: /submit|send|answer/i }).last().click();
+    const queue = async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).entries;
+    await expect.poll(async () => (await queue())[0]?.source?.kind, { timeout: 15_000 }).toBe("interaction");
+    await expect(log(page).getByText("Answered questions")).toHaveCount(1);
+    await page.reload();
+    await expect(log(page).getByText("Answered questions")).toHaveCount(1, { timeout: 30_000 });
+    await expect(log(page).getByText(/Reply generation \d+: Clarification received\./)).toBeVisible({ timeout: 90_000 });
+    await expect.poll(async () => (await queue()).length).toBe(0);
+    await expect(log(page).getByText("Answered questions")).toHaveCount(1);
+    expect(await said()).toEqual([]);
+  } finally {
+    await f.restore();
+  }
+});
 
 // The order can have been changed in another window. The chat shows the order the server delivers in, so that "next" is
 // always the first of the waiting messages.

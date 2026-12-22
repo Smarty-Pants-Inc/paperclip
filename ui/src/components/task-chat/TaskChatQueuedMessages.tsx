@@ -1000,7 +1000,8 @@ function TaskChatQueuedMessageQueue({
   useLayoutEffect(() => () => onRowActions?.(null), [onRowActions]);
 
   // Explain a server hold once for the whole strip, including receipt-backed waits.
-  const held = isRequestHeld(queue);
+  // Fork: messages that all stand in the log and only wait for the reply before them are not held (waitingForRun).
+  const held = isRequestHeld(queue) && !(waitingForRun && !entries.length);
   const heldSource = useMemo(() => [...new Set(statusSentences(queue.executionWait?.message ?? ""))].join(" "), [queue.executionWait?.message]);
   const unshownHeldText = useMemo(() => unshownStatusText(retryInstructionText(heldSource, false), `${text.top} ${text.footer}`), [heldSource, text.top, text.footer]);
   // A failed-delivery row already owns the hold; don't echo it in the strip.

@@ -2798,6 +2798,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (restoredStoppedCommentIds.has(`${issueId}:${comment.id}`)) returnedIds.add(comment.id);
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
+    const cardAnswerIds = new Set(queueEntries.filter(entry => entry.source).map(entry => entry.comment.id));
     // Fork: also those behind a head that goes out alone or is held; the queue has no entry for them.
     const waitingIds = new Set([...queuedIds, ...(authoritativeQueuedCommentQueue?.waitingCommentIds ?? [])]);
     const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
@@ -2852,8 +2853,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (inThread) sentCommentIds.add(comment.id);
       const heldForResume = showPausedQueueInThread && comment.authorType === "user" && !comment.deletedAt && queuedIds.has(comment.id);
       // Fork: in a chat, a person's message stands in the log from the moment it is sent, whatever its delivery waits for.
-      // The queue still delivers it; it has no second place on the page.
-      const waitsInLog = conversationMode && !classicTaskInterfaceEnabled && !inThread && comment.authorType === "user" && !comment.deletedAt &&
+      // The queue still delivers it; it has no second place on the page. The answer to a card stands there as its own bubble:
+      // the queue's copy of it is the text for the agent.
+      const waitsInLog = conversationMode && !classicTaskInterfaceEnabled && !inThread && comment.authorType === "user" && !comment.deletedAt && !cardAnswerIds.has(comment.id) &&
         waitingIds.has(comment.id) && !comment.consumedByRunId && !returnedIds.has(comment.id);
       if (waitsInLog) waitingInLogCommentIds.add(comment.id);
       if (inThread || pendingPlacement || heldForResume || waitsInLog) hiddenQueuedCommentIds.add(comment.id);
