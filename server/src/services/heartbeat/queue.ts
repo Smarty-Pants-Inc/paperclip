@@ -22,7 +22,7 @@ import {
   type ReattachHoldScope,
 } from "./run-admission.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
-import { crashDecisionCurrent, crashSourceStillSaved, piCutDecisionPending } from "../native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, crashSourceStillSaved, piCutDecisionPending, piCutWatchdog } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
@@ -89,6 +89,7 @@ import {
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import {
+  currentConversationCommentCondition,
   isConversation,
   isWaitingConversation,
 } from "../agent-conversations.js";
@@ -5928,7 +5929,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return deferred;
           };
           const explicitContinuationRunId = randomUUID();
-          const recovery = await prepareRecovery({
+          const prepare = () => prepareRecovery({
             agentId, actorType: taskRetryActorId ? "user" : opts.requestedByActorType, actorId: taskRetryActorId ?? opts.requestedByActorId,
             requestedByActorType: opts.requestedByActorType, requestedByActorId: opts.requestedByActorId,
             reason: taskRetryActorId ? "task_retry" : durableRequest && !failedChatRetry ? "issue_commented" : reason,
@@ -5942,15 +5943,50 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               sourceRunId: reconciledSourceRunId, actionId: reconciledRecoveryActionId,
             } : undefined,
           });
+          let recovery = await prepare();
+          // Fork: an owner's Send can beat the disposition worker. Settle the same
+          // watchdog first; explicit continuation would retire it and start over.
+          const held = recovery.blocker;
+          const saved = !held && savedPerson?.kind === "comment" && savedPerson.wakeId === executionWaitRequestId ? savedPerson : null;
+          const actionId = held?.recoveryActionId ?? readNonEmptyString(saved?.wait?.recoveryActionId);
+          const cutRunId = held?.runId ?? saved?.sourceRunId;
+          let savedPiCut: { actionId: string; sourceRunId: string } | undefined;
+          if (actionId && cutRunId && (!held || held.cause === "native_continuation_requires_reconciliation") &&
+              (!issue.executionRunId || issue.executionRunId === cutRunId) && (!issue.checkoutRunId || issue.checkoutRunId === cutRunId) &&
+              wakeCommentId && reason === "issue_commented" && opts.requestedByActorType === "user" && opts.requestedByActorId &&
+              issue.conversationUserId === opts.requestedByActorId && issue.conversationAgentId === agentId &&
+              !recovery.conversationResetCommentId && !opts.failedRunId && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId &&
+              enrichedContextSnapshot.forceFreshSession !== true) {
+            const [cut] = await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
+              .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, cutRunId),
+                eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issue.id),
+                sql`${heartbeatRuns.id}::text = ${issueRecoveryActions.evidence}->>'runId'`))
+              .innerJoin(issues, and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id),
+                sql`${issues.conversationSessionGeneration}::text = ${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration'`))
+              .innerJoin(issueComments, and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+                eq(issueComments.id, wakeCommentId), eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, opts.requestedByActorId),
+                isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), currentConversationCommentCondition(),
+                sql`${issueComments.createdAt} > ${heartbeatRuns.finishedAt}`))
+              .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+                eq(issueRecoveryActions.id, actionId), eq(issueRecoveryActions.returnOwnerAgentId, agentId),
+                eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.status, saved ? "resolved" : "active"),
+                eq(issueRecoveryActions.ownerType, "system"), piCutWatchdog()));
+            if (cut?.evidence.crashSession && held && crashDecisionCurrent(issue, cut.evidence)) {
+              const result = await continueFreshInTransaction(tx as unknown as Db, {
+                companyId: issue.companyId, runId: cutRunId, trigger: "recovery_refused" });
+              if (result.kind !== "continued" || result.delivery !== "recorded") return deferBlockedExecution(held);
+              recovery = await prepare();
+            } else if (cut?.evidence.crashSession && saved && parseObject(cut.evidence.freshContinuation).delivery === "saved_input") {
+              // heldPersonDecision and savedReceiptCurrent proved this exact receipt under the lock.
+              savedPiCut = { actionId, sourceRunId: cutRunId };
+            }
+          }
           const { blocker: executionBlocker, ownsReconstruction: ownsReconstructionContinuation } = recovery;
           const continuationHold = () => executionBlocker ?? {
             recoveryActionId: null, cause: "native_continuation_requires_reconciliation" as const, nextAction: continuationWait.message,
           };
-          // Only system continuation wakes (sweeps, monitors, timers) reach
-          // the fresh-continuation fallback. A person's Retry, message or
-          // queued send keeps its own exact admission; the disposition worker
-          // settles the hold through the same fallback, and the saved input
-          // then continues the task.
+          // Only system continuation wakes may use the generic fallback below.
+          // A person's Retry, message or queued send keeps its own admission.
           const systemWake = opts.requestedByActorType !== "user" && !taskRetryActorId && !wakeCommentId
             && !durableRequest && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId && !opts.failedRunId
             && !executionReconciliationWake;
@@ -5961,7 +5997,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // before locking a pending continuation for delivery.
           const maintenance = submitsNoTaskOpening(enrichedContextSnapshot);
           const shouldCheckUndeliveredContinuation = !systemWake && !executionReconciliationWake && !executionBlocker;
-          const readPending = () => undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId });
+          const readPending = () => undeliveredContinuation(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, savedPiCut });
           const [, readyContinuation] = await Promise.all([
             shouldRearmFreshContinuation
               ? rearmLimitReachedFreshContinuationChecks(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id })
@@ -5981,6 +6017,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
           const pendingContinuation = maintenance && shouldCheckUndeliveredContinuation ? await readPending() : readyContinuation;
+          if (savedPiCut && (!pendingContinuation || await piCutDecisionPending(tx as unknown as Db, issue.companyId, issue.id)))
+            return { kind: "deferred" as const };
           // Run detail names one failed run. Never substitute another run's crash decision.
           const continuationToDeliver = pendingContinuation?.requireSameSession && opts.failedRunId &&
             opts.failedRunId !== pendingContinuation.sourceRunId ? null : pendingContinuation;

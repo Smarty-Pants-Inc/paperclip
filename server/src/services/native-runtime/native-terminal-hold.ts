@@ -76,13 +76,16 @@ export async function firstPiCrashSession(db: Db, binding: RunBinding): Promise<
 }
 
 // Fork: a committed Pi cancellation and an attach crash need the same three identities.
-export async function piCheckpointSession(db: Db, binding: RunBinding): Promise<CrashSession | null> {
+// Only an absent checkpoint (undefined) permits a new conversation. A rejected one (null) never does.
+export async function piCheckpointSession(db: Db, binding: RunBinding): Promise<CrashSession | null | undefined> {
   const [run] = await db.select({ nativeSessionId: heartbeatRuns.nativeSessionId,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'` }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.id, binding.runId),
       eq(heartbeatRuns.nativeIssueId, binding.issueId), eq(heartbeatRuns.driverKind, "pi_rpc")));
-  if (!run?.nativeSessionId) return null;
-  const checkpoint = run.checkpoint as Partial<CrashSession> & { identity?: Partial<RunBinding> & { sessionId?: string } } | null;
+  if (!run) return null;
+  if (run.checkpoint == null) return undefined;
+  if (!run.nativeSessionId) return null;
+  const checkpoint = run.checkpoint as Partial<CrashSession> & { identity?: Partial<RunBinding> & { sessionId?: string } };
   const identity = checkpoint?.identity;
   if (!identity || identity.runId !== binding.runId || identity.companyId !== binding.companyId
     || identity.issueId !== binding.issueId || identity.agentId !== binding.agentId || identity.sessionId !== run.nativeSessionId

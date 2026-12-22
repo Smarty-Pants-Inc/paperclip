@@ -991,6 +991,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         (!cut.evidence.crashSession || !await crashSourceStillSaved(tx, binding))) {
       return { kind: "person_owned", reason: "session_changed" };
     }
+    // Fork: declining a linked approval is not permission to dispatch the
+    // interrupted chat or the message saved while that decision was pending.
+    if (issue.conversationAgentId === run.agentId && issue.conversationUserId) {
+      const [refusal] = await tx.select({ id: approvals.id }).from(issueApprovals).innerJoin(approvals, and(
+        eq(approvals.companyId, companyId), eq(approvals.id, issueApprovals.approvalId), eq(approvals.status, "rejected"),
+        sql`${approvals.decidedAt} >= ${run.finishedAt.toISOString()}::timestamptz`))
+        .where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issue.id))).limit(1);
+      if (refusal) return { kind: "person_owned", reason: "approval_rejected" };
+    }
   }
   const personOwnedReason = sourceRunPersonOwnedReason(run, { skipFailureCode: preservedAfterCompanyPause || Boolean(cut) });
   if (personOwnedReason) return { kind: "person_owned", reason: personOwnedReason };

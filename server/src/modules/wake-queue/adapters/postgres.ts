@@ -1459,8 +1459,9 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
       eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), piCutWatchdog(),
       sql`${issueRecoveryActions.evidence}->>'continuationRunId' = ${run.id}`)).limit(1);
     repeatedCut = Boolean(prior);
-    if (!repeatedCut) {
-      const session = await piCheckpointSession(tx, binding);
+    const session = repeatedCut ? null : await piCheckpointSession(tx, binding);
+    // A present but unusable checkpoint needs the visible hold below, not forceFreshSession.
+    if (session !== null) {
       await issueRecoveryActionService(tx).upsertSourceScoped({ companyId: issue.companyId, sourceIssueId: issue.id,
         kind: "active_run_watchdog", ownerType: "system", returnOwnerAgentId: run.agentId,
         cause: "native_continuation_requires_reconciliation", fingerprint: `native-continuation:${run.id}`,
