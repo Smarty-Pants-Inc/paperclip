@@ -1632,4 +1632,69 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await threadComments(s2, there!.id)).map((comment) => comment.body)).toEqual([words.body]);
     expect(await wakes(s2, agentTwo)).toHaveLength(1);
   });
+
+  it("reads link wake receipts only in the receiving company and refuses a colliding id", async () => {
+    const p = await linkedPerson(randomUUID(), { wakeOnDemand: true, maxConcurrentRuns: 1 });
+    const other = await company(s2, randomUUID());
+    const otherAgent = await agent(s2, other, randomUUID());
+    const { wakeup } = heartbeatService(s2.db);
+    const coordinator = { register: (() => ({})) as never };
+    let foreign: typeof agentWakeupRequests.$inferSelect | undefined;
+    const refusals: unknown[] = [];
+    // Keep the server's worker. At the first wake, occupy its exact id before calling the real heartbeat.
+    startPrimaryAgentLinkMessageWork(s2.db, coordinator, { async wakeup(agentId, options) {
+      const request = (options as Parameters<typeof wakeup>[1])?.durablePrimaryAgentLinkRequest;
+      if (!request || agentId !== p.agentTwo || foreign) return wakeup(agentId, options);
+      [foreign] = await s2.db.insert(agentWakeupRequests).values({
+        id: request.id, companyId: other, agentId: otherAgent, source: "automation", status: "skipped",
+      }).returning();
+      // The current attempt has started. The next worker pass must expire it without asking again.
+      await s2.db.update(primaryAgentLinkMessages).set({ createdAt: sql`now() - interval '25 hours'` }).where(and(
+        eq(primaryAgentLinkMessages.companyId, w.b1), eq(primaryAgentLinkMessages.wakeRequestId, request.id),
+      ));
+      try { return await wakeup(agentId, options); }
+      catch (error) { refusals.push(error); throw error; }
+    } });
+
+    const reads: Array<{ id: unknown; scoped: boolean }> = [];
+    const previous = s2.db.$client.options.debug;
+    s2.db.$client.options.debug = (_connection, query, params) => {
+      const where = /from "agent_wakeup_requests" where (.+?) limit /i.exec(query)?.[1];
+      const id = where?.match(/"agent_wakeup_requests"\."id" = \$(\d+)/)?.[1];
+      if (!where || !id) return;
+      const scope = where.match(/"agent_wakeup_requests"\."company_id" = \$(\d+)/)?.[1];
+      reads.push({ id: params[Number(id) - 1], scoped: !!scope && / and /i.test(where) && params[Number(scope) - 1] === w.b1 });
+    };
+    try {
+      const collision = await send(s1, p.run, p.link1, { body: "Is it ready?", idempotencyKey: randomUUID() });
+      expect(collision.body.state).toBe("delivered");
+      expect(refusals).toMatchObject([{ status: 409, message: "Primary agent link wake receipt was reused for another message." }]);
+      await expect.poll(() => outboxRow(s2, collision.body.messageId), { timeout: 10_000 }).toMatchObject({
+        wakeRequestId: foreign!.id, attempts: 1, wakeState: "skipped", reason: "wake_expired",
+      });
+      expect(await s2.db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, other), eq(agentWakeupRequests.id, foreign!.id),
+      ))).toEqual([foreign]);
+      expect(await s2.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, p.agentTwo))).toEqual([]);
+      expect(await s2.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, p.agentTwo))).toEqual([]);
+
+      // Keep the good wake queued so no adapter or recovery work can race the readback.
+      await liveRun(s2, { companyId: w.b1, agentId: p.agentTwo, responsibleUserId: p.two, keyUserId: p.two });
+      const input = { body: "What remains?", idempotencyKey: randomUUID() };
+      const first = await send(s1, p.run, p.link1, input);
+      const repeat = await send(s1, p.run, p.link1, input);
+      expect(first).toMatchObject({ status: 201, body: { state: "delivered", replayed: false } });
+      expect(repeat).toMatchObject({ status: 200, body: { messageId: first.body.messageId, state: "delivered", replayed: true } });
+      const saved = await wakes(s2, p.agentTwo);
+      expect(saved).toMatchObject([{ companyId: w.b1, payload: { messageId: first.body.messageId } }]);
+      for (const id of [foreign!.id, saved[0]!.id]) {
+        const scoped = reads.filter((read) => read.id === id).map((read) => read.scoped);
+        expect(scoped).not.toContain(false);
+        expect(scoped.length).toBeGreaterThanOrEqual(2);
+      }
+    } finally {
+      s2.db.$client.options.debug = previous;
+      startPrimaryAgentLinkMessageWork(s2.db, coordinator, { wakeup });
+    }
+  });
 });

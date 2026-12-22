@@ -4371,7 +4371,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Until its wake and run commit, this admission exists only in this process.
     const unsaved = {};
     unsavedWakeAdmissions.add(unsaved);
-    const promise = enqueueWakeup(agentId, opts, opts.executionWaitRequestId, undefined, { saved: () => { unsavedWakeAdmissions.delete(unsaved); } });
+    const queued = enqueueWakeup(agentId, opts, opts.executionWaitRequestId, undefined, { saved: () => { unsavedWakeAdmissions.delete(unsaved); } });
+    // Fork: another company's receipt is invisible to the link lookup but still occupies its id, even for a skipped wake.
+    const promise = opts.durablePrimaryAgentLinkRequest ? queued.catch((error) => {
+      if (isUniqueViolation(error, "agent_wakeup_requests_pkey")) {
+        throw conflict("Primary agent link wake receipt was reused for another message.");
+      }
+      throw error;
+    }) : queued;
     activeWakeupPromises.add(promise);
     void promise
       .catch(() => {})
@@ -4732,7 +4739,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const receipt = await queryDb
         .select()
         .from(agentWakeupRequests)
-        .where(eq(agentWakeupRequests.id, receiptRequest.id))
+        .where(and(
+          eq(agentWakeupRequests.id, receiptRequest.id),
+          // Fork: a link may only read receipts in the receiving company.
+          linkRequest ? eq(agentWakeupRequests.companyId, linkRequest.companyId) : undefined,
+        ))
         .limit(1)
         .then((rows) => rows[0] ?? null);
       if (receipt && durableRequest) assertDurableChatWakeupReceipt(durableRequest, receipt);
