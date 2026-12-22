@@ -6,7 +6,7 @@ import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativ
 import { logger } from "../middleware/logger.js";
 import { nativeStopExecutionHasStopped } from "./acknowledged-native-stop.js";
 import { persistActivity } from "./activity-log.js";
-import { separateReviewComments } from "./held-github-review.js";
+import { ReviewCommentsInseparable, separateReviewComments } from "./held-github-review.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { recordedLocalExecutionStopped } from "./native-local-process-stop.js";
 import { NATIVE_TERMINAL_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
@@ -54,7 +54,8 @@ export async function settleSupersededReviewHold(db: Db, scope: { companyId: str
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId),
       eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.nativeIssueId, scope.issueId))).for("update");
     if (!task || !run || !await supersededReviewStopProven(tx, run)) return false;
-    await separateSavedComments(tx, { ...scope, agentId: run.agentId });
+    // Until every comment has its own request back the hold stays, and the next pass tries again.
+    if (await separateSavedComments(tx, { ...scope, agentId: run.agentId }) === "failed") return false;
     const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, scope.companyId),
       eq(issueRecoveryActions.sourceIssueId, scope.issueId), eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
       eq(issueRecoveryActions.fingerprint, `native-continuation:${scope.runId}`), effectiveReconciliationHoldPredicate(),
@@ -65,7 +66,8 @@ export async function settleSupersededReviewHold(db: Db, scope: { companyId: str
       await tx.update(issueRecoveryActions).set({ ownerType: "system", nextAction: NOTE, resolutionNote: NOTE, updatedAt: new Date(),
         evidence: sql`case when ${issueRecoveryActions.evidence} ? 'automaticRecovery'
           then jsonb_set(${issueRecoveryActions.evidence}, '{automaticRecovery,replay}', ${JSON.stringify(REPLAY_SETTLED)}::jsonb)
-          else ${issueRecoveryActions.evidence} end` }).where(eq(issueRecoveryActions.id, hold.id));
+          else ${issueRecoveryActions.evidence} end` }).where(and(eq(issueRecoveryActions.companyId, scope.companyId),
+        eq(issueRecoveryActions.id, hold.id)));
       // A hold recorded before this rule also set Blocked. Only that status is undone; a newer decision keeps its own.
       if (holdOwnsBlockedStatus(hold, task, run)) {
         await tx.update(issues).set({ status: "todo", blockedTransitionAt: null, blockedOwnerNotifiedAt: null, updatedAt: new Date() })
@@ -114,23 +116,44 @@ function laterRetryClick() {
       and waiting.status = 'deferred_issue_execution' and waiting.run_id is null)`);
 }
 
+/** A newer review starts with its own message only. False: a comment still depends on the request, so it cannot start yet. */
+export async function separateCommentsBeforeReview(db: Db,
+  scope: { companyId: string; issueId: string; agentId: string; requestId: string }): Promise<boolean> {
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update");
+    return !await latestRunIsSupersededReview(tx, scope) || await separateSavedComments(tx, scope) !== "failed";
+  });
+}
+
 /** The saved request of a newer review is closed with its task. A person's comment that joined it is not: it gets its own
- * saved request back and waits, as a comment that never joined one does. The caller holds the task's lock. */
-export async function keepReviewCommentsOnClose(tx: Db, scope: { companyId: string; issueId: string; agentId: string }): Promise<void> {
-  if (await latestRunIsSupersededReview(tx, scope)) await separateSavedComments(tx, scope);
+ * saved request back and waits, as a comment that never joined one does. The caller holds the task's lock, and closes the
+ * request only if this says that no comment depends on it any more. */
+export async function keepReviewCommentsOnClose(tx: Db,
+  scope: { companyId: string; issueId: string; agentId: string; requestId: string }): Promise<boolean> {
+  return !await latestRunIsSupersededReview(tx, scope) || await separateSavedComments(tx, scope) === "separated";
 }
 
 /** A person's comment can have joined a newer review's saved request. That review starts with its own message only, so
- * the comment gets its own saved request back first. Its author, its time and its place in the queue stay. */
-async function separateSavedComments(tx: Db, scope: { companyId: string; issueId: string; agentId: string }) {
+ * the comment gets its own saved request back first. Its author, its time and its place in the queue stay.
+ * "inseparable": trying again cannot help. "failed": it can. */
+async function separateSavedComments(tx: Db, scope: { companyId: string; issueId: string; agentId: string; requestId?: string }) {
   const reviews = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
     sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
     sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`)).for("update");
+  let outcome: "separated" | "inseparable" | "failed" = "separated";
   for (const review of reviews) {
-    // A request that cannot be separated stays as it is, and never keeps the hold.
-    await tx.transaction(savepoint => separateReviewComments(savepoint as unknown as Db, scope, { id: review.id, siblings: [review.id] }, new Date()))
-      .catch(err => logger.warn({ err, requestId: review.id }, "a comment stays joined to a saved review request"));
+    try {
+      await tx.transaction(savepoint => separateReviewComments(savepoint as unknown as Db, scope, { id: review.id, siblings: [review.id] }, new Date()));
+    } catch (error) {
+      const reason = error instanceof ReviewCommentsInseparable ? "inseparable" : "failed";
+      if (outcome !== "failed") outcome = reason;
+      // Never the exception itself: a database error carries the values of its query.
+      logger.warn({ requestId: review.id, reason }, "a comment stays joined to a saved review request");
+    }
   }
+  return outcome;
 }

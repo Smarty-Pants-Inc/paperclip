@@ -1001,7 +1001,8 @@ export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
       if (action.evidence[AWAITS_REVIEW_STOP_KEY] === true) {
         // Open again if the recovery pass closed it: the board is only shown open actions.
         await tx.update(issueRecoveryActions).set({ ownerType: "board", status: "active", outcome: null, resolvedAt: null,
-          resolutionNote: null, nextAction: REVIEW_STOP_UNCONFIRMED, updatedAt: now }).where(eq(issueRecoveryActions.id, id));
+          resolutionNote: null, nextAction: REVIEW_STOP_UNCONFIRMED, updatedAt: now })
+          .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, id)));
         await notifyIssueGraphRecovery(tx, { companyId, issueId: sourceIssueId });
         await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, "recovery_time_bound");
         return;

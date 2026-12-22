@@ -273,10 +273,10 @@ export function deferredChatWakeDeclineForError(error: unknown): DeferredChatWak
 
 export async function recordDeferredChatWakeDecline(db: Db,
   scope: { companyId: string; issueId: string; requestId: string }, decline: DeferredChatWakeDecline) {
-  const taskClosed = "settle" in decline && decline.settle === "task_closed";
+  const taskMissing = "settle" in decline && decline.settle === "task_missing";
   const recorded = await db.transaction(async tx => {
     // Fork: the task first, as everybody who adds a comment to this receipt does.
-    if (taskClosed) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, scope.companyId),
+    if (!taskMissing) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, scope.companyId),
       eq(issues.id, scope.issueId))).for("update");
     const [receipt] = await tx.select({ payload: agentWakeupRequests.payload, createdAt: agentWakeupRequests.createdAt,
       agentId: agentWakeupRequests.agentId })
@@ -288,22 +288,26 @@ export async function recordDeferredChatWakeDecline(db: Db,
     const attempts = (previous && typeof previous === "object" && !Array.isArray(previous)
       ? Number((previous as Record<string, unknown>).attempts) || 0 : 0) + 1;
     const now = new Date();
-    if ("retry" in decline && attempts <= DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) {
-      const nextAttemptAt = now.getTime() + DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS[attempts - 1]!;
+    // Fork: a review's request is closed only when the comments that joined it have their own requests back. Until then
+    // it stays, however often that takes: closing it would lose what a person wrote.
+    let commentsJoined = false;
+    if (!taskMissing && ("settle" in decline || attempts > DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length)) {
+      const { keepReviewCommentsOnClose } = await import("./superseded-review-stop.js");
+      commentsJoined = !await keepReviewCommentsOnClose(tx as unknown as Db, { ...scope, agentId: receipt.agentId });
+    }
+    const retry = commentsJoined ? "review_comments_not_separated" : "retry" in decline ? decline.retry : null;
+    if (retry !== null && (commentsJoined || attempts <= DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length)) {
+      const nextAttemptAt = now.getTime() + DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS[Math.min(attempts, DEFERRED_CHAT_WAKE_RETRY_DELAYS_MS.length) - 1]!;
       // A company notification reloads the deadline. A request notification
       // would force an immediate attempt and bypass the backoff.
       await notifyDeferredExecutionWork(tx, { companyId: scope.companyId });
-      await tx.update(agentWakeupRequests).set({ error: decline.retry, updatedAt: now,
+      await tx.update(agentWakeupRequests).set({ error: retry, updatedAt: now,
         payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify({ [DEFERRED_CHAT_WAKE_RETRY_KEY]: {
-          attempts, reason: decline.retry, nextAttemptAt: new Date(nextAttemptAt).toISOString() } })}::jsonb`,
+          attempts, reason: retry, nextAttemptAt: new Date(nextAttemptAt).toISOString() } })}::jsonb`,
       }).where(eq(agentWakeupRequests.id, scope.requestId));
-      return { outcome: "retry" as const, reason: decline.retry, attempts, nextAttemptAt };
+      return { outcome: "retry" as const, reason: retry, attempts, nextAttemptAt };
     }
     const reason = "settle" in decline ? decline.settle : `retry_exhausted:${decline.retry}`;
-    if (taskClosed) { // Fork: a person's comment that joined a newer review's request is not closed with it.
-      const { keepReviewCommentsOnClose } = await import("./superseded-review-stop.js");
-      await keepReviewCommentsOnClose(tx as unknown as Db, { ...scope, agentId: receipt.agentId });
-    }
     const silent = receipt.createdAt.getTime() < now.getTime() - SILENT_CHAT_WAKE_SETTLEMENT_AFTER_MS;
     await tx.update(agentWakeupRequests).set({ status: "skipped", error: reason, finishedAt: now, updatedAt: now,
       payload: silent

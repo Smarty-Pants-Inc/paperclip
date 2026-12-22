@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { inspect } from "node:util";
+import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -7,6 +8,7 @@ import { activityLog, agents, agentWakeupRequests, companies, companyMemberships
   executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults,
   workspaceOperations } from "@paperclipai/db";
 import { errorHandler } from "../../middleware/error-handler.js";
+import { logger } from "../../middleware/logger.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { queuedCommentIdsFromWakePayload } from "../../services/issue-queued-comment-queue.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
@@ -36,7 +38,7 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
   type Form = "the hold stays active" | "the hold is closed at once";
 
   async function supersededInLine(options: { form: Form; pushes: number; files: boolean; comment?: boolean; people?: number;
-    closed?: "done" | "cancelled" }) {
+    closed?: "done" | "cancelled"; separationFails?: number }) {
     const db = h.db;
     resetBacklogContinuationPacingForTests(db);
     const f = await reviews.reviewBotFixture();
@@ -128,6 +130,19 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     const accepted = options.form === "the hold stays active" ? await cancellationResult() : null;
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: accepted ? "workspace_finalizing" : "observed", resultId: accepted });
 
+    // The database refuses, for the first times, to give a joined comment its own saved request back.
+    if (options.separationFails) {
+      await db.execute(sql.raw(`create sequence separation_tries`));
+      await db.execute(sql.raw(`create function refuse_separation() returns trigger language plpgsql as $$ begin
+        if nextval('separation_tries') <= ${options.separationFails} then raise exception 'refused with %', new.payload; end if; return new; end $$`));
+      await db.execute(sql.raw(`create trigger refuse_separation before update on agent_wakeup_requests for each row
+        when (old.status = 'coalesced' and new.status = 'deferred_issue_execution') execute function refuse_separation()`));
+      onTestFinished(async () => {
+        await db.execute(sql.raw(`drop trigger refuse_separation on agent_wakeup_requests`));
+        await db.execute(sql.raw(`drop function refuse_separation`));
+        await db.execute(sql.raw(`drop sequence separation_tries`));
+      });
+    }
     // Its first read is refused, and the system stops it.
     const stop = (id: string) => heartbeat.cancelRun(id, "A replacement GitHub review is queued for the current head",
       { expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true });
@@ -558,5 +573,73 @@ describeEmbeddedPostgres("a newer push behind a review request that still waits 
     expect((await f.started()).flatMap(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []).toSorted()).toEqual(f.commentIds.toSorted());
     expect(await review()).toMatchObject({ status: "skipped", runId: null });
     expect(await saved(f)).toEqual([]);
+  }, 60_000);
+
+  /** Each comment once, over all runs that start until nothing waits any more. */
+  async function deliveredComments(f: Fixture) {
+    for (let turn = 0; turn < 5; turn += 1) {
+      await f.pass();
+      const live = (await f.started()).filter(run => run.status === "queued");
+      if (!live.length) break;
+      expect(live).toHaveLength(1);
+      await f.heartbeat.cancelRun(live[0]!.id);
+    }
+    return (await f.started()).flatMap(run => (run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? [])
+      .filter(id => f.commentIds.includes(id)).toSorted();
+  }
+  const JOINED_LOG = "a comment stays joined to a saved review request";
+  /** What the server logged about it, and that nothing a person wrote is in any warning. */
+  function joinedWarnings(f: Fixture, warn: { mock: { calls: unknown[][] } }) {
+    const all = warn.mock.calls.map(call => inspect(call, { depth: 12 }));
+    expect(all.filter(text => text.includes("refused with") || text.includes(f.commentIds[0]!))).toEqual([]);
+    return warn.mock.calls.filter(call => call[1] === JOINED_LOG).map(call => call[0]);
+  }
+
+  it.each(FORMS)("closes a review's request only when its comments are separated, and tries a failed separation again (%s)", async form => {
+    const warn = vi.spyOn(logger, "warn");
+    onTestFinished(() => warn.mockRestore());
+    const f = await supersededInLine({ form, pushes: 1, files: false, people: 2, closed: "cancelled", separationFails: 2 });
+    const review = async () => (await f.wakes()).find(wake => wake.id === f.newestId)!;
+    // The request stays, with both comments, and says when it is tried again.
+    const waits = async (attempts: number) => {
+      expect(await review()).toMatchObject({ status: "deferred_issue_execution", error: "review_comments_not_separated",
+        payload: { chatResume: { attempts, reason: "review_comments_not_separated" } } });
+      expect(queuedCommentIdsFromWakePayload((await review()).payload)).toEqual(expect.arrayContaining(f.commentIds));
+    };
+    await waits(1);
+    const sweep = () => f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await sweep();
+    await waits(1);
+    const due = () => f.db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload},
+      '{chatResume,nextAttemptAt}', to_jsonb(${minute(-1).toISOString()}::text))` }).where(eq(agentWakeupRequests.id, f.newestId!));
+    await due();
+    await sweep();
+    await waits(2);
+    expect(joinedWarnings(f, warn)).toEqual([{ requestId: f.newestId, reason: "failed" }, { requestId: f.newestId, reason: "failed" }]);
+    await due();
+    await sweep();
+    expect(await review()).toMatchObject({ status: "skipped", error: "task_closed" });
+    expect((await saved(f)).flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).toSorted()).toEqual(f.commentIds.toSorted());
+    await stopIsProven(f);
+    expect(await startedIds(f)).toEqual([]);
+    await setStatus(f, "todo");
+    expect(await deliveredComments(f)).toEqual(f.commentIds.toSorted());
+    expect(await review()).toMatchObject({ status: "skipped", runId: null });
+  }, 60_000);
+
+  it.each(FORMS)("starts the newest review only when the comments that joined it are separated, also when that fails at first (%s)", async form => {
+    const warn = vi.spyOn(logger, "warn");
+    onTestFinished(() => warn.mockRestore());
+    const f = await supersededInLine({ form, pushes: 1, files: false, people: 2, separationFails: 3 });
+    await f.environmentStops();
+    // Tried at the stop, with the proof, and again before the review could start.
+    expect(joinedWarnings(f, warn)).toEqual(Array(3).fill({ requestId: f.newestId, reason: "failed" }));
+    expect(await startedIds(f)).toEqual([]);
+    // The next read of the same proof separates them. The review starts first, then the comments.
+    await f.environmentStops();
+    await f.pass();
+    expect(await startedIds(f)).toEqual([f.newestId]);
+    expect(await openHolds(f)).toEqual([]);
+    expect(await deliveredComments(f)).toEqual(f.commentIds.toSorted());
   }, 60_000);
 });
