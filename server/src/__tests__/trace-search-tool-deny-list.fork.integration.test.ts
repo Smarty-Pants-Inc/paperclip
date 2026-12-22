@@ -603,7 +603,13 @@ describe("search_traces honors the company deny list and fails closed", () => {
     await seed([listedPassage(), unlistedPassage()]);
     const cases: unknown[] = [
       "{ not json",
+      denyList([runs.listed], { format: "trace-search-deny/v3" }),
+      // The newer form always has the map of unsettled runs, the older one never.
       denyList([runs.listed], { format: "trace-search-deny/v2" }),
+      denyList([runs.listed], { format: "trace-search-deny/v2", unknown: [] }),
+      denyList([runs.listed], { format: "trace-search-deny/v2", unknown: { "not-a-uuid": "2026-12-21T12:00:00.000Z" } }),
+      denyList([runs.listed], { format: "trace-search-deny/v2", unknown: { [runs.unlisted]: "" } }),
+      denyList([runs.listed], { unknown: { [runs.unlisted]: "2026-12-21T12:00:00.000Z" } }),
       denyList([runs.listed], { runs: [] }),
       { ...denyList([runs.listed]), runs: { "not-a-uuid": { conversation: "c", reason: "r", minute: "m", pass: "p" } } },
       { ...denyList([runs.listed]), runs: { [runs.listed]: { conversation: "c", reason: "r", minute: "m" } } },
@@ -618,6 +624,21 @@ describe("search_traces honors the company deny list and fails closed", () => {
     await seed([listedPassage(), unlistedPassage()]);
     await writeDenyObject(denyList([runs.listed], { company_id: randomUUID() }));
     await expectUnavailable();
+  });
+
+  it("withholds a run the job cannot settle yet like a listed one, and returns it once it is off the list", async () => {
+    await seed([listedPassage(), unlistedPassage(), passage(runs.secondUnlisted, 3,
+      "[seq 3 · assistant · 2026-12-21T12:00:02.000Z]\nharbor compass notes third passage")]);
+    const minute = "2026-12-21T12:00:00.000Z";
+    const found = async () => (await search({ mode: "bm25", limit: 10 })).results?.map(hit => hit.entry_id).sort();
+    const v2 = (listed: string[], unknown: Record<string, string>) => denyList(listed, { format: "trace-search-deny/v2", unknown });
+
+    await writeDenyObject(v2([runs.listed], { [runs.unlisted.toUpperCase()]: minute }));
+    expect(await found()).toEqual([`${runs.secondUnlisted}#3`]);
+    await writeDenyObject(v2([runs.listed], {}));
+    expect(await found()).toEqual([`${runs.unlisted}#2`, `${runs.secondUnlisted}#3`].sort());
+    await writeDenyObject(v2([], {}));
+    expect(await found()).toEqual([`${runs.listed}#1`, `${runs.unlisted}#2`, `${runs.secondUnlisted}#3`].sort());
   });
 
   it("serves results as today when the deny list is valid and empty", async () => {
