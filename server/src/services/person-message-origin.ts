@@ -29,8 +29,8 @@ import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-autho
  * - nothing else joined the run: every other wake request with this run's id is the same person's own chat message
  *   in the same chat, written by them;
  * - every message that the run's identity records name is one of those, and none was steered into the live turn;
- * - the agent's session in the chat had no goal during the run, the person's own included: while it has one, every message
- *   in the chat may go into the live turn, and no record of the run names those;
+ * - the agent's session in the chat had no goal during the run, the person's own included: somebody else can set one, its
+ *   text goes into the live turn, and no record of the run names who set it;
  * - the run's context agrees: every comment the run was woken for is one of those messages;
  * - a retry counts only with a recorded start of its own;
  * - a run whose person came from the company's default is never the person's own.
@@ -62,8 +62,8 @@ const ORIGIN_MESSAGES: Record<PersonMessageOriginCode, string> = {
     "A message arrived while this turn was running, so this turn cannot answer for the person. Finish the turn, and ask "
     + "the person to write again after it, or to answer on the card. An answer sent during this turn does not help.",
   origin_goal:
-    "Your session in this chat has a goal, or may have had one during this turn. With a goal, other people's messages in the chat "
-    + "can go into the running turn, so this turn cannot answer for the person. Ask the person to answer on the card.",
+    "Your session in this chat has a goal, or may have had one during this turn. Someone other than the "
+    + "person can set a goal, so this turn cannot answer for the person. Ask the person to answer on the card.",
   origin_unproven: "The server cannot prove which message started this run.",
 };
 const UNMARKED_MESSAGE =
