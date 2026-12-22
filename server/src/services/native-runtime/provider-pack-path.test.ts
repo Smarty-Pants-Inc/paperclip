@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { providerPackPathForEnvironment, runnerBinaryPathForEnvironment } from "./provider-pack-path.js";
+import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 
 const MAP = "PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT";
 const GLOBAL = "PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH";
@@ -32,31 +32,5 @@ describe("providerPackPathForEnvironment (Smarty seam: a provider pack per envir
           .toThrow("must map environment ids to absolute pack paths");
       }
     }
-  });
-});
-
-describe("runnerBinaryPathForEnvironment (Smarty seam: a Runner program per environment)", () => {
-  const PROGRAMS = "PAPERCLIP_RUNNER_REMOTE_BINARY_PATH_BY_ENVIRONMENT";
-  const PROGRAM = "PAPERCLIP_RUNNER_REMOTE_BINARY_PATH";
-  const map = JSON.stringify({ "env-a": " /srv/programs/a/paperclip-runnerd " });
-
-  it("names a program for a mapped environment only; every other one keeps the server's, or none", () => {
-    expect(runnerBinaryPathForEnvironment("env-a", { [PROGRAMS]: map })).toBe("/srv/programs/a/paperclip-runnerd");
-    expect(runnerBinaryPathForEnvironment("env-a", { [PROGRAMS]: map, [PROGRAM]: "/srv/programs/all" })).toBe("/srv/programs/a/paperclip-runnerd");
-    for (const id of ["env-b", null, undefined, "__proto__", "constructor"]) {
-      expect(runnerBinaryPathForEnvironment(id, { [PROGRAMS]: map })).toBeUndefined();
-      expect(runnerBinaryPathForEnvironment(id, { [PROGRAMS]: map, [PROGRAM]: " /srv/programs/all " })).toBe("/srv/programs/all");
-    }
-    expect(runnerBinaryPathForEnvironment("env-a", {})).toBeUndefined();
-    expect(runnerBinaryPathForEnvironment("env-a", { [PROGRAMS]: " ", [PROGRAM]: " " })).toBeUndefined();
-  });
-
-  it("fails closed on a broken map, and neither map answers for the other", () => {
-    for (const raw of ["not json", "[]", JSON.stringify({ "env-a": "relative/program" }), JSON.stringify({ "env-a": "/ok", "env-b": "" })]) {
-      expect(() => runnerBinaryPathForEnvironment("env-z", { [PROGRAMS]: raw, [PROGRAM]: "/srv/programs/all" }), raw)
-        .toThrow(`${PROGRAMS} must map environment ids to absolute Runner program paths`);
-      expect(providerPackPathForEnvironment("env-z", { [PROGRAMS]: raw, [GLOBAL]: "/srv/provider-pack/p98" })).toBe("/srv/provider-pack/p98");
-    }
-    expect(runnerBinaryPathForEnvironment("env-a", { [MAP]: JSON.stringify({ "env-a": "/srv/provider-pack/p124" }) })).toBeUndefined();
   });
 });

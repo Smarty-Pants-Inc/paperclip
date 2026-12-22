@@ -562,13 +562,6 @@ describe("Codex selected native account verification", () => {
     expect(nativeArtifacts.mock.results[0].value.prepare).toHaveBeenCalledWith("dial_wss");
     expect(execute).not.toHaveBeenCalled();
   });
-  it.each([["mapped-environment", "/srv/programs/own/paperclip-runnerd"], ["other-environment", null]])("sets up %s with its own Runner program (%s)", async (environmentId, configuredPath) => {
-    vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_BINARY_PATH_BY_ENVIRONMENT", JSON.stringify({ "mapped-environment": "/srv/programs/own/paperclip-runnerd" }));
-    selectedRemoteRunner.mockRejectedValue(new Error("stop after the choice"));
-    const target = { ...context.executionTarget, environmentId, runner: { execute: sshExecute } };
-    await testNativeRunnerAuthentication({ ...context, executionTarget: target }, "codex", "gpt-6.1-sol");
-    expect(selectedRemoteRunner).toHaveBeenCalledExactlyOnceWith({ runner: target.runner, remoteCwd: target.remoteCwd, configuredPath });
-  });
   it.each(["runner_remote_artifact_unavailable", "runner_remote_artifact_platform_mismatch"])("fails sandbox %s before setup or a controller fallback", async code => {
     selectedRemoteRunner.mockRejectedValue(new Error(code));
     const target = { ...context.executionTarget, runner: { execute: sshExecute } };
