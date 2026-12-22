@@ -136,6 +136,8 @@ export function promptInjectionPreventionService(db: Db, options: {
   }
   async function configure(companyId: string, userId: string, input: UpdatePromptInjectionPrevention) {
     const data = promptInjectionPreventionSchema.parse(input);
+    // A cleared selection has no model namespace. Older clients send the last gateway ID.
+    if (!data.connectionId) data.model = PROMPT_INJECTION_DEFAULT_MODEL;
     await withAccountingTransaction(db, companyId, async (tx, publications) => {
       const [previous] = await tx.select().from(companyPromptInjectionPrevention).where(eq(companyPromptInjectionPrevention.companyId, companyId));
       const disabling = !data.enabled && previous?.connectionId === data.connectionId && previous?.grantId === data.grantId;
@@ -220,7 +222,9 @@ export function promptInjectionPreventionService(db: Db, options: {
           eq(toolConnections.companyId, invocation.companyId), eq(toolConnections.id, invocation.connectionId)));
         connection = aiConnectionMetadataSchema.safeParse(row?.config.ai).data;
       }
-      const gateway = connection?.routing?.kind === "gateway" ? aiConnectionCatalogSlug(connection.provider, connection.routing) : null;
+      // Recovery may outlive the connection. Don't attribute a missing route to OpenRouter.
+      const biller = !connection ? "unknown" : connection.routing?.kind === "gateway"
+        ? aiConnectionCatalogSlug(connection.provider, connection.routing) : "openrouter";
       let event: { id: string };
       if (existing) {
         const receiptUsage = { inputTokens: receipt.inputTokens ?? current.inputTokens ?? 0, cachedInputTokens: 0,
@@ -252,7 +256,7 @@ export function promptInjectionPreventionService(db: Db, options: {
         usageKind: "prompt_injection", responsibleUserId: invocation.responsibleUserId, ...links,
         // Run attribution lives on the invocation. Run receipt reconciliation must not ingest this independent charge.
         heartbeatRunId: null, idempotencyKey: `prompt-injection:${invocation.id}`,
-        provider: gateway ?? (invocation.model.split("/")[0] || "openrouter"), biller: gateway ?? "openrouter",
+        provider: biller === "openrouter" ? invocation.model.split("/")[0] || "openrouter" : biller, biller,
         billingType: "metered_api", costStatus: receipt.costStatus, model: invocation.model,
         inputTokens: receipt.inputTokens ?? 0, outputTokens: receipt.outputTokens ?? 0, costCents: receipt.costCents ?? "0",
         providerRequestId: receipt.providerRequestId, pricingProvenance: receipt.pricingProvenance, occurredAt: invocation.startedAt,
@@ -264,10 +268,10 @@ export function promptInjectionPreventionService(db: Db, options: {
         violation: outcome.verdict?.violation ?? null, findings: outcome.verdict?.findings ?? null, errorCode: outcome.errorCode ?? null, costEventId: event.id, providerRequestId: receipt.providerRequestId ?? current.providerRequestId,
         inputTokens: receipt.inputTokens ?? current.inputTokens, outputTokens: receipt.outputTokens ?? current.outputTokens, finishedAt, durationMs: Math.max(0, finishedAt.getTime() - invocation.startedAt.getTime()),
       }).where(and(eq(promptInjectionInvocations.companyId, invocation.companyId), eq(promptInjectionInvocations.id, invocation.id)));
-      // No later receipt can price a gateway check, so its hold ends here: a hold kept for good would block deleting the agent.
-      // The unpriced cost event stays, and a budget blocks on that unless it allows unpriced usage.
+      // Only OpenRouter keeps a hold pending reconciliation. For gateways and lost
+      // routes the ledger covers even missing usage, without pinning the agent.
       const unpriced = receipt.costStatus === "unpriced";
-      if (!unpriced || gateway) await tx.update(budgetReservations).set({ state: outcome.noProviderWork || unpriced ? "released" : "settled", settledAt: finishedAt }).where(and(
+      if (!unpriced || biller !== "openrouter") await tx.update(budgetReservations).set({ state: outcome.noProviderWork || unpriced ? "released" : "settled", settledAt: finishedAt }).where(and(
         eq(budgetReservations.companyId, invocation.companyId), eq(budgetReservations.promptInjectionInvocationId, invocation.id), eq(budgetReservations.state, "held"),
       ));
     }), { "budget.accounting.owner": "classifier" });
@@ -330,7 +334,9 @@ export function promptInjectionPreventionService(db: Db, options: {
       if (!currentSecret || currentSecret.status !== "active" || currentSecret.version !== credentialSnapshot.version)
         return { reason: "connection_unavailable" as const };
       const budgets = budgetServiceInTransaction(tx, publications);
-      const { block, policies, observations } = await budgets.evaluateAdmission(context.companyId, current.agentId, { projectId: current.projectId });
+      const { block, policies, observations } = await budgets.evaluateAdmission(context.companyId, current.agentId, {
+        projectId: current.projectId, serializeReservations: true,
+      });
       const agent = current.admissionAgent;
       if (block || company.status !== "active" || (current.agentId && (!agent || agent.status === "paused" || agent.status === "terminated"))) return { reason: "budget_blocked" as const };
       const amount = policies.reduce((max, p) => { const n = centsToUnits(p.reservationCents); return n > max ? n : max; }, 0n);

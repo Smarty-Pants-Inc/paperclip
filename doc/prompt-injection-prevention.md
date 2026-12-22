@@ -14,8 +14,10 @@ detection decides. For OpenRouter, the default is
 `openai/gpt-oss-safeguard-20b`. Use an OpenRouter API model ID without an extra
 `openrouter/` prefix. Model suggestions are optional; a catalog outage does not
 prevent manual entry. New companies and existing installations stay unconfigured
-until explicitly saved. Clearing the selection does not delete the connection.
-A missing/deleted selection can still be disabled or replaced.
+until explicitly saved. Disabling checks keeps the selection and model. Clearing
+the selection turns checks off and resets the model to the default without
+deleting the connection. Both work even if the connection is gone. Switching
+from a gateway or a missing connection to OpenRouter starts with the default.
 
 The selected provider receives the complete secret-redacted tool result and a
 fixed, versioned classification policy. API usage is paid and appears in Costs,
@@ -98,24 +100,35 @@ connection vault, never process environment fallback.
 `company_prompt_injection_prevention` retains selections after connection
 removal. `prompt_injection_invocations` keeps archival attribution, policy/model,
 verdict categories, bounded errors, token usage, provider request ID, and a link
-to the cost event. It stores no scanned content. A provider request records its own reservation
-from a best-effort budget observation. Shared manual-control admission fences
-are released before network I/O; settlement uses an independent invocation
-transaction without the company writer mutex. Financial changes leave durable
-work for asynchronous threshold enforcement. Late receipts correct provisional
-interrupted accounting without rerunning the classifier.
+to the cost event. It stores no scanned content. Each check reserves the largest
+reservation specified by the applicable hard-stop spending policies. With such a
+policy, checks in the same company take turns reading exposure and committing
+their reservations. This includes settings tests. There is no extra lock without
+such a policy. All admission locks end before the model request, so requests
+that fit can run together. Reservations are estimates, not provider price caps;
+other kinds of paid work can still start from the same balance.
 
-Charges use `usageKind: prompt_injection`, biller `openrouter` (or the gateway
-connection's kind, such as `chat-completions-api`), and idempotency
-key `prompt-injection:<invocation-id>`. A gateway check holds budget like any other
-while it runs. It records its tokens, and a price only if the gateway reports one.
-Its hold ends with the check, because no later receipt can price it; an unpriced
-charge stays visible, and a budget blocks on it unless it allows unpriced usage. Run correlation stays on the invocation;
-these service costs have no heartbeat run receipt. Known provider rejection
-releases the hold. Uncertain billing stays unpriced and retains its reservation
-until billing reconciliation. Agent deletion cannot discard unresolved classifier
-holds. Recovery marks invocations running for more than 120 seconds interrupted
-without rerunning the request. This change adds no first-party Telemetry.
+Settlement records the charge and updates the hold together without the company
+writer lock. Charges use `usageKind: prompt_injection`, biller `openrouter` or
+the gateway kind (such as `chat-completions-api`), and idempotency key
+`prompt-injection:<invocation-id>`. Run attribution stays on the invocation;
+there is no heartbeat run receipt. Financial changes queue threshold evaluation.
+
+- A known rejection without usage or cancellation before dispatch costs nothing
+  and leaves no hold. A reported price counts even if the check failed.
+- Gateway usage without a price is unpriced, even if the gateway omitted the
+  token counts. The same applies to timeouts, server errors and cancellation
+  after dispatch without a price: the provider may have done work. The hold
+  ends, so it cannot prevent agent deletion. A hard stop that blocks unpriced
+  usage refuses further work in scope until correction or window expiry; an
+  explicit allow policy lets work continue. Neither invents tokens or a charge.
+- Recovery marks checks running for more than 120 seconds interrupted without
+  retrying. It treats missing receipts as unpriced. If the connection is gone,
+  the biller is `unknown` and the gateway rule applies. Late receipts can
+  correct the same event. OpenRouter retains its unpriced reservation until
+  reconciliation; agent deletion cannot discard an outstanding hold.
+
+This change adds no first-party Telemetry.
 
 ## Google Workspace content
 

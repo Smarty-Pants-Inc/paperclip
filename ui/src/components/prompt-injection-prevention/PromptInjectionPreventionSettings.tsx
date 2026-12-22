@@ -23,7 +23,7 @@ function modelFor(next: AiManagedConnectionSummary, previous: AiManagedConnectio
   const gatewayModels = (c?: AiManagedConnectionSummary) => c?.routing?.kind === "gateway" ? c.routing.models.map(m => m.id) : null;
   const offered = gatewayModels(next);
   if (offered) return offered.includes(model) ? model : offered[0] ?? "";
-  return (gatewayModels(previous) ? "" : model) || PROMPT_INJECTION_DEFAULT_MODEL;
+  return previous && !gatewayModels(previous) && model ? model : PROMPT_INJECTION_DEFAULT_MODEL;
 }
 export function PromptInjectionPreventionSettingsView({ settings, choices, models = [], newlyConnectedId, saving, testing, error, result,
   onSave, onTest, onAdd, onConnectionChange, onDraftChange, onRequestModels,
@@ -85,7 +85,8 @@ export function PromptInjectionPreventionSettingsView({ settings, choices, model
       </div>
       <ToggleField label="Use model for prompt injection checks" checked={draft.enabled} onChange={enabled => setDraft(d => ({ ...d, enabled }))} />
       <Button variant="ghost" size="sm" onClick={() => {
-        setDraft(d => ({ ...d, connectionId: null, grantId: null, enabled: false })); onConnectionChange?.(null);
+        setDraft({ enabled: false, connectionId: null, grantId: null, model: PROMPT_INJECTION_DEFAULT_MODEL });
+        onConnectionChange?.(null);
       }}>Clear selection</Button>
     </fieldset>}
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}

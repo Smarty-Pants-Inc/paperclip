@@ -164,7 +164,9 @@ async function readObservedSpends(
     //   report adds usage). Accounting is never a company gate (plan decision 1); its
     //   exposure is recorded, and the activity entry is the board's notice;
     // - a charge that carries a known partial cost;
-    // - metered API or subscription billing with no observed tokens.
+    // - metered API or subscription billing with no observed tokens, except
+    //   classifier calls outside OpenRouter. Their holds end at settlement
+    //   and the gateway may omit usage even on a successful check.
     // Unknown billing with no tokens (for example Cursor Cloud) still counts.
     // The receipt-unavailable exemption covers only that run's settled final
     // charge; later growth from a complete receipt is ordinary usage.
@@ -177,7 +179,9 @@ async function readObservedSpends(
             or lost_receipt_run.usage_json->>'accountingCaptureFailed' = 'true'
             or coalesce(lost_receipt_run.usage_json->'pricingProvenance'->>'evidence', '') like '%lost on restore%')))
       or ${costEvents.costCents} > 0
-      or (${costEvents.billingType} in ('metered_api', 'api', 'subscription') and ${costEvents.inputTokens} = 0 and ${costEvents.cachedInputTokens} = 0
+      or (${costEvents.billingType} in ('metered_api', 'api', 'subscription')
+        and not (${costEvents.usageKind} = 'prompt_injection' and ${costEvents.biller} <> 'openrouter')
+        and ${costEvents.inputTokens} = 0 and ${costEvents.cachedInputTokens} = 0
         and ${costEvents.outputTokens} = 0))`;
     ledgerColumns[`unpriced${index}`] = sql`count(*) filter (where ${ledger} and ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included'
       and not ${exemptFromUnpricedBlock})::int`;
