@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { deflateRawSync } from "node:zlib";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { createSshCommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/ssh";
@@ -820,10 +819,8 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
   return treeBytes;
 }
 
-// Linux takes at most 128 KiB in one command argument, and as base64 the helper alone came close. It travels deflated.
-let archiveHelperArgument: string | undefined;
-const packedArchiveHelper = () => archiveHelperArgument ??= deflateRawSync(remoteWorkspaceArchiveScript()).toString("base64");
-
+// The helper travels in the command itself, and many providers send a command as one shell string. Linux takes at
+// most 131,071 bytes there. With the built helper and this script the string has about 119,000.
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
   options: { measureTree?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
@@ -836,13 +833,13 @@ async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: st
    const existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(existing&&(!existing.isFile()||existing.isSymbolicLink()))throw Error('unsafe');
    const temp=file+'.'+require('node:crypto').randomUUID()+'.tmp';
    // A failed write can leave partial bytes. Remove only the temporary file this run created.
-   try{await fs.writeFile(temp,require('node:zlib').inflateRawSync(Buffer.from(body,'base64')),{mode:0o600,flag:'wx'});await fs.rename(temp,file);}
+   try{await fs.writeFile(temp,Buffer.from(body,'base64'),{mode:0o600,flag:'wx'});await fs.rename(temp,file);}
    catch(e){if(e?.code!=='EEXIST')await fs.rm(temp,{force:true}).catch(()=>{});throw e;}
    if(limitText){const treeSize=await treeBytes(root,Number(limitText),${TREE_SIZE_BOUND_MS});
     await new Promise(done=>process.stdout.write(JSON.stringify({treeBytes:treeSize}),done));process.exit(0);}
   })().catch(error=>{const detail=failureDetail(error),message=diskFull(error)?${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_DISK_FULL)}
    :captureFailure(error)??'remote_workspace_capture_failed: stage=helper'+(detail?' '+detail:'');process.stderr.write(message);process.exitCode=1});`;
-  const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, packedArchiveHelper(),
+  const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64"),
     ...(options.measureTree ? [String(remoteWorkspaceTreeSizeLimit())] : [])]);
   let treeBytes: number | null = null;
   if (options.measureTree) {
