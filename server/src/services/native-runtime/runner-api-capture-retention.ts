@@ -27,17 +27,80 @@ function terminalRunStatusList() {
   return sql.join(TERMINAL_RUN_STATUSES.map(status => sql`${status}`), sql`, `);
 }
 
-export async function runnerApiCaptureUsageBytes(tx: Db, companyId: string): Promise<number> {
-  const [row] = await tx.execute<{ bytes: string | number }>(sql`select
-    coalesce((select sum(${assets.byteSize}) from ${assets}
-      where ${assets.companyId} = ${companyId}
+// Per database handle and company, never durable. Keep the cutoff at full
+// PostgreSQL precision so a row on the boundary cannot fall between reads.
+const WINDOW_MS = 10 * 60_000;
+const MAX_WINDOWS = 1024;
+type CaptureWindow = { bytes: number; cut: string; started: number };
+const windows = new WeakMap<Db, Map<string, CaptureWindow>>();
+
+const heldCaptureBytes = (companyId: string) => sql`coalesce((select sum(${runnerApiResponseReservations.reservedBytes})
+  from ${runnerApiResponseReservations} where ${runnerApiResponseReservations.companyId} = ${companyId}
+    and ${runnerApiResponseReservations.assetId} is null), 0)`;
+
+// All capture writers reserve before starting the asset transaction. An
+// insert holding the company lock cannot straddle this read. A transaction
+// waiting *for* that lock can have an old now(), though: keep the full size
+// of its older hold in the bound. Counting it again while it is still open
+// is conservative. Reclaimed uploads become pending holds, not assets.
+async function measureCaptures(tx: Db, companyId: string) {
+  const started = performance.now();
+  const [row] = await tx.execute<{ cut: string; older: string; bytes: string }>(sql`
+    select cut.at::text as cut, saved.older + held.older as older, saved.bytes + held.bytes as bytes
+    from (select now() - interval '10 minutes' as at) cut, lateral (
+      select coalesce(sum(${assets.byteSize}), 0) as bytes,
+        coalesce(sum(${assets.byteSize}) filter (where ${assets.createdAt} < cut.at), 0) as older
+      from ${assets} where ${assets.companyId} = ${companyId}
         and (${assets.objectKey} like ${`${companyId}/runner-api/%`}
           or exists (select 1 from ${runnerApiResponseReservations} capture
-            where capture.asset_id = ${assets.id} and capture.company_id = ${companyId}))), 0)
-    + coalesce((select sum(${runnerApiResponseReservations.reservedBytes}) from ${runnerApiResponseReservations}
-      where ${runnerApiResponseReservations.companyId} = ${companyId}
-        and ${runnerApiResponseReservations.assetId} is null), 0) as bytes`);
-  return Number(row?.bytes ?? 0);
+            where capture.asset_id = ${assets.id} and capture.company_id = ${companyId}))
+    ) saved, lateral (
+      select coalesce(sum(r.reserved_bytes), 0) as bytes,
+        coalesce(sum(r.reserved_bytes) filter (where r.created_at < cut.at
+          and r.pending_delete_object_key is null), 0) as older
+      from ${runnerApiResponseReservations} r where r.company_id = ${companyId} and r.asset_id is null
+    ) held`);
+  if (!row) throw new Error("Missing API capture measurement");
+  return { bytes: Number(row.bytes), window: { bytes: Number(row.older), cut: row.cut, started } };
+}
+
+export async function runnerApiCaptureUsageBytes(tx: Db, companyId: string): Promise<number> {
+  return (await measureCaptures(tx, companyId)).bytes;
+}
+
+/** Call under the company lock. A bound can only authorize a save, never
+ * decide to evict or refuse. Imports with preserved dates and live restores
+ * must restart readers or let their windows expire before resuming saves. */
+export async function checkRunnerApiCaptureRoom(
+  db: Db, tx: Db, companyId: string, needed: number, limit: number,
+) {
+  const cache = windows.get(db);
+  const old = cache?.get(companyId);
+  if (old && performance.now() - old.started < WINDOW_MS && old.bytes + needed <= limit) {
+    // A correlated lookup for legacy keys avoids hashing the entire link
+    // history on a generic plan. All open holds count regardless of age.
+    const [row] = await tx.execute<{ bytes: string }>(sql`
+      select coalesce(sum(${assets.byteSize}), 0) + ${heldCaptureBytes(companyId)} as bytes
+      from ${assets} where ${assets.companyId} = ${companyId} and ${assets.createdAt} >= ${old.cut}::timestamptz
+        and (${assets.objectKey} like ${`${companyId}/runner-api/%`}
+          or coalesce((select true from ${runnerApiResponseReservations} capture
+            where capture.asset_id = ${assets.id} and capture.company_id = ${companyId} limit 1), false))`);
+    const bound = old.bytes + Number(row?.bytes);
+    if (Number.isSafeInteger(bound) && bound >= 0 && bound + needed <= limit) return { fits: true } as const;
+  }
+
+  // Don't keep trying the shortcut when space is tight. Never publish a
+  // value from a transaction that aborted or an eviction retry.
+  cache?.delete(companyId);
+  const measured = await measureCaptures(tx, companyId);
+  const remember = () => {
+    if (!Number.isSafeInteger(measured.window.bytes) || measured.window.bytes < 0) return;
+    const entries = windows.get(db) ?? new Map<string, CaptureWindow>();
+    if (entries.size >= MAX_WINDOWS) entries.delete(entries.keys().next().value!);
+    entries.set(companyId, measured.window);
+    windows.set(db, entries);
+  };
+  return { fits: false, bytes: measured.bytes, remember } as const;
 }
 
 export async function markRunnerApiCaptureEvictions(tx: Db, companyId: string, neededBytes: number, now = new Date()) {

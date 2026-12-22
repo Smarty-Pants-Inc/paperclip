@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { assets, heartbeatRuns, issues, projects, runnerApiResponseReservations } from "@paperclipai/db";
+import { assets, createDb, heartbeatRuns, issues, projects, runnerApiResponseReservations } from "@paperclipai/db";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import type { ToolGatewayService } from "../tool-gateway.js";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
@@ -117,12 +117,15 @@ it("keeps an assigned-tool result capture older than an hour when retention runs
     status: "running", runtimeMode: "native", nativeIssueId: fixture.issueId, invocationSource: "assignment",
     triggerDetail: "system", contextSnapshot: { issueId: fixture.issueId } });
   await server.db.update(issues).set({ executionRunId: nextRunId }).where(eq(issues.id, fixture.issueId));
-  const admission = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, runId: nextRunId });
+  // The fixture has jumped forward beyond both the eviction age and the
+  // admission window. Reopen the aged data without the earlier client's state.
+  const reopened = createDb(server.databaseUrl);
+  const admission = new PaperclipRunnerToolAuthority(reopened, { ...fixture.authority.binding, runId: nextRunId });
 
   vi.stubEnv("PAPERCLIP_RUNNER_API_COMPANY_CAPTURE_MAX_BYTES", String(RUNNER_API_RESPONSE_MAX_BYTES));
   const admissionResult = await admission.execute({ tool: "call_api", callId: randomUUID(), arguments: {
     operationId: "GET /api/projects/{id}", pathParams: { id: fixture.projectId },
-  } });
+  } }).finally(() => reopened.$client.end());
 
   expect((await server.storage.headObject(fixture.companyId, keepAsset.objectKey)).exists).toBe(true);
   expect(await server.db.select().from(assets).where(eq(assets.id, keepId))).toHaveLength(1);
