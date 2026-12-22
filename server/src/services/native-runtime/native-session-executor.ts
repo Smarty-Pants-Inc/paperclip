@@ -392,7 +392,7 @@ import { databaseWorkScopeKey, subscribeDatabaseWork } from "@paperclipai/db/wor
 import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { importStoppedFollowerRecovery } from "./stopped-follower-recovery.js";
 import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type IdleTurnCut, type IdleTurnLaunchFence, type SavedPiTurn } from "./native-idle-turn-launch.js";
-import { idlePiHistory, savedPiHistory } from "./native-harness-session-export.js";
+import { idlePiHistory, IdlePiPrefixMismatch, savedPiHistory } from "./native-harness-session-export.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
@@ -26552,6 +26552,7 @@ async function createRunnerdBackendWithinSessionClaim(
               let completedAt: string | undefined;
               let handedOver = false;
               let lostDownload: Error | undefined;
+              let livePrefix: SavedPiTurn["prefix"] | undefined;
               const captureSettledState = async (attempt = 1) => {
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
@@ -26667,8 +26668,8 @@ async function createRunnerdBackendWithinSessionClaim(
                     }) ? await savedPiHistory({ ...historyInput, root: current }) : undefined;
                     const prefix = lostDownload
                       ? await savedPiHistory({ ...historyInput, root: pendingRoot, prefix: prior }, priorRoots)
-                      : await idlePiHistory({ ...historyInput, root: pendingRoot }, [...priorRoots, current]);
-                    if (lostDownload && (!prefix || !verified.runnerBytes || !verified.providerBytes ||
+                      : await idlePiHistory({ ...historyInput, root: pendingRoot, prefix: livePrefix }, [...priorRoots, current]);
+                    if ((lostDownload || livePrefix) && (!prefix || !verified.runnerBytes || !verified.providerBytes ||
                         !await checkLive(activeRemoteRunner, remoteStateDirectory, { sessionHash: idleHash(normalizedSessionId),
                           history: prefix.sha256, runner: idleHash(verified.runnerBytes), provider: idleHash(verified.providerBytes) }))) {
                       throw new Error("runner_warm_checkpoint_state_changed");
@@ -26698,20 +26699,30 @@ async function createRunnerdBackendWithinSessionClaim(
                     `[paperclip-runner] remote checkpoint read interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
                   ), REMOTE_CHECKPOINT_CAPTURE_RETRY_MS, allowTransportRetry,
                 ).catch(async error => {
-                  // Fork: one lost signed GET on the private copy. Start with
-                  // empty staging, recheck the exact cut before transfer, and
-                  // retain the live and copied journal checks after it. Keep
-                  // this attempt outside the transport retry loop.
-                  if (!lostDownload || error !== lostDownload) throw error;
+                  // A torn view of the right thread can take the lost GET's
+                  // one recapture only if the box still has every saved byte.
+                  // Pin the longest proven prefix across the second transfer.
+                  if (privateIdle && error instanceof IdlePiPrefixMismatch && checkpointable.runnerBytes && checkpointable.providerBytes) {
+                    for (const prefix of error.prefixes) {
+                      if (!await checkLive(activeRemoteRunner, remoteStateDirectory, {
+                        sessionHash: idleHash(nativeSessionKey(input.execution)), history: prefix.sha256,
+                        runner: idleHash(checkpointable.runnerBytes), provider: idleHash(checkpointable.providerBytes),
+                      }, prefix.bytes)) throw error;
+                      if (!livePrefix || prefix.bytes > livePrefix.bytes) livePrefix = prefix;
+                    }
+                  }
+                  if (!livePrefix && (!lostDownload || error !== lostDownload)) throw error;
                   const diagnostic = readEnvironmentSyncErrorDiagnostic(error);
                   const retryAfterMs = record(diagnostic).retryAfterMs;
                   logger.warn({ runId: runCtx.execution.binding.runId, httpStatus: diagnostic?.httpStatus,
                     retryAfterMs: Number.isSafeInteger(retryAfterMs) ? retryAfterMs : undefined },
-                    "Repeating the exited idle Runner's private capture after a lost signed download");
+                    livePrefix ? "Repeating the exited idle Runner's private capture after an incomplete transfer"
+                      : "Repeating the exited idle Runner's private capture after a lost signed download");
                   // The SDK hint may pace this already authorized read, never grant it.
                   if (typeof retryAfterMs === "number" && Number.isInteger(retryAfterMs) && retryAfterMs >= 1 && retryAfterMs <= 10_000) {
                     await delay(retryAfterMs, undefined, { signal: input.executionContext?.signal });
                   }
+                  // Fresh staging and journal checks; outside the retry loop.
                   return captureSettledState(2);
                 });
                 // Only the real suspended save publishes a transferred directory.

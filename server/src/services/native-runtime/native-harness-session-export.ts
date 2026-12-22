@@ -397,6 +397,14 @@ async function hasPiMember(root: string, session: string) {
   return true;
 }
 
+// Only a stable, readable copy with the correct thread can report this.
+// A foreign or unidentifiable header never authorizes a second transfer.
+export class IdlePiPrefixMismatch extends NativeHarnessSessionExportError {
+  constructor(readonly prefixes: NonNullable<PiHistoryInput["prefix"]>[]) {
+    super("export_session_identity_conflict");
+  }
+}
+
 async function requiredPiPrefixes(input: PiHistoryInput, priorRoots: string[]) {
   // Before rotating the private save, protect both it and the published
   // save. They may be different lengths, and either may be the newer one.
@@ -509,8 +517,11 @@ async function readPiHistory(input: PiHistoryInput, idle: boolean, prefixes: Non
     }
     const matches = identity && !header.includes(10) ? identity.matches(input.providerSessionId)
       : headerSessionId(header) === input.providerSessionId;
-    if (bytes !== before.size || before.size !== after.size || before.ctimeMs !== after.ctimeMs || entries < (idle ? 1 : 2) || !matches ||
-        checks.some(check => check.remaining || check.hash.digest("hex") !== check.sha256)) {
+    if (bytes !== before.size || before.size !== after.size || before.ctimeMs !== after.ctimeMs || entries < (idle ? 1 : 2) || !matches) {
+      return refuse("export_session_identity_conflict");
+    }
+    if (checks.some(check => check.remaining || check.hash.digest("hex") !== check.sha256)) {
+      if (idle) throw new IdlePiPrefixMismatch(prefixes);
       return refuse("export_session_identity_conflict");
     }
     return { bytes, sha256 };

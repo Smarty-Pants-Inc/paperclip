@@ -13,6 +13,7 @@ import { nativeSessionFailureSourceCode } from "./native-session-executor.js";
 suite("a restored Boat box loses its idle Runner before suspension", () => {
   const conversation = usePiBox();
   realProcessIt.each(["spool", "linked state", "header only", "long header", "ready whitespace", "suspended whitespace", "short ready view",
+    "short ready with private", "short ready with published", "short ready on box",
     "resume after refusal", "live after refusal", "missing after ready", "rewrite beyond header limit", "link inside backup"])(
     "preserves the idle conversation: %s", async mode => {
       const box = await conversation({ born: "uploaded", provider: "boat", separateController: true, spool: mode === "spool" });
@@ -35,7 +36,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
         const full = lines.join("\n") + "\n";
         await writeFile(box.transcriptPath, full);
         const sync = box.runner.syncOut!.bind(box.runner);
-        let privateCopy: string | undefined;
+        let privateCopy: string | undefined, publishedCopy: string | undefined;
         const cuts: string[] = [];
         box.runner.syncOut = async operations => {
           const archive = operations.flatMap(op => op.files).find(file => file.sourcePath === state && file.preserveSourceEntries);
@@ -45,8 +46,23 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           cuts.push(cut);
           if (cuts.length === 1 && mode.endsWith("after refusal")) throw new Error("fixture archive unavailable");
           if (mode === `${cut} whitespace`) await appendFile(journal, "\n");
-          const result = await sync(operations);
           const member = relative(state, box.transcriptPath), copy = join(archive.targetPath, member);
+          if (mode.startsWith("short ready ") && mode !== "short ready view" && cuts.length === 1) {
+            const warm = dirname(dirname(archive.targetPath));
+            privateCopy = join(warm, "current", "runner", member);
+            publishedCopy = join(dirname(warm), "current", "runner", member);
+            for (const prior of [privateCopy, publishedCopy]) {
+              if (mode === "short ready with private" && prior === publishedCopy) continue;
+              if (mode === "short ready with published" && prior === privateCopy) continue;
+              await mkdir(dirname(prior), { recursive: true });
+              await writeFile(prior, full);
+            }
+            // Only the transfer sees the short view, unless the box itself regressed.
+            await writeFile(box.transcriptPath, lines[0] + "\n");
+            try { return await sync(operations); }
+            finally { if (mode !== "short ready on box") await writeFile(box.transcriptPath, full); }
+          }
+          const result = await sync(operations);
           if (cut === "ready") {
             privateCopy = join(dirname(dirname(archive.targetPath)), "current", "runner", member);
             if (mode === "short ready view") await writeFile(copy, lines[0] + "\n");
@@ -98,6 +114,13 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
         const second = await box.send({ reply: "Next answer.", pack: box.packA, expectFailure: true });
         const log = await box.driverLog();
         const proof = JSON.stringify({ cuts, error: String(second.error), logs: box.logs.filter(line => line.includes("[paperclip-runner]")).slice(-6) });
+        if (mode === "short ready on box") {
+          expect(cuts, proof).toEqual(["ready"]);
+          expect(second.error, proof).not.toBeNull();
+          for (const prior of [privateCopy!, publishedCopy!]) expect(await readFile(prior, "utf8")).toBe(full);
+          expect(log.filter(row => row.event === "turn/start")).toHaveLength(1);
+          return;
+        }
         if (["missing after ready", "rewrite beyond header limit", "link inside backup"].includes(mode)) {
           expect(cuts, proof).toEqual(["ready", "suspended"]);
           expect(second.error, proof).not.toBeNull();
@@ -111,6 +134,13 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
         const thread = log.find(row => row.event === "thread/start")!.thread;
         expect(log.filter(row => row.event === "thread/resume").at(-1)).toMatchObject({ thread, replies: mode === "header only" ? [] : [reply] });
         expect(log.filter(row => row.event === "turn/start").map(row => row.thread)).toEqual([thread, thread]);
+        if (mode.startsWith("short ready with")) {
+          expect(cuts, proof).toEqual(["ready", "ready", "suspended"]);
+          expect((await readFile(publishedCopy!, "utf8")).startsWith(full)).toBe(true);
+          await box.send({ reply: "Third answer.", pack: box.packA });
+          expect((await box.driverLog()).filter(row => row.event === "turn/start").map(row => row.thread)).toEqual([thread, thread, thread]);
+          expect(await box.transcript()).toEqual([reply, "Next answer.", "Third answer."]);
+        }
       } finally { await box.close(); }
     }, 180_000);
 

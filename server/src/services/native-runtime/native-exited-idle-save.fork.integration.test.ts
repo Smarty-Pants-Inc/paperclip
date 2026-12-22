@@ -309,7 +309,10 @@ suite("published idle turn after a failed transfer", () => {
         const keep = fault === "ready append" || fault === "ready long matching";
         if (keep) await expect(prepare).resolves.toHaveProperty("recoverSession");
         else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
-        expect({ admissions, transfers }).toEqual({ admissions: keep ? 1 : 0, transfers: 1 });
+        // A transfer that hides live history gets one more read, not a
+        // publication. A foreign thread fails without a second transfer.
+        const tornView = !keep && fault !== "ready long foreign";
+        expect({ admissions, transfers }).toEqual({ admissions: keep ? 1 : 0, transfers: tornView ? 2 : 1 });
         expect(await readFile(join(captureRoot, "runner", transcript), "utf8")).toBe(fault === "ready published newer" ? previousHistory : history);
         expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe(publishedBehind ? previousHistory : history);
         return;
