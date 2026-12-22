@@ -24,7 +24,7 @@ import {
   currentContinuationOrigins,
   deliveredContinuationCommentIds,
 } from "./execution-continuation.js";
-import { parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
+import { answerStartsNoRun, parseQuestionInteractionAnswers, pendingReviewQuestionPayload } from "./question-interaction-answers.js";
 import { bindQualityReview, requiredQualityReview } from "./required-quality-review.js";
 import { resolveChatTaskAssignment } from "./chat-task-assignment.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -199,7 +199,7 @@ import {
 } from "./issues.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
-import { cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
+import { cardHoldsUnsettledInput, cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import {
   cancelPendingIssueInteractionChatPublications,
   enqueueIssueInteractionChatPublications,
@@ -511,12 +511,16 @@ export function resolveInteractionPolicy(args: {
   governance: InteractionResolverGovernance;
   hasToolAction: boolean;
   hasSecretProposal?: boolean;
+  /** An agent raised an ask_user_questions card on a task owned by a person. */
+  agentQuestionOnPersonTask?: boolean;
 }) {
   const kindGovernance = args.governance[args.kind];
   const requestedPolicyInput =
     args.requested ??
-    kindGovernance?.defaultPolicy ??
-    DEFAULT_RESOLVER_POLICY_BY_KIND[args.kind];
+    (args.agentQuestionOnPersonTask
+      ? "human_only"
+      : kindGovernance?.defaultPolicy ??
+        DEFAULT_RESOLVER_POLICY_BY_KIND[args.kind]);
   const requestedResolverPolicy =
     normalizeIssueThreadInteractionResolverPolicy(requestedPolicyInput);
   const resolverPolicyProvenance: IssueThreadInteractionResolverPolicyProvenance =
@@ -707,10 +711,14 @@ function isEquivalentCreateRequest(
   input: CreateIssueThreadInteraction,
   actor: InteractionActor,
   defaultAddresseeUserId: string | null = null,
+  inheritedQuestionPolicy = false,
 ) {
   return (
     row.kind === input.kind &&
-    row.requestedResolverPolicy === input.resolverPolicy &&
+    // Fork: a question's default depends on who is on the task. The card keeps the one it was made with, so a
+    // request that names no policy still finds it after the person has left the task, or after an update.
+    (row.requestedResolverPolicy === input.resolverPolicy ||
+      (inheritedQuestionPolicy && row.resolverPolicyProvenance === "inherited")) &&
     (row.addresseeAgentId ?? null) === (input.addresseeAgentId ?? null) &&
     (row.addresseeUserId ?? defaultAddresseeUserId) === (input.addresseeUserId ?? defaultAddresseeUserId) &&
     row.continuationPolicy === input.continuationPolicy &&
@@ -5554,13 +5562,19 @@ export function issueThreadInteractionService(
       // Chat ownership is server-owned and immutable. Ordinary human questions
       // must not depend on a model copying an opaque user identity correctly.
       let defaultAddresseeUserId: string | null = null;
-      if (data.kind === "ask_user_questions" && !data.addresseeAgentId) {
-        const [conversation] = await db
-          .select({ agentId: issues.conversationAgentId, userId: issues.conversationUserId })
+      let agentQuestionOnPersonTask = false;
+      if (data.kind === "ask_user_questions") {
+        const [questionIssue] = await db
+          .select({
+            agentId: issues.conversationAgentId,
+            userId: issues.conversationUserId,
+            createdByUserId: issues.createdByUserId,
+            assigneeUserId: issues.assigneeUserId,
+          })
           .from(issues)
           .where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
-        if (conversation?.agentId && conversation.userId) {
-          defaultAddresseeUserId = conversation.userId;
+        if (!data.addresseeAgentId && questionIssue?.agentId && questionIssue.userId) {
+          defaultAddresseeUserId = questionIssue.userId;
           if (data.addresseeUserId && data.addresseeUserId !== defaultAddresseeUserId) {
             throw unprocessable("Chat questions must address the conversation owner; omit addresseeUserId", {
               code: "interaction_chat_addressee_mismatch",
@@ -5568,6 +5582,12 @@ export function issueThreadInteractionService(
           }
           data.addresseeUserId = defaultAddresseeUserId;
         }
+        // Fork: an agent's question to nobody in particular, or to a person. One it puts to another agent stays that agent's.
+        agentQuestionOnPersonTask =
+          Boolean(actor.agentId) &&
+          !actor.userId &&
+          !data.addresseeAgentId &&
+          Boolean(questionIssue?.createdByUserId || questionIssue?.assigneeUserId);
       }
       const usedDeprecatedResolverPolicyAlias =
         data.resolverPolicy === "board_or_agents" ||
@@ -5590,7 +5610,9 @@ export function issueThreadInteractionService(
         hasSecretProposal:
           data.kind === "request_confirmation" &&
           data.payload.secretProposal !== undefined,
+        agentQuestionOnPersonTask,
       });
+      const inheritedQuestionPolicy = data.kind === "ask_user_questions" && !data.resolverPolicy;
       const normalizedData = {
         ...data,
         resolverPolicy: policy.requestedResolverPolicy,
@@ -5662,7 +5684,7 @@ export function issueThreadInteractionService(
           idempotencyKey: normalizedData.idempotencyKey,
         });
         if (existing) {
-          if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
+          if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) {
             if (!options.replayAcceptedInteractionIds?.includes(existing.id)) {
               throw conflict(
                 "Interaction idempotency key already exists for a different request",
@@ -5810,7 +5832,7 @@ export function issueThreadInteractionService(
             if (existing) {
               const acceptedReplay = await isEquivalentAcceptedReplay(tx as unknown as Db, existing, normalizedData, actor,
                 options.replayAcceptedInteractionIds, defaultAddresseeUserId);
-              if ((options.requireAcceptedReplay || !isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) && !acceptedReplay) {
+              if ((options.requireAcceptedReplay || !isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) && !acceptedReplay) {
                 throw conflict("Interaction idempotency key already exists for a different request", { idempotencyKey: normalizedData.idempotencyKey });
               }
               if (acceptedReplay) return { row: existing, supersededRows: [], reused: true };
@@ -6111,7 +6133,7 @@ export function issueThreadInteractionService(
           idempotencyKey: normalizedData.idempotencyKey,
         });
         if (!existing) throw error;
-        if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId)) {
+        if (!isEquivalentCreateRequest(existing, normalizedData, actor, defaultAddresseeUserId, inheritedQuestionPolicy)) {
           throw conflict(
             "Interaction idempotency key already exists for a different request",
             {
@@ -7713,10 +7735,14 @@ export function issueThreadInteractionService(
         // This answer updates conversation history only. It must not resume
         // the completed source run or enqueue new work for the closed task.
         if (!historicalAnswer) {
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
-          await tx
-            .insert(issueQuestionResponseDeliveries)
-            .values(questionResponseDeliveryValues(answered));
+          // Ours: no delivery, so no run, for an answer nobody waits for; input its turn held on the card still needs that run.
+          if (!answerStartsNoRun(answered) || (answered.sourceRunId && await cardHoldsUnsettledInput(tx as unknown as Db,
+            { companyId: issue.companyId, cardId: row.id, runId: answered.sourceRunId }))) {
+            await notifyDeliveryWork(tx, DELIVERY_QUEUES.question);
+            await tx
+              .insert(issueQuestionResponseDeliveries)
+              .values(questionResponseDeliveryValues(answered));
+          }
           const answeredBoardEvent = await appendInteractionResolvedBoardEvent(
             tx as unknown as Db,
             {

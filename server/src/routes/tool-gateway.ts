@@ -3,6 +3,8 @@ import { assertSupportSessionMayMintCredentials, isCloudSupportSession, SUPPORT_
 import { Router, type Request, type Response } from "express";
 import { and, desc, eq, gte, ilike, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { JsonRpcCallError, readHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
+import { newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { agents, companies, toolApplications, toolCallEvents, toolConnections, toolInvocations, toolRuntimeSlots } from "@paperclipai/db";
 import {
   humanizeConnectionDisplayName,
@@ -21,8 +23,9 @@ import { forbidden, HttpError } from "../errors.js";
 import { accessService } from "../services/index.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
+import { readCallTextVisibility, withheldSummary, withheldText } from "../services/tool-access/activity/call-text-visibility.js";
 import { TOOL_CALL_REFUSAL_REASON_CODES } from "../services/tool-call-refusals.js";
-import { logger } from "../middleware/logger.js";
+import { logger, logPluginMessage } from "../middleware/logger.js";
 
 const TOOL_ACTIVITY_EVENT_TYPES = [
   "call_completed",
@@ -426,7 +429,12 @@ function sendGatewayError(res: import("express").Response, err: unknown) {
     res.status(err.status).json({ error: err.message, ...details });
     return;
   }
-  logger.error({ err }, "Tool gateway request failed");
+  if (readHostCallPolicyRefusal(err) === "settings_operator_managed" && newPrivateRootsDisabled()) {
+    res.status(403).json({ code: "settings_operator_managed", message: "This action is disabled by the hosting operator." });
+    return;
+  }
+  if (err instanceof JsonRpcCallError) logPluginMessage(logger, { err }, "Tool gateway request failed");
+  else logger.error({ err }, "Tool gateway request failed");
   res.status(500).json({ error: "Internal server error" });
 }
 
@@ -1176,6 +1184,11 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         ? await db.select({ id: toolApplications.id, name: toolApplications.name }).from(toolApplications)
           .where(and(eq(toolApplications.companyId, companyId), inArray(toolApplications.id, allApplicationIds)))
         : [];
+      // A reader that does not hold a call's connection gets its hash, size and outcome, not its text (call-text-visibility.ts).
+      const mayReadText = await readCallTextVisibility(db, {
+        companyId, actor: req.actor,
+        connectionIds: visible.flatMap((item) => item.kind === "call" ? [item.item.row.connectionId ?? item.item.invocationConnectionId] : []),
+      });
       const agentsById = new Map(agentRows.map((row) => [row.id, row]));
       const applicationsById = new Map(applicationRows.map((row) => [row.id, row]));
       const connectionsById = new Map(connectionRows.map((row) => [row.id, row]));
@@ -1224,6 +1237,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
         const agentId = row.agentId ?? item.invocationAgentId;
         const connectionId = row.connectionId ?? item.invocationConnectionId;
         const connection = connectionId ? connectionsById.get(connectionId) ?? null : null;
+        const textVisible = mayReadText({ connectionId, agentId });
         const applicationId = row.applicationId ?? item.invocationApplicationId ?? connection?.applicationId ?? null;
         const application = applicationId ? applicationsById.get(applicationId) ?? null : null;
         const rawToolName = row.toolName ?? item.invocationToolName;
@@ -1247,11 +1261,11 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
           decision: row.decision,
           matchedPolicyIds: row.matchedPolicyIds,
           reasonCode: row.reasonCode,
-          argumentsSummary: row.argumentsSummary ?? row.requestSummary,
-          resultSummary: row.resultSummary,
+          argumentsSummary: textVisible ? row.argumentsSummary ?? row.requestSummary : withheldSummary(row.argumentsSummary ?? row.requestSummary),
+          resultSummary: textVisible ? row.resultSummary : withheldSummary(row.resultSummary),
           latencyMs: row.latencyMs,
           errorCode: row.errorCode,
-          errorMessage: row.errorMessage,
+          errorMessage: textVisible ? row.errorMessage : withheldText(row.errorMessage),
         };
         return {
           id: row.id,
@@ -1282,11 +1296,11 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
                 status: item.invocationStatus,
                 policyDecision: item.invocationPolicyDecision,
                 approvalState: item.invocationApprovalState,
-                argumentsSummary: item.invocationArgumentsSummary,
-                resultSummary: item.invocationResultSummary,
+                argumentsSummary: textVisible ? item.invocationArgumentsSummary : withheldSummary(item.invocationArgumentsSummary),
+                resultSummary: textVisible ? item.invocationResultSummary : withheldSummary(item.invocationResultSummary),
                 resultSizeBytes: item.invocationResultSizeBytes,
                 errorCode: item.invocationErrorCode,
-                errorMessage: item.invocationErrorMessage,
+                errorMessage: textVisible ? item.invocationErrorMessage : withheldText(item.invocationErrorMessage),
                 startedAt: item.invocationStartedAt,
                 completedAt: item.invocationCompletedAt,
               }
