@@ -14374,7 +14374,8 @@ export function issueService(db: Db) {
         : body;
       const redactedBody = redactCurrentUserText(linkedBody, currentUserRedactionOptions);
       if (authorKeyed) {
-        const [existing] = await dbOrTx.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
+        const [existing] = await dbOrTx.select().from(issueComments).where(and(
+          eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issueId),
           actor.userId ? eq(issueComments.authorUserId, actor.userId) : eq(issueComments.authorAgentId, actor.agentId!),
           eq(issueComments.clientRequestId, options!.clientRequestId!)));
         if (existing) {

@@ -83,12 +83,12 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
           .where(and(eq(issueAttachments.companyId, f.companyId), eq(issueAttachments.issueCommentId, commentId)));
         return rows.map(row => row.id).sort();
       },
+      wakes: async () => (await server.db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, assigneeId)))).map(wake => wake.payload?.commentId ?? null),
       /** Every wake names its comment, so a later comment's wake proves that the ones before it were decided. */
       async wokenFor(lastCommentId: string) {
-        const ids = async () => (await server.db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests)
-          .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, assigneeId)))).map(wake => wake.payload?.commentId);
-        await expect.poll(ids, { timeout: 5_000 }).toContain(lastCommentId);
-        return (await ids()).sort();
+        await expect.poll(this.wakes, { timeout: 5_000 }).toContain(lastCommentId);
+        return (await this.wakes()).sort();
       },
       set: (patch: Partial<typeof issues.$inferInsert>, id: string = taskId) => server.db.update(issues).set(patch).where(task(id)),
       status: async (id: string = taskId) => (await server.db.select({ status: issues.status }).from(issues).where(task(id)))[0]!.status,
@@ -108,6 +108,18 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
       await beforeRelease?.();
     });
     return copies;
+  }
+
+  /** Runs `during` while each new "comment added" activity row first runs this statement in PostgreSQL. */
+  async function withActivityTrigger<T>(statement: string, during: () => Promise<T>) {
+    await server.db.execute(sql.raw(`create or replace function on_comment_activity() returns trigger language plpgsql as $$
+      begin if new.action = 'issue.comment_added' then ${statement}; end if; return new; end $$`));
+    await server.db.execute(sql.raw("create trigger on_comment_activity before insert on activity_log for each row execute function on_comment_activity()"));
+    try {
+      return await during();
+    } finally {
+      await server.db.execute(sql.raw("drop trigger on_comment_activity on activity_log"));
+    }
   }
 
   describe.each([
@@ -168,6 +180,38 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
       expect(await t.status()).toBe("done");
     }, 30_000);
 
+    it("delivers the comment on a retry when the first request failed after it was saved, and only once", async () => {
+      const t = await setUp();
+      const first = await withActivityTrigger("raise exception 'the activity log is not available'", () => t.send(method, "The build passed", uuid(1)));
+      expect(first.status).toBe(500);
+      const [saved] = await t.comments();
+      expect(await t.wakes()).toEqual([]);
+      const retry = await t.send(method, "The build passed", uuid(1));
+      expect(retry).toEqual({ status: ok, commentId: saved!.id, error: undefined });
+      expect(await t.wokenFor(saved!.id)).toEqual([saved!.id]);
+      expect(await t.send(method, "The build passed", uuid(1))).toEqual(retry);
+      const next = await t.send(method, "The release is out", uuid(2));
+      expect(await t.wokenFor(next.commentId!)).toEqual([saved!.id, next.commentId].sort());
+      expect(await t.comments()).toHaveLength(2);
+      if (method === "POST") expect(await t.activity()).toEqual([saved!.id, next.commentId]);
+    }, 30_000);
+
+    it("keeps two companies apart when their agents use the same id", async () => {
+      const [ours, theirs] = [await setUp(), await setUp()];
+      const own = await ours.send(method, "Our numbers", uuid(1));
+      expect(own.status).toBe(ok);
+      const across = await theirs.send(method, "Our numbers", uuid(1), {}, ours.taskId);
+      expect([403, 404]).toContain(across.status);
+      expect(across.commentId).toBeUndefined();
+      const other = await theirs.send(method, "Our numbers", uuid(1));
+      expect(other.status).toBe(ok);
+      expect(other.commentId).not.toBe(own.commentId);
+      expect(await ours.comments()).toEqual([{ id: own.commentId, body: "Our numbers" }]);
+      expect(await theirs.comments()).toEqual([{ id: other.commentId, body: "Our numbers" }]);
+      expect(await theirs.wokenFor(other.commentId!)).toEqual([other.commentId]);
+      expect(await ours.wokenFor(own.commentId!)).toEqual([own.commentId]);
+    }, 30_000);
+
     it("saves one comment and one wake for two copies sent at once", async () => {
       const t = await setUp();
       const [first, second] = await Promise.all(await twoAtOnce(t.taskId, () => t.send(method, "The build passed", uuid(1))));
@@ -183,10 +227,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
   it("does not answer the second of two copies before the comment's activity is saved", async () => {
     const t = await setUp();
     const key = 19511;
-    await server.db.execute(sql.raw(`create or replace function hold_comment_activity() returns trigger language plpgsql as $$
-      begin if new.action = 'issue.comment_added' then perform pg_advisory_xact_lock_shared(${key}); end if; return new; end $$`));
-    await server.db.execute(sql.raw("create trigger hold_comment_activity before insert on activity_log for each row execute function hold_comment_activity()"));
-    try {
+    await withActivityTrigger(`perform pg_advisory_xact_lock_shared(${key})`, async () => {
       const answers: Sent[] = [];
       let copies: Array<Promise<Sent>> = [];
       await server.db.transaction(async tx => {
@@ -200,9 +241,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
       expect(first!.status).toBe(201);
       expect(second).toEqual(first);
       expect(await t.activity()).toEqual([first!.commentId]);
-    } finally {
-      await server.db.execute(sql.raw("drop trigger hold_comment_activity on activity_log"));
-    }
+    });
   }, 30_000);
 
   it("records one approval for two copies of an approving comment", async () => {
@@ -221,6 +260,24 @@ describe.skipIf(!recoveryPostgresSupport.supported)("an agent's own comment requ
     expect(await t.status()).toBe("done");
     expect(await server.db.select({ outcome: issueExecutionDecisions.outcome }).from(issueExecutionDecisions)
       .where(and(eq(issueExecutionDecisions.companyId, t.f.companyId), eq(issueExecutionDecisions.issueId, t.taskId)))).toEqual([{ outcome: "approved" }]);
+  }, 30_000);
+
+  it("wakes the next reviewer once for an approving comment and its repeat", async () => {
+    const t = await setUp();
+    const policy = normalizeIssueExecutionPolicy({ stages: [t.f.agentId, t.assigneeId].map(agentId => (
+      { id: randomUUID(), type: "review", participants: [{ type: "agent", agentId }] })) })!;
+    await t.set({
+      status: "in_review", assigneeAgentId: t.f.agentId, executionPolicy: policy as unknown as Record<string, unknown>,
+      executionState: { status: "pending", currentStageId: policy.stages[0]!.id, currentStageIndex: 0, currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: t.f.agentId, userId: null }, returnAssignee: null, reviewRequest: null,
+        completedStageIds: [], lastDecisionId: null, lastDecisionOutcome: null },
+    });
+    const first = await t.send("POST", "## Review: APPROVED\n\nLooks good.", uuid(1));
+    expect(first.status).toBe(201);
+    await expect.poll(t.wakes, { timeout: 5_000 }).toHaveLength(1);
+    expect(await t.send("POST", "## Review: APPROVED\n\nLooks good.", uuid(1))).toEqual(first);
+    const next = await t.send("POST", "One more note", uuid(2));
+    expect(await t.wokenFor(next.commentId!)).toHaveLength(2);
   }, 30_000);
 
   it("Control: a readable id keeps the same text under two ids as two comments", async () => {
