@@ -2,10 +2,10 @@
 // cases put a made-up sandbox address in front of a real local Runner: a TLS edge that turns dials away for a whole
 // shut-out and then forwards them. The real transport launches the Runner, and the real ingress loop dials it, on the
 // real clock. The start must reach that same Runner on its first attempt, without hammering the edge.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { connect, createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -14,6 +14,8 @@ import type { Duplex } from "node:stream";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createCapabilityRunnerdCodexTransport } from "@paperclipai/paperclip-runner/live";
+import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { createRemoteRunnerProcessLauncher } from "../services/native-runtime/native-session-executor.js";
 import { createPluginRunnerTaskOwner } from "../services/native-runtime/plugin-runner-task.js";
 import { connectRunnerPrpIngress, type RunnerPrpOutboundHandle } from "./runner-prp-outbound.js";
 
@@ -26,9 +28,13 @@ const RETRY_AFTER_S: Partial<Record<Edge, number>> = { retry_after: 7, retry_soo
 type Dial = { at: number; outcome: "refused" | "held" | "forwarded" | "not_listening" };
 
 describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dial through a provider shut-out", () => {
-  let scratch: string, key: Buffer, cert: Buffer, oldCAs: string[] = [], oldAgent = https.globalAgent;
+  let scratch: string, blind: string, key: Buffer, cert: Buffer, oldCAs: string[] = [], oldAgent = https.globalAgent;
   beforeAll(async () => {
     scratch = await mkdtemp(join(tmpdir(), "dial-window-"));
+    // A slow sandbox whose search of the port table finds nothing.
+    blind = join(scratch, "blind");
+    await mkdir(blind);
+    await writeFile(join(blind, "grep"), `#!/bin/sh\ncase "$*" in *" 0A "*) sleep 0.1; exit 1 ;; esac\nPATH=\${PATH#*:} exec grep "$@"\n`, { mode: 0o755 });
     const keyPath = join(scratch, "tls.key"), certPath = join(scratch, "tls.crt");
     execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", keyPath, "-out", certPath,
       "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost"], { stdio: "ignore" });
@@ -101,8 +107,26 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     try { process.kill(pid, 0); return true; } catch { return false; }
   }
 
-  type Tune = { stopAfterMs?: number; startupDeadlineMs?: number; recoveryGraceMs?: number; dropOnceLive?: boolean; listensAfterMs?: number };
-  async function start(edge: Edge, shutOutMs: number, { stopAfterMs, dropOnceLive, listensAfterMs, ...waits }: Tune = {}) {
+  /** The sandbox's command call: the launch command reaches the box after `arrivesAfterMs`. With `answers` false the call
+   * never comes back, as with a provider that waits for the background process too. */
+  type Box = { arrivesAfterMs: number; answers?: boolean; cannotSay?: boolean; launchMs?: number };
+  const boxExecute = (box: Box): CommandManagedRuntimeRunner["execute"] => async request => {
+    const sentAt = Date.now();
+    const launch = request.args?.[2] === "paperclip-runner-launch";
+    if (launch) await new Promise(done => setTimeout(done, box.arrivesAfterMs));
+    const result = await new Promise<Awaited<ReturnType<CommandManagedRuntimeRunner["execute"]>>>(done => {
+      const child = spawn(request.command, request.args ?? [], { cwd: request.cwd, env: { ...process.env, ...request.env,
+        ...(launch && box.cannotSay ? { PATH: `${blind}:${process.env.PATH}` } : {}) }, stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "", stderr = "";
+      child.stdout.on("data", chunk => { stdout += String(chunk); }); child.stderr.on("data", chunk => { stderr += String(chunk); });
+      child.once("close", (code, signal) => done({ exitCode: code, signal, timedOut: false, pid: child.pid ?? null, startedAt: null, stdout, stderr }));
+    });
+    if (launch) box.launchMs = Date.now() - sentAt;
+    return launch && box.answers === false ? new Promise(() => undefined) : result;
+  };
+
+  type Tune = { box?: Box; stopAfterMs?: number; startupDeadlineMs?: number; recoveryGraceMs?: number; dropOnceLive?: boolean; listensAfterMs?: number };
+  async function start(edge: Edge, shutOutMs: number, { box, stopAfterMs, dropOnceLive, listensAfterMs, ...waits }: Tune = {}) {
     const stateDirectory = await mkdtemp(join(scratch, "runner-"));
     const runnerPort = await freePort();
     const address = await sandboxAddress(edge, runnerPort, shutOutMs);
@@ -114,23 +138,37 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     const runId = randomUUID(), listenPath = `/api/runner/v1/connect/${runId}`;
     const endpoint = { kind: "authenticated_websocket" as const, websocketUrl: address.url(listenPath), secretHeaders: [],
       generation: "generation-1", refresh: async () => endpoint, close: async () => undefined };
+    const runnerInstanceId = `runner-${randomUUID()}`;
+    let started: () => void = () => undefined;
+    const processStarted = box ? new Promise<void>(done => { started = done; }) : null;
     const { transport, evidence } = createCapabilityRunnerdCodexTransport({
+      // The product's own launch command, run by a real shell; it starts the same real Runner.
+      ...(box ? { runnerProcessLauncher: createRemoteRunnerProcessLauncher({
+        target: { kind: "remote", transport: "sandbox", environmentId: "environment", leaseId: "lease", remoteCwd: stateDirectory },
+        runner: { execute: boxExecute(box) }, remoteBinary: runnerBinary, stateDirectory,
+        processIdentityPath: join(stateDirectory, "runner-process.identity"), diagnosticsDirectory: join(stateDirectory, "diagnostics"),
+        runnerInstanceId, onRunnerProcessSpawned: () => started() }) } : {}),
       runnerBinary, codexCommand: fakeCodex, codexArgs: ["--state-file", join(stateDirectory, "fake-codex-state.json")],
       stateDirectory, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 600_000 },
-      prpIdentity: { runnerInstanceId: `runner-${randomUUID()}`, environmentLeaseId: "lease-1", runId,
+      prpIdentity: { runnerInstanceId, environmentLeaseId: "lease-1", runId,
         normalizedSessionId: `session-${randomUUID()}`, turnId: "turn-1", itemId: "item-1" },
       controlPlaneRegistration: async authority => {
         launches += 1;
         return {
           connection: { mode: "listen" as const, listenAddress: "127.0.0.1" as const, listenPort: runnerPort, listenPath },
           activate: () => {
-            outbound = connectRunnerPrpIngress({ authority, endpoint, ...waits, runnerJustLaunched: true,
-              onStateChange: state => { states.push(state); }, onDialRefused: refusal => { refusals.push(refusal); } });
-            activatedAt = Date.now();
-            if (listensAfterMs !== undefined) address.openAt(activatedAt + listensAfterMs);
+            const dial = () => {
+              outbound = connectRunnerPrpIngress({ authority, endpoint, ...waits, runnerJustLaunched: !box,
+                onStateChange: state => { states.push(state); }, onDialRefused: refusal => { refusals.push(refusal); } });
+              activatedAt = Date.now();
+              if (listensAfterMs !== undefined) address.openAt(activatedAt + listensAfterMs);
+            };
+            // As the execution driver does: dial once the launch says so.
+            if (processStarted) void processStarted.then(dial); else dial();
           },
-          ready: async () => { await outbound!.ready; },
+          ready: async () => { await processStarted; await outbound!.ready; },
           get failure() { return outbound?.failure; },
+          quiesce: () => { outbound?.quiesce(); },
           startupFailureCode: "runner_ingress_unavailable" as const,
           release: async () => { await outbound?.close(); },
         };
@@ -344,5 +382,26 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
     const gaps = o.dials.slice(1).map((dial, index) => dial.at - o.dials[index]!.at);
     expect(o.dials.length).toBeGreaterThanOrEqual(3);
     expect(gaps.sort((a, b) => a - b)[Math.floor(gaps.length / 2)]!).toBeLessThan(600);
+  }, 60_000);
+
+  it.each([["a quick box", 50], ["a slow box", 1_200]] as const)("never dials a Runner before it listens on %s", async (_name, arrivesAfterMs) => {
+    const o = await start("starting", 0, { box: { arrivesAfterMs } });
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1, refusals: [] });
+    expect(o.dials.map(dial => dial.outcome)).toEqual(["forwarded"]);
+  }, 60_000);
+
+  it("still reaches the Runner when the box never answers the launch command", async () => {
+    const o = await start("starting", 0, { box: { arrivesAfterMs: 50, answers: false } });
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1, refusals: [] });
+    expect(o.elapsedMs).toBeLessThan(10_000);
+  }, 60_000);
+
+  it("dials about 2 s after the launch when the box can't say whether the Runner listens", async () => {
+    const box: Box = { arrivesAfterMs: 50, cannotSay: true };
+    const o = await start("starting", 0, { box });
+    expect(o).toMatchObject({ error: null, thread: "codex-thread-1", launches: 1, refusals: [] });
+    expect(o.dials.map(dial => dial.outcome)).toEqual(["forwarded"]);
+    expect(box.launchMs!).toBeGreaterThanOrEqual(1_900);
+    expect(box.launchMs!).toBeLessThan(4_500);
   }, 60_000);
 });
