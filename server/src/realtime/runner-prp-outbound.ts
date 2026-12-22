@@ -712,9 +712,10 @@ export function connectRunnerPrpIngress(input: {
           await delay(redialInMs, abort.signal);
           continue;
         }
-        const fast = !readySettled && attempt < STARTUP_FAST_REDIALS;
+        // Fork: only where the launch can't say when its Runner listens; anywhere else the backoff is enough.
+        const fast = input.runnerJustLaunched === true && !readySettled && attempt < STARTUP_FAST_REDIALS;
         const base = fast ? STARTUP_REDIAL_MS : RECONNECT_DELAYS_MS[
-          Math.min(readySettled ? attempt : attempt - STARTUP_FAST_REDIALS, RECONNECT_DELAYS_MS.length - 1)
+          Math.min(readySettled || !input.runnerJustLaunched ? attempt : attempt - STARTUP_FAST_REDIALS, RECONNECT_DELAYS_MS.length - 1)
         ]!;
         attempt += 1;
         await delay(Math.max(1, Math.round(base * (0.75 + random() * 0.5))), abort.signal);
