@@ -14,6 +14,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS,
   PRIMARY_AGENT_LINK_DELIVERY_DEADLINE_MS,
   PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS,
   PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES as CODES,
@@ -179,7 +180,9 @@ async function liveRun(tx: Db, actor: PrimaryAgentLinkMessageActor, lock: boolea
   const query = tx.select({ run: heartbeatRuns, agent: agents }).from(heartbeatRuns)
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
     .where(runWhere);
-  const [context] = lock ? await query.for("no key update") : await query;
+  // The run's row alone. A starting run takes its task first and then its agent; this takes tasks after this line, so holding the
+  // agent's row here as well could end in a deadlock, and the run that a message woke would fail without reading it.
+  const [context] = lock ? await query.for("no key update", { of: heartbeatRuns }) : await query;
   const sourceId = context && runTask(context.run);
   if (!context || typeof sourceId !== "string" || !isUuidLike(sourceId)) {
     throw refuse(403, CODES.runNotTaskBound, "Primary agent link messages require a task-bound run.");
@@ -416,6 +419,14 @@ registerPrimaryAgentLinkStopHandler(async (tx, { companyId, linkIds, reason }) =
   }
 });
 
+/** A message that may have arrived is not tried or looked at any more. It keeps saying so; its sender may still send it again. */
+async function leaveUnanswered(tx: Db, row: MessageRow) {
+  const [left] = await tx.update(primaryAgentLinkMessages).set({
+    reason: UNANSWERED, inFlightAt: null, nextAttemptAt: null, deadlineAt: null, updatedAt: new Date(),
+  }).where(messageIn(row)).returning();
+  return left!;
+}
+
 function retryAt(attempts: number, from: Date) {
   const schedule = PRIMARY_AGENT_LINK_RETRY_SCHEDULE_MS;
   const delay = schedule[Math.min(Math.max(attempts - 1, 0), schedule.length - 1)]!;
@@ -447,7 +458,7 @@ function settlementReason(value: string | null): string | null {
  * One that got no answer before is asked about once more on its old generations when the new ones are confirmed: the other
  * server answers `delivered` if it has it, and otherwise refuses it as stale, so it cannot arrive late.
  */
-async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "id">, options: { helloFirst?: boolean } = {}): Promise<MessageRow | null> {
+async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "id">, options: { helloFirst?: boolean; due?: boolean } = {}): Promise<MessageRow | null> {
   const prepared = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     const [peek] = await tx.select().from(primaryAgentLinkMessages).where(messageIn(target));
@@ -457,12 +468,14 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
     if (!row || row.state !== "not_confirmed" || !evaluation) return { row: row ?? null };
     const link = evaluation.link;
     const now = new Date();
+    // Another worker has left it for good since this one read its list. Only its sender's own call tries it again.
+    if (options.due && !row.nextAttemptAt && !row.deadlineAt && !row.inFlightAt) return { row };
     // Another attempt holds it: its answer settles it (an attempt left behind by a stopped process is retried later).
     if (row.inFlightAt && now.getTime() - row.inFlightAt.getTime() < IN_FLIGHT_STALE_MS) return { row };
     // One that a stopped process left on its way is as unknown as one whose answer was lost.
     const unanswered = row.reason === UNANSWERED || row.inFlightAt !== null;
     if (row.deadlineAt && row.deadlineAt.getTime() <= now.getTime()) {
-      return { row: await settleOutbound(tx, row, link, "undelivered", unanswered ? UNANSWERED : "deadline_passed") };
+      return { row: unanswered ? await leaveUnanswered(tx, row) : await settleOutbound(tx, row, link, "undelivered", "deadline_passed") };
     }
     if (!evaluation.usable) {
       if (evaluation.blocks.length === 1 && evaluation.blocks[0] === "needs_reissue") {
@@ -471,7 +484,7 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
       }
       if (unanswered) {
         const [resting] = await tx.update(primaryAgentLinkMessages).set({
-          reason: UNANSWERED, inFlightAt: null, nextAttemptAt: new Date(now.getTime() + UNANSWERED_REST_MS), updatedAt: now,
+          reason: UNANSWERED, inFlightAt: null, nextAttemptAt: row.deadlineAt ? new Date(now.getTime() + UNANSWERED_REST_MS) : null, updatedAt: now,
         }).where(messageIn(row)).returning();
         return { row: resting! };
       }
@@ -484,7 +497,7 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
       ? await tx.select({ body: issueComments.body }).from(issueComments).where(and(eq(issueComments.companyId, row.companyId), eq(issueComments.id, row.commentId)))
       : [];
     if (!comment || sha256Hex(comment.body) !== row.bodySha256) {
-      return { row: await settleOutbound(tx, row, link, unanswered ? "undelivered" : "cancelled", unanswered ? UNANSWERED : "local_copy_changed") };
+      return { row: unanswered ? await leaveUnanswered(tx, row) : await settleOutbound(tx, row, link, "cancelled", "local_copy_changed") };
     }
     const [inFlight] = await tx.update(primaryAgentLinkMessages).set({
       inFlightAt: now, lastAttemptAt: now, attempts: row.attempts + 1, nextAttemptAt: null, updatedAt: now,
@@ -497,8 +510,10 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
     await announcePrimaryAgentLinkState(db, prepared.link.companyId, prepared.link.id);
     const [after] = await db.select().from(primaryAgentLinks).where(linkIn(prepared.link.companyId, prepared.link.id));
     const confirmed = after && after.peerGeneration !== null && after.confirmedGeneration === after.stopGeneration;
-    if (confirmed) return attemptDelivery(db, target, { helloFirst: false });
-    await db.update(primaryAgentLinkMessages).set({ nextAttemptAt: retryAt(prepared.row.attempts + 1, new Date()), updatedAt: new Date() })
+    if (confirmed) return attemptDelivery(db, target, { ...options, helloFirst: false });
+    // Counted like a try, so that a server that does not confirm is greeted ever more rarely.
+    const attempts = prepared.row.attempts + 1;
+    await db.update(primaryAgentLinkMessages).set({ attempts, nextAttemptAt: prepared.row.deadlineAt ? retryAt(attempts, new Date()) : null, updatedAt: new Date() })
       .where(and(messageIn(target), eq(primaryAgentLinkMessages.state, "not_confirmed")));
     const [row] = await db.select().from(primaryAgentLinkMessages).where(messageIn(target));
     return row ?? null;
@@ -545,7 +560,7 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
       localGeneration: current.localGeneration, peerGeneration: current.peerGeneration, ...SYSTEM_ACTOR,
     });
     const [waiting] = await tx.update(primaryAgentLinkMessages).set({
-      inFlightAt: null, nextAttemptAt: retryAt(current.attempts, now), reason: unknown ? UNANSWERED : null, updatedAt: now,
+      inFlightAt: null, nextAttemptAt: current.deadlineAt ? retryAt(current.attempts, now) : null, reason: unknown ? UNANSWERED : null, updatedAt: now,
     }).where(messageIn(current)).returning();
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.primaryAgentLinkMessages);
     return waiting ?? null;
@@ -803,7 +818,7 @@ async function inboundRefusal(tx: Db, link: PrimaryAgentLinkRow, messageId: stri
 
 registerPrimaryAgentLinkExchangeKind("message", (input) => withoutContent(() => receiveMessage(input)));
 
-async function receiveMessage({ db, link: verified, envelope }: Parameters<PrimaryAgentLinkExchangeHandler>[0]): Promise<PrimaryAgentLinkExchangeAnswer> {
+async function receiveMessage({ db, link: verified, claims, envelope }: Parameters<PrimaryAgentLinkExchangeHandler>[0]): Promise<PrimaryAgentLinkExchangeAnswer> {
   const messageId = envelope.messageId;
   const body = envelope.body;
   if (!messageId || typeof body !== "string" || !body.trim() || body.length > PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS
@@ -816,6 +831,10 @@ async function receiveMessage({ db, link: verified, envelope }: Parameters<Prima
     const tx = rawTx as unknown as Db;
     const evaluation = await evaluatePrimaryAgentLink(tx, verified.companyId, verified.id, { lock: true });
     if (!evaluation) return { answer: { status: 404, json: { error: "No link matches.", code: "no_link" } } };
+    // The statement was verified before the wait for this lock: it must still be current now.
+    if (Math.floor(Date.now() / 1000) > claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS) {
+      return { answer: { status: 401, json: { error: "The signed statement was refused.", code: "assertion_invalid" } } };
+    }
     const link = evaluation.link;
     const [prior] = await tx.select().from(primaryAgentLinkMessages).where(and(
       eq(primaryAgentLinkMessages.companyId, link.companyId), eq(primaryAgentLinkMessages.linkId, link.id),
@@ -929,7 +948,7 @@ export function startPrimaryAgentLinkMessageWork(
       )).orderBy(asc(primaryAgentLinkMessages.nextAttemptAt)).limit(OUTBOX_BATCH);
       for (const row of due) {
         signal.throwIfAborted();
-        await attemptDelivery(db, row);
+        await attemptDelivery(db, row, { due: true });
       }
       // An attempt left in flight by a stopped process is unknown, not lost: try it again with the same id.
       await db.update(primaryAgentLinkMessages).set({ inFlightAt: null, nextAttemptAt: now, reason: UNANSWERED, updatedAt: now }).where(and(

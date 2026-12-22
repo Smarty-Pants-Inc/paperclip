@@ -1290,6 +1290,103 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await sides(p, id)).toEqual({ sender: ["cancelled", "stop_generation_changed"], receiver: null, copies: 0, wakes: 0 });
   });
 
+  /** One pass of the outbox worker, as a server that has just started runs it. */
+  async function workOnce(s: TestServer) {
+    type Work = Parameters<Parameters<typeof startPrimaryAgentLinkMessageWork>[1]["register"]>[1];
+    let work: Work | undefined;
+    startPrimaryAgentLinkMessageWork(s.db, { register: ((_queue: string, registered: Work) => { work = registered; return {}; }) as never },
+      { wakeup: heartbeatService(s.db).wakeup as never });
+    await work!.run(new AbortController().signal);
+  }
+
+  it("still says that a message may have arrived when a day has passed without a word, and tries it no more", async () => {
+    const p = await linkedPerson("petra");
+    s2.beforeAnswer(async (kind) => kind === "message");
+    let id: string;
+    try {
+      id = (await send(s1, p.run, p.link1, { body: "Did the parcel come?", idempotencyKey: "a-day" })).body.messageId;
+      await s1.db.update(primaryAgentLinkMessages).set({ deadlineAt: new Date(0) }).where(eq(primaryAgentLinkMessages.messageId, id));
+      await workOnce(s1);
+      const left = { state: "not_confirmed", reason: "may_have_arrived", nextAttemptAt: null, deadlineAt: null, inFlightAt: null };
+      expect(await outboxRow(s1, id)).toMatchObject(left);
+      // Its sender may ask again. Without an answer it is left as before, not tried for another day.
+      const again = await send(s1, p.run, p.link1, { body: "Did the parcel come?", idempotencyKey: "a-day" });
+      expect(again.body).toMatchObject({ state: "not_confirmed", reason: "may_have_arrived" });
+      expect(await outboxRow(s1, id)).toMatchObject(left);
+    } finally { s2.beforeAnswer(null); }
+    const known = await send(s1, p.run, p.link1, { body: "Did the parcel come?", idempotencyKey: "a-day" });
+    expect(known.body).toMatchObject({ state: "delivered" });
+    expect(await sides(p, id)).toMatchObject({ receiver: "delivered", copies: 1, wakes: 1 });
+  });
+
+  it("greets a server that does not confirm ever more rarely while a message waits for it", async () => {
+    const p = await linkedPerson("quinn");
+    // The message waits because the other server is down. Then this side has to greet that server first, and gets no answer.
+    await s2.close();
+    let sent;
+    try { sent = await send(s1, p.run, p.link1, { body: "Are you there?", idempotencyKey: "greeting" }); } finally { await s2.reopen(); }
+    const id = sent.body.messageId as string;
+    expect(await outboxRow(s1, id)).toMatchObject({ state: "not_confirmed", reason: null });
+    await s1.db.update(primaryAgentLinks).set({ confirmedGeneration: null }).where(eq(primaryAgentLinks.id, p.link1));
+    s2.beforeAnswer(async (kind) => kind === "hello");
+    const waits: number[] = [];
+    try {
+      for (let n = 0; n < 4; n += 1) {
+        await s1.db.update(primaryAgentLinkMessages).set({ nextAttemptAt: new Date(0) }).where(eq(primaryAgentLinkMessages.messageId, id));
+        const before = Date.now();
+        await workOnce(s1);
+        const row = await outboxRow(s1, id);
+        expect(row.state).toBe("not_confirmed");
+        waits.push(Math.round((row.nextAttemptAt!.getTime() - before) / 60_000));
+      }
+    } finally { s2.beforeAnswer(null); }
+    // The server's own worker may take one of these passes; the waits still only grow, from two minutes to an hour and more.
+    expect(waits.every((wait, n) => n === 0 || wait >= waits[n - 1]!) && waits.at(-1)! >= 60, JSON.stringify(waits)).toBe(true);
+  });
+
+  it("refuses a message whose statement ran out while it waited for the link, and delivers it once with the next try", async () => {
+    const p = await linkedPerson("rosa");
+    const input = { body: "Is it raining there?", idempotencyKey: "ran-out" };
+    const { sending } = await s2.db.$client.begin(async (tx) => {
+      await tx.unsafe("select id from primary_agent_links where id = $1 for update", [p.link2]);
+      const [{ pid }] = await tx.unsafe("select pg_backend_pid() as pid") as unknown as Array<{ pid: number }>;
+      const sending = send(s1, p.run, p.link1, input).then((res) => res);
+      await vi.waitFor(async () => {
+        const [waiting] = await s2.db.$client.unsafe("select count(*)::int as n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))", [pid]) as unknown as Array<{ n: number }>;
+        expect(waiting?.n).toBeGreaterThan(0);
+      }, { timeout: 5_000, interval: 50 });
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 100_000 });
+      return { sending };
+    });
+    try {
+      const late = await sending;
+      expect([late.status, late.body.state], JSON.stringify(late.body)).toEqual([201, "not_confirmed"]);
+      expect((await sides(p, late.body.messageId)).receiver).toBeNull();
+    } finally { vi.useRealTimers(); }
+    const again = await send(s1, p.run, p.link1, input);
+    expect(again.body, JSON.stringify(again.body)).toMatchObject({ state: "delivered", replayed: true });
+    expect(await sides(p, again.body.messageId)).toMatchObject({ copies: 1, wakes: 1 });
+  });
+
+  it("leaves the agent's row free while a send waits for the thread, as a run that starts needs it", async () => {
+    const p = await linkedPerson("sven");
+    expect((await send(s1, p.run, p.link1, { body: "First.", idempotencyKey: "first" })).body.state).toBe("delivered");
+    const thread = (await threadOf(s1, p.link1))!;
+    const { sending } = await s1.db.$client.begin(async (tx) => {
+      // A run that starts in the thread holds its task's row, and then asks for its agent's.
+      await tx.unsafe("select id from issues where id = $1 for update", [thread]);
+      const [{ pid }] = await tx.unsafe("select pg_backend_pid() as pid") as unknown as Array<{ pid: number }>;
+      const sending = send(s1, p.run, p.link1, { body: "Second.", idempotencyKey: "second" }).then((res) => res);
+      await vi.waitFor(async () => {
+        const [waiting] = await s1.db.$client.unsafe("select count(*)::int as n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))", [pid]) as unknown as Array<{ n: number }>;
+        expect(waiting?.n).toBeGreaterThan(0);
+      }, { timeout: 5_000, interval: 50 });
+      expect(await tx.unsafe("select id from agents where id = $1 for share nowait", [p.agentOne])).toHaveLength(1);
+      return { sending };
+    });
+    expect((await sending).body.state).toBe("delivered");
+  });
+
   it("a failed statement leaves this layer without the message, whichever road called", async () => {
     const p = await linkedPerson("lou");
     await s1.db.execute(sql`create function refuse_zinnia() returns trigger language plpgsql as $$ begin

@@ -154,7 +154,10 @@ export const PRIMARY_AGENT_LINK_TERMINAL_EXCHANGE_CODES = [
 export const PRIMARY_AGENT_LINK_RETRIABLE_EXCHANGE_CODES = ["unreachable", "server_error", "link_rate_limited", "assertion_invalid"] as const;
 /** After a retriable answer, the next attempts wait these long; then every 6 hours until the deadline. */
 export const PRIMARY_AGENT_LINK_RETRY_SCHEDULE_MS = [30_000, 120_000, 600_000, 3_600_000, 21_600_000] as const;
-/** A message not settled within this long of acceptance becomes `undelivered`, whatever it waited on (re-issue included). */
+/**
+ * A message not settled within this long of acceptance becomes `undelivered`, whatever it waited on (re-issue included). One
+ * that left this server without an answer is only no longer tried: it stays `not_confirmed`, `may_have_arrived`.
+ */
 export const PRIMARY_AGENT_LINK_DELIVERY_DEADLINE_MS = 24 * 60 * 60 * 1000;
 
 /** Request header carrying the signed statement on every call between servers. */
