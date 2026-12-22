@@ -11,7 +11,7 @@ import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
 import type { RunLogExcerptReference } from "./run-log-excerpts.js";
-import type { RunLogBackground } from "./run-log-watch.fork.js";
+import { runLogBackgroundFlushMs, type RunLogBackground } from "./run-log-watch.fork.js";
 
 export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive";
 export function isRunLogStoreType(value: unknown): value is RunLogStoreType {
@@ -735,16 +735,6 @@ export function composeRunLogStore(local: RunLogStore, external: RunLogStore | n
     },
     flushInflightMirrors: async () => { await Promise.all([local.flushInflightMirrors?.(), external?.flushInflightMirrors?.()]); },
   };
-}
-
-/** Fork: PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS. Another value is refused when the store is made, so a typo never changes the interval silently. */
-export function runLogBackgroundFlushMs(env: Record<string, string | undefined> = process.env): number | undefined {
-  const raw = env.PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS?.trim();
-  if (!raw) return undefined;
-  const value = /^[0-9]{1,6}$/.test(raw) ? Number(raw) : Number.NaN;
-  if (!(value >= 1_000 && value <= 30_000))
-    throw new Error("PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS must be a whole number of milliseconds from 1000 to 30000");
-  return value;
 }
 
 let cachedStore: RunLogStore | null = null;

@@ -3,21 +3,37 @@ import type { Db } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { logger } from "../middleware/logger.js";
 import { registerCrossProcessWorkTopic, sendCrossProcessWorkBatch } from "./cross-process-work.js";
+import { readServerProcessRole } from "./server-process-role.js";
 
 // Fork: which running runs somebody watches. A run's log may wait longer for the object store only while nobody does.
 //
 // The process that holds a page's socket knows the runs the page shows (`live.interests`); the process that owns the run writes
 // its log. The first tells the second at once, and again every RENEW_MS. A watch the owner has not heard of for LEASE_MS ends.
 // The signal carries ids only and grants nothing: a false one can only make a log write as often as it did before this file.
+// Without PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS nothing here runs, and nothing is sent.
 export const RUN_LOG_WATCH_TOPIC = "run-log-watch";
 const LEASE_MS = 30_000;
 const RENEW_MS = 10_000;
+/** At most one statement in this time, however often pages change what they show. */
+const SEND_GAP_MS = 100;
 const RETRY_MS = 1_000;
-/** A connection that has not named its runs by then is an older client, which receives every run of its company. */
+/** After this many failed sends in a row the next renewal says everything again. */
+const MAX_TRIES = 3;
+/** A page that said it would name its runs, and has not by then, is taken for one that needs them all. */
 const NEGOTIATION_MS = 5_000;
 const EVERY_RUN = "*";
-/** Sent with every renewal, also when nobody watches anything, so that silence means a lost signal and not an empty house. */
-const BEAT = "beat";
+/** Sent with every renewal by a process that serves pages, also when nobody watches anything: silence is a lost signal, not an empty house. */
+const PAGES_SERVED = "pages";
+
+/** PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS. Another value is refused when the server starts, so a typo never changes the interval silently. */
+export function runLogBackgroundFlushMs(env: Record<string, string | undefined> = process.env): number | undefined {
+  const raw = env.PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS?.trim();
+  if (!raw) return undefined;
+  const value = /^[0-9]{1,6}$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!(value >= 1_000 && value <= 30_000))
+    throw new Error("PAPERCLIP_RUN_LOG_BACKGROUND_FLUSH_MS must be a whole number of milliseconds from 1000 to 30000");
+  return value;
+}
 
 const key = (companyId: string, runId: string) => `${companyId}:${runId}`;
 /** Watched by a connection or a reader of this process: how many. */
@@ -26,6 +42,7 @@ const interests = new Map<string, number>();
 const leases = new Map<string, number>();
 /** The logs this process writes. */
 const writers = new Map<string, Set<() => void>>();
+let active = false;
 let everythingUntil = 0;
 let announce: ((keys: readonly string[]) => void) | undefined;
 /** Until when this process may believe that nobody watches a run it has not heard about. */
@@ -51,6 +68,7 @@ function becomingWatched(changed: readonly string[] | null, change: () => void) 
 }
 
 function addInterest(items: readonly string[]) {
+  if (!active || !items.length) return;
   const fresh = items.filter(item => !interests.has(item));
   becomingWatched(fresh, () => { for (const item of items) interests.set(item, (interests.get(item) ?? 0) + 1); });
   if (fresh.length) announce?.(fresh);
@@ -63,23 +81,27 @@ function removeInterest(items: readonly string[]) {
   }
 }
 
-/** One live connection. Until it names its runs it may be an older client that receives them all. */
-export function watchRunLogsOfConnection(companyId: string) {
+/**
+ * One live connection. A page that `namesItsRuns` tells the server which runs it shows, finds a gap and reads the log for it. Any
+ * other client is an older one: it receives every run of its company and counts on every piece, so it watches them all from the start.
+ */
+export function watchRunLogsOfConnection(companyId: string, namesItsRuns: boolean) {
   let held: string[] = [];
   let stopped = false;
   const hold = (next: string[]) => {
-    if (stopped) return;
+    if (stopped || !active) return;
     const previous = held;
     held = next;
     addInterest(next);
     removeInterest(previous);
   };
-  let negotiation: NodeJS.Timeout | undefined = setTimeout(() => hold([key(companyId, EVERY_RUN)]), NEGOTIATION_MS);
-  negotiation.unref?.();
+  const holdEveryRun = () => hold([key(companyId, EVERY_RUN)]);
+  const negotiation = namesItsRuns && active ? setTimeout(holdEveryRun, NEGOTIATION_MS) : undefined;
+  negotiation?.unref?.();
+  if (!namesItsRuns) holdEveryRun();
   return {
     set(runIds: ReadonlySet<string>) {
       clearTimeout(negotiation);
-      negotiation = undefined;
       hold([...runIds].filter(isUuidLike).map(runId => key(companyId, runId.toLowerCase())));
     },
     stop() {
@@ -95,13 +117,14 @@ export function watchRunLogsOfConnection(companyId: string) {
 /** A consumer inside the server that relays one run's output as it comes. */
 export function watchRunLog(companyId: string, runId: string): () => void {
   const items = [key(companyId, runId)];
-  let held = true;
+  let held = active;
   addInterest(items);
   return () => { if (held) { held = false; removeInterest(items); } };
 }
 
 /** Somebody read the log of a run that is still going, without a live connection. A poll keeps the watch. */
 export function noteRunLogRead(companyId: string, runId: string): void {
+  if (!active) return;
   const item = key(companyId, runId), now = Date.now();
   // Half a lease left is enough: a reader that polls does not send a signal for each read.
   if (interests.has(item) || (leases.get(item) ?? 0) - now > LEASE_MS / 2) return;
@@ -143,59 +166,93 @@ export function runLogBackground(companyId: string, runId: string, watchedForMs 
 /** How long a run counts as watched after its process took it over from another: one renewal, and time for it to arrive. */
 export const RUN_LOG_TAKEOVER_WATCH_MS = RENEW_MS + 5_000;
 
+/** What may be logged of a database error: its code, never its text, which can hold a statement and its values. */
+function errorCode(error: unknown): string {
+  for (let cause = error, depth = 0; depth < 4 && cause !== null && typeof cause === "object"; depth++) {
+    const { code } = cause as { code?: unknown };
+    if (typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code)) return code;
+    cause = (cause as { cause?: unknown }).cause;
+  }
+  return "unknown";
+}
+
+/** One statement at a time, at most one in SEND_GAP_MS, and at most MAX_TRIES in a row while the database refuses. */
+function createAnnouncer(db: Db) {
+  const pending = new Set<string>();
+  let timer: NodeJS.Timeout | undefined;
+  let sending = false, stopped = false, failures = 0, sentAt = 0;
+  const plan = (delay: number) => {
+    if (stopped || sending || timer) return;
+    timer = setTimeout(() => { timer = undefined; void send(); }, delay);
+    timer.unref?.();
+  };
+  async function send() {
+    const batch = [...pending];
+    pending.clear();
+    if (!batch.length) return;
+    sending = true;
+    sentAt = Date.now();
+    try {
+      await sendCrossProcessWorkBatch(db, RUN_LOG_WATCH_TOPIC, batch);
+      failures = 0;
+    } catch (error) {
+      if (failures === 0) logger.warn({ code: errorCode(error), runs: batch.length }, "could not announce the watched run logs");
+      failures++;
+      if (failures < MAX_TRIES) for (const item of batch) pending.add(item);
+    } finally {
+      sending = false;
+      if (pending.size) plan(failures ? RETRY_MS : SEND_GAP_MS);
+    }
+  }
+  return {
+    announce(items: readonly string[]) {
+      for (const item of items) pending.add(item);
+      plan(failures ? RETRY_MS : Math.max(0, sentAt + SEND_GAP_MS - Date.now()));
+    },
+    stop() { stopped = true; clearTimeout(timer); pending.clear(); },
+  };
+}
+
 /**
- * Connect the watchers of this process with the writers. Without a database, one process holds both. A writer that cannot hear of a
- * watcher writes as if there were one: until this is called, after `stop`, and once nothing at all has arrived for LEASE_MS.
+ * Connect the watchers of this process with the writers, when the setting is on. Without a database, one process holds both. A
+ * writer that cannot hear of a watcher writes as if there were one: until this is called, after `stop`, and once no process that
+ * serves pages has been heard for LEASE_MS.
  */
 export function registerRunLogWatch(crossProcessDb: Db | null): { stop(): void } {
+  if (runLogBackgroundFlushMs() === undefined) return { stop() {} };
   const stops: Array<() => void> = [];
+  const servesPages = readServerProcessRole() !== "controller";
+  const everything = () => [...(servesPages ? [PAGES_SERVED] : []), ...interests.keys()];
+  active = true;
   if (crossProcessDb) {
-    const pending = new Set<string>();
-    let sending = false;
-    let retry: NodeJS.Timeout | undefined;
-    const send = async () => {
-      if (sending) return;
-      sending = true;
-      try {
-        while (pending.size) {
-          const batch = [...pending];
-          pending.clear();
-          try { await sendCrossProcessWorkBatch(crossProcessDb, RUN_LOG_WATCH_TOPIC, batch); }
-          catch (error) {
-            for (const item of batch) if (item === BEAT || covered(item, Date.now())) pending.add(item);
-            logger.warn({ err: error, runs: batch.length }, "could not announce the watched run logs");
-            retry ??= setTimeout(() => { retry = undefined; void send(); }, RETRY_MS);
-            retry.unref?.();
-            return;
-          }
-        }
-      } finally { sending = false; }
-    };
+    const announcer = createAnnouncer(crossProcessDb);
+    // A process that serves pages and owns runs hears its own renewal, through the same connection as those of its peers.
     stops.push(registerCrossProcessWorkTopic(crossProcessDb, RUN_LOG_WATCH_TOPIC, { roles: ["controller"], payload: "batch", selfDelivery: true }));
     stops.push(subscribeDatabaseWork(crossProcessDb, RUN_LOG_WATCH_TOPIC, (event, items) => {
       if (event !== "settled") return;
       const until = Date.now() + LEASE_MS;
-      hearingUntil = until;
       // Without items the list was too long, or notifications were missed: anybody may be watching anything.
       if (!items?.size) { becomingWatched(null, () => { everythingUntil = until; }); return; }
+      if (items.has(PAGES_SERVED)) hearingUntil = until;
       const valid = [...items].filter(item => {
         const [companyId, runId, ...rest] = item.split(":");
         return !rest.length && isUuidLike(companyId) && (runId === EVERY_RUN || isUuidLike(runId));
       });
       becomingWatched(valid, () => { for (const item of valid) leases.set(item, until); });
     }));
-    announce = items => { for (const item of items) pending.add(item); void send(); };
-    stops.push(() => { announce = undefined; clearTimeout(retry); });
-    announce([BEAT, ...interests.keys()]);
+    announce = announcer.announce;
+    stops.push(() => { announce = undefined; announcer.stop(); });
+    announce(everything());
   } else hearingUntil = Number.POSITIVE_INFINITY;
   const renewal = setInterval(() => {
     const now = Date.now();
     for (const [item, until] of leases) if (until <= now) leases.delete(item);
-    announce?.([BEAT, ...interests.keys()]);
+    announce?.(everything());
   }, RENEW_MS);
   renewal.unref?.();
   return {
     stop() {
+      active = false;
       clearInterval(renewal);
       for (const stop of stops.splice(0)) stop();
       hearingUntil = 0;

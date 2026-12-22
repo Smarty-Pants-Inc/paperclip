@@ -3666,7 +3666,8 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     const connect = () => {
       if (closed) return;
       const url = withLocalOperatorSocketToken(buildSameOriginWebSocketUrl(
-        `/api/companies/${encodeURIComponent(liveCompanyId)}/events/ws`,
+        // Fork: tells the server (live-events-ws.ts) that this page names the runs it shows and does not need every run's log as it comes.
+        `/api/companies/${encodeURIComponent(liveCompanyId)}/events/ws?runInterests=1`,
       ));
       const nextSocket = tryCreateWebSocket(url);
       if (!nextSocket) {
