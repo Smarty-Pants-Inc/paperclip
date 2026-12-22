@@ -151,8 +151,9 @@ export async function readActiveRecoveryReadinessBatch(
   const actionIds = targets.map((target) => target.actionId);
   const companyIds = targets.map((target) => target.companyId);
   const issueIds = targets.map((target) => target.issueId);
-  // Fork: on a blocked board hold the deferred receipt is input, not work.
-  // A live run still qualifies independently, for both issueId and taskId.
+  // Fork: on a blocked board hold only a queued wake is new work. A deferred
+  // receipt is input, and a claimed wake counts through its live run: an ended
+  // run's own wake stays claimed for a moment. Both issueId and taskId.
   // Let Postgres cast the text array: postgres.js infers a JS boolean
   // parameter as a scalar and its boolean serializer treats strings as false.
   const blockedBoardHolds = targets.map((target) => String(target.blockedBoardHold));
@@ -225,14 +226,14 @@ export async function readActiveRecoveryReadinessBatch(
         where ${agentWakeupRequests.companyId} = target.company_id
           and ${agentWakeupRequests.status} in (${ACTIVE_WAKEUP_STATUSES_SQL})
           and (${agentWakeupRequests.payload} ->> 'issueId') = target.issue_id::text
-          and (not target.blocked_board_hold or ${agentWakeupRequests.status} <> 'deferred_issue_execution')
+          and (not target.blocked_board_hold or ${agentWakeupRequests.status} = 'queued')
           and coalesce(${agentWakeupRequests.payload} ->> 'recoveryActionId', '') <> target.action_id::text
       )
       or exists (
         select 1 from null_issue_active_wakes wake
         where wake.company_id = target.company_id
           and wake.task_id = target.issue_id::text
-          and (not target.blocked_board_hold or wake.status <> 'deferred_issue_execution')
+          and (not target.blocked_board_hold or wake.status = 'queued')
           and wake.recovery_action_id <> target.action_id::text
       )
     ) as "hasNewSourcePath"

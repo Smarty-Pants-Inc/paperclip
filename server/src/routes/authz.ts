@@ -173,6 +173,10 @@ export function assertBoard(req: Request, controlPage?: BoardControlPage) {
   }
 }
 
+export function isProfileLockedBoardKey(req: Request): boolean {
+  return req.actor.source === "board_key" && Boolean(req.actor.keyLockedProfile);
+}
+
 export function hasBoardOrgAccess(req: Request) {
   if (req.actor.type !== "board") {
     return false;
@@ -331,6 +335,26 @@ export function assertPersonalCompanyAccess(req: Request, companyId: string) {
     && !req.actor.memberships.some((member) => member.companyId === companyId && member.status === "active")) {
     throw forbidden("User does not have active company access");
   }
+}
+
+/**
+ * The companies in which a read passes `assertPersonalCompanyAccess`, for personal
+ * data that names a company's records. The local implicit board passes in every
+ * company; a board key restricted by channels or actions passes in none.
+ */
+export function personalCompanyReadScope(req: Request): readonly string[] | "local_implicit" {
+  if (req.actor.type === "board" && req.actor.source === "local_implicit") return "local_implicit";
+  // Judge a read whatever the request's own method, so a write's answer shows what a read shows.
+  const read = Object.create(req, { method: { value: "GET" } }) as Request;
+  return (req.actor.companyIds ?? []).filter((companyId) => {
+    try {
+      assertPersonalCompanyAccess(read, companyId);
+      return true;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 403) return false;
+      throw error;
+    }
+  });
 }
 
 /**

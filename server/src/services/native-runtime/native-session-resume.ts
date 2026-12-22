@@ -1162,18 +1162,20 @@ function piReplayMatches(saved: NativeRuntimeContextSnapshot, current: NativeRun
 export function piRuntimePromptRefreshMatches(previous: NativeExecutionInput, current: NativeExecutionInput,
   authority?: PiReplayAuthority): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return false;
-  if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" || JSON.stringify(previous.provider) !== JSON.stringify(current.provider)) return false;
+  if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc") return false;
   const saved = previous.runtimeContext, next = current.runtimeContext;
   if (isDeepStrictEqual(saved.prompt, next.prompt)) return false;
   const refreshed = { ...saved, prompt: next.prompt };
   refreshed.aggregateDigest = canonicalNativeRuntimeContextDigest(refreshed);
-  // Preserve the existing prompt-only match. Composing other changes requires a different
-  // release and run of this exact session, never a model or connection-text change.
-  if (refreshed.aggregateDigest === next.aggregateDigest) return true;
+  // Fork: keep the prompt-only exception exact. A new Pi launch can also
+  // apply an admitted model or thinking level, but only on another release
+  // and run of this same conversation with all other replay gates intact.
+  if (refreshed.aggregateDigest === next.aggregateDigest && nativeSessionProvidersMatch(previous.provider, current.provider)) return true;
   return authority !== undefined && saved.prompt.revision !== next.prompt.revision &&
     previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
     previous.binding.agentId === current.binding.agentId && previous.binding.companyId === current.binding.companyId &&
-    previous.session.normalizedSessionId === current.session.normalizedSessionId &&
+    !!previous.session.normalizedSessionId && previous.session.normalizedSessionId === current.session.normalizedSessionId &&
+    nativeSessionProvidersMatch(previous.provider, current.provider, true) &&
     isDeepStrictEqual(saved.connectionInstructions, next.connectionInstructions) &&
     piReplayMatches(refreshed, next, authority);
 }
