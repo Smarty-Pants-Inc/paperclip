@@ -1,3 +1,5 @@
+import { RUN_STALLED_CODE, stalledStopOverBy } from "../native-runtime/kept-restart-source.fork.js";
+import { settleStalledHold } from "../stalled-turn.fork.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -1661,6 +1663,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (!sourceId || !isUuidLike(sourceId)) continue;
       const run = await getRunExecutionWait(wake.companyId, sourceId);
       if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;
+      // Fork: a server that went during a stalled run's stop leaves no event behind that wakes this message.
+      const stopOverBy = stalledStopOverBy(run);
+      if (stopOverBy !== null && stopOverBy > Date.now()) scope.onDeferredDeadline?.(stopOverBy);
       if (canContinueCancelledRun(run)) {
         await resumeSavedComments(wake.companyId, wake.id).catch(err => {
           scope.onError?.(err);
@@ -1685,6 +1690,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         runId: run.id,
         companyId: run.companyId,
       });
+      // Fork: pin a stalled run's conversation on its hold before the release reads the task's holds.
+      if (source?.errorCode === RUN_STALLED_CODE) await settleStalledHold(db, { companyId: run.companyId, runId: run.id });
       if (isUuidLike(source?.issueId)) await requeueNativePreDispatchInput(db, run);
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,

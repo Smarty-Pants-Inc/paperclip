@@ -18,6 +18,7 @@ import {
   heartbeatRuns,
   environmentLeases,
   issues,
+  nativeRunFinalizations,
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject } from "../../../adapters/utils.js";
@@ -25,6 +26,7 @@ import { visibleIssueCondition } from "../../../services/issue-visibility.js";
 import { logActivity } from "../../../services/activity-log.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
 import { emitAgentTaskRun } from "../../../services/agent-task-run-telemetry.js";
+import { readActiveNativeTurn } from "../../../services/native-runtime/native-command-delivery.js";
 import { settledHeartbeat } from "../../../services/heartbeat/agent-status.js";
 import { activeRunOwnerLiveUntil, legacyRunFoldableBy, runProcessSignalAllowed } from "../../../services/heartbeat/recovery-run-ownership.js";
 import {
@@ -43,6 +45,7 @@ import type {
   FoldSourceResolvedRunInput,
   RecordDecisionInput,
   RunProcessCleanupOutcome,
+  RunProgressSnapshot,
   RunSnapshot,
   SourceIssueSnapshot,
   WatchdogDecisionRecord,
@@ -54,6 +57,62 @@ const STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND_SQL = sql.raw(
   `'${STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND}'`,
 );
 const RECOVERY_ORIGIN_KIND_VALUES = new Set<string>(Object.values(RECOVERY_ORIGIN_KINDS));
+
+/**
+ * Fork: a native run's latest provider progress: the newest event the runner itself produced. A steered message's
+ * acknowledgement answers an outside action (a person's steer), it is not work of the turn, so it never restarts the
+ * clock; server-side records (no source event) are not progress either, but for one: a controller that attaches a running
+ * session again starts the clock anew, because nothing was recorded while no server was there. Null for a run that is not
+ * native, or that has no provider event yet (startup has its own owners).
+ */
+// Qualified by name: drizzle leaves a one-table select's columns unqualified, and inside the subquery an unqualified
+// `id` or `company_id` would bind to the event row.
+export const nativeRunLastProgressAtSql = sql<Date | null>`case when "heartbeat_runs"."runtime_mode" = 'native'
+  then (select progress_event.created_at from heartbeat_run_events progress_event
+    where progress_event.run_id = "heartbeat_runs"."id" and progress_event.company_id = "heartbeat_runs"."company_id"
+      and (progress_event.source_event_id is not null or progress_event.event_type = 'native.session_attached')
+      and not (progress_event.event_type = 'item.completed'
+        and coalesce(progress_event.payload #>> '{prpEvent,payload,kind}', '') = 'steering_acknowledgement')
+    order by progress_event.seq desc limit 1) end`.mapWith(heartbeatRuns.createdAt);
+/** Fork: a chat turn that Pi holds open between messages. It waits for its person on purpose. */
+export const nativeRunHeldChatSql = sql<boolean>`coalesce("heartbeat_runs"."runner_profile_json" #>>
+  '{nativeExecutionInput,provider,conversationMode}', 'false') = 'true'`;
+/** Fork: a stop of this run's stalled turn is under way (`stallTurnStop`): when to look at it again. */
+export const stalledTurnStopCheckAtSql = sql<Date | null>`("heartbeat_runs"."result_json" #>>
+  '{stallTurnStop,nextCheckAt}')::timestamptz`.mapWith(heartbeatRuns.createdAt);
+
+/**
+ * Fork: the progress of a running native run's open turn, as its stop judges it. Null when the stop never applies: no
+ * provider work, no open turn while no stop is under way, a held chat turn with nothing to do, or a result proposed or
+ * accepted (finalization owns the run). The stop reads it once more after it has locked the run's row.
+ */
+export async function readStalledTurnProgress(db: Pick<Db, "select" | "execute">, companyId: string, runId: string):
+  Promise<(RunProgressSnapshot & { turnId: string | null }) | null> {
+  const [run] = await db.select({ lastProgressAt: nativeRunLastProgressAtSql, heldChat: nativeRunHeldChatSql,
+    stopCheckAt: stalledTurnStopCheckAtSql }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.status} = 'running'`,
+    sql`not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+      and ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.resultId} is not null)`,
+  )).limit(1);
+  if (!run?.lastProgressAt) return null;
+  const [result] = await db.select({ eventType: heartbeatRunEvents.eventType }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.companyId, companyId),
+    inArray(heartbeatRunEvents.eventType, ["run.result.proposed", "run.result.rejected", "run.result.accepted"]),
+  )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  if (result && result.eventType !== "run.result.rejected") return null;
+  const turnId = await readActiveNativeTurn(db, companyId, runId);
+  if (!turnId && !run.stopCheckAt) return null;
+  // Open from its `started` to the `completed` with the same execution id, in this turn. A `progressed` ends nothing.
+  const execution = sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,executionId}'`;
+  const [open] = turnId ? await db.select({ id: sql<string>`${execution}` }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.companyId, companyId),
+    inArray(heartbeatRunEvents.eventType, ["tool.execution.started", "tool.execution.completed"]),
+    sql`${heartbeatRunEvents.payload} #>> '{prpEvent,turnId}' = ${turnId}`,
+  )).groupBy(execution).having(sql`max(${heartbeatRunEvents.seq}) filter (where ${heartbeatRunEvents.eventType} = 'tool.execution.started')
+    > coalesce(max(${heartbeatRunEvents.seq}) filter (where ${heartbeatRunEvents.eventType} = 'tool.execution.completed'), 0)`).limit(1) : [];
+  if (run.heldChat && !open && !run.stopCheckAt) return null;
+  return { lastProgressAt: run.lastProgressAt, toolCallOpen: Boolean(open), stopCheckAt: run.stopCheckAt, turnId };
+}
 
 export function singlePassRunOutputSilenceSql(now: Date) {
   return sql<Record<string, unknown>>`jsonb_build_object(
@@ -383,6 +442,8 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     return row ? { ...row, isRecoveryOriginKind: isRecoveryOriginKind(row.originKind) } : null;
   }
 
+  const findRunProgress = (companyId: string, runId: string) => readStalledTurnProgress(db, companyId, runId);
+
   async function findRunningAgent(companyId: string, agentId: string) {
     const [row] = await db
       .select({ id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType })
@@ -709,6 +770,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     findLatestSameRunTerminalEvidence,
     findSourceIssue,
     findRunningAgent,
+    findRunProgress,
     recordDecision,
     foldSourceResolvedRun,
   };

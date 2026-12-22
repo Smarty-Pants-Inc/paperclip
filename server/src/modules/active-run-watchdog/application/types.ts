@@ -1,3 +1,4 @@
+import type { StalledTurnLimits } from "../domain/policy.js";
 export type RunStatus = string;
 
 export type RunSnapshot = {
@@ -68,8 +69,28 @@ export type ScanSilentActiveRunsResult = {
   folded: number;
   snoozed: number;
   skipped: number;
+  /** Fork: stalled turns this scan stopped (see StopStalledRun). */
+  stopped: number;
   evaluationIssueIds: string[];
 };
+
+/**
+ * Fork: the latest progress of a native run's open turn: the newest event the runner itself produced, leaving out
+ * steered messages' acknowledgements (an outside action, not work). The reader returns none for a run the stop never
+ * applies to: not native, no provider work yet, or a result already proposed (finalization owns the run).
+ */
+export type RunProgressSnapshot = {
+  lastProgressAt: Date;
+  /** The open turn has a tool call that started and did not complete. */
+  toolCallOpen: boolean;
+  /** A stop of this turn is under way: when to look at it again, whatever the provider reports meanwhile. */
+  stopCheckAt: Date | null;
+};
+
+/** Fork: stops a stalled turn. It decides again under the run's lock, so it can find that nothing is stalled. `retryAt`
+ * asks for another look; without it the run is read again with every other run. */
+export type StopStalledRun = (input: { companyId: string; runId: string; limits: StalledTurnLimits }) =>
+  Promise<{ stopped: boolean; retryAt?: number }>;
 
 export type RunProcessMetadata = {
   runId: string;

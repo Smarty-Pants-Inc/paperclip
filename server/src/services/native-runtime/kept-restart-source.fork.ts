@@ -3,13 +3,20 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agentTaskSessions, agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions,
+import { agentTaskSessions, agentWakeupRequests, authUsers, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions,
   nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SCHEMA } from "../recovery/continuation-ledger.js";
 import { nativeSha256 } from "./canonical.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
+
+/** The watchdog stopped the run because its turn made no progress (services/stalled-turn.fork.ts). */
+export const RUN_STALLED_CODE = "run_stalled";
+/** The holds of such a stop (services/stalled-turn.fork.ts). They say what becomes of the conversation, so only a person's
+ * message, a Retry or the stop itself ends them. The sweep of executions that cannot be recovered leaves them alone. */
+export const STALL_HOLD_CAUSES = ["stalled_conversation_kept", "stalled_stop_unsettled"] as const;
+const stoppedAsStalled = (run: { status: string; errorCode: string | null }) => run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE;
 
 // The exact stored error, not a substring in provider output.
 const RUNNER_STAGE_UPLOAD_REFUSED = /^Boat (?:signed upload failed(?:: the transfer was refused|: deadline reached)?|private staging upload failed\.)$/;
@@ -33,7 +40,9 @@ type Pin = {
 export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, checkpoint: unknown, stage: boolean,
   wake?: SavedWake, remaining = NATIVE_RESUME_CANDIDATE_WINDOW): Promise<Pin | undefined> {
   const { companyId, agentId, nativeIssueId: issueId, nativeSessionId: sessionId } = source;
-  if (!issueId || !sessionId || source.status !== "failed" || !checkpoint || (stage && remaining < 2)) return;
+  // A stalled run is cancelled by the system, not failed.
+  const stalled = stoppedAsStalled(source);
+  if (!issueId || !sessionId || (source.status !== "failed" && !stalled) || !checkpoint || (stage && remaining < 2)) return;
   const failed = alias(heartbeatRuns, "interrupted");
   const [pointer] = await db.select({ id: agentTaskSessions.id, lastRunId: agentTaskSessions.lastRunId,
     previousId: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, mode: heartbeatRuns.runtimeMode,
@@ -42,7 +51,7 @@ export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, che
     phase: nativeRunFinalizations.phase, result: nativeRunFinalizations.resultId,
   }).from(agentTaskSessions).innerJoin(failed, and(eq(failed.companyId, companyId), eq(failed.agentId, agentId),
     eq(failed.id, source.id), eq(failed.nativeIssueId, issueId), eq(failed.nativeSessionId, sessionId),
-    eq(failed.runtimeMode, "native"), eq(failed.status, "failed"),
+    eq(failed.runtimeMode, "native"), eq(failed.status, source.status),
     sql`${failed.contextSnapshot}->>'forceFreshSession' is distinct from 'true'`))
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
@@ -80,8 +89,10 @@ export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, che
       writerDigest = prior.writerDigest;
       uploads.push(...prior.uploads);
     } else if (pointer.phase !== "committed" || !pointer.result) return;
-  } else if (writerId !== source.id || wake) return;
-  if (pointer.lastRunId !== writerId && !uploads.includes(pointer.lastRunId)) return;
+  // A message may wait behind a stalled run, and one message goes on from it.
+  } else if (writerId !== source.id || (wake && !stalled)) return;
+  // A run whose turn hung published nothing at its end: the task's pointer still names an earlier run of this session.
+  if (pointer.lastRunId !== writerId && !uploads.includes(pointer.lastRunId) && !(stalled && await isEarlierRunOfSession(db, source, pointer.lastRunId))) return;
   const events = await db.select({ run: heartbeatRunEvents.runId,
     last: sql<string>`max(${heartbeatRunEvents.id})::text`, count: sql<number>`count(*)::int`,
   }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
@@ -91,6 +102,91 @@ export async function pinKeptRestart(db: Pick<Db, "select">, source: Source, che
   if (stage && events.some(event => event.run === source.id)) return;
   return { pointerId: pointer.id, lastRunId: pointer.lastRunId, writerId, sessionId, stage, events, uploads,
     writerDigest, sourceDigest: nativeSha256(staged), ...(wake ? { wake } : {}) };
+}
+
+async function isEarlierRunOfSession(db: Pick<Db, "select">, source: Source, runId: string) {
+  const later = alias(heartbeatRuns, "stalled");
+  const [run] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).innerJoin(later, eq(later.id, source.id)).where(and(
+    eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.agentId, source.agentId), eq(heartbeatRuns.id, runId),
+    eq(heartbeatRuns.nativeIssueId, source.nativeIssueId!), eq(heartbeatRuns.nativeSessionId, source.nativeSessionId!),
+    sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${later.createdAt}, ${later.id})`)).limit(1);
+  return Boolean(run);
+}
+
+/**
+ * A person's message goes on from a stalled run's hold. The hold pinned the saved point when the run ended; the message
+ * keeps the conversation only when that point is unchanged, and only for the person whose conversation it is. The pin
+ * is then bound to this message and its author, and the stopped run loses its write authority, as at every kept restart.
+ * Returns the evidence of the decision, or null when the message starts a new conversation. Call it in the transaction
+ * that admits the message's run and settles the hold.
+ */
+export async function keepStalledConversation(tx: Pick<Db, "select" | "update">, input: { companyId: string; issueId: string; agentId: string;
+  runId: string; hold: Record<string, unknown>; author: string; commentId: string }) {
+  const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.id, input.runId)));
+  if (!run || !stoppedAsStalled(run)) return null;
+  const point = await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, false);
+  // A server that went between the proven stop and its pin leaves the point to this message.
+  const held = record(input.hold.stalledConversation ?? (record(record(run.resultJson?.stallTurnStop).settlement).settled === true
+    ? { person: record(run.contextSnapshot?.paperclipSecretIdentity).responsibleUserId, keptCheckpoint: point } : null));
+  const pin = held.keptCheckpoint as Pin | undefined;
+  if (!pin || held.person !== input.author || !isDeepStrictEqual(point, pin)) return null;
+  const recordedAt = new Date().toISOString();
+  await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+    || ${JSON.stringify({ [FRESH_CONTINUATION_SUPERSEDED_KEY]: recordedAt })}::jsonb` })
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, run.id)));
+  return { freshContinuation: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: "person_message", failureCode: run.errorCode,
+    delivery: STALL_HOLD_DELIVERY, session: "kept", recordedAt,
+    keptCheckpoint: { ...pin, wake: { id: input.commentId, author: input.author, ids: [input.commentId] } } } };
+}
+const STALL_HOLD_DELIVERY = "stall_hold_message";
+
+type StoppedRun = { status: string; errorCode: string | null; finishedAt: Date | null; resultJson: Record<string, unknown> | null };
+/** When a stalled run's stop is over in any case: above every wait of that stop, for a server that went in between. Null
+ * for any other run, and once the run says how its stop ended. */
+export function stalledStopOverBy(run: StoppedRun): number | null {
+  return stoppedAsStalled(run) && run.finishedAt !== null && !record(run.resultJson?.stallTurnStop).settlement ? run.finishedAt.getTime() + STALLED_STOP_BOUND_MS : null;
+}
+const STALLED_STOP_BOUND_MS = 3 * 60_000;
+
+/** A stalled run's stop is still under way: whether its conversation can go on is not decided yet, so a message waits. Until
+ * the run says how its stop ended, that holds for each record of the run. A proven stop then still has its point to pin,
+ * on its own hold: any other record of the run, such as the save of its files, has no part in that. */
+export function stalledStopUnderWay(run: StoppedRun, action: { cause: string; evidence: Record<string, unknown> }) {
+  const pinning = stoppedAsStalled(run) && (STALL_HOLD_CAUSES as readonly string[]).includes(action.cause) && !action.evidence.stalledConversation
+    && record(record(run.resultJson?.stallTurnStop).settlement).settled === true && run.finishedAt !== null
+    ? run.finishedAt.getTime() + STALLED_STOP_BOUND_MS : null;
+  return (stalledStopOverBy(run) ?? pinning ?? 0) > Date.now();
+}
+
+/** A stalled run whose stop is proven: the Runner settled its shutdown, or the provider itself ended the turn. */
+export const stalledStopProven = (run: Pick<StoppedRun, "status" | "errorCode" | "resultJson">) =>
+  stoppedAsStalled(run) && record(record(run.resultJson?.stallTurnStop).settlement).settled === true;
+
+/** Whether this message was admitted to go on in the conversation of the stalled run before it. */
+export async function stalledConversationKeptFor(db: Pick<Db, "select">, input: { companyId: string; runId: string; userId: string; commentId: string }) {
+  const [kept] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
+    eq(issueRecoveryActions.status, "resolved"), sql`${issueRecoveryActions.evidence}->'freshContinuation' @> ${JSON.stringify({ sourceRunId: input.runId,
+      delivery: STALL_HOLD_DELIVERY, session: "kept", keptCheckpoint: { wake: { id: input.commentId, author: input.userId } } })}::jsonb`)).limit(1);
+  return Boolean(kept);
+}
+
+/**
+ * Why a message after a stalled run starts a new conversation although the old one had a saved point: it is not from the
+ * person whose conversation that is. The task has one saved conversation, and the new one takes its place, so this
+ * promises no way back. Null for every other fresh start.
+ */
+export async function stalledConversationOfSomeoneElse(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "contextSnapshot">) {
+  const stalledRunId = record(run.contextSnapshot?.explicitUserContinuation).previousRunId;
+  if (typeof stalledRunId !== "string") return null;
+  const [hold] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.cause, "stalled_conversation_kept"),
+    sql`${issueRecoveryActions.evidence}->>'runId' = ${stalledRunId}`,
+    sql`${issueRecoveryActions.evidence}#>>'{explicitUserContinuation,runId}' = ${run.id}`)).limit(1);
+  const person = record(hold?.evidence.stalledConversation).person;
+  if (typeof person !== "string" || record(hold!.evidence.explicitUserContinuation).actorId === person) return null;
+  const [user] = await db.select({ name: authUsers.name }).from(authUsers).where(eq(authUsers.id, person)).limit(1);
+  return `this message is from someone other than the person the stopped run was working for${user?.name?.trim() ? ` (${user.name.trim()})` : ""}`;
 }
 
 /** The selector, not an untrusted context hint, binds the exact receiving run
@@ -132,6 +228,16 @@ export async function readKeptRestart(db: Pick<Db, "select">, input: { companyId
       record(context?.savedInputFreshContinuation).sourceRunId !== source.id ||
       !isDeepStrictEqual(queuedCommentIdsFromWakePayload(delivery.payload), pin.wake.ids) ||
       !isDeepStrictEqual(queuedCommentIdsFromRunContext(context), pin.wake.ids)) return;
+  } else if (fresh.delivery === STALL_HOLD_DELIVERY && pin.wake && stoppedAsStalled(source)) {
+    // The run that was admitted for this message, with no other person's input beside it.
+    const admitted = record(evidence.explicitUserContinuation), explicit = record(context?.explicitUserContinuation);
+    const inputs = queuedCommentIdsFromRunContext(context);
+    if (admitted.runId !== currentRunId || admitted.previousRunId !== source.id || admitted.actorId !== pin.wake.author ||
+      admitted.commentId !== pin.wake.id || explicit.previousRunId !== source.id || explicit.commentId !== pin.wake.id ||
+      delivery.kind !== "user" || delivery.actor !== pin.wake.author || !inputs.includes(pin.wake.id)) return;
+    const authors = await db.select({ user: issueComments.authorUserId }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+      eq(issueComments.issueId, issueId), inArray(issueComments.id, inputs)));
+    if (authors.some(({ user }) => user !== null && user !== pin.wake!.author)) return;
   } else return;
   // Recheck settlement here; the selector also checks the standard negative
   // evidence (no result, controller checkpoint, provider work or opened turn).
