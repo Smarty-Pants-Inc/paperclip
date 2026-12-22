@@ -88,12 +88,14 @@ child.on('exit', code => process.exit(code ?? 0));
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
       const { runId } = execution.binding, contract = execution.completionContract.contract;
+      const planning = "executionMode" in execution && execution.executionMode === "plan";
       const backend = (async () => {
         const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Done.",
           completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
             criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
-          evidence: [], verification: [], attentionRequests: [], artifacts: [] }));
+          evidence: [], verification: [], attentionRequests: [],
+          artifacts: planning ? [{ kind: "native_provider_plan", ref: "<proposed_plan>\n1. Read it.\n</proposed_plan>" }] : [] }));
         return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
           const bundle = createRunnerdCodexTransport({ ...(codex ? { provider: "codex" as const } : { provider: "pi_rpc" as const, piProxyPath: proxy, piRpcModel: MODEL }),
             runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: codex ? proxy : fakeCodexAppServer, codexArgs: [],
