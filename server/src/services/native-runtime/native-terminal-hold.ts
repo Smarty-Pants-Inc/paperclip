@@ -170,6 +170,32 @@ export function systemHeldNativeTerminalHoldCondition() {
   )!;
 }
 
+/** Fork: evidence key of a superseded review's hold. Only the proof that its Runner ended clears it. */
+export const AWAITS_REVIEW_STOP_KEY = "awaitsReviewStop";
+const awaitsReviewStop = () => sql`${issueRecoveryActions.evidence} ? ${sql.raw(`'${AWAITS_REVIEW_STOP_KEY}'`)}`;
+
+/** Fork: the holds that the 30-minute bound hands to the board. A superseded review's hold counts also when the recovery
+ * pass closed it without replay, but only while its task still waits for it and no other hold is open there. */
+export function timedNativeTerminalHoldCondition() {
+  return or(and(systemHeldNativeTerminalHoldCondition(), sql`not (${awaitsReviewStop()})`), and(
+    eq(issueRecoveryActions.ownerType, "system"), awaitsReviewStop(),
+    or(eq(issueRecoveryActions.status, "active"), sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'replay' = 'blocked'`),
+    sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
+    sql`exists (select 1 from issues held_task where held_task.company_id = ${issueRecoveryActions.companyId}
+      and held_task.id = ${issueRecoveryActions.sourceIssueId} and held_task.assignee_agent_id = ${issueRecoveryActions.returnOwnerAgentId}
+      and held_task.status not in ('done', 'cancelled')
+      and (held_task.execution_run_id is null or held_task.execution_run_id::text = ${issueRecoveryActions.evidence}->>'runId'))`,
+    sql`not exists (select 1 from issue_recovery_actions other where other.company_id = ${issueRecoveryActions.companyId}
+      and other.source_issue_id = ${issueRecoveryActions.sourceIssueId} and other.id <> ${issueRecoveryActions.id}
+      and other.status in ('active', 'escalated'))`,
+  ))!;
+}
+
+/** Fork: a superseded review's hold that the board has. The recovery pass does not close it again. */
+export function boardHeldReviewStopCondition() {
+  return and(eq(issueRecoveryActions.ownerType, "board"), awaitsReviewStop())!;
+}
+
 /** A committed cancellation can just release run resources. It gives the task no new direction. */
 export function runOnlyCancellationCondition(db: Db) {
   return exists(db.select({ id: nativeRunResults.id }).from(nativeRunResults).where(and(
@@ -190,6 +216,6 @@ export function runOnlyCancellationCondition(db: Db) {
 /** When the oldest system-held native terminal hold is due for its board handoff (epoch ms), if any. */
 export async function nextNativeTerminalHoldHandOffAt(db: Db): Promise<number | null> {
   const [row] = await db.select({ at: sql<string | null>`min(${issueRecoveryActions.createdAt})` })
-    .from(issueRecoveryActions).where(systemHeldNativeTerminalHoldCondition());
+    .from(issueRecoveryActions).where(timedNativeTerminalHoldCondition()); // Fork: also a superseded review's hold.
   return row?.at ? new Date(row.at).getTime() + NATIVE_TERMINAL_HOLD_HANDOFF_MS : null;
 }

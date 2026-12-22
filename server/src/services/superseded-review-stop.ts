@@ -1,0 +1,98 @@
+// Fork: the end of a GitHub review that the system stopped for a newer version is planned. It is not an incident that a
+// person must resolve. One question stays open after such a Stop: has the old Runner really ended? This module answers it,
+// and clears the system's hold on the event that proves it.
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
+import { nativeStopExecutionHasStopped } from "./acknowledged-native-stop.js";
+import { persistActivity } from "./activity-log.js";
+import { separateReviewComments } from "./held-github-review.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { recordedLocalExecutionStopped } from "./native-local-process-stop.js";
+import { NATIVE_TERMINAL_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
+import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
+import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
+import { remoteExecutionHasStopped } from "./remote-execution-termination.js";
+import { readRunCancellation } from "./run-cancellation.js";
+
+type Run = typeof heartbeatRuns.$inferSelect;
+type StoppedRun = Pick<Run, "id" | "companyId" | "status" | "errorCode" | "resultJson" | "processPid" | "processGroupId"
+  | "processStartedAt" | "processHostHash">;
+
+const NOTE = "A newer version replaced this review, and its execution has stopped. No action outcomes were inferred.";
+/** The value that replaces `blocked` in a no-replay receipt: the receipt stays as history and holds nothing. */
+const REPLAY_SETTLED = "superseded_review_stopped";
+
+/** The system's own Stop. A person's Stop keeps its own rules, whatever code it carries. */
+export function isSupersededReviewStop(run: Pick<StoppedRun, "status" | "errorCode" | "resultJson">) {
+  const cancellation = readRunCancellation(run.resultJson);
+  return run.status === "cancelled" && run.errorCode === "github_review_superseded" && cancellation?.expected === true
+    && cancellation.source === "control_plane" && cancellation.initiator.type === "system";
+}
+
+/** An acknowledgement of the Stop is not proof. Proven means: nothing finalizes the run any more, its environments are
+ * released, and its process or its remote environment has a stop record. A process id counts only on its own host. */
+export async function supersededReviewStopProven(db: Db, run: StoppedRun): Promise<boolean> {
+  if (!isSupersededReviewStop(run)) return false;
+  const [coordinator] = await db.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner })
+    .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)));
+  if (coordinator && (coordinator.leaseOwner || !["committed", "applied", "terminal_failure"].includes(coordinator.phase))) return false;
+  if (!await nativeStopExecutionHasStopped(db, run)) return false;
+  return (!run.processPid && !run.processGroupId) || await remoteExecutionHasStopped(db, run.companyId, run.id)
+    || await recordedLocalExecutionStopped(db, run);
+}
+
+/** Clears the hold that the release of a superseded review left while its Runner was still ending. Files that recovery
+ * still saves have their own hold, and it stays. Returns whether the stop is proven. */
+export async function settleSupersededReviewHold(db: Db, scope: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    // The shared lock order: task, coordinator, run, recovery actions.
+    const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update");
+    await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.companyId, scope.companyId), eq(nativeRunFinalizations.runId, scope.runId))).for("update");
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId),
+      eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.nativeIssueId, scope.issueId))).for("update");
+    if (!task || !run || !await supersededReviewStopProven(tx, run)) return false;
+    await separateSavedComments(tx, { ...scope, agentId: run.agentId });
+    const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, scope.companyId),
+      eq(issueRecoveryActions.sourceIssueId, scope.issueId), eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
+      eq(issueRecoveryActions.fingerprint, `native-continuation:${scope.runId}`), effectiveReconciliationHoldPredicate(),
+      sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`)).for("update");
+    for (const hold of holds) {
+      await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId: scope.companyId, sourceIssueId: scope.issueId,
+        actionId: hold.id, status: "resolved", outcome: "cancelled", resolutionNote: NOTE }, tx);
+      await tx.update(issueRecoveryActions).set({ ownerType: "system", nextAction: NOTE, resolutionNote: NOTE, updatedAt: new Date(),
+        evidence: sql`case when ${issueRecoveryActions.evidence} ? 'automaticRecovery'
+          then jsonb_set(${issueRecoveryActions.evidence}, '{automaticRecovery,replay}', ${JSON.stringify(REPLAY_SETTLED)}::jsonb)
+          else ${issueRecoveryActions.evidence} end` }).where(eq(issueRecoveryActions.id, hold.id));
+      // A hold recorded before this rule also set Blocked. Only that status is undone; a newer decision keeps its own.
+      if (holdOwnsBlockedStatus(hold, task, run)) {
+        await tx.update(issues).set({ status: "todo", blockedTransitionAt: null, blockedOwnerNotifiedAt: null, updatedAt: new Date() })
+          .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId)));
+        await persistActivity(tx, { companyId: scope.companyId, actorType: "system", actorId: "execution-recovery",
+          action: "issue.updated", entityType: "issue", entityId: scope.issueId, runId: scope.runId,
+          details: { status: "todo", previousStatus: "blocked", reason: REPLAY_SETTLED, _previous: { status: "blocked" } } });
+      }
+      await persistActivity(tx, { companyId: scope.companyId, actorType: "system", actorId: "execution-recovery",
+        action: "issue.execution_recovery_settled", entityType: "issue", entityId: scope.issueId, runId: scope.runId,
+        details: { recoveryActionId: hold.id, outcome: "cancelled", reason: REPLAY_SETTLED } });
+    }
+    return true;
+  });
+}
+
+/** A person's comment can have joined a newer review's saved request. That review starts with its own message only, so
+ * the comment gets its own saved request back first. Its author, its time and its place in the queue stay. */
+async function separateSavedComments(tx: Db, scope: { companyId: string; issueId: string; agentId: string }) {
+  const reviews = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`)).for("update");
+  for (const review of reviews) {
+    // A request that cannot be separated stays as it is, and never keeps the hold.
+    await tx.transaction(savepoint => separateReviewComments(savepoint as unknown as Db, scope, { id: review.id, siblings: [review.id] }, new Date()))
+      .catch(err => logger.warn({ err, requestId: review.id }, "a comment stays joined to a saved review request"));
+  }
+}

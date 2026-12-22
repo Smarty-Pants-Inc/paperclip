@@ -36,6 +36,7 @@ import { PersistedExecutionWaitRefusal } from "./deferred-execution-wait.js";
 import { rearmExhaustedNativeFinalization } from "./native-runtime/exhausted-finalization-retry.js";
 import { NativeChatReviewPresentationContentionError } from "./native-runtime/native-chat-review-presentation.js";
 import { isExternalChatWaitAuthorizationContention } from "./native-runtime/chat-attachment-reuse.js";
+import { isSupersededReviewStop } from "./superseded-review-stop.js";
 import { selectTaskRetryInput } from "./chat-channels/task-retry-input.js";
 import { CLAUDE_CODE_VERSION_FAILURE, claudeCodeRetryBlocks } from "./claude-code-version-failure.js";
 import {
@@ -603,7 +604,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
         };
       }
     }
-    if (chat && !active && latest.status === "succeeded") {
+    // Fork: a review that the system stopped for a newer version is history too. Its Retry is for the newest saved request.
+    if (chat && !active && (latest.status === "succeeded" || isSupersededReviewStop(latest))) {
       const [savedInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, issue.assigneeAgentId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), sql`${agentWakeupRequests.runId} is null`,
