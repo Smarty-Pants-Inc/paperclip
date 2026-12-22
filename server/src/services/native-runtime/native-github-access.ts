@@ -20,6 +20,8 @@ export type NativeGitHubAccessStep = "github_access_bridge" | "github_access_pro
 export type NativeGitHubAccess = Awaited<ReturnType<typeof createNativeGitHubAccess>>;
 
 const launcherOwners = new Map<string, symbol>();
+// Fork: the last write into each launcher directory. One at a time: a slow one must not end after its successor's.
+const launcherWrites = new Map<string, Promise<unknown>>();
 
 // A deferred check that fails is repeated while the session lives, so one slow
 // check does not cost the rest of the run its GitHub access. After a server
@@ -198,6 +200,7 @@ export async function createNativeGitHubAccess(input: {
     if (!address || typeof address === "string") throw new Error("GitHub broker did not listen");
     const url = `http://127.0.0.1:${address.port}`;
     const startTransport = async (enableSandboxDuplexBridge: boolean) => {
+      if (stopped) throw new Error("GitHub session is closed"); // Fork: a check can still be replacing the bridge.
       bridge = await time("github_access_bridge", () => startBridge({
         ...location,
         runtimeRootDir: input.target?.kind === "remote"
@@ -239,19 +242,32 @@ export async function createNativeGitHubAccess(input: {
         throw new Error("GitHub session transport verification failed");
       }
     };
+    const writeLaunchers = (broker: { url: string; token: string }) => prepareLaunchers({
+      ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
+      env: {
+        ...githubBrokerEnvironment({ PATH: input.env.PATH }, broker),
+        // Never retain an old run's bridge authentication override.
+        PAPERCLIP_GITHUB_BRIDGE_TOKEN: broker.token,
+      },
+    });
+    // Fork: starts after the directory's write in progress, whichever session made it. Each has its own time limits.
+    const inTurn = <T>(write: () => Promise<T>) => {
+      const before = launcherWrites.get(launcherDirectory);
+      const writing = before ? before.catch(() => undefined).then(write) : write();
+      launcherWrites.set(launcherDirectory, writing);
+      const done = () => { if (launcherWrites.get(launcherDirectory) === writing) launcherWrites.delete(launcherDirectory); };
+      writing.then(done, done);
+      return writing;
+    };
     const stageLaunchers = (broker: { url: string; token: string }) => {
       launcherOwners.set(launcherDirectory, launcherOwner);
-      return time("github_access_launchers", () => prepareLaunchers({
-        ...launcherLocation, cwd: input.cwd, ...(input.target?.kind === "remote" ? { broker } : {}),
-        env: {
-          ...githubBrokerEnvironment({ PATH: input.env.PATH }, broker),
-          // Never retain an old run's bridge authentication override.
-          PAPERCLIP_GITHUB_BRIDGE_TOKEN: broker.token,
-        },
-      }));
+      return time("github_access_launchers", () => inTurn(() => writeLaunchers(broker)));
     };
     // Fork: a successor session can take the launchers over; from then on this session stages nothing behind its run.
     const owned = () => launcherOwners.get(launcherDirectory) === launcherOwner;
+    // Asked when its turn to write comes: the successor may have come while it waited.
+    const restageLaunchers = (broker: { url: string; token: string }) =>
+      time("github_access_launchers", () => inTurn(async () => owned() ? writeLaunchers(broker) : undefined));
     const presence = input.target?.kind === "remote" ? input.hasLiveGitHubGrant : undefined;
     // Undefined when there is no answer: nothing starts or ends on a failed read, and it is repeated.
     const readPresence = (binding: Binding) => presence!(binding).catch(() => undefined);
@@ -332,8 +348,9 @@ export async function createNativeGitHubAccess(input: {
             continue;
           }
           failed = 0;
-          // A superseded session starts nothing: its successor owns the launchers.
-          if (live ? bridge || !ready || !owned() : !bridge) continue;
+          // A superseded session starts nothing: its successor owns the launchers. While a check runs it owns the
+          // transport: it may be between its HTTP/2 bridge and the file bridge, and a second start would leak one.
+          if (live ? bridge || verification || !ready || !owned() : !bridge && !verification) continue;
           await (transition = live ? startBehindRun() : withdrawBridge());
         }
       };
@@ -356,7 +373,7 @@ export async function createNativeGitHubAccess(input: {
       // No request is served until the new bridge passes its check and its broker is published.
       verified = false;
       try {
-        await startDeferredTransport(broker => owned() && !stopped ? stageLaunchers(broker) : idleStaging!);
+        await startDeferredTransport(async broker => (stopped ? undefined : await restageLaunchers(broker)) ?? await idleStaging!);
       } catch {
         await verification?.catch(() => undefined);
         await giveUpTransport();
@@ -372,7 +389,7 @@ export async function createNativeGitHubAccess(input: {
       verified = false;
       try {
         // Name no broker before its bridge ends, so a command does not wait for an endpoint that is gone.
-        if (owned()) await stageLaunchers({ url: "", token: "" });
+        await restageLaunchers({ url: "", token: "" });
       } finally {
         await stopBridge();
       }
@@ -493,7 +510,7 @@ export async function createNativeGitHubAccess(input: {
         }
       };
       if (check) {
-        verification = (async () => {
+        const checking = verification = (async () => {
           let passed = await checkPasses(check);
           // Never publish a settled broker under the first staging.
           await staging.catch(() => undefined);
@@ -504,7 +521,7 @@ export async function createNativeGitHubAccess(input: {
             if (!bridge) {
               // No bridge is left to check: the session has no managed access.
               await giveUpTransport();
-              if (owned()) await stageLaunchers(currentBroker());
+              await restageLaunchers(currentBroker());
               return;
             }
             if (failed === RECHECKS_BEFORE_ANONYMOUS && !anonymous) {
@@ -512,7 +529,7 @@ export async function createNativeGitHubAccess(input: {
               anonymous = true;
               ready = false;
               published = currentBroker();
-              if (owned()) await stageLaunchers(published);
+              await restageLaunchers(published);
               await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access until a new check passes.\n").catch(() => undefined);
             }
             const waited = await delay(RECHECK_DELAYS_MS[Math.min(failed - 1, RECHECK_DELAYS_MS.length - 1)], true, { signal: stopWaits.signal })
@@ -526,9 +543,7 @@ export async function createNativeGitHubAccess(input: {
           const settled = currentBroker();
           // A replacement bridge, or a broker withheld while unchecked: remote launchers
           // read broker.json on every request, so publish the settled broker before serving.
-          if ((settled.url !== published.url || settled.token !== published.token) && owned()) {
-            await stageLaunchers(settled);
-          }
+          if (settled.url !== published.url || settled.token !== published.token) await restageLaunchers(settled);
           if (stopped) return;
           verified = true;
           if (anonymous) {
@@ -537,7 +552,7 @@ export async function createNativeGitHubAccess(input: {
         })().catch(async () => {
           ready = false;
           await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
-        });
+        }).finally(() => { if (verification === checking) verification = undefined; });
       }
       return staging;
     }

@@ -225,13 +225,22 @@ describeEmbeddedPostgres("native GitHub launchers and lazy bridge for run grants
   async function openAccess(db: ReturnType<typeof createDb>, binding: Awaited<ReturnType<typeof seedRun>>,
     options: { root?: string; launcherKey?: string; duplex?: DuplexFixture; beforeActivation?: () => Promise<unknown>;
       /** Stands before the read of the grant, as a slow or failing database does. */
-      firstRead?: () => Promise<unknown> } = {}) {
-    let reads = 0;
+      firstRead?: () => Promise<unknown>;
+      /** Stands before the start of the file bridge, as a slow sandbox does. */
+      fileBridge?: () => Promise<unknown>;
+      /** Stands before (`waiting`) or within (`writing`) the sandbox's command that writes the launchers. */
+      launcherWrite?: { at: "waiting" | "writing"; pass: () => Promise<unknown> } } = {}) {
+    let reads = 0, answered = 0;
     const root = options.root ?? await mkdtemp(join(tmpdir(), "github-grant-access-"));
     const commands: string[] = [];
     const channels: CommandManagedDuplexChannel[] = [];
     const started: (string | undefined)[] = [];
-    const base = remoteTarget(root, commands);
+    const plain = remoteTarget(root, commands);
+    const base = options.launcherWrite?.at !== "writing" ? plain : { ...plain, runner: { ...plain.runner,
+      execute: async (input: Parameters<typeof plain.runner.execute>[0]) => {
+        if (JSON.stringify([input.args, input.stdin]).includes(".broker.json.lock")) await options.launcherWrite!.pass();
+        return plain.runner.execute(input);
+      } } };
     const target = options.duplex ? { ...base, enableSandboxDuplexBridge: true,
       effectiveCapabilities: { ...base.effectiveCapabilities, duplexCommandStream: true },
       runner: { ...base.runner, openDuplexChannel: async (input: { command: readonly string[] }) => {
@@ -244,7 +253,11 @@ describeEmbeddedPostgres("native GitHub launchers and lazy bridge for run grants
       resolveCredentials: request => resolveGitHubOperationCredentials(db, request),
       hasLiveGitHubGrant: async request => {
         if (reads++ === 0) await options.firstRead?.();
-        return runHasLiveGitHubGrant(db, request);
+        return runHasLiveGitHubGrant(db, request).finally(() => { answered++; });
+      },
+      time: async (step, work) => {
+        if (step === "github_access_launchers" && options.launcherWrite?.at === "waiting") await options.launcherWrite.pass();
+        return work();
       },
       onGitHubAccessChange: (request, listener) => subscribeGitHubAccessChange(db, request, listener),
       launcherKey: options.launcherKey ?? randomUUID(), onLog: async () => undefined, deferTransportCheck: true,
@@ -253,6 +266,7 @@ describeEmbeddedPostgres("native GitHub launchers and lazy bridge for run grants
         started.push("refused");
         throw new Error("fixture file bridge unavailable");
       }
+      if (input.enableSandboxDuplexBridge === false) await options.fileBridge?.();
       const bridge = await startAdapterExecutionTargetPaperclipBridge(input);
       started.push(bridge?.env.PAPERCLIP_API_BRIDGE_MODE);
       // The HTTP/2 channel greets and is then lost, before it carries a request.
@@ -269,7 +283,7 @@ describeEmbeddedPostgres("native GitHub launchers and lazy bridge for run grants
       catch { return { url: "", token: "" }; }
     };
     return {
-      access, root, commands, started, release,
+      access, root, commands, started, release, answered: () => answered,
       gh: (repository = "example-org/app") => runLauncherGh(root, access.env, ["api", `repos/${repository}`]),
       polls: () => commands.filter(command =>
         command.includes("paperclip-bridge/queue/requests") && command.includes('basename "$file"')).length,
@@ -931,6 +945,77 @@ if (config.mode === 'steer') {
       } finally { await run.close(); }
     } finally { await db.$client.end({ timeout: 1 }); }
   }, 150_000);
+
+  /** Holds whoever passes it from `close` to `open`. */
+  function gate() {
+    let open = () => {}, held = 0, wait: Promise<void> | undefined;
+    return { close: () => { wait = new Promise(resolve => { open = resolve; }); }, open: () => { open(); wait = undefined; },
+      pass: async () => { if (wait) { held++; await wait; } }, held: () => held };
+  }
+
+  for (const early of [false, true]) {
+    realProcessIt(`a run that starts while the file bridge replaces a lost HTTP/2 one has one bridge, and it ends with the session (${early ? "closed during the change" : "closed after a request"})`, async () => {
+      const db = createDb(fixture.current.temporary.connectionString);
+      const change = gate();
+      try {
+        const binding = await seedRun(db);
+        const { connectionId } = await configuredConnection(db);
+        await dedicatedGrant(db, connectionId, "changing-token");
+        change.close();
+        const run = await openAccess(db, binding, { duplex: {}, fileBridge: change.pass,
+          beforeActivation: () => waitForCondition("the file bridge to be asked for", () => change.held() === 1, 30_000) });
+        try {
+          // The session's own read, and the one behind the activation.
+          await waitForCondition("the run's read of its grant", () => run.answered() >= 2);
+          await new Promise(resolve => setImmediate(resolve));
+          if (early) {
+            const closed = run.close({ keepRoot: true });
+            change.open();
+            await closed;
+          } else {
+            change.open();
+            await run.published();
+            expect((await run.gh()).stdout).toContain("token=[changing-token]");
+            await run.close({ keepRoot: true });
+          }
+          expect(run.started).toEqual(["http2_v1", "queue_v1"]);
+          await run.quiet();
+        } finally { change.open(); await run.close(); }
+      } finally { change.open(); await db.$client.end({ timeout: 1 }); }
+    }, 150_000);
+  }
+
+  for (const at of ["waiting", "writing"] as const) {
+    realProcessIt(`a withdrawal that is slow ${at === "waiting" ? "before" : "within"} its write leaves the successor's launchers as they are`, async () => {
+      const db = createDb(fixture.current.temporary.connectionString);
+      const write = gate();
+      try {
+        const binding = await seedRun(db);
+        const { connectionId } = await configuredConnection(db);
+        const first = await dedicatedGrant(db, connectionId, "first-token");
+        const launcherKey = randomUUID();
+        const superseded = await openAccess(db, binding, { launcherKey, launcherWrite: { at, pass: write.pass } });
+        let successor: Awaited<ReturnType<typeof openAccess>> | undefined;
+        try {
+          await superseded.published();
+          expect((await superseded.gh()).stdout).toContain("token=[first-token]");
+          write.close();
+          await connections(db).revokeConnectionGrant(connectionId, first.id);
+          await waitForCondition("the withdrawal to reach its write", () => write.held() === 1);
+          await dedicatedGrant(db, connectionId, "successor-token");
+          const opening = openAccess(db, binding, { launcherKey, root: superseded.root });
+          // The successor either works by now, or it waits for the write that is in progress.
+          const working = opening.then(async access => { await access.published(); return access.gh(); });
+          await Promise.race([working, new Promise(resolve => setTimeout(resolve, 4_000))]);
+          write.open();
+          successor = await opening;
+          expect((await working).stdout).toContain("token=[successor-token]");
+          await superseded.close({ keepRoot: true });
+          expect((await successor.gh()).stdout).toContain("token=[successor-token]");
+        } finally { write.open(); await superseded.close({ keepRoot: true }); await successor?.close(); }
+      } finally { await db.$client.end({ timeout: 1 }); }
+    }, 150_000);
+  }
 
   realProcessIt("a superseded idle session does not take back or remove its successor's launchers", async () => {
     const db = createDb(fixture.current.temporary.connectionString);
