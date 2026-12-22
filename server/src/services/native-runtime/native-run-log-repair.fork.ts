@@ -6,7 +6,7 @@ import { and, count, eq, gt, inArray, isNull, max, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { canonicalNativeRunLogRedactionForms } from "../heartbeat/run-log.js";
 import { readArchivedRunLogExcerpts } from "../run-log-excerpts.js";
-import type { RunLogStore } from "../run-log-store.js";
+import type { RunLogReadResult, RunLogStore } from "../run-log-store.js";
 import { createNativeRunLogCoverageVerifier, nativeRunLogSourceWhere } from "./native-run-log-export.js";
 import { recoverSettledNativeRunLog, settledRunRedaction, usernameRedaction } from "./native-run-log-recovery.js";
 
@@ -67,7 +67,7 @@ async function inspect(db: Db, store: RunLogStore, run: EndedRun, prefixBytes = 
   let bytes = 0;
   for (let offset: number | undefined = 0; offset !== undefined;) {
     // With a size in the run's row, only a closed log of exactly that size is read.
-    const page = await store.read({ store: "s3_segments", logRef: run.logRef },
+    const page: RunLogReadResult = await store.read({ store: "s3_segments", logRef: run.logRef },
       { offset, limitBytes: READ_BYTES, priority: "background", requireSealedBytes: run.logBytes ?? undefined })
       .catch(error => { throw error?.status === 404 ? new Error("run_log_repair_log_differs_from_its_row") : error; });
     const content = Buffer.from(page.content);
