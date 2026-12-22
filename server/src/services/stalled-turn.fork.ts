@@ -99,11 +99,11 @@ function hasOtherStop(resultJson: unknown): boolean {
  * before that, and a turn or a run that fails for a reason of its own, as in a provider's outage, is no stall.
  * A person's Stop or a Pause of the same turn owns its end instead.
  */
-export async function endedByStallInterrupt(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId" | "status" | "resultJson">): Promise<StallTurnStop | null> {
+export async function endedByStallInterrupt(db: Pick<Db, "select">, run: Pick<Run, "id" | "companyId" | "status" | "resultJson">): Promise<(StallTurnStop & { completedEventId: string | null }) | null> {
   const stop = readStallTurnStop(run.resultJson);
   if (!stop?.interrupt || hasOtherStop(run.resultJson)) return null;
   const own = and(eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id));
-  const facts = await db.select({ seq: heartbeatRunEvents.seq, type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents)
+  const facts = await db.select({ seq: heartbeatRunEvents.seq, type: heartbeatRunEvents.eventType, sourceEventId: heartbeatRunEvents.sourceEventId }).from(heartbeatRunEvents)
     .where(and(own, or(
       and(sql`${prpTurnId} = ${stop.turnId}`, or(
         and(eq(heartbeatRunEvents.eventType, "item.completed"), sql`${prpKind} = 'interrupt_acknowledgement'`,
@@ -119,7 +119,9 @@ export async function endedByStallInterrupt(db: Pick<Db, "select">, run: Pick<Ru
   const interrupted = acknowledged ?? (failed && !ends.some(fact => sent && fact.seq < sent.seq) ? sent : undefined);
   if (!interrupted) return null;
   const before = facts.findLast(fact => fact.type.startsWith("run.result.") && fact.seq < interrupted.seq);
-  return !before || before.type === "run.result.rejected" ? stop : null;
+  if (before && before.type !== "run.result.rejected") return null;
+  const completed = ends.find(fact => fact.type === "turn.completed");
+  return { ...stop, completedEventId: completed?.sourceEventId ?? null };
 }
 
 /** A controller attached the session of a run that had done provider work before: its stall clock starts anew. */
@@ -537,6 +539,8 @@ export function stalledTurnDecision(decision: NativeStatusDecision, stop: StallT
     unblockDescriptor: { owner: "board", action }, effects: [{ kind: "bind_blocker", owner: "board", action }, { kind: "release_checkout" }] };
 }
 
+export const stalledTurnEndKey = (eventId: string) => `stalled-turn-end:${eventId}`;
+
 /** The result of an interrupted turn that ended without a reply: nothing is claimed as done, and the task's decision goes on from there. */
 export function stalledTurnResult(terminalEvent: PrpEvent, contract: NativeExecutionInput["completionContract"]["contract"]): PrpStructuredRunResult {
   const ref = `run-event:${terminalEvent.sourceEventId}`, summary = "The turn made no progress, so Paperclip interrupted it.";
@@ -544,5 +548,5 @@ export function stalledTurnResult(terminalEvent: PrpEvent, contract: NativeExecu
     completionClaim: { contractRevision: contract.revision, objectiveSatisfied: false, remainingWork: [],
       criteria: contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "unknown", evidenceRefs: [ref] })) },
     evidence: [{ ref }], verification: [], attentionRequests: [], artifacts: [],
-    continuation: { kind: "response_wake", summary, idempotencyKey: `stalled-turn-end:${terminalEvent.sourceEventId}` } };
+    continuation: { kind: "response_wake", summary, idempotencyKey: stalledTurnEndKey(terminalEvent.sourceEventId) } };
 }

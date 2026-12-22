@@ -46,7 +46,7 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_C
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
-import { endedByStallInterrupt, personOfRun, readStallTurnStop, stalledTurnDecision } from "../stalled-turn.fork.js";
+import { endedByStallInterrupt, personOfRun, readStallTurnStop, stalledTurnDecision, stalledTurnEndKey } from "../stalled-turn.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
@@ -2389,7 +2389,12 @@ export async function finalizeNativeRun(input: {
     // Only replace the interrupted turn's own reply, continuation or ordinary failure.
     // Independent decisions (including a save repair) keep their effects even on a moved task.
     // After a repair, replay of this same result still sees the interrupt.
-    const turnOutcome = proposedDecision.statusAction === "done" || [
+    // The controller's missing-result fallback is not an answer. Match its key to
+    // this interrupted turn's terminal event, not just a prefix or a wait reason.
+    const fallbackWait = stalledTurn?.completedEventId && assessment.continuation?.kind === "response_wake"
+      && assessment.continuation.idempotencyKey === stalledTurnEndKey(stalledTurn.completedEventId)
+      && ["board_response_waiting", "board_response_wait_superseded", "external_chat_response_waiting"].includes(proposedDecision.reasonCode ?? "");
+    const turnOutcome = fallbackWait || proposedDecision.statusAction === "done" || [
       NATIVE_RESPONSE_WAKE_WAITING_REASON, "live_continuation_registered", "completion_evidence_incomplete",
       "run_failed_partial_evidence_preserved", "native_run_failed_continuation_exhausted", "cancellation_run_only",
     ].includes(proposedDecision.reasonCode ?? "");
