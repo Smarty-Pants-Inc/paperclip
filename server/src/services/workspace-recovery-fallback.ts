@@ -30,6 +30,7 @@ import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
+  interruptionOwnsRetiredAttach, RETIRED_ATTACH_DEFERRED,
   isSupersededWorkspaceExportHold, retainedHoldFallbackEligible } from "./workspace-recovery-fallback-discovery.js";
 import { captureReadOnlyWorkspaceArchive, sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { restoreRemoteWorkspaceArchive } from "./remote-workspace-snapshot-archive.js";
@@ -178,15 +179,12 @@ async function inspectFallback(db: Db, input: Source, lock: boolean, requireStop
   if (run.status === "failed" && (run.errorCode === "native_continuation_requires_reconciliation" ||
       (run.errorCode === "native_session_interrupted" && run.contextSnapshot?.preTurnRetrySession != null))) {
     const [sibling] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
-      eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
-      ne(issueRecoveryActions.id, action.id), eq(issueRecoveryActions.kind, "active_run_watchdog"),
-      inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.cause, run.errorCode),
-      sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`)).limit(1);
+      eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, action.id), interruptionOwnsRetiredAttach()));
     if (sibling) {
       const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
       const proof = await preTurnFailure(db, { companyId: run.companyId, issueId: issue.id, runId: run.id });
       if (proof && "retiredLeases" in proof && proof.retiredLeases.some(l => l.id === reference.leaseId && l.providerLeaseId === reference.providerLeaseId)) {
-        return refuse("interruption_owns_retired_attach");
+        return refuse(RETIRED_ATTACH_DEFERRED);
       }
     }
   }
