@@ -317,15 +317,23 @@ async function openEndpoint(input: {
   validateEndpoint(input.endpoint);
   return await new Promise((resolve, reject) => {
     let statusCode: number | null = null;
+    const handshakeMs = Math.max(1, Math.min(15_000, input.deadline - Date.now()));
     const socket = new WebSocket(input.endpoint.websocketUrl, {
       headers: endpointHeaders(input.endpoint),
       followRedirects: false,
       perMessageDeflate: false,
       maxPayload: MAX_FRAME_BYTES,
-      handshakeTimeout: Math.max(1, Math.min(15_000, input.deadline - Date.now())),
+      handshakeTimeout: handshakeMs,
     });
     const wire = new WsJsonWireConnection(socket);
+    // Fork: the client's own handshake timer starts again with every byte that arrives; this one doesn't.
+    const cut = setTimeout(() => {
+      input.signal.removeEventListener("abort", onAbort);
+      reject(Object.assign(new Error("Opening handshake has timed out"), { statusCode }));
+      socket.terminate();
+    }, handshakeMs);
     const onAbort = () => {
+      clearTimeout(cut);
       wire.close(1001);
       reject(
         new RunnerIngressConnectionError(
@@ -336,6 +344,7 @@ async function openEndpoint(input: {
     };
     input.signal.addEventListener("abort", onAbort, { once: true });
     socket.once("unexpected-response", (_request, response) => {
+      clearTimeout(cut);
       statusCode = response.statusCode ?? null;
       response.resume();
       input.signal.removeEventListener("abort", onAbort);
@@ -348,10 +357,12 @@ async function openEndpoint(input: {
       );
     });
     socket.once("open", () => {
+      clearTimeout(cut);
       input.signal.removeEventListener("abort", onAbort);
       resolve({ wire, statusCode });
     });
     socket.once("error", (error) => {
+      clearTimeout(cut);
       input.signal.removeEventListener("abort", onAbort);
       reject(Object.assign(error, { statusCode }));
     });
@@ -418,9 +429,13 @@ function edgeRefusal(endpoint: RunnerIngressEndpoint, error: unknown, statusCode
     || (error instanceof Error && /Opening handshake has timed out/i.test(error.message)) ? "refused" : null;
 }
 
-/** A Retry-After in whole seconds; a date or anything else is ignored. */
+/** Fork: a Retry-After in whole seconds (a day at most) or as an HTTP date; anything else is ignored. */
 function retryAfterMs(value: unknown): number | null {
-  return typeof value === "string" && /^\d{1,4}$/.test(value.trim()) ? Number(value.trim()) * 1_000 : null;
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  if (/^\d+$/.test(text)) return Math.min(Number(text), 86_400) * 1_000;
+  const at = /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(text) ? Date.parse(text) : NaN;
+  return Number.isNaN(at) ? null : Math.max(0, at - Date.now());
 }
 
 export interface RunnerPrpOutboundHandle {
