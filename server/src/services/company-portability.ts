@@ -4017,6 +4017,8 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const allRoutines = allRoutinesRaw.filter((routine) =>
       !managedRoutineIds.has(routine.id) && routine.originKind !== "built_in_agent_bundle"
     );
+    // Fork: the same line whether there is such a thread or not, so that it tells nobody that there is one.
+    if (include.issues) warnings.push("Private threads are left out of every export.");
     if (include.issues && builtInRoutineRows.length > 0) {
       warnings.push(`Skipped ${builtInRoutineRows.length} built-in managed routine${builtInRoutineRows.length === 1 ? "" : "s"} from export.`);
     }
