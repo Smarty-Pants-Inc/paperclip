@@ -3742,6 +3742,19 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     }
   }
 
+  /** Pure: refuse a selected secret input whose supplied value is the exact 1Password output mask. Writes nothing. */
+  function assertImportSecretValuesAcceptable(
+    envInputs: CompanyPortabilityEnvInput[],
+    secretValues: Record<string, string> | null | undefined,
+  ) {
+    for (const input of envInputs) {
+      if (input.kind !== "secret") continue;
+      const value = envInputValue(input, secretValues);
+      if (value === null || value.trim().length === 0) continue;
+      secrets.assertNotOnePasswordOutputMask?.(value);
+    }
+  }
+
   async function materializeImportEnvInputValues(
     companyId: string,
     manifest: CompanyPortabilityManifest,
@@ -5522,6 +5535,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       });
       return importEnvInputs;
     };
+    const importEnvInputs = selectImportEnvInputs();
+    // Every gate that can refuse the import without a write runs before any write, so a refusal leaves every name,
+    // agent and secret as it was.
+    assertRequiredEnvValues(importEnvInputs, input.secretValues);
+    assertImportSecretValuesAcceptable(importEnvInputs, input.secretValues);
     // The agents of the target company as they were BEFORE this import renamed any (the slug -> id links are built from it).
     let preRenameAgents: Awaited<ReturnType<typeof agents.list>> | null = null;
     let targetCompany: {
@@ -5592,9 +5610,6 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     } else {
       targetCompany = await companies.getById(input.target.companyId);
       if (!targetCompany) throw notFound("Target company not found");
-      // Every gate that can refuse the import without a write has passed (blobs, runners, required values), so a
-      // refused import leaves every name as it was.
-      assertRequiredEnvValues(selectImportEnvInputs(), input.secretValues);
       // Every imported agent's adapter is checked the way its own preparation will check it (the refusals that write
       // nothing), so a refusal there cannot come after the renames.
       if (include.agents) {
@@ -5660,7 +5675,6 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
 
     if (!targetCompany) throw notFound("Target company not found");
 
-    const importEnvInputs = selectImportEnvInputs();
     const createdImportSecretIds: string[] = [];
     try {
       await materializeImportEnvInputValues(
