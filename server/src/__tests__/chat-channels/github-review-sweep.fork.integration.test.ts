@@ -29,11 +29,11 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   const reviews = createGitHubReviewHarness(h, gh);
 
   type Pull = { number: number; title: string; body: string; draft: boolean; base: { sha: string; ref: string };
-    head: { sha: string; repo: { full_name: string } }; user: { id: number; login: string; type: string };
+    head: { sha: string; ref: string; repo: { full_name: string } }; user: { id: number; login: string; type: string };
     labels: Array<{ name: string }>; updated_at: string };
   const pull = (number: number, head: string, overrides: Partial<Pull> = {}): Pull => ({
     number, title: `Change ${number}`, body: "", draft: false, base: { sha: "a".repeat(40), ref: "master" },
-    head: { sha: head, repo: { full_name: REPOSITORY.full_name } }, user: { id: 42, login: "octocat", type: "User" },
+    head: { sha: head, ref: `change/${number}`, repo: { full_name: REPOSITORY.full_name } }, user: { id: 42, login: "octocat", type: "User" },
     labels: [], updated_at: new Date().toISOString(), ...overrides,
   });
   const HOUR_MS = 60 * 60_000;
@@ -45,9 +45,9 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     let open: Pull[] = [];
     const checkWrites: Array<Record<string, unknown>> = [];
     const listReads: string[] = [];
-    // A head is committed when its pull request was last updated, unless a case says otherwise.
-    const committed = new Map<string, string>();
-    const commitReads: string[] = [];
+    // A head was pushed when its pull request was last updated, unless a case says otherwise.
+    const pushed = new Map<string, string>();
+    const pushReads: string[] = [];
     f.setSupplementalProviderFetch(async (input, init) => {
       const url = new URL(String(input));
       const method = init?.method ?? "GET";
@@ -61,13 +61,20 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
         const found = open.find(row => row.number === Number(one[1]));
         if (found) return Response.json({ ...found, state: "open" });
       }
-      const commit = /^\/repos\/paperclipai\/paperclip\/git\/commits\/([0-9a-f]{40})$/.exec(url.pathname)?.[1];
-      if (commit && method === "GET") {
-        commitReads.push(commit);
-        const date = committed.get(commit) ?? open.find(row => row.head.sha === commit)?.updated_at;
-        if (date === "unreadable") return Response.json({ message: "Not Found" }, { status: 404 });
-        return Response.json({ sha: commit, author: { date: "2020-01-01T00:00:00Z" }, committer: { date } });
+      if (url.pathname === "/repos/paperclipai/paperclip/activity" && method === "GET") {
+        const ref = url.searchParams.get("ref");
+        const found = open.find(row => `refs/heads/${row.head.ref}` === ref);
+        if (!found) return Response.json([]);
+        pushReads.push(found.head.sha);
+        const timestamp = pushed.get(found.head.sha) ?? found.updated_at;
+        if (timestamp === "unreadable") return Response.json({ message: "Not Found" }, { status: 404 });
+        // Newest first: the push of the head, then the one that made the branch.
+        return Response.json([{ activity_type: "push", ref, before: "b".repeat(40), after: found.head.sha, timestamp },
+          { activity_type: "branch_creation", ref, before: "0".repeat(40), after: "b".repeat(40), timestamp: "2020-01-01T00:00:00Z" }]);
       }
+      // A commit's own date, from a committer whose clock runs an hour ahead: a sweep that goes by it takes old heads.
+      const commit = /^\/repos\/paperclipai\/paperclip\/git\/commits\/([0-9a-f]{40})$/.exec(url.pathname)?.[1];
+      if (commit && method === "GET") return Response.json({ sha: commit, committer: { date: new Date(Date.now() + HOUR_MS).toISOString() } });
       if (/^\/repos\/paperclipai\/paperclip\/commits\/[0-9a-f]{40}\/check-runs$/.test(url.pathname) && method === "GET")
         return Response.json({ check_runs: [] });
       if (url.pathname === "/repos/paperclipai/paperclip/check-runs" && method === "POST") {
@@ -76,7 +83,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       }
       return fallback?.(input, init);
     });
-    return { checkWrites, listReads, committed, commitReads, setOpen: (value: Pull[]) => { open = value; } };
+    return { checkWrites, listReads, pushed, pushReads, setOpen: (value: Pull[]) => { open = value; } };
   }
 
   async function fixture(defaults: Record<string, unknown> = {}) {
@@ -340,7 +347,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     expect(typeof check?.query === "string" && check.query.startsWith(select)).toBe(true);
     const unfinished = (check!.query as string).replace(select, "SELECT a.id FROM chat_actions a WHERE ");
     const rows = await db.execute<{ id: string }>(sql`SELECT held.provider_action_id AS id FROM chat_actions held
-      WHERE held.endpoint_id = ${endpointId} AND held.kind IN ('github_review_request', 'github_review_sweep', 'github_review_sweep_first_on')
+      WHERE held.endpoint_id = ${endpointId} AND held.kind IN ('github_review_request', 'github_review_sweep')
         AND held.id IN (${sql.raw(unfinished)})`);
     return [...rows].map(row => row.id).sort();
   }
@@ -516,17 +523,18 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
   describe("an old head", () => {
     /** The endpoint's row that keeps when a sweep first passed over it. */
     const firstOn = (f: { companyId: string; endpoint: { id: string } }) => and(eq(chatActions.companyId, f.companyId),
-      eq(chatActions.endpointId, f.endpoint.id), eq(chatActions.kind, "github_review_sweep_first_on"));
+      eq(chatActions.endpointId, f.endpoint.id), sql`${chatActions.payload}->>'deliveryId' = 'review-sweep-first-on'`);
     const firstOnRows = (f: Parameters<typeof firstOn>[0]) => db.select().from(chatActions).where(firstOn(f));
 
     it("is left alone with no trace when it was pushed before the first switch-on, and a later one is started", async () => {
       const f = await fixture();
       const untouched = "a1".repeat(20), commented = "a2".repeat(20), pushed = "a3".repeat(20);
-      // Both were pushed two hours before the sweep was first switched on; someone then comments on the second.
+      // Both were pushed two hours before the sweep was first switched on; someone then comments on the second, which
+      // moves its pull request's last update.
       f.setOpen([pull(301, untouched, { updated_at: ago(2 * HOUR_MS) }), pull(302, commented, { updated_at: ago(2 * HOUR_MS) })]);
       const t0 = Date.now();
       expect(await f.sweep(t0)).toEqual({ started: 0 });
-      f.committed.set(commented, ago(2 * HOUR_MS));
+      f.pushed.set(commented, ago(2 * HOUR_MS));
       f.setOpen([pull(301, untouched, { updated_at: ago(2 * HOUR_MS) }), pull(302, commented), pull(303, pushed)]);
       expect(await f.sweep(t0 + GRACE_MS)).toEqual({ started: 0 });
       expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 1 });
@@ -538,15 +546,15 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       }
       expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([pushed]);
       expect((await f.service.listActivity(f.endpoint.id)).filter(row => row.summary.includes("review sweep"))).toHaveLength(1);
-      // Only a head it would start costs a read of its commit, once.
-      expect([...f.commitReads].sort()).toEqual([commented, pushed]);
+      // Only a head it would start costs a read of its push, once.
+      expect([...f.pushReads].sort()).toEqual([commented, pushed]);
     });
 
     it("is not started again when its review's run ended with no assessment", async () => {
       const f = await sweptFixture();
       const head = "b1".repeat(20);
       const value = pull(304, head);
-      f.committed.set(head, ago(2 * HOUR_MS));
+      f.pushed.set(head, ago(2 * HOUR_MS));
       f.setOpen([value]);
       // Its own delivery still starts its review: only the sweep looks at its age.
       await f.deliver("reopened", value);
@@ -563,7 +571,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       const f = await fixture();
       const other = h.createService(new FakeChatSdkRuntime(), f.providerFetch).service;
       const before = "c1".repeat(20), after = "c2".repeat(20);
-      f.committed.set(before, ago(1_000));
+      f.pushed.set(before, ago(1_000));
       const off = async (run: () => Promise<unknown>) => {
         process.env.PAPERCLIP_GITHUB_REVIEW_SWEEP_DISABLED = "true";
         try { return await run(); } finally { delete process.env.PAPERCLIP_GITHUB_REVIEW_SWEEP_DISABLED; }
@@ -577,6 +585,8 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       expect(await Promise.all([f.sweep(Date.now()), other.processGitHubReviewSweep(Date.now())])).toEqual([{ started: 0 }, { started: 0 }]);
       const kept = await firstOnRows(f);
       expect(kept).toHaveLength(1);
+      // It is a date, not work: it never keeps a server awake.
+      expect(await idleHolds(f.endpoint.id)).toEqual([]);
       // Pushed after the first switch-on and before every later one.
       f.setOpen([pull(305, before), pull(306, after)]);
       const t0 = Date.now();
@@ -591,7 +601,7 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
     it("is one pushed more than 48 hours ago once the first switch-on is further back", async () => {
       const f = await sweptFixture();
       const older = "d1".repeat(20), newer = "d2".repeat(20);
-      f.committed.set(older, ago(49 * HOUR_MS)).set(newer, ago(47 * HOUR_MS));
+      f.pushed.set(older, ago(49 * HOUR_MS)).set(newer, ago(47 * HOUR_MS));
       f.setOpen([pull(307, older), pull(308, newer)]);
       const t0 = Date.now();
       // Both were pushed before a sweep that was first switched on just now.
@@ -603,17 +613,17 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([newer]);
     });
 
-    it("is not told from a new one while its date cannot be read, so that visit leaves it alone", async () => {
+    it("is not told from a new one while its push cannot be read, so that visit leaves it alone", async () => {
       const f = await sweptFixture();
       const unread = "e1".repeat(20), readable = "e2".repeat(20);
-      f.committed.set(unread, "unreadable");
+      f.pushed.set(unread, "unreadable");
       f.setOpen([pull(309, unread), pull(310, readable)]);
       const t0 = Date.now();
       expect(await f.sweep(t0)).toEqual({ started: 0 });
       // The visit reports the failed read, and still starts the repository's other head.
       await expect(f.sweep(t0 + GRACE_MS)).rejects.toThrow("GitHub review sweep had 1 failures");
       expect((await f.sweepLines()).map(row => row.payload.headSha)).toEqual([readable]);
-      f.committed.delete(unread);
+      f.pushed.delete(unread);
       expect(await f.sweep(t0 + 2 * GRACE_MS)).toEqual({ started: 1 });
       expect((await f.sweepLines()).map(row => row.payload.headSha).sort()).toEqual([unread, readable]);
     });

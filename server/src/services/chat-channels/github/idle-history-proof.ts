@@ -14,8 +14,7 @@ function completedIngress(a: string): string {
  * github_review_sweep) is settled once its result says whether it started; one
  * with no result holds while its start may still run, and no longer once the
  * sweep's 15 minutes of grace have passed, the mark of a server that stopped
- * between the claim and its result. The row that keeps when a sweep first
- * passed over an endpoint (kind github_review_sweep_first_on) is a date, not work.
+ * between the claim and its result.
  */
 export function completedGithubAction(a: string): string {
   return `(${a}.kind = 'github_omission_navigation' AND ${a}.status = 'processed' AND ${a}.result IS NULL
@@ -74,7 +73,6 @@ export function completedGithubAction(a: string): string {
       AND ${a}.provider_action_id = 'github-review-request:' || (${a}.payload->>'deliveryId'))
     OR (${a}.kind = 'github_review_sweep' AND ${a}.status = 'processed' AND (jsonb_typeof(${a}.result->'started') = 'boolean'
       OR (${a}.result IS NULL AND ${a}.created_at <= now() - interval '15 minutes')))
-    OR (${a}.kind = 'github_review_sweep_first_on' AND ${a}.status = 'processed')
     OR (${a}.kind = 'github_webhook_recovery' AND (
       (${a}.status = 'cancelled' AND ${a}.result->>'code' IN ('not_eligible_for_recovery', 'source_changed_or_unavailable'))
       OR (${a}.status = 'processed' AND EXISTS (SELECT 1 FROM chat_actions ingress

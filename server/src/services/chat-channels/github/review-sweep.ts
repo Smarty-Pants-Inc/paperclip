@@ -48,12 +48,6 @@ const GRACE_INTERVAL = `${GITHUB_REVIEW_SWEEP_GRACE_MS} milliseconds`;
  */
 export const GITHUB_REVIEW_SWEEP_MAX_STARTS = 10;
 const GITHUB_REVIEW_SWEEP_CAP_WINDOW = "5 minutes";
-/**
- * The endpoint's one row that keeps, by database time, when a sweep first
- * passed over it. Written once: no restart, other server or off switch moves it.
- */
-export const GITHUB_REVIEW_SWEEP_FIRST_ON_KIND = "github_review_sweep_first_on";
-const GITHUB_REVIEW_SWEEP_FIRST_ON_ID = "github-review-sweep-first-on";
 /** A head pushed longer ago than this is left alone, however long the sweep has been on. */
 const GITHUB_REVIEW_SWEEP_HEAD_AGE = "48 hours";
 /**
@@ -63,6 +57,13 @@ const GITHUB_REVIEW_SWEEP_HEAD_AGE = "48 hours";
  */
 export const GITHUB_REVIEW_REQUEST_KIND = "github_review_request";
 const SWEEP_DELIVERY_PREFIX = "review-sweep:";
+/**
+ * The endpoint's one line that keeps, by database time, when a sweep first
+ * passed over it. Written once: no restart, other server or off switch moves
+ * it. It is a request line that names no head, so nothing takes it for a
+ * review, and the idle check of a build from before it reads it as settled.
+ */
+const GITHUB_REVIEW_SWEEP_FIRST_ON = "review-sweep-first-on";
 /** Pages of open pull requests one tick reads per repository; the next tick goes on from there. */
 const MAX_PAGES = 10;
 const LIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
@@ -75,7 +76,7 @@ type OpenPull = {
   draft?: boolean;
   updated_at?: string;
   base: { sha: string; ref: string };
-  head: { sha: string; repo: { full_name: string } | null };
+  head: { sha: string; ref: string; repo: { full_name: string } | null };
   user: { id: number | string; login: string; type?: string };
   labels?: Array<{ name: string }>;
 };
@@ -232,8 +233,8 @@ export async function claimGitHubReviewRequest(db: Db, endpoint: EndpointRow, ev
 export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; start: Start }) {
   /** When this process first saw each admitted head. After a restart a head's grace begins again. */
   const firstSeen = new Map<string, number>();
-  /** When each head this process would have started was committed. A commit's date never changes. */
-  const committed = new Map<string, number>();
+  /** When each head this process would have started was pushed. */
+  const pushed = new Map<string, number>();
   /**
    * Each repository's pass over its open pull requests: the next page to read,
    * and the heads seen so far in this pass. A tick reads at most MAX_PAGES
@@ -261,7 +262,7 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
       // The pass has read every page: forget heads it did not see, so the maps
       // stay as small as the open pull requests, and start the next pass.
       const seen = pass.heads;
-      for (const heads of [firstSeen, committed])
+      for (const heads of [firstSeen, pushed])
         for (const key of heads.keys()) if (key.startsWith(scope) && !seen.has(key)) heads.delete(key);
       pass = { page: 1, heads: new Set<string>() };
       passes.set(scope, pass);
@@ -277,30 +278,33 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
    * first pass is recorded here, once.
    */
   async function headCutoff(endpoint: EndpointRow) {
+    const providerActionId = `github-review-request:${GITHUB_REVIEW_SWEEP_FIRST_ON}`;
     const read = async () => (await db.select({
       at: sql<Date>`greatest(${chatActions.createdAt}, clock_timestamp() - ${GITHUB_REVIEW_SWEEP_HEAD_AGE}::interval)`.mapWith(chatActions.createdAt),
     }).from(chatActions).where(and(eq(chatActions.companyId, endpoint.companyId), eq(chatActions.endpointId, endpoint.id),
-      eq(chatActions.providerActionId, GITHUB_REVIEW_SWEEP_FIRST_ON_ID))))[0]?.at.getTime();
+      eq(chatActions.providerActionId, providerActionId))))[0]?.at.getTime();
     const known = await read();
     if (known !== undefined) return known;
     await db.insert(chatActions).values({ companyId: endpoint.companyId, endpointId: endpoint.id,
-      kind: GITHUB_REVIEW_SWEEP_FIRST_ON_KIND, providerActionId: GITHUB_REVIEW_SWEEP_FIRST_ON_ID, status: "processed",
+      kind: GITHUB_REVIEW_REQUEST_KIND, providerActionId, status: "processed", payload: { deliveryId: GITHUB_REVIEW_SWEEP_FIRST_ON },
       createdAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()` }).onConflictDoNothing();
     return (await read())!;
   }
 
   /**
-   * When the head was committed, read from GitHub once per head. GitHub does not
-   * say when a head was pushed; it was not before this, so a commit made before
-   * the cutoff and pushed after it is left alone too.
+   * When the head was pushed, by GitHub's clock, read once per head from the
+   * activity of its branch, newest first. A commit's own dates do not say it:
+   * they come from the clock of whoever made the commit, whenever that was. The
+   * branch is in the repository itself: admission refuses a fork's head.
    */
-  async function committedAt(request: GitHubBotRepositoryRequest, repository: string, key: string, headSha: string) {
-    const known = committed.get(key);
+  async function pushedAt(request: GitHubBotRepositoryRequest, repository: string, head: OpenPull["head"], key: string) {
+    const known = pushed.get(key);
     if (known !== undefined) return known;
-    const commit = await request<{ committer?: { date?: string } | null }>(`${repositoryPath(repository)}/git/commits/${headSha}`);
-    const at = Date.parse(commit.committer?.date ?? "");
-    if (!Number.isFinite(at)) throw new Error(`GitHub gave no committer date for ${repository}@${headSha}`);
-    committed.set(key, at);
+    const activity = await request<Array<{ after: string; timestamp: string }>>(
+      `${repositoryPath(repository)}/activity?ref=${encodeURIComponent(`refs/heads/${head.ref}`)}&per_page=100`);
+    const at = Date.parse(activity.find(row => row.after === head.sha)?.timestamp ?? "");
+    if (!Number.isFinite(at)) throw new Error(`GitHub lists no push of ${repository}@${head.sha}`);
+    pushed.set(key, at);
     return at;
   }
 
@@ -421,9 +425,9 @@ export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; st
       if (!decision) continue;
       try {
         // An old head is left alone, with no claim and no line, whatever the reason to start it.
-        if (await committedAt(request, event.repository, `${endpoint.id}:${decision.prefix}`, event.headSha) <= cutoff) continue;
+        if (await pushedAt(request, event.repository, pull.head, `${endpoint.id}:${decision.prefix}`) <= cutoff) continue;
       } catch (error) {
-        // Its date could not be read: this visit leaves the head alone, and the next one reads it again.
+        // Its push could not be read: this visit leaves the head alone, and the next one reads it again.
         failures.push(error);
         continue;
       }
