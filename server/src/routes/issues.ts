@@ -76,7 +76,7 @@ import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
-import type { IssuePrivacyConstraints, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
+import type { IssuePrivacyConstraints, IssueThreadInteraction, WithdrawIssueThreadInteraction } from "@paperclipai/shared";
 import { nativeReviewResumeOffer, resumeNativeReview } from "../services/native-runtime/resume-native-review.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import {
@@ -284,6 +284,7 @@ import {
   evaluateOwnerPrimaryAgentAnswer,
   type OwnerPrimaryAgentInteractionCard,
 } from "../services/owner-primary-agent-answers.js";
+import { logActivityAfterCommit } from "../services/activity-log.js";
 
 /** A person's own primary agent answering for that person, after the owner-primary-agent check passed. */
 type OwnerPrimaryAgentAnswer = {
@@ -7037,11 +7038,30 @@ export function issueRoutes(
   }
 
   /**
-   * The service's mutation options for an answer by a person's own primary agent, as a trailing argument: none for
-   * every other answer, so those calls keep the arguments they always had.
+   * The activity row of a card's answer, written once. For an answer by a person's own primary agent it is saved in
+   * the answer's own transaction, because it alone keeps the message that authorised the answer; it is published
+   * after the commit. Every other answer, and an outcome that does not reach the hook, saves it afterwards.
+   * `mutationOptions` is the service's trailing argument: none for every other answer, so those calls keep the
+   * arguments they always had.
    */
-  function ownerMutationOptions(resolution: { mutationOptions: InteractionResolutionMutationOptions } | null) {
-    return resolution ? [resolution.mutationOptions] as const : [] as const;
+  function answerActivity(
+    resolution: { mutationOptions: InteractionResolutionMutationOptions } | null,
+    record: (interaction: IssueThreadInteraction) => Parameters<typeof logActivity>[1],
+  ) {
+    let saved = false;
+    const mutationOptions: InteractionResolutionMutationOptions[] = resolution ? [{
+      ...resolution.mutationOptions,
+      afterResolveInTransaction: async (tx, interaction) => {
+        await logActivityAfterCommit(tx as unknown as Db, record(interaction));
+        saved = true;
+      },
+    }] : [];
+    return {
+      mutationOptions,
+      saveIfNotSaved: async (interaction: IssueThreadInteraction) => {
+        if (!saved) await logActivity(db, record(interaction));
+      },
+    };
   }
 
   /**
@@ -21223,6 +21243,44 @@ export function issueRoutes(
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
+      const activity = answerActivity(ownerResolution, (interaction) => ({
+        companyId: issue.companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action:
+          interaction.status === "expired"
+            ? "issue.thread_interaction_expired"
+            : "issue.thread_interaction_accepted",
+        entityType: "issue",
+        entityId: issue.id,
+        details: {
+          interactionId: interaction.id,
+          interactionKind: interaction.kind,
+          interactionStatus: interaction.status,
+          resolutionActorKind: actor.actorType,
+          requestedResolverPolicy: interaction.requestedResolverPolicy,
+          effectiveResolverPolicy: interaction.effectiveResolverPolicy,
+          resolverPolicyProvenance: interaction.resolverPolicyProvenance,
+          effectiveResolverPolicySource:
+            interaction.effectiveResolverPolicySource,
+          resolverAuthorizationReason: resolutionAuthorization.decision.reason,
+          ...(ownerResolution?.activityDetails ?? {}),
+          createdTaskCount:
+            interaction.kind === "suggest_tasks"
+              ? (interaction.result?.createdTasks?.length ?? 0)
+              : 0,
+          skippedTaskCount:
+            interaction.kind === "suggest_tasks"
+              ? (interaction.result?.skippedClientKeys?.length ?? 0)
+              : 0,
+          // The receipt uses the history verb: an accepted card reads
+          // "Approved by @x", an answered one "Answered by @x" (PAP-767).
+          ...(interaction.status === "expired" ? {} : attentionHandledDetails(handledFor, interaction.status === "answered" ? "answered" : "approved")),
+        },
+      }));
       const { interaction, createdIssues, continuationIssue } =
         await interactionSvc.acceptInteraction(issue, interactionId, req.body, {
           authorizationActor: req.actor,
@@ -21233,7 +21291,7 @@ export function issueRoutes(
             resolutionAuthorization.resolverPolicyRestriction,
           suggestedTaskEffectsAuthorized,
           ...(ownerResolution?.actorFields ?? {}),
-        }, ...ownerMutationOptions(ownerResolution));
+        }, ...activity.mutationOptions);
       const toolAction =
         interaction.payload && typeof interaction.payload === "object"
           ? (
@@ -21377,44 +21435,7 @@ export function issueRoutes(
       }
       const continuationWakeIssue = continuationIssue ?? issue;
 
-      await logActivity(db, {
-        companyId: issue.companyId,
-        actorType: actor.actorType,
-        actorId: actor.actorId,
-        agentId: actor.agentId,
-        runId: actor.runId,
-        agentApiKeyId: actor.agentApiKeyId,
-        action:
-          interaction.status === "expired"
-            ? "issue.thread_interaction_expired"
-            : "issue.thread_interaction_accepted",
-        entityType: "issue",
-        entityId: issue.id,
-        details: {
-          interactionId: interaction.id,
-          interactionKind: interaction.kind,
-          interactionStatus: interaction.status,
-          resolutionActorKind: actor.actorType,
-          requestedResolverPolicy: interaction.requestedResolverPolicy,
-          effectiveResolverPolicy: interaction.effectiveResolverPolicy,
-          resolverPolicyProvenance: interaction.resolverPolicyProvenance,
-          effectiveResolverPolicySource:
-            interaction.effectiveResolverPolicySource,
-          resolverAuthorizationReason: resolutionAuthorization.decision.reason,
-          ...(ownerResolution?.activityDetails ?? {}),
-          createdTaskCount:
-            interaction.kind === "suggest_tasks"
-              ? (interaction.result?.createdTasks?.length ?? 0)
-              : 0,
-          skippedTaskCount:
-            interaction.kind === "suggest_tasks"
-              ? (interaction.result?.skippedClientKeys?.length ?? 0)
-              : 0,
-          // The receipt uses the history verb: an accepted card reads
-          // "Approved by @x", an answered one "Answered by @x" (PAP-767).
-          ...(interaction.status === "expired" ? {} : attentionHandledDetails(handledFor, interaction.status === "answered" ? "answered" : "approved")),
-        },
-      });
+      await activity.saveIfNotSaved(interaction);
 
       if (continuationIssue) {
         await logActivity(db, {
@@ -21567,22 +21588,7 @@ export function issueRoutes(
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
-      const interaction = await interactionSvc.rejectInteraction(
-        issue,
-        interactionId,
-        req.body,
-        {
-          agentId: actor.agentId,
-          runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
-          resolverPolicyRestriction:
-            resolutionAuthorization.resolverPolicyRestriction,
-          ...(ownerResolution?.actorFields ?? {}),
-        },
-        ...ownerMutationOptions(ownerResolution),
-      );
-
-      await logActivity(db, {
+      const activity = answerActivity(ownerResolution, (interaction) => ({
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -21617,7 +21623,23 @@ export function issueRoutes(
           // Reject and Revise… both record "Changes requested" (PAP-767).
           ...(interaction.status === "expired" ? {} : attentionHandledDetails(handledFor, "changes_requested")),
         },
-      });
+      }));
+      const interaction = await interactionSvc.rejectInteraction(
+        issue,
+        interactionId,
+        req.body,
+        {
+          agentId: actor.agentId,
+          runId: actor.runId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          resolverPolicyRestriction:
+            resolutionAuthorization.resolverPolicyRestriction,
+          ...(ownerResolution?.actorFields ?? {}),
+        },
+        ...activity.mutationOptions,
+      );
+
+      await activity.saveIfNotSaved(interaction);
 
       await queueResolvedInteractionContinuationWakeup({
         db,
@@ -21671,22 +21693,7 @@ export function issueRoutes(
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
-      const interaction = await interactionSvc.answerQuestions(
-        issue,
-        interactionId,
-        req.body,
-        {
-          agentId: actor.agentId,
-          runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
-          resolverPolicyRestriction:
-            resolutionAuthorization.resolverPolicyRestriction,
-          ...(ownerResolution?.actorFields ?? {}),
-        },
-        ...ownerMutationOptions(ownerResolution),
-      );
-
-      await logActivity(db, {
+      const activity = answerActivity(ownerResolution, (interaction) => ({
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -21714,7 +21721,23 @@ export function issueRoutes(
               : 0,
           ...(interaction.status === "answered" ? attentionHandledDetails(handledFor, "answered") : {}),
         },
-      });
+      }));
+      const interaction = await interactionSvc.answerQuestions(
+        issue,
+        interactionId,
+        req.body,
+        {
+          agentId: actor.agentId,
+          runId: actor.runId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          resolverPolicyRestriction:
+            resolutionAuthorization.resolverPolicyRestriction,
+          ...(ownerResolution?.actorFields ?? {}),
+        },
+        ...activity.mutationOptions,
+      );
+
+      await activity.saveIfNotSaved(interaction);
 
       await questionResponseDeliveries.deliver(interaction.id).catch((err) => {
         logger.warn(
@@ -21766,23 +21789,16 @@ export function issueRoutes(
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
-      const { interaction, newlyResolvedItemIds } =
-        await interactionSvc.submitItemVerdicts(
-          issue,
-          interactionId,
-          req.body,
-          {
-            agentId: actor.agentId,
-            runId: actor.runId,
-            userId: actor.actorType === "user" ? actor.actorId : null,
-            resolverPolicyRestriction:
-              resolutionAuthorization.resolverPolicyRestriction,
-            ...(ownerResolution?.actorFields ?? {}),
-          },
-          ...ownerMutationOptions(ownerResolution),
-        );
-
-      await logActivity(db, {
+      // Inside the transaction only the saved card is known: the items this answer resolved carry its update time.
+      let resolvedItemIds: string[] | null = null;
+      const itemIdsResolvedBy = (interaction: IssueThreadInteraction) => {
+        if (resolvedItemIds) return resolvedItemIds;
+        const items = interaction.kind === "request_item_verdicts" ? interaction.result?.items ?? [] : [];
+        const savedAt = new Date(interaction.updatedAt).getTime();
+        const savedNow = new Set(items.filter(item => new Date(item.resolvedAt).getTime() === savedAt).map(item => item.id));
+        return (req.body.verdicts as Array<{ id: string }>).map(verdict => verdict.id).filter(itemId => savedNow.has(itemId));
+      };
+      const activity = answerActivity(ownerResolution, (interaction) => ({
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -21810,8 +21826,8 @@ export function issueRoutes(
           submittedVerdictCount: Array.isArray(req.body?.verdicts)
             ? req.body.verdicts.length
             : 0,
-          newlyResolvedItemCount: newlyResolvedItemIds.length,
-          newlyResolvedItemIds,
+          newlyResolvedItemCount: itemIdsResolvedBy(interaction).length,
+          newlyResolvedItemIds: itemIdsResolvedBy(interaction),
           complete:
             interaction.kind === "request_item_verdicts"
               ? (interaction.result?.complete ?? false)
@@ -21819,7 +21835,25 @@ export function issueRoutes(
           // Only the verdict that completes the review closes the card.
           ...(interaction.status === "answered" ? attentionHandledDetails(handledFor, "answered") : {}),
         },
-      });
+      }));
+      const { interaction, newlyResolvedItemIds } =
+        await interactionSvc.submitItemVerdicts(
+          issue,
+          interactionId,
+          req.body,
+          {
+            agentId: actor.agentId,
+            runId: actor.runId,
+            userId: actor.actorType === "user" ? actor.actorId : null,
+            resolverPolicyRestriction:
+              resolutionAuthorization.resolverPolicyRestriction,
+            ...(ownerResolution?.actorFields ?? {}),
+          },
+          ...activity.mutationOptions,
+        );
+
+      resolvedItemIds = newlyResolvedItemIds;
+      await activity.saveIfNotSaved(interaction);
 
       if (newlyResolvedItemIds.length > 0) {
         await queueResolvedInteractionContinuationWakeup({
@@ -21875,22 +21909,7 @@ export function issueRoutes(
         { sourceKind: "issue_thread_interaction", sourceId: interactionId },
         actor.actorType === "user" ? actor.actorId : null,
       );
-      const interaction = await interactionSvc.submitDecisionView(
-        issue,
-        interactionId,
-        req.body,
-        {
-          agentId: actor.agentId,
-          runId: actor.runId,
-          userId: actor.actorType === "user" ? actor.actorId : null,
-          resolverPolicyRestriction:
-            resolutionAuthorization.resolverPolicyRestriction,
-          ...(ownerResolution?.actorFields ?? {}),
-        },
-        ...ownerMutationOptions(ownerResolution),
-      );
-
-      await logActivity(db, {
+      const activity = answerActivity(ownerResolution, (interaction) => ({
         companyId: issue.companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -21915,12 +21934,28 @@ export function issueRoutes(
             interaction.effectiveResolverPolicySource,
           resolverAuthorizationReason: resolutionAuthorization.decision.reason,
           ...(ownerResolution?.activityDetails ?? {}),
-          summary: interaction.result?.summary ?? null,
+          summary: interaction.kind === "request_decision_view" ? interaction.result?.summary ?? null : null,
           ...(interaction.status === "answered"
             ? attentionHandledDetails(handledFor, "answered")
             : {}),
         },
-      });
+      }));
+      const interaction = await interactionSvc.submitDecisionView(
+        issue,
+        interactionId,
+        req.body,
+        {
+          agentId: actor.agentId,
+          runId: actor.runId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          resolverPolicyRestriction:
+            resolutionAuthorization.resolverPolicyRestriction,
+          ...(ownerResolution?.actorFields ?? {}),
+        },
+        ...activity.mutationOptions,
+      );
+
+      await activity.saveIfNotSaved(interaction);
 
       if (interaction.status === "answered") {
         await queueResolvedInteractionContinuationWakeup({
