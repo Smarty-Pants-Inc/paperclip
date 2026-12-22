@@ -399,7 +399,7 @@ export function waitingPersonReceipt(companyId: string, issueId: string) {
 }
 
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
-  sessionKept: boolean; reviewWakeId?: string }) {
+  sessionKept: boolean; reviewWakeId?: string; answerWakeId?: string }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
   const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, author: agentWakeupRequests.requestedByActorId })
@@ -412,7 +412,10 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
     )).orderBy(...wakeDispatchOrder).for("update");
   const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx, input.companyId, input.issueId, input.agentId,
     saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
-  const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
+  // Fork: a verified card reply may carry no comment ids. It still needs
+  // the failed source and its writer pin when the old box is resumed.
+  const head = saved.find(wake => wake.id === input.answerWakeId ||
+    queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
   if (!head) return;
   const payload = object(head.payload);
   const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(input.sessionKept ? {} : { forceFreshSession: true }),
@@ -1391,8 +1394,22 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   }
   // Fork: keep the supersession fence. Record the exact writer and session
   // on the decision that can let its own successor read the checkpoint.
+  // Fork: verify the exact answer or confirmation against its durable
+  // deferred receipt. Only the original person can keep this thread.
+  const [answer] = delivery === "saved_input" && savedInput && (preTurnWriter || signInWriter)
+    ? await tx.select({ id: agentWakeupRequests.id, person: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
+      .innerJoin(issueThreadInteractions, and(eq(issueThreadInteractions.companyId, companyId),
+        eq(issueThreadInteractions.issueId, issue.id), inArray(issueThreadInteractions.status, ["answered", "accepted", "rejected"]),
+        eq(issueThreadInteractions.resolvedByUserId, agentWakeupRequests.requestedByActorId),
+        or(isNull(issueThreadInteractions.addresseeUserId), eq(issueThreadInteractions.addresseeUserId, agentWakeupRequests.requestedByActorId)),
+        sql`${issueThreadInteractions.id}::text = ${agentWakeupRequests.payload}->>'interactionId'
+          and ${issueThreadInteractions.kind} = ${agentWakeupRequests.payload}->>'interactionKind'
+          and ${issueThreadInteractions.status} = ${agentWakeupRequests.payload}->>'interactionStatus'`))
+      .where(and(waitingPersonReceipt(companyId, issue.id), eq(agentWakeupRequests.id, savedInput.id),
+        eq(agentWakeupRequests.agentId, run.agentId), isNull(agentWakeupRequests.runId))) : [];
+  const otherAnswer = answer && answer.person !== run.responsibleUserId;
   const savedWake = delivery === "saved_input" ? await markSavedInputContinuation(tx, { companyId, issueId: issue.id,
-    agentId: run.agentId, sourceRunId: run.id, sessionKept: keepAtSettlement, reviewWakeId: review?.id }) : undefined;
+    agentId: run.agentId, sourceRunId: run.id, sessionKept: keepAtSettlement && !otherAnswer, reviewWakeId: review?.id, answerWakeId: answer?.id }) : undefined;
   const originalPin = acceptedPin ?? (restart || (stage && untouched && (delivery === "recorded" || savedWake))
     ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage && untouched, savedWake) : undefined);
   // Fork: this task settled before the new worker. No older keep decision
@@ -1404,7 +1421,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       companyId, agentId: run.agentId, issueId: issue.id, sourceId: run.id, held: true,
     }) : undefined;
   const keptCheckpoint = held ? { ...held, stage: true, held: true } : originalPin;
-  const sessionKept = keepAtSettlement || Boolean(held);
+  const sessionKept = (keepAtSettlement || Boolean(held)) && !otherAnswer;
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     ...(keptCheckpoint ? { keptCheckpoint } : {}),
     // No pin is also a decision: only the restart rules may select a writer.
@@ -1414,7 +1431,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     ...(restart ? { restartWithoutSavedInput: true } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
-    ...(preTurnWriter ? { preTurnWriter } : {}),
+    ...(preTurnWriter && !otherAnswer ? { preTurnWriter } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
@@ -1503,7 +1520,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   }
   // Fork: only the successfully released, unchanged writer can return its
   // stopped box. Do not promote a fenced, replaced or unrecovered source.
-  if (!spent && signInWriter && retired && retired.authority.location && retired.authority.snapshotId) {
+  if (!spent && !otherAnswer && signInWriter && retired && retired.authority.location && retired.authority.snapshotId) {
     const { settleRecoveredWorkspaceRestoreHolds } = await import("./workspace-restore-hold-settlement.js");
     await settleRecoveredWorkspaceRestoreHolds(tx, { companyId, issueId: issue.id, runId: run.id, actionId: primaryId },
       { ...retired.authority.location, snapshotId: retired.authority.snapshotId });
@@ -1546,16 +1563,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // Fork: an answered card resumes work already in progress. The dispatch
     // gate would cancel it on todo. Verify the saved receipt and its answer
     // under this task lock, without changing ordinary comment admission.
-    const [answer] = delivery === "saved_input" && savedInput && (preTurnWriter || signInWriter) && run.responsibleUserId
-      ? await tx.select({ id: issueThreadInteractions.id }).from(agentWakeupRequests)
-        .innerJoin(issueThreadInteractions, and(eq(issueThreadInteractions.companyId, companyId),
-          eq(issueThreadInteractions.issueId, issue.id), eq(issueThreadInteractions.kind, "ask_user_questions"),
-          eq(issueThreadInteractions.status, "answered"), eq(issueThreadInteractions.resolvedByUserId, run.responsibleUserId),
-          or(isNull(issueThreadInteractions.addresseeUserId), eq(issueThreadInteractions.addresseeUserId, run.responsibleUserId)),
-          sql`${issueThreadInteractions.id}::text = ${agentWakeupRequests.payload}->>'interactionId'`))
-        .where(and(waitingPersonReceipt(companyId, issue.id), eq(agentWakeupRequests.id, savedInput.id),
-          eq(agentWakeupRequests.agentId, run.agentId), eq(agentWakeupRequests.requestedByActorId, run.responsibleUserId),
-          sql`${agentWakeupRequests.payload}->>'interactionStatus' = 'answered'`)) : [];
     const status = answer ? "in_progress" : "todo";
     await tx.update(issues).set({ status, unblockDescriptor: null, blockedTransitionAt: null,
       blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));

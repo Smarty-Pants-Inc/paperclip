@@ -232,15 +232,18 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
 
   boxIt.each(["upload without input", "upload and comment", "upload and Retry", "upload without a copy and comment",
     "upload without a copy and without input", "sign-in and comment", "sign-in and Retry", "upload and card", "sign-in and card",
-    "upload and other person"] as const)(
+    "upload and other person", "upload and other person's card", "upload and accept", "upload and reject"] as const)(
     "file recovery runs first during the wait: %s", async shape => {
     const first = await firstTurn();
     const box = [...t.boxes.keys()][0];
-    const [card] = shape.endsWith("card") ? await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId,
-      issueId: t.issueId, kind: "ask_user_questions", status: "pending", sourceRunId: first.id, createdByAgentId: t.agentId,
-      continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "ledger", prompt: "Which ledger?",
-        selectionMode: "single", required: true, options: [{ id: "plum", label: "Plum ledger" }, { id: "teal", label: "Teal ledger" }] }] } }).returning() : [];
-    const other = shape.endsWith("other person");
+    const confirmation = shape.endsWith("accept") || shape.endsWith("reject");
+    const [card] = shape.endsWith("card") || confirmation ? await t.db.insert(issueThreadInteractions).values({ companyId: t.companyId,
+      issueId: t.issueId, kind: confirmation ? "request_confirmation" : "ask_user_questions", status: "pending",
+      sourceRunId: first.id, createdByAgentId: t.agentId, continuationPolicy: "wake_assignee",
+      payload: confirmation ? { version: 1, prompt: "Check next month's ledger?" }
+        : { version: 1, questions: [{ id: "ledger", prompt: "Which ledger?",
+          selectionMode: "single", required: true, options: [{ id: "plum", label: "Plum ledger" }, { id: "teal", label: "Teal ledger" }] }] } }).returning() : [];
+    const other = shape.includes("other person");
     const actor = other ? randomUUID() : t.owner;
     if (other) {
       await t.db.insert(authUsers).values({ id: actor, name: "Second", email: `${actor}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
@@ -270,8 +273,9 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     app.use(errorHandler);
     const retry = shape.endsWith("Retry");
     if (card) {
-      const response = await request(app).post(`/api/issues/${t.issueId}/interactions/${card.id}/respond`)
-        .send({ answers: [{ questionId: "ledger", optionIds: ["plum"] }] });
+      const action = confirmation ? (shape.endsWith("accept") ? "accept" : "reject") : "respond";
+      const response = await request(app).post(`/api/issues/${t.issueId}/interactions/${card.id}/${action}`)
+        .send(confirmation ? {} : { answers: [{ questionId: "ledger", optionIds: ["plum"] }] });
       expect(response.status, response.body.error).toBe(200);
     } else if (!shape.endsWith("without input")) {
       const res = await request(app).post(`/api/issues/${t.issueId}/${retry ? "retry" : "comments"}`)
@@ -305,14 +309,20 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       const runs = await t.drain();
       if (runs.at(-1)?.status === "succeeded") break;
     }
-    if (card) expect(await t.heard("Plum ledger")).toBe(1);
+    if (card) {
+      const answer = (await t.runs()).at(-1)!;
+      expect(answer.status, answer.error ?? "card answer").toBe("succeeded");
+      expect(answer.contextSnapshot?.interactionId).toBe(card.id);
+      if (!confirmation) expect(await t.heard("Plum ledger")).toBe(1);
+    }
     if (other) {
       const follow = (await t.runs()).at(-1)!;
       expect(follow.status).toBe("succeeded");
       expect(follow.nativeSessionId).not.toBe(first.nativeSessionId);
       expect(follow.contextSnapshot?.forceFreshSession).toBe(true);
-      expect(await t.heard(more)).toBe(1);
+      if (!card) expect(await t.heard(more)).toBe(1);
       expect(await t.heard(WORDS)).toBe(1);
+      expect(await t.answerCount()).toBe(2);
       return;
     }
     if (unavailable) {
@@ -514,7 +524,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 120_000);
 
-  boxIt("leaves the box that cannot export a completed turn before asking for another answer", async () => {
+  boxIt.each([false, true])("leaves the box that cannot export a completed turn before asking for another answer, stop receipt delayed: %s", async delayed => {
     const first = await firstTurn();
     const [box] = t.boxes.keys();
     t.provider.refuse = tr => tr.providerLeaseId === box && tr.direction === "out";
@@ -528,6 +538,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const extra = "Once more, please.";
     await t.say(extra);
     let last = (await t.drain()).at(-1)!;
+    if (delayed) await t.db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} - 'remoteExecutionTermination'` })
+      .where(sql`${environmentLeases.issueId} = ${t.issueId} and ${environmentLeases.providerLeaseId} = ${box}`);
     for (let i = 0; i < 8 && last.status !== "succeeded"; i++) last = await pass();
     expect(t.boxes.has(box!)).toBe(true);
     expect(t.boxes.size).toBe(2);
@@ -538,20 +550,25 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect(await t.answerCount()).toBe(3);
   }, 200_000);
 
-  boxIt("leaves a silent box after two stopped openings and answers once in a new conversation", async () => {
+  boxIt.each([false, true])("leaves a silent box after two stopped openings and answers once, earlier upload refusal: %s", async earlier => {
     const first = await firstTurn();
-    const [box] = t.boxes.keys();
-    t.provider.answers = id => id !== box;
+    let box: string | undefined, refused = false;
+    if (earlier) t.provider.refuse = ({ direction, to }) => direction === "in" && to.includes("/sessions/") && !refused && (refused = true);
+    t.provider.answers = id => id !== (box ??= id);
     await t.say(WORDS, { refreshTools: true });
-    await t.drain();
-    for (let i = 0; i < 8 && (await t.runs()).length < 4; i++) await pass();
-    const [, miss, again, resumed] = await t.runs();
+    const opening = (await t.drain()).at(-1)!;
+    if (earlier) expect(opening.error).toContain("transfer was refused");
+    const start = earlier ? 2 : 1;
+    for (let i = 0; i < 12 && (await t.runs()).length < start + 3; i++) {
+      await pass();
+    }
+    const [miss, again, resumed] = (await t.runs()).slice(start);
     expect(again?.nativeSessionId).toBe(first.nativeSessionId);
     expect(again?.runnerProfileJson?.remoteWorkspace).toMatchObject({ providerLeaseId: box });
     expect([miss?.errorCode, again?.errorCode]).toEqual(["runner_ingress_startup_failed", "runner_ingress_startup_failed"]);
     expect(miss?.id).not.toBe(again?.id);
     expect(t.boxes.has(box!)).toBe(true);
-    expect(t.boxes.size).toBe(2);
+    expect(resumed?.runnerProfileJson?.remoteWorkspace).not.toMatchObject({ providerLeaseId: box });
     expect(resumed?.status, resumed?.error ?? "third start").toBe("succeeded");
     expect(resumed?.contextSnapshot?.forceFreshSession).toBe(true);
     expect(resumed?.nativeSessionId).not.toBe(first.nativeSessionId);

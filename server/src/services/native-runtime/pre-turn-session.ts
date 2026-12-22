@@ -269,7 +269,7 @@ export async function preTurnRetrySession(db: AttemptReader, input: Required<Sou
   }
   const saved = await savedTaskSession(db, input, lockWriter);
   if (!saved || saved.createdAt > source.createdAt || (source.sessionId && source.sessionId !== saved.sessionId)) return null;
-  if (input.retry && !await firstFailedStart(db, input, { lastRunId: saved.lastRunId, sessionId: saved.sessionId, failedStartId: source.id })) return null;
+  if (input.retry && !await failedStartChain(db, input, { lastRunId: saved.lastRunId, sessionId: saved.sessionId, failedStartId: source.id })) return null;
   return { id: saved.id, lastRunId: saved.lastRunId, sessionId: saved.sessionId, driverKind: saved.driverKind };
 }
 
@@ -314,7 +314,7 @@ async function cancelledBeforeLaunch(db: AttemptReader, binding: Task, runId: st
 
 // Fork: a person's Retry or a recorded recovery can skip several failed
 // starts. Check the whole interval, not just the failure nearest the press.
-async function firstFailedStart(db: AttemptReader, binding: Task, pin: Record<string, unknown>, receiverId?: string) {
+async function failedStartChain(db: AttemptReader, binding: Task, pin: Record<string, unknown>, receiverId?: string) {
   const rows = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
     eq(boundRunIssueIdSql(), binding.issueId), receiverId ? ne(heartbeatRuns.id, receiverId) : undefined,
@@ -342,11 +342,15 @@ async function firstFailedStart(db: AttemptReader, binding: Task, pin: Record<st
   const end = attempts.findIndex(row => row.id === writer || row.status === "succeeded");
   if (receiverId && attempts[end]?.id !== writer) return null;
   if (end < 1 || attempts[0]?.id !== pin.failedStartId) return null;
+  let earlierSignInMiss = false;
   for (const { id } of attempts.slice(receiverId ? 0 : 1, end)) {
     const failed = await preTurnFailure(db, { ...binding, runId: id, personRetry: pin.personRetry === true && id === pin.failedStartId });
     if (!failed || (failed.sessionId && failed.sessionId !== pin.sessionId)) return null;
+    // Fork: count a proved miss anywhere in this stretch, even after a transfer refusal.
+    if (id !== pin.failedStartId && failed.sessionId === pin.sessionId && failed.detail?.piSignInWait === "await_remote_stop" &&
+        "retiredLeases" in failed) earlierSignInMiss = true;
   }
-  return attempts[end - 1]!.id;
+  return { first: attempts[end - 1]!.id, earlierSignInMiss };
 }
 
 // Fork: one stopped opening can be a brief outage. A second run that
@@ -354,11 +358,8 @@ async function firstFailedStart(db: AttemptReader, binding: Task, pin: Record<st
 // to service. A person's message is not progress; a new writer is.
 export async function repeatedSignInMiss(db: AttemptReader, binding: Required<Source>,
   writer: NonNullable<Awaited<ReturnType<typeof preTurnRetrySession>>>, receiverId?: string) {
-  const first = await firstFailedStart(db, binding, { ...writer, failedStartId: binding.runId }, receiverId);
-  if (!first || first === binding.runId) return false;
-  const previous = await preTurnFailure(db, { ...binding, runId: first });
-  return previous?.sessionId === writer.sessionId && previous?.detail?.piSignInWait === "await_remote_stop" &&
-    "retiredLeases" in previous;
+  const chain = await failedStartChain(db, binding, { ...writer, failedStartId: binding.runId }, receiverId);
+  return chain?.earlierSignInMiss === true;
 }
 
 // Fork: a scheduled directory wait copies the old receiver's context; a setup
@@ -385,7 +386,7 @@ export async function checkPreTurnOpening(db: Db, binding: Required<Source>, res
   context: Record<string, unknown>) {
   const pin = record(context.preTurnRetrySession);
   if (!pin.failedStartId || pin.receivingRunId !== binding.runId || pin.refused) return false;
-  const verifiedRetrySourceId = await firstFailedStart(db, binding, pin, binding.runId);
+  const verifiedRetrySourceId = (await failedStartChain(db, binding, pin, binding.runId))?.first;
   if (!verifiedRetrySourceId) {
     context.preTurnRetrySession = { ...pin, refused: true };
     return true;
@@ -403,7 +404,7 @@ export async function assertPreTurnRetrySession(db: AttemptReader, binding: Requ
   saved: unknown, checkpoint: PersistedNativeSession | null | undefined, stage?: "dispatch") {
   const pin = record(saved);
   const pointer = await savedTaskSession(db, binding, stage === "dispatch");
-  const lostProof = stage === "dispatch" && pin.failedStartId && !await firstFailedStart(db, binding, pin, binding.runId);
+  const lostProof = stage === "dispatch" && pin.failedStartId && !await failedStartChain(db, binding, pin, binding.runId);
   if (pin.refused || lostProof || !pointer || !pointer.nativeSessionId || !pointer.threadId || !pointer.providerSessionId || pin.receivingRunId !== binding.runId
     || pointer.id !== pin.id || pointer.lastRunId !== pin.lastRunId || pointer.sessionId !== pin.sessionId
     || !checkpoint || checkpoint.identity.sessionId !== pin.sessionId || checkpoint.sessionId !== pointer.threadId

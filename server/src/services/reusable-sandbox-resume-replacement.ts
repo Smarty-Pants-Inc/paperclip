@@ -230,18 +230,20 @@ export async function reusableSandboxReplacementPlan(input: {
 
 async function spentExport(db: Db, lease: EnvironmentLease, owner: string) {
   const marker = readReplaceBeforeReuseMarker(lease.metadata);
-  if (!lease.issueId || !lease.provider || !lease.providerLeaseId || !hasRemoteTerminationReceipt(lease) ||
+  // Fork: the handoff only leaves the idle box alone. A late stop receipt
+  // cannot make it usable again or authorize running in its old folder.
+  if (!lease.issueId || !lease.provider || !lease.providerLeaseId ||
       marker?.runId !== lease.heartbeatRunId || marker?.predecessorRunId !== owner) return false;
   const exhausted = "native_workspace_sync_out_retry_exhausted";
-  const [writer] = await db.select({ lease: environmentLeases }).from(environmentLeases)
+  const [writer] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, lease.companyId),
       eq(nativeRunFinalizations.issueId, lease.issueId), eq(nativeRunFinalizations.runId, environmentLeases.heartbeatRunId),
       eq(nativeRunFinalizations.phase, "terminal_failure"), eq(nativeRunFinalizations.failureCode, exhausted),
       sql`${nativeRunFinalizations.resultId} is not null and ${nativeRunFinalizations.leaseOwner} is null`))
     .where(and(eq(environmentLeases.companyId, lease.companyId), eq(environmentLeases.issueId, lease.issueId),
       eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
-      eq(environmentLeases.heartbeatRunId, owner)));
-  return !!writer && hasRemoteTerminationReceipt(writer.lease);
+      eq(environmentLeases.heartbeatRunId, owner), inArray(environmentLeases.status, ["released", "retained", "expired"]))).limit(1);
+  return !!writer;
 }
 
 export function warmSaveDeadline(lease: EnvironmentLease) {
