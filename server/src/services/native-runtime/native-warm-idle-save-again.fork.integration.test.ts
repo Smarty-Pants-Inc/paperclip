@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -213,6 +213,8 @@ describeEmbeddedPostgres("a finished turn whose idle save was refused", () => {
     // Only listened to: the server's own line tells when a wait has ended, so that no test sleeps.
     const listening = vi.spyOn(logger, "info");
     const heard = () => listening.mock.calls.filter(([, text]) => typeof text === "string" && text.startsWith("warm runner checkpoint"));
+    const warning = vi.spyOn(logger, "warn");
+    const warnings = () => warning.mock.calls.filter(([, text]) => typeof text === "string" && text.startsWith("warm runner checkpoint")).map(([fields]) => fields);
     const lines = () => heard().map(([, text]) => text), delays = () => heard().map(([fields]) => (fields as { delayMs?: number }).delayMs);
 
     async function turn(...refusals: Refusal[]) {
@@ -273,7 +275,7 @@ describeEmbeddedPostgres("a finished turn whose idle save was refused", () => {
       const first = await turn();
       await storedIs(first.runId);
       const saves = box.idleSaves, second = await turn(...refusals);
-      await waitForCondition("the refused save", () => lines().length > 0, 20_000);
+      await waitForCondition("the refused save", () => lines().length > 0 || box.idleSaves - saves > 1, 20_000);
       expect(await stored(), "the store still ends at turn 1").toEqual([first.runId]);
       return { first, second, saves: () => box.idleSaves - saves };
     };
@@ -284,7 +286,7 @@ describeEmbeddedPostgres("a finished turn whose idle save was refused", () => {
         if (line.includes(remoteCwd)) try { process.kill(Number(pid), "SIGKILL"); } catch { /* It ended by itself. */ }
       }
     };
-    return { db, companyId, agentId, issueId, turn, twoTurns, stored, storedIs, lines, delays, log, known, inBox,
+    return { db, companyId, agentId, issueId, turn, twoTurns, stored, storedIs, lines, delays, warnings, log, known, inBox,
       saved: join(scopedRunnerdStateRoot(execution), "failover-backups", "current"), inRunnerHome,
       /** Another server's controller owns this run, or a later one of the conversation. */
       async takeOver(runId: string, later: boolean) {
@@ -295,6 +297,13 @@ describeEmbeddedPostgres("a finished turn whose idle save was refused", () => {
           invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId }, nativeSessionId: normalizedSessionId });
         await db.insert(nativeRunFinalizations).values({ runId: id, companyId, issueId, phase: "observed", ...other });
       },
+      /** The run's row names this company. No request can do that: the table's own keys are off for this one write. */
+      async runBelongsTo(runId: string, company: string) {
+        await db.transaction(async tx => {
+          await tx.execute(sql`set local session_replication_role = replica`);
+          await tx.update(heartbeatRuns).set({ companyId: company }).where(eq(heartbeatRuns.id, runId));
+        });
+      },
       /** The box is lost with everything in it, and so are the server's own copies: only the object store is left for an empty box. */
       async newBox() {
         box.gone = true;
@@ -303,12 +312,13 @@ describeEmbeddedPostgres("a finished turn whose idle save was refused", () => {
         await rename(remoteCwd, join(workspace, "lost"));
         await rm(join(scopedRunnerdStateRoot(execution), "failover-backups"), { recursive: true, force: true });
         await installProvider(pack, join(workspace, "result.json"), inBox);
-        box = { gone: false, refusals: [], idleSaves: 0 }; 
+        box = { gone: false, refusals: [], idleSaves: 0 };
         acquired = { outcome: "replacement", providerLeaseId: randomUUID(), previousProviderLeaseId: providerLeaseId };
         ({ providerLeaseId } = acquired);
       },
       async end() {
         listening.mockRestore();
+        warning.mockRestore();
         box.refusals.length = 0;
         await closeWarmNativeSessionsForEnvironment({ environmentId, reason: "fixture cleanup" }).catch(() => undefined);
         await killBox();
@@ -323,6 +333,7 @@ describeEmbeddedPostgres("a finished turn whose idle save was refused", () => {
   }
   const AGAIN = "warm runner checkpoint will be tried again", LONGER = "warm runner checkpoint is not tried again: the refusal asks for a longer wait";
   const NO_BUDGET = "warm runner checkpoint is not tried again: the budget allows no new work", ELSEWHERE = "warm runner checkpoint is not tried again: another server has the session";
+  const NOT_OURS = "warm runner checkpoint is not tried again: its run is not in this company";
   const MOVED = "warm runner checkpoint is not tried again: the session is no longer idle here";
   const refused = async (): Promise<Refusal> => ({ error: await thrownByPlugIn({ status: 522 }) });
 
@@ -356,23 +367,30 @@ describeEmbeddedPostgres("a finished turn whose idle save was refused", () => {
     ["only a time, on the cause", async () => ({ error: await thrownByPlugIn({ cause: { unavailableUntil: in900s() } }) })],
     ["an envelope with milliseconds and nothing else that is known", () => ({ error: ownEnvelope({ retryAfterMs: 900_000 }) })],
     ["an envelope with a time", () => ({ error: ownEnvelope({ errorCode: "unknown", httpStatus: 429, unavailableUntil: in900s() }) })],
+    ["only milliseconds, in the data of an error in the error's data", async () => ({ error: await thrownByPlugIn({ data: { error: { data: { retryAfterMs: 900_000 } } } }) })],
+    ["a dropped connection, which is otherwise read again after a second", async () => ({ error: await thrownByPlugIn({ message: "read ECONNRESET", retryAfterMs: 900_000 }) })],
     ["the save's first command is refused, before any transfer", async () => ({ at: "the first reading",
       error: await thrownByPlugIn({ status: 429, unavailableUntil: in900s(), retryAfterSeconds: 900 }, "environmentExecute") }), 0],
+    ["the first command meets a dropped connection, the wait is in the error's data", async () => ({ at: "the first reading",
+      error: await thrownByPlugIn({ message: "read ECONNRESET", data: { retryAfterSeconds: 900 } }, "environmentExecute") }), 0],
   ])("asked to wait 900 s, it is not tried again after the short delay: %s", async (_name, refusal, transfers = 1) => {
     const it = await conversation("300,300,300");
     try {
-      const { first, saves } = await it.twoTurns(await refusal());
+      const { first, second, saves } = await it.twoTurns(await refusal());
       expect(it.lines()).toEqual([LONGER]);
+      expect(it.warnings(), "the warning names the class of the failure and nothing of its content")
+        .toEqual(transfers === 0 ? [{ runId: second.runId, errorClass: "JsonRpcCallError" }] : []);
       expect(saves()).toBe(transfers);
       expect(await it.stored()).toEqual([first.runId]);
     } finally { await it.end(); }
   }, 120_000);
 
-  realProcessIt("refused four times, once with a wait that the next delay covers: three more tries, then quiet until the next turn", async () => {
+  realProcessIt("refused four times, once with a wait that the next delay covers, once with a time that is past: three more tries, then quiet until the next turn", async () => {
     const it = await conversation("300,310,320");
     try {
       const covered = { error: await thrownByPlugIn({ status: 429, retryAfterSeconds: 0.3 }) };
-      const { saves } = await it.twoTurns(await refused(), covered, await refused(), await refused());
+      const past = { error: await thrownByPlugIn({ status: 429, unavailableUntil: new Date(Date.now() - 900_000).toISOString() }) };
+      const { saves } = await it.twoTurns(await refused(), covered, past, await refused());
       await waitForCondition("the last refusal", () => it.log.filter(line => line.includes("remote checkpoint failed")).length === 4, 20_000);
       const third = await it.turn();
       await it.storedIs(third.runId);
@@ -417,6 +435,19 @@ describeEmbeddedPostgres("a finished turn whose idle save was refused", () => {
       await waitForCondition("the end of the wait", () => it.lines().length > 1 || saves() > 1, 45_000);
       expect(saves(), "no second transfer").toBe(1);
       expect(it.lines()).toEqual([AGAIN, ELSEWHERE]);
+      expect(await it.stored()).toEqual([first.runId]);
+    } finally { await it.end(); }
+  }, 120_000);
+
+  realProcessIt("the turn's run is not in the conversation's company: nothing is read from it, and no second transfer", async () => {
+    const it = await conversation("1500,300,300");
+    try {
+      const { first, second, saves } = await it.twoTurns(await refused());
+      await it.runBelongsTo(second.runId, randomUUID());
+      await waitForCondition("the end of the wait", () => it.lines().length > 1 || saves() > 1, 45_000);
+      await it.runBelongsTo(second.runId, it.companyId);
+      expect(saves(), "no second transfer").toBe(1);
+      expect(it.lines()).toEqual([AGAIN, NOT_OURS]);
       expect(await it.stored()).toEqual([first.runId]);
     } finally { await it.end(); }
   }, 120_000);

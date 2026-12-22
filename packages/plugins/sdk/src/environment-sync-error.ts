@@ -88,18 +88,46 @@ function integer(value: unknown, minimum: number, maximum: number): number | und
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
 
 /**
- * Fork: the longest wait that these fields of an error ask for, in milliseconds from now; undefined when none does.
- * `retryAfterMs` and `retryAfterSeconds` are lengths; `unavailableUntil` and `retryAt` are ISO 8601 times or a `Date`;
- * `retryAfterAt` is epoch milliseconds. Only fields are read, never an error's text.
+ * Fork: the wait that these fields themselves ask for, in milliseconds from now; 0 when none does. `retryAfterMs` and
+ * `retryAfterSeconds` are lengths; `unavailableUntil` and `retryAt` are ISO 8601 times or a `Date`; `retryAfterAt` is
+ * epoch milliseconds.
  */
-export function readAskedWaitMs(value: unknown, nowMs = Date.now()): number | undefined {
+function waitInFieldsMs(value: unknown, nowMs: number): number {
   const time = (at: unknown) => at instanceof Date ? at.getTime() : typeof at === "string" && ISO_TIME.test(at) ? Date.parse(at) : Number.NaN;
   const length = (of: unknown) => typeof of === "number" ? of : Number.NaN;
   const asked = [
     length(field(value, "retryAfterMs")), length(field(value, "retryAfterSeconds")) * 1000,
     time(field(value, "unavailableUntil")) - nowMs, time(field(value, "retryAt")) - nowMs, length(field(value, "retryAfterAt")) - nowMs,
   ].filter(ms => Number.isFinite(ms) && ms > 0);
-  return asked.length ? Math.min(Math.ceil(Math.max(...asked)), Number.MAX_SAFE_INTEGER) : undefined;
+  return Math.min(Math.ceil(Math.max(0, ...asked)), Number.MAX_SAFE_INTEGER);
+}
+
+/** Where an error that is no plain object, or that hides the field from a listing, keeps what lies behind it. */
+const WAIT_HOLDERS = ["cause", "data", "error", "errors", "details", "diagnostic", "providerDiagnostic", "response"];
+
+function heldValues(value: object): unknown[] {
+  if (Array.isArray(value)) return value.slice(0, 32);
+  let plain = false;
+  try { plain = [Object.prototype, null].includes(Object.getPrototypeOf(value)); } catch { /* Read as an error is. */ }
+  return [...new Set([...WAIT_HOLDERS, ...(plain ? Object.keys(value).slice(0, 64) : [])])].map(key => field(value, key));
+}
+
+/**
+ * Fork: the longest wait named anywhere in an error, in milliseconds from now; undefined when none is: in its fields, its
+ * causes, its data, and data within data, as each side of the plug-in boundary nests it. The one reader for the worker,
+ * which sends the wait, and for the server, which obeys it. Bounded; only fields are read, never an error's text.
+ */
+export function readAskedWaitMs(error: unknown, nowMs = Date.now()): number | undefined {
+  let longest = 0;
+  const pending = [error], seen = new Set<unknown>();
+  for (let next = 0; next < pending.length && seen.size < 128; next++) {
+    const value = pending[next];
+    if (!value || typeof value !== "object" || seen.has(value)) continue;
+    seen.add(value);
+    longest = Math.max(longest, waitInFieldsMs(value, nowMs));
+    pending.push(...heldValues(value));
+  }
+  return longest || undefined;
 }
 
 function sanitize(value: unknown): PluginEnvironmentSyncErrorDiagnostic | undefined {
@@ -138,22 +166,13 @@ function captureDiagnostic(error: unknown): PluginEnvironmentSyncErrorDiagnostic
     current = field(current, "cause");
   }
   // Fork: a plug-in that names no wait sends what it always sent.
-  diagnostic.retryAfterMs = Math.max(diagnostic.retryAfterMs ?? 0, askedWaitOfChainMs(error) ?? 0) || undefined;
+  diagnostic.retryAfterMs = Math.max(diagnostic.retryAfterMs ?? 0, readAskedWaitMs(error) ?? 0) || undefined;
   return sanitize(diagnostic);
-}
-
-/** Fork: the longest wait that a thrown error or a cause of it names. */
-function askedWaitOfChainMs(error: unknown): number | undefined {
-  let longest = 0;
-  for (let current = error, depth = 0; current && typeof current === "object" && depth < 4; current = field(current, "cause"), depth++) {
-    longest = Math.max(longest, readAskedWaitMs(current) ?? 0);
-  }
-  return longest || undefined;
 }
 
 /** Fork: a failed command sends no evidence but this: how long the provider asked to wait. Without such a wait, nothing. */
 export function environmentExecuteErrorData(error: unknown): unknown {
-  const retryAfterMs = askedWaitOfChainMs(error);
+  const retryAfterMs = readAskedWaitMs(error);
   return retryAfterMs === undefined ? undefined : { schema: "paperclip/environment-execute-error/v1", diagnostic: { retryAfterMs } };
 }
 

@@ -362,6 +362,7 @@ import {
   eq,
   ne,
   gt,
+  gte, // Fork
   inArray,
   isNull,
   isNotNull,
@@ -372,6 +373,7 @@ import {
   sql,
   type SQL,
 } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core"; // Fork
 import {
   agentWakeupRequests,
   documentRevisions,
@@ -1930,38 +1932,27 @@ function idleSaveRetryDelaysMs(): readonly number[] {
   return set.length === 3 && set.every(ms => Number.isInteger(ms) && ms > 0 && ms < 2 ** 31) ? set : IDLE_SAVE_RETRY_DELAYS_MS;
 }
 
-/** Fork: the longest wait that a refused save asks for, 0 without one: in the fields of the failure, of every failure behind
- * it, and of what a sandbox plug-in (`data`) or the server (`details`) attached to one. An error's text is never read. */
-function refusedSaveAsksForMs(refusal: unknown): number {
-  let askedMs = 0;
-  const pending = [refusal], seen = new Set<unknown>();
-  while (pending.length > 0 && seen.size < 16) {
-    const failure = pending.shift();
-    if (!failure || typeof failure !== "object" || seen.has(failure)) continue;
-    seen.add(failure);
-    askedMs = Math.max(askedMs, readAskedWaitMs(failure) ?? 0);
-    const { cause, data, diagnostic, providerDiagnostic, details, errors } = failure as Record<string, unknown>;
-    pending.push(cause, data, diagnostic, providerDiagnostic, details, ...(Array.isArray(errors) ? errors : []));
-  }
-  return askedMs;
-}
-
 /** Fork: why a further try of a refused idle save must not start; null when it may. Asked before the try reads the sandbox or
  * writes to the store: both are paid. The budget question is the one that a run's start asks. */
 async function idleSaveRetryRefusal(entry: WarmNativeSession): Promise<{ reason: string; cause?: string } | null> {
   const db = entry.sandboxLeaseDb;
   if (!db) return { reason: "no database to ask" };
-  const [[elsewhere], [task]] = await Promise.all([
+  const ownRun = alias(heartbeatRuns, "own_run");
+  const [[own], [task]] = await Promise.all([
     // This run, or a later one of the same conversation, belongs to another controller. This process cannot see that by itself.
-    db.select({ runId: heartbeatRuns.id }).from(nativeRunFinalizations)
-      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId))
-      .where(and(eq(nativeRunFinalizations.companyId, entry.companyId), eq(nativeRunFinalizations.issueId, entry.issueId),
-        eq(heartbeatRuns.nativeSessionId, entry.normalizedSessionId), ne(nativeRunFinalizations.controllerBootId, currentControllerBootId()),
-        sql`${heartbeatRuns.createdAt} >= (select created_at from heartbeat_runs where id = ${entry.runId}::uuid)`)).limit(1),
+    // Every row is asked for within the company; without this run's own row there, nothing is known and nothing is tried.
+    db.select({ takenRunId: nativeRunFinalizations.runId }).from(ownRun)
+      .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, entry.companyId), eq(heartbeatRuns.nativeSessionId, entry.normalizedSessionId),
+        gte(heartbeatRuns.createdAt, ownRun.createdAt)))
+      .leftJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, entry.companyId), eq(nativeRunFinalizations.issueId, entry.issueId),
+        eq(nativeRunFinalizations.runId, heartbeatRuns.id), ne(nativeRunFinalizations.controllerBootId, currentControllerBootId())))
+      .where(and(eq(ownRun.companyId, entry.companyId), eq(ownRun.id, entry.runId)))
+      .orderBy(sql`${nativeRunFinalizations.runId} asc nulls last`).limit(1),
     db.select({ projectId: issues.projectId }).from(issues)
       .where(and(eq(issues.companyId, entry.companyId), eq(issues.id, entry.issueId))),
   ]);
-  if (elsewhere) return { reason: "another server has the session" };
+  if (!own) return { reason: "its run is not in this company" };
+  if (own.takenRunId) return { reason: "another server has the session" };
   const block = await budgetService(db).getInvocationBlock(entry.companyId, entry.agentId,
     { issueId: entry.issueId, projectId: task?.projectId ?? null, runId: entry.runId });
   return block ? { reason: "the budget allows no new work", cause: block.cause } : null;
@@ -1988,7 +1979,8 @@ function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession, retr
     if (isIdle()) saved = await checkpoint(runId, isIdle, error => { refusal = error; });
   }).catch(error => {
     refusal = error;
-    logger.warn({ err: error, runId }, "warm runner checkpoint skipped");
+    // Fork: only the class. What a plug-in or a driver put into the failure stays out of the server's log.
+    logger.warn({ errorClass: error instanceof Error ? error.constructor.name : typeof error, runId }, "warm runner checkpoint skipped");
   }).finally(() => {
     if (warmNativeCheckpoints.get(scope) === saving) warmNativeCheckpoints.delete(scope);
     if (entry.checkpointInFlight === saving) delete entry.checkpointInFlight;
@@ -1997,7 +1989,7 @@ function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession, retr
     const delay = idleSaveRetryDelaysMs()[retries], attempt = retries + 1;
     if (saved || ended || delay === undefined || !isIdle()) return;
     // A refusal that asks for more time than that is obeyed: the idle close or the next message saves later.
-    const askedMs = refusedSaveAsksForMs(refusal);
+    const askedMs = readAskedWaitMs(refusal) ?? 0;
     if (askedMs > delay) return notAgain(attempt, { reason: "the refusal asks for a longer wait", delayMs: delay, askedMs });
     logger.info({ runId, attempt, delayMs: delay }, "warm runner checkpoint will be tried again");
     setTimeout(() => {
@@ -21425,17 +21417,20 @@ export function remoteProviderStateUnreadable(readFailure: unknown): Error {
  * Repeats a read of settled state out of the sandbox after a dropped
  * connection, at most {@link REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS} times in all.
  * Any other failure, and the last transient one, is thrown unchanged.
+ * Fork: with `obeysAskedWait`, so is one that asks for more time than the next attempt would leave.
  */
 export async function retryTransientRemoteCheckpointRead<T>(
   read: (attempt: number) => Promise<T>,
   onRetry: (attempt: number, attempts: number) => Promise<void> | void,
   retryDelayMs = REMOTE_CHECKPOINT_CAPTURE_RETRY_MS,
+  obeysAskedWait = false, // Fork
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await read(attempt);
     } catch (error) {
       if (attempt >= REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS || !isTransientRemoteCheckpointReadFailure(error)) throw error;
+      if (obeysAskedWait && (readAskedWaitMs(error) ?? 0) > retryDelayMs * attempt) throw error; // Fork
       await onRetry(attempt, REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS);
       await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, retryDelayMs * attempt));
     }
@@ -26502,6 +26497,7 @@ async function createRunnerdBackendWithinSessionClaim(
         "stderr",
         `[paperclip-runner] remote checkpoint inspection interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
       ),
+      undefined, warm?.custody, // Fork: an idle save has its own later tries. A save at a close has none, so it still uses all of these.
     );
     let failedTransfer: { error: Error; state: InspectedHarness } | undefined;
     let checkpointable = await inspectForCheckpoint();
@@ -26644,6 +26640,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     "stderr",
                     `[paperclip-runner] remote checkpoint read interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
                   ),
+                  undefined, warm?.custody, // Fork
                 );
                 // Only the real suspended save publishes a transferred directory.
                 if (handedOver) return;
