@@ -603,15 +603,17 @@ function retryableRenewalError(error: unknown) {
 /** Fork: why a renewal found nothing to extend. "expired" also covers a row that changed under this owner. */
 type RenewalRefusal = "not_found" | "fenced" | "expired";
 
+/** Fork: the reasons a missed renewal's line may name, by refusal or database code. An error's own words never get there. */
+const MISSED_RENEWAL_REASONS = new Map<unknown, string>([
+  ["not_found", "not_found"], ["fenced", "fenced"], ["expired", "expired"], ["57014", "cancelled"], ["40P01", "deadlock"],
+]);
+
 function missedRenewalReason(error: unknown): string {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
-    if (typeof cause === "string") return cause;
-    const code = (cause as { code?: unknown }).code;
-    if (code === "57014") return "cancelled";
-    if (code === "40P01") return "deadlock";
-    if (typeof code === "string") return `error ${code}`;
+    const reason = MISSED_RENEWAL_REASONS.get(typeof cause === "string" ? cause : (cause as { code?: unknown }).code);
+    if (reason) return reason;
   }
-  return "error";
+  return "other";
 }
 
 // Preparation and execution share one renewal. Each caller releases its own
@@ -886,12 +888,13 @@ export function startNativeSessionExecutionLeaseRenewal(input: RenewalInput): Na
     };
     // Fork: one line for a try that renewed nothing, or only after the row was busy. Until it ends, a lease that is
     // running out leaves no other trace: a cancelled try is retried, and a skipped row is not an error.
-    const report = (why: string, skipped: boolean, renewedAlone = false) => {
+    // `renewedTry`: the try that did renew. Its line comes after the renewal, so that it names the renewed lease's rest.
+    const report = (why: string, skipped: boolean, renewedTry?: number) => {
       if (state!.references === 0) return;
       const now = performance.now();
-      const line = { runId: state!.input.runId, try: state!.tries, why, skipped, waitedMs: Math.round(now - state!.tryStartedAt),
+      const line = { runId: state!.input.runId, try: renewedTry ?? state!.tries, why, skipped, waitedMs: Math.round(now - state!.tryStartedAt),
         leaseLeftMs: Math.round(state!.confirmedDeadline - now) };
-      if (renewedAlone) logger.info(line, "native execution lease renewed late: its row was busy");
+      if (renewedTry) logger.info(line, "native execution lease renewed late: its row was busy");
       else logger.warn(line, "native execution lease renewal missed");
     };
     const renew = async (outcome: BatchOutcome, binding: RenewalInput): Promise<RenewalResult> => {
@@ -915,8 +918,8 @@ export function startNativeSessionExecutionLeaseRenewal(input: RenewalInput): Na
         const skipped = "alone" in outcome && outcome.skipped === true;
         return await renewNativeSessionExecutionLeaseDeadline({ ...binding, leaseTtlMs: ttlMs,
           reacquire: reacquires(binding) ? { controllerGeneration: binding.controllerGeneration! } : undefined })
-          .then((confirmed): RenewalResult => { if (skipped) report("busy", skipped, true);
-            renewed(confirmed); state!.solo = false; return "renewed"; },
+          .then((confirmed): RenewalResult => { const { tries } = state!; renewed(confirmed);
+            if (skipped) report("busy", skipped, tries); state!.solo = false; return "renewed"; },
             async (error: unknown): Promise<RenewalResult> => { report(missedRenewalReason(error), skipped);
               await failed(error, binding); return "failed"; });
       } finally {
