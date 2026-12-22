@@ -7,13 +7,17 @@ import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import * as schema from "@paperclipai/db";
-import { callSearchTraces, traceSearchDefinition, traceSearchReady } from "../services/native-runtime/trace-search-tool.js";
+import { eq } from "drizzle-orm";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { callSearchTraces, traceSearchReady } from "../services/native-runtime/trace-search-tool.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // search_traces must never serve a passage of a run on the company's deny list, and must fail closed when the
 // list cannot be read, is malformed, or belongs to another company. The company's object store and S3 Vectors
 // ranker are real HTTP endpoints on loopback: they store what the test writes and compute every ranking from
-// those stored vectors (no canned answers, no cloud calls). Postgres, authorization and the tool are real.
+// those stored vectors (no canned answers, no cloud calls). Postgres, authorization and the tool are real. Every
+// search is called by a running native run of an agent that is no admin, through the agent's entry path
+// (PaperclipRunnerToolAuthority.execute), with the server's own S3 Vectors, S3 and STS clients.
 
 const packageRequire = createRequire(new URL("../../../packages/trace-search/package.json", import.meta.url));
 const { S3VectorsClient, PutVectorsCommand } = packageRequire("@aws-sdk/client-s3vectors") as {
@@ -111,6 +115,11 @@ function matchesFilter(metadata: Record<string, string | number>, filter: unknow
   return true;
 }
 
+function header(request: IncomingMessage, name: string): string | undefined {
+  const value = request.headers[name];
+  return typeof value === "string" ? value : undefined;
+}
+
 async function readBody(request: IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const chunk of request) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
@@ -140,6 +149,7 @@ function close(server: Server): Promise<void> {
 /** Local S3 Vectors HTTP edge: stores PutVectors, applies filters, ranks BM25/vector/hybrid over stored data. */
 function createLocalS3Vectors() {
   const indexes = new Map<string, Map<string, StoredVector>>();
+  const queries: Array<{ authorization: string | undefined; securityToken: string | undefined }> = [];
   const indexKey = (bucket: string, index: string) => `${bucket}\u0000${index}`;
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
@@ -175,6 +185,7 @@ function createLocalS3Vectors() {
       sendJson(response, 200, {});
       return;
     }
+    queries.push({ authorization: request.headers.authorization, securityToken: header(request, "x-amz-security-token") });
     const index = indexes.get(key) ?? new Map<string, StoredVector>();
     const topK = Math.max(1, Math.min(Number(body.topK ?? 10), 10_000));
     const filtered = [...index.values()].filter(vector => matchesFilter(vector.metadata, body.filter));
@@ -231,28 +242,25 @@ function createLocalS3Vectors() {
   });
   return {
     server,
-    put: async (vectorBucketName: string, indexName: string, vectors: StoredVector[]) => {
-      const index = indexes.get(indexKey(vectorBucketName, indexName)) ?? new Map<string, StoredVector>();
-      for (const vector of vectors) index.set(vector.key, vector);
-      indexes.set(indexKey(vectorBucketName, indexName), index);
-    },
+    queries,
     clear: () => indexes.clear(),
   };
 }
 
 type S3Request = { method: string; path: string; authorization: string | undefined; securityToken: string | undefined };
 
-/** Local S3 HTTP edge: stores PutObject and serves GetObject path-style. */
+/** Local S3 HTTP edge: stores PutObject and serves GetObject path-style. While `stall.on`, a GET sends half its body and then nothing. */
 function createLocalS3() {
   const objects = new Map<string, Buffer>();
   const requests: S3Request[] = [];
+  const stall = { on: false, open: 0, started: 0 };
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", "http://127.0.0.1");
     requests.push({
       method: request.method ?? "",
       path: url.pathname,
       authorization: request.headers.authorization,
-      securityToken: typeof request.headers["x-amz-security-token"] === "string" ? request.headers["x-amz-security-token"] : undefined,
+      securityToken: header(request, "x-amz-security-token"),
     });
     const parts = url.pathname.split("/").filter(Boolean).map(part => decodeURIComponent(part));
     const bucket = parts[0] ?? "";
@@ -270,6 +278,13 @@ function createLocalS3() {
         "content-length": String(bytes.length),
         etag: `"${createHash("md5").update(bytes).digest("hex")}"`,
       });
+      if (stall.on && request.method === "GET") {
+        stall.started += 1;
+        stall.open += 1;
+        response.on("close", () => { stall.open -= 1; });
+        response.write(bytes.subarray(0, Math.floor(bytes.length / 2)));
+        return;
+      }
       response.end(request.method === "HEAD" ? undefined : bytes);
       return;
     }
@@ -289,7 +304,7 @@ function createLocalS3() {
     response.writeHead(405);
     response.end();
   });
-  return { server, objects, requests };
+  return { server, objects, requests, stall };
 }
 
 /** Local STS HTTP edge: answers AssumeRole with made-up temporary query-role credentials. */
@@ -340,7 +355,9 @@ describe("search_traces honors the company deny list and fails closed", () => {
   let pkg: NonNullable<Awaited<ReturnType<typeof traceSearchReady>>>;
   let deps: ReturnType<NonNullable<Awaited<ReturnType<typeof traceSearchReady>>>["defaultSearchTracesDeps"]>;
   const runs: Record<"caller" | "listed" | "unlisted" | "secondUnlisted", string> = {} as never;
-  const actor = { type: "board" as const, userId: "trace-search-deny-test-user", isInstanceAdmin: true };
+  const memberId = "trace-search-deny-member";
+  let authority: PaperclipRunnerToolAuthority;
+  let writer: S3VectorsClientLike;
 
   const passage = (run: string, seq: number, text: string): StoredVector => ({
     key: `${run}#${seq}`,
@@ -351,13 +368,25 @@ describe("search_traces honors the company deny list and fails closed", () => {
     },
   });
   const seed = async (passages: StoredVector[]) => {
-    await vectorStore.put("trace-search-test-bucket", pkg.traceIndexName(companyId), passages);
+    await writer.send(new PutVectorsCommand({ vectorBucketName: "trace-search-test-bucket",
+      indexName: pkg.traceIndexName(companyId), vectors: passages }));
   };
-  const search = (input: Record<string, unknown> = {}) => callSearchTraces(db,
-    { companyId, runId: runs.caller }, actor, { query: QUERY, mode: "bm25", limit: 10, ...input }) as Promise<{
-      mode?: string; results?: Array<{ entry_id: string; text: string; run_id: string | null }>;
-      outcome?: string; code?: string; message?: string; note?: string;
-    }>;
+  type SearchResult = {
+    mode?: string; results?: Array<{ entry_id: string; text: string; run_id: string | null }>;
+    outcome?: string; code?: string; message?: string; note?: string;
+  };
+  const search = (input: Record<string, unknown> = {}) => authority.execute({ tool: "search_traces", callId: randomUUID(),
+    arguments: { query: QUERY, mode: "bm25", limit: 10, ...input } }) as Promise<SearchResult>;
+  const offered = () => authority.definitions().some(definition => definition.name === "search_traces");
+  /** The tool is not declared to the agent, its call is refused, and the function behind it refuses too. */
+  const expectHidden = async (setting: string) => {
+    expect.soft(offered(), `the tool is hidden: ${setting}`).toBe(false);
+    const called = await search().then(result => ({ result }), (error: Error) => ({ error: error.message }));
+    expect.soft(called, `the agent's call is refused: ${setting}`).toEqual({ error: "Tool is not available to this run" });
+    expect.soft(await callSearchTraces(db, { companyId, runId: runs.caller },
+      { type: "agent", agentId, companyId } as never, { query: QUERY, mode: "bm25", limit: 10 }))
+      .toEqual({ outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." });
+  };
   const expectUnavailable = async () => {
     const result = await search();
     expect(result).toEqual({ outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." });
@@ -417,6 +446,7 @@ describe("search_traces honors the company deny list and fails closed", () => {
     vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
     vi.stubEnv("AWS_ENDPOINT_URL_S3", s3Url);
     vi.stubEnv("AWS_ENDPOINT_URL_STS", stsUrl);
+    vi.stubEnv("AWS_ENDPOINT_URL_S3VECTORS", vectorsUrl);
     vi.stubEnv("AWS_ACCESS_KEY_ID", "test-access-key");
     vi.stubEnv("AWS_SECRET_ACCESS_KEY", "test-secret-key");
     vi.stubEnv("AWS_REGION", "eu-central-1");
@@ -424,9 +454,10 @@ describe("search_traces honors the company deny list and fails closed", () => {
     db = schema.createDb(database.connectionString);
     pkg = (await traceSearchReady())!;
     if (!pkg) throw new Error("the trace-search package did not load");
+    // The server's own clients; only the embedding model is replaced, so the hybrid case needs no model file.
     deps = pkg.defaultSearchTracesDeps();
-    deps.client = new S3VectorsClient({
-      region: "eu-central-1",
+    writer = new S3VectorsClient({
+      region: process.env.PAPERCLIP_TRACE_SEARCH_REGION,
       endpoint: vectorsUrl,
       credentials: { accessKeyId: "test-access-key", secretAccessKey: "test-secret-key" },
     });
@@ -436,25 +467,38 @@ describe("search_traces honors the company deny list and fails closed", () => {
       countTokens: async (text: string) => tokens(text).length + 2,
       embed: async (texts: string[]) => texts.map(text => deterministicEmbedding(text)),
     };
-    deps.bucket = "trace-search-test-bucket";
 
     const [company] = await db.insert(schema.companies).values({ name: "TraceDenyCo", issuePrefix: "TDC" }).returning();
     companyId = company.id;
+    await db.insert(schema.authUsers).values({ id: memberId, name: "Member", email: `${memberId}@example.invalid`,
+      emailVerified: true, image: null, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(schema.companyMemberships).values({
+      companyId, principalType: "user", principalId: memberId, status: "active", membershipRole: "operator" });
     const [agent] = await db.insert(schema.agents)
-      .values({ companyId, name: "Deny Trace Agent", adapterType: "codex_local" }).returning();
+      .values({ companyId, name: "Deny Trace Agent", adapterType: "paperclip_runner", status: "active" }).returning();
     agentId = agent.id;
-    const rows = await db.insert(schema.heartbeatRuns).values(
-      ["caller", "listed", "unlisted", "secondUnlisted"].map(() => ({
+    const taskId = randomUUID();
+    await db.insert(schema.issues).values({ id: taskId, companyId, title: "Search the past", status: "in_progress",
+      priority: "medium", visibility: "open", responsibleUserId: memberId, assigneeAgentId: agentId });
+    const rows = await db.insert(schema.heartbeatRuns).values([
+      { companyId, agentId, status: "running", runtimeMode: "native" as const, scopeKind: "issue" as const, issueId: taskId,
+        nativeIssueId: taskId, responsibleUserId: memberId },
+      ...["listed", "unlisted", "secondUnlisted"].map(() => ({
         companyId, agentId, status: "succeeded", scopeKind: "company" as const,
       })),
-    ).returning();
+    ]).returning();
     [runs.caller, runs.listed, runs.unlisted, runs.secondUnlisted] = rows.map(row => row.id);
+    await db.update(schema.issues).set({ executionRunId: runs.caller }).where(eq(schema.issues.id, taskId));
+    authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId: taskId, runId: runs.caller,
+      enqueueWakeup: vi.fn() } as never);
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_COMPANY_IDS", companyId);
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", `${companyId}=${DENY_URI(companyId)}`);
   });
 
   beforeEach(async () => {
     vectorStore.clear();
+    vectorStore.queries.length = 0;
+    objectStore.stall.on = false;
     generalRequests.length = 0;
     objectStore.requests.length = 0;
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", QUERY_ROLE_ARN);
@@ -480,6 +524,7 @@ describe("search_traces honors the company deny list and fails closed", () => {
     vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
     vi.stubEnv("AWS_ENDPOINT_URL_S3", s3Url);
     vi.stubEnv("AWS_ENDPOINT_URL_STS", stsUrl);
+    vi.stubEnv("AWS_ENDPOINT_URL_S3VECTORS", vectorsUrl);
     vi.stubEnv("AWS_ACCESS_KEY_ID", "test-access-key");
     vi.stubEnv("AWS_SECRET_ACCESS_KEY", "test-secret-key");
     vi.stubEnv("AWS_REGION", "eu-central-1");
@@ -584,6 +629,12 @@ describe("search_traces honors the company deny list and fails closed", () => {
     expect(get).toBeDefined();
     expect(get?.authorization).toContain(`Credential=${QUERY_ACCESS_KEY}/`);
     expect(get?.securityToken).toBe(QUERY_SESSION_TOKEN);
+    // The search itself is signed the same way.
+    expect(vectorStore.queries.length).toBeGreaterThan(0);
+    for (const query of vectorStore.queries) {
+      expect(query.authorization).toContain(`Credential=${QUERY_ACCESS_KEY}/`);
+      expect(query.securityToken).toBe(QUERY_SESSION_TOKEN);
+    }
   });
 
   it("disables search for a company whose deny list location is unset or malformed", async () => {
@@ -599,8 +650,7 @@ describe("search_traces honors the company deny list and fails closed", () => {
     ];
     for (const value of unsetOrMalformed) {
       vi.stubEnv("PAPERCLIP_TRACE_SEARCH_DENY_URIS", value);
-      expect(traceSearchDefinition(companyId)).toBeNull();
-      await expectUnavailable();
+      await expectHidden(value || "unset");
     }
   });
 
@@ -610,15 +660,35 @@ describe("search_traces honors the company deny list and fails closed", () => {
     for (const role of ["", "   "]) {
       vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", role);
       objectStore.requests.length = 0;
-      expect.soft(traceSearchDefinition(companyId), "the tool is hidden").toBeNull();
-      const result = await search();
-      expect.soft(result).toEqual({ outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." });
+      vectorStore.queries.length = 0;
+      await expectHidden(role ? "blank role" : "no role");
+      expect.soft(vectorStore.queries, "no search with other credentials").toEqual([]);
       expect.soft(objectStore.requests.map(request => `${request.method} ${request.path}`), "no read with other credentials").toEqual([]);
     }
     // Control: with the role set again, the list is read and honored.
     vi.stubEnv("PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN", QUERY_ROLE_ARN);
-    expect(traceSearchDefinition(companyId)).not.toBeNull();
+    expect(offered()).toBe(true);
     const result = await search({ mode: "bm25", limit: 1 });
     expect(result.results?.map(hit => hit.entry_id)).toEqual([`${runs.unlisted}#2`]);
   });
+
+  it("refuses when the deny list stops arriving, and lets go of the connection", async () => {
+    await seed([listedPassage(), unlistedPassage()]);
+    await writeDenyObject(denyList([runs.listed]));
+    objectStore.stall.on = true;
+    objectStore.stall.started = 0;
+    const started = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waiting = new Promise<string>(resolve => { timer = setTimeout(() => resolve("still waiting after 20 s"), 20_000); });
+    const result = await Promise.race([search(), waiting]);
+    clearTimeout(timer);
+    console.log("stalled list", JSON.stringify({ ms: Date.now() - started, reads: objectStore.stall.started, result }));
+    expect.soft(objectStore.stall.started, "the list was asked for").toBeGreaterThan(0);
+    expect.soft(result).toEqual({ outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." });
+    expect.soft(vectorStore.queries, "no search without the list").toEqual([]);
+    await expect.poll(() => objectStore.stall.open, { timeout: 5_000 }).toBe(0);
+    // The next search, with the list arriving again, is answered.
+    objectStore.stall.on = false;
+    expect((await search({ limit: 1 })).results?.map(hit => hit.entry_id)).toEqual([`${runs.unlisted}#2`]);
+  }, 60_000);
 });
