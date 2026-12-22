@@ -1,6 +1,8 @@
 import { pendingFailedNativeRetryCancellationCondition } from "../native-runtime/native-cancellation-request.js";
 import { legacyWorkspaceRecoveryNotMigrated } from "../legacy-workspace-recovery-migration.js";
 import { settledNativeProcessCandidates } from "../native-local-process-stop.js";
+import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { activeRunHeldByLivePeerUntil, nativeRunHeldByLivePeerUntil } from "./recovery-run-ownership.js";
 import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { agents, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -8,13 +10,10 @@ import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notificati
 import type { LiveResourceRecoveryScope, LiveRunRecoveryScope } from "../live-run-recovery-notifications.js";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { LEASE_RELEASE_DEFERRAL_KEY, leaseReleaseRetryDueAt, readLeaseReleaseDeferral } from "../environment-lease-release-deferral.js";
-import { crossProcessWorkEnabled } from "../cross-process-work.js";
-import { activeRunHeldByLivePeerUntil, nativeRunHeldByLivePeerUntil } from "./recovery-run-ownership.js";
 import { preparedStatements } from "../prepared-statements.js";
 
 type SettledApiStopShape = `${0 | 1}:${0 | 1}:${0 | 1}`;
 type RunScopeShape = `${0 | 1}:${0 | 1}:${0 | 1}`;
-type PeerRunScopeShape = `${RunScopeShape}:${0 | 1}`;
 type LeaseCandidateShape = `${"orphanLease" | "shutdown"}:${0 | 1}:${0 | 1}:${0 | 1}:${0 | 1}`;
 
 function supportsPreparedStatements(db: Pick<Db, "select">): db is Db {
@@ -169,6 +168,7 @@ function readSettledApiStopCandidates(db: Pick<Db, "select">, scope: Scope | und
     .limit(100);
 }
 
+type PeerRunScopeShape = `${RunScopeShape}:${0 | 1}`;
 const nativeRecoveryCandidateStatements = preparedStatements((db: Db, shape: PeerRunScopeShape) => {
   const [hasCompany, hasRun, hasAfter, scoped] = shape.split(":").map(flag => flag === "1");
   return db.select({
