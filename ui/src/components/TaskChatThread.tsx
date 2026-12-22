@@ -4437,8 +4437,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
             .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt))[occurrence];
           const saved = reply ? messageItemsById.get(reply.id) : undefined;
           // A steering anchor puts an accepted response wake here too. With no saved reply and no
-          // authored final, its whole-run answer below must still render (#26319).
-          if (saved || final || !sourceAcceptedResponseWake) {
+          // authored final in any slot, its whole-run answer below must still render (#26319).
+          if (saved || final || !sourceAcceptedResponseWake || authoredFinalTexts.size > 0) {
             const nativeItemId = final?.nativeItemId ?? nativeReplyKeysByCommentId.get(saved?.id ?? "")?.itemId;
             return saved ? { ...saved, nativeItemId, ...savedAnswerEnd(sourceIsPaperclipRunner, saved.id),
               atMs: final?.atMs ?? toMs(reply?.createdAt) } : final;
