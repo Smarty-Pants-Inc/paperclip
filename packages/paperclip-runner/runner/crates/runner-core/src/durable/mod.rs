@@ -53,6 +53,10 @@ pub const PROVIDER_ATTACH_REFUSED: &str = "provider_attach_refused";
 /// recorded result. Replacing the session could repeat or lose that action.
 pub const PROVIDER_SIDE_EFFECT_PENDING: &str = "provider_side_effect_pending";
 
+/// Fork: the provider gave no answer inside the time the controller said it waits for this start.
+/// Nothing was refused and no work began, so the saved session is as good as before.
+pub const PROVIDER_START_NO_ANSWER: &str = "provider_start_no_answer";
+
 pub const DISPLAY_ACTIVITY_REFUSED: &str = "display_activity_refused";
 
 /// The runner closed this run's provider session after a turn start whose

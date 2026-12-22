@@ -159,8 +159,8 @@ const RUNNER_BOOTSTRAP_TICKET_TTL_MS = 60_000;
 // Fork: the ticket of a Runner launched now. Its controller may have to wait 120 s to reach it (runner-prp-outbound).
 const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
-/** Fork: the wait for the run.attach that reopens a saved Codex conversation on a cold Runner, as long as Pi's. */
-const CODEX_COLD_REOPEN_TIMEOUT_MS = 60_000;
+/** Fork: the wait for the run.attach that reopens a saved conversation on a cold Runner: Pi's cold admission, and Codex's too. */
+const COLD_REOPEN_TIMEOUT_MS = 60_000;
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
 // Bounds the one in-place restart after a runner settles an earlier attempt's suspend.
 const CARRIED_SUSPEND_RESTART_GRACE_MS = 30_000;
@@ -676,6 +676,8 @@ function retargetRunAttachPayload(
   coldRotation = false,
 ): Record<string, unknown> {
   const payload = structuredClone(seedPayload);
+  // Fork: the wait belongs to the one command that carried it, never to the next run's.
+  delete payload.providerStartWaitMs;
   const provider = record(payload.provider);
   if (provider.kind === "acpx" || provider.provider === "acpx") {
     provider.runId = desired.runId;
@@ -8600,7 +8602,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         core.stageRunAttachment(sourceAttachmentTarget, runAttachTemplate);
       } else {
         core.persistRunAttachTemplate(runAttachTemplate);
-        const queued = core.queueCommand("run.attach", runAttachTemplate);
+        // Fork: the Runner this command reaches is launched cold and starts the provider inside it. It learns how long this
+        // controller waits, so that its own start ends, and is reported, before that. An older Runner ignores the field.
+        const queued = core.queueCommand("run.attach", (provider === "codex" || provider === "pi_rpc") && !this.options.adoptExistingRunner
+          ? { ...runAttachTemplate, providerStartWaitMs: COLD_REOPEN_TIMEOUT_MS } : runAttachTemplate);
         freshlyQueuedRunAttachId = queued.commandId;
       }
     }
@@ -9010,8 +9015,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));
     // Fork: a cold Codex reopens its conversation inside run.attach, and the Runner itself waits 30 s for each answer. The
     // plain 30 s wait ended first, so the Runner's own report never came. Only the command that reopens gets the longer wait.
-    const attachDeadline = admissionDeadline ?? (provider === "codex" && adoptedRunner === undefined
-      ? this.#waitNow() + CODEX_COLD_REOPEN_TIMEOUT_MS : undefined);
+    // A controller that adopts a Runner in the middle of such an attachment waits as long as that command promised.
+    const promisedWait = runAttachment?.status === "pending" && this.#sourceAttachmentDeadline === null
+      && typeof core.getCommand(runAttachment.commandId)?.payload.providerStartWaitMs === "number";
+    const attachDeadline = admissionDeadline ?? ((provider === "codex" && adoptedRunner === undefined) || promisedWait
+      ? this.#waitNow() + COLD_REOPEN_TIMEOUT_MS : undefined);
     if (runAttachment) {
       await measureResumeStep("runner.resume.attach_command", async () => {
         try {
@@ -9024,6 +9032,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           // provider session.
           const reattachment = cutOffRunAttachmentPayload(core.store.state);
           if (!reattachment) throw error;
+          // Fork: the second command gets what is left of this controller's wait, in steps of 2 s; the Runner keeps 12 s back.
+          if (reattachment.providerStartWaitMs !== undefined && attachDeadline !== undefined)
+            reattachment.providerStartWaitMs = Math.max(1, Math.ceil((attachDeadline - this.#waitNow()) / 2_000) * 2_000);
           const retry = core.queueCommand("run.attach", reattachment, undefined, true);
           freshlyQueuedRunAttachId = retry.commandId;
           await this.#waitCommand("run.attach", retry.commandId, attachDeadline, true);

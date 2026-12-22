@@ -23,7 +23,8 @@ use crate::durable::{
     validate_semantic_tool_input, verify_private_directory, Command, CommandExecution,
     CommandExecutor, CursorCloudLaunchProfile, DurableRunnerConfig, DurableRunnerError,
     EventPriority, OpenCodeLaunchProfile, PolledEvent, TerminalDeliveryReconciliation,
-    PROVIDER_ATTACH_REFUSED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE,
+    PROVIDER_ATTACH_REFUSED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_START_NO_ANSWER,
+    PROVIDER_STATE_INCOMPATIBLE,
 };
 use crate::provider_bridge::{
     authorized_tool_catalog_digest, semantic_value_digest, AuthorizedToolSet, DurableReplayFilter,
@@ -514,6 +515,32 @@ fn restart_lost_turn_is_continuable(provider: &str) -> bool {
 /// group this runner just stopped to leave the process table. A group member
 /// the kill reached can stay visible until its parent collects it.
 const FAILED_STARTUP_GONE_PROOF_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Fork: the part of the controller's wait kept for what follows a silent start: stopping the provider (2 s of grace, up
+/// to 7 s for the processes it started), proving it gone (2 s) and sending the result.
+const PROVIDER_START_RESERVE: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Fork: the caller's own phrase around a failed start keeps the start's typed failure and its class.
+fn keep_start_class(wrapped: DurableRunnerError, start: &DurableRunnerError) -> DurableRunnerError {
+    let wrapped = wrapped.with_provider_failure(start.provider_failure());
+    match start.classification() {
+        Some(classification) => wrapped.with_classification(classification),
+        None => wrapped,
+    }
+}
+
+/// Fork: when a provider start inside this command must end. The controller says how long it waits for the command, and it
+/// waits from the Runner's sign-in, so from about now. Only commands that can start a provider carry the field; a command
+/// without it changes nothing. A short wait keeps at most half of itself back.
+fn provider_start_deadline(command: &Command) -> Option<std::time::Instant> {
+    let wait = command
+        .payload
+        .get("providerStartWaitMs")
+        .and_then(Value::as_u64)
+        .filter(|wait| (1..=600_000).contains(wait))?;
+    let wait = std::time::Duration::from_millis(wait);
+    std::time::Instant::now().checked_add(wait - PROVIDER_START_RESERVE.min(wait / 2))
+}
 
 /// True only when signal 0 reports that no such process (or process group)
 /// exists. A live process, a permission error, or an invalid id is not proof.
@@ -2371,6 +2398,8 @@ pub struct CodexCommandExecutor {
     opencode_launch_profile: Option<OpenCodeLaunchProfile>,
     cursor_cloud_launch_profile: Option<CursorCloudLaunchProfile>,
     startup_command: Option<ProviderStartupCommand>,
+    /// Fork: when a provider start inside the running command must end (see `provider_start_deadline`).
+    provider_start_deadline: Option<std::time::Instant>,
     startup_terminal_result_ids: Option<(String, String)>,
     startup_evidence_error: Option<DurableRunnerError>,
     /// This runner process retired the fence of a provider launch that failed
@@ -2405,6 +2434,7 @@ impl CodexCommandExecutor {
             opencode_launch_profile: None,
             cursor_cloud_launch_profile: None,
             startup_command: None,
+            provider_start_deadline: None,
             startup_terminal_result_ids: None,
             startup_evidence_error: None,
             failed_startup_retired: false,
@@ -2727,7 +2757,8 @@ impl CodexCommandExecutor {
             );
         }
         self.begin_startup(trigger, generation)?;
-        let launched = CodexProvider::start_with_tools_observed(
+        let start_deadline = self.provider_start_deadline;
+        let launched = CodexProvider::start_with_tools_until(
             &state.config,
             state.tool_bridge.authorized_tools().cloned(),
             state.thread_id.as_deref(),
@@ -2740,12 +2771,21 @@ impl CodexCommandExecutor {
                     contract.criterion_ids.as_slice(),
                 )
             }),
+            start_deadline,
             &mut |observation| {
                 self.observe_startup(observation).map_err(|error| {
                     crate::local_runner::LocalRunnerError::invalid(error.to_string())
                 })
             },
         );
+        // Fork: read before the fence below is retired with its facts.
+        let no_answer = start_deadline.is_some()
+            && launched.is_err()
+            && self
+                .state
+                .as_ref()
+                .and_then(|state| state.startup_attempt.as_ref())
+                .is_some_and(|attempt| attempt.no_reply);
         if launched.is_err() {
             // The launch itself failed. When this runner stopped the provider
             // and saw it gone, the fence has nothing left to guard. A failed
@@ -2779,11 +2819,16 @@ impl CodexCommandExecutor {
             Ok(provider)
         })
         .map_err(|error| {
-            DurableRunnerError::invalid(format!(
+            let failure = DurableRunnerError::invalid(format!(
                 "failed to start {} provider: {error}",
                 state.config.provider
             ))
-            .with_provider_failure(error.provider_failure())
+            .with_provider_failure(error.provider_failure());
+            if no_answer {
+                failure.with_classification(PROVIDER_START_NO_ANSWER)
+            } else {
+                failure
+            }
         })
     }
 
@@ -3137,10 +3182,12 @@ impl CodexCommandExecutor {
         let mut provider = self
             .start_observed_provider(ProviderStartupTrigger::Restore, process_generation)
             .map_err(|error| {
-                DurableRunnerError::invalid(format!(
-                    "failed to resume {provider_name} provider: {error}"
-                ))
-                .with_provider_failure(error.provider_failure())
+                keep_start_class(
+                    DurableRunnerError::invalid(format!(
+                        "failed to resume {provider_name} provider: {error}"
+                    )),
+                    &error,
+                )
             })?;
         let admission = (|| -> Result<(), DurableRunnerError> {
             provider.enable_durable_tool_call_replays();
@@ -3897,8 +3944,12 @@ impl CodexCommandExecutor {
             let mut provider = self
                 .start_observed_provider(ProviderStartupTrigger::Ensure, process_generation)
                 .map_err(|error| {
-                    DurableRunnerError::invalid(format!("failed to start Codex provider: {error}"))
-                        .with_provider_failure(error.provider_failure())
+                    keep_start_class(
+                        DurableRunnerError::invalid(format!(
+                            "failed to start Codex provider: {error}"
+                        )),
+                        &error,
+                    )
                 })?;
             let admission = (|| -> Result<(), DurableRunnerError> {
                 provider.enable_durable_tool_call_replays();
@@ -6903,6 +6954,8 @@ impl CommandExecutor for CodexCommandExecutor {
     }
 
     fn execute(&mut self, command: &Command) -> Result<CommandExecution, DurableRunnerError> {
+        let received = std::time::Instant::now();
+        self.provider_start_deadline = provider_start_deadline(command);
         self.startup_command = Some(ProviderStartupCommand {
             command_id: command.command_id.clone(),
             controller_seq: command.controller_seq,
@@ -7001,6 +7054,19 @@ impl CommandExecutor for CodexCommandExecutor {
                         .as_ref()
                         .map(|state| state.config.provider.clone())
                         .unwrap_or_else(|| "codex".to_owned());
+                    // Fork: how long a good opening took, so that the live system shows how near its limit it comes.
+                    if self.provider_start_deadline.is_some() {
+                        execution.events.push((
+                            "harness.diagnostic".to_owned(),
+                            EventPriority::P1,
+                            json!({
+                                "code": "provider_start_timing",
+                                "provider": provider,
+                                "openedMs": u64::try_from(received.elapsed().as_millis()).unwrap_or(u64::MAX),
+                                "waitMs": command.payload.get("providerStartWaitMs"),
+                            }),
+                        ));
+                    }
                     execution.events.push((
                         "run.attached".to_owned(),
                         EventPriority::P0,
@@ -7038,6 +7104,10 @@ impl CommandExecutor for CodexCommandExecutor {
         })();
         self.startup_command = None;
         self.startup_terminal_result_ids = None;
+        self.provider_start_deadline = None;
+        if let Some(provider) = self.provider.as_mut() {
+            provider.end_start();
+        }
         outcome
     }
 

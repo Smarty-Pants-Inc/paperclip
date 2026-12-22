@@ -1016,6 +1016,8 @@ pub struct CodexProvider {
     last_receive_timed_out: bool,
     /// Diagnostic only: when the provider last wrote a stdout line.
     last_stdout_at: Option<std::time::Instant>,
+    /// Fork: bounds every request of the command that started this provider; cleared when that command ends.
+    start_deadline: Option<std::time::Instant>,
 }
 
 #[derive(Debug)]
@@ -1231,6 +1233,33 @@ impl CodexProvider {
         completion_contract: Option<(&str, &[String])>,
         observe: &mut dyn FnMut(ProviderStartupObservation) -> Result<(), LocalRunnerError>,
     ) -> Result<Self, LocalRunnerError> {
+        Self::start_with_tools_until(
+            config,
+            authorized_tools,
+            resume_thread_id,
+            process_generation,
+            opencode_launch_profile,
+            cursor_cloud_launch_profile,
+            completion_contract,
+            None,
+            observe,
+        )
+    }
+
+    /// Fork: with `start_deadline` the whole start (initialize, opening the thread and reading it) ends by then.
+    /// Without it each provider keeps its own limits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_tools_until(
+        config: &CodexProviderConfig,
+        authorized_tools: impl IntoIterator<Item = AuthorizedTool>,
+        resume_thread_id: Option<&str>,
+        process_generation: u64,
+        opencode_launch_profile: Option<&OpenCodeLaunchProfile>,
+        cursor_cloud_launch_profile: Option<&CursorCloudLaunchProfile>,
+        completion_contract: Option<(&str, &[String])>,
+        start_deadline: Option<std::time::Instant>,
+        observe: &mut dyn FnMut(ProviderStartupObservation) -> Result<(), LocalRunnerError>,
+    ) -> Result<Self, LocalRunnerError> {
         config.validate()?;
         if config.provider == "codex"
             && std::env::var("PAPERCLIP_RUNNER_HOME_MODE").as_deref() != Ok("preconfigured")
@@ -1323,8 +1352,11 @@ impl CodexProvider {
         }
         // Pi's checked startup (including thinking policy) gets 25s, below
         // the outer 30s request bound, not OpenCode's 10s health deadline.
-        let startup_deadline = (config.provider == "pi_rpc")
-            .then(|| std::time::Instant::now() + Duration::from_secs(25));
+        // Fork: the controller's own wait, when it said one, replaces that limit.
+        let startup_deadline = start_deadline.or_else(|| {
+            (config.provider == "pi_rpc")
+                .then(|| std::time::Instant::now() + Duration::from_secs(25))
+        });
         if config.provider == "codex" {
             validate_codex_launch_arg_bytes(&launch_args)?;
         }
@@ -1483,6 +1515,7 @@ impl CodexProvider {
             last_stdout_at: None,
             last_request_got_no_reply: false,
             last_receive_timed_out: false,
+            start_deadline,
         };
         let mut stage = ProviderStartupStage::Initialize;
         let initialized_result = (|| -> Result<(), LocalRunnerError> {
@@ -1623,6 +1656,11 @@ impl CodexProvider {
             return Err(error);
         }
         Ok(provider)
+    }
+
+    /// Fork: the command that started this provider has ended.
+    pub(crate) fn end_start(&mut self) {
+        self.start_deadline = None;
     }
 
     pub(crate) fn retire_failed_startup(&mut self) -> Option<ProcessExitFact> {
@@ -4312,7 +4350,8 @@ impl CodexProvider {
         method: &str,
         params: Value,
     ) -> Result<Value, ProviderRequestError> {
-        self.request_classified_until(method, params, None)
+        // Fork: during a start with the controller's wait, that wait bounds this request too.
+        self.request_classified_until(method, params, self.start_deadline)
     }
 
     fn request_classified_until(
