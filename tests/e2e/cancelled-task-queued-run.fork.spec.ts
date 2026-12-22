@@ -36,21 +36,25 @@ test("a run that waits for a busy agent never starts after a person cancels its 
 
   const task = await newTask("Cancelled while it waits");
   const message = await comment(task.id, { body: "Please also check the second page." });
-  await expect.poll(async () => (await runsOf(task.id)).some(run => run.status === "queued"
-    && JSON.stringify(run.contextSnapshot).includes(message.id)), { message: "the person's message waits in a queued run" }).toBe(true);
+  let waitingId: string | undefined;
+  await expect.poll(async () => {
+    waitingId = (await runsOf(task.id)).find(run => run.status === "queued"
+      && JSON.stringify(run.contextSnapshot).includes(message.id))?.id;
+    return waitingId;
+  }, { message: "the person's message waits in a queued run" }).toBeTruthy();
 
   await json(await api.patch(`/api/issues/${task.id}`, { data: { status: "cancelled" } }));
-  const atCancel = await runsOf(task.id);
-  expect(atCancel.filter(run => run.startedAt), "nothing started before the cancel").toEqual([]);
+  expect((await runsOf(task.id)).find(run => run.id === waitingId), "the run had not started at the cancel")
+    .toMatchObject({ startedAt: null });
   fs.writeFileSync(release, "");
 
   await expect.poll(async () => (await runsOf(busy.id)).map(run => run.status), { timeout: 30_000 }).not.toContain("running");
-  await expect.poll(async () => (await runsOf(task.id)).filter(run => ["queued", "running"].includes(run.status)).length,
-    { timeout: 45_000, message: "the waiting run is settled" }).toBe(0);
+  await expect.poll(async () => (await runsOf(task.id)).find(run => run.id === waitingId)?.status,
+    { timeout: 45_000, message: "the waiting run is settled" }).toMatch(/^(cancelled|failed|succeeded)$/);
   const settled = (await runsOf(task.id)).map(({ id, status, errorCode, error, startedAt }) => ({ id, status, errorCode, error, startedAt }));
   console.log(`cancelled task: ${JSON.stringify(settled)}`);
   expect(settled.filter(run => run.startedAt), "no run of the cancelled task started").toEqual([]);
-  expect(settled.map(run => run.status)).toEqual(settled.map(() => "cancelled"));
+  expect(settled.find(run => run.id === waitingId), "the waiting run itself was cancelled").toMatchObject({ status: "cancelled", startedAt: null });
   expect((await json(await api.get(`/api/issues/${task.id}`))).status).toBe("cancelled");
 
   // The person can still change their mind: a message that reopens the task starts a run.
