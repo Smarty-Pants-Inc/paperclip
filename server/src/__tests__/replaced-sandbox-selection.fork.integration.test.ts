@@ -43,7 +43,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
   });
   afterAll(async () => { await manager.stopAll(); });
 
-  realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy"] as const)("next message: %s", async mode => {
+  realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy", "rollback", "stale metadata", "active owner"] as const)("next message: %s", async mode => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const db = createDb(fixture.current.temporary.connectionString);
     const svc = environmentService(db);
@@ -127,6 +127,19 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
         [REPLACE_BEFORE_REUSE_KEY]: { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: old.heartbeatRunId,
           predecessorRunId: old.heartbeatRunId, recordedAt: new Date().toISOString() } });
       await svc.releaseLease(old.id, "retained");
+      if (mode === "rollback") {
+        // Refuse the old row's marker. Its replacement cannot become visible alone.
+        await db.execute(sql`create function refuse_marker() returns trigger language plpgsql as $$begin return null; end$$`);
+        await db.execute(sql.raw(`create trigger refuse_marker before update on environment_leases for each row
+          when (old.id = '${old.id}' and new.metadata ? 'reusableSandboxKeptAfterReplacement') execute function refuse_marker()`));
+        try {
+          await expect(next()).rejects.toThrow("ownership changed during replacement");
+          const leases = await db.select({ id: environmentLeases.id, status: environmentLeases.status }).from(environmentLeases)
+            .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.executionWorkspaceId, workspaceId)));
+          expect(leases).toEqual([{ id: old.id, status: "retained" }]);
+        } finally { await db.execute(sql`drop trigger refuse_marker on environment_leases; drop function refuse_marker()`); }
+        return;
+      }
       living = await next();
       expect(living.providerLeaseId).not.toBe(old.providerLeaseId);
       expect(living.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "replacement", reason: "resume_failed" });
@@ -146,7 +159,18 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
       const stopped = await row(old.id);
       expect(stopped).toMatchObject({ status: "released", cleanupStatus: "success" });
       if (mode !== "unmarked legacy") expect.soft(stopped.lastUsedAt).toEqual(retired.lastUsedAt);
-      if (mode === "unmarked legacy") await db.update(environmentLeases).set({
+      if (mode === "late stop") {
+        await expect(svc.acquireLease({ companyId, environmentId, executionWorkspaceId: workspaceId, issueId,
+          heartbeatRunId: old.heartbeatRunId, leasePolicy: "reuse_by_environment", provider: driverKey,
+          providerLeaseId: old.providerLeaseId, reusesReusableLeaseId: old.id, metadata: old.metadata }))
+          .rejects.toThrow("ownership changed during reacquisition");
+      }
+      if (mode === "stale metadata") {
+        await svc.updateLeaseMetadata(old.id, { ...old.metadata, diagnostics: "late" });
+        expect((await row(old.id)).metadata?.reusableSandboxKeptAfterReplacement).toEqual(retired.metadata?.reusableSandboxKeptAfterReplacement);
+        expect((await row(old.id)).lastUsedAt).toEqual(retired.lastUsedAt);
+      }
+      if (mode === "unmarked legacy" || mode === "active owner") await db.update(environmentLeases).set({
         metadata: sql`${environmentLeases.metadata} - 'reusableSandboxKeptAfterReplacement' - 'replaceBeforeReuse'`,
         lastUsedAt: new Date(living.lastUsedAt.getTime() + 60_000),
       }).where(scope(old.id));
@@ -159,6 +183,16 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
     }
     const resumed = await next();
     expect(resumed.providerLeaseId).toBe(living.providerLeaseId);
+    if (mode === "active owner") {
+      // A stale workspace observation cannot outrank the run's own active allocation.
+      await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata},
+        '{remoteWorkspace,location}', ${JSON.stringify({ environmentId, leaseId: old.id, providerLeaseId: old.providerLeaseId,
+          remoteCwd: "/workspace" })}::jsonb)` }).where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, workspaceId)));
+      const again = await runtime.acquireRunLease({ companyId, agentId, issueId, heartbeatRunId: resumed.heartbeatRunId,
+        environment: environment as unknown as Environment, adapterType: "paperclip_runner", warmRunnerIdleTimeoutMs: 60_000,
+        persistedExecutionWorkspace: { id: workspaceId, mode: "isolated_workspace" } });
+      expect(again.lease.id).toBe(resumed.id);
+    }
     const follow = open(resumed, thread);
     try {
       expect((await follow.transport.request("thread/read", {})).thread).toMatchObject(thread);
