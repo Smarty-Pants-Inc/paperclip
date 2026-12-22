@@ -390,8 +390,9 @@ function ExecutionBlockerNoticeContent({ heldVisible = false, retainingSlowStatu
   const retryRunAllowed = canRetry && presentation?.canRetry === true && !isObservedRunRefused(presentation, observedRun, assigneeAgentId);
   // Fork: in a chat that nothing holds any more, a message starts an ordinary turn, so the message is the way on. Retry
   // stays, named second, only when the attempt the server names really failed; a turn cancelled before it started has
-  // nothing to run again.
-  const messageStartsTurn = conversationMode && nothingHeld && !queuedMessageWait && retryRunAllowed && presentation?.state === "failed" && !presentation.retryWait;
+  // nothing to run again. A failure of the provider keeps its own words: at a limit, another message fails as well.
+  const messageStartsTurn = conversationMode && nothingHeld && !queuedMessageWait && retryRunAllowed && presentation?.state === "failed" && !presentation.retryWait &&
+    !presentation.providerFailure;
   const attemptFailed = ["failed", "timed_out", "interrupted"].includes(presentation?.observedRunStatus ?? observedStatus ?? "");
   const recoveryRetryAllowed = retryRunAllowed && (!messageStartsTurn || attemptFailed);
   const cannotContinue = blocker?.canContinue === false && blocker.canRetry === false && !messageContinues;
