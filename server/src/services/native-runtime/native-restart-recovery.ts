@@ -2852,6 +2852,8 @@ export async function claimNativeRestartRecoveries(input: {
         })
         .where(
           and(
+            // Fork: bind the archive history and its notice to the same company.
+            eq(nativeRunFinalizations.companyId, row.run.companyId),
             eq(nativeRunFinalizations.runId, row.run.id),
             eq(nativeRunFinalizations.attempt, row.coordinator.attempt),
             eq(nativeRunFinalizations.phase, row.coordinator.phase),
@@ -2918,7 +2920,7 @@ export async function claimNativeRestartRecoveries(input: {
               }),
           updatedAt: now,
         })
-        .where(eq(heartbeatRuns.id, row.run.id));
+        .where(and(eq(heartbeatRuns.companyId, row.run.companyId), eq(heartbeatRuns.id, row.run.id)));
 
       if (releasedRemoteRetry && resumptionAgent) {
         await restoreNativeSessionExecution(tx as unknown as Db, { issue, run: row.run, agentName: resumptionAgent.name, now });

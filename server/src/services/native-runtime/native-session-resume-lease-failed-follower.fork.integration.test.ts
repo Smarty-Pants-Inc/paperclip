@@ -109,6 +109,9 @@ describe("resuming a native session past a later run that failed only on a contr
             expect.soft((await findNativeSessionResumeRun(tx as unknown as typeof db, selection))?.id, `${failure.errorCode} ${phase} ${!!leaseOwner}`)
               .toBe(settled ? previousRunId : leaseRunId);
           }
+          // Fork: a recorded resume outweighs an inherited, empty checkpoint.
+          await tx.insert(heartbeatRunEvents).values({ companyId, agentId, runId: leaseRunId, seq: 9, eventType: "session.resumed" });
+          expect.soft((await findNativeSessionResumeRun(tx as unknown as typeof db, selection))?.id, failure.errorCode).toBe(leaseRunId);
           throw rollback;
         })).rejects.toBe(rollback);
       }

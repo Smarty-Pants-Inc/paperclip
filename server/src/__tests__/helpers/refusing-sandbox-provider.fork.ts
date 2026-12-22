@@ -49,7 +49,7 @@ export const boxSupported = process.platform === "linux" && existsSync(defaultCa
 
 /** A sealed Pi pack. Only the model behind its driver is a stand-in: it keeps its conversation in the Runner's own
  * state directory, so an old conversation opens in a new box only when its files came along. */
-async function sealPack(root: string, shared: string) {
+async function sealPack(root: string, shared: string, previous?: string) {
   const artifact = async (path: string, text: string) => {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), text, { mode: 0o755 });
@@ -59,7 +59,7 @@ async function sealPack(root: string, shared: string) {
   const productionLock = await artifact("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
   await artifact(DRIVER, `#!/bin/sh\nexec '${process.execPath}' "$(dirname "$0")/pi-app-server-proxy.cjs" "$0"\n`);
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
-const { spawn } = require("node:child_process");
+${previous ? "// Successor driver.\n" : ""}const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
 const { createInterface } = require("node:readline");
@@ -119,12 +119,23 @@ child.on("exit", code => process.exit(code ?? 0));
   const piExecutable = await artifact("pi-runtime/cli.js", "// Pi\n");
   await artifact("pi-resources/addon.js", "// resources\n");
   const tree = (path: string) => ({ path, sha256: sha256DirectoryTree(join(root, path)) });
+  const prior = previous && JSON.parse(await readFile(join(previous, "provider-pack.json"), "utf8"));
   const payload = { compatibility: { pi_rpc: PROVIDER_PACK_COMPATIBILITY.pi_rpc }, pins: { nodeMinimum: "24.11.0" },
+    ...(prior ? { predecessors: [{ digest: prior.digest, piRuntimeSha256: prior.payload.pi_rpc.runtime.sha256 }] } : {}),
     runnerSourceRevision: "a".repeat(40), target: { platform: process.platform, architecture: process.arch },
     pi_rpc: { version: "fixture", runtime: tree("pi-runtime"), resources: tree("pi-resources") },
     artifacts: { nodeCommand, productionLock, piProxy, piExecutable }, distDigest: tree("dist").sha256 };
-  await writeFile(join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", payload,
-    digest: sha(canonicalProviderPackJson(payload)) }));
+  const digest = sha(canonicalProviderPackJson(payload));
+  await writeFile(join(root, "provider-pack.json"), JSON.stringify({ schema: "paperclip-runner/remote-provider-pack/v1", payload, digest }));
+  if (previous) {
+    await mkdir(`${root}.archives`);
+    const path = `${root}.archives/overlay.tar.zst`;
+    execFileSync("tar", ["--zstd", "-cf", path, "-C", root, "."]);
+    const bytes = await readFile(path);
+    await writeFile(`${root}.archive.json`, JSON.stringify({ schema: "paperclip-runner/provider-pack-archive/v2",
+      encoding: "tar+zstd", providerPackDigest: digest, files: [],
+      overlay: { bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") } }));
+  }
   return root;
 }
 
@@ -238,6 +249,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     /** Whether a Runner in a box answers a new connection. */
     answers: () => boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
+    refusePack?: (phase: "extract" | "reuse") => boolean;
     retryAfterMs?: number;
     resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
@@ -274,6 +286,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
     env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
     stdout: string; stderr: string; timedOut: boolean }> {
+    const phase = args[1]?.includes("tar --zstd --ignore-zeros") && args[1].includes("/selected.tar.zst") ? "extract"
+      : args[1]?.includes("const missing=[],anchors=") ? "reuse" : null;
+    if (phase && provider.refusePack?.(phase)) return { exitCode: 2, stderr: "pack unavailable", stdout: "", signal: null, timedOut: false };
     if (args[2] === "paperclip-runner-authority-archive") {
       await provider.beforeArchive?.(box.outside(args[3]!), box.outside(args[5]!), root);
     }
@@ -402,6 +417,12 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
   return { db, heartbeat, pluginWorkerManager, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, runs, drain, wake, say, model,
+    async upgradePack() {
+      await closeWarmNativeSessionsForEnvironment({ db, environmentId, reason: "idle expiry" });
+      const successor = await sealPack(join(root, "successor"), shared, pack);
+      vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: successor }));
+      vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH", successor);
+    },
     holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
     holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
     answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,

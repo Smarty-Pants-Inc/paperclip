@@ -581,7 +581,8 @@ async function isUnstartedInheritedFollowUp(
     && identity.agentId === input.agentId && identity.issueId === input.issueId && checkpoint.cursor == null) {
     // Fork: a pre-turn failure can still belong to a live or retrying coordinator.
     const failed = await preTurnFailure(db, { ...input, runId: run.id });
-    if (failed) return failed.lease === null && (failed.phase === null || failed.phase === "terminal_failure");
+    if (failed) return failed.lease === null && (failed.phase === null || failed.phase === "terminal_failure")
+      && !(await nativeSessionProviderEvidence(db, [run.id], input.companyId)).has(run.id);
   }
   if (run.supersededByFreshContinuation) return false;
   // Upstream: a failed run that never opened its session left no provider work. Upstream takes this shortcut only for

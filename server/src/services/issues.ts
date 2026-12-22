@@ -16072,8 +16072,6 @@ export function issueService(db: Db) {
           projectId: issues.projectId,
           executionPolicy: issues.executionPolicy,
           conversationAgentId: issues.conversationAgentId,
-          responsibleUserId: issues.responsibleUserId,
-          status: issues.status,
         })
         .from(issues)
         .where(eq(issues.id, issueId));
@@ -16085,8 +16083,6 @@ export function issueService(db: Db) {
           projectId: string | null;
           executionPolicy: unknown;
           conversationAgentId: string | null;
-          responsibleUserId: string | null;
-          status: string;
         }>) => rows[0] ?? null);
 
       if (!issue) throw notFound("Issue not found");
@@ -16440,8 +16436,8 @@ export function issueService(db: Db) {
       if (!comment) throw new Error("Failed to create issue comment");
       if (insertedNewComment && authorType === "user" && issue.conversationAgentId) {
         await emitChatStartedIfFirstOwnerTurn(dbOrTx, { issueId, actor, commentIds: [comment.id] });
-      } else if (insertedNewComment && (issue.status === "blocked" || issue.status === "todo" || issue.status === "in_progress") && !issue.conversationAgentId && authorType === "user"
-          && actor.userId && actor.userId === issue.responsibleUserId && !actor.agentId && !createdByRunId
+      } else if (insertedNewComment && !issue.conversationAgentId && authorType === "user"
+          && actor.userId && actor.userId === comment.authorUserId && !actor.agentId && !createdByRunId
           && comment.body.trim() && comment.body.trim() !== "/new") {
         // POST comments can reopen blocked → todo, keep in_progress, or arrive
         // while todo. Bind against the pending hand-back, with responsibility

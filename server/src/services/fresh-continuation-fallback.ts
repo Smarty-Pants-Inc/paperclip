@@ -399,6 +399,9 @@ export async function recordSavedInputReply(tx: Db, comment: typeof issueComment
         coalesce(${evidence}->'savedSessionPriorReplyCommentIds', '[]'::jsonb) || (${evidence}->'savedSessionReplyCommentId'))
       else '{}'::jsonb end` }).where(and(
     eq(issueRecoveryActions.companyId, comment.companyId), eq(issueRecoveryActions.sourceIssueId, comment.issueId),
+    // Fork: check responsibility on the locked task in this comment's company.
+    sql`exists (select 1 from ${issues} task where task.company_id = ${comment.companyId} and task.id = ${comment.issueId}
+      and task.responsible_user_id = ${comment.authorUserId} and task.status in ('blocked', 'todo', 'in_progress'))`,
     eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
     sql`${issueRecoveryActions.updatedAt} < ${comment.createdAt.toISOString()}::timestamptz`,
     sql`${issueRecoveryActions.evidence}->>'continuationInvalidatedReason' = 'saved_session_unverified'`,

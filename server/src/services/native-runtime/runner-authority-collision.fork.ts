@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq, inArray, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { inspectDurablePrpCheckpointHeader, type DurableRecoveryIdentity, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -86,10 +86,12 @@ async function stoppedSignInIdentity({ db, execution }: Run, prior: DurableRecov
   const pin = current?.context?.preTurnRetrySession as Record<string, unknown> | undefined;
   if (typeof id !== "string" || id !== live.runId || pin?.receivingRunId !== runId || pin.lastRunId !== prior.runId ||
       !lease?.providerLeaseId || !lease.provider) return null;
-  const all = await db.select().from(environmentLeases).where(and(eq(environmentLeases.provider, lease.provider),
-    eq(environmentLeases.providerLeaseId, lease.providerLeaseId)));
-  // Keep foreign leases visible: a box shared across companies proves no handoff.
-  if (all.some(l => l.companyId !== companyId)) return null;
+  // Fork: a shared box proves no handoff. Check once in the same snapshot,
+  // without fetching any other company's lease data.
+  const all = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
+    eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+    sql`not exists (select 1 from ${environmentLeases} other where other.company_id <> ${companyId}
+      and other.provider = ${lease.provider} and other.provider_lease_id = ${lease.providerLeaseId} limit 1)`));
   const previous = retiredReusableLeasePredecessors(lease, all.filter(l => l.id !== lease.id))?.[0];
   if (previous?.heartbeatRunId !== id || previous.issueId !== issueId) return null;
   const binding = { companyId, agentId, issueId, runId: id };

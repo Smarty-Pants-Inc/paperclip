@@ -13,7 +13,8 @@ import { errorHandler } from "../../middleware/index.js";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { afterEach, beforeEach, expect } from "vitest";
-import { agentWakeupRequests, environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { agentWakeupRequests, companies, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
+  issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
@@ -53,7 +54,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
   }
 
   /** The conversation went on: same session, the model knew every turn before, and heard the person once. */
-  async function expectSameConversation(first: Awaited<ReturnType<typeof firstTurn>>, known = [0, 1]) {
+  async function expectSameConversation(first: Awaited<ReturnType<typeof firstTurn>>, known = [0, 1], heard = 1) {
     const runs = await t.runs(), last = runs.at(-1)!, [opened] = await t.opens();
     const seen = runs.map(run => `${run.status} ${run.errorCode ?? "-"} session=${run.nativeSessionId} ${run.error ?? ""}`).join("\n");
     process.stdout.write(`CONVERSATION before=${first.nativeSessionId} after=${last.nativeSessionId} heard=${await t.heard(WORDS)}`
@@ -63,7 +64,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect.soft(last.contextSnapshot?.forceFreshSession, seen).not.toBe(true);
     expect.soft(await t.opens(), seen).toEqual([opened, { event: "resume", thread: opened!.thread }]);
     expect.soft((await t.turns()).map(turn => turn.before), "turns the model already knew").toEqual(known);
-    expect(await t.heard(WORDS)).toBe(1);
+    expect(await t.heard(WORDS)).toBe(heard);
   }
 
   /** The server's own periodic work, with every wait it recorded already over. */
@@ -161,6 +162,72 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       expect.soft(record?.failureDetail?.transferRetryAfterMs, source.errorCode ?? "upload").toBe(hint ?? 0);
     }
     await expectSameConversation(first);
+  }, 180_000);
+
+  boxIt.each(["extract monitor", "extract", "extract twice", "upload", "reuse", "extract Retry", "extract system", "extract reset"] as const)(
+    "a new pack fails before launch: %s", async shape => {
+    const first = await firstTurn();
+    const box = [...t.boxes.keys()][0];
+    await t.upgradePack();
+    let failures = 0;
+    const count = shape === "extract twice" ? 2 : 1;
+    const refuse = () => { if (failures >= count) return false; failures++; return true; };
+    t.provider.refusePack = phase => shape.startsWith(phase) && refuse();
+    t.provider.refuse = transfer => shape === "upload" && transfer.direction === "in" && transfer.to.endsWith("/selected.tar.zst") && refuse();
+    const monitor = shape.endsWith("monitor"), system = shape.endsWith("system"), reset = shape.endsWith("reset");
+    if (monitor || system) {
+      const [issue] = await t.db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId)).returning();
+      if (monitor) {
+        const { prepareIssueMonitorUpdate, setTaskMonitorSchema } = await import("../issue-monitors.js");
+        const now = new Date(), at = new Date(now.getTime() + 1000);
+        const check = setTaskMonitorSchema.parse({ idempotencyKey: "check-ledger",
+          monitor: { nextCheckAt: at.toISOString(), notes: "Check the ledger." } });
+        await t.db.update(issues).set(prepareIssueMonitorUpdate(issue!, check.monitor,
+          { type: "agent", agentId: t.agentId }, now)).where(eq(issues.id, t.issueId));
+        expect((await t.heartbeat.tickIssueMonitors(at)).triggered).toBe(1);
+      } else await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_status_changed",
+        requestedByActorType: "system", requestedByActorId: "native-status-committer", payload: { issueId: t.issueId },
+        contextSnapshot: { issueId: t.issueId, taskId: t.issueId, wakeReason: "issue_status_changed" } });
+    } else await t.say(WORDS, reset ? { forceFreshSession: true } : {});
+    let last = (await t.drain()).at(-1)!;
+    const due = new Map<string, number>();
+    const retrying = shape.endsWith("Retry");
+    expect(failures).toBe(1);
+    expect(last.contextSnapshot?.wakeReason).toBe(monitor ? "issue_monitor_due" : system ? "issue_status_changed" : "issue_commented");
+    expect(last.error).toContain(shape === "upload" ? "transfer was refused" : `runner_remote_provider_archive_${shape.split(" ")[0]}_failed`);
+    expect(await t.heard(WORDS)).toBe(0);
+    if (retrying) {
+      const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId,
+        actorId: t.owner, actorSource: "local_implicit", observedRunId: last.id, idempotencyKey: randomUUID() });
+      expect(retry.accepted).toBe(true);
+      if (retry.requestId) await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId);
+    }
+    for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass(due);
+    expect(failures).toBe(count);
+    expect([...t.boxes.keys()]).toEqual([box]);
+    expect(last.contextSnapshot?.wakeReason).toBe(retrying ? "task_retry" : "issue_recovery_action_restored");
+    const failed = (await t.runs()).filter(run => run.status === "failed");
+    expect(failed).toHaveLength(count);
+    for (const [index, run] of failed.entries()) {
+      const [f] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+      expect(f).toMatchObject({ phase: "terminal_failure", attempt: 1, failureCode: "native_session_interrupted",
+        failureDetail: { beforeFirstTurn: true, providerEventsExist: false } });
+      expect(await t.db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
+        .where(eq(nativeRunnerCheckpoints.runId, run.id))).toEqual([]);
+      expect(await t.db.select({ event: heartbeatRunEvents.eventType }).from(heartbeatRunEvents)
+        .where(sql`${heartbeatRunEvents.runId} = ${run.id} and ${heartbeatRunEvents.eventType} in
+          ('native.process_identity_recorded', 'session.started', 'session.resumed', 'turn.started')`)).toEqual([]);
+      if (retrying || reset) continue;
+      expect((await t.holds()).find(h => h.evidence.runId === run.id)?.evidence.freshContinuation)
+        .toMatchObject({ trigger: "recovery_refused", session: "kept" });
+      expect.soft((due.get(run.id) ?? 0) - run.finishedAt!.getTime(), `pack backoff ${index + 1}`).toBeGreaterThanOrEqual(30_000 * (index + 1));
+    }
+    if (reset) {
+      expect(last.nativeSessionId).not.toBe(first.nativeSessionId);
+      expect(last.contextSnapshot?.forceFreshSession).toBe(true);
+      expect(await t.heard(WORDS)).toBe(1);
+    } else await expectSameConversation(first, [0, 1], monitor || system ? 0 : 1);
+    expect(await t.answerCount()).toBe(2);
   }, 180_000);
 
   boxIt.each(["upload without input", "upload and comment", "upload and Retry", "upload without a copy and comment",
@@ -452,7 +519,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       expect(createHash("sha256").update(JSON.stringify(priorIdentity)).digest("hex").slice(0, 24)).toBe(archiveKey);
       const next = (await t.runs()).at(-1)!;
       const execution = parseNativeExecutionInput(next.runnerProfileJson!.nativeExecutionInput);
-      for (const mutation of [{ lastControllerCommandSeq: 1 }, { normalizedSessionId: randomUUID() },
+      for (const mutation of [null, { lastControllerCommandSeq: 1 }, { normalizedSessionId: randomUUID() },
         { environmentLeaseId: randomUUID() }, { lifecycle: "running" }]) {
         const dir = join(root, randomUUID()), sourcePath = join(dir, "runner-state.json");
         const archivedStatePath = join(dir, "authority-epochs", `epoch-${archiveKey}`, "runner-state.json");
@@ -460,21 +527,32 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
         const conflicting = JSON.stringify({ ...JSON.parse(original), ...mutation });
         await writeFile(sourcePath, conflicting);
         await writeFile(archivedStatePath, previous);
-        const decision = resolveRunnerAuthorityCollision({ sourcePath, archivedStatePath, archiveKey, priorIdentity,
-          current: { db: t.db, execution }, runner: { async execute({ command, args, timeoutMs }) {
+        const decide = (db: typeof t.db) => resolveRunnerAuthorityCollision({ sourcePath, archivedStatePath, archiveKey, priorIdentity,
+          current: { db, execution }, runner: { async execute({ command, args, timeoutMs }) {
             const p = spawnSync(command, args ?? [], { encoding: "utf8", timeout: timeoutMs });
             if (p.error) throw p.error;
             return { exitCode: p.status, signal: p.signal, timedOut: false, stdout: p.stdout, stderr: p.stderr, pid: p.pid, startedAt: null };
           } } });
-        if (mutation.lifecycle === "running") await expect(decision).rejects.toThrow("runner_remote_authority_archive_failed");
-        else expect(await decision).toBeNull();
+        if (!mutation) {
+          // A foreign lease on the same box forbids the move even if both files match.
+          const rollback = new Error("foreign box");
+          await expect(t.db.transaction(async tx => {
+            const [active] = await tx.select().from(environmentLeases).where(eq(environmentLeases.heartbeatRunId, next.id));
+            const [other] = await tx.insert(companies).values({ name: "Other office", issuePrefix: "FTX" }).returning();
+            await tx.insert(environmentLeases).values({ companyId: other!.id, provider: active!.provider,
+              providerLeaseId: box, status: "expired", releasedAt: new Date() });
+            expect(await decide(tx as unknown as typeof t.db)).toBeNull();
+            throw rollback;
+          })).rejects.toBe(rollback);
+        } else if (mutation.lifecycle === "running") await expect(decide(t.db)).rejects.toThrow("runner_remote_authority_archive_failed");
+        else expect(await decide(t.db)).toBeNull();
         expect(await readFile(sourcePath, "utf8")).toBe(conflicting);
         expect(await readFile(archivedStatePath, "utf8")).toBe(previous);
         checked++;
       }
     };
     for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass();
-    expect(checked).toBe(4);
+    expect(checked).toBe(5);
     expect([...t.boxes.keys()]).toEqual([box]);
     expect(await t.runs()).toHaveLength(3);
     await expectSameConversation(first);
