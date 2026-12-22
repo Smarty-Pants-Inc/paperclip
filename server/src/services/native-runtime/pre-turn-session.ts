@@ -1,8 +1,10 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { inspectStagedRunAttachmentHeader, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
-import { agentTaskSessions, chatConversations, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
+import { agentTaskSessions, chatConversations, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { failedAtRunnerStageUpload } from "./kept-restart-source.fork.js";
@@ -19,14 +21,14 @@ type Source = { companyId: string; runId: string; issueId?: string; agentId?: st
 
 /** A failure of this run, not just its last attempt. Missing usage/acceptance is not a proof:
  * require a before-turn receipt or a controller that never acquired this run's authority. */
-export async function preTurnFailure(db: Reader, input: Source) {
+export async function preTurnFailure(db: Reader, input: Source, legacy = false) {
   const [row] = await db.select({
     id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     issueId: boundRunIssueIdSql(), sessionId: heartbeatRuns.nativeSessionId, runnerInstanceId: heartbeatRuns.runnerInstanceId,
     mode: heartbeatRuns.runtimeMode, createdAt: heartbeatRuns.createdAt, sessionIdBefore: heartbeatRuns.sessionIdBefore,
     adapter: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{adapterDispatch,adapterType}'`,
     errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
-    contextSnapshot: heartbeatRuns.contextSnapshot,
+    contextSnapshot: heartbeatRuns.contextSnapshot, person: heartbeatRuns.responsibleUserId,
     adopted: sql<boolean>`${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery' is not null`,
     resultJson: heartbeatRuns.resultJson, sessionIdAfter: heartbeatRuns.sessionIdAfter,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
@@ -74,7 +76,10 @@ export async function preTurnFailure(db: Reader, input: Source) {
     return { ...row, sessionId: saved.sessionId };
   }
   if (row.mode !== "native") return null;
-  if (failedOnlyOnControllerLease(row) || failedAtRunnerStageUpload(row)) return row;
+  // Fork: after settlement only the restart selector can pass the upload barrier.
+  // The older unpinned receipt reader checks its original pointer separately.
+  if (failedAtRunnerStageUpload(row)) return !legacy && result.freshContinuationSupersededAt ? null : row;
+  if (failedOnlyOnControllerLease(row)) return row;
   if (!row.issueId || !row.sessionId || !row.runnerInstanceId || row.lease || row.adopted
     || (row.phase !== "terminal_failure" && row.phase !== "retryable_failure")) return null;
   // This module is also loaded from the queue's startup graph.
@@ -156,9 +161,24 @@ async function savedTaskSession(db: Reader, input: Task, lockForDispatch = false
 }
 
 /** Narrow the next run, never authorize it. Pin the writer, not provider identifiers in wake context. */
-export async function preTurnRetrySession(db: Reader, input: Required<Source>, lockWriter = false) {
+export async function preTurnRetrySession(db: Reader, input: Required<Source>, lockWriter = false, fromScheduler = false) {
   const source = await preTurnFailure(db, input);
   if (!source) return null;
+  // Fork: the restart lane checks the effective person at preparation. A
+  // pre-selection process loss has no checkpoint of its own to pin over it.
+  if (fromScheduler && source.mode === "legacy" && source.errorCode === "process_lost") return null;
+  // Fork: a failed opening may already carry somebody else's instruction.
+  // Only the interrupted person's own comments qualify for this exception.
+  const context = source.contextSnapshot;
+  const ids = [...new Set([...queuedCommentIdsFromRunContext(context), context?.wakeCommentId, context?.commentId]
+    .filter((id): id is string => typeof id === "string" && !!id))];
+  if (ids.length) {
+    if (!source.person || !ids.every(isUuidLike)) return null;
+    const own = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids),
+      eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, source.person), isNull(issueComments.deletedAt)));
+    if (own.length !== ids.length) return null;
+  }
   const saved = await savedTaskSession(db, input, lockWriter);
   if (!saved || saved.createdAt > source.createdAt || (source.sessionId && source.sessionId !== saved.sessionId)) return null;
   return { id: saved.id, lastRunId: saved.lastRunId, sessionId: saved.sessionId, driverKind: saved.driverKind };
@@ -168,7 +188,7 @@ export async function preTurnRetrySession(db: Reader, input: Required<Source>, l
  * Under the task lock, recover the ID only from an unchanged pointer that
  * predates that attempt and agrees with its recorded conversation. */
 export async function legacyPreTurnWriter(db: Reader, input: Required<Source>) {
-  const source = await preTurnFailure(db, input);
+  const source = await preTurnFailure(db, input, true);
   if (!source || source.mode !== "native" || !source.sessionId ||
       !(failedOnlyOnControllerLease(source) || failedAtRunnerStageUpload(source))) return null;
   const saved = await savedTaskSession(db, input, true);

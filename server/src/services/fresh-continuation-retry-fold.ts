@@ -2,7 +2,7 @@ import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
-import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, restartOwnsKeep, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
@@ -181,7 +181,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   if (typeof sourceRunId !== "string" || typeof fresh?.recordedAt !== "string") return null;
   if (requiresCrashResume(record.evidence)) {
     if (!await crashSourceStillSaved(tx, { ...input, runId: sourceRunId })) return null;
-  } else if (freshContinuationKeepsSession(record.evidence) && !samePreTurnWriter(fresh.preTurnWriter,
+  } else if (!restartOwnsKeep(record.evidence) && freshContinuationKeepsSession(record.evidence) && !samePreTurnWriter(fresh.preTurnWriter,
     await preTurnRetrySession(tx, { ...input, runId: sourceRunId }, true))) return null;
   const [intervening] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), sql`${heartbeatRuns.id}::text <> ${sourceRunId}`,
