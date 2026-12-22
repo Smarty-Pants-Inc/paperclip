@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, controllerInstances, createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots,
-  heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, plugins } from "@paperclipai/db";
+import { agents, companies, completionContracts, controllerInstances, createDb, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots,
+  heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, plugins } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
-import { LEASE_RELEASE_DEFERRAL_KEY, type LeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
+import { LEASE_RELEASE_DEFERRAL_KEY, readLeaseReleaseDeferral, type LeaseReleaseDeferral } from "./environment-lease-release-deferral.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { environmentService } from "./environments.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -19,8 +19,9 @@ import { recordWarmSessionOwnerClosed } from "./native-runtime/native-restart-re
 import { REPLACE_BEFORE_REUSE_KEY, REPLACE_BEFORE_REUSE_SCHEMA } from "./native-runtime/predecessor-retirement.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "./recovery/ownership-invariant-report.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
-import { releaseBoxHeldForOwner } from "./unsaved-session-box.fork.js";
+import { releaseBoxHeldForOwner, sessionRunMissingFromLeaseSave, unsavedSessionRunOnBox } from "./unsaved-session-box.fork.js";
 import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
+import { stopWarmSandboxesPastWindow } from "./warm-sandbox-expiry.js";
 
 const suite = (await getEmbeddedPostgresTestSupport()).supported ? describe : describe.skip;
 const MINUTE = 60_000;
@@ -145,9 +146,41 @@ suite("a sandbox that holds an earlier run's unsaved session", () => {
       expect((await row(held)).status).toBe("expired");
     }, 60_000);
 
+  // The last run left a result, but no launch event of it was kept. The save on the box is from the run before.
+  it("counts a run that left a result as the last one there, also without a launch event", async () => {
+    const issueId = randomUUID(), folder = await workspace(), box = `sandbox://fake/${randomUUID()}`, now = Date.now(), contractId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Result only", status: "blocked", assigneeAgentId: agentId, executionWorkspaceId: folder });
+    const earlier = await lease(issueId, await run(issueId, now - 10 * MINUTE, { status: "succeeded", started: true }), folder, box, now - 10 * MINUTE, "expired");
+    await save(earlier, { completedAt: new Date(now - 4 * MINUTE).toISOString(), manifestSha256: `sha256:${"c".repeat(64)}` });
+    const last = await run(issueId, now - 5 * MINUTE, { status: "succeeded", started: false });
+    const held = await lease(issueId, last, folder, box, now - 5 * MINUTE, "released");
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test",
+      risk: "standard", completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: {}, canonicalSha256: contractId,
+      createdByActorType: "system", createdByActorId: "test" });
+    await db.update(heartbeatRuns).set({ completionContractId: contractId }).where(eq(heartbeatRuns.id, last));
+    await db.insert(nativeRunResults).values({ companyId, issueId, runId: last, completionContractId: contractId, schemaStatus: "accepted",
+      serverFingerprint: contractId, canonicalSha256: contractId, resultJson: {} });
+    expect(await unsavedSessionRunOnBox(db, await row(held))).toBe(last);
+    await roads["the task is finished"]!(issueId);
+    await sweep();
+    expect((await row(held)).status).toBe("released");
+  }, 60_000);
+
+  // The owner's save is stamped on its own row, and on the box's newest row only once that row's run has ended.
+  it("tells a save on another row of the box from the one the newest row names", async () => {
+    const task = await stoppedWaiter({ waiterLease: "released" });
+    await save(task.held, { completedAt: new Date(Date.now() - 30 * MINUTE).toISOString(), manifestSha256: `sha256:${"d".repeat(64)}` });
+    await save(task.ownerLease);
+    const newest = await row(task.held);
+    expect(await unsavedSessionRunOnBox(db, newest), "the turn is saved, so the box may go").toBeNull();
+    expect(await sessionRunMissingFromLeaseSave(db, newest), "but not in the save this row names").toBe(task.owner);
+    await save(task.held);
+    expect(await sessionRunMissingFromLeaseSave(db, await row(task.held))).toBeNull();
+  }, 60_000);
+
   /** The provider is an outside service: a small stand-in that hands out, resumes, stops and destroys sandboxes. */
   async function outsideProvider(name: string) {
-    const pluginId = randomUUID(), destroyed: string[] = [], stopped: string[] = [], made: string[] = [];
+    const pluginId = randomUUID(), destroyed: string[] = [], stopped: string[] = [], made: string[] = [], unmarked = new Set<string>();
     await db.insert(plugins).values({ id: pluginId, pluginKey: `test.${name}`, packageName: `@test/${name}`, version: "1.0.0", apiVersion: 1,
       categories: ["automation"], status: "ready", installOrder: 1, manifestJson: { id: `test.${name}`, apiVersion: 1, version: "1.0.0",
         displayName: name, description: name, author: "Test", categories: ["automation"],
@@ -160,7 +193,9 @@ suite("a sandbox that holds an earlier run's unsaved session", () => {
       call: async (_id: string, method: string, params: { providerLeaseId: string; config: { image: string } }) => {
         const metadata = { provider: name, image: params.config.image, reuseLease: true, remoteCwd: "/workspace" };
         if (method === "environmentAcquireLease") { made.push(`${name}-${made.length + 1}`); return { providerLeaseId: made.at(-1), metadata }; }
-        if (method === "environmentResumeLease") return { providerLeaseId: params.providerLeaseId, metadata };
+        if (method === "environmentResumeLease") return unmarked.has(params.providerLeaseId)
+          ? { providerLeaseId: null, metadata: { expired: true, workspaceSentinel: { result: "missing" } } }
+          : { providerLeaseId: params.providerLeaseId, metadata };
         if (method === "environmentStopLease") { stopped.push(params.providerLeaseId); return { providerLeaseId: params.providerLeaseId, state: "stopped" }; }
         if (method === "environmentDestroyLease") { destroyed.push(params.providerLeaseId); return { providerLeaseId: params.providerLeaseId, state: "destroyed" }; }
         return undefined;
@@ -182,7 +217,7 @@ suite("a sandbox that holds an earlier run's unsaved session", () => {
       await runtime.releaseRunLeases(runId, "released", undefined, input.keepRunning ? "keep_running" : undefined);
       return { runId, id: acquired.id, box: acquired.providerLeaseId! };
     };
-    return { runtime, environmentId: own!.id, issueId, folder, destroyed, stopped, turn };
+    return { runtime, environmentId: own!.id, issueId, folder, destroyed, stopped, unmarked, turn };
   }
 
   // No waiting run is needed here.
@@ -198,11 +233,11 @@ suite("a sandbox that holds an earlier run's unsaved session", () => {
     expect(task.destroyed).toEqual([first.box]);
   }, 60_000);
 
-  it.each(["stopped", "still running"])("keeps it, stopped and out of reuse, when a new sandbox replaces it on an older save (%s)", async state => {
+  it.each(["stopped", "still running", "without its workspace mark"])("keeps it, stopped and out of reuse, when a new sandbox replaces it on an older save (%s)", async state => {
     const stateDirectory = await mkdtemp(join(tmpdir(), "unsaved-session-box-")), before = process.env.PAPERCLIP_RUNNER_STATE_DIR;
     process.env.PAPERCLIP_RUNNER_STATE_DIR = stateDirectory;
     try {
-      const task = await outsideProvider(`replaced-${state.replace(" ", "-")}`);
+      const task = await outsideProvider(`replaced-${state.replaceAll(" ", "-")}`);
       const owner = await task.turn(), waiter = await task.turn({ started: false, keepRunning: state === "still running" });
       expect(waiter.box).toBe(owner.box);
       // A whole, valid save of the session exists, from before the owner's last turn.
@@ -223,15 +258,26 @@ suite("a sandbox that holds an earlier run's unsaved session", () => {
         generation: 1, epoch: 1, status: "committed" });
       await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId,
         source: { kind: "empty" }, writerRunId: null, dirty: false, location: null } } }).where(eq(executionWorkspaces.id, task.folder));
+      if (state === "without its workspace mark") task.unmarked.add(owner.box);
       await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({ nativeHarnessBackup,
-        [REPLACE_BEFORE_REUSE_KEY]: { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: waiter.runId, predecessorRunId: owner.runId,
-          recordedAt: new Date().toISOString() } })}::jsonb` }).where(eq(environmentLeases.id, waiter.id));
+        ...(state === "without its workspace mark" ? {} : { [REPLACE_BEFORE_REUSE_KEY]: { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: waiter.runId,
+          predecessorRunId: owner.runId, recordedAt: new Date().toISOString() } }) })}::jsonb` }).where(eq(environmentLeases.id, waiter.id));
 
       const next = await task.turn();
       expect(next.box).not.toBe(owner.box);
-      for (let pass = 0; pass < 2; pass++) {
-        await heartbeatService(db, { environmentRuntime: task.runtime }).sweepPendingCleanupLeases({ backoffMs: 0 });
-      }
+      const cleanUp = async () => {
+        for (let pass = 0; pass < 2; pass++) {
+          await stopWarmSandboxesPastWindow(db);
+          await heartbeatService(db, { environmentRuntime: task.runtime }).sweepPendingCleanupLeases({ backoffMs: 0 });
+        }
+      };
+      await cleanUp();
+      // Until its warm window ends, the owner can still close the session there, and that close saves it.
+      expect(task.stopped).toEqual([]);
+      await db.update(environmentLeases).set({ lastUsedAt: new Date(Date.now() - 10 * MINUTE) }).where(eq(environmentLeases.id, waiter.id));
+      const working = await run(task.issueId, Date.now(), { status: "running", started: true });
+      await cleanUp();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, working));
       expect(task.destroyed).toEqual([]);
       expect(task.stopped).toEqual(state === "still running" ? [owner.box] : []);
       expect((await row(waiter.id)).status).toBe("released");
@@ -307,6 +353,38 @@ suite("a sandbox that holds an earlier run's unsaved session", () => {
       await release(task.waiter);
       await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{warmCloseOwed,since}',
         to_jsonb(${new Date(Date.now() - WARM_CLOSE_HOLD_MS).toISOString()}::text))` }).where(eq(environmentLeases.id, task.held));
+      await release(task.waiter);
+      expect(await row(task.held)).toMatchObject({ status: "released", cleanupStatus: "success" });
+      expect(await boxState(task.held)).toBe("stopped");
+    }, 60_000);
+
+    it("looks again within 30 seconds, and at the end of the wait at the latest", async () => {
+      const task = await onPeer();
+      await release(task.waiter);
+      const pass = async (heldFor: number) => {
+        const since = Date.now() - heldFor;
+        await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{warmCloseOwed,since}',
+          to_jsonb(${new Date(since).toISOString()}::text)) || case when ${environmentLeases.metadata} ? ${LEASE_RELEASE_DEFERRAL_KEY} then
+          jsonb_build_object(${LEASE_RELEASE_DEFERRAL_KEY}::text, ${environmentLeases.metadata}->${LEASE_RELEASE_DEFERRAL_KEY}
+            || ${JSON.stringify({ retryAt: new Date().toISOString() })}::jsonb) else '{}'::jsonb end` }).where(eq(environmentLeases.id, task.held));
+        await heartbeatService(db).sweepOrphanedActiveLeases({ backoffMs: 0, companyId, leaseId: task.held });
+        const deferral = readLeaseReleaseDeferral((await row(task.held)).metadata)!;
+        return { dueAfter: Date.parse(deferral.retryAt) - since, attempts: deferral.attempts };
+      };
+      for (const heldFor of [0, 30_000, 60_000, 90_000, 120_000]) {
+        const { dueAfter, attempts } = await pass(heldFor);
+        expect(dueAfter).toBeLessThan(heldFor + 45_000);
+        expect(attempts, "a wait is not a failed release").toBe(1);
+      }
+      expect((await pass(WARM_CLOSE_HOLD_MS - 10_000)).dueAfter).toBeLessThanOrEqual(WARM_CLOSE_HOLD_MS);
+      expect((await row(task.held)).status).toBe("active");
+    }, 60_000);
+
+    it("stops waiting when that controller goes away", async () => {
+      const task = await onPeer();
+      await release(task.waiter);
+      expect((await row(task.held)).status).toBe("active");
+      await db.update(controllerInstances).set({ leaseExpiresAt: new Date(Date.now() - 1) }).where(eq(controllerInstances.bootId, task.bootId));
       await release(task.waiter);
       expect(await row(task.held)).toMatchObject({ status: "released", cleanupStatus: "success" });
       expect(await boxState(task.held)).toBe("stopped");

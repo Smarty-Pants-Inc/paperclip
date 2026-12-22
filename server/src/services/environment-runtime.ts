@@ -43,7 +43,7 @@ import { HttpError } from "../errors.js";
 import { captureEnvironmentAcquisitionDiagnostic } from "./environment-acquisition-diagnostics.js";
 import { createOwnedSandbox, isBorrowedReusableSandboxLease, queueCancelledSandboxCreationStops, recoverSandboxCreations, recoverablePluginCreation } from "./sandbox-creation-operations.js";
 import { dueRunLeaseReleaseCondition, pendingRunLeaseReleaseCondition } from "./environment-lease-release-state.js";
-import { borrowedOwnerClosed, peerHoldingUnsavedSession, requestPeerClose, unsavedSessionRunOnBox } from "./unsaved-session-box.fork.js";
+import { borrowedOwnerDone, peerHoldingUnsavedSession, requestPeerClose, unsavedSessionRunOnBox } from "./unsaved-session-box.fork.js";
 import { flushDeferredEnvironmentCleanup, registerDeferredEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { pendingCleanupDeadlineSql } from "./environment-cleanup-state.js";
 import { executeEnvironmentTask, pluginEnvironmentSupportsTasks, settleDispatchedEnvironmentTask } from "./environment-task-runtime.js";
@@ -2580,7 +2580,9 @@ function createSandboxEnvironmentDriver(
             // authorizes replacement, not lease-end proof or promotion.
             // Keep the existing sandbox intact when validation
             // fails so the only recoverable provider state is not lost.
-            await destroyReusableSandboxLease({
+            // A valid backup can still lack the last turn: then the sandbox is kept, out of reuse.
+            if (await unsavedSessionRunOnBox(db, reusableLease)) replacementPlan = "keep";
+            else await destroyReusableSandboxLease({
               environment: input.environment,
               lease: reusableLease,
               failureReason: replacementReason ?? "resume_failed",
@@ -2742,7 +2744,7 @@ function createSandboxEnvironmentDriver(
         // Retire the unresumable sandbox only once its replacement, which
         // carries the harness backup, is recorded. A failed creation or a
         // restart before this point leaves it eligible for the next attempt.
-        if (replacementReason === "resume_failed" && reusableLease && input.heartbeatRunId) {
+        if ((replacementReason === "resume_failed" || replacementPlan === "keep") && reusableLease && input.heartbeatRunId) {
           if (replacementPlan === "keep") {
             await keepReplacedReusableSandboxLease({
               db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
@@ -5257,7 +5259,7 @@ export function environmentRuntimeService(
               // A peer has no local session to inspect. Its empty registry is not proof the owner finished.
               if (owed?.borrowedCloseBootId && owed.borrowedCloseBootId !== currentControllerBootId()
                 && Date.parse(owed.since) + WARM_CLOSE_HOLD_MS > Date.now()
-                && !await borrowedOwnerClosed(db, leaseRow, owed.borrowedCloseBootId)) continue;
+                && !await borrowedOwnerDone(db, leaseRow, owed.borrowedCloseBootId)) continue;
               const borrowedClose = borrowed && executor.warmNativeSessionHeldOnSandbox({
                 environmentId: environment.id, providerLeaseId, exceptRunId: heartbeatRunId,
               });

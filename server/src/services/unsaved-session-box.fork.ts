@@ -1,5 +1,5 @@
-import { and, desc, eq, gt, sql } from "drizzle-orm";
-import { controllerInstances, environmentLeases, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, desc, eq, gt, lte, sql } from "drizzle-orm";
+import { controllerInstances, environmentLeases, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { currentControllerBootId } from "./controller-process-identity.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
@@ -19,11 +19,19 @@ import { WARM_SANDBOX_IDLE_TIMEOUT_KEY } from "./warm-sandbox-expiry.js";
 
 type Box = Pick<typeof environmentLeases.$inferSelect, "companyId" | "heartbeatRunId" | "leasePolicy" | "provider" | "providerLeaseId">;
 
+/** Whether the run did work of its own: it started a Runner, or left a result although no launch event of it was kept. */
+async function workedInSession(db: Db, runId: string, companyId: string): Promise<boolean> {
+  if (!await nativeRunNeverLaunchedRunner(db, runId, companyId)) return true;
+  const [result] = await db.select({ id: nativeRunResults.id }).from(nativeRunResults)
+    .where(and(eq(nativeRunResults.companyId, companyId), eq(nativeRunResults.runId, runId))).limit(1);
+  return Boolean(result);
+}
+
 async function lastSessionOnBox(db: Db, lease: Box) {
   if (lease.leasePolicy !== "reuse_by_environment" || !lease.heartbeatRunId || !lease.providerLeaseId
     || !lease.provider || lease.provider === "local") return null;
   const rows = await db.select({
-    runId: environmentLeases.heartbeatRunId,
+    leaseId: environmentLeases.id, runId: environmentLeases.heartbeatRunId,
     windowMs: sql<unknown>`${environmentLeases.metadata}->${WARM_SANDBOX_IDLE_TIMEOUT_KEY}`,
     savedAt: sql<string | null>`${environmentLeases.metadata}#>>'{nativeHarnessBackup,completedAt}'`,
     save: sql<string | null>`${environmentLeases.metadata}#>>'{nativeHarnessBackup,manifestSha256}'`,
@@ -36,8 +44,7 @@ async function lastSessionOnBox(db: Db, lease: Box) {
       eq(environmentLeases.providerLeaseId, lease.providerLeaseId)))
     .orderBy(desc(environmentLeases.createdAt), desc(environmentLeases.id));
   for (const [index, row] of rows.entries()) {
-    if (!row.runId || !row.startedAt || row.runtimeMode !== "native"
-      || await nativeRunNeverLaunchedRunner(db, row.runId, lease.companyId)) continue;
+    if (!row.runId || !row.startedAt || row.runtimeMode !== "native" || !await workedInSession(db, row.runId, lease.companyId)) continue;
     // Its own row and the later ones: an earlier row's save belongs to an earlier run, even one made while this run waited.
     // A new row starts as a copy of the previous one, save included. A copied save was made before the row, or, when the
     // two controllers' clocks differ, is still the save an earlier row names.
@@ -45,16 +52,27 @@ async function lastSessionOnBox(db: Db, lease: Box) {
     const takenAt = row.createdAt.getTime();
     return { runId: row.runId, warm: typeof row.windowMs === "number" && row.windowMs > 0,
       gone: since.some(entry => entry.termination === "destroyed"),
-      saved: since.some(entry => entry.savedAt !== null && Date.parse(entry.savedAt) >= takenAt
-        && (entry.save === null || !earlierSaves.has(entry.save))) };
+      // The rows that name a save with this session's last turn in it.
+      savedOn: since.filter(entry => entry.savedAt !== null && Date.parse(entry.savedAt) >= takenAt
+        && (entry.save === null || !earlierSaves.has(entry.save))).map(entry => entry.leaseId) };
   }
   return null;
 }
 
-/** The run whose warm session only this sandbox holds, or null when nothing there is unsaved. */
+/** The run whose warm session only this sandbox holds, or null when nothing there is unsaved: the question before a destroy. */
 export async function unsavedSessionRunOnBox(db: Db, lease: Box): Promise<string | null> {
   const session = await lastSessionOnBox(db, lease);
-  return session && session.warm && !session.gone && !session.saved ? session.runId : null;
+  return session && session.warm && !session.gone && session.savedOn.length === 0 ? session.runId : null;
+}
+
+/**
+ * The run whose last turn is not in the save that this very lease names: the question before a new sandbox starts from
+ * that save. Another row of the sandbox can name a newer one, because a save reaches the newest row only when that row's
+ * run has ended.
+ */
+export async function sessionRunMissingFromLeaseSave(db: Db, lease: Box & { id: string }): Promise<string | null> {
+  const session = await lastSessionOnBox(db, lease);
+  return session && session.warm && !session.gone && !session.savedOn.includes(lease.id) ? session.runId : null;
 }
 
 /** The live peer controller that still holds that unsaved session warm: only its close can save it. */
@@ -74,8 +92,12 @@ export function requestPeerClose(tx: Db, companyId: string, peer: { runId: strin
   return notifyDeliveryWork(tx, DELIVERY_QUEUES.nativeWarmOwnerHandover, warmOwnerHandoverHint({ companyId, ...peer }));
 }
 
-/** Whether the controller a held sandbox waits for has recorded that it closed the session. */
-export async function borrowedOwnerClosed(db: Db, lease: Box, controllerBootId: string): Promise<boolean> {
+/** Whether the wait of a held sandbox is over: that controller recorded that it closed the session, or it is gone and never will. */
+export async function borrowedOwnerDone(db: Db, lease: Box, controllerBootId: string): Promise<boolean> {
+  // An unknown controller proves nothing; one whose lease ran out is gone.
+  const [gone] = await db.select({ bootId: controllerInstances.bootId }).from(controllerInstances)
+    .where(and(eq(controllerInstances.bootId, controllerBootId), lte(controllerInstances.leaseExpiresAt, sql`now()`))).limit(1);
+  if (gone) return true;
   const session = await lastSessionOnBox(db, lease);
   if (!session) return false;
   const [owner] = await db.select({ controllerBootId: nativeRunFinalizations.controllerBootId, failureDetail: nativeRunFinalizations.failureDetail })
