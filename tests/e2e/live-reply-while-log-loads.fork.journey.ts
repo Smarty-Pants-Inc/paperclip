@@ -14,18 +14,30 @@ function database() {
   return createRequire(path.resolve("packages/db/package.json"))("postgres")(config.database.connectionString, { max: 1 });
 }
 
-/** A native run that is still running and has written `text`, in the throwaway instance's own database. */
-async function seedRunningReply(runId: string, companyId: string, agentId: string, issueId: string, generation: number, questionId: string, text: string) {
-  const sql = database();
-  const at = new Date();
+/**
+ * A native run that is still running and has written `text`, in the throwaway instance's own database and log folder. Its
+ * saved log is one sentence ahead of its events, as it can be while a reply runs.
+ */
+async function seedRunningReply(runId: string, companyId: string, agentId: string, issueId: string, generation: number, questionId: string, text: string, next: string) {
+  const sql = database(), at = new Date();
+  const said = (seq: number, words: string) => ({
+    schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", runId, emittedAt: new Date(+at + seq).toISOString(),
+    sourceEventId: `event-${seq}`, itemId: `answer-${seq}`, payload: { kind: "agentMessage", text: words },
+  });
+  const logRef = path.join(companyId, agentId, `${runId}.ndjson`);
+  const logFile = path.join(path.dirname(process.env.PAPERCLIP_E2E_SERVER_CONFIG!), "data", "run-logs", logRef);
+  const log = [said(1, text), said(2, next)].map((event, index) => `${JSON.stringify({
+    ts: event.emittedAt, stream: "stdout", chunk: `${JSON.stringify({ type: "paperclip.prp.event", event })}\n`, seq: index + 1,
+  })}\n`).join("");
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  fs.writeFileSync(logFile, log);
   try {
-    await sql`insert into heartbeat_runs (id, company_id, agent_id, issue_id, native_issue_id, runtime_mode, status, created_at, started_at, updated_at, context_snapshot)
-      values (${runId}, ${companyId}, ${agentId}, ${issueId}, ${issueId}, 'native', 'running', ${at}, ${at}, ${new Date()},
+    await sql`update agents set adapter_type = 'paperclip_runner' where id = ${agentId}`;
+    await sql`insert into heartbeat_runs (id, company_id, agent_id, issue_id, native_issue_id, runtime_mode, status, created_at, started_at, updated_at, log_store, log_ref, log_bytes, context_snapshot)
+      values (${runId}, ${companyId}, ${agentId}, ${issueId}, ${issueId}, 'native', 'running', ${at}, ${at}, ${at}, 'local_file', ${logRef}, ${Buffer.byteLength(log)},
         ${sql.json({ issueId, conversationSessionGeneration: generation, wakeCommentId: questionId })})`;
     await sql`insert into heartbeat_run_events (company_id, agent_id, run_id, seq, event_type, created_at, payload)
-      values (${companyId}, ${agentId}, ${runId}, 1, 'item.completed', ${at}, ${sql.json({ prpEvent: {
-        schema: "paperclip.prp.event.v1", schemaVersion: 1, eventType: "item.completed", runId, emittedAt: at.toISOString(),
-        itemId: `answer-${runId}`, payload: { kind: "agentMessage", text } } })})`;
+      values (${companyId}, ${agentId}, ${runId}, 1, 'item.completed', ${at}, ${sql.json({ prpEvent: said(1, text) })})`;
   } finally { await sql.end(); }
 }
 
@@ -33,7 +45,7 @@ test("a reply being written shows its words while the run's saved log is still b
   const f = await setup(request);
   try {
     const chat = await json(await request.post(`/api/companies/${f.company.id}/chats/${f.agent.id}`, { data: {} }));
-    const text = `Looking at the plan ${randomUUID()}`, runId = randomUUID();
+    const text = `Looking at the plan ${randomUUID()}`, next = `Now the second step ${randomUUID()}`, runId = randomUUID();
 
     // The saved log's answer is on its way for as long as the test wants; it never fails.
     let asked = 0, release!: () => void;
@@ -48,7 +60,7 @@ test("a reply being written shows its words while the run's saved log is still b
     await expect(page.getByTestId("task-chat-composer-input").first()).toBeVisible({ timeout: 45_000 });
     await page.waitForLoadState("networkidle");
     const question = await json(await request.post(`/api/issues/${chat.id}/comments`, { data: { body: "What is the plan?", clientRequestId: randomUUID() } }));
-    await seedRunningReply(runId, f.company.id, f.agent.id, chat.id, chat.conversationSessionGeneration, question.id, text);
+    await seedRunningReply(runId, f.company.id, f.agent.id, chat.id, chat.conversationSessionGeneration, question.id, text, next);
     await expect(page.getByText("What is the plan?", { exact: true }).first()).toBeVisible({ timeout: 45_000 });
     await (await events).finished();
     await expect.poll(() => asked, { message: "the page asks for the saved log", timeout: 20_000 }).toBeGreaterThan(0);
@@ -59,7 +71,12 @@ test("a reply being written shows its words while the run's saved log is still b
     expect.soft(shown, "the words are shown while the log is still on its way").not.toBeNull();
     const answered = page.waitForResponse(response => new URL(response.url()).pathname === `/api/heartbeat-runs/${runId}/log`);
     release();
-    await answered;
+    const log = await answered;
+    expect(log.status(), "the saved log's answer").toBe(200);
+    expect(await log.text()).toContain(next);
+    // The log takes over: what only it has appears, and the words that were there already stay, once.
+    await expect(page.getByText(next, { exact: true })).toHaveCount(1);
+    await expect(page.getByText(next, { exact: true })).toBeVisible();
     await expect(words).toHaveCount(1);
     await expect(words).toBeVisible();
   } finally {
