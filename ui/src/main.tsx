@@ -124,7 +124,7 @@ startPersistedQueryCache(queryClient, {
 // another account, or none, than the one that saved them.
 startBrowserDataOwnerGuard(queryClient);
 // Back never shows a page the browser kept in memory to somebody who has not signed in.
-startKeptPageOwnerGuard();
+startKeptPageOwnerGuard(queryClient);
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
 // Begin resolving the hard-loaded route chunk immediately while access checks run.

@@ -54,7 +54,8 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       const response = await fetch(`${origin}/api/health`).catch(() => null);
       return response?.ok && (await response.json()).deploymentMode;
     }, { timeout: 90_000 }).toBe("authenticated");
-    await post(page.request, "auth/sign-up/email", { name: "Example person", email: `${randomUUID()}@example.invalid`, password: randomUUID() });
+    const person = { email: `${randomUUID()}@example.invalid`, password: randomUUID() }, other = { email: `${randomUUID()}@example.invalid`, password: randomUUID() };
+    await post(page.request, "auth/sign-up/email", { name: "Example person", ...person });
     const invite = execFileSync(process.platform === "win32" ? "pnpm.cmd" : "pnpm", [
       "--filter", "@paperclipai/db", "exec", "tsx", path.resolve("packages/db/scripts/create-auth-bootstrap-invite.ts"),
       "--config", config, "--base-url", origin,
@@ -85,9 +86,22 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       }, { capture: true });
     }, text);
     const taskPage = `${origin}/${first.issuePrefix}/issues/${task.identifier}`, otherPage = `${origin}/${second.issuePrefix}/issues`;
-    const leave = async (tab: Page) => {
+    const openTask = async (tab: Page) => {
       await tab.goto(taskPage);
       await expect(tab.getByText(text, { exact: true }).first()).toBeVisible({ timeout: 45_000 });
+    };
+    const signOut = async (tab: Page) => {
+      await tab.getByRole("button", { name: "Open account menu" }).click();
+      await tab.getByRole("button", { name: "Sign out" }).or(tab.getByRole("menuitem", { name: "Sign out" })).first().click();
+    };
+    const nothingShown = async (scenario: string) => {
+      await expect.poll(() => seen.length, { timeout: 15_000 }).toBeGreaterThan(0);
+      await page.waitForTimeout(3_000); // The page reports the text in the frame it shows it.
+      result(scenario);
+      expect.soft(seen, `${scenario}: nothing of the kept page is shown`).toEqual(["returned hidden"]);
+    };
+    const leave = async (tab: Page) => {
+      await openTask(tab);
       await tab.goto(otherPage); // A page of another company: the first one stays in the browser's memory.
       await expect(tab.getByRole("button", { name: "Open account menu" })).toBeVisible({ timeout: 45_000 });
       seen.length = 0;
@@ -103,17 +117,44 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     expect(seen[0], "the browser kept the page").toMatch(/^returned/);
     expect(Number(/text after (\d+) ms/.exec(seen.find(line => line.startsWith("text after"))!)![1])).toBeLessThan(1_000);
     await context.unroute(`${origin}/api/**`);
+    const owner = await page.evaluate(() => localStorage.getItem("paperclip:browser-data-owner"));
 
     // Signed out on the other page: Back shows nothing of the task, only the sign-in.
     await leave(page);
-    await page.getByRole("button", { name: "Open account menu" }).click();
-    await page.getByRole("button", { name: "Sign out" }).or(page.getByRole("menuitem", { name: "Sign out" })).first().click();
+    await signOut(page);
     await expect(page).toHaveURL(/\/auth/, { timeout: 30_000 });
     await page.goBack({ waitUntil: "commit" });
-    await expect.poll(() => seen.length, { timeout: 15_000 }).toBeGreaterThan(0);
+    await nothingShown("signed out on another page");
     await expect(page).toHaveURL(/\/auth/, { timeout: 30_000 });
     await expect(page.getByLabel("Password")).toBeVisible({ timeout: 30_000 });
-    result("after a sign-out on another page");
-    expect(seen, "nothing of the kept page is shown after a sign-out").toEqual(["returned hidden"]);
+
+    // Signed out on the page itself, in the order of a managed instance: the page records the sign-out and only then leaves.
+    await post(page.request, "auth/sign-in/email", person);
+    await context.route(`${origin}/api/health*`, async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), cloud: { managed: true, stackSlug: "example", managedBy: "paperclip-cloud", cloudBaseUrl: origin } } });
+    });
+    await context.route(`${origin}/cloud/logout`, route => route.fulfill({ contentType: "text/html", body: "<h1>Signed out</h1>" }));
+    await openTask(page);
+    seen.length = 0;
+    await signOut(page);
+    await expect(page.getByRole("heading", { name: "Signed out" })).toBeVisible({ timeout: 30_000 });
+    await context.clearCookies();
+    await page.goBack({ waitUntil: "commit" });
+    await nothingShown("signed out on the page itself, then left");
+    await context.unroute(`${origin}/api/health*`);
+
+    // Another person has signed in on a second tab while this one still showed the task.
+    await post(page.request, "auth/sign-in/email", person);
+    await openTask(page);
+    await context.clearCookies();
+    const otherTab = await context.newPage();
+    await post(otherTab.request, "auth/sign-up/email", { name: "Another person", ...other });
+    await otherTab.goto(`${origin}/`);
+    await expect.poll(() => otherTab.evaluate(() => localStorage.getItem("paperclip:browser-data-owner")), { timeout: 30_000 }).not.toBe(owner);
+    await page.goto(`${origin}/favicon.svg`);
+    seen.length = 0;
+    await page.goBack({ waitUntil: "commit" });
+    await nothingShown("another person signed in on a second tab");
   } finally { await stop(); }
 });
