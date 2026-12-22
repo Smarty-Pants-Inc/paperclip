@@ -163,6 +163,41 @@ function deliverableLabelNamesFile(objective: string): boolean {
   return false;
 }
 
+const REPORTS_OR_INSPECTS = /\b(?:is|are|was|were|has|had|can|cannot|could|did|does|ran|passed|failed|check(?:ed)?|read|review(?:ed)?|compared?|inspect(?:ed)?|verify|verified|confirm(?:ed)?|explain)\b/iu;
+// Words that end a noun phrase: "the build commit | is not compiled into the hashed files".
+const ENDS_NOUN_PHRASE = /\s(?:and|or|but|is|are|was|were|has|had|can|cannot|could|did|does|that|which|whose|when|while|already|with|without|in|into|on|onto|to|for|from|of|by|at|as|than|because)\s/iu;
+const HANDS_OVER = "\\b(?:get|put|add|drop|include|copy|leave|upload|share|submit|register|hand|post|e-?mail|mail|place|store|keep|move|zip|compress|archive|package|bundle|collect|convert|turn|merge|bring|fetch|download|show|link|finish|reply|respond|report|send|give|return|provide|publish|attach)\\s+(?:(?:over|back|up|in|with)\\s+)?";
+const HANDS_OVER_REFERENCE = new RegExp(`${HANDS_OVER}(?:(?:me|us)\\s+)?(?:it|them|these|those)\\b`, "iu");
+const ASKS_FOR_OUTPUT = new RegExp([
+  `${HANDS_OVER}(?:me|us|it|them|this|that|these|those|the|an?|my|your|our|its|their|all|both|every|each|any|one)\\b`,
+  // An unknown verb in the same request: "read the return and correct the PDF".
+  "\\b(?:and|then)\\s+(?!ran\\b|\\w+ed\\b)[a-z]+\\s+(?:it|them|the|an?|my|your|our|its|their|this|that|these|those|all|any|each|every)\\b",
+  "\\b(?:need(?:s|ed)?|want(?:s|ed)?|would like|expect(?:s|ed)?|requires?|required|requested|ask(?:s|ed)? for|waiting (?:for|on)|deliver(?:s|ed|ables?)?)\\b|['’]d like\\b",
+  "\\b(?:what (?:i|we)|where (?:is|are)|(?:can|could|may) (?:i|we)|(?:output|result|outcome)s? (?:is|are))\\b",
+  "\\b(?:must|should|shall|will|(?:has|have|is|are) to)\\s+(?:be|have|include|contain|come|go)\\b|\\b(?:can|may) (?:have|get|see)\\b",
+  // A new file, a named destination or format, or a file that has to be in place.
+  "\\b(?:an?|one|separate)\\s+(?:[\\w-]+\\s+){0,2}(?:files?|attachment|download|pdf|spreadsheet|workbook|slide deck|powerpoint|docx|xlsx|csv)\\b",
+  "\\b(?:as|in|into|to|by)\\s+[\"'`*]*(?:[\\w./-]+\\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)|pdf|docx|xlsx|csv)\\b",
+  "\\b(?:without (?:the|its|any)|here|attached|on (?:this|the) (?:task|issue))\\b",
+].join("|"), "iu");
+
+/** In "the write cap and the files" or "a later build stage can replace that file" the verb is part of a
+ * noun. Such a verb is skipped only when its noun phrase ends before the file is named, its text plainly
+ * reports or inspects something, and nothing near it asks for an output. Every other sentence keeps
+ * counting, so an unknown way to ask, or "the build report PDF", still needs its file. "Export" always
+ * counts: as a noun it is an output itself.
+ */
+function verbOnlyNamesThing(verb: string, before: string, after: string, file: RegExp, sentence: string, following: string): boolean {
+  if (/^export$/iu.test(verb) || !ENDS_NOUN_PHRASE.test(after.slice(0, Math.max(0, after.search(file))))
+    || ASKS_FOR_OUTPUT.test(sentence) || HANDS_OVER_REFERENCE.test(following)) return false;
+  // "Step A create a file" gives the verb an object of its own; "the build-16 lines" and "the build's files" are left as they were.
+  if (!/^["'`*”’]*\s+(?!(?:the|an?|it|them|this|that|these|those|my|your|our|its|their|me|us)\b)/iu.test(after)) return false;
+  const phrase = /\b(?:the|an?|every|no|my|your|our|its|their)(?:\s+(?:new|old|first|last|next|later|latest|current|previous|whole|full|failed|per-\w+))?\s+["'`*“‘]*$/iu.exec(before);
+  if (!phrase) return false;
+  // "Archive the build" has its own verb, so there only the clause itself can show that it reports.
+  return REPORTS_OR_INSPECTS.test(/\w/u.test(before.slice(0, phrase.index)) ? before + verb + after : sentence);
+}
+
 function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
   const sentences = objective.replaceAll("\\_", "_").split(/(?:[.!?](?:\s|$)|\n)/iu);
   let precedingFileOutput = false;
@@ -170,7 +205,9 @@ function explicitlyRequestsFileOutputBySentence(objective: string): boolean {
     const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
     const negationPattern = /\b(?:do not|don['’]t|never|no need to)\b/iu;
     const outputsForClause = (clause: string, prohibitionOpen: boolean) => {
-      const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
+      const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)]
+        .filter(verb => !verbOnlyNamesThing(verb[0], clause.slice(0, verb.index), clause.slice(verb.index + verb[0].length),
+          file, sentence, sentences.slice(index + 1, index + 3).join(". ")));
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
         if (/\b(?:do not|don['’]t|never|no need to)\s*$/iu.test(before)) return [];

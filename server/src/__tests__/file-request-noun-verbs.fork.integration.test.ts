@@ -1,0 +1,74 @@
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import { completionContracts, issues, statusDecisions } from "@paperclipai/db";
+import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
+import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
+import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
+import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
+
+// A done report that cites no file closes the task, unless the task asks for a file. A verb inside a noun
+// ("the write cap") asks for nothing. The first group is real task wording that kept finished tasks open.
+describeEmbeddedPostgres("a done report with no file", () => {
+  const fixture = nativeRestartFixture();
+
+  async function finish(description: string) {
+    const { companyId, agentId } = fixture.current;
+    const { db, issueId, runId, native } = await fixture.seedRun(randomUUID());
+    await db.update(issues).set({ description }).where(eq(issues.id, issueId));
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+    const identity = { companyId, agentId, runId, issueId, sessionId: native.normalizedSessionId };
+    const port = new PaperclipControlPlanePort(db, { ...identity, completionContractId: contract!.id,
+      completionContractSha256: contract!.canonicalSha256, sourceInstanceId: native.runnerInstanceId,
+      controlPlaneSourceInstanceId: randomUUID() });
+    await port.openRun({ identity, backendKind: "runner", sourceInstanceId: native.runnerInstanceId });
+    await port.completeRun({ turnId: native.turnId, callerResultId: randomUUID(), terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
+      result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim,
+        contractRevision: native.completionContract.revision } } });
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+    return { status: task!.status, refusal: JSON.stringify(decision!.decisionJson).includes("no accessible delivery evidence") };
+  }
+
+  it.each([
+    "Checked on the exact head: the write cap and primary agent files 20 of 20.",
+    "A save already uploading when the check is switched off can still skip the download.",
+    "Cut 4: the build commit is not compiled into the hashed files.",
+    "Every controller can read a whole save whose ordinary files are compressed one by one.",
+    "A later build stage can replace that file.",
+  ])("closes a task that asks for none: %s", async description => {
+    expect(await finish(description)).toEqual({ status: "done", refusal: false });
+  });
+
+  it.each([
+    "Write the results to files.",
+    "The write cap is fine; attach the log file.",
+    "Send me the build files.",
+    "Save the export file.",
+    "I need an export of the ledger as CSV.",
+    "Share the export file with me.",
+    "Create-or-update report.pdf.",
+    "In the workspace create report.pdf.",
+    "Have the agent write files with the results.",
+    "The report you create must be a PDF file.",
+    // The verb is part of a noun here too, and the noun or another word asks for the file.
+    "I need a write-up as a PDF.",
+    "The export must be a CSV.",
+    "The export should be a CSV file.",
+    "Get me the export CSV.",
+    "Put the export file in the task.",
+    "Add the export file to this task.",
+    "I expect the export file here.",
+    "I need a build-report.pdf.",
+    "Give me a build-report.pdf.",
+    "Run the export and leave the CSV on the task.",
+    "Check that the build report PDF is attached.",
+    "Read the build log and answer in notes.md.",
+    "Review the return and correct the PDF.",
+    "The build is only done when the log file is on the task.",
+    "The build is in the usual files. Upload them.",
+  ])("keeps a task that asks for one open: %s", async description => {
+    expect(await finish(description)).toEqual({ status: "in_progress", refusal: true });
+  });
+});
