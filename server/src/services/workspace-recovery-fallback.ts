@@ -24,6 +24,7 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
+import { SAVED_COPY_UNAVAILABLE, savedCopyTransaction, savedWorkspaceCopy } from "./remote-workspace-saved-copy.js";
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
@@ -54,7 +55,7 @@ const terminal = ["failed", "interrupted", "timed_out", "cancelled", "succeeded"
 const FALLBACK_RECHECK_MS = 5 * 60_000;
 const FALLBACK_MAX_CHECKS = 12;
 const outOfScopeReasons = ["not_unverifiable_source_hold", "not_remote_workspace_source"];
-const transientReasons = ["writer_active", "workspace_operation_running", "execution_not_stopped", "side_effect_pending",
+const transientReasons = ["last_save_unverified", "writer_active", "workspace_operation_running", "execution_not_stopped", "side_effect_pending",
   "allocation_in_use", "ownership_busy", "fallback_failed", "source_changed"];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
@@ -323,6 +324,10 @@ export async function continueFromLastSavedWorkspace(input: Source & {
   const { db } = input;
   const initial = await inspectFallback(db, input, false);
   if (initial.kind !== "eligible") return initial;
+  // Before the source is read or stopped: there is nothing to continue from while the last save can't be read back.
+  const { snapshotId, workspaceId } = initial.reference;
+  const savedCopy = snapshotId ? await savedWorkspaceCopy(db, { companyId: input.companyId, workspaceId, snapshotId }) : "there";
+  if (savedCopy !== "there") return { kind: "ineligible", reason: savedCopy === "gone" ? "last_save_missing" : "last_save_unverified" };
   // An unstopped source in a sandbox another lease holds waits; nothing is read or stopped.
   const [sourceLease] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
     eq(environmentLeases.id, initial.reference.leaseId), eq(environmentLeases.heartbeatRunId, input.runId)));
@@ -333,14 +338,14 @@ export async function continueFromLastSavedWorkspace(input: Source & {
   const stop = await confirmSourceAllocationStopped(db, input, initial.reference.leaseId);
   if (stop !== "stopped") return { kind: "ineligible", reason: stop === "in_use" ? "allocation_in_use" : "execution_not_stopped" };
   await input.ownership.assertHeld();
-  const outcome = await db.transaction(async tx => {
+  const outcome = await savedCopyTransaction(db, async (tx, savedCopies) => {
     const current = await inspectFallback(tx as unknown as Db, input, true);
     if (current.kind !== "eligible") return { result: current, publication: null };
     if (current.system.generationId !== initial.system.generationId || current.system.revision !== initial.system.revision)
       return { result: { kind: "ineligible" as const, reason: "source_changed" }, publication: null };
     const { issue, run, action, reference } = current;
     const abandoned = await abandonUnverifiedRemoteWorkspaceEpoch(tx, { companyId: input.companyId, workspaceId: reference.workspaceId,
-      runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location! });
+      runId: run.id, epoch: reference.epoch, snapshotId: reference.snapshotId, location: current.authority.location!, savedCopies });
     const [waitingInput] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
       eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`)).limit(1);
@@ -423,6 +428,9 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       entityId: issue.id, runId: run.id, details: { recoveryActionId: action.id, failureCode: current.system.failure?.code ?? null,
         ...fallback } });
     return { result: { kind: "continued" as const }, publication };
+  }).catch((error: unknown) => {
+    if (!(error instanceof Error && error.message === SAVED_COPY_UNAVAILABLE)) throw error;
+    return { result: { kind: "ineligible" as const, reason: "last_save_unverified" }, publication: null };
   });
   if (outcome.publication) {
     try { publishActivity(outcome.publication.publication); } catch { logger.warn({ runId: input.runId }, "Recovery activity delivery deferred"); }

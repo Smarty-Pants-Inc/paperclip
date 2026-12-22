@@ -5,7 +5,7 @@ import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipa
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import type { RemoteWorkspaceSnapshotRetentionConfig } from "../storage/config.js";
 import type { StorageService } from "../storage/types.js";
-import { storageFailureDiagnosticsFor } from "../storage/failure-diagnostics.js";
+import { storageErrorCode } from "../storage/failure-diagnostics.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { STORAGE_FAILURE_CLEANUP_MS } from "../storage/failure-cleanup.js";
@@ -194,15 +194,6 @@ function withoutPin(metadata: Snapshot["metadata"]) {
   return { metadata: rest };
 }
 
-function cleanupErrorCode(error: unknown) {
-  const storage = storageFailureDiagnosticsFor(error);
-  if (storage) return storage.errorCode;
-  const code = error instanceof Error
-    ? Object.getOwnPropertyDescriptor(error, "code")?.value ?? Object.getOwnPropertyDescriptor(error, "name")?.value
-    : undefined;
-  return typeof code === "string" && /^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(code) ? code : "unknown";
-}
-
 // A delete claim is a fence, not proof of origin. Old workers used the same
 // status for published archives and abandoned attempts. Treat ambiguity as
 // published; only carry forward positive evidence of an unpublished capture.
@@ -256,7 +247,7 @@ async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, signal
       return true;
     } catch (error) {
       signal?.throwIfAborted();
-      logger.warn({ snapshotId: save.id, role, errorCode: cleanupErrorCode(error) }, "workspace save verification failed");
+      logger.warn({ snapshotId: save.id, role, errorCode: storageErrorCode(error) }, "workspace save verification failed");
       return false;
     }
   }
@@ -457,7 +448,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       } catch (error) {
         if (signal?.aborted) throw error;
         result.failed++;
-        const errorCode = cleanupErrorCode(error);
+        const errorCode = storageErrorCode(error);
         failures.set(errorCode, (failures.get(errorCode) ?? 0) + 1);
         if (!dryRun) await db.update(executionWorkspaceSnapshots).set({ lastError: "snapshot_cleanup_failed",
           deleteAfter: new Date(at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS) }).where(scope);

@@ -47,6 +47,7 @@ import {
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
 import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
+import { SAVED_COPY_UNAVAILABLE, savedCopyTransaction, savedWorkspaceCopy } from "./remote-workspace-saved-copy.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
 import { restoreRemoteWorkspaceArchive, readRemoteWorkspaceArchiveDirectories } from "./remote-workspace-snapshot-archive.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
@@ -269,7 +270,7 @@ export async function reserveRemoteWorkspace(input: {
   // Provisioning rows proven settled commit even when a later reservation
   // check (such as a live writer hold) rejects this attempt.
   const provenProvisions: string[] = [];
-  return input.db.transaction(async tx => {
+  return savedCopyTransaction(input.db, async (tx, savedCopies) => {
     await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, input.companyId)).for("key share");
     const [issue] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).for("update");
@@ -352,8 +353,8 @@ export async function reserveRemoteWorkspace(input: {
       // finished successor is abandoned cleanly so the next run restores the
       // last committed snapshot into a new root.
       if (authority.dirty && authority.writerRunId && authority.writerRunId !== input.runId) {
-        const released = await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace: existing, authority, wakeWaiters: false })
-          ?? await releaseSupersededRemoteWorkspaceWriter(tx, { workspace: existing, authority, callerRunId: input.runId, wakeWaiters: false });
+        const released = await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace: existing, authority, wakeWaiters: false, savedCopies })
+          ?? await releaseSupersededRemoteWorkspaceWriter(tx, { workspace: existing, authority, callerRunId: input.runId, wakeWaiters: false, savedCopies });
         if (released) ({ workspace: existing, authority } = released);
       }
       const hold = await readRemoteWorkspaceWriterHold(tx as unknown as Db, { companyId: input.companyId, authority, runId: input.runId });
@@ -395,7 +396,7 @@ export async function reserveRemoteWorkspace(input: {
       action: "workspace.remote_created", entityType: "execution_workspace", entityId: id, runId: input.runId,
       issueId: input.issueId, details: { authority: "sandbox", epoch: initial.epoch } });
     return workspace!;
-  }).catch(async (error: unknown) => {
+  }, { storage: input.storage, atStart: true }).catch(async (error: unknown) => {
     if (provenProvisions.length > 0) await settleProvenProvisions(input.db, input.companyId, provenProvisions, input.runId);
     throw error;
   });
@@ -1144,7 +1145,7 @@ export async function saveRemoteWorkspace(input: {
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };
   liveSaveInvocationIds.add(invocationId);
-  const reserved = await input.db.transaction(async tx => {
+  const reserved = await savedCopyTransaction(input.db, async (tx, savedCopies) => {
     const issueId = await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId);
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
@@ -1157,12 +1158,16 @@ export async function saveRemoteWorkspace(input: {
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
       const released = replayed ? { authority: current } : current.writerRunId === input.runId
-        ? await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority: current, callerOwnsWriter: true, allowWithRequiredWorkspaceRecovery: true }) : null;
+        ? await releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority: current, callerOwnsWriter: true, allowWithRequiredWorkspaceRecovery: true,
+          savedCopies }) : null;
       if (released?.authority.snapshotId) {
         const [snapshot] = await tx.select().from(executionWorkspaceSnapshots).where(and(
           eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
           eq(executionWorkspaceSnapshots.id, released.authority.snapshotId)));
         if (!snapshot?.sha256) throw new Error("remote_workspace_snapshot_missing");
+        // A replay has no writer left to save again, so it never confirms a save that can't be read back.
+        if (replayed && await savedCopies?.state(tx, { companyId: workspace.companyId, workspaceId: workspace.id,
+          snapshotId: snapshot.id }) !== "there") throw new Error(SAVED_COPY_UNAVAILABLE);
         return { kind: "unchanged" as const, saved: { snapshotId: snapshot.id, generation: snapshot.generation, sha256: snapshot.sha256,
           savedAt: snapshot.updatedAt.toISOString(), unchanged: true as const } };
       }
@@ -1244,7 +1249,7 @@ export async function saveRemoteWorkspace(input: {
         ...(elect ? { initialSeed: input.initialSeed } : {}) },
     }).returning();
     return { kind: "registered" as const, operation: created! };
-  }).catch(error => { liveSaveInvocationIds.delete(invocationId); throw error; });
+  }, { storage: input.storage }).catch(error => { liveSaveInvocationIds.delete(invocationId); throw error; });
   if (reserved.kind === "unchanged") { liveSaveInvocationIds.delete(invocationId); return reserved.saved; }
   const { operation } = reserved;
   let captured: Awaited<ReturnType<typeof captureRemoteWorkspaceArchive>> | null = null;
@@ -1276,6 +1281,14 @@ export async function saveRemoteWorkspace(input: {
           workspaceId: snapshot.executionWorkspaceId, snapshotId: snapshot.parentSnapshotId });
         if (!saved || completed.metadata?.snapshotId !== saved.id || completed.metadata?.sha256 !== saved.sha256)
           throw new Error("remote_workspace_snapshot_missing");
+        // A later save may have replaced the reused one since. Only the one that is still current must be there.
+        const [reused] = await input.db.select({ status: executionWorkspaceSnapshots.status }).from(executionWorkspaceSnapshots)
+          .where(and(eq(executionWorkspaceSnapshots.id, saved.id), eq(executionWorkspaceSnapshots.companyId, snapshot.companyId),
+            eq(executionWorkspaceSnapshots.executionWorkspaceId, snapshot.executionWorkspaceId)));
+        if (reused?.status === "committed" && await savedWorkspaceCopy(input.db, { companyId: snapshot.companyId,
+          workspaceId: snapshot.executionWorkspaceId, snapshotId: saved.id }, { storage: input.storage }) !== "there") {
+          throw new Error(SAVED_COPY_UNAVAILABLE);
+        }
         replayedCommittedSave = true;
         return { snapshotId: saved.id, generation: saved.generation, sha256: saved.sha256,
           savedAt: completed.finishedAt.toISOString(), unchanged: true as const };
