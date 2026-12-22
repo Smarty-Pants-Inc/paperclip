@@ -688,8 +688,27 @@ type NativeSessionStartup = {
   executionContext?: NativeExecutionContext;
   settled: Promise<void>;
   settle: () => void;
+  /** Fork: the GitHub bridge this run uses now, and how the run ended for good, whatever its execution still waits for. */
+  githubAccess?: NativeGitHubAccess;
+  githubEnded?: "stopped" | "lost";
 };
 const nativeSessionStartups = new Map<string, NativeSessionStartup>();
+
+/**
+ * Fork: a run that ends takes its GitHub bridge's asking with it, at once: each call wakes the sandbox and undoes its
+ * stop. The execution can wait for a silent Runner or a save for many minutes more, so this never waits for either.
+ * It only pauses: a session kept warm gets the same bridge back with its next run (`activate`). A run lost to another
+ * controller is the exception: that one has the sandbox now, and this side sends it no last command either.
+ */
+function quietRunGitHub(startup: NativeSessionStartup | undefined, ended?: NativeSessionStartup["githubEnded"]): void {
+  if (!startup) return;
+  if (ended && startup.githubEnded !== "lost") startup.githubEnded = ended;
+  if (startup.githubEnded === "lost") void startup.githubAccess?.abandon?.();
+  else startup.githubAccess?.pause?.();
+}
+function wakeRunGitHub(startup: NativeSessionStartup | undefined): void {
+  if (startup && !startup.githubEnded) void startup.githubAccess?.resume?.();
+}
 
 function detachActiveNativeSessionForRestart(active: ActiveNativeSession) {
   active.restartDetach ??= active.session.detachControllerForRestart!();
@@ -757,6 +776,7 @@ export async function detachNativeSessionsForRestart(
       inactiveRunIds.push(runId);
       continue;
     }
+    if (options.ownerLost) quietRunGitHub(nativeSessionStartups.get(runId), "lost");
     nativeRunsDetachingForRestart.set(runId, Symbol("native controller detach"));
     try { nativeRunRecoveryFlushers.get(runId)?.(); } catch { /* Diagnostics cannot change detach. */ }
     let active = activeNativeSessions.get(runId);
@@ -2666,11 +2686,14 @@ async function stopRetainedRunnerOfFinishedOwner(entry: WarmNativeSession, error
   return true;
 }
 
-function armWarmIdleCloseRetry(sessionId: string, entry: WarmNativeSession): void {
+function armWarmIdleCloseRetry(sessionId: string, entry: WarmNativeSession, delayMs?: number): void {
   if (warmNativeSessions.get(sessionId) !== entry || entry.released) return;
   const retry = entry.idleCloseRetries ?? 0;
   entry.idleCloseRetries = retry + 1;
-  armWarmNativeSessionIdleTimer(sessionId, entry, warmIdleCloseRetryDelayMs(retry), "close_retry");
+  const nextTryMs = delayMs ?? warmIdleCloseRetryDelayMs(retry);
+  if (retry >= WARM_IDLE_CLOSE_MAX_RETRIES) logger.warn({ runId: entry.runId, issueId: entry.issueId, environmentId: entry.environmentId,
+    providerLeaseId: entry.providerLeaseId ?? null, failedCloses: retry + 1, nextTryMs }, "idle warm native session is still not closed; trying again");
+  armWarmNativeSessionIdleTimer(sessionId, entry, nextTryMs, "close_retry");
 }
 
 /** Detach released owners and checkpoint unreleased owners before a controller
@@ -12476,6 +12499,11 @@ function armWarmNativeSessionIdleTimer(
 ): void {
   entry.idleTimer = setTimeout(() => {
     const current = warmNativeSessions.get(sessionId);
+    if (current === entry && current.busy && armOrigin === "close_retry") {
+      // Fork: a start holds the owner. If it fails to put the owner away, nobody else would try again.
+      armWarmNativeSessionIdleTimer(sessionId, current, idleTimeoutMs, armOrigin);
+      return;
+    }
     if (current !== entry || current.busy) return;
     if (current.preparingRunId || executingRunnerdSessionScopes.has(sessionId)) {
       // A continuation has reserved this scope and is still preparing. It
@@ -12492,6 +12520,7 @@ function armWarmNativeSessionIdleTimer(
     }
     if (!released) current.closeOnReleaseReason = "warm native session idle timeout";
     let retry: "agent_directory_busy" | "close_retry" | undefined;
+    let repeatedLate = false;
     const closing = (released ? detachReleasedWarmNativeSession(current) : closeWarmNativeSession(current, current.closeOnReleaseReason!, "idle_timer"))
       .then(async () => {
         forgetWarmNativeSession(sessionId, current);
@@ -12525,12 +12554,14 @@ function armWarmNativeSessionIdleTimer(
             return;
           }
           if (repeated && (current.idleCloseRetries ?? 0) >= WARM_IDLE_CLOSE_MAX_RETRIES) {
-            // The close cannot be attempted again, so the backoff could do nothing more. Base's bounded retries (and the
-            // check above, which can still prove the owner gone) are spent: keep the owner, as base does.
+            // The transport keeps its first failure, so another close alone does nothing more. The check above can still
+            // prove the owner gone, which frees its sandbox: go on asking, at the longest interval. From here on it only
+            // asks: it stops no Runner that still holds an unsaved turn.
+            current.forbidUnsettledStop = true;
             logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
               providerLeaseId: current.providerLeaseId ?? null, closeAttempt: (current.idleCloseRetries ?? 0) + 1 },
-            "idle warm native session close returned its earlier failure; stopped retrying it");
-            return;
+            "idle warm native session close returned its earlier failure; checking its owner again later");
+            repeatedLate = true;
           }
           retry = "close_retry";
         });
@@ -12546,7 +12577,7 @@ function armWarmNativeSessionIdleTimer(
         if (closingWarmNativeSessions.get(sessionId) === closing) closingWarmNativeSessions.delete(sessionId);
         releaseIdleSessionToolAuthority(sessionId);
         // A timer that fires while cleanup still holds busy would drop the retry.
-        if (retry === "close_retry") armWarmIdleCloseRetry(sessionId, current);
+        if (retry === "close_retry") armWarmIdleCloseRetry(sessionId, current, repeatedLate ? warmIdleCloseRetryTiming.backoffMaxMs : undefined);
         else if (retry === "agent_directory_busy" && warmNativeSessions.get(sessionId) === current) {
           armWarmNativeSessionIdleTimer(sessionId, current, agentDirectoryBusyRetryDelayMs(), retry);
         }
@@ -14339,6 +14370,8 @@ async function performNativeCancellation(
     startup.executionContext?.abort(new Error("native_session_cancelled"));
     startup.cancellationSettled = new Promise<void>(resolve => { settleStartupCancellation = resolve; });
   }
+  const execution = retiredRunnerExit ? undefined : nativeSessionStartups.get(runId);
+  quietRunGitHub(execution, "stopped");
   try {
     const active = activeNativeSessions.get(runId) ??
       (startup ? await waitForNativeSessionStartup(runId, () => new NativeCancellationPendingRecoveryError()) : null);
@@ -14380,6 +14413,9 @@ async function performNativeCancellation(
             await active.session.interrupt({ reason });
         } catch (error) {
           active.cancelRequested = false;
+          // Fork: the Stop was not delivered, so the run goes on, and with it its bridge.
+          if (execution?.githubEnded === "stopped") execution.githubEnded = undefined;
+          wakeRunGitHub(execution);
           throw error;
         }
       }
@@ -17413,6 +17449,9 @@ async function executePaperclipNativeSessionAttempt(
         }));
         executionContext?.assertOpen();
         releaseGitHubRun = githubAccess.activate(input.execution.binding);
+        if (startupForAdmission) startupForAdmission.githubAccess = githubAccess;
+        if (startupForAdmission?.githubEnded) quietRunGitHub(startupForAdmission);
+        await githubAccess.queueCleared;
         input = { ...input, runnerEnvironment: { ...input.runnerEnvironment, ...githubAccess.env } };
       }
       return input.runnerEnvironment;
@@ -18620,6 +18659,9 @@ async function executePaperclipNativeSessionAttempt(
             },
             onSession: async (session) => {
               if (session && requireSameSession) crashResumeOpened = true;
+              // Fork: no session is told before its close, and so before its save. No turn follows, unless this run opens
+              // another session.
+              if (session) wakeRunGitHub(startupForAdmission); else quietRunGitHub(startupForAdmission);
               // Publication proves that the successor Runner started successfully.
               // Persist before a held run can survive another server restart. A new
               // provider generation differs from this exact key and remains a loss.
@@ -19042,6 +19084,8 @@ async function executePaperclipNativeSessionAttempt(
     // A failed turn releases its warm session here, before the finally below:
     // mark the scope settling first so a follow-up waits for that release too.
     settlingNativeSessionScopes.set(nativeSessionScopeKey(input.execution), input.execution.binding.runId);
+    // Fork: before the cleanup below, and whether or not it closes the session. A hand-over to the next server keeps its bridge.
+    if (remoteRunLoss || !nativeRunsDetachingForRestart.has(input.execution.binding.runId)) quietRunGitHub(startupForAdmission);
     executionContext?.abort(error instanceof Error ? error : new Error("native_execution_startup_failed"));
     const startupUnsettled = executionContext ? !(await executionContext.drain()) : false;
     if (startupUnsettled) throw new NativeStartupCleanupPendingError(executionContext!.id, executionContext!.deadlineAtMs,
