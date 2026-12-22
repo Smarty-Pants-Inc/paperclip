@@ -37,6 +37,7 @@ import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import type { RunnerIngressSignInProgress } from "../../realtime/runner-prp-outbound.js";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { budgetService } from "../budgets.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
 import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
@@ -108,7 +109,7 @@ import {
   type WorkspaceStorageRetryCode,
 } from "../workspace-provider-failure.js";
 import { assertAttachedPortableTask, readyPortableTaskSource, unlaunchedPortableTaskLease } from "../plugin-task-ownership.js";
-import { environmentTaskOperationSchema, environmentTaskResultSchema, readEnvironmentSyncErrorDiagnostic } from "@paperclipai/plugin-sdk";
+import { environmentTaskOperationSchema, environmentTaskResultSchema, readAskedWaitMs } from "@paperclipai/plugin-sdk";
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import {
   createPluginRunnerTaskOwner,
@@ -1921,25 +1922,49 @@ function currentHandoverCapture(scope: string) {
   return capture;
 }
 
-/** Fork: how long a failed idle save waits until it is tried again, while the same idle Runner keeps its sandbox. */
-export const WARM_CHECKPOINT_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000, 300_000];
+/** Fork: how long a refused idle save waits until it is tried again, while the same idle Runner keeps its sandbox: 30, 120
+ * and 300 seconds. PAPERCLIP_WARM_CHECKPOINT_RETRY_DELAYS_MS, three lengths in milliseconds with commas, replaces them. */
+const IDLE_SAVE_RETRY_DELAYS_MS: readonly number[] = [30_000, 120_000, 300_000];
+function idleSaveRetryDelaysMs(): readonly number[] {
+  const set = (process.env.PAPERCLIP_WARM_CHECKPOINT_RETRY_DELAYS_MS ?? "").split(",").map(Number);
+  return set.length === 3 && set.every(ms => Number.isInteger(ms) && ms > 0 && ms < 2 ** 31) ? set : IDLE_SAVE_RETRY_DELAYS_MS;
+}
 
-/** Fork: the wait a refused save asks for (`retryAfterMs`), 0 without one: on the failure itself, on what caused it, or in the
- * diagnostic of a sandbox plug-in's transfer error. */
+/** Fork: the longest wait that a refused save asks for, 0 without one: in the fields of the failure, of every failure behind
+ * it, and of what a sandbox plug-in (`data`) or the server (`details`) attached to one. An error's text is never read. */
 function refusedSaveAsksForMs(refusal: unknown): number {
   let askedMs = 0;
   const pending = [refusal], seen = new Set<unknown>();
   while (pending.length > 0 && seen.size < 16) {
-    const error = pending.shift();
-    if (!(error instanceof Error) || seen.has(error)) continue;
-    seen.add(error);
-    const diagnostic = readEnvironmentSyncErrorDiagnostic(error) ? record(record((error as { data?: unknown }).data).diagnostic) : {};
-    for (const asked of [(error as { retryAfterMs?: unknown }).retryAfterMs, diagnostic.retryAfterMs]) {
-      if (typeof asked === "number" && Number.isFinite(asked)) askedMs = Math.max(askedMs, asked);
-    }
-    pending.push(error.cause);
+    const failure = pending.shift();
+    if (!failure || typeof failure !== "object" || seen.has(failure)) continue;
+    seen.add(failure);
+    askedMs = Math.max(askedMs, readAskedWaitMs(failure) ?? 0);
+    const { cause, data, diagnostic, providerDiagnostic, details, errors } = failure as Record<string, unknown>;
+    pending.push(cause, data, diagnostic, providerDiagnostic, details, ...(Array.isArray(errors) ? errors : []));
   }
   return askedMs;
+}
+
+/** Fork: why a further try of a refused idle save must not start; null when it may. Asked before the try reads the sandbox or
+ * writes to the store: both are paid. The budget question is the one that a run's start asks. */
+async function idleSaveRetryRefusal(entry: WarmNativeSession): Promise<{ reason: string; cause?: string } | null> {
+  const db = entry.sandboxLeaseDb;
+  if (!db) return { reason: "no database to ask" };
+  const [[elsewhere], [task]] = await Promise.all([
+    // This run, or a later one of the same conversation, belongs to another controller. This process cannot see that by itself.
+    db.select({ runId: heartbeatRuns.id }).from(nativeRunFinalizations)
+      .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeRunFinalizations.runId))
+      .where(and(eq(nativeRunFinalizations.companyId, entry.companyId), eq(nativeRunFinalizations.issueId, entry.issueId),
+        eq(heartbeatRuns.nativeSessionId, entry.normalizedSessionId), ne(nativeRunFinalizations.controllerBootId, currentControllerBootId()),
+        sql`${heartbeatRuns.createdAt} >= (select created_at from heartbeat_runs where id = ${entry.runId}::uuid)`)).limit(1),
+    db.select({ projectId: issues.projectId }).from(issues)
+      .where(and(eq(issues.companyId, entry.companyId), eq(issues.id, entry.issueId))),
+  ]);
+  if (elsewhere) return { reason: "another server has the session" };
+  const block = await budgetService(db).getInvocationBlock(entry.companyId, entry.agentId,
+    { issueId: entry.issueId, projectId: task?.projectId ?? null, runId: entry.runId });
+  return block ? { reason: "the budget allows no new work", cause: block.cause } : null;
 }
 
 function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession, retries = 0): void {
@@ -1952,8 +1977,14 @@ function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession, retr
     && !entry.released && !executingRunnerdSessionScopes.has(scope);
   // Release runs inside execution; its existing settlement event marks the
   // first safe capture opportunity, without a poll or an admission wait.
-  let saved = false, refusal: unknown;
+  let saved = false, ended = false, refusal: unknown;
+  const notAgain = (attempt: number, { reason, ...why }: { reason: string; cause?: string; delayMs?: number; askedMs?: number }) => {
+    ended = true;
+    logger.info({ runId, attempt, ...why }, `warm runner checkpoint is not tried again: ${reason}`);
+  };
   const saving = Promise.resolve(warmNativeCheckpoints.get(scope)).then(() => settled).then(async () => {
+    const against = retries > 0 && isIdle() ? await idleSaveRetryRefusal(entry) : null;
+    if (against) return notAgain(retries, against);
     if (isIdle()) saved = await checkpoint(runId, isIdle, error => { refusal = error; });
   }).catch(error => {
     refusal = error;
@@ -1963,16 +1994,16 @@ function startWarmNativeCheckpoint(scope: string, entry: WarmNativeSession, retr
     if (entry.checkpointInFlight === saving) delete entry.checkpointInFlight;
     // Fork: until this save succeeds the finished turn exists in the sandbox alone, for as long as the Runner stays idle.
     // One refused download must not leave it so. A new turn, a close or a hand-over ends the row: it saves by itself.
-    const delay = WARM_CHECKPOINT_RETRY_DELAYS_MS[retries];
-    if (saved || delay === undefined || !isIdle()) return;
+    const delay = idleSaveRetryDelaysMs()[retries], attempt = retries + 1;
+    if (saved || ended || delay === undefined || !isIdle()) return;
     // A refusal that asks for more time than that is obeyed: the idle close or the next message saves later.
     const askedMs = refusedSaveAsksForMs(refusal);
-    if (askedMs > delay) {
-      logger.info({ runId, attempt: retries + 1, delayMs: delay, askedMs }, "warm runner checkpoint is not tried again: the refusal asks for a longer wait");
-      return;
-    }
-    logger.info({ runId, attempt: retries + 1, delayMs: delay }, "warm runner checkpoint will be tried again");
-    setTimeout(() => { if (isIdle()) startWarmNativeCheckpoint(scope, entry, retries + 1); }, delay).unref();
+    if (askedMs > delay) return notAgain(attempt, { reason: "the refusal asks for a longer wait", delayMs: delay, askedMs });
+    logger.info({ runId, attempt, delayMs: delay }, "warm runner checkpoint will be tried again");
+    setTimeout(() => {
+      if (isIdle()) startWarmNativeCheckpoint(scope, entry, attempt);
+      else notAgain(attempt, { reason: "the session is no longer idle here" });
+    }, delay).unref();
   });
   warmNativeCheckpoints.set(scope, saving);
   entry.checkpointInFlight = saving;
