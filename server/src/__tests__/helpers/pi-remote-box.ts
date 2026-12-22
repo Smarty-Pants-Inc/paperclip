@@ -88,10 +88,13 @@ const log = entry => appendFileSync(workspace + "/driver.jsonl", JSON.stringify(
 log({ event: "start", command: process.argv[2] });
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", workspace + "/provider.json",
   "--terminal-result-file", workspace + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
+// The protocol peer calls its one thread codex-thread-1. Pi transcripts
+// use UUIDs; keep the mapping stable across both packs and controllers.
+const piThread = "20000000-0000-4000-8000-000000000001";
 const threads = new Map();
 let model = null, text = null;
 createInterface({ input: child.stdout }).on("line", line => {
-  const frame = JSON.parse(line);
+  const frame = JSON.parse(line.replaceAll("codex-thread-1", piThread));
   if (frame.result && threads.has(frame.id)) {
     const method = threads.get(frame.id);
     threads.delete(frame.id);
@@ -125,7 +128,7 @@ createInterface({ input: process.stdin }).on("line", line => {
     }
     threads.set(id, method);
   }
-  child.stdin.write(line + "\\n");
+  child.stdin.write(line.replaceAll(piThread, "codex-thread-1") + "\\n");
 });
 process.stdin.on("end", () => child.stdin.end());
 child.on("exit", code => process.exit(code ?? 0));
