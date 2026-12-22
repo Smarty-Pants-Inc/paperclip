@@ -12,6 +12,7 @@ import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { agentsApi } from "@/api/agents";
 import { useQueryView } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
+import { modelAnswer, useModelAnswers } from "@/lib/model-answers";
 import { isAiConnectionCompatibleForSelection } from "./model";
 
 export type ConnectionModelResolution =
@@ -146,6 +147,7 @@ export function useConnectionModelsState(
     staleTime: 60_000,
   });
   const catalogView = useQueryView(catalog);
+  const modelAnswers = useModelAnswers();
   const effectiveRouting: AiProviderRouting | undefined = routing ?? (openRouter
     ? { kind: "openrouter", protocol: "chat", auth: "bearer", models: [] }
     : undefined);
@@ -161,7 +163,8 @@ export function useConnectionModelsState(
     ? {
         models: modelOptions.map((m) => ({
           id: aiRoutingModel(effectiveRouting, harness, m.id),
-          label: m.label ?? m.id,
+          // Fork: name the model that answers, and the saved name beside it.
+          label: ((answer) => answer ? `${answer.shown} (saved name: ${answer.savedLabel})` : m.label ?? m.id)(modelAnswer(modelAnswers, m.id)),
         })),
         isLoading: discover && (catalog.isLoading || catalogView.kind === "reconnecting"),
         error: discover && catalogView.kind === "error" ? catalog.error : null,

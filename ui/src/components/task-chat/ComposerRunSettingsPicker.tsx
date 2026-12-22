@@ -10,6 +10,7 @@ import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
 import { queryKeys } from "@/lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
 import { cn } from "@/lib/utils";
+import { modelAnswer, useModelAnswers } from "@/lib/model-answers";
 import { useMobileEntityPickerViewportStyle } from "@/hooks/useMobileEntityPickerViewportStyle";
 import { confirmTaskEffortModel, getLastComposerEffort, readRecentTaskRunSettings, rememberComposerEffort, rememberTaskRunSettings } from "@/lib/recent-composer-effort";
 import { getCompanyRecentAssigneeSelectionIds, trackRecentAssigneeSelection } from "@/lib/recent-assignees";
@@ -216,7 +217,9 @@ export function ComposerRunSettingsPicker({
   const nextEffortLabel = unsupportedLabel ?? (nextEffort ? levelName(nextEffort) : "Default");
   // Catalog labels are preferred. Until discovery returns, omit provider prefixes
   // without guessing a friendlier name for a custom model ID.
-  const shortModelName = modelName && modelName !== model ? modelName : (modelName || "Default").split("/").pop() || "Default";
+  // Fork: the closed composer prints the model that answers; the picker names the saved one beside it.
+  const answer = modelAnswer(useModelAnswers(), model);
+  const shortModelName = answer?.shown ?? (modelName && modelName !== model ? modelName : (modelName || "Default").split("/").pop() || "Default");
   const stacked = triggerLayout === "stacked";
   const fastAvailable = composerFastAvailable(agent, model);
   const preferredEffort = hasTaskOverrides ? undefined : remembered ? remembered.effort : getLastComposerEffort(companyId);
@@ -381,7 +384,7 @@ export function ComposerRunSettingsPicker({
     {modelSupported ? <div className="mt-2">
       <button type="button" aria-label="Choose exact model" onClick={() => setView("models")} className={cn("composer-run-setting-row", rowFocus)}>
         <span className="shrink-0 text-muted-foreground">Model</span>
-        <span className="min-w-0 flex-1 truncate text-right font-medium">{modelName || "Default"}</span>
+        <span className="min-w-0 flex-1 truncate text-right font-medium">{answer ? `${answer.shown} (saved name: ${answer.savedLabel})` : modelName || "Default"}</span>
         <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
       </button>
       {choices.length ? <div className="px-2 pt-1">

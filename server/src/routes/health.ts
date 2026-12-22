@@ -24,6 +24,7 @@ import {
 } from "../services/cloud-instance.js";
 import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
+import { getModelAnswerNames } from "../services/model-answer-names.fork.js";
 import { getAvailableHarnesses } from "../services/harness-availability.js";
 import { getNativeConnectorYieldOverrides } from "../services/connection-native-yield.js";
 import {
@@ -311,6 +312,9 @@ export function healthRoutes(
       ? { userId: requestedHandoffUserId, email: requestedHandoffUserEmail }
       : null;
 
+    // Fork: signed-in pages print the model that answers. Absent while the operator names none.
+    const answers = exposeFullDetails ? getModelAnswerNames(runtimeEnv) : [];
+    const modelAnswers = answers.length ? { modelAnswers: answers } : {};
     const processIdentity = exposeFullDetails
       ? {
           processRole: resolveHealthProcessRole(runtimeEnv),
@@ -542,6 +546,7 @@ export function healthRoutes(
       ...(cloud ? { cloud } : {}),
       ...(hiddenSettings.length ? { hiddenSettings } : {}),
       ...processIdentity,
+      ...modelAnswers,
       ...operatorSignIn,
     });
   }));
