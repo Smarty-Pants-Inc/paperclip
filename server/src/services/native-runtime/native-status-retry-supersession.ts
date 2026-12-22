@@ -1,8 +1,8 @@
 import { agentWakeupRequests, heartbeatRuns, personStopReceipts, statusDecisionEffects, statusDecisions, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { notifyChatInboundWakeNotices } from "../chat-inbound-wake-notice-notifications.js";
-import { unansweredHandedInputs } from "../conversation-owed-input.js";
+import { runnableChatWake } from "../conversation-owed-input.js";
 import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE } from "./native-agent-blocker.js";
@@ -107,6 +107,23 @@ export async function personStoppedRun(db: Db, run: { companyId: string; id: str
   return Boolean(receipt);
 }
 
+/** Whether the end of a failed turn gave a message to a request that runs it. Read from the saved release: a release that
+ * failed, or that found only parked input, leaves the turn's automatic retry to run. */
+async function turnHandedBack(db: Db, companyId: string, runId: string) {
+  return (await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).innerJoin(heartbeatRuns, and(
+    eq(heartbeatRuns.companyId, agentWakeupRequests.companyId), eq(heartbeatRuns.id, runId),
+    sql`jsonb_path_exists(${heartbeatRuns.resultJson}, '$.steeredWakeReleases.* ? (@.wakeId == $id)', jsonb_build_object('id', ${agentWakeupRequests.id}::text))`))
+    .where(and(eq(agentWakeupRequests.companyId, companyId), runnableChatWake,
+      notInArray(agentWakeupRequests.status, ["cancelled", "skipped", "failed"]))).limit(1)).length > 0;
+}
+
+/** A queued run that is such a retry: admitted before its turn's end handed the messages back. */
+export async function retryOfHandedBackTurn(db: Db, run: { companyId: string; contextSnapshot: Record<string, unknown> | null }) {
+  const retry = run.contextSnapshot?.nativeStatusRetry as { cause?: unknown; sourceRunId?: unknown } | undefined;
+  return retry?.cause === NATIVE_RUN_FAILED_RETRY_CAUSE && typeof retry.sourceRunId === "string" && isUuidLike(retry.sourceRunId)
+    && turnHandedBack(db, run.companyId, retry.sourceRunId);
+}
+
 export async function nativeStatusRetryStopped(db: Db, input: {
   companyId: string; issueId: string; agentId: string; intentId: string; idempotencyKey: string | null; wakeId?: string;
 }) {
@@ -127,7 +144,8 @@ export async function nativeStatusRetryStopped(db: Db, input: {
       eq(statusDecisions.issueId, input.issueId), eq(statusDecisions.applicationState, "applied"),
       sql`${agentWakeupRequests.idempotencyKey} = 'native-status:' || ${statusDecisions.id}::text || ':retry'`,
       inputFreeRetry(input.issueId, excludedIds))).limit(1);
-  return source ? personStoppedRun(db, { companyId: input.companyId, id: source.runId }) : false;
+  // Also retired here, before it has a run: the retry of a turn whose messages were handed back.
+  return source ? await turnHandedBack(db, input.companyId, source.runId) || personStoppedRun(db, { companyId: input.companyId, id: source.runId }) : false;
 }
 
 export async function retireStoppedNativeStatusRetry(db: Db, wake: typeof agentWakeupRequests.$inferSelect) {
@@ -151,21 +169,7 @@ export async function retireStoppedNativeStatusRetry(db: Db, wake: typeof agentW
 const STOP_HELD_RETRY_CAUSES = [NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_ENVIRONMENT_BLOCKER_CODE,
   NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_TOOL_CALL_LIMIT_CODE];
 
-/** Whether this turn took a steered message and still owes it, or its opening. releaseUncoveredSteeredWakes gives those back on
- * one wake when the run ends, and that wake is the turn's one continuation. */
-async function owesSteeredTurnInput(db: Db, input: { companyId: string; runId: string }) {
-  const [run] = await db.select({ issueId: heartbeatRuns.nativeIssueId, opening: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
-    acks: sql<Record<string, unknown> | null>`${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'` })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
-  const steered = Object.keys(run?.acks ?? {});
-  return !!run?.issueId && steered.length > 0 && (await unansweredHandedInputs(db, input.companyId, run.issueId, run.opening ? [run.opening, ...steered] : steered)).length > 0;
-}
-
 export async function withoutStoppedRunRetry(db: Db, input: { companyId: string; runId: string; decision: NativeStatusDecision }) {
-  const failed = (effect: NativeStatusDecision["effects"][number]) => effect.kind === "schedule_retry" && effect.cause === NATIVE_RUN_FAILED_RETRY_CAUSE;
-  if (input.decision.effects.some(failed) && await owesSteeredTurnInput(db, input)) {
-    return { ...input.decision, effects: input.decision.effects.filter(effect => !failed(effect)) };
-  }
   const held = (effect: NativeStatusDecision["effects"][number]) => effect.kind === "schedule_retry" && STOP_HELD_RETRY_CAUSES.includes(effect.cause);
   if (!input.decision.effects.some(held) || !await personStoppedRun(db, { companyId: input.companyId, id: input.runId })) return input.decision;
   return { ...input.decision, effects: input.decision.effects.filter(effect => !held(effect)) };
