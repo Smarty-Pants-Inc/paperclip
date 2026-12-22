@@ -5092,6 +5092,11 @@ export class PaperclipRunnerToolAuthority {
             interactionKind: interaction.kind,
             interactionStatus: interaction.status,
             continuationPolicy: interaction.continuationPolicy,
+            requestedResolverPolicy: interaction.requestedResolverPolicy,
+            effectiveResolverPolicy: interaction.effectiveResolverPolicy,
+            resolverPolicyProvenance: interaction.resolverPolicyProvenance,
+            effectiveResolverPolicySource:
+              interaction.effectiveResolverPolicySource,
             source: "paperclip_runner_protocol",
           },
         });

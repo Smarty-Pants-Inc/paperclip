@@ -2,8 +2,10 @@ import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 
 /**
  * The outside ingest job writes one JSON object per company at a configured S3 URI:
- * `{ format: "trace-search-deny/v1", company_id, runs: { "<run uuid>": { conversation, reason, minute, pass } } }`.
- * A listed run's conversation later met client data, so none of its passages may be returned.
+ * `{ format: "trace-search-deny/v2", company_id, runs: { "<run uuid>": { conversation, reason, minute, pass } }, unknown: { "<run uuid>": minute } }`.
+ * The conversation of a run in `runs` met client data, so none of its passages may be returned. For a run in `unknown` the job
+ * cannot tell yet; it is withheld the same way until the job settles it. The older `trace-search-deny/v1` had no `unknown` map. It is
+ * refused: a job set back to it would leave those runs off the list, and they would be found again.
  *
  * The location is deployment configuration, not an agent argument:
  * PAPERCLIP_TRACE_SEARCH_DENY_URIS is a comma-separated list of "<company uuid>=s3://<bucket>/<key>" entries.
@@ -13,7 +15,7 @@ import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
  * storage provider (whose credentials must not reach this separate bucket) and never the host's own
  * default credentials: without a query role (PAPERCLIP_TRACE_SEARCH_QUERY_ROLE_ARN) search is refused.
  */
-export const TRACE_SEARCH_DENY_FORMAT = "trace-search-deny/v1";
+export const TRACE_SEARCH_DENY_FORMAT = "trace-search-deny/v2";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_DENY_LIST_BYTES = 4 * 1024 * 1024;
 /** The whole read: the role, the request and the body. The object is small and in the same region. */
@@ -73,13 +75,17 @@ export function parseTraceSearchDenyList(value: unknown, companyId: string): Set
   if (value.company_id.toLowerCase() !== companyId.trim().toLowerCase()) {
     throw new Error("trace_search_deny_list_company_mismatch");
   }
-  if (!isPlainRecord(value.runs)) throw new Error("trace_search_deny_list_invalid");
+  if (!isPlainRecord(value.runs) || !isPlainRecord(value.unknown)) throw new Error("trace_search_deny_list_invalid");
   const runs = new Set<string>();
   for (const [runId, entry] of Object.entries(value.runs)) {
     if (!UUID.test(runId) || !isPlainRecord(entry)) throw new Error("trace_search_deny_list_invalid");
     for (const field of ["conversation", "reason", "minute", "pass"]) {
       if (typeof entry[field] !== "string" || !(entry[field] as string).trim()) throw new Error("trace_search_deny_list_invalid");
     }
+    runs.add(runId.toLowerCase());
+  }
+  for (const [runId, minute] of Object.entries(value.unknown)) {
+    if (!UUID.test(runId) || typeof minute !== "string" || !minute.trim()) throw new Error("trace_search_deny_list_invalid");
     runs.add(runId.toLowerCase());
   }
   return runs;
