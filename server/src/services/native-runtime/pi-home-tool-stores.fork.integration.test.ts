@@ -8,14 +8,15 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { captureNativeHarnessArchive, MAX_NATIVE_HARNESS_ENTRIES } from "./native-harness-backup-archive.js";
-import { earlierPiPersistenceProfiles } from "./native-harness-filesystem-independence.js";
-import { remoteHarnessBackupExcludeEntries, resolveNativeHarnessPersistenceProfile, syncRemoteRunnerDirectoryOut } from "./native-session-executor.js";
+import { buildNativeHarnessBackupManifestStreamed, remoteHarnessBackupExcludeEntries, resolveNativeHarnessPersistenceProfile, retiredAttachDirectoryMatches,
+  syncRemoteRunnerDirectoryOut, verifyNativeHarnessBackupStreamed } from "./native-session-executor.js";
 
 const run = promisify(execFile), roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 
 const execution = { provider: { kind: "pi_rpc", model: "example/model" }, session: { driverKind: "pi_rpc", normalizedSessionId: "session",
   protocolVersion: 1, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 } } } as unknown as NativeExecutionInput;
+const saved = { ...execution, binding: { companyId: "company", agentId: "agent", issueId: "task", runId: "run" }, workspace: { cwd: "/workspace" } } as unknown as NativeExecutionInput;
 const session = `pi-sessions/${createHash("sha256").update("session").digest("hex")}`, home = `${session}/pi-home`;
 
 /** The sandbox: its commands run here. `plugin` moves files itself, as a sandbox plug-in with native sync does. */
@@ -75,15 +76,40 @@ describe("a Pi conversation whose home holds a tool's own store", () => {
     const kept = { ...conversation, ...Object.fromEntries(["go/src/main.go", "go/bin/tool", "scratch/go/pkg/notes.md", ".local/share/notes/a.md",
       ".local/share/pnpm/global/package.json", ".local/state/pnpm/pnpm-state.json", ".cache/other/index", ".bun/bin/bun", ".bun/install/global/package.json",
       ".config/tool.json", "config/go/env", "data/notes.md", ".npm/_logs/debug.log"].map(path => [`${home}/${path}`, path])) };
-    const root = await box({ ...kept, ...Object.fromEntries(["go/pkg/mod/a@v1/a.go", ".local/share/pnpm/store/v11/files/00/a", ".cache/node-gyp/24/node.h",
+    const root = await box({ ...kept, ...Object.fromEntries(["go/pkg/mod/a@1.0.0/a.go", ".local/share/pnpm/store/v11/files/00/a", ".cache/node-gyp/24/node.h",
       ".cache/pnpm/metadata/a.json", ".bun/install/cache/a.npm", ".npm/_cacache/index", "data/pnpm/store/a", "agent/models.json"].map(path => [`${home}/${path}`, path])) });
     expect(await save(root, plugin)).toEqual(Object.keys(kept).sort());
   }, 30_000);
 
-  it("knows the lists that earlier saves were written under", () => {
-    const profiles = resolveNativeHarnessPersistenceProfile(execution).directories;
-    const named = (names: string[]) => [{ name: "runner", location: "runner", excludeEntries: names.map(name => `${home}/${name}`) }];
-    const stores = ["data/pnpm", ".rustup", ".cargo", "cache", "node-compile-cache", ".npm/_cacache", "hindsight-pages"];
-    expect(earlierPiPersistenceProfiles(profiles, "pi_rpc")).toEqual([named([...stores, "agent/models.json"]), named(stores), named([])]);
+  // The server before this one saved the stores too. What it wrote is read by its own sums, which cover every file it holds.
+  it("goes on from a save that the server before this one wrote with those stores in it", async () => {
+    const stores = Object.fromEntries([".local/share/pnpm/store/v11/files/00/a", "go/pkg/mod/a@1.0.0/a.go"].map(path => [`${home}/${path}`, path]));
+    const root = await box({ ...conversation, ...stores }), runnerInstanceId = "runner-instance", current = join(root, "failover-backups/current");
+    await cp(join(root, "runner"), join(current, "runner"), { recursive: true });
+    const manifest = await buildNativeHarnessBackupManifestStreamed({ backupRoot: current, execution: saved, runnerInstanceId,
+      providerSessionIdentity: { providerSessionId: "provider-session" }, sourceProviderLeaseId: "box" });
+    await writeFile(join(current, "manifest.json"), JSON.stringify(manifest));
+    const read = () => verifyNativeHarnessBackupStreamed({ root, execution: saved, runnerInstanceId });
+    expect(await read()).toMatchObject({ root: current, manifest, bytes: Object.values({ ...conversation, ...stores }).join("").length });
+
+    // The box it came from is recognised too, also after that box has filled or emptied a store. A resumed box has its
+    // Runner's own state set aside already.
+    await rm(join(root, "runner/runner-state.json"));
+    const [directory] = resolveNativeHarnessPersistenceProfile(saved).directories, sum = (text: string) => createHash("sha256").update(text).digest("hex");
+    const sameAsBox = () => retiredAttachDirectoryMatches({ directory: directory!, backupRoot: current, remoteDirectory: join(root, "runner"), runner: sandbox(false),
+      cut: { providerFile: "codex-provider-state.json", provider: sum("{}"), sessionHash: session.split("/")[1]!, history: sum(conversation[`${session}/session.jsonl`]!) } });
+    expect(await sameAsBox()).toBe(true);
+    await rm(join(root, "runner", home, "go/pkg"), { recursive: true });
+    expect(await sameAsBox()).toBe(true);
+    await writeFile(join(root, "runner", home, "agent/settings.json"), "{\"changed\":true}");
+    expect(await sameAsBox()).toBe(false);
+
+    // One other byte, also in a store, or another sum: it proves nothing.
+    await writeFile(join(current, "runner", home, "go/pkg/mod/a@1.0.0/a.go"), "other");
+    expect(await read()).toBeNull();
+    await writeFile(join(current, "runner", home, "go/pkg/mod/a@1.0.0/a.go"), "go/pkg/mod/a@1.0.0/a.go");
+    expect(await read()).not.toBeNull();
+    await writeFile(join(current, "manifest.json"), JSON.stringify({ ...manifest, directories: manifest.directories.map(entry => ({ ...entry, sha256: sum("other") })) }));
+    expect(await read()).toBeNull();
   });
 });
