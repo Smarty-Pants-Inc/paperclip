@@ -528,29 +528,48 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     return { companyId, agentId, issueId, agent, native, environment, audits, backups, firstTurn, runs, events, disposition, comment, reset, ended };
   }
 
+  const refusal = "No previous session is available to this run. Continue from the task's current state.";
+  /** What a run gets of a conversation that it may not see: one sentence. No ID, time or text of it, no reader, no offer and no audit row. */
+  async function verifyRefused(c: Company, next: Run, earlier: Run[]) {
+    const { inputs, opens } = await records(next.id);
+    expect(inputs).toHaveLength(1);
+    expect(opens.map(open => open.method)).toEqual(["thread/start"]);
+    const input = inputs[0]!.raw!, found: string[] = [];
+    for (const run of earlier) {
+      const before = await records(run.id), finished = run.finishedAt!.toISOString();
+      const values = { run: run.id, nativeSession: run.nativeSessionId, session: run.sessionIdAfter, runner: run.runnerInstanceId,
+        thread: before.opens[0]?.threadId, started: run.startedAt?.toISOString(), first: before.markers?.first, second: before.markers?.second };
+      found.push(...Object.entries(values).filter(([, value]) => value && input.includes(value)).map(([name]) => name));
+      // The task's own summary, which each run gets, says when the task's last run ended. Nothing else does.
+      if (input.replaceAll(" at " + finished, "").includes(finished)) found.push("finished");
+    }
+    const observed = { found, reader: opens[0]!.tools!.includes(tool), instruction: input.includes(tool), offer: !!next.runnerProfileJson?.previousSessionRead,
+      explained: /Previous runs:|different person|does not have access|there is no|cannot be opened/.test(input.slice(0, input.indexOf("native-session-handoff.v1"))),
+      sentence: input.split(refusal).length - 1, audits: (await c.audits(next.id)).length };
+    console.info("may not see it", { earlier: earlier.map(run => run.id), next: next.id, ...observed });
+    expect(observed).toEqual({ found: [], reader: false, instruction: false, offer: false, explained: false, sentence: 1, audits: 0 });
+  }
   it.each(["pi_rpc", "legacy"] as const)("another person's first input after %s", async provider => {
     const c = await company(provider), first = await c.firstTurn();
     await c.comment("Check the second span.", secondUser);
-    const next = await c.ended(c.issueId, 2), before = await records(first.id), after = await records(next.id);
+    const next = await c.ended(c.issueId, 2);
     expect(next.responsibleUserId).toBe(secondUser.id);
-    expect(after.inputs).toHaveLength(1);
-    expect(after.opens.map(open => open.method)).toEqual(["thread/start"]);
-    const input = after.inputs[0]!.raw!;
-    const ids = [first.id, first.nativeSessionId, first.sessionIdAfter, first.runnerInstanceId, before.opens[0]?.threadId,
-      first.startedAt?.toISOString(), before.markers?.first, before.markers?.second];
-    // The existing task continuation summary dates the previous public status.
-    // It may occur both as a document and in the wake. No new timestamp in the pointer.
-    const finished = first.finishedAt!.toISOString();
-    const remaining = input.replaceAll(" at " + finished, "");
-    console.info("previous finish in task summary", { count: input.split(finished).length - 1, elsewhere: remaining.includes(finished) });
-    const observed = { previousRun: input.includes(first.id), otherValues: ids.slice(1).filter(v => v && input.includes(v)).length,
-      reader: after.opens[0]!.tools!.includes(tool), instruction: input.includes(tool), offer: !!next.runnerProfileJson?.previousSessionRead,
-      audits: (await c.audits(next.id)).length };
-    console.info("fresh input", { provider, first: first.id, next: next.id, ...observed });
-    expect(input.includes("No previous session is available to this run. Continue from the task's current state.")).toBe(true);
-    expect(remaining.includes(finished)).toBe(false);
-    expect(/Previous runs:|history belongs to a different person|there is no native session record/.test(input)).toBe(false);
-    expect(observed).toEqual({ previousRun: false, otherValues: 0, reader: false, instruction: false, offer: false, audits: 0 });
+    await verifyRefused(c, next, [first]);
+  }, CASE_MS);
+
+  it("an earlier run with low trust is not named to a run with standard trust", async () => {
+    const c = await company();
+    const trust = (trustPreset: string, trustBoundary = {}) => api("PATCH", "/agents/" + c.agentId + "/permissions", { canCreateAgents: false,
+      canAssignTasks: false, trustPreset, authorizationPolicy: { trustPreset, ...trustBoundary } });
+    await trust("low_trust_review", { trustBoundary: { mode: "low_trust_review", companyId: c.companyId, rootIssueId: c.issueId, issueIds: [c.issueId] } });
+    const first = await c.firstTurn();
+    await trust("standard");
+    await c.comment("Check the second span.");
+    const next = await c.ended(c.issueId, 2);
+    expect(next.responsibleUserId).toBe(first.responsibleUserId);
+    expect((first.contextSnapshot?.executionPolicy as { trustPreset?: string }).trustPreset).toBe("low_trust_review");
+    expect(next.contextSnapshot).not.toHaveProperty("executionPolicy");
+    await verifyRefused(c, next, [first]);
   }, CASE_MS);
 
   /** The tool results that the provider's saved conversation holds. */
@@ -609,6 +628,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
   }), STEP_MS);
 
   type Company = Awaited<ReturnType<typeof company>>;
+  type Run = Awaited<ReturnType<Company["ended"]>>;
   const owner = async (c: Company) => (await db.select().from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, c.companyId), eq(nativeRunFinalizations.issueId, c.issueId)))
     .orderBy(asc(nativeRunFinalizations.createdAt))).at(-1)!;
@@ -693,7 +713,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
         expect(await c.events(run.id, "native.interrupted_turn_outcome_unknown")).toHaveLength(0);
         return;
       }
-      expect(await c.events(run.id, "native.interrupted_turn_outcome_unknown")).toHaveLength(1);
+      expect((await c.events(run.id, "native.interrupted_turn_outcome_unknown")).map(event => event.payload?.replayed)).toEqual([false]);
       const retry = await c.ended(c.issueId, 3), follow = await records(retry.id);
       expect((await c.runs(c.issueId)).map(item => item.id)).toEqual([first.id, run.id, retry.id]);
       expect(retry.nativeSessionId).not.toBe(run.nativeSessionId);
@@ -763,11 +783,10 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     await gone([provider!.runner!, provider!.pid!]);
     await turn.remove();
     const retry = await c.ended(c.issueId, 3), follow = await records(retry.id);
-    const [, failed] = await c.runs(c.issueId), [unknown, ...others] = await c.events(lost.id, "native.interrupted_turn_outcome_unknown");
+    const [, failed] = await c.runs(c.issueId);
     expect((await c.runs(c.issueId)).map(run => run.id)).toEqual([first.id, lost.id, retry.id]);
     expect(failed).toMatchObject({ status: "failed", error: "runner_remote_process_identity_unavailable" });
-    expect(unknown!.payload).toMatchObject({ replayed: false });
-    expect(others).toHaveLength(0);
+    expect((await c.events(lost.id, "native.interrupted_turn_outcome_unknown")).map(event => event.payload?.replayed)).toEqual([false]);
     const input = follow.inputs[0]!.raw!;
     console.info("retry after a later turn", { lost: lost.id, retry: retry.id, reader: follow.opens[0]!.offered, namesFirst: input.includes(first.id),
       namesLost: input.includes(lost.id), results: follow.reads.map(row => row.result.nextOffset ?? row.result.code ?? "end"), audits: (await c.audits(retry.id)).length,
@@ -792,16 +811,9 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     expect(mixed.nativeSessionId).toBe(first.nativeSessionId);
     await c.reset();
     await c.comment("Look at the sheet.");
-    const current = await c.ended(c.issueId, 3), after = await records(current.id);
+    const current = await c.ended(c.issueId, 3);
     expect(current.responsibleUserId).toBe(firstUser.id);
-    expect(after.inputs).toHaveLength(1);
-    const raw = after.inputs[0]!.raw!;
-    console.info("mixed history", { run: current.id, oldId: raw.includes(mixed.id), reader: after.opens[0]!.offered });
-    expect(raw.includes(first.id) || raw.includes(mixed.id) || raw.includes(first.nativeSessionId!)).toBe(false);
-    expect(raw.includes("No previous session is available to this run. Continue from the task's current state.")).toBe(true);
-    expect(after.opens.map(entry => entry.offered)).toEqual([false]);
-    expect(current.runnerProfileJson).not.toHaveProperty("previousSessionRead");
-    expect(await c.audits(current.id)).toHaveLength(0);
+    await verifyRefused(c, current, [first, mixed]);
   }, CASE_MS);
 
   it("rechecks the person if a second person's comment joins before the first read", async () => {
@@ -818,8 +830,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     const finished = await c.ended(c.issueId, 2), after = await records(finished.id);
     expect(finished.id).toBe(live.id);
     expect(after.inputs[0]!.raw!.includes(first.id)).toBe(true);
-    expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "not_yours",
-      message: "No previous session is available to this run. Continue from the task's current state." }]);
+    expect(after.reads.map(row => row.result)).toEqual([{ outcome: "failed", code: "not_yours", message: refusal }]);
     expect(await c.audits(finished.id)).toHaveLength(0);
   }, CASE_MS);
 
@@ -857,7 +868,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     expect(seen.inputs).toHaveLength(1);
     expect(seen.opens.map(item => item.offered)).toEqual([false]);
     expect(seen.inputs[0]!.raw!.includes(first.id)).toBe(false);
-    expect(seen.inputs[0]!.raw!.includes(tool)).toBe(false);
+    expect(/previous session|read_previous_session/i.test(seen.inputs[0]!.raw!)).toBe(false);
     expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
     expect(await c.audits(next.id)).toHaveLength(0);
   }, CASE_MS);
@@ -932,7 +943,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     expect(after.inputs).toHaveLength(1);
     const input = after.inputs[0]!.raw!;
     expect(input.includes(stopped.id)).toBe(false);
-    expect(/previous session/i.test(input)).toBe(false);
+    expect(/previous session|read_previous_session/i.test(input)).toBe(false);
     expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
   }, CASE_MS);
 
