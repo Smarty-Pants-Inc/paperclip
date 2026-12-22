@@ -248,6 +248,7 @@ async function unknownOriginDenial(db: Executor, companyId: string, targetAgentI
     : await db.select({ permissions: agents.permissions }).from(agents)
         .where(and(eq(agents.id, targetAgentId), eq(agents.companyId, companyId)));
   const key = operation === "comment" ? "canReceiveCommentsFromAgents" : "canReceiveAssignmentsFromAgents";
+  // Fork: an unknown sender is on no list.
   return interactionPermissionRefuses(record(record(target?.permissions).interactions)[key], null)
     ? { code: "agent_interaction_provenance_unavailable", operation, targetAgentId, issueId } : null;
 }

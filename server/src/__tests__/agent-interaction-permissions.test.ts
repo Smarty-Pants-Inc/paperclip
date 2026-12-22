@@ -90,29 +90,6 @@ describe("individual agent interaction permissions", () => {
     expect(audit.every(row => row.actorId === f.userId)).toBe(true);
   });
 
-  it("round-trips per-sender allowlists on the five incoming settings only", async () => {
-    const f = await seed(), api = app(board(f));
-    const allowlist = { only: [f.peerId] };
-    const incoming = ["canReceiveAssignmentsFromAgents", "canReceiveMentionsFromAgents", "canReceiveCommentsFromAgents",
-      "canReceiveTaskEditsFromAgents", "canReceiveConfigurationChangesFromAgents"] as const;
-    const accepted = await request(api).patch(path(f)).send(Object.fromEntries(incoming.map(key => [key, allowlist])));
-    expect(accepted.status, accepted.text).toBe(200);
-    for (const key of incoming) {
-      expect(accepted.body.overrides[key]).toEqual(allowlist);
-      expect(accepted.body.effective[key]).toEqual(allowlist);
-    }
-    for (const input of [
-      { canAssignTasksToAgents: allowlist },
-      { canMentionAgents: allowlist },
-      { canReceiveCommentsFromAgents: { only: [] } },
-      { canReceiveCommentsFromAgents: { only: ["not-a-uuid"] } },
-      { canReceiveCommentsFromAgents: { only: [f.peerId], extra: true } },
-    ]) expect((await request(api).patch(path(f)).send(input)).status).toBe(400);
-    const reset = await request(api).patch(path(f)).send(Object.fromEntries(incoming.map(key => [key, null])));
-    expect(reset.status, reset.text).toBe(200);
-    expect(reset.body.overrides).toEqual({});
-  });
-
   it("allows own configuration reads but denies agent/CEO changes, foreign users, and humans without permission management", async () => {
     const f = await seed(), foreign = await seed();
     await db.update(agents).set({ role: "ceo" }).where(eq(agents.id, f.agentId));

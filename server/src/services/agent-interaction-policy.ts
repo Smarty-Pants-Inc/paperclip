@@ -99,6 +99,7 @@ export async function agentInteractionDenial(
     const interactions = permissions && typeof permissions === "object"
       ? (permissions as Record<string, unknown>).interactions : null;
     if (!interactions || typeof interactions !== "object") return null;
+    // Fork: an incoming setting can be a list of senders.
     const value = (interactions as Record<string, unknown>)[permission];
     const refused = INCOMING_PERMISSIONS.has(permission)
       ? interactionPermissionRefuses(value, actorAgentId)

@@ -14,6 +14,7 @@ export const AGENT_INTERACTION_PERMISSION_KEYS = [
   "canReceiveConfigurationChangesFromAgents",
 ] as const;
 
+// Fork: an incoming setting can name the agents it accepts from.
 export const AGENT_INTERACTION_INCOMING_PERMISSION_KEYS = [
   "canReceiveAssignmentsFromAgents",
   "canReceiveMentionsFromAgents",
@@ -94,6 +95,8 @@ export function resolveAgentInteractionPermissions(value: unknown): AgentInterac
   const record = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
   return Object.fromEntries(AGENT_INTERACTION_PERMISSION_KEYS.map(key => {
     const value = record[key], only = allowlistIds(value);
+    // An outgoing setting is a boolean: only false is off.
+    if (!incomingKeys.has(key)) return [key, value !== false];
     // As interactionPermissionRefuses: an unreadable restriction reads as off, never as on.
     return [key, only !== null && only.length > 0 ? { only } : value === undefined || value === null || value === true];
   })) as AgentInteractionEffectivePermissions;

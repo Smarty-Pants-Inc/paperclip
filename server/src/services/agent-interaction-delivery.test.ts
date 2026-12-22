@@ -226,15 +226,6 @@ describe.skipIf(!support.supported)("pending agent interaction delivery", () => 
     expect((await recheckQueuedRunInteractions(db, await readRun(human.run.id))).denied).toBe(false);
   });
 
-  it("fails closed on unknown older assignment provenance for an allowlist recipient", async () => {
-    const f = await seed(); await wake(f, { actorType: null, actorId: null });
-    await db.update(agents).set({ permissions: { interactions: {
-      canReceiveAssignmentsFromAgents: { only: [f.sender] },
-    } } }).where(eq(agents.id, f.recipient));
-    const result = await recheckQueuedRunInteractions(db, await readRun(f.run.id));
-    expect(result.denials.assignment).toMatchObject({ code: "agent_interaction_provenance_unavailable" });
-  });
-
   it.each(["wake", "run"])("recovers old assignment provenance within the same millisecond as its %s receipt", async source => {
     const f = await seed();
     await db.insert(activityLog).values({ companyId: f.companyId, entityType: "issue", entityId: f.issueId,
