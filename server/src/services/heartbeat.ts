@@ -616,6 +616,7 @@ import { isBorrowedReusableSandboxLease } from "./sandbox-creation-operations.js
 
 import {
   environmentRuntimeService,
+  replacedUnsavedWriter,
   type ProviderResourceDisposition,
 } from "./environment-runtime.js";
 import { prepareEnvironmentPluginWorker } from "./plugin-worker-sync.js";
@@ -3689,6 +3690,16 @@ export function heartbeatService(
         sourceWorkspaceConfig,
       } = workspaceSelection;
       let nativeChatExpectedCwd = selectedNativeChatExpectedCwd;
+      // Fork: re-prepare only after acquisition proved the bounded handoff.
+      // Never copy the old session into a replacement without its last turn.
+      if (context.preTurnRetrySession && !context.requireSameSession && !context.forceFreshSession && !run.nativeSessionId &&
+          preparedWorkspace.activeEnvironmentLease && await replacedUnsavedWriter(db, preparedWorkspace.activeEnvironmentLease.lease,
+            agent.id, parseObject(context.preTurnRetrySession))) {
+        delete context.preTurnRetrySession;
+        context.forceFreshSession = true;
+        context.unsavedOwnerHandoffRunId = run.id;
+        preparedSession = await prepareSession();
+      }
       const { sessionConfigMetadata, configuredModel, resetTaskSession, sessionResetReason, taskSessionForRun, getFreshSessionHandoff, previousSessionParams } = preparedSession;
       const {
         resolvedWorkspace,

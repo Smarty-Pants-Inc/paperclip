@@ -6,6 +6,9 @@ import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { readNativeHarnessBackupStamp } from "./native-runtime/native-harness-backup-stamp.js";
+import { readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
+import { WARM_CLOSE_HOLD_MS } from "./warm-close-owed.js";
+import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
@@ -163,6 +166,8 @@ export async function reusableSandboxReplacementPlan(input: {
   adapterType: string | null | undefined;
   cause: unknown;
   providerCannotStart?: boolean;
+  /** Fork: a typed missing-box answer, never a timeout or a refusal. */
+  providerConfirmedAbsent?: boolean;
   /** The predecessor whose warm owner could not be retired on this sandbox (its replace-before-reuse marker). */
   unretiredOwnerRunId?: string | null;
 }): Promise<ReusableSandboxReplacementPlan | null> {
@@ -199,7 +204,15 @@ export async function reusableSandboxReplacementPlan(input: {
   const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
   if (input.adapterType !== "paperclip_runner" && scope?.adapterType !== "paperclip_runner") return "retire";
   const backup = await reusableSandboxBackupState(db, lease, input.unretiredOwnerRunId);
-  if (backup === "unsaved_owner") return null;
+  if (backup === "unsaved_owner") {
+    // Fork: give this writer two close windows, not a new window per
+    // attempt. With committed files, leave its disk intact for collection.
+    const deadline = warmSaveDeadline(lease);
+    const destroyed = hasRemoteTerminationReceipt(lease) &&
+      (lease.metadata?.remoteExecutionTermination as { state?: unknown }).state === "destroyed";
+    return deadline && (input.providerConfirmedAbsent || destroyed || deadline.getTime() <= Date.now()) &&
+      input.unretiredOwnerRunId && await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId) ? "keep" : null;
+  }
   if (backup === "unavailable") {
     if (input.providerCannotStart === true) return "keep";
     // The unretired owner's close is what writes its harness backup, and that close is what keeps failing, so the
@@ -211,6 +224,13 @@ export async function reusableSandboxReplacementPlan(input: {
   }
 
   return "retire";
+}
+
+export function warmSaveDeadline(lease: EnvironmentLease) {
+  const marker = readReplaceBeforeReuseMarker(lease.metadata);
+  if (!marker?.predecessorRunId || marker.runId !== lease.heartbeatRunId || typeof marker.recordedAt !== "string") return null;
+  const deadline = new Date(Date.parse(marker.recordedAt) + 2 * WARM_CLOSE_HOLD_MS);
+  return Number.isFinite(deadline.getTime()) ? deadline : null;
 }
 
 // Fork: a committed result is not the warm Pi thread's save. An earlier

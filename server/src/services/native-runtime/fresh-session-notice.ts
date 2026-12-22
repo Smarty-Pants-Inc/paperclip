@@ -6,7 +6,7 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { persistActivity, type ActivityPublication } from "../activity-log.js";
 import { keyValueRow, runLinkRow } from "../recovery/notice-format.js";
-import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
+import { nativeFreshSessionMarker } from "./continued-session.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
@@ -64,7 +64,7 @@ export async function writeFreshSessionMarker(tx: Transaction, input: {
       companyId: issue.companyId, issueId: issue.id, authorType: "system",
       authorAgentId: null, authorUserId: null, createdByRunId: null,
       conversationSessionGeneration: issue.conversationSessionGeneration,
-      body: NATIVE_FRESH_SESSION_MARKER,
+      body: nativeFreshSessionMarker(run.id, context),
       presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
       metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections }, createdAt: markerAt,
     });

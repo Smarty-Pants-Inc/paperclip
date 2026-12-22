@@ -7,7 +7,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect } from "vitest";
-import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
+import { environmentLeases, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeHarnessBackups, nativeRunFinalizations } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
@@ -16,6 +16,9 @@ import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from ".
 import { boxSupported, objectStorage, refusingSandboxTask } from "../../__tests__/helpers/refusing-sandbox-provider.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { WARM_CLOSE_HOLD_MS } from "../warm-close-owed.js";
+import { requestTaskRetry } from "../task-retry.js";
+import { preparePredecessorRetirementFallback } from "../heartbeat/predecessor-retirement-fallback.js";
+import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS } from "../fresh-continuation-fallback.js";
 import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
@@ -154,8 +157,15 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 180_000);
 
-  async function unsavedWarmTurn() {
+  function wordPath(run: Awaited<ReturnType<typeof firstTurn>>) {
+    const path = run.runnerProfileJson!.remoteWorkspace as { providerLeaseId: string; remoteCwd: string };
+    if (!path.remoteCwd.startsWith("/box/")) throw new Error("not in the disposable workspace");
+    return join(t.boxes.get(path.providerLeaseId)!.outside(path.remoteCwd), "month.txt");
+  }
+
+  async function unsavedWarmTurn(word?: string) {
     const first = await firstTurn();
+    if (word) await writeFile(wordPath(first), word);
     // The second turn is the conversation's newest, and its save is refused: only its own box holds it.
     const isSave = ({ direction, to }: { direction: string; to: string }) => direction === "out" && to.includes("/failover-backups/");
     let unsaved = 0;
@@ -173,8 +183,11 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     return { first, second, box, isSave };
   }
 
-  boxIt.each(["expired", "refused"] as const)("does not replace a marked box using an older save when resume is %s", async mode => {
-    const { box, second } = await unsavedWarmTurn();
+  boxIt.each(["expired", "refused", "unknown", "mismatch"] as const)("a marked box whose resume is %s waits at most until the first mark's deadline", async mode => {
+    const word = `May-${randomUUID()}`;
+    const { box, second } = await unsavedWarmTurn(word);
+    expect(await readFile(wordPath(second), "utf8")).toBe(word);
+    expect(second.runnerProfileJson?.remoteWorkspace).toMatchObject({ state: "saved" });
     await t.say(WORDS, { refreshTools: true });
     const refused = (await t.drain())[2]!;
     expect(refused).toMatchObject({ status: "failed", resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
@@ -188,11 +201,59 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
     let calls = 0;
     t.provider.resume = () => { calls++; return mode; };
-    await t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 60 * 60_000));
-    const runs = await t.drain();
+    const promote = () => t.heartbeat.promoteDueScheduledRetries(new Date(Date.now() + 60 * 60_000));
+    await promote();
+    const before = await t.drain();
     expect(calls).toBeGreaterThan(0);
-    expect([...t.boxes.keys()]).toEqual([box]);
-    expect(await t.heard(WORDS)).toBe(0);
+    let recordedAt = (marked!.metadata!.replaceBeforeReuse as { recordedAt: string }).recordedAt;
+    if (mode === "expired") {
+      expect(before.at(-1)?.status).toBe("succeeded");
+    } else {
+      expect([...t.boxes.keys()]).toEqual([box]);
+      expect(await t.heard(WORDS)).toBe(0);
+      const scheduled = before.filter(run => run.status === "scheduled_retry");
+      if (mode !== "mismatch") {
+        expect(scheduled).toHaveLength(1);
+        expect(scheduled[0]?.scheduledRetryAt?.getTime()).toBe(Date.parse(recordedAt) + 2 * WARM_CLOSE_HOLD_MS);
+      }
+      recordedAt = new Date(Date.now() - 2 * WARM_CLOSE_HOLD_MS - 1).toISOString();
+      await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
+        '{replaceBeforeReuse,recordedAt}', to_jsonb(${recordedAt}::text))` }).where(eq(environmentLeases.id, marked!.id));
+      const repeated = await preparePredecessorRetirementFallback(t.db, refused,
+        new NativePredecessorRetirementUnprovenError(second.id, box!, new Error("failed close")));
+      expect(repeated?.predecessorRunId).toBe(second.id);
+      if (mode === "mismatch") {
+        // A sentinel mismatch stays a refusal, not an inferred timeout. A
+        // person can retry the failed task even without a scheduled run.
+        const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
+          actorSource: "local_implicit", observedRunId: before.at(-1)!.id, idempotencyKey: randomUUID() });
+        expect(retry.accepted).toBe(true);
+        if (retry.accepted && retry.requestId) await t.heartbeat.resumeTaskRetry(t.companyId, retry.requestId);
+      } else if (mode === "unknown") {
+        const retry = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
+          actorSource: "local_implicit", observedRunId: scheduled[0]!.id, idempotencyKey: randomUUID() });
+        expect(retry).toMatchObject({ accepted: true, scheduledRetryRunId: scheduled[0]!.id });
+        await t.heartbeat.retryScheduledRetryNow({ issueId: t.issueId, actor: { actorType: "user", actorId: t.owner } });
+      } else await promote();
+    }
+    const runs = await t.drain();
+    const last = runs.at(-1)!;
+    expect(runs.filter(r => r.status === "failed")).toHaveLength(mode === "expired" ? 1 : 2);
+    const [old] = await t.db.select().from(environmentLeases).where(eq(environmentLeases.id, marked!.id));
+    expect(old!.metadata?.replaceBeforeReuse).toMatchObject({ recordedAt });
+    expect.soft(old!.metadata?.reusableSandboxKeptAfterReplacement).toMatchObject({ runId: last.id });
+    const recovered = await readFile(wordPath(last), "utf8").catch(() => null);
+    process.stdout.write(`BOUNDED ${JSON.stringify({ mode, retry: mode === "unknown" || mode === "mismatch", calls, boxes: t.boxes.size,
+      keptWord: recovered === word, status: last.status, heard: await t.heard(WORDS) })}\n`);
+    expect.soft(recovered, "saved workspace file").toBe(word);
+    expect.soft(last.nativeSessionId).not.toBe(second.nativeSessionId);
+    const notices = await t.db.select().from(issueComments).where(sql`${issueComments.issueId} = ${t.issueId}
+      and ${issueComments.metadata}->>'sourceRunId' = ${last.id} and ${issueComments.presentation}->>'kind' = 'system_notice'`);
+    expect.soft(notices.map(n => n.body)).toEqual([expect.stringContaining("last turn couldn't be saved")]);
+    expect.soft(t.boxes.has(box!)).toBe(true);
+    expect.soft(t.boxes.size).toBe(2);
+    expect.soft(runs.at(-1)!.status).toBe("succeeded");
+    expect.soft(await t.heard(WORDS)).toBe(1);
     // A refused resume can leave a scheduled retry. Close the task and
     // stop its retry before another case advances this database's clock.
     await t.db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, t.issueId));

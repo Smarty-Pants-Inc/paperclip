@@ -55,9 +55,20 @@ export async function preparePredecessorRetirementFallback(db: Db, run: Run, err
       [FAILED_BEFORE_PROVIDER_TURN_KEY]: { schema: FAILED_BEFORE_PROVIDER_TURN_SCHEMA, cause: beforeProviderTurn.code, proof: beforeProviderTurn.proof,
         technicalCause: beforeProviderTurn.technicalCause } })}::jsonb` })
       .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
-    const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: run.id,
-      predecessorRunId: failure.predecessorRunId, recordedAt: new Date().toISOString() };
+    const now = new Date().toISOString();
     for (const lease of leases) {
+      // Fork: handoff creates another lease row, not another wait on the
+      // same owner's save. Keep the first mark on this task and physical box.
+      const mark = sql`${environmentLeases.metadata}->${REPLACE_BEFORE_REUSE_KEY}`;
+      const [first] = failure.predecessorRunId && lease.issueId && lease.provider && lease.providerLeaseId
+        ? await tx.select({ at: sql<string>`${mark}->>'recordedAt'` }).from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.issueId, lease.issueId),
+          eq(environmentLeases.provider, lease.provider), eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
+          sql`${mark}->>'schema' = ${REPLACE_BEFORE_REUSE_SCHEMA} and ${mark}->>'runId' = ${environmentLeases.heartbeatRunId}::text
+            and ${mark}->>'predecessorRunId' = ${failure.predecessorRunId}`))
+          .orderBy(sql`${mark}->>'recordedAt'`).limit(1) : [];
+      const marker: ReplaceBeforeReuseMarker = { schema: REPLACE_BEFORE_REUSE_SCHEMA, runId: run.id,
+        predecessorRunId: failure.predecessorRunId, recordedAt: first && Date.parse(first.at) < Date.parse(now) ? first.at : now };
       await tx.update(environmentLeases).set({
         metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ [REPLACE_BEFORE_REUSE_KEY]: marker })}::jsonb`,
         updatedAt: new Date(),

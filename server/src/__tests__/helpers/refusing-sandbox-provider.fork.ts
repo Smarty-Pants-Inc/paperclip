@@ -239,7 +239,7 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     answers: () => boolean;
     beforeArchive?: (live: string, archived: string, root: string) => Promise<void>;
     retryAfterMs?: number;
-    resume?: () => "expired" | "refused" } = { refuse: () => false, answers: () => true };
+    resume?: () => "expired" | "refused" | "unknown" | "mismatch" } = { refuse: () => false, answers: () => true };
   const boxOf = (id: string) => {
     const box = boxes.get(id);
     if (!box) throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "boat_sandbox_not_found" });
@@ -318,6 +318,8 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       boxOf(id);
       const unavailable = provider.resume?.();
       if (unavailable === "expired") return { providerLeaseId: null, metadata: { expired: true } };
+      if (unavailable === "unknown") return { providerLeaseId: null, metadata: {} };
+      if (unavailable === "mismatch") return { providerLeaseId: null, metadata: { workspaceSentinel: { result: "mismatch" } } };
       if (unavailable === "refused") throw new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR, message: "resume refused" });
       return { providerLeaseId: id, metadata: { remoteCwd: HOME } };
     }
