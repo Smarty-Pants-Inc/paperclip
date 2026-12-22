@@ -586,6 +586,18 @@ describe.skipIf(!support.supported)("heartbeat runtime execution boundary", () =
     expectCleanup(input);
   });
 
+  it.each([["env-own", "/srv/programs/own/paperclip-runnerd"], ["env-other", "/srv/programs/all/paperclip-runnerd"]])("starts a run in %s on the Runner program %s", async (environmentId, program) => {
+    const { input } = await fixture(true);
+    input.workspace.executionTarget = { kind: "remote", transport: "sandbox", remoteCwd: home, environmentId };
+    input.config.runtimeEnv = { PAPERCLIP_RUNNER_REMOTE_BINARY_PATH: "/srv/programs/all/paperclip-runnerd",
+      PAPERCLIP_RUNNER_REMOTE_BINARY_PATH_BY_ENVIRONMENT: JSON.stringify({ "env-own": "/srv/programs/own/paperclip-runnerd" }) };
+    vi.mocked(executePaperclipNativeSession).mockImplementationOnce(async native => {
+      expect(native.runnerRemoteBinaryPath).toBe(program);
+      return { exitCode: 0, signal: null, timedOut: false, usageComplete: false };
+    });
+    expect(await executeHeartbeatRuntime(db, input)).toMatchObject({ dispatched: true });
+  });
+
   it("returns the accepted exact native rate-card price and preserves its live budget hold", async () => {
     const { input, run } = await fixture(true);
     input.workspace.executionTarget = { kind: "remote", transport: "sandbox", remoteCwd: home };
