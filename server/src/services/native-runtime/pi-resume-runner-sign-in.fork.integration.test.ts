@@ -3,6 +3,7 @@ import { cp, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { requestTaskRetry } from "../task-retry.js";
+import { settleUnrecoverableExecutions, deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
 import { once } from "node:events";
 import { createServer } from "node:net";
@@ -101,11 +102,11 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
       };
     } };
   });
-  realProcessIt.each(["one failure", "two failures", "next message", "person stops", "marker gone",
+  realProcessIt.each(["one failure", "two failures", "automatic follow-up", "next message", "person stops", "marker gone",
     "other run", "other session", "new generation", "restore committed", "second endpoint unavailable"])("the original session survives: %s", async fault => {
     starts = 0;
     failedLaunches.length = 0;
-    failures = fault === "two failures" || fault === "next message" ? 2 : 1;
+    failures = ["two failures", "automatic follow-up", "next message"].includes(fault) ? 2 : 1;
     stop = fault === "person stops";
     marker = ["marker gone", "other run", "other session", "new generation", "restore committed"].includes(fault) ? fault : "";
     const changed = !!marker && marker !== "restore committed";
@@ -137,7 +138,7 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
         now: new Date((f!.nextAttemptAt ?? new Date()).getTime() + 1), deferIneligible: false });
       expect.soft(claims).toHaveLength(0);
       expect.soft(f).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
-      expect.soft(await t.holds()).toMatchObject([{ status: "active", ownerType: "board" }]);
+      expect.soft(await t.holds()).toMatchObject([{ status: "active", ownerType: failures === 2 ? "system" : "board" }]);
       expect(await t.status()).toBe("blocked");
       const [pointer] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, t.agentId));
       expect(pointer?.sessionParamsJson?.sessionId).toBe(t.first.nativeSessionId);
@@ -146,7 +147,19 @@ describeEmbeddedPostgres("Pi resume before Runner authentication", () => {
         return;
       }
       expect(starts).toBe(3);
-      if (fault === "next message") {
+      if (fault === "automatic follow-up") {
+        const finished = t.crashed.finishedAt!.getTime();
+        await settleUnrecoverableExecutions(t.db, new Date(finished + 1));
+        await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+        expect(await t.runs()).toHaveLength(2);
+        const [pending] = await t.holds();
+        expect(pending).toMatchObject({ status: "active", ownerType: "system" });
+        const retryAt = (pending!.evidence.freshContinuationCheck as { nextCheckAt: number }).nextCheckAt;
+        expect(retryAt - finished).toBeGreaterThanOrEqual(30_000);
+        expect(await t.cards()).toHaveLength(0);
+        await settleUnrecoverableExecutions(t.db, new Date(retryAt + 1));
+        await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      } else if (fault === "next message") {
         const comment = await issueService(t.db).addComment(t.issueId, "Continue checking.", { userId: t.owner });
         await t.heartbeat.wakeup(t.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
           requestedByActorType: "user", requestedByActorId: t.owner,
