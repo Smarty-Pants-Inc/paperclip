@@ -260,6 +260,12 @@ Daytona snapshot for future leases.
   not at all, and a failed request on these routes is logged and reported without
   its text. The log also keeps only the type, code and stack frames of a database
   error, except where a log line quotes the error in words of its own.
+  An archived private project is closed while the key is set: it takes no new
+  task, no task moved into it, and no sub-task or follow-up of a task in it. Such
+  a request gets the same `403`. The old tasks there can still be read, changed,
+  closed and moved out, and the project takes tasks again once it is out of the
+  archive. What files there by itself stops and says so: a routine's run fails
+  with the reason, a scheduled post is cancelled, and an email is not tried again.
 
 Unknown keys are logged and ignored, so one list can be rolled across a fleet
 of mixed app versions, and retired keys (like `instance.heartbeats`, whose

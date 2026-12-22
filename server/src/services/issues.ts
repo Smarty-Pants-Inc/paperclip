@@ -373,7 +373,7 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
-import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
+import { assertMoveAllowed, assertNewPrivateRootAllowed, assertPlacesOpen, newPrivateRootsDisabled } from "./new-private-root.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
@@ -12883,6 +12883,7 @@ export function issueService(db: Db) {
         // Privacy follows structure: the requested parent (even when placed
         // beside it), the chat that handed this off, or the run's task.
         let privacyParentIssueId = requestedParentId ?? handoffSource?.id ?? runSourceIssueId;
+        await assertPlacesOpen(tx, companyId, { projectIds: [issueData.projectId], taskIds: [privacyParentIssueId, issueData.parentId] });
         let inheritedPrivateSubtree = false;
         if (privacyParentIssueId) {
           const [source] = await tx.select().from(issues)
@@ -14033,6 +14034,7 @@ export function issueService(db: Db) {
           // Privacy inherited through task ancestry can authorize saved notices
           // on descendants as well as this task.
           await notifyChatInboundWakeNotices(tx, { companyId: receiptExisting.companyId });
+          await assertMoveAllowed(tx, receiptExisting, { projectId: issueData.projectId, parentIds: [issueData.parentId, privacySourceParentId] });
           // With tasks.privacy set, an open task turns private only through a place that is private now, read under these locks.
           const onlyByPlace = newPrivateRootsDisabled() && receiptExisting.visibility !== "private" && issueData.visibility !== "open";
           if (onlyByPlace) { delete patch.visibility; delete patch.privacyRootIssueId; }
