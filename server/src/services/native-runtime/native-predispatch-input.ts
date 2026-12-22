@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -7,7 +7,7 @@ import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQu
 import { hasNativeExecutionStartEvidence } from "./native-restart-recovery.js";
 import { readFirstTurnQueuedInputReceipt } from "./first-turn-queued-input.js";
 import { currentConversationCommentCondition } from "../agent-conversations.js";
-import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql, steeredInputDeliveryRecords } from "../queued-comment-delivery.js";
+import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCitedCommentSql, RUN_END_CLOCK_DIFFERENCE, steeredInputDeliveryRecords } from "../queued-comment-delivery.js";
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
@@ -55,6 +55,19 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   const wakes = await pendingParkedReceipts(tx, issue, run).for("update");
   const ids = [...new Set(wakes.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))].filter(isUuidLike);
   if (!ids.length) return;
+  // Fork: a run that ended before a message was written cannot have taken it, but its end is another server's clock. This
+  // finds the task's runs that ended since two hours before the oldest of these messages, by their columns alone. The two
+  // reads below open only those runs' saved contexts, often megabytes each, while the task's row is locked. A run with no
+  // task in its columns stays in: only its saved context can say. The ids go on as one array: a busy agent ends more runs
+  // while a message stays parked than PostgreSQL takes parameters.
+  const ended = (await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+    or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
+      and(isNull(heartbeatRuns.nativeIssueId), isNull(heartbeatRuns.issueId))),
+    sql`${heartbeatRuns.finishedAt} >= (select min(parked.created_at) from ${issueComments} parked
+      where parked.company_id = ${run.companyId} and parked.issue_id = ${issue.id} and ${inArray(sql`parked.id`, ids)}) - ${RUN_END_CLOCK_DIFFERENCE}`,
+  ))).map(row => row.id);
+  if (!ended.length) return;
   // Requested opening IDs, an unaccepted seal, and an uncited history read
   // do not prove delivery. A later Stop does not revoke an accepted seal,
   // whether its own release or a later run's release settles the receipt.
@@ -67,6 +80,8 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
     )).where(and(
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
       eq(heartbeatRuns.responsibleUserId, person), isNotNull(heartbeatRuns.finishedAt),
+      // Fork: see above, for each message by its own time.
+      sql`${heartbeatRuns.id} = any(${sql.param(ended)}::uuid[])`, sql`${heartbeatRuns.finishedAt} >= ${issueComments.createdAt} - ${RUN_END_CLOCK_DIFFERENCE}`,
       sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${issue.id}`,
       issue.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issue.conversationSessionGeneration}::integer)` : undefined,
       sql`(${heartbeatRuns.contextSnapshot}->>'antigravitySwarmCommentId' is null or
@@ -77,6 +92,7 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   const owners = new Map(delivered.map(row => [row.id, row.runId]));
   const steered = await steeredInputDeliveryRecords(tx, { companyId: run.companyId, issueId: issue.id,
     agentId: run.agentId, commentIds: ids, commentCondition: currentConversationCommentCondition(),
+    runIds: ended, // Fork
     ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
   });
   const revisions = new Map((await tx.select({ id: issueComments.id, body: issueComments.body, updatedAt: issueComments.updatedAt })
