@@ -4369,7 +4369,7 @@ export function toolAccessService(
     companyId: string,
     input: { credentialValues: Record<string, string> },
     actor?: ActorInfo,
-    alongside: { preserveAccess?: boolean; agentInstructions?: string | null } = {},
+    alongside: { preserveAccess?: boolean; agentInstructions?: typeof toolConnections.$inferSelect["agentInstructions"] } = {},
   ): Promise<typeof toolConnections.$inferSelect> {
     await assertCredentialDestination(db, connection);
     assertSupportedConnection(connection);
