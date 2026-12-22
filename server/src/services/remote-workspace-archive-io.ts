@@ -25,6 +25,9 @@ export const COMPRESSED_WORKSPACE_ARCHIVE_FORMAT = "paperclip.remote-workspace-a
  */
 export const COMPRESSED_WORKSPACE_ARCHIVE_MAX_EXPANDED_BYTES = 32 * 1024 ** 3;
 
+/** A sandbox compresses only a folder that expands to at least this much. A smaller one gains no time from it. */
+export const COMPRESSED_WORKSPACE_ARCHIVE_MIN_EXPANDED_BYTES = 64 * 1024 ** 2;
+
 export const WORKSPACE_ARCHIVE_HEAD_BYTES = 10;
 export const COMPRESSED_ARCHIVE_TOTAL_BYTES = 8;
 export const COMPRESSED_ARCHIVE_ROW_BYTES = 7;

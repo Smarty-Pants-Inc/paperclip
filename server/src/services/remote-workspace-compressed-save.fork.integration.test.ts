@@ -4,7 +4,6 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { deflateRawSync } from "node:zlib";
 import { eq, sql } from "drizzle-orm";
@@ -15,6 +14,7 @@ import { agents, authUsers, closeRegisteredClients, companies, companyMembership
   executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { loadConfig } from "../config.js";
 import { createMaintenanceS3Boundary } from "../__tests__/helpers/maintenance/s3-boundary.js";
 import { withMaintenanceProvider } from "../__tests__/helpers/maintenance/server-harness.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
@@ -106,10 +106,10 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>, directory: string, storage: StorageService;
   let ids: { company: string; agent: string; issue: string; environment: string };
-  /** What the server told each capture: its time budget, and the size up to which it may compress. */
+  /** What the server told each capture: its time budget, and the largest and smallest size that it may compress. */
   let captures: string[][] = [];
-  /** A smaller size for the sandbox to read in place of the server's, so a small folder can pass it. */
-  let compressUpTo: number | null = null;
+  /** Other sizes for the sandbox to read in place of the server's largest and smallest, so that small folders can do. */
+  let compressUpTo: number | null = null, compressFrom: number | null = 0;
   /** The sandbox's disk takes nothing more: its archive helper answers as the shipped scripts do then. */
   let diskFull = false;
   /** Alter an archive before the sandbox reports it, with a matching receipt. */
@@ -146,7 +146,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   beforeEach(async () => {
     if (ids) excludedCompanyIds.push(ids.company); // Other tests used separate buckets.
     ids = { company: randomUUID(), agent: randomUUID(), issue: randomUUID(), environment: randomUUID() };
-    compression(undefined); captures = []; compressUpTo = null; diskFull = false; damaging = null;
+    compression(undefined); captures = []; compressUpTo = null; compressFrom = 0; diskFull = false; damaging = null;
     await db.insert(companies).values({ id: ids.company, name: "TEST compressed saves", issuePrefix: `C${ids.company.slice(0, 7)}` });
     await db.insert(agents).values({ id: ids.agent, companyId: ids.company, name: "TEST worker", adapterType: "paperclip_runner" });
     await db.insert(environments).values({ id: ids.environment, name: `sandbox-${ids.environment}`, driver: "sandbox", config: {} });
@@ -177,7 +177,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       if (diskFull && args.some(arg => arg.endsWith("/archive.cjs"))) return { ...receipt, exitCode: 1, stdout: "", stderr: DISK_FULL };
       if (args[2]?.endsWith("/archive.cjs") && args[4]?.includes("/workspace-snapshots/")) {
         captures.push(args.slice(5));
-        if (compressUpTo !== null && args[6]) args = [...args.slice(0, 6), String(compressUpTo)];
+        if (args[6]) args = [...args.slice(0, 6), String(compressUpTo ?? args[6]), String(compressFrom ?? args[7])];
       }
       try {
         const { stdout, stderr } = await exec(input.command, args, { cwd: input.cwd ?? remoteCwd, timeout: input.timeoutMs,
@@ -301,8 +301,8 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     // Without its record of the unchanged tree, the sandbox captures the same folder again.
     await fs.rm(path.join(root, ".paperclip-runtime", "workspace-capture-cache"), { recursive: true, force: true });
     const compressed = await save();
-    // Only the save at the end of the run was told that it may compress, up to 32 GiB.
-    expect(captures.map(told => told.slice(1))).toEqual([[], [], [String(32 * 1024 ** 3)]]);
+    // Only the save at the end of the run was told that it may compress, up to 32 GiB and from 64 MiB.
+    expect(captures.map(told => told.slice(1))).toEqual([[], [], [String(32 * 1024 ** 3), String(64 * 1024 ** 2)]]);
     expect(ordinary).toMatchObject({ format: PLAIN, manifestDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
     expect(compressed).toMatchObject({ format: COMPRESSED, status: "committed", manifestDigest: ordinary.manifestDigest });
     // The large log alone shrinks by more than this; the random files do not.
@@ -403,7 +403,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
 
   // 32 GiB of files would take hours. The limit travels to the sandbox in the capture's command, so the stand-in
   // reads a smaller one there: the size of this very folder, and one byte less.
-  it("saves a folder that expands past the limit in the first format, counting its size as the upload does", async () => {
+  it("saves a folder past the largest size or below the smallest in the first format, counting its size as the upload does", async () => {
     const expanded = async (workspaceId: string, id: string) => (await inspectWorkspaceArchiveFile(await load(workspaceId, id))).expandedBytes;
     const { workspaceId, saved: measured } = await saveNext(null, "first!\n", true);
     const size = await expanded(workspaceId, measured.id);
@@ -417,17 +417,38 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(past).toMatchObject({ format: PLAIN, status: "committed", byteSize: expect.any(Number), parentSnapshotId: atTheLimit.id });
     expect((await inspectWorkspaceArchiveFile(await load(workspaceId, past.id))).byteSize).toBe(size);
     expect((await download("notes.txt")).toString()).toBe("third!\n".repeat(2000));
+    compressUpTo = null; compressFrom = size;
+    expect((await saveNext(workspaceId, "fourth\n", true)).saved.format).toBe(COMPRESSED);
+    compressFrom = size + 1;
+    expect((await saveNext(workspaceId, "fifth!\n", true)).saved.format).toBe(PLAIN);
     // What the server itself sends is the limit of the upload.
-    expect(captures.filter(told => told.length > 1).map(told => told[1])).toEqual(Array(3).fill(String(32 * 1024 ** 3)));
+    expect(captures.filter(told => told.length > 1).map(told => told[1])).toEqual(Array(5).fill(String(32 * 1024 ** 3)));
   }, 120_000);
 
-  it("does not start with any other value of the switch", async () => {
-    // The real server, started as a process of its own: it stops before it serves anything.
-    await expect(exec(process.execPath, ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("../index.ts", import.meta.url))], {
-      cwd: directory, timeout: 150_000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024,
-      env: { PATH: process.env.PATH, HOME: directory, PAPERCLIP_HOME: directory, DATABASE_URL: database.connectionString, [SWITCH]: "yes" },
-    })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining(`${SWITCH} must be on or off`) });
-  }, 180_000);
+  it("saves a folder of 64 MiB and more compressed, and a smaller one in the first format, with the sizes that ship", async () => {
+    compressFrom = null;
+    const { workspaceId, saved: small } = await saveNext(null, "small\n", true);
+    expect(small.format).toBe(PLAIN);
+    const run = await nextRun(workspaceId), { root, save } = await run.prepare();
+    await fs.writeFile(path.join(root, "large.log"), Buffer.alloc(64 * 1024 ** 2, "a line of a large log\n"));
+    const large = await save();
+    expect(large).toMatchObject({ format: COMPRESSED, status: "committed", parentSnapshotId: small.id });
+    expect((await inspectWorkspaceArchiveFile(await load(workspaceId, large.id))).expandedBytes).toBeGreaterThan(64 * 1024 ** 2);
+    const next = await (await nextRun(workspaceId)).prepare();
+    expect((await fs.readFile(path.join(next.root, "large.log"))).equals(Buffer.alloc(64 * 1024 ** 2, "a line of a large log\n"))).toBe(true);
+  }, 120_000);
+
+  it("does not start with any other value of the switch", () => {
+    // The start of every server and controller reads this configuration first.
+    for (const invalid of ["", "  ", "yes", "ON"]) {
+      vi.stubEnv(SWITCH, invalid);
+      expect(() => loadConfig(null)).toThrow(`${SWITCH} must be on or off`);
+    }
+    for (const valid of ["on", " off ", undefined]) {
+      vi.stubEnv(SWITCH, valid);
+      expect(() => loadConfig(null)).not.toThrow();
+    }
+  });
 
   it.each([["shorter", false], ["longer", true]] as const)("gives both formats the same Files limits when the compressed save is the %s one", async (_, grows) => {
     const first = await nextRun(), { root, save } = await first.prepare();

@@ -51,7 +51,8 @@ export async function workspaceArchive(input: {
    * remote-workspace-archive-io.ts describes). The list and its digest are the same in both formats.
    */
   compressFiles?: boolean;
-  /** With compressFiles: a tree that expands past this many bytes is written in the first format. */
+  /** With compressFiles: a tree that expands to fewer or to more bytes than these is written in the first format. */
+  minExpandedBytes?: number;
   maxExpandedBytes?: number;
 }): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
   const fs = await import("node:fs/promises");
@@ -813,7 +814,8 @@ export async function workspaceArchive(input: {
       const fileEntries = entries.filter(entry => entry.type === "file");
       // The expanded size as the upload counts it: the head, the list, then every file's own bytes.
       const fileBytes = fileEntries.reduce((sum, entry) => sum + entry.size!, 0);
-      const compress = input.compressFiles === true && magic.length + 4 + body.length + fileBytes <= (input.maxExpandedBytes ?? Infinity);
+      const expanded = magic.length + 4 + body.length + fileBytes;
+      const compress = input.compressFiles === true && expanded >= (input.minExpandedBytes ?? 0) && expanded <= (input.maxExpandedBytes ?? Infinity);
       const table = Buffer.alloc(compress ? totalBytes + rowBytes * fileEntries.length : 0);
       // Git's packs and loose objects are compressed already. Each chunk of another file is deflated on its own
       // and flushed to a byte boundary, so the chunks and one empty last block form a single deflate stream.
@@ -1309,5 +1311,5 @@ export function readRemoteWorkspaceSaveCheck(stdout: string): RemoteWorkspaceSav
 export function remoteWorkspaceArchiveScript(): string {
   // tsx's function-name preservation helper may appear in Function#toString.
   const source = workspaceArchive.toString().replaceAll("__vite_ssr_dynamic_import__", "import");
-  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,compressFiles:Number(digest) > 0,maxExpandedBytes:Number(digest)} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
+  return `const __name = (value) => value;\nconst captureFailure = ${remoteWorkspaceCaptureFailureMessage.toString()};\nconst failureDetail = ${remoteWorkspaceFailureDetail.toString()};\nconst archive = ${source};\nconst [kind, first, second, digest] = process.argv.slice(2), mode = process.argv[6], budget = Number(process.env.PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS), timeoutMs = Number.isSafeInteger(budget) && budget > 0 ? budget : undefined;\narchive(kind === 'capture' ? {kind,cwd:first,archivePath:second,timeoutMs,compressFiles:Number(digest) > 0,maxExpandedBytes:Number(digest),minExpandedBytes:Number(mode)} : {kind,archivePath:first,targetDir:second,expectedManifestDigest:digest,consumeArchive:mode === 'consume',timeoutMs}).then(value=>process.stdout.write(JSON.stringify(value))).catch(error=>{const detail = failureDetail(error);process.stderr.write(kind === 'capture' ? captureFailure(error) ?? ('remote_workspace_archive_failed' + (detail ? ': ' + detail : '')) : error.message);process.exitCode=1;});\n`;
 }

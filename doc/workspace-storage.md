@@ -523,8 +523,9 @@ save. Every other save stays in the first format: the saves that
 can come before a first turn (the first save of a workspace, repository and
 checkout saves), the seed of a new folder, imports, and the copy that the server
 makes itself when the sandbox's disk is full. A sandbox whose folder expands to
-more than 32 GiB (below) also writes the first format, so that the save is still
-stored. A retry of the same save takes an archive that an earlier try left in
+less than 64 MiB also writes the first format, because so little is sent less
+that the next run would only wait longer. So does one whose folder expands to
+more than 32 GiB (below), so that the save is still stored. A retry of the same save takes an archive that an earlier try left in
 the sandbox as it is, in either format. After the switch goes on, a workspace
 whose folder did not change can be saved once more, in the second format.
 
