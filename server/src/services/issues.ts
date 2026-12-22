@@ -1,6 +1,7 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
+import type { MessageCredential } from "./message-credential.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -16012,6 +16013,8 @@ export function issueService(db: Db) {
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
+        /** Server-only: the kind of sign-in that sends this chat message (message-credential.ts). */
+        senderCredential?: MessageCredential | null;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** The headless route owns the locked cursor and request-key check, not run/body deduplication. */
         headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
@@ -16421,6 +16424,7 @@ export function issueService(db: Db) {
             noSync: options.headlessPeerComment.noSync,
           } : {}),
           clientRequestId: options?.clientRequestId ?? null,
+          senderCredential: options?.senderCredential ?? null,
           presentation,
           metadata,
           chatDeliveryIntent: options?.chatDeliveryIntent ?? null,

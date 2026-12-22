@@ -29,6 +29,7 @@ import { listStalledDependencies } from "../services/recovery/blocker-stall-wake
 import { confirmMcpAttachmentCleanup, recordMcpAttachmentCleanup } from "../services/public-mcp/upload-cleanup.js";
 import { notifyDeferredExecutionWork } from "../services/deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { messageCredentialOf } from "../services/message-credential.js";
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
@@ -22937,6 +22938,7 @@ export function issueRoutes(
           const resubmittedCommentIds = req.body.resubmittedCommentIds;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            senderCredential: messageCredentialOf(req.actor),
             ...(resubmittedCommentIds ? { metadata: { version: 1, sections: [], resubmittedCommentIds } } : {}),
             ...(req.body.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
             ...(chatDeliveryIntent ? { chatDeliveryIntent } : {}),

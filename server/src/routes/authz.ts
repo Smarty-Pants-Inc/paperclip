@@ -5,6 +5,7 @@ import { logger } from "../middleware/logger.js";
 import { ownerPrimaryAccess, responsibleUserAuthzShadowMode } from "../services/authorization.js";
 import { assertNotSupportSession, isSkillTestTaskHiddenFrom } from "../services/cloud-support-session.js";
 import { dashboardConversationReadable, ownerRuleCoversTask, type DashboardConversationFields } from "../services/responsibility-privacy.js";
+import { boardKeyIsLimited } from "../services/message-credential.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 
 function throwOrShadowResponsibleUserCompanyAccessDeny(
@@ -261,17 +262,10 @@ export function assertCompanyAccess(req: Request, companyId: string) {
           code: "company_scope_denied",
         });
       }
-      if (req.actor.keyScopes) {
-        const hasChannelRestriction = Array.isArray(req.actor.keyScopes.channels);
-        const actionsList = req.actor.keyScopes.actions;
-        const allowsWildcardAction =
-          Array.isArray(actionsList) &&
-          actionsList.some((action) => action.trim() === "*");
-        if (hasChannelRestriction || (Array.isArray(actionsList) && !allowsWildcardAction)) {
-          throw forbidden("Scoped board API key cannot access unrestricted company routes", {
-            code: "scope_denied",
-          });
-        }
+      if (boardKeyIsLimited(req.actor.keyScopes)) {
+        throw forbidden("Scoped board API key cannot access unrestricted company routes", {
+          code: "scope_denied",
+        });
       }
     }
     const allowedCompanies = req.actor.companyIds ?? [];

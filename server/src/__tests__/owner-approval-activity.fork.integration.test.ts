@@ -51,7 +51,7 @@ describeEmbeddedPostgres("primary agent approval activity", () => {
       conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", createdByUserId: userId });
     const commentId = randomUUID();
     await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorUserId: userId, authorType: "user",
-      clientRequestId: `chat-${randomUUID()}`, body: "Please respond to the plan." });
+      clientRequestId: `chat-${randomUUID()}`, senderCredential: "session", body: "Please respond to the plan." });
     const context = { issueId, wakeCommentId: commentId, wakeCommentIds: [commentId] };
     const runId = randomUUID();
     const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, runId, source: "on_demand",

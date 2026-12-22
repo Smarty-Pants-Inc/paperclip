@@ -1,5 +1,6 @@
-import { and, eq } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { and, eq, isNotNull, ne } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueComments, issues, runIdentityContexts, type Db } from "@paperclipai/db";
+import { credentialMayAnswer } from "./message-credential.js";
 import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 
 /**
@@ -12,8 +13,11 @@ import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-autho
  * or a server-linked retry of that run carried the same accepted identity.
  *
  * Added here:
+ * - every message was sent by a sign-in that could itself give the person's answer, by the mark the server saved on it
+ *   (message-credential.ts); a message with no mark does not count;
  * - nothing else joined the run: every other wake request with this run's id is the same person's own chat message
  *   in the same chat, written by them;
+ * - every message that the run's identity records name is one of those, and none was steered into the live turn;
  * - the run's context agrees: every comment the run was woken for is one of those messages;
  * - a retry counts only with a recorded start of its own;
  * - a run whose person came from the company's default is never the person's own.
@@ -21,7 +25,12 @@ import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-autho
  * Missing evidence refuses. The result names the message that started the run; callers record its id, never its text.
  */
 
-export type PersonMessageOriginCode = "origin_not_person" | "origin_mixed" | "origin_unproven";
+export type PersonMessageOriginCode =
+  | "origin_not_person"
+  | "origin_mixed"
+  | "origin_limited_credential"
+  | "origin_steered"
+  | "origin_unproven";
 
 export type PersonMessageOriginResult =
   | { ok: true; issueId: string; originCommentId: string; verifiedCommentIds: string[] }
@@ -32,11 +41,20 @@ const ORIGIN_MESSAGES: Record<PersonMessageOriginCode, string> = {
     "This run was not started by the person's own message in their chat with this agent (a routine, a monitor, a "
     + "continuation, an assignment, another agent's comment, or a task that is not their chat).",
   origin_mixed: "The person's message was joined in this run by input the person did not write.",
+  origin_limited_credential:
+    "A connected assistant or a board key with limited rights wrote a message in this turn, not the person, so this turn "
+    + "cannot answer for them. Finish the turn, and ask the person to write in this chat after it, or to answer on the card.",
+  origin_steered:
+    "A message arrived while this turn was running, so this turn cannot answer for the person. Finish the turn, and ask "
+    + "the person to write again after it, or to answer on the card. An answer sent during this turn does not help.",
   origin_unproven: "The server cannot prove which message started this run.",
 };
+const UNMARKED_MESSAGE =
+  "The server has no record of how a message in this turn was sent, so it does not count as the person's own. Finish the "
+  + "turn, and ask the person to write in this chat after it, or to answer on the card.";
 
-function refuse(code: PersonMessageOriginCode): PersonMessageOriginResult {
-  return { ok: false, code, message: ORIGIN_MESSAGES[code] };
+function refuse(code: PersonMessageOriginCode, message = ORIGIN_MESSAGES[code]): PersonMessageOriginResult {
+  return { ok: false, code, message };
 }
 
 function readString(value: unknown): string | null {
@@ -153,6 +171,7 @@ export async function evaluatePersonMessageOrigin(
         createdByRunId: issueComments.createdByRunId,
         authorType: issueComments.authorType,
         metadata: issueComments.metadata,
+        senderCredential: issueComments.senderCredential,
       })
       .from(issueComments)
       .where(and(
@@ -163,20 +182,47 @@ export async function evaluatePersonMessageOrigin(
       .limit(1);
     if (!comment) return "missing" as const;
     const sourceChannel = readString(readObject(comment.metadata).sourceChannel);
-    return comment.authorUserId === input.personUserId
+    const writtenAsPerson = comment.authorUserId === input.personUserId
       && !comment.authorAgentId
       && !comment.derivedAuthorAgentId
       && !comment.createdByRunId
       && (comment.authorType === null || comment.authorType === "user")
-      && !sourceChannel
-      ? "person" as const
-      : "other" as const;
+      && !sourceChannel;
+    if (!writtenAsPerson) return "other" as const;
+    if (!comment.senderCredential) return "unmarked" as const;
+    return credentialMayAnswer(comment.senderCredential) ? "person" as const : "limited" as const;
+  }
+
+  /** The refusal for a message that is not the person's own; `other` is the code for one that somebody else wrote. */
+  function refuseMessage(author: "missing" | "other" | "unmarked" | "limited", other: PersonMessageOriginCode) {
+    if (author === "limited") return refuse("origin_limited_credential");
+    if (author === "unmarked") return refuse("origin_unproven", UNMARKED_MESSAGE);
+    return refuse(author === "missing" ? "origin_unproven" : other);
   }
 
   // Test 4: the message is the person's, written by them.
   const first = await directHumanComment(originCommentId);
-  if (first === "missing") return refuse("origin_unproven");
-  if (first !== "person") return refuse("origin_not_person");
+  if (first !== "person") return refuseMessage(first, "origin_not_person");
+
+  // Every message the run took is the person's. A message steered into its live turn is on none of the run's requests and
+  // not in its context; only the run's identity records name it. After one, the person's too, the turn answers nothing.
+  const taken = await db
+    .select({ messageId: runIdentityContexts.messageId, cause: runIdentityContexts.cause })
+    .from(runIdentityContexts)
+    .where(and(
+      eq(runIdentityContexts.companyId, input.companyId),
+      eq(runIdentityContexts.runId, run.id),
+      isNotNull(runIdentityContexts.messageId),
+      ne(runIdentityContexts.status, "rejected"),
+    ));
+  const verified = new Set([originCommentId]);
+  for (const { messageId } of taken) {
+    if (!messageId || verified.has(messageId)) continue;
+    const author = await directHumanComment(messageId);
+    if (author !== "person") return refuseMessage(author, "origin_mixed");
+    verified.add(messageId);
+  }
+  if (taken.some(({ cause }) => cause === "steering")) return refuse("origin_steered");
 
   // The server's own test of a direct owner-chat turn must hold too (identity, session, chat outbox).
   if (!(await hasOwnerChatInstructionAuthority(db, {
@@ -186,7 +232,6 @@ export async function evaluatePersonMessageOrigin(
   }
 
   // Added test: nothing else joined the run.
-  const verified = new Set([originCommentId]);
   const joined = await db
     .select(wakeColumns)
     .from(agentWakeupRequests)
@@ -196,7 +241,7 @@ export async function evaluatePersonMessageOrigin(
     const commentId = chatMessageCommentId(row, input.personUserId, issueId);
     if (!commentId) return refuse("origin_mixed");
     const author = await directHumanComment(commentId);
-    if (author !== "person") return refuse(author === "missing" ? "origin_unproven" : "origin_mixed");
+    if (author !== "person") return refuseMessage(author, "origin_mixed");
     verified.add(commentId);
   }
 

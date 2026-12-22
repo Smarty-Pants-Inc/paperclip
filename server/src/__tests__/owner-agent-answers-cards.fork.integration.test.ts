@@ -130,7 +130,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
   } = {}) {
     const runId = randomUUID();
     const [comment] = await ctx.db.insert(issueComments).values({ companyId: w.companyId, issueId: chatId,
-      authorUserId: who, authorType: "user", clientRequestId: `chat-${randomUUID()}`,
+      authorUserId: who, authorType: "user", clientRequestId: `chat-${randomUUID()}`, senderCredential: "session",
       body: "Please answer my card as we said." }).returning();
     const wakeContext = { source: "issue.comment", issueId: chatId, wakeCommentId: comment!.id, wakeCommentIds: [comment!.id] };
     let wakeupRequestId: string | null = null;

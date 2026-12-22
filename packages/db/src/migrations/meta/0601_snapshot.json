@@ -1,5 +1,5 @@
 {
-  "id": "7eff899f-77e3-40c1-b8fd-a8cc30b2695d",
+  "id": "7207c641-0bfd-4b03-8772-8abdd10ead46",
   "prevId": "321f8c01-6cf6-4646-8b43-a01d2004a29a",
   "version": "7",
   "dialect": "postgresql",
@@ -46622,6 +46622,12 @@
         },
         "client_request_id": {
           "name": "client_request_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "sender_credential": {
+          "name": "sender_credential",
           "type": "text",
           "primaryKey": false,
           "notNull": false

@@ -55,7 +55,7 @@ describeEmbeddedPostgres("delegated approval decisions", () => {
       conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", createdByUserId: userId }).returning();
     const issueId = chat!.id;
     const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: userId, authorType: "user",
-      clientRequestId: `chat-${randomUUID()}`, body: "Please respond to the plan." }).returning();
+      clientRequestId: `chat-${randomUUID()}`, senderCredential: "session", body: "Please respond to the plan." }).returning();
     const commentId = comment!.id;
     const context = { issueId, wakeCommentId: commentId, wakeCommentIds: [commentId] };
     const runId = randomUUID();
