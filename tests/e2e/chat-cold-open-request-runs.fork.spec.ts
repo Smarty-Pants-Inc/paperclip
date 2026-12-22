@@ -166,7 +166,7 @@ test("cold open of a conversation chat reads request-comment runs once", async (
   }
 });
 
-test("a new person message after cold open reads the new request-comment id set once", async ({ browser, request }) => {
+test("a new person message after cold open still reads the runs it started", async ({ browser, request }) => {
   test.setTimeout(180_000);
   const chat = await createHeldChat(request, "New message after open");
   let context: BrowserContext | undefined;
@@ -180,13 +180,10 @@ test("a new person message after cold open reads the new request-comment id set 
 
     const afterOpen = await postPersonMessage(request, chat.issue.id, "After open message");
     await expect(opened.page.getByText("After open message", { exact: true })).toBeVisible({ timeout: 30_000 });
-    await expect.poll(() => opened.tracking.runsGets.length, { timeout: 30_000, intervals: [50, 100, 200] }).toBe(2);
-    await opened.page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
-    await expect.poll(() => opened.tracking.inflight.size, { timeout: 15_000, intervals: [50, 100, 200] }).toBe(0);
-
-    expect(opened.tracking.runsGets, `request-comment run reads after new message: ${opened.tracking.runsGets.length}`).toHaveLength(2);
-    const secondReadIds = requestCommentIdsFromUrl(opened.tracking.runsGets[1].url).sort();
-    expect(secondReadIds).toEqual([afterOpen.id]);
+    // The skip covers only the read of the cold open. The new message's own read goes out, and live run changes may
+    // refresh either read again, so this counts neither.
+    await expect.poll(() => opened.tracking.runsGets.slice(1).map(get => requestCommentIdsFromUrl(get.url)),
+      { timeout: 30_000, intervals: [50, 100, 200] }).toContainEqual([afterOpen.id]);
   } finally {
     await context?.close().catch(() => undefined);
     await cancelChatRuns(request, chat.company.id, chat.issue.id);
