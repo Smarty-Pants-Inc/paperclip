@@ -23,6 +23,7 @@ import {
 } from "./run-admission.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, waitingPersonReceipt, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionKeepForSourceRun, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
+import { flagRetryHeld, isOwnFlagRetry } from "../native-runtime/native-provider-failure.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
@@ -2287,6 +2288,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // lock. A batch may claim several runs before executeRun tracks any owner.
     async function lockIssueExecutionClaim(tx: Db) {
       const [owner] = issueId ? await tx.select({
+        status: issues.status,
         assigneeAgentId: issues.assigneeAgentId,
         statusVersion: issues.statusVersion,
         executionRunId: issues.executionRunId,
@@ -2299,11 +2301,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const declined = (reason: string, predecessorRunId?: string) => {
         logger.info({ runId: run.id, agentId: run.agentId, companyId: run.companyId, issueId, reason,
           ...(predecessorRunId ? { predecessorRunId } : {}) }, "claimQueuedRun: queued run declined at the issue execution claim");
-        return { ownsIssue, blocked: true };
+        return { ownsIssue, blocked: true, status: owner?.status };
       };
       if (issueId && savedDecision(run) && !await savedRunCurrent(tx, run, "claim")) {
         savedClaimRefused = true;
         return declined("saved_request_changed");
+      }
+      if (!run.wakeupRequestId && owner && flagRetryHeld(context, owner.status)) {
+        savedClaimRefused = true;
+        return declined("task_put_on_hold");
       }
       // An approval can be linked between the staleness gate and this claim.
       if (issueId && context.workspaceWaitIssueId === issueId && await hasPendingLinkedApproval(tx, run.companyId, issueId)) {
@@ -2384,7 +2390,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         const owes = await finishedChatTurnOwes(run, issueId, tx);
         if (owes === false || (owes && !sourceTurnSeen)) return declined("recovery_source_turn_finished", run.retryOfRunId ?? undefined);
       }
-      return { ownsIssue, blocked: false };
+      return { ownsIssue, blocked: false, status: owner?.status };
     }
     let issueExecutionBoundInClaimTx = false;
     let wakeupAlreadyClaimedInTx = false;
@@ -2409,11 +2415,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     const nativeReviewContext = readNativeReviewAssignmentContext(context);
     const queuedCommentIds = queuedCommentIdsFromRunContext(context);
-    if (
-      issueId &&
-      run.invocationSource === "automation" &&
-      queuedCommentIds.length > 0
-    )
+    // A comment can join a first-flag retry after the queue scan. Use the
+    // claim that validates the current wake and its live comments under lock.
+    const checkComments = queuedCommentIds.length > 0 || isOwnFlagRetry(context);
+    if (issueId && run.invocationSource === "automation" && checkComments)
       await options.beforeChatControlRecoveryCheck?.({
         runId: run.id,
         issueId,
@@ -2422,7 +2427,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const claimTxStartMs = Date.now();
     class StaleClaimRollback extends Error {}
     const queuedCommentClaim =
-      !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
+      !nativeReviewContext && issueId && run.wakeupRequestId && checkComments
         ? await db
             .transaction(async (tx) => {
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
@@ -2478,6 +2483,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 lockedRun.status !== "queued" ||
                 lockedRun.wakeupRequestId !== wake.id
               ) {
+                return { kind: "stale" as const, run: null };
+              }
+              if (issueClaim.status && flagRetryHeld(parseObject(lockedRun.contextSnapshot), issueClaim.status)) {
+                savedClaimRefused = true;
                 return { kind: "stale" as const, run: null };
               }
               // A supersession requeue can also have coalesced comments on its claimed wake.

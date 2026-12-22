@@ -42,12 +42,34 @@ const failures = {
 
 describeEmbeddedPostgres("a provider refused the first task turn", () => {
   const fixture = nativeRestartFixture();
+  // Put the task on hold at a known boundary, with or without a new request from a person.
+  const lateHolds = {
+    "flag, then blocked": ["blocked", "saved"],
+    "flag, then backlog": ["backlog", "saved"],
+    "flag, then in review": ["in_review", "saved"],
+    "flag, blocked in the queue": ["blocked", "queued"],
+    "flag, blocked, then a person's message": ["blocked", "queued", true],
+    "flag, blocked before claim": ["blocked", "claim"],
+    "flag, backlog before claim": ["backlog", "claim"],
+    "flag, in review before claim": ["in_review", "claim"],
+    "flag, blocked then a message before claim": ["blocked", "claim", true],
+    "flag, backlog then a message before claim": ["backlog", "claim", true],
+    "flag, in review then a message before claim": ["in_review", "claim", true],
+    "flag, blocked before checkout": ["blocked", "checkout"],
+    "flag, backlog before checkout": ["backlog", "checkout"],
+    "flag, in review before checkout": ["in_review", "checkout"],
+    "flag, blocked then a message before checkout": ["blocked", "checkout", true],
+    "flag, backlog then a message before checkout": ["backlog", "checkout", true],
+    "flag, in review then a message before checkout": ["in_review", "checkout", true],
+    "flag, blocked before dispatch": ["blocked", "dispatch"],
+    "flag, backlog before dispatch": ["backlog", "dispatch"],
+    "flag, in review before dispatch": ["in_review", "dispatch"],
+    "flag, blocked then a message before dispatch": ["blocked", "dispatch", true],
+    "flag, backlog then a message before dispatch": ["backlog", "dispatch", true],
+    "flag, in review then a message before dispatch": ["in_review", "dispatch", true],
+  } as const;
   const continues = ["after output", "second call", "after tool", "after text", "reasoning", "usage report", "incomplete usage",
-    "ordinary", "overload", "other turn", "flag", "flag, then blocked", "flag, then backlog", "flag, then in review",
-    "flag, blocked in the queue", "flag, blocked, then a person's message"] as const;
-  // The first flag's retry is already saved when a person or an agent puts the task on hold.
-  const lateHolds = { "flag, then blocked": "blocked", "flag, then backlog": "backlog", "flag, then in review": "in_review",
-    "flag, blocked in the queue": "blocked", "flag, blocked, then a person's message": "blocked" } as const;
+    "ordinary", "overload", "other turn", "flag", ...Object.keys(lateHolds) as (keyof typeof lateHolds)[]] as const;
   // A first flag never starts work on a task that something else holds, or that another run has taken over.
   const heldFlags = { "flag, blocked": "blocked", "flag, backlog": "backlog", "flag, in review": "in_review",
     "flag, paused": "in_progress", "flag, taken over": "in_progress" } as const;
@@ -172,40 +194,62 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       }
       if (scenario === "flag" || scenario in lateHolds) {
         // Deliver the saved retry through the real dispatcher, to an agent that only prints a line.
-        const late = scenario === "flag" ? null : lateHolds[scenario as keyof typeof lateHolds];
+        const [late, boundary, message] = scenario === "flag" ? [] : lateHolds[scenario as keyof typeof lateHolds];
         const [worker] = await db.select().from(agents).where(eq(agents.id, agentId));
         const hold = () => issueService(db).update(issueId, { status: late!, ...(late === "blocked" ? { unblockDescriptor: board } : {}) });
         try {
           await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
             args: ["-e", "console.log('continued')"], cwd: runtimeRoot } }).where(eq(agents.id, agentId));
-          const inQueue = scenario === "flag, blocked in the queue" || scenario === "flag, blocked, then a person's message";
-          if (late && !inQueue) await hold();
           const queueOnly = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
-          await queueOnly.dispatchPendingNativeStatusWakeups({ companyId, requestId: retries[0]!.id });
-          if (inQueue) await hold();
-          const message = scenario === "flag, blocked, then a person's message";
-          if (message) {
-            // The person's message joins the run that already waits. Now it is their request, not only the server's retry.
+          let held = false;
+          let commentId: string | undefined;
+          const parkOnce = async () => {
+            if (held) return;
+            held = true;
+            await hold();
+            if (!message) return;
             const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
               body: "Please go on." }).returning();
+            commentId = comment!.id;
             await queueOnly.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
               payload: { issueId, commentId: comment!.id }, requestedByActorType: "user", requestedByActorId: userId,
               contextSnapshot: { issueId, taskId: issueId, commentId: comment!.id, wakeCommentId: comment!.id,
                 wakeReason: "issue_commented", source: "issue.comment" } });
-          }
-          const heartbeat = heartbeatService(db);
+          };
+          if (boundary === "saved") await parkOnce();
+          await queueOnly.dispatchPendingNativeStatusWakeups({ companyId, requestId: retries[0]!.id });
+          if (boundary === "queued") await parkOnce();
+          const heartbeat = heartbeatService(db, {
+            beforeChatControlRecoveryCheck: async ({ stage }) => { if (stage === boundary) await parkOnce(); },
+            ...(boundary === "checkout" ? { beforeRunAttempt: parkOnce } : {}),
+          });
           await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
           await heartbeat.drainActiveRunExecutions();
-          const continued = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
-            .filter(row => row.contextSnapshot?.nativeStatusWakeIntentId === retries[0]!.id);
-          if (!late || message) {
+          expect(held).toBe(Boolean(late));
+          const runs = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+            .filter(row => row.contextSnapshot?.issueId === issueId && row.id !== runId);
+          const continued = runs.filter(row => row.contextSnapshot?.nativeStatusWakeIntentId === retries[0]!.id);
+          if (message) {
+            expect(commentId).toBeDefined();
+            expect(runs.filter(row => row.contextSnapshot?.wakeCommentId === commentId))
+              .toMatchObject([{ status: "succeeded", stdoutExcerpt: expect.stringContaining("continued") }]);
+            // Before claim the message joins the queued retry. After claim it needs a successor.
+            if (boundary === "queued" || boundary === "claim") {
+              expect(continued).toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: commentId },
+                stdoutExcerpt: expect.stringContaining("continued") }]);
+              return;
+            }
+          }
+          if (!late) {
             expect(continued).toMatchObject([{ status: "succeeded", stdoutExcerpt: expect.stringContaining("continued") }]);
             return;
           }
-          expect.soft(continued.map(row => ({ status: row.status, errorCode: row.errorCode, started: !!row.startedAt })))
-            .toEqual([{ status: "cancelled", errorCode: "issue_not_in_progress", started: false }]);
-          const [held] = await db.select().from(issues).where(eq(issues.id, issueId));
-          expect(held).toMatchObject({ status: late, executionRunId: null, unblockDescriptor: late === "blocked" ? board : null });
+          expect.soft(continued.map(row => ({ status: row.status, errorCode: row.errorCode, started: !!row.startedAt,
+            output: !!row.stdoutExcerpt?.includes("continued") }))).toEqual([{ status: "cancelled", errorCode: "issue_not_in_progress",
+              started: boundary === "checkout" || boundary === "dispatch", output: false }]);
+          if (message) return;
+          const [after] = await db.select().from(issues).where(eq(issues.id, issueId));
+          expect(after).toMatchObject({ status: late, executionRunId: null, checkoutRunId: null, unblockDescriptor: late === "blocked" ? board : null });
         } finally {
           await db.update(agents).set({ adapterType: worker!.adapterType, adapterConfig: worker!.adapterConfig }).where(eq(agents.id, agentId));
         }

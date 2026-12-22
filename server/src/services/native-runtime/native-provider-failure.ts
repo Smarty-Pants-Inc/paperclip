@@ -1,4 +1,5 @@
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
+import { deriveCommentId } from "../../modules/run-dispatch/domain/wake-context.js";
 import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure } from "@paperclipai/shared";
 
 /** The runner driver's provider code for a model Google refused for the connection. */
@@ -25,13 +26,15 @@ export function refusalKeepsStatus(status: string): boolean {
   return status === "blocked" || status === "backlog" || status === "in_review";
 }
 
-/**
- * The retry of a first flag is the server's own. A task that was put on hold after the retry was saved does not get it.
- * A person's message that joined the retry is their own request, so the caller leaves such a run alone.
- */
-export function flagRetryHeld(context: Record<string, unknown>, status: string): boolean {
+/** The retry of a first flag is the server's own, until a message joins it: then it is that person's or agent's request. */
+export function isOwnFlagRetry(context: Record<string, unknown>): boolean {
   const retry = context.nativeStatusRetry;
-  return !!retry && typeof retry === "object" && "unlessHeld" in retry && retry.unlessHeld === true && refusalKeepsStatus(status);
+  return !!retry && typeof retry === "object" && "unlessHeld" in retry && retry.unlessHeld === true && !deriveCommentId(context);
+}
+
+/** A hold can land after the retry was saved, even between claim, checkout and dispatch. */
+export function flagRetryHeld(context: Record<string, unknown>, status: string): boolean {
+  return isOwnFlagRetry(context) && refusalKeepsStatus(status);
 }
 
 // Shared by every provider whose selected model is rejected, so it names no specific connection.

@@ -19,7 +19,7 @@ import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } fro
 import { beforeCapTurn, capStart } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
-import { flagRetryHeld } from "../../../services/native-runtime/native-provider-failure.js";
+import { flagRetryHeld, isOwnFlagRetry } from "../../../services/native-runtime/native-provider-failure.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
@@ -852,7 +852,7 @@ export function createPostgresRunDispatchAdapter(
           ? "approval" : null,
       issueFound: issue !== null,
       continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))
-        || (issue && !wakeCommentId && !isInteractionWake && flagRetryHeld(context, issue.status))),
+        || (issue && flagRetryHeld(context, issue.status))),
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
@@ -1370,7 +1370,11 @@ export function createPostgresRunDispatchAdapter(
           resultJson: {
             ...parseObject(run.resultJson),
             stopReason: decision.errorCode,
-            ...(wait ? { cancellation: requestedRunCancellation(null, decision.reason) } : {}),
+            // Let preparation cleanup prove this was never dispatched, so input
+            // queued behind the held retry can run without reconciliation.
+            ...(wait || (expectedStatus === "running" && decision.errorCode === "issue_not_in_progress" &&
+              isOwnFlagRetry(parseObject(run.contextSnapshot)))
+              ? { cancellation: requestedRunCancellation(null, decision.reason) } : {}),
             ...(providerDispatchNotStarted && decision.errorCode === "issue_waiting_for_response"
               ? { preDispatchResponseWait: { version: 1, providerWorkStarted: false } }
               : {}),
