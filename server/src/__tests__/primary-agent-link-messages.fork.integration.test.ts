@@ -1047,6 +1047,30 @@ const support = await getEmbeddedPostgresTestSupport();
   const outboxRow = async (s: TestServer, messageId: string) =>
     (await s.db.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.messageId, messageId)))[0]!;
 
+  it("carries the first message of a link while the operator has turned new private tasks off", async () => {
+    const p = await linkedPerson("ingrid");
+    const before = process.env.PAPERCLIP_HIDDEN_SETTINGS;
+    process.env.PAPERCLIP_HIDDEN_SETTINGS = "tasks.privacy";
+    try {
+      // The setting is on: a person's own private task is refused, also one that names the thread's kind.
+      for (const extra of [{}, { originKind: "primary_agent_link", originId: p.link1 }]) {
+        const own = await request(s1.origin).post(`/api/companies/${w.a1}/issues`).set(asPerson(p.one))
+          .send({ title: "Only mine", visibility: "private", ...extra });
+        expect([own.status, own.body.code], JSON.stringify(own.body)).toEqual([403, "settings_operator_managed"]);
+      }
+      const sent = await send(s1, p.run, p.link1, { body: "Is the hall free on Friday?", idempotencyKey: "no-private-tasks" });
+      expect([sent.status, sent.body.state], JSON.stringify(sent.body)).toEqual([201, "delivered"]);
+    } finally {
+      if (before === undefined) delete process.env.PAPERCLIP_HIDDEN_SETTINGS; else process.env.PAPERCLIP_HIDDEN_SETTINGS = before;
+    }
+    // Still the person's alone, on both servers: a company's owner does not read it.
+    for (const [s, owner, linkId] of [[s1, w.owner1, p.link1], [s2, w.owner2, p.link2]] as const) {
+      const [thread] = await s.db.select().from(issues).where(eq(issues.id, (await threadOf(s, linkId))!));
+      expect(thread).toMatchObject({ visibility: "private", originKind: "primary_agent_link", originId: linkId });
+      expect((await request(s.origin).get(`/api/issues/${thread!.id}`).set(asPerson(owner))).status).toBe(404);
+    }
+  });
+
   it("shows the person who wrote, and names the thread to nobody else in the company", async () => {
     const p = await linkedPerson("hal");
     expect((await send(s1, p.run, p.link1, { body: "Which room is it?", idempotencyKey: "label" })).body.state).toBe("delivered");

@@ -12945,9 +12945,12 @@ export function issueService(db: Db) {
           }
         }
 
-        // A private root is private by its own mark. Inherited privacy and the welcome chat pass.
+        // A private root is private by its own mark. Inherited privacy and the welcome chat pass, and so does the thread of
+        // a person's primary agent link: the server alone makes it, no request or plugin can name its kind, and an open one
+        // would show one company's words to everybody in the other.
         if (issueData.visibility === "private" && !inheritedPrivateSubtree && !inPrivateProject && !inPrivateChannel &&
-          !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId) &&
+          !(issueData.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND && issueData.originId)) {
           assertNewPrivateRootAllowed("task");
         }
 
