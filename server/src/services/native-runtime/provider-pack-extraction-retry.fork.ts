@@ -33,6 +33,13 @@ const RM_FAILED = 1;
  * of this one sentence reach the log. */
 const DISK_EXCHANGED = "Directory renamed before its status could be extracted";
 
+const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+/** Later starts accept a pack in a sandbox by its own list. After a tar that put everything in and then reported a fault (modes and
+ * links undone), or a delete that was ended in the middle, the list can stand there without a whole pack: it goes, so that the
+ * next start puts the pack in again. A link is left alone: the pack it points to is another one's. */
+export const forgetProviderPackCommand = (targetPath: string) =>
+  `test -L ${quote(targetPath)} || rm -f -- ${quote(`${targetPath}/provider-pack.json`)}`;
+
 /** Runs `replace` (delete the target, send, unpack), and again only when tar itself reported the failure. While the disk is
  * exchanged a delete can fail too ("Directory not empty"), so after such a first try rm's own failure counts the same; the very
  * first delete keeps its own rule. A command that timed out, was killed or whose end is unknown may still be at work, so
@@ -41,6 +48,8 @@ export async function retryFailedProviderPackExtraction(input: {
   targetPath: string;
   signal?: AbortSignal;
   replace: () => Promise<void>;
+  /** Runs {@link forgetProviderPackCommand} in the sandbox. Its own failure changes nothing: the run ends with the first one. */
+  forget: () => Promise<unknown>;
 }): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -54,7 +63,11 @@ export async function retryFailedProviderPackExtraction(input: {
       logger.warn({ pack: posix.basename(input.targetPath), attempt, step, exitCode, timedOut, retryInMs,
         stderrBytes: Buffer.byteLength(stderr), diskExchanged: stderr.split(DISK_EXCHANGED).length - 1 },
       "Provider pack could not be replaced in the sandbox");
-      if (retryInMs === null) throw error;
+      if (retryInMs === null) {
+        // The very first delete keeps its own rule, one command: what it left is the old pack, which this start did not accept.
+        if (step === "unpack" || attempt > 1) await input.forget().catch(() => undefined);
+        throw error;
+      }
       // A cancelled pause ends with Node's own AbortError. The run is stored as cancelled by the signal's reason, so that goes out.
       await sleep(retryInMs, undefined, { signal: input.signal }).catch((failure: unknown) => { input.signal?.throwIfAborted(); throw failure; });
       input.signal?.throwIfAborted();

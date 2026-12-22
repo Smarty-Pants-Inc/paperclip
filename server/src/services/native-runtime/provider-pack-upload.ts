@@ -7,7 +7,7 @@ import { requiredProviderAssetNames } from "./provider-pack-compatibility.js";
 import type { PackProvider, ProviderPackIdentity } from "./remote-provider-pack-verification.js";
 import { resolveProviderPackUploadSource } from "./retained-provider-pack-source.js";
 import { providerPackExtractionProbe } from "./provider-pack-extraction.js";
-import { retryFailedProviderPackExtraction, stalePackDeleteFailed } from "./provider-pack-extraction-retry.fork.js";
+import { forgetProviderPackCommand, retryFailedProviderPackExtraction, stalePackDeleteFailed } from "./provider-pack-extraction-retry.fork.js";
 import { providerPackLayersArgument } from "./provider-pack-layers.js";
 
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -91,7 +91,9 @@ export async function uploadVerifiedProviderPack(input: {
     throw new Error("runner_remote_provider_artifact_incompatible: stale provider pack could not be replaced");
   }
   // Fork: tar fails when a woken sandbox's restored disk takes its place meanwhile, so the whole replacement gets another try.
-  await retryFailedProviderPackExtraction({ targetPath: input.targetPath, signal: input.signal, replace: async () => {
+  await retryFailedProviderPackExtraction({ targetPath: input.targetPath, signal: input.signal, forget: () => input.runner.execute({
+    command: "sh", args: ["-c", forgetProviderPackCommand(input.targetPath)], cwd: input.cwd, bypassSession: true, timeoutMs: 10_000 }),
+  replace: async () => {
   const cleared = await measure("provider_pack.clear_stale", () => input.runner.execute({
     command: "sh", args: ["-c", `rm -rf -- ${quote(input.targetPath)}`],
     // Smarty seam: a multi-gigabyte old pack on a busy sandbox can outlast 10 s (the reason for e1e16dd3, reverted).
