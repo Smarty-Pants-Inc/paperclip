@@ -190,8 +190,9 @@ function isRowOnlyActivity({ action, details }: Record<string, unknown>): boolea
     case "runner.artifact_install":
       return outcome === "started" || outcome === "completed";
     case "runner.api_called":
-      // An open chat reads the receipt of a deleted task, to mark the task it had created.
-      return outcome === "succeeded" && operationId !== "DELETE /api/issues/{id}";
+      // Sent live: the receipt of a change to a task, other than a comment on it. While a reply runs, the task's open page
+      // leaves the task's own event for later and reads the new title, status or owner on this one; a chat marks a deleted task.
+      return outcome === "succeeded" && !/ \/api\/issues\/\{\w+\}(?!\/comments)/.test(String(operationId));
     default:
       return false;
   }
