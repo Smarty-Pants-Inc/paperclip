@@ -3056,6 +3056,13 @@ export async function executeNativeSession(
           sandboxStop: sandbox?.sandboxStop ?? "not_requested",
         }));
       }
+      // Fork: Pi checks its catalog while opening the saved thread. A different
+      // model (or pack) can open it later; replacing it would lose the conversation.
+      const refusal = recovery.providerFailure;
+      if (input.provider.kind === "pi_rpc" && refusal?.provider === "pi_rpc" && refusal.phase === "startup" &&
+          refusal.category === "model_unavailable" && refusal.retryability === "requires_action") {
+        throw withProviderFailure(new Error("native_session_recovery_failed: Pi refused the selected model"));
+      }
       const governedWaitFollowUpLostState = !replacementAllowed && await governedWaitFollowUpMayStartFresh({
         input,
         checkpoint: providerRecoveryCheckpoint,
