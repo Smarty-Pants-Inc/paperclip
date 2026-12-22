@@ -504,12 +504,16 @@ dependencies; unsupported entries fail the save.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.
+<<<<<<< 2915f192afca5a8321ab6961344e19afa1918422
 Unreferenced superseded versions receive a seven-day grace.
 `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_SUPERSEDED_GRACE_HOURS` sets a shorter one,
 in whole hours from 24 to 168, only for a save that a newer save replaces. That
 deadline is written when the newer save commits, and an existing deadline is not
 rewritten. Versions the cleanup pass schedules itself, and unfinished uploads,
 keep seven days. The grace never replaces the checks below. Before cleanup a
+=======
+Unreferenced superseded versions receive a seven-day grace. Before cleanup a
+>>>>>>> fe4a5389cb8c9bcf60c717954d8e530a3fb9fe21
 published save needs a readable committed descendant in the same workspace
 or an explicit owner retirement receipt. Deleting a workspace, losing its
 pointer or retiring an unfinished upload is not such a receipt. Unproven

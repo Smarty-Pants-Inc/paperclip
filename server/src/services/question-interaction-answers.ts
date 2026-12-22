@@ -4,6 +4,7 @@ import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "
 import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
+<<<<<<< 2915f192afca5a8321ab6961344e19afa1918422
 // Historical dual forms may offer a written answer only in storage; that pending answer path stays usable (new creation rejects the mismatch).
 const takesWords = (stored?: AskUserQuestionsPayload["questions"][number]) => stored?.allowOther === true || Boolean(stored?.options.some((option) => option.freeText));
 
@@ -11,6 +12,11 @@ const takesWords = (stored?: AskUserQuestionsPayload["questions"][number]) => st
 const isAcknowledgement = ({ questionSet, questions }: AskUserQuestionsPayload, question: PaperclipQuestionSetPayload["questions"][number] | undefined) =>
   questionSet?.questions.length === 1 && question?.answerMode === "single_select" && question.required && question.options?.length === 1 && !question.customAnswer
     && !takesWords(questions.find((stored) => stored.id === question.id));
+=======
+// Ours: an acknowledgement (the form's only question: required, one option, no customAnswer) has one answer, so it gets no implicit Other.
+const isAcknowledgement = (questionSet: PaperclipQuestionSetPayload | undefined, question: PaperclipQuestionSetPayload["questions"][number] | undefined) =>
+  questionSet?.questions.length === 1 && question?.answerMode === "single_select" && question.required && question.options?.length === 1 && !question.customAnswer;
+>>>>>>> fe4a5389cb8c9bcf60c717954d8e530a3fb9fe21
 
 // A live provider or app question: its payload is the asker's, and the asker waits for the answer.
 const isLiveQuestion = (payload: AskUserQuestionsPayload, idempotencyKey?: string | null) =>
@@ -18,7 +24,11 @@ const isLiveQuestion = (payload: AskUserQuestionsPayload, idempotencyKey?: strin
 
 // Ours: an acknowledgement asked with `none` has no one waiting for its answer: the answer is recorded and starts no run.
 export const answerStartsNoRun = ({ payload, idempotencyKey, continuationPolicy }: Pick<AskUserQuestionsInteraction, "payload" | "idempotencyKey" | "continuationPolicy">) =>
+<<<<<<< 2915f192afca5a8321ab6961344e19afa1918422
   continuationPolicy === "none" && !isLiveQuestion(payload, idempotencyKey) && isAcknowledgement(payload, payload.questionSet?.questions[0]);
+=======
+  continuationPolicy === "none" && !isLiveQuestion(payload, idempotencyKey) && isAcknowledgement(payload.questionSet, payload.questionSet?.questions[0]);
+>>>>>>> fe4a5389cb8c9bcf60c717954d8e530a3fb9fe21
 
 export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
   if (isLiveQuestion(payload, idempotencyKey)) return payload;

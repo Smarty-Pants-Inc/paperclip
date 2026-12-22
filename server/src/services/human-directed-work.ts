@@ -21,8 +21,12 @@ export async function withHumanDirectedWork(
   // Reassignment cancels the old request records in the assignment transaction.
   // Neither those records nor cancelled executions can lend authority to retries.
   // UNION ends a malformed retry cycle without a cap; LIMIT 1 keeps each retry link a primary-key lookup.
+<<<<<<< 2915f192afca5a8321ab6961344e19afa1918422
   // Fork: a run's saved context can be megabytes. Read its task id once: OFFSET 0 keeps the read from being
   // inlined into the comparison, which a generic plan may repeat for every task the agent holds.
+=======
+  const runIssueId = textAsUuid(sql`coalesce(r.context_snapshot->>'issueId', r.context_snapshot->>'taskId')`);
+>>>>>>> fe4a5389cb8c9bcf60c717954d8e530a3fb9fe21
   const wakeIssueId = sql`coalesce(w.payload->>'issueId', w.payload->>'taskId',
     w.payload->'_paperclipWakeContext'->>'issueId', w.payload->'_paperclipWakeContext'->>'taskId')`;
   const [issue] = await db.execute<{ id: string }>(sql`
