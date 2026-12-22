@@ -1288,27 +1288,10 @@ function readStartupCancellationErrorCode(resultJson: Record<string, unknown> | 
 /** Shown to people on a run that restart recovery ended: plain words only. */
 const ENDED_RUN_NEXT_ACTION = "This run stopped before it finished. Your saved work is kept.";
 
-/** A newer run of the task that follows this one, unless it ended before starting work. */
-async function newerTaskRun(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId">, issueId: string) {
-  const source = alias(heartbeatRuns, "native_retry_source");
-  const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .innerJoin(source, and(eq(source.companyId, run.companyId), eq(source.id, run.id)))
-    .where(and(
-      eq(heartbeatRuns.companyId, run.companyId),
-      or(gt(heartbeatRuns.createdAt, source.createdAt), and(
-        eq(heartbeatRuns.createdAt, source.createdAt), gt(heartbeatRuns.id, source.id),
-      )),
-      or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
-        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
-      sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
-    )).limit(1);
-  return newer ?? null;
-}
-
-/** Settles the scheduled-resume notice of a retired retry that a newer run
- * follows. The pass that settles holds leaves such a run alone, so the notice
- * would stay open. Only the run's own agent-held notice is closed: never
- * another run's, nor one that a person or the system took over. */
+/** Settles the scheduled-resume notice of a retry that a newer run superseded.
+ * The pass that settles holds skips a run with a recorded successor, so the
+ * notice would stay open. Only the run's own agent-held notice is closed:
+ * never another run's, nor one that a person or the system took over. */
 async function settleSupersededResumeNotice(tx: Db, scope: { companyId: string; issueId: string; runId: string }) {
   const [notice] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, scope.companyId),
@@ -1316,6 +1299,7 @@ async function settleSupersededResumeNotice(tx: Db, scope: { companyId: string; 
     sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
     eq(issueRecoveryActions.ownerType, "agent"),
+    sql`${issueRecoveryActions.evidence}->>'runId' = ${scope.runId}`,
     sql`${issueRecoveryActions.wakePolicy}->>'kind' = 'resume_native_run'`,
     sql`${issueRecoveryActions.wakePolicy}->>'runId' = ${scope.runId}`,
   )).for("update").limit(1);
@@ -1472,9 +1456,9 @@ async function retireRetryableNativeRun(
       ),
     );
 
-  // Without a newer run, the pass that settles holds still decides a cancelled
-  // retry's notice, and may continue the task from it.
-  if (outcome.kind === "superseded" || await newerTaskRun(tx, run, coordinator.issueId)) {
+  // A cancelled retry records no successor: the pass that settles holds still
+  // decides its notice, and links it to the run's workspace recovery.
+  if (outcome.kind === "superseded") {
     await settleSupersededResumeNotice(tx, { companyId: run.companyId, issueId: coordinator.issueId, runId: run.id });
   }
 
@@ -1903,7 +1887,18 @@ export async function claimNativeRestartRecoveries(input: {
       // the ownership checks below resolve its controller.
       let supersededByRunId: string | null = null;
       if (failedRemoteRetry || lockLostBootstrapRetry) {
-        const newer = await newerTaskRun(tx as unknown as Db, row.run, issue.id);
+        const source = alias(heartbeatRuns, "native_retry_source");
+        const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+          .innerJoin(source, and(eq(source.companyId, row.run.companyId), eq(source.id, row.run.id)))
+          .where(and(
+            eq(heartbeatRuns.companyId, row.run.companyId),
+            or(gt(heartbeatRuns.createdAt, source.createdAt), and(
+              eq(heartbeatRuns.createdAt, source.createdAt), gt(heartbeatRuns.id, source.id),
+            )),
+            or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
+              sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+            sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
+          )).limit(1);
         if (newer) {
           if (lockLostBootstrapRetry) {
             if (input.liveRunExecutions?.has(row.run.id)) {
