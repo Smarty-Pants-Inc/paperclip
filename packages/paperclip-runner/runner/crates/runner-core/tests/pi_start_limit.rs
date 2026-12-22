@@ -263,3 +263,36 @@ fn expect_late_answer_goes_on(waits: Value, answer_ms: u64) {
     assert_eq!(conversation.calls("turn/start"), 2);
     runner.shutdown().unwrap();
 }
+
+/// The longer wait for a machine whose disk is still coming back. Only a Runner that ends a start on a stop reads it.
+const RESTORING_MS: u64 = 162_000;
+
+#[test]
+fn a_disk_that_is_still_coming_back_gives_the_start_the_longer_wait() {
+    expect_limit(
+        json!({ "providerStartWaitMs": ADMISSION_MS, "providerStartRestoringWaitMs": RESTORING_MS }),
+        150_000 - 2_000,
+    );
+    // Outside 60,000 to 600,000, or no whole number: as if it were not there.
+    for other in [
+        json!(59_999),
+        json!(600_001),
+        json!(-1),
+        json!(162_000.5),
+        json!("162000"),
+        json!(null),
+    ] {
+        expect_limit(
+            json!({ "providerStartWaitMs": ADMISSION_MS, "providerStartRestoringWaitMs": other }),
+            48_000 - 2_000,
+        );
+    }
+}
+
+#[test]
+fn a_pi_that_answers_after_the_ordinary_limit_goes_on_while_the_disk_is_coming_back() {
+    expect_late_answer_goes_on(
+        json!({ "providerStartWaitMs": ADMISSION_MS, "providerStartRestoringWaitMs": RESTORING_MS }),
+        52_000,
+    );
+}
