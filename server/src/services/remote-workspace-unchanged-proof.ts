@@ -66,6 +66,8 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   callerOwnsWriter?: boolean;
   /** The caller is the recovery/save path itself and will settle any restore hold. */
   allowWithRequiredWorkspaceRecovery?: boolean;
+  // Fork: settlement must prove an undelivered attach on this exact stopped lease.
+  retiredAttachmentOnly?: boolean;
   isSavedRepository: (repository: Repository) => boolean;
 }): Promise<{ proven: true; baseline: UnchangedBaseline } | { proven: false; reason: UnchangedProofRefusal }> {
   const { workspace, authority } = input;
@@ -97,7 +99,14 @@ export async function proveRemoteWorkspaceUnchanged(tx: Pick<Db, "select">, inpu
   // A follow-up stopped before its first turn has the same proof in its own journal.
   const stoppedFollower = failedBeforeTurn === null
     && await stoppedFollowerDidNoProviderWork(tx, { companyId: workspace.companyId, runId }) !== null;
-  const beforeProviderTurn = failedBeforeTurn !== null || stoppedFollower
+  if (input.retiredAttachmentOnly) {
+    const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
+    const proof = await preTurnFailure(tx, { companyId: workspace.companyId, runId });
+    const location = authority.location;
+    if (!proof || !("retiredLeases" in proof) || !proof.retiredLeases.some(lease =>
+      lease.id === location.leaseId && lease.providerLeaseId === location.providerLeaseId)) return { proven: false, reason: "runner_commanded" };
+  }
+  const beforeProviderTurn = input.retiredAttachmentOnly || failedBeforeTurn !== null || stoppedFollower
     || await runnerEndpointNeverAcquired(tx, run);
   // A recorded provider session is the run's own, except the session a warm follow-up inherited: when the
   // controller refused its turn before sending it (refused-turn-follower.ts), or when a Stop ended it before any

@@ -22,7 +22,7 @@ import { notFound } from "../errors.js";
 import { visibleIssueCondition } from "../services/issue-visibility.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
 import { assertCompanyAccess } from "./authz.js";
-import { dashboardActivityCondition } from "../services/responsibility-privacy.js";
+import { actsForThePerson, dashboardActivityCondition, dashboardAuditConversationCondition, dashboardConversationCondition } from "../services/responsibility-privacy.js";
 
 type CompanyUserRow = {
   id: string;
@@ -363,6 +363,7 @@ export function userProfileRoutes(db: Db) {
           and(
             eq(issues.companyId, companyId),
             visibleIssueCondition(),
+            dashboardConversationCondition(req.actor), // Fork: a link thread is listed only to its own readers.
             userIssueInvolvementSql(companyId, userId),
           ),
         )
@@ -387,6 +388,8 @@ export function userProfileRoutes(db: Db) {
             eq(activityLog.actorId, userId),
             // As the company feed: a person's own private entries (their links, say) show to them only.
             dashboardActivityCondition(req.actor.type === "board" ? req.actor.userId : null),
+            // Fork: nor do the entries of a link thread.
+            dashboardAuditConversationCondition(req.actor.type === "board" ? req.actor.userId : null, { actsForPerson: actsForThePerson(req.actor) }),
           ),
         )
         .orderBy(desc(activityLog.createdAt))
