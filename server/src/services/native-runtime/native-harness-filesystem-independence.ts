@@ -78,14 +78,17 @@ async function databaseFacts(db: Db, input: Scope, lock: boolean, webOnly = fals
   const [selection] = await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, input.companyId),
     eq(agentTaskSessions.id, input.selectedSessionId), eq(agentTaskSessions.adapterType, "paperclip_runner")));
   if (!selection?.lastRunId || !/^[a-f0-9]{64}$/.test(input.scopeDigest)) fail();
-  const [anchor] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+  const [selected] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, selection.agentId), eq(heartbeatRuns.id, selection.lastRunId)));
-  if (!anchor?.nativeIssueId || !anchor.nativeSessionId || anchor.runtimeMode !== "native") fail();
+  if (!selected?.nativeIssueId || !selected.nativeSessionId || selected.runtimeMode !== "native") fail();
   const runsQuery = db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
-    eq(heartbeatRuns.agentId, selection.agentId), eq(heartbeatRuns.nativeIssueId, anchor.nativeIssueId),
-    eq(heartbeatRuns.nativeSessionId, anchor.nativeSessionId))).orderBy(asc(heartbeatRuns.id)).limit(501);
+    eq(heartbeatRuns.agentId, selection.agentId), eq(heartbeatRuns.nativeIssueId, selected.nativeIssueId),
+    eq(heartbeatRuns.nativeSessionId, selected.nativeSessionId))).orderBy(asc(heartbeatRuns.id)).limit(501);
   const runs = await runsQuery;
   if (!runs.length || runs.length > 500) fail();
+  // The locked check below covers `runs`, so the row the caller decides on must come from the same read.
+  const anchor = runs.find(run => run.id === selected.id);
+  if (!anchor?.nativeIssueId || !anchor.nativeSessionId) fail();
   if (lock) for (const run of runs) if (!await tryLockNativeWorkspaceFinalization(db, { companyId: input.companyId, runId: run.id })) fail();
   const ownersQuery = db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, input.companyId),
     inArray(nativeRunFinalizations.runId, runs.map(run => run.id)))).orderBy(asc(nativeRunFinalizations.runId));
