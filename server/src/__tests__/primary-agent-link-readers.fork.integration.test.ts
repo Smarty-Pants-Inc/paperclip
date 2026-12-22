@@ -152,6 +152,21 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     }
   }, 60_000);
 
+  it("a person's page lists the link thread to that person only, signed in", async () => {
+    const words = `Marrowlight ${randomUUID()}`, ada = await signedIn(w.ada), token = `board-${randomUUID()}`;
+    expect((await call(ada, `/api/issues/${w.thread}/comments`, { body: words })).status).toBe(201);
+    await server.db.insert(boardApiKeys).values({ userId: w.ada, name: "Made-up key", keyHash: sha256(token) });
+    const profile = async (reader: Reader) => {
+      const answer = await call(reader, `/api/companies/${w.companyId}/users/${w.ada}/profile`);
+      return { status: answer.status, thread: answer.text.includes(words) || holds(answer.text), herOwnPage: answer.text.includes('"recentActivity"') };
+    };
+    expect.soft(await profile(ada)).toEqual({ status: 200, thread: true, herOwnPage: true });
+    for (const [name, reader] of [["a member", await signedIn(w.ben)], ["the owner", await signedIn(w.olu)], ["an instance admin", await signedIn(w.ivy)], ["the owner's agent", asAgent(w.olusAgent, w.olusRun, w.olu)],
+      ["a key that acts as her", { authorization: `Bearer ${token}` }]] as const) {
+      expect.soft({ name, ...await profile(reader) }).toEqual({ name, status: 200, thread: false, herOwnPage: true });
+    }
+  }, 60_000);
+
   it("an agent's session list and runtime state leave the thread out for the owner, the owner's agent and an instance admin", async () => {
     const { db } = server, { companyId, adasAgent } = w;
     const session = (agentId: string, taskKey: string, lastRunId: string | null, words: string, minutes: number) => ({ companyId, agentId, adapterType: "paperclip_runner",
