@@ -58,11 +58,11 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq, is } from "drizzle-orm";
+import { and, eq, is } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
-import { forbidden } from "../errors.js";
+import { conflict, forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
@@ -625,7 +625,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     },
 
     updateGeneral: async (patch: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
-      const save = async (runner: InstanceSettingsWriteDb) => {
+      const save = async (runner: InstanceSettingsWriteDb, attempt = 1): Promise<InstanceSettings> => {
       const current = await getOrCreateRow(runner);
       const consumers = Object.hasOwn(patch, "executionMode")
         ? await lockHeldNativeSettingsConsumers(runner as Db) : undefined;
@@ -645,8 +645,14 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           general: { ...nextGeneral },
           updatedAt: now,
         })
-        .where(eq(instanceSettings.id, current.id))
+        // All general settings share this column. Write only over what was read, so a change that another request or
+        // server process stored in between is kept: read it and apply this patch to it instead.
+        .where(and(eq(instanceSettings.id, current.id), eq(instanceSettings.general, current.general)))
         .returning();
+      if (!updated) {
+        if (attempt >= 20) throw conflict("Instance settings are being changed by other requests. Try again.");
+        return save(runner, attempt + 1);
+      }
       await announceInstanceSettingsChange(runner);
       // Feedback held while sharing was not allowed resumes once it is, without a new vote. Compared as the effective
       // values the feedback export reads (operator defaults applied), so a change back to the default wakes it too.
@@ -656,14 +662,14 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         publishDatabaseWorkSettled(runner, DELIVERY_QUEUES.feedback);
         if (!is(runner, PgTransaction)) await publishDatabaseWorkHint(runner, DELIVERY_QUEUES.feedback).catch(() => undefined);
       }
-      const settings = toInstanceSettings(updated ?? current);
+      const settings = toInstanceSettings(updated);
       if (Object.hasOwn(patch, "executionMode")) {
         await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);
       }
       return settings;
       };
       // Only execution-policy writes need to commit with held-turn retirement.
-      return Object.hasOwn(patch, "executionMode") ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db);
+      return Object.hasOwn(patch, "executionMode") ? retryDeadlockedTransactionOnce(() => db.transaction(tx => save(tx))) : save(db);
     },
 
     updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
