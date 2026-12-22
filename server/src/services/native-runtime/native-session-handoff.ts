@@ -7,7 +7,7 @@ import { maskProviderCredentials, providerInputRedactor, providerTextPrefix } fr
 import { ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, withoutLegacyRunLines } from "../issue-continuation-summary.js";
 import { buildLowTrustSourceTrust, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
-import { fastResponseHistoryBody } from "@paperclipai/shared";
+import { fastResponseHistoryBody, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { modelFacingObject, type ModelFacingObject } from "@paperclipai/adapter-utils/model-facing-history";
 
 export const NATIVE_HANDOFF_MAX_BYTES = 24_000;
@@ -79,7 +79,7 @@ export async function buildNativeSessionHandoff(input: {
   const { db, companyId, issueId, agentId } = input;
   const [issue] = await db.select({
     id: issues.id, companyId: issues.companyId, projectId: issues.projectId,
-    executionPolicy: issues.executionPolicy, conversationAgentId: issues.conversationAgentId,
+    executionPolicy: issues.executionPolicy, conversationAgentId: issues.conversationAgentId, originKind: issues.originKind,
     generation: issues.conversationSessionGeneration, boundaryId: issues.conversationBoundaryCommentId,
   }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, companyId), eq(issues.assigneeAgentId, agentId))).limit(1);
   if (!issue || (issue.conversationAgentId && issue.conversationAgentId !== agentId)) return null;
@@ -123,9 +123,11 @@ export async function buildNativeSessionHandoff(input: {
     case when ${heartbeatRuns.runtimeMode} = 'legacy' then coalesce(${heartbeatRuns.resultJson}->>'summary', ${heartbeatRuns.resultJson}->>'result') end,
     ${heartbeatRuns.nextAction}, '')`;
   const [origin, recent, decisions, replies, savedDocuments, runSummaries] = await Promise.all([
-    // Fork: the original request is a person's own word, so a user wrote it. A link message or a system line never stands here.
-    db.select(commentFields).from(issueComments).where(and(commentScope, isNull(issueComments.authorAgentId), isNotNull(issueComments.authorUserId),
-      sql`coalesce(${issueComments.authorType}, 'user') = 'user'`, sql`${issueComments.metadata} -> 'primaryAgentLink' is null`))
+    // Fork: in the thread of a primary agent link the original request is the person's own word, so a user wrote it: a link message or a
+    // system line never stands there. Elsewhere the first word may have no author here: an email that came in is a system line.
+    db.select(commentFields).from(issueComments).where(and(commentScope, isNull(issueComments.authorAgentId),
+      issue.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND ? and(isNotNull(issueComments.authorUserId),
+        sql`coalesce(${issueComments.authorType}, 'user') = 'user'`, sql`${issueComments.metadata} -> 'primaryAgentLink' is null`) : undefined))
       .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1),
     db.select(commentFields).from(issueComments).where(commentScope)
       .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(LIMIT + EARLIER_LIMIT + 1),

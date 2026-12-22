@@ -21,6 +21,7 @@ import {
 import { createApp } from "../app.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { readHeartbeatWakeComments } from "../services/heartbeat/run-preparation.js";
+import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -301,6 +302,18 @@ const support = await getEmbeddedPostgresTestSupport();
     await heartbeat.drainActiveRunExecutions();
     await finish(alder);
   }, 150_000);
+
+  it("keeps an email as the original request of its ordinary task, although no user wrote it there", async () => {
+    const issueId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: w.a2, issueNumber: 900, identifier: `MAIL-${issueId.slice(0, 6)}`, title: "Question by email", status: "todo", assigneeAgentId: w.adaA2, responsibleUserId: w.ada });
+    // As the email channel keeps a message that came in: a line of the system, with no author.
+    const email = "**Email from guest@example.test**\n\nMay we have the small studio on Friday?";
+    await db.insert(issueComments).values({ companyId: w.a2, issueId, authorType: "system", body: email, createdAt: new Date(Date.now() - 60_000) });
+    await db.insert(issueComments).values({ companyId: w.a2, issueId, authorType: "user", authorUserId: w.ada, body: "Please answer them.", createdAt: new Date(Date.now() - 30_000) });
+    const text = await buildNativeSessionHandoff({ db, companyId: w.a2, issueId, agentId: w.adaA2, before: new Date() });
+    const entries = (JSON.parse(text!.split("\n").at(-1)!) as { entries: Array<{ kind: string; body: string }> }).entries;
+    expect(entries.map(({ kind, body }) => [kind, body])).toEqual([["original_request", email], ["message", "Please answer them."]]);
+  }, 60_000);
 
   it("puts the words of a link thread into no run but that thread's own, of the agent that is its person's primary agent now", async () => {
     const receiverOrigin = `http://127.0.0.1:${(receiver.address() as AddressInfo).port}`;
