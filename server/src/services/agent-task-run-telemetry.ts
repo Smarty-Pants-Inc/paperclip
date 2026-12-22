@@ -121,6 +121,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   environment_provider_unavailable: "provider_error",
   codex_transient_upstream: "provider_error",
   provider_failed: "provider_error",
+  run_stalled: "provider_error",
   native_turn_prompt_exceeds_command_bound: "waiting_for_person",
   issue_waiting_for_response: "waiting_for_person",
   claude_cli_version_incompatible: "waiting_for_person",
