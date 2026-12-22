@@ -64,6 +64,7 @@ import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
+import { primaryAgentLinkSettingsAfterCommitHook, primaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
 const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema.strip();
@@ -484,34 +485,46 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   // back to the schema default (see stripOperatorGeneralEchoes).
   const operatorDefaults = getOperatorSettingDefaults(options.runtimeEnv ?? process.env);
 
-  function toGeneralView(raw: unknown): InstanceGeneralSettings {
-    return applyOperatorGeneralDefaults(normalizeGeneralSettings(raw), operatorDefaults);
+  type StoredSettings = Pick<typeof instanceSettings.$inferSelect, "general" | "primaryAgentLinksStopped">;
+  type StoredExperimental = Pick<typeof instanceSettings.$inferSelect, "experimental" | "primaryAgentLinksEnabled">;
+
+  function toGeneralView(row: StoredSettings): InstanceGeneralSettings {
+    return {
+      ...applyOperatorGeneralDefaults(normalizeGeneralSettings(row.general), operatorDefaults),
+      // Absent => links run; only carry through the kill switch while it is on.
+      ...(row.primaryAgentLinksStopped ? { primaryAgentLinksStopped: true } : {}),
+    };
   }
 
-  function projectExperimental(raw: unknown): InstanceExperimentalSettingsWithManaged {
+  function projectExperimental(row: StoredExperimental): InstanceExperimentalSettingsWithManaged {
+    const raw: unknown = row.experimental;
     const stored = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     const defaults = staging ? { ...managedConfig?.features, ...stored } : raw;
     const { experimental, managedKeys } = applyManagedExperimentalOverlay(
-      applyCloudCatalogDefaults(normalizeExperimentalSettings(defaults), defaults, managedConfig),
+      {
+        ...applyCloudCatalogDefaults(normalizeExperimentalSettings(defaults), defaults, managedConfig),
+        // The links guard is its own column, on unless an instance admin turned it off.
+        enablePrimaryAgentLinks: row.primaryAgentLinksEnabled,
+      },
       enforcedManagedConfig,
     );
     // Self-hosted responses stay byte-identical: no managedKeys field at all.
     return managedConfig ? { ...experimental, managedKeys } : experimental;
   }
 
-  function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
-    const experimental = projectExperimental(raw);
+  function toExperimentalView(row: StoredExperimental): InstanceExperimentalSettingsWithManaged {
+    const experimental = projectExperimental(row);
     if (!options.runtimeEnv) {
       setResolvedCloudTrialInferenceEnabled(experimental.enableCloudTrialInference === true);
     }
     return experimental;
   }
 
-  function toInstanceSettings(row: typeof instanceSettings.$inferSelect, experimental = toExperimentalView(row.experimental)): InstanceSettings {
+  function toInstanceSettings(row: typeof instanceSettings.$inferSelect, experimental = toExperimentalView(row)): InstanceSettings {
     return {
       id: row.id,
       defaultEnvironmentId: row.defaultEnvironmentId ?? null,
-      general: toGeneralView(row.general),
+      general: toGeneralView(row),
       experimental,
       createdAt: new Date(row.createdAt.getTime()),
       updatedAt: new Date(row.updatedAt.getTime()),
@@ -608,20 +621,21 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       readOptions?: { db?: InstanceSettingsWriteDb },
     ): Promise<InstanceGeneralSettings> => {
       const row = await getCachedRow(readOptions?.db);
-      return toGeneralView(row.general);
+      return toGeneralView(row);
     },
 
     getExperimentalReadOnly: async (runner: Pick<Db, "select"> = db): Promise<InstanceExperimentalSettingsWithManaged> => {
-      const [row] = await runner.select({ experimental: instanceSettings.experimental }).from(instanceSettings)
-        .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
-      return toExperimentalView(row?.experimental);
+      const [row] = await runner.select({
+        experimental: instanceSettings.experimental, primaryAgentLinksEnabled: instanceSettings.primaryAgentLinksEnabled,
+      }).from(instanceSettings).where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+      return toExperimentalView(row ?? { experimental: {}, primaryAgentLinksEnabled: true });
     },
 
     getExperimental: async (
       readOptions?: { db?: InstanceSettingsWriteDb },
     ): Promise<InstanceExperimentalSettingsWithManaged> => {
       const row = await getCachedRow(readOptions?.db);
-      return toExperimentalView(row.experimental);
+      return toExperimentalView(row);
     },
 
     updateGeneral: async (patch: PatchInstanceGeneralSettings): Promise<InstanceSettings> => {
@@ -643,6 +657,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         .update(instanceSettings)
         .set({
           general: { ...nextGeneral },
+          // Written only by a save that names it: no other save, and no older build, touches the kill switch.
+          ...(Object.hasOwn(patch, "primaryAgentLinksStopped") ? { primaryAgentLinksStopped: patch.primaryAgentLinksStopped === true } : {}),
           updatedAt: now,
         })
         .where(eq(instanceSettings.id, current.id))
@@ -650,8 +666,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       await announceInstanceSettingsChange(runner);
       // Feedback held while sharing was not allowed resumes once it is, without a new vote. Compared as the effective
       // values the feedback export reads (operator defaults applied), so a change back to the default wakes it too.
-      if (toGeneralView(nextGeneral).feedbackDataSharingPreference === "allowed"
-        && toGeneralView(storedGeneral).feedbackDataSharingPreference !== "allowed") {
+      if (toGeneralView({ ...current, general: { ...nextGeneral } }).feedbackDataSharingPreference === "allowed"
+        && toGeneralView({ ...current, general: { ...storedGeneral } }).feedbackDataSharingPreference !== "allowed") {
         // As the settings change itself is announced: locally, and to other server processes (the controller).
         publishDatabaseWorkSettled(runner, DELIVERY_QUEUES.feedback);
         if (!is(runner, PgTransaction)) await publishDatabaseWorkHint(runner, DELIVERY_QUEUES.feedback).catch(() => undefined);
@@ -660,13 +676,29 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       if (Object.hasOwn(patch, "executionMode")) {
         await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);
       }
+      const linksWereStopped = current.primaryAgentLinksStopped;
+      const linksStopped = (updated ?? current).primaryAgentLinksStopped;
+      const linkSwitchHook = primaryAgentLinkSettingsSwitchHook();
+      linkSwitch = null;
+      if (linksWereStopped !== linksStopped && linkSwitchHook) {
+        await linkSwitchHook(runner as Db, { kind: "kill_switch", on: linksStopped });
+        linkSwitch = { kind: "kill_switch", on: linksStopped };
+      }
       return settings;
       };
-      // Only execution-policy writes need to commit with held-turn retirement.
-      return Object.hasOwn(patch, "executionMode") ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db);
+      // Only a real change of the links' kill switch is passed on, after the commit; saving its value again is not.
+      let linkSwitch: { kind: "kill_switch"; on: boolean } | null = null;
+      // Execution-policy writes commit with held-turn retirement; the links' kill switch with the links' stop history.
+      const saved = await (Object.hasOwn(patch, "executionMode") || Object.hasOwn(patch, "primaryAgentLinksStopped")
+        ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db));
+      const afterCommit = primaryAgentLinkSettingsAfterCommitHook();
+      if (linkSwitch && afterCommit) await afterCommit(db as Db, linkSwitch);
+      return saved;
     },
 
     updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
+      // Only a real change of the links' guard is passed on, after the commit; saving its value again is not.
+      let linkSwitch: { kind: "links_enabled"; on: boolean } | null = null;
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
         // Retired always-on keys are ignored on read, so an old client's write must not be rejected.
         if (key === "enablePublicMcp" || key === "enableAwsConnector" || key === "enableGitHubReviewBots") continue;
@@ -679,7 +711,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       const current = await getOrCreateRow();
       // Guarded Cloud flags stay absent from the row unless chosen, so the
       // read-time catalog default keeps applying (see stripCloudCatalogDefaultEchoes).
-      const currentView = projectExperimental(current.experimental);
+      const currentView = projectExperimental(current);
       const nextExperimental = staging
         ? applyExperimentalSettingsPatch(currentView, patch, options)
         : stripCloudCatalogDefaultEchoes(
@@ -696,8 +728,11 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           }
         }
       }
+      // The links guard is a column of its own (below), written only by a save that names it.
+      delete nextExperimental.enablePrimaryAgentLinks;
+      const linksGuard = typeof patch.enablePrimaryAgentLinks === "boolean" ? { primaryAgentLinksEnabled: patch.enablePrimaryAgentLinks } : {};
       const now = new Date();
-      const nextView = projectExperimental(nextExperimental);
+      const nextView = projectExperimental({ ...current, ...linksGuard, experimental: { ...nextExperimental } });
       const [updated] = await db.transaction(async tx => {
         const consumers = Object.hasOwn(patch, "enableManagedSandboxOnly") ||
           currentView.enableManagedSandboxOnly !== nextView.enableManagedSandboxOnly
@@ -739,18 +774,28 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           .update(instanceSettings)
           .set({
             experimental: { ...nextExperimental },
+            ...linksGuard,
             updatedAt: now,
           })
           .where(eq(instanceSettings.id, current.id))
           .returning();
         const row = rows[0] ?? current;
-        const settings = toInstanceSettings(row, projectExperimental(row.experimental));
+        const settings = toInstanceSettings(row, projectExperimental(row));
+        const linkSwitchHook = primaryAgentLinkSettingsSwitchHook();
+        linkSwitch = null;
+        if ((currentView.enablePrimaryAgentLinks === true) !== (settings.experimental.enablePrimaryAgentLinks === true)
+          && linkSwitchHook) {
+          linkSwitch = { kind: "links_enabled", on: settings.experimental.enablePrimaryAgentLinks === true };
+          await linkSwitchHook(tx as unknown as Db, linkSwitch);
+        }
         if (Object.hasOwn(patch, "enableManagedSandboxOnly") ||
           currentView.enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
           await requestHeldNativeConfigurationEndForSettings(tx as unknown as Db, settings, consumers);
         }
         return rows;
       });
+      const afterCommit = primaryAgentLinkSettingsAfterCommitHook();
+      if (linkSwitch && afterCommit) await afterCommit(db as Db, linkSwitch);
       return toInstanceSettings(updated ?? current);
     }),
 

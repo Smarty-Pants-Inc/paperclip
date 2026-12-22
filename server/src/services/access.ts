@@ -1,5 +1,6 @@
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
+import { endPrimaryAgentLinksFor, onPrimaryAgentLinkMembershipChanged } from "./primary-agent-links.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
@@ -641,6 +642,9 @@ export function accessService(db: Db) {
       await dropInboxReadOnReactivation(tx as unknown as Db, {
         companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
       });
+      if (existing.principalType === "user" && existing.status !== nextStatus) {
+        await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, existing.principalId, nextStatus);
+      }
       const updated = await tx
         .update(companyMemberships)
         .set({
@@ -847,6 +851,8 @@ export function accessService(db: Db) {
         .where(eq(companyMemberships.id, existing.id))
         .returning()
         .then((rows) => rows[0] ?? existing);
+      // The person's primary agent links in this company end with the membership; a later return never restores them.
+      await endPrimaryAgentLinksFor(tx as unknown as Db, companyId, existing.principalId, "membership_ended");
 
       return {
         member: archived,
@@ -962,6 +968,9 @@ export function accessService(db: Db) {
           .update(companyMemberships)
           .set({ status: "archived", updatedAt: now })
           .where(inArray(companyMemberships.id, toArchive.map((row) => row.id)));
+        for (const membership of toArchive) {
+          await endPrimaryAgentLinksFor(tx as unknown as Db, membership.companyId, userId, "membership_ended");
+        }
         await tx
           .delete(principalPermissionGrants)
           .where(
@@ -989,6 +998,8 @@ export function accessService(db: Db) {
                 updatedAt: new Date(),
               })
               .where(eq(companyMemberships.id, existingMembership.id));
+            // Restored access advances the person's link history, as every membership change does; an end stays.
+            await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, userId, "active");
           }
           continue;
         }
@@ -1031,6 +1042,9 @@ export function accessService(db: Db) {
             await notifyChatCompanyAuthorityChange(tx, { companyId });
           }
           await dropInboxReadOnReactivation(tx as unknown as Db, { companyId, principalType, principalId, previousStatus: existing.status, nextStatus: status });
+          if (principalType === "user" && existing.status !== status) {
+            await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, principalId, status);
+          }
           const updated = await tx
             .update(companyMemberships)
             .set({ status, membershipRole, updatedAt: new Date() })
@@ -1292,6 +1306,9 @@ export function accessService(db: Db) {
       await dropInboxReadOnReactivation(tx as unknown as Db, {
         companyId, principalType: existing.principalType, principalId: existing.principalId, previousStatus: existing.status, nextStatus,
       });
+      if (existing.principalType === "user" && existing.status !== nextStatus) {
+        await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, existing.principalId, nextStatus);
+      }
       return tx
         .update(companyMemberships)
         .set({

@@ -34,6 +34,8 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES,
+  PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
   CHAT_PROVIDERS,
   CONNECTION_INTENT_AGENT_GUIDANCE,
   CONNECTION_RUNTIME_TOOL_NAMES,
@@ -821,6 +823,22 @@ export interface WakeupOptions {
     agentId: string;
     issueId: string;
     requestId: string;
+    idempotencyKey: string;
+    requestedAt: Date;
+  };
+  /**
+   * Server-owned receipt of the one wake a delivered primary agent link message owes its primary agent; never
+   * accepted from API payloads. Its id is derived from the link and the message, so asking again makes no second wake.
+   */
+  durablePrimaryAgentLinkRequest?: {
+    id: string;
+    companyId: string;
+    agentId: string;
+    issueId: string;
+    linkId: string;
+    messageId: string;
+    /** Server-set from the receiving half's local user; never taken from the message or a caller's actor. */
+    responsibleUserId: string;
     idempotencyKey: string;
     requestedAt: Date;
   };
@@ -3570,6 +3588,7 @@ export function createHeartbeatRunPreparation(db: Db) {
       source?: WakeupOptions["source"] | null;
       triggerDetail?: WakeupOptions["triggerDetail"] | null;
       existingRunResponsibleUserId?: string | null;
+      durablePrimaryAgentLinkRequest?: WakeupOptions["durablePrimaryAgentLinkRequest"] | null;
       reader?: Pick<Db, "select">;
     } & (
       | {
@@ -3584,6 +3603,21 @@ export function createHeartbeatRunPreparation(db: Db) {
         }
     ),
   ) {
+    // A link-message wake belongs to the receiving link's own local person, set by the server. It comes before
+    // every other source (comment author, retry origin, context, existing run, routine, actor, issue, default).
+    if (input.contextSnapshot.wakeReason === PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON) {
+      const serverLinkPerson = readNonEmptyString(input.contextSnapshot.primaryAgentLinkResponsibleUserId);
+      if (serverLinkPerson) return serverLinkPerson;
+    }
+    if (input.durablePrimaryAgentLinkRequest) {
+      const linkResponsibleUserId = readNonEmptyString(input.durablePrimaryAgentLinkRequest.responsibleUserId);
+      if (!linkResponsibleUserId) {
+        throw new HttpError(409, "Primary agent link wake has no responsible person.", {
+          code: PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES.responsiblePersonMissing,
+        });
+      }
+      return linkResponsibleUserId;
+    }
     const contextResponsibleUserId = readNonEmptyString(
       input.contextSnapshot.responsibleUserId,
     );

@@ -7,10 +7,11 @@ import { trackErrorHandlerCrash } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../telemetry.js";
 import { captureException } from "../sentry.js";
 import { COMPANY_IMPORT_API_PATH } from "../routes/company-import-paths.js";
-import { logger } from "./logger.js";
+import { contentFreeError, logger } from "./logger.js";
 import {
   isSecretSensitiveHttpRequest,
   secretSensitiveRouteFamily,
+  isPrivatePrimaryAgentLinkHttpRequest,
 } from "./http-log-policy.js";
 import { SecretSensitiveRequestError } from "./secret-sensitive-request-error.js";
 import {
@@ -85,6 +86,8 @@ function attachErrorContext(
 }
 
 function sanitizeSecretSensitiveError(req: Request, error: Error): Error {
+  // A failed statement of a link route quotes its values: a message, a person, text the other server chose.
+  if (isPrivatePrimaryAgentLinkHttpRequest(req.originalUrl)) return contentFreeError(error);
   const routeFamily = secretSensitiveRouteFamily(req.method, req.originalUrl);
   if (!routeFamily) return error;
   return new SecretSensitiveRequestError(error, {

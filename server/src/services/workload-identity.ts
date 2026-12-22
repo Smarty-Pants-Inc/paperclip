@@ -3,6 +3,7 @@ import { and, eq, gt, inArray, lte, or } from "drizzle-orm";
 import {
   companies,
   companyWorkloadIdentityKeys,
+  primaryAgentLinkSigningKeys,
   toolAccessAuditEvents,
   toolConnections,
   type Db,
@@ -99,8 +100,17 @@ function base64Url(value: Buffer | string): string {
   return Buffer.from(value).toString("base64url");
 }
 
-export function workloadIdentityService(db: Db, options: { now?: () => Date } = {}) {
+export type CompanySigningKeyPurpose = "workload_identity" | "primary_agent_link";
+
+export function workloadIdentityService(db: Db, options: { now?: () => Date; purpose?: CompanySigningKeyPurpose } = {}) {
   const now = options.now ?? (() => new Date());
+  const purpose = options.purpose ?? "workload_identity";
+  // Links keep their own key set (same shape, encryption and rotation), so a key never signs for both uses.
+  const keyTable = (purpose === "primary_agent_link"
+    ? primaryAgentLinkSigningKeys
+    : companyWorkloadIdentityKeys) as unknown as typeof companyWorkloadIdentityKeys;
+  const cacheKey = (companyId: string) => `${purpose}:${companyId}`;
+  const rotationAction = purpose === "primary_agent_link" ? "primary_agent_link_key" : "workload_identity";
 
   async function newKeyValues(companyId: string, status: "next" | "active") {
     const generated = await generateClientKeyPair(WORKLOAD_IDENTITY_ALGORITHM, now());
@@ -124,9 +134,9 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
   }
 
   async function activeKey(companyId: string): Promise<KeyRow | undefined> {
-    const [row] = await db.select().from(companyWorkloadIdentityKeys).where(and(
-      eq(companyWorkloadIdentityKeys.companyId, companyId),
-      eq(companyWorkloadIdentityKeys.status, "active"),
+    const [row] = await db.select().from(keyTable).where(and(
+      eq(keyTable.companyId, companyId),
+      eq(keyTable.status, "active"),
     ));
     return row;
   }
@@ -136,14 +146,14 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
     const existing = await activeKey(companyId);
     if (existing) return existing;
     await assertCompany(companyId);
-    await db.insert(companyWorkloadIdentityKeys).values(await newKeyValues(companyId, "active")).onConflictDoNothing();
+    await db.insert(keyTable).values(await newKeyValues(companyId, "active")).onConflictDoNothing();
     const created = await activeKey(companyId);
     if (!created) throw new Error("Workload identity key could not be created");
     return created;
   }
 
   async function privateKeyFor(row: KeyRow): Promise<KeyObject> {
-    const cached = signingKeyCache.get(row.companyId);
+    const cached = signingKeyCache.get(cacheKey(row.companyId));
     if (cached?.keyId === row.keyId) return cached.privateKey;
     const pem = await localEncryptedProvider.resolveVersion({ material: row.privateKeyMaterial, externalRef: null });
     const privateKey = createPrivateKey(pem);
@@ -152,29 +162,29 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
       || jwkThumbprint(createPublicKey(privateKey).export({ format: "jwk" })) !== row.keyId) {
       throw new Error("Workload identity private key does not match its published key");
     }
-    signingKeyCache.set(row.companyId, { keyId: row.keyId, privateKey });
+    signingKeyCache.set(cacheKey(row.companyId), { keyId: row.keyId, privateKey });
     return privateKey;
   }
 
   /** Published keys only, filtered in SQL so reads stay bounded however many rotations happened. */
   async function publishedKeyRows(companyId: string): Promise<KeyRow[]> {
     const graceStart = new Date(now().getTime() - WORKLOAD_IDENTITY_RETIRING_GRACE_MS);
-    return db.select().from(companyWorkloadIdentityKeys).where(and(
-      eq(companyWorkloadIdentityKeys.companyId, companyId),
+    return db.select().from(keyTable).where(and(
+      eq(keyTable.companyId, companyId),
       or(
-        inArray(companyWorkloadIdentityKeys.status, ["next", "active"]),
-        and(eq(companyWorkloadIdentityKeys.status, "retiring"),
-          gt(companyWorkloadIdentityKeys.statusChangedAt, graceStart)),
+        inArray(keyTable.status, ["next", "active"]),
+        and(eq(keyTable.status, "retiring"),
+          gt(keyTable.statusChangedAt, graceStart)),
       ),
     ));
   }
 
   /** Retiring keys past their grace period become retired, so they leave every view. */
   async function settleRetiring(tx: Db, companyId: string, at: Date) {
-    await tx.update(companyWorkloadIdentityKeys).set({ status: "retired", statusChangedAt: at }).where(and(
-      eq(companyWorkloadIdentityKeys.companyId, companyId),
-      eq(companyWorkloadIdentityKeys.status, "retiring"),
-      lte(companyWorkloadIdentityKeys.statusChangedAt, new Date(at.getTime() - WORKLOAD_IDENTITY_RETIRING_GRACE_MS)),
+    await tx.update(keyTable).set({ status: "retired", statusChangedAt: at }).where(and(
+      eq(keyTable.companyId, companyId),
+      eq(keyTable.status, "retiring"),
+      lte(keyTable.statusChangedAt, new Date(at.getTime() - WORKLOAD_IDENTITY_RETIRING_GRACE_MS)),
     ));
   }
 
@@ -197,14 +207,14 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
       if (result.created === false) return { result, publication: null };
       const { publication } = await persistActivity(tx, {
         companyId, ...actor,
-        action: `workload_identity.rotation_${step}`,
+        action: `${rotationAction}.rotation_${step}`,
         entityType: "company", entityId: companyId,
         details: { keyId: result.keyId },
       });
       return { result, publication };
     });
     if (publication) publishActivity(publication);
-    if (step !== "begin") signingKeyCache.delete(companyId);
+    if (step !== "begin") signingKeyCache.delete(cacheKey(companyId));
     return result;
   }
 
@@ -251,6 +261,7 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
       expectedIssuer?: string | null;
       origin?: WorkloadIdentityIssuerOrigin;
     }) {
+      if (purpose !== "workload_identity") throw new Error("Connection tokens are signed only with the connection key set");
       if (!/^[\x21-\x7e]{1,256}$/.test(input.audience)) {
         throw unprocessable("Invalid workload identity audience", { code: "workload_identity_audience_invalid" });
       }
@@ -308,6 +319,22 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
       };
     },
 
+    /**
+     * Signs one statement with the company's active key, for a use other than a cloud connection. The caller
+     * sets its own `typ` (so a statement for one use is refused by every other) and every claim. Only the
+     * server process calls this; the statement is never stored or logged.
+     */
+    async signCompanyStatement(input: { companyId: string; typ: string; claims: Record<string, unknown> }) {
+      // Only the link key set signs statements; the connection key set signs only connection tokens.
+      if (purpose !== "primary_agent_link" || input.typ === "JWT") throw new Error("A company statement needs the link key set and its own typ");
+      const key = await ensureActiveKey(input.companyId);
+      const privateKey = await privateKeyFor(key);
+      const header = { alg: WORKLOAD_IDENTITY_ALGORITHM, typ: input.typ, kid: key.keyId };
+      const signingInput = `${base64Url(JSON.stringify(header))}.${base64Url(JSON.stringify(input.claims))}`;
+      const signature = sign("sha256", Buffer.from(signingInput), { key: privateKey, dsaEncoding: "ieee-p1363" });
+      return { token: `${signingInput}.${base64Url(signature)}`, keyId: key.keyId };
+    },
+
     /** Board view: issuer and the published keys with their states, with no private material. */
     async describe(companyId: string, origin = workloadIdentityIssuerOrigin()) {
       await assertCompany(companyId);
@@ -329,16 +356,16 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
     /** Step 1 of a planned rotation: publish a `next` key alongside the active one. */
     async beginRotation(companyId: string, actor: RotationActor) {
       return rotate(companyId, actor, "begin", async (tx) => {
-        const rows = await tx.select().from(companyWorkloadIdentityKeys).where(and(
-          eq(companyWorkloadIdentityKeys.companyId, companyId),
-          inArray(companyWorkloadIdentityKeys.status, ["next", "active"]),
+        const rows = await tx.select().from(keyTable).where(and(
+          eq(keyTable.companyId, companyId),
+          inArray(keyTable.status, ["next", "active"]),
         ));
         if (!rows.some((row) => row.status === "active")) {
           throw conflict("This company has no signing key to rotate yet.", { code: "workload_identity_no_key" });
         }
         const pending = rows.find((row) => row.status === "next");
         if (pending) return { keyId: pending.keyId, created: false };
-        const [created] = await tx.insert(companyWorkloadIdentityKeys)
+        const [created] = await tx.insert(keyTable)
           .values(await newKeyValues(companyId, "next")).returning();
         return { keyId: created!.keyId, created: true };
       });
@@ -347,9 +374,9 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
     /** Step 2: once the `next` key has been published long enough, it signs; the old key stays published for a grace period. */
     async completeRotation(companyId: string, actor: RotationActor) {
       return rotate(companyId, actor, "complete", async (tx, at) => {
-        const [next] = await tx.select().from(companyWorkloadIdentityKeys).where(and(
-          eq(companyWorkloadIdentityKeys.companyId, companyId),
-          eq(companyWorkloadIdentityKeys.status, "next"),
+        const [next] = await tx.select().from(keyTable).where(and(
+          eq(keyTable.companyId, companyId),
+          eq(keyTable.status, "next"),
         ));
         if (!next) throw conflict("Start a rotation first.", { code: "workload_identity_no_rotation" });
         const readyAt = new Date(next.createdAt.getTime() + WORKLOAD_IDENTITY_PUBLISH_BEFORE_USE_MS);
@@ -358,12 +385,12 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
             code: "workload_identity_rotation_not_ready", readyAt: readyAt.toISOString(),
           });
         }
-        await tx.update(companyWorkloadIdentityKeys).set({ status: "retiring", statusChangedAt: at }).where(and(
-          eq(companyWorkloadIdentityKeys.companyId, companyId),
-          eq(companyWorkloadIdentityKeys.status, "active"),
+        await tx.update(keyTable).set({ status: "retiring", statusChangedAt: at }).where(and(
+          eq(keyTable.companyId, companyId),
+          eq(keyTable.status, "active"),
         ));
-        await tx.update(companyWorkloadIdentityKeys).set({ status: "active", statusChangedAt: at })
-          .where(eq(companyWorkloadIdentityKeys.id, next.id));
+        await tx.update(keyTable).set({ status: "active", statusChangedAt: at })
+          .where(and(eq(keyTable.companyId, companyId), eq(keyTable.id, next.id)));
         return { keyId: next.keyId };
       });
     },
@@ -371,11 +398,11 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date } = 
     /** For a key believed exposed: stop publishing every current key and sign with a fresh one immediately. */
     async emergencyRotation(companyId: string, actor: RotationActor) {
       return rotate(companyId, actor, "emergency", async (tx, at) => {
-        await tx.update(companyWorkloadIdentityKeys).set({ status: "retired", statusChangedAt: at }).where(and(
-          eq(companyWorkloadIdentityKeys.companyId, companyId),
-          inArray(companyWorkloadIdentityKeys.status, ["next", "active", "retiring"]),
+        await tx.update(keyTable).set({ status: "retired", statusChangedAt: at }).where(and(
+          eq(keyTable.companyId, companyId),
+          inArray(keyTable.status, ["next", "active", "retiring"]),
         ));
-        const [created] = await tx.insert(companyWorkloadIdentityKeys)
+        const [created] = await tx.insert(keyTable)
           .values(await newKeyValues(companyId, "active")).returning();
         return { keyId: created!.keyId };
       });
