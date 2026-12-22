@@ -661,7 +661,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     if (ids.length) {
       expect.soft(all.at(-1)?.contextSnapshot?.wakeCommentIds).toEqual(ids);
       const counts = (await readFile(calls + ".counts", "utf8")).trim().split("\n").map(line => JSON.parse(line));
-      expect.soft(counts).toEqual([[1, 0, 0], [0, 1, 1]]);
+      // A fresh opening also renders the old note as the original request
+      // and in the brief. Only one contextual copy may remain on resume.
+      expect.soft(counts).toEqual([[3, 0, 0], [1, 1, 1]]);
       for (const body of ["Follow the first note.", "Follow the second note."]) {
         const delivered = await db.select({ run: heartbeatRunEvents.runId }).from(heartbeatRunEvents).where(and(
           eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),

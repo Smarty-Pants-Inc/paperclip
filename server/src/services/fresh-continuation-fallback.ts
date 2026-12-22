@@ -207,16 +207,18 @@ export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.
  * or (Fork) at the Runner stage upload (`failedAtRunnerStageUpload`), before any provider turn: no turn of the task's
  * session ran in it, so nothing in that session can be replayed.
  */
-export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
+export async function nativeSessionUntouchedByRun(tx: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "companyId" | "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot" | "resultJson">): Promise<boolean> {
-  // Fork: no pre-turn failure cancels a request for a new conversation.
-  if (run.contextSnapshot?.forceFreshSession === true) return false;
   if (run.runtimeMode !== "native" || !(failedOnlyOnControllerLease(run) || failedAtRunnerStageUpload(run))) return false;
+  // Fork: preserve a real fresh request. A pre-selection handover loss can
+  // still carry the older worker's default, but must prove the Retry again.
+  if (run.contextSnapshot?.forceFreshSession === true && (!failedOnlyOnControllerLease(run) ||
+    !await (await import("./native-runtime/person-retry-checkpoint.fork.js")).lostBeforeRetrySelection(tx, run.companyId, run.id))) return false;
   return await readProviderAttemptOutcome(tx, { companyId: run.companyId, runId: run.id, sinceSeq: 0 }) === "provider_not_started";
 }
 
 /** `nativeSessionUntouchedByRun` for a run named by id: its automatic continuation resumes the task's session. */
-export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }) {
+export async function nativeSessionUntouchedBySourceRun(db: Db, input: { companyId: string; runId: string }) {
   const [run] = await db.select({ id: heartbeatRuns.id, runtimeMode: heartbeatRuns.runtimeMode, errorCode: heartbeatRuns.errorCode,
     error: heartbeatRuns.error, contextSnapshot: heartbeatRuns.contextSnapshot, resultJson: heartbeatRuns.resultJson,
     status: heartbeatRuns.status }).from(heartbeatRuns)
@@ -1024,7 +1026,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: a recorded restart without waiting input can also keep its verified conversation.
   const untouched = !providerCrash && await nativeSessionUntouchedByRun(tx, run);
   const restart = !providerCrash && !untouched && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
-  const sessionKept = providerCrash || untouched || restart;
+  const keepAtSettlement = providerCrash || untouched || restart;
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -1054,7 +1056,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Fork: keep the supersession fence. Record the exact writer and session
   // on the decision that can let its own successor read the checkpoint.
   const savedWake = delivery === "saved_input" ? await markSavedInputContinuation(tx, { companyId, issueId: issue.id,
-    agentId: run.agentId, sourceRunId: run.id, sessionKept, reviewWakeId: review?.id }) : undefined;
+    agentId: run.agentId, sourceRunId: run.id, sessionKept: keepAtSettlement, reviewWakeId: review?.id }) : undefined;
   const stage = untouched && failedAtRunnerStageUpload(run);
   const originalPin = restart || (stage && (delivery === "recorded" || savedWake))
     ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage, savedWake) : undefined;
@@ -1067,13 +1069,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       companyId, agentId: run.agentId, issueId: issue.id, sourceId: run.id, held: true,
     }) : undefined;
   const keptCheckpoint = held ? { ...held, stage: true, held: true } : originalPin;
+  const sessionKept = keepAtSettlement || Boolean(held);
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     ...(keptCheckpoint ? { keptCheckpoint } : {}),
     // Fork: interrupted setup can keep the prior writer without a checkpoint
     // of its own. Distinguish that decision from the existing lease-only keep.
     ...(restart ? { restartWithoutSavedInput: true } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
-    ...(sessionKept || held ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
+    ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };

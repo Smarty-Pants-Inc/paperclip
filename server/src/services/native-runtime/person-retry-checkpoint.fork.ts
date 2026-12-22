@@ -18,7 +18,7 @@ type Binding = { companyId: string; agentId: string; issueId: string; sourceId: 
 
 /** Called first under the issue lock, after the queue has bound the receipt,
  * then again on the worker. A supersession is never a person's permission. */
-export async function personRetryCheckpoint(db: Db, binding: Binding) {
+export async function personRetryCheckpoint(db: Db, binding: Binding, lostBeforeSelection = false) {
   const { companyId, agentId, issueId, sourceId, actor, runId } = binding;
   const [receipt] = await db.select({ id: agentWakeupRequests.id, reason: agentWakeupRequests.reason,
     taskRetry: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId'`, retryOf: heartbeatRuns.retryOfRunId,
@@ -27,7 +27,8 @@ export async function personRetryCheckpoint(db: Db, binding: Binding) {
     eq(agentWakeupRequests.runId, runId), eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, actor),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`))
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
-      eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.responsibleUserId, actor), inArray(heartbeatRuns.status, ["queued", "running"]),
+      eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.responsibleUserId, actor),
+      lostBeforeSelection ? eq(heartbeatRuns.status, "failed") : inArray(heartbeatRuns.status, ["queued", "running"]),
       sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${sourceId}`,
       sql`not exists (select 1 from ${chatConversations} where ${chatConversations.companyId} = ${companyId} and ${chatConversations.issueId} = ${issueId})`));
   if (!receipt) return;
@@ -45,9 +46,30 @@ export async function personRetryCheckpoint(db: Db, binding: Binding) {
   return proof ? { writerId: proof.writerId, writerDigest: proof.writerDigest, digest: nativeSha256({ binding, receipt, proof }) } : undefined;
 }
 
+/** A Retry interrupted before selection still has the old-worker reset.
+ * Only its own server-issued comparison can distinguish it from a real reset. */
+export async function lostBeforeRetrySelection(db: Db, companyId: string, runId: string) {
+  const [lost] = await db.select({ agentId: heartbeatRuns.agentId, actor: heartbeatRuns.responsibleUserId,
+    issueId: heartbeatRuns.issueId, sourceId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'previousRunId'`,
+    pin: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'personRetryCheckpoint'`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
+    eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.runtimeMode, "native"),
+    sql`${heartbeatRuns.nativeSessionId} is null and ${heartbeatRuns.runnerProfileJson}->>'nativeExecutionInput' is null
+      and ${heartbeatRuns.runnerProfileJson}->>'sessionCheckpoint' is null
+      and ${heartbeatRuns.resultJson}->>'firstTurnDispatchCommitted' is distinct from 'true'
+      and ${heartbeatRuns.resultJson}->>'personStop' is null`));
+  if (!lost?.issueId || !lost.actor || typeof lost.sourceId !== "string" || !object(lost.pin).digest) return false;
+  const binding = { companyId, runId, agentId: lost.agentId, issueId: lost.issueId, actor: lost.actor, sourceId: lost.sourceId };
+  const checked = await personRetryCheckpoint(db, binding, true);
+  if (!checked || checked.digest !== object(lost.pin).digest) return false;
+  const { nativeRunHasNoProviderWork } = await import("./native-session-resume.js");
+  return nativeRunHasNoProviderWork(db, binding, runId, { allowDispatchHandoff: true });
+}
+
 // Fork: the only pre-launch restore steps in RemoteWorkspaceRestoreStep.
 function failedAtDownload(run: { errorCode: string | null; error?: string | null }) {
-  return run.errorCode === "native_session_interrupted" && run.error === "Boat signed download failed" ||
+  return run.errorCode === "native_session_interrupted" &&
+      /^Boat signed download failed(?:: the transfer was refused|: deadline reached)?$/.test(run.error ?? "") ||
     run.errorCode === "remote_workspace_restore_failed" &&
       /^remote_workspace_restore_failed: step=(snapshot_lookup|snapshot_download|sandbox_restore);/.test(run.error ?? "");
 }
@@ -103,7 +125,7 @@ export async function untouchedWriter(db: Db, input: Omit<Binding, "actor" | "ru
         copy.semanticResult != null || (Array.isArray(copy.pendingRuntimeRequests) && copy.pendingRuntimeRequests.length) ||
         ["backendKind", "driverKind", "sessionId", "providerSessionId"].some(key => copy[key] !== saved[key])) return;
     } else if (input.held || !row.before || row.before !== pointer.sessionDisplayId) return;
-    if (await readProviderAttemptOutcome(db, { runId: row.id, sinceSeq: 0 }) !== "provider_not_started") return;
+    if (await readProviderAttemptOutcome(db, { companyId, runId: row.id, sinceSeq: 0 }) !== "provider_not_started") return;
   }
   const ids = failures.map(row => row.id);
   const [event] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
