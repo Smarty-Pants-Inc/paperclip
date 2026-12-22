@@ -1,5 +1,5 @@
 import { and, desc, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
-import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
+import { activityLog, agentTaskSessions, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
@@ -209,6 +209,35 @@ export async function unrequestedPiCut(db: Db, run: Pick<typeof heartbeatRuns.$i
   return cancel?.source === "unknown" && !cancel.expected && cancel.initiator.type === "system" && !hasRequestedStopMark(run) &&
     !await personStoppedRun(db, run) && await appliedPiCutDecision(db,
       { companyId: run.companyId, agentId: run.agentId, runId: run.id, issueId }, decisionId);
+}
+
+// Fork: the worker can check out its own To do task *inside* the turn. A version
+// bump by itself proves neither that checkout nor a person's decision to stop.
+export async function piCutStatusAuthor(db: Db, binding: RunBinding,
+  task: Pick<typeof issues.$inferSelect, "status" | "statusVersion" | "lastStatusDecisionId">, dispatched: number) {
+  if (task.lastStatusDecisionId) {
+    const [decision] = await db.select({ runId: statusDecisions.runId }).from(statusDecisions).where(and(
+      eq(statusDecisions.companyId, binding.companyId), eq(statusDecisions.issueId, binding.issueId),
+      eq(statusDecisions.id, task.lastStatusDecisionId), eq(statusDecisions.applicationState, "applied"),
+      eq(statusDecisions.toStatus, task.status), ne(statusDecisions.reasonCode, "cancellation_run_only"),
+      sql`${statusDecisions.decisionJson}->>'projectedStatusVersion' = ${String(task.statusVersion)}`));
+    if (decision) return decision.runId === binding.runId ? "self" : "other";
+  }
+  // Activity isn't versioned. Attribute only a single change witnessed by a
+  // single matching transition since the provider accepted this run's opening.
+  if (task.statusVersion !== dispatched + 1) return "unknown";
+  const changes = await db.select({ runId: activityLog.runId, actor: activityLog.actorType, agentId: activityLog.agentId })
+    .from(activityLog).where(and(eq(activityLog.companyId, binding.companyId), eq(activityLog.entityType, "issue"),
+      eq(activityLog.entityId, binding.issueId), inArray(activityLog.action, ["issue.checked_out", "issue.updated"]),
+      sql`${activityLog.details}->>'status' = ${task.status}`,
+      sql`${activityLog.details}#>>'{_previous,status}' <> ${task.status}`,
+      sql`${activityLog.createdAt} >= (select min(${heartbeatRunEvents.createdAt}) from ${heartbeatRunEvents}
+        where ${heartbeatRunEvents.companyId} = ${binding.companyId} and ${heartbeatRunEvents.runId} = ${binding.runId}
+        and ${heartbeatRunEvents.eventType} = 'turn.accepted')`)).limit(2);
+  const [change] = changes;
+  if (!change || changes.length !== 1) return "unknown";
+  if (change.actor === "user" || (change.runId && change.runId !== binding.runId)) return "other";
+  return change.runId === binding.runId && change.actor === "agent" && change.agentId === binding.agentId ? "self" : "unknown";
 }
 
 export async function appliedPiCutDecision(db: Db, binding: RunBinding, decisionId: unknown) {

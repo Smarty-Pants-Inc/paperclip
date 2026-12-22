@@ -41,7 +41,7 @@ import { nativeManualAdmissionHoldsExecution } from "../../../services/native-ru
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
-import { unrequestedPiCut, piCheckpointSession, piCutWatchdog, runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { unrequestedPiCut, piCheckpointSession, piCutStatusAuthor, piCutWatchdog, runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasNewerIssueRun } from "../../../services/native-runtime/native-run-ownership.js";
 import { eligibleIssueMonitorWait } from "../../../services/issue-monitors.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -1440,12 +1440,21 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   const after = run.resultJson?.statusVersionAfter, dispatched = run.resultJson?.piDispatchStatusVersion;
   // Only positive evidence that another decision won can retire the request silently.
   // An unchanged parked task or a missing version still needs the visible hold below.
-  const newerDecision = typeof after === "number" && (issue.statusVersion > after ||
-    (typeof dispatched === "number" && issue.statusVersion > dispatched) ||
-    (issue.status === "blocked" && issue.blockedTransitionAt && run.startedAt && issue.blockedTransitionAt > run.startedAt));
-  if (cut && (existing.length || issue.assigneeUserId || newerDecision || await hasNewerIssueRun(tx, binding))) return true;
+  if (cut && (existing.length || issue.assigneeUserId || await hasNewerIssueRun(tx, binding))) return true;
+  let canContinue = issue.status === "in_progress" && issue.statusVersion === after;
+  if (cut && typeof after === "number") {
+    if (issue.statusVersion > after) return true;
+    if (typeof dispatched === "number" && issue.statusVersion > dispatched) {
+      const author = await piCutStatusAuthor(tx, binding, issue, dispatched);
+      if (author === "other" || (author === "self" && ["in_review", "blocked"].includes(issue.status))) return true;
+      if (author === "unknown") canContinue = false;
+    } else if (issue.status === "blocked" && issue.blockedTransitionAt && run.startedAt && issue.blockedTransitionAt > run.startedAt) {
+      // Already blocked while this run was opening, before the turn reservation.
+      return true;
+    }
+  }
   let repeatedCut = false;
-  if (cut && issue.status === "in_progress" && issue.statusVersion === after) {
+  if (cut && canContinue) {
     const [prior] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       eq(issueRecoveryActions.returnOwnerAgentId, run.agentId), piCutWatchdog(),
