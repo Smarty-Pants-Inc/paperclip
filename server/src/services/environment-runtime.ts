@@ -15,6 +15,9 @@ import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-
 import { ReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { EnvironmentProviderUnavailableError, readProviderUnavailableWindow } from "./environment-provider-unavailable-error.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
+// Fork: admission for a second sandbox, and the bounded keep of the first one.
+import { assertReplacementSandboxAdmitted } from "./replacement-sandbox-admission.fork.js";
+import { keptUnretiredOwnerRunId, reusableSandboxNotHeldAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readReplaceBeforeReuseMarker } from "./native-runtime/predecessor-retirement.js";
 import {
   REUSABLE_SANDBOX_IDLE_RESUME_BUDGET_MS,
@@ -1245,6 +1248,8 @@ async function settleWait(db: Db, input: {
           sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SANDBOX_STOP_AND_RETAIN_KEY}`)),
         // The arbitrated stop is never waited for again; any other predecessor keeps the stock wait, within D.
         input.arbitration ? ne(environmentLeases.id, input.arbitration.leaseId) : undefined,
+        // Fork: a kept sandbox is never resumed, so no acquisition waits for its stop.
+        reusableSandboxNotKeptAfterReplacementSql(),
         ne(environmentLeases.heartbeatRunId, input.heartbeatRunId),
         input.executionWorkspaceId
           ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId)
@@ -2420,6 +2425,11 @@ function createSandboxEnvironmentDriver(
             unretiredOwnerRunId: unretiredOwner.predecessorRunId,
             onKeepDecision: cause => { unretiredOwnerKeepCause = { cause }; },
           }) : null;
+          // Fork: the kept box still costs, so the fresh one is a second box. Pass a fresh start's admission before
+          // anything is created; a refusal leaves the kept box, its lease and its snapshot as they are.
+          if (unretiredOwnerPlan === "keep" && unretiredOwnerKeepCause.cause === "terminal_failure" && input.heartbeatRunId) {
+            await assertReplacementSandboxAdmitted(db, { companyId: input.companyId, runId: input.heartbeatRunId });
+          }
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
           let idleStartWaitSpent = false;
           if (replacingUnretiredOwner) {
@@ -3815,7 +3825,8 @@ function createSandboxEnvironmentDriver(
     lease: EnvironmentLease;
     failureReason: string;
   }): Promise<EnvironmentLease | null> {
-    if (reusableSandboxKeptAfterReplacement(input.lease)) return null;
+    // Fork: a box kept for an owner that ended without a result ends like any other released box.
+    if (reusableSandboxKeptAfterReplacement(input.lease) && !keptUnretiredOwnerRunId(input.lease)) return null;
     if (await legacyShutdownWorkspaceResourceProtected(db, input.lease)) return null;
     if (await abandonedWorkspaceFilesHeldOnLease(db, input.lease)) {
       await parkAbandonedWorkspaceFilesLease(db, input.lease, ["released", "retained", "failed", "pending_cleanup"]);
@@ -4713,7 +4724,12 @@ async function keepSandboxForUnsavedWarmSession(db: Db,
   // Decide on the current row: a warm close just before this destroy may have stamped a backup.
   const [row] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.id, lease.id),
     eq(environmentLeases.companyId, lease.companyId)));
-  if (!row || !(await warmSessionBackupOwed(db, row))) return false;
+  if (!row) return false;
+  // Fork: a box kept for an owner that ended without a result may hold that owner's only session copy, and its lease
+  // names a later run that never launched. Ask the same question for the owner too.
+  const keptOwnerRunId = keptUnretiredOwnerRunId(row);
+  if (!(await warmSessionBackupOwed(db, row))
+    && !(keptOwnerRunId && await warmSessionBackupOwed(db, { ...row, heartbeatRunId: keptOwnerRunId }))) return false;
   // The stop is written only while the run holding the lease is not live again,
   // in the same statement, as the destroy claim checks it.
   const runNotLive = sql`NOT EXISTS (SELECT 1 FROM ${heartbeatRuns} WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
@@ -4906,7 +4922,8 @@ export function environmentRuntimeService(
         : input.anyLeasePolicy ? undefined : eq(environmentLeases.leasePolicy, "reuse_by_environment"),
       eq(environmentLeases.status, input.leaseRow.status),
       input.scopeCondition,
-      input.releasesKeptSandbox ? undefined : reusableSandboxNotKeptAfterReplacementSql(),
+      // Fork: the bounded keep of an owner that ended without a result does not hold the box against its task's end.
+      input.releasesKeptSandbox ? undefined : reusableSandboxNotHeldAfterReplacementSql(),
       sql`coalesce(${environmentLeases.metadata}->>'pendingCleanupInFlight', 'false') != 'true'`,
 
 

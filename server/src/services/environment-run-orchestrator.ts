@@ -28,6 +28,8 @@ import { remoteRecoveryLeaseMismatch, withTerminatedRemoteAllocation,
   type RemoteRecoveryLeaseMismatchField, type TerminatedRemoteAllocation } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { sandboxRestartMetadata } from "./sandbox-snapshot-restore.js";
 import { EnvironmentProviderUnavailableError, findEnvironmentProviderUnavailableError, readTransientLeaseAcquisitionFailure } from "./environment-provider-unavailable-error.js";
+// Fork: a refused replacement sandbox ends the run with the fresh start's own refusal.
+import { isReplacementSandboxAdmissionRefusal } from "./replacement-sandbox-admission.fork.js";
 import { injectLeaseAcquisitionFault } from "./environment-lease-fault-injection.js";
 import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
@@ -409,6 +411,8 @@ export function environmentRunOrchestrator(
       return await environmentRuntime.acquireRunLease({ ...input, assertCompanyBinding: true });
     } catch (err) {
       if (err instanceof SshWorkspacePathUnavailableError) throw sshWorkspacePathConfigurationFailure(input, err);
+      // Fork: admission refused the second sandbox; no lease call was made, so this is not a lease failure.
+      if (isReplacementSandboxAdmissionRefusal(err)) throw err;
       // Lease acquisition precedes any provider work, so a failure without a
       // definite non-transient status (HTTP 5xx/429, errno, acquisition
       // deadline, unfinished creation, database error) is retried by the setup

@@ -11,6 +11,8 @@ import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-er
 import { abandonedWorkspaceFilesHeldOnLeaseRowSql, ABANDONED_WORKSPACE_FILES_PARKED_KEY, ABANDONED_WORKSPACE_FILES_PARKED_REASON } from "./remote-workspace-abandoned-files-hold.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
+// Fork: the kept sandbox of an owner that ended without a result is stopped, not left running.
+import { prepareKeptReplacedSandboxStop } from "./sandbox-stop-and-retain.js";
 
 export {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
@@ -289,7 +291,9 @@ export async function keepReplacedReusableSandboxLease(input: {
   companyId: string;
   heartbeatRunId: string;
   replacementLeaseId: string;
-  /** For a kept terminal_failure owner, record who owns the kept box and which predecessor ended. */
+  /** For a kept terminal_failure owner, record who owns the kept box and which predecessor ended.
+   * Fork: this keep is also bounded. A box still running for reuse gets its stop in the same write as the marker, and
+   * the marker names the owner, so the box ends as any other released one (`keptUnretiredOwnerRunId`). */
   keepActivity?: { predecessorRunId: string } | null;
 }): Promise<boolean> {
   const { db, lease } = input;
@@ -297,22 +301,32 @@ export async function keepReplacedReusableSandboxLease(input: {
   const now = new Date();
   const marker = { [REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY]: {
     runId: input.heartbeatRunId, replacementLeaseId: input.replacementLeaseId, recordedAt: now.toISOString(),
+    // Fork: names the owner that ended without a result.
+    ...(input.keepActivity ? { unretiredOwnerRunId: input.keepActivity.predecessorRunId } : {}),
   } };
-  const write = async (runner: Pick<Db, "update" | "insert">) => {
-    const [kept] = await runner.update(environmentLeases).set({
+  // Fork: shared by the marker write and the stop; no live run may hold the box.
+  const noLiveHolder = sql`NOT EXISTS (
+        SELECT 1 FROM ${heartbeatRuns}
+        WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
+          AND ${heartbeatRuns.id} <> ${input.heartbeatRunId}
+          AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
+      )`;
+  // Fork: `select` too, to read the row as it is now: the lease was read before the fresh sandbox was created.
+  const write = async (runner: Pick<Db, "update" | "insert" | "select">) => {
+    const [current] = input.keepActivity ? await runner.select().from(environmentLeases).where(and(
+      eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
+      eq(environmentLeases.providerLeaseId, lease.providerLeaseId!))).for("update") : [];
+    const stopping = current ? await prepareKeptReplacedSandboxStop(runner as unknown as Db, current, marker, noLiveHolder) : null;
+    const [kept] = stopping ? [stopping] : await runner.update(environmentLeases).set({
       metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify(marker)}::jsonb`,
       updatedAt: now,
     }).where(and(
       eq(environmentLeases.id, lease.id),
       eq(environmentLeases.companyId, input.companyId),
-      eq(environmentLeases.providerLeaseId, lease.providerLeaseId),
-      inArray(environmentLeases.status, ["released", "retained"]),
-      sql`NOT EXISTS (
-        SELECT 1 FROM ${heartbeatRuns}
-        WHERE ${heartbeatRuns.id} = ${environmentLeases.heartbeatRunId}
-          AND ${heartbeatRuns.id} <> ${input.heartbeatRunId}
-          AND ${heartbeatRuns.status} IN ('queued', 'scheduled_retry', 'running')
-      )`,
+      eq(environmentLeases.providerLeaseId, lease.providerLeaseId!),
+      // Fork: a stop that began while the fresh sandbox was created must not make the box reusable again.
+      inArray(environmentLeases.status, input.keepActivity ? ["released", "retained", "pending_cleanup"] : ["released", "retained"]),
+      noLiveHolder,
     )).returning({ id: environmentLeases.id });
     if (!kept) return false;
     if (input.keepActivity) {
