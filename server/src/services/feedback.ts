@@ -2,7 +2,7 @@ import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notificatio
 import { sessionUsedGoogleWorkspace } from "./tool-access/connections/google-content-retention.js";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
-import { and, asc, desc, eq, getTableColumns, gte, isNotNull, isNull, lt, lte, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gte, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -2140,19 +2140,20 @@ export function feedbackService(db: Db, options: FeedbackServiceOptions = {}) {
         if (currentInstanceSettings && currentGeneral.feedbackDataSharingPreference === "prompt" && !sharingRefused) {
           await announceInstanceSettingsChange(tx);
           const nextSharingPreference = sharedWithLabs ? "allowed" : "not_allowed";
-          const currentGeneralRaw = asRecord(currentInstanceSettings.general) ?? {};
-          await tx
+          // All general settings share this column. Set only this answer on what is stored now, and only while nobody has
+          // answered, so a setting that another request changed since the read above is kept.
+          const [answered] = await tx
             .update(instanceSettings)
             .set({
-              general: {
-                ...currentGeneralRaw,
-                censorUsernameInLogs: currentGeneral.censorUsernameInLogs,
-                feedbackDataSharingPreference: nextSharingPreference,
-              },
+              general: sql`${instanceSettings.general} || ${JSON.stringify({ feedbackDataSharingPreference: nextSharingPreference })}::jsonb`,
               updatedAt: now,
             })
-            .where(eq(instanceSettings.id, currentInstanceSettings.id));
-          persistedSharingPreference = nextSharingPreference;
+            .where(and(
+              eq(instanceSettings.id, currentInstanceSettings.id),
+              sql`coalesce(${instanceSettings.general}->>'feedbackDataSharingPreference', 'prompt') = 'prompt'`,
+            ))
+            .returning({ id: instanceSettings.id });
+          if (answered) persistedSharingPreference = nextSharingPreference;
         }
 
         const [savedVote] = await tx
