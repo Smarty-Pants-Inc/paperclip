@@ -1009,11 +1009,11 @@ export async function workspaceArchive(input: {
     }
     // Hands over one file's own bytes, and fails unless they are exactly the listed ones.
     const readBody = async (entry: Entry, consume?: (part: Buffer) => Promise<void>) => {
-      const body = bodies.get(entry)!, digest = crypto.createHash("sha256");
+      const body = bodies.get(entry)!, digest = crypto.createHash("sha256"); let size = 0;
       try {
-        for await (const part of body.deflated ? inflated(entry, body) : storedBytes(body)) { await consume?.(part); digest.update(part); }
+        for await (const part of body.deflated ? inflated(entry, body) : storedBytes(body)) { await consume?.(part); digest.update(part); size += part.length; }
       } catch (error) { inflateFailed(error as { code?: unknown }); }
-      if (digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
+      if (size !== entry.size || digest.digest("hex") !== entry.sha256) fail("file_hash_mismatch");
     };
     // Every compressed file is expanded and checked once before anything is written.
     for (const entry of files) if (bodies.get(entry)!.deflated) await readBody(entry);

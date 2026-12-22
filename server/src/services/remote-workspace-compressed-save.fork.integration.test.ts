@@ -629,6 +629,18 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect((await inspectWorkspaceArchiveFile(await load(workspaceId, saved.id))).expandedBytes).toBe(limit);
   }, 120_000);
 
+  it.each([["small", "first\n"], ["large", "first line of a large file\n".repeat(40)]])("refuses a %s compressed file that is shorter than its listed size", async (_, note) => {
+    const { workspaceId, saved } = await saveNext(null, note, true);
+    const whole = await fs.readFile(await load(workspaceId, saved.id)), end = 10 + whole.readUInt32BE(6);
+    const archive = listedAs(whole, "notes.txt", end + Number(whole.readBigUInt64BE(end)) + 1);
+    const archivePath = path.join(directory, `${randomUUID()}.pcws`), targetDir = path.join(directory, randomUUID());
+    await fs.writeFile(archivePath, archive);
+    await expect(restoreRemoteWorkspaceArchive({ archivePath, targetDir,
+      expectedManifestDigest: createHash("sha256").update(archive.subarray(10, 10 + archive.readUInt32BE(6))).digest("hex") }))
+      .rejects.toThrow(/^remote_workspace_archive_file_hash_mismatch$/);
+    await expect(fs.lstat(targetDir)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 120_000);
+
   it("refuses to restore a compressed save that would leave less than 5% of the disk free, and writes nothing", async () => {
     const { workspaceId, saved } = await saveNext(null, "first\n", true);
     // Halfway between the two margins on this disk: more than 256 MiB would stay free, and less than 5% of the disk.

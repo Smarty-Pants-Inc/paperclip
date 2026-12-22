@@ -520,7 +520,7 @@ do not go back to a build without this reader: it refuses the save with
 `remote_workspace_archive_invalid_header`.
 
 Before writing anything, a restore expands each compressed file up to its
-listed size and checks its hash. It expands the files again as it writes them.
+listed size and checks its size and its hash. It expands the files again as it writes them.
 A compressed file that fails these checks gives
 `remote_workspace_archive_file_size_exceeded` or
 `remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
