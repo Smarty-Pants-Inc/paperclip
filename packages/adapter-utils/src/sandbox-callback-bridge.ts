@@ -337,9 +337,11 @@ export interface SandboxCallbackBridgeQueueClient {
   listJsonFiles(remotePath: string): Promise<string[]>;
   /**
    * Fork: like `listJsonFiles`, but when the directory holds no `.json` file,
-   * wait in the sandbox until one appears or `holdMs` has passed. The worker
-   * uses it for idle polls, so a quiet box costs one command per hold. Optional:
-   * without it the worker keeps polling with `listJsonFiles`.
+   * wait in the sandbox until one appears, the gateway that writes them is gone,
+   * or `holdMs` has passed. The worker uses it for idle polls, so a quiet box
+   * costs one command per hold. It settles only when the sandbox command has, so
+   * the caller sets its own time limit. Optional: without it the worker keeps
+   * polling with `listJsonFiles`.
    */
   waitForJsonFiles?(remotePath: string, holdMs: number): Promise<string[]>;
   fileSize?(remotePath: string): Promise<number>;
@@ -742,26 +744,33 @@ export function createCommandManagedSandboxCallbackBridgeQueueClient(input: {
     },
     // Fork: the waiting listing (see the interface).
     waitForJsonFiles: async (remotePath, holdMs) => {
-      // The gateway writes the requests, and its stop removes this file. End the
-      // wait then: a provider can hold the box's release for an open command.
+      // Wait only while the gateway runs: its start writes this file and its stop
+      // removes it. So no wait is open after an orderly stop, whenever the wait
+      // began; a provider can hold the box's release for an open command.
       const { pidFile } = sandboxCallbackBridgeDirectories(path.posix.dirname(remotePath));
       const script = [
-        `gateway=${shellQuote(pidFile)}`,
-        `[ -e "$gateway" ] || gateway=`,
         "looks=0",
-        "while :; do",
+        `while [ -e ${shellQuote(pidFile)} ]; do`,
         `  for file in ${shellQuote(remotePath)}/*.json; do`,
         `    [ -f "$file" ] && break 2`,
         "  done",
         `  [ "$looks" -lt ${Math.ceil(holdMs / BRIDGE_WAIT_LOOK_MS)} ] || break`,
-        `  [ -z "$gateway" ] || [ -e "$gateway" ] || break`,
         // POSIX sleep takes whole seconds only; a second is five looks.
         `  if sleep ${BRIDGE_WAIT_LOOK_MS / 1000} 2>/dev/null; then looks=$((looks + 1))`,
         `  else sleep 1 || break; looks=$((looks + ${1000 / BRIDGE_WAIT_LOOK_MS})); fi`,
         "done",
         ...listJsonFilesScript(remotePath),
       ].join("\n");
-      const result = await runShell(input.runner, input.remoteCwd, script, timeoutMs + holdMs, shellCommand);
+      // Not `runShell`: its host-side limit gives up on a command that is still
+      // open, and the worker must not open another one beside it.
+      const result = await input.runner.execute({
+        command: shellCommand,
+        args: shellCommandArgs(script),
+        cwd: input.remoteCwd,
+        env: { [SANDBOX_EXEC_CHANNEL_ENV]: SANDBOX_EXEC_CHANNEL_BRIDGE },
+        timeoutMs: Math.min(timeoutMs + holdMs, MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS),
+        bypassSession: true,
+      });
       requireSuccessfulResult(`wait for ${remotePath}`, result);
       return parseJsonFileNames(result.stdout);
     },
@@ -1024,16 +1033,15 @@ export async function startSandboxCallbackBridgeWorker(input: {
     `Sandbox callback bridge worker failed: ${error instanceof Error ? error.message : String(error)}`;
   // Fork: one idle poll that waits in the sandbox. Resolves `null` when `stop()`
   // or `expectRequest()` needs a plain poll now. The host cannot cancel the
-  // command, so it stays open until its hold ends; `sandboxWaitOpen` keeps the
-  // loop from opening a second one beside it.
+  // command, so it can stay open after the loop left it or gave up on it;
+  // `sandboxWaitOpen` keeps the loop on plain listings until it has settled.
   let sandboxWaitOpen = false;
   const waitInSandbox = async (): Promise<string[] | null> => {
     sandboxWaitOpen = true;
-    const names = withTimeout(
-      input.client.waitForJsonFiles!(directories.requestsDir, waitHoldMs),
-      waitHoldMs + iterationTimeoutMs,
-      "Sandbox callback bridge wait for requests",
-    ).finally(() => { sandboxWaitOpen = false; });
+    const command = input.client.waitForJsonFiles!(directories.requestsDir, waitHoldMs);
+    const settled = () => { sandboxWaitOpen = false; };
+    void command.then(settled, settled);
+    const names = withTimeout(command, waitHoldMs + iterationTimeoutMs, "Sandbox callback bridge wait for requests");
     let wake!: () => void;
     const woken = new Promise<null>((resolve) => { wake = () => resolve(null); });
     endIdleWait = wake;
@@ -1726,9 +1734,10 @@ export async function startSandboxCallbackBridgeWorker(input: {
             break;
           }
           const expected = requestExpected();
-          // Fork: a wait in the sandbox was the idle time. Sleep only what an
-          // early, empty return left of it, so it never polls faster than before.
-          const sleepMs = waits ? Math.max(0, idleMaxMs - (Date.now() - pollStartedAt)) : idleWaitMs;
+          // Fork: a whole hold in the sandbox was the idle time. An empty return
+          // before that did not wait (no gateway), so it sleeps like a listing.
+          const pollMs = Date.now() - pollStartedAt;
+          const sleepMs = waits && pollMs >= waitHoldMs ? Math.max(0, idleMaxMs - pollMs) : idleWaitMs;
           const elapsed = await idleWait(expected
             ? Math.min(sleepMs, DEFAULT_BRIDGE_POLL_INTERVAL_MS)
             : sleepMs);

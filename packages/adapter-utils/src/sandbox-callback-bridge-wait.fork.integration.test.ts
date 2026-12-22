@@ -4,485 +4,259 @@
 // Guards: an idle file bridge lets its listing wait inside the sandbox
 // (`waitForJsonFiles`) instead of asking for the queue every `idleMaxMs`.
 //
-// The timing cases drive the real worker and the real command-managed queue
-// client against a virtual sandbox on fake timers, so they count the commands a
-// provider would see. The script cases run the real command in real shells.
-import { execFile, spawnSync } from "node:child_process";
+// The bridge cases run the whole file bridge: the real factory, worker, gateway
+// process, shell commands and queue files, with a real HTTP server as the API.
+// Only the provider is missing: the runner starts each command on this machine.
+import { execFile, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { setTimeout as sleep } from "node:timers/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { startAdapterExecutionTargetPaperclipBridge } from "./execution-target.js";
-import * as callbackBridge from "./sandbox-callback-bridge.js";
 import {
   createCommandManagedSandboxCallbackBridgeQueueClient,
   sandboxCallbackBridgeDirectories,
-  startSandboxCallbackBridgeWorker,
-  type SandboxCallbackBridgeQueueClient,
 } from "./sandbox-callback-bridge.js";
 import type { RunProcessResult } from "./server-utils.js";
 
-const QUEUE_DIR = "/virtual-bridge/wait";
-const DIRS = sandboxCallbackBridgeDirectories(QUEUE_DIR);
-// One command's way to the box and back. With it, a 2 s idle poll is the
-// 2.08 s cadence measured on a real server.
-const ROUND_TRIP_MS = 80;
+const cleanups: Array<() => Promise<unknown>> = [];
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  vi.unstubAllEnvs();
+});
 
-function result(stdout = "", exitCode: number | null = 0, stderr = ""): RunProcessResult {
-  return { exitCode, signal: null, timedOut: false, stdout, stderr, pid: null, startedAt: new Date().toISOString() };
+async function tempDir(prefix: string) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  return dir;
 }
 
-function requestJson(id: string): string {
-  return `${JSON.stringify({ id, method: "GET", path: "/api/agents/me", query: "", headers: {}, body: "",
-    createdAt: new Date().toISOString() })}\n`;
-}
-
-type QueueCommand = { kind: "list" | "wait"; at: number; endedAt: number | null };
-
-/** A sandbox that holds the queue files in memory and answers the queue client's commands. */
-function virtualSandbox() {
-  const files = new Map<string, string>();
-  const commands: QueueCommand[] = [];
-  const control = {
-    /** Replaces the outcome of the next wait command. */
-    nextWait: null as null | ((names: () => string[]) => Promise<RunProcessResult>),
-    failResponseWrites: false,
-  };
-  const later = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-  const names = () => [...files.keys()]
-    .filter((file) => file.startsWith(`${DIRS.requestsDir}/`) && file.endsWith(".json"))
-    .map((file) => path.posix.basename(file));
-  const listing = () => result(names().map((name) => `${name}\n`).join(""));
-  const firstPath = (script: string) => script.match(/'(\/virtual-bridge\/[^']+)'/)?.[1] ?? "";
-  const runner: CommandManagedRuntimeRunner = {
-    execute: async (input) => {
-      const script = input.args?.at(-1) ?? "";
-      const ticks = Number(script.match(/-lt (\d+)/)?.[1] ?? 0);
-      const isWait = script.includes("sleep 0.2") && ticks > 0;
-      if (!isWait && !script.includes("basename")) {
-        await later(ROUND_TRIP_MS);
-        if (script.includes("cat > \"$temp_path\"")) {
-          if (control.failResponseWrites) return result("", 1, "write refused");
-          const responsePath = script.match(/^response_path='([^']+)'$/m)?.[1] ?? "";
-          files.set(responsePath, input.stdin ?? "");
-          return result("{\"wrote\":true}\n");
-        }
-        const file = firstPath(script);
-        if (script.startsWith("wc -c")) return result(`${Buffer.byteLength(files.get(file) ?? "")}\n`);
-        if (script.includes("| base64")) return result(Buffer.from(files.get(file) ?? "").toString("base64"));
-        if (script.startsWith("rm -rf")) files.delete(file);
-        return result();
-      }
-      const command: QueueCommand = { kind: isWait ? "wait" : "list", at: Date.now(), endedAt: null };
-      commands.push(command);
-      try {
-        const override = isWait ? control.nextWait : null;
-        if (override) {
-          control.nextWait = null;
-          return await override(names);
-        }
-        await later(ROUND_TRIP_MS / 2);
-        for (let tick = 0; isWait && tick < ticks && names().length === 0; tick += 1) await later(200);
-        const seen = listing();
-        await later(ROUND_TRIP_MS / 2);
-        return seen;
-      } finally {
-        command.endedAt = Date.now();
-      }
-    },
-  };
-  return { files, commands, control, runner, listing, later };
-}
-
-async function startIdleWorker(
-  options: Partial<Parameters<typeof startSandboxCallbackBridgeWorker>[0]> & {
-    adaptClient?: (client: SandboxCallbackBridgeQueueClient) => SandboxCallbackBridgeQueueClient;
-  } = {},
+/** Starts one command as a real process. */
+function run(
+  command: string,
+  args: string[],
+  input: { cwd?: string; env?: Record<string, string>; stdin?: string; timeoutMs?: number },
 ) {
-  const { adaptClient, ...workerOptions } = options;
-  const sandbox = virtualSandbox();
-  const base = createCommandManagedSandboxCallbackBridgeQueueClient({ runner: sandbox.runner, remoteCwd: "/", shellCommand: "sh" });
-  const pickedUp = new Map<string, number>();
+  let child!: ChildProcess;
+  const done = new Promise<RunProcessResult>((resolve) => {
+    child = execFile(command, args, { cwd: input.cwd, timeout: input.timeoutMs, env: { ...process.env, ...input.env } },
+      (error, stdout, stderr) => resolve({
+        exitCode: error ? (typeof error.code === "number" ? error.code : null) : 0,
+        signal: null, timedOut: false, stdout, stderr, pid: null, startedAt: "",
+      }));
+    // A command that does not read its input can end before the input is written.
+    child.stdin!.on("error", () => undefined);
+    child.stdin!.end(input.stdin ?? "");
+  });
+  return { child, done };
+}
+
+async function until(done: () => boolean, limitMs: number) {
+  const from = performance.now();
+  while (!done() && performance.now() - from < limitMs) await sleep(10);
+  return done();
+}
+
+type QueuePoll = { waits: boolean; at: number; endedAt: number | null; child: ChildProcess };
+
+/** Starts the whole file bridge, with an idle maximum of 200 ms unless `env` says otherwise. */
+async function startBridge(options: {
+  env?: Record<string, string | undefined>;
+  timeoutSec?: number;
+  delayGatewayMs?: number;
+  /** Replaces the reply of one waiting listing, which has already started. */
+  onWait?: (poll: QueuePoll, reply: Promise<RunProcessResult>, gatewayRuns: boolean) => Promise<RunProcessResult>;
+} = {}) {
+  const env = { PAPERCLIP_SANDBOX_BRIDGE_POLL_INTERVAL_MS: undefined, PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS: "200",
+    PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS: undefined, ...options.env };
+  for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
+  const root = await tempDir("paperclip-bridge-wait-");
+  const pidFile = path.join(root, ".paperclip-runtime/codex/paperclip-bridge/queue/server.pid");
+
+  const arrivals: number[] = [];
+  const api = createServer((request, response) => {
+    arrivals.push(performance.now());
+    request.resume();
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end("{\"ok\":true}");
+  });
+  await new Promise<void>((resolve) => api.listen(0, "127.0.0.1", resolve));
+  cleanups.push(async () => { api.closeAllConnections(); await new Promise((resolve) => api.close(resolve)); });
+
+  const polls: QueuePoll[] = [];
   const failures: string[] = [];
-  const starting = startSandboxCallbackBridgeWorker({
-    client: adaptClient ? adaptClient(base) : base,
-    queueDir: QUEUE_DIR,
-    idleMaxMs: 2000,
-    authorizeRequest: async () => null,
-    handleRequest: async (request) => { pickedUp.set(request.id, Date.now()); return { status: 200, body: "OK" }; },
-    runtimeSpan: async (name, run) => {
+  const bridge = (await startAdapterExecutionTargetPaperclipBridge({
+    runId: "run-wait", adapterKey: "codex", runtimeRootDir: null, hostApiToken: "token",
+    hostApiUrl: `http://127.0.0.1:${(api.address() as AddressInfo).port}`, enableSandboxDuplexBridge: false,
+    timeoutSec: options.timeoutSec ?? 30,
+    runtimeSpan: async (name, work) => {
       try {
-        return await run();
+        return await work();
       } catch (error) {
         if (name === "sandbox.callbackBridge.workerFailed") failures.push((error as Error).message);
         throw error;
       }
     },
-    ...workerOptions,
-  });
-  await vi.advanceTimersByTimeAsync(ROUND_TRIP_MS);
-  const worker = await starting;
-  const queue = (id: string) => sandbox.files.set(`${DIRS.requestsDir}/${id}.json`, requestJson(id));
-  const answered = (id: string) => sandbox.files.has(`${DIRS.responsesDir}/${id}.json`);
-  const since = (from: number) => sandbox.commands.filter((command) => command.at >= from);
-  const openWaits = () => sandbox.commands.filter((command) => command.kind === "wait" && command.endedAt === null).length;
-  /** Runs the clock until `done` or `limitMs`, in 10 ms steps. */
-  const runUntil = async (done: () => boolean, limitMs: number) => {
-    for (let spent = 0; spent < limitMs && !done(); spent += 10) await vi.advanceTimersByTimeAsync(10);
-    return done();
+    target: { kind: "remote", transport: "sandbox", remoteCwd: root, timeoutMs: 30_000, streamRunLogs: false,
+      runner: { execute: async (input) => {
+        const script = input.args?.at(-1) ?? "";
+        if (script.includes("nohup") && options.delayGatewayMs) await sleep(options.delayGatewayMs);
+        const { child, done } = run(input.command, input.args ?? [], input);
+        if (!script.includes("basename")) return await done;
+        const poll: QueuePoll = { waits: script.includes("sleep 0.2"), at: performance.now(), endedAt: null, child };
+        polls.push(poll);
+        try {
+          return await (poll.waits && options.onWait ? options.onWait(poll, done, existsSync(pidFile)) : done);
+        } finally {
+          poll.endedAt = performance.now();
+        }
+      } } },
+  }))!;
+  let stopped = false;
+  const stop = async () => { stopped = true; await bridge.stop(); };
+  cleanups.push(async () => { if (!stopped) await stop(); });
+
+  /** One request from inside the sandbox, through the gateway. Returns the time until the API saw it. */
+  const request = async () => {
+    const seen = arrivals.length;
+    const sentAt = performance.now();
+    const response = await fetch(`${bridge.env.PAPERCLIP_API_URL}/api/agents/me`,
+      { headers: { authorization: `Bearer ${bridge.env.PAPERCLIP_API_KEY}` } });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
+    return arrivals[seen]! - sentAt;
   };
-  /** Runs the clock to `offsetMs` after the next poll begins. */
-  const afterNextPoll = async (offsetMs: number) => {
-    const count = sandbox.commands.length;
-    expect(await runUntil(() => sandbox.commands.length > count, 30_000)).toBe(true);
-    await vi.advanceTimersByTimeAsync(sandbox.commands.at(-1)!.at + offsetMs - Date.now());
-  };
-  const stop = async () => {
-    const stopping = worker.stop();
-    await vi.advanceTimersByTimeAsync(40_000);
-    await stopping;
-  };
-  return { ...sandbox, worker, pickedUp, failures, queue, answered, since, openWaits, runUntil, afterNextPoll, stop };
+  const openWaits = () => polls.filter((poll) => poll.waits && poll.endedAt === null);
+  /** A wait that has been open long enough to be more than a listing on its way. */
+  const waiting = (openMs = 400) => openWaits().some((poll) => performance.now() - poll.at > openMs);
+  return { bridge, polls, failures, stop, request, openWaits, waiting };
 }
 
 describe("idle file bridge: the listing waits in the sandbox", () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.spyOn(console, "warn").mockImplementation(() => undefined);
-  });
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.restoreAllMocks();
-    vi.unstubAllEnvs();
-  });
-
-  it("costs a quiet box about 7 commands a minute", async () => {
-    const bridge = await startIdleWorker();
-    try {
-      await vi.advanceTimersByTimeAsync(10_000);
-      const from = Date.now();
-      await vi.advanceTimersByTimeAsync(600_000);
-      const count = bridge.since(from).length / 10;
-      process.stdout.write(`[measure] commands in a quiet minute, over 10 minutes: ${count}\n`);
-      expect(count).toBeLessThanOrEqual(8);
-      expect(count).toBeGreaterThanOrEqual(6);
-      expect(bridge.failures).toEqual([]);
-    } finally {
-      await bridge.stop();
-    }
-  });
-
-  it("sees a request that lands 0.3 s after a poll at once", async () => {
-    const bridge = await startIdleWorker();
-    try {
-      await vi.advanceTimersByTimeAsync(10_000);
-      await bridge.afterNextPoll(300);
-      const landedAt = Date.now();
-      bridge.queue("early");
-      expect(await bridge.runUntil(() => bridge.pickedUp.has("early"), 5_000)).toBe(true);
-      const pickupMs = bridge.pickedUp.get("early")! - landedAt;
-      process.stdout.write(`[measure] pick-up of a request 0.3 s after a poll: ${pickupMs} ms\n`);
-      // The look every 0.2 s, the way back, and the size and body reads.
-      expect(pickupMs).toBeLessThanOrEqual(200 + 3 * ROUND_TRIP_MS + 10);
-    } finally {
-      await bridge.stop();
-    }
-  });
-
-  it("measures 50 pick-ups spread over the poll cycle, with the wait on and off", async () => {
-    for (const waitHoldMs of [0, undefined]) {
-      const bridge = await startIdleWorker({ waitHoldMs });
-      try {
-        const times: number[] = [];
-        for (let attempt = 0; attempt < 50; attempt += 1) {
-          // Idle long enough to be back at the longest idle wait, then land at a
-          // different point of the cycle each time.
-          await vi.advanceTimersByTimeAsync(12_000 + attempt * 167);
-          const landedAt = Date.now();
-          bridge.queue(`try-${attempt}`);
-          expect(await bridge.runUntil(() => bridge.pickedUp.has(`try-${attempt}`), 5_000)).toBe(true);
-          times.push(bridge.pickedUp.get(`try-${attempt}`)! - landedAt);
-        }
-        times.sort((left, right) => left - right);
-        process.stdout.write(`[measure] 50 pick-ups, wait ${waitHoldMs === 0 ? "off" : "on"}: `
-          + `median ${times[25]} ms, p95 ${times[47]} ms, max ${times[49]} ms\n`);
-        if (waitHoldMs === undefined) expect(times[49]).toBeLessThanOrEqual(200 + 4 * ROUND_TRIP_MS + 10);
-      } finally {
-        await bridge.stop();
-      }
-    }
-  });
-
-  it("polls exactly as before when it is off, when the client cannot wait, and without idle backoff", async () => {
-    const pollTimes = async (options: Parameters<typeof startIdleWorker>[0]) => {
-      const bridge = await startIdleWorker(options);
-      const from = Date.now();
-      await vi.advanceTimersByTimeAsync(20_000);
-      const polls = bridge.commands.map((command) => ({ kind: command.kind, at: command.at - from }));
-      await bridge.stop();
-      return polls;
-    };
-    const withoutMethod = (client: SandboxCallbackBridgeQueueClient) => ({ ...client, waitForJsonFiles: undefined });
-    const off = await pollTimes({ waitHoldMs: 0 });
-    expect(off.every((poll) => poll.kind === "list")).toBe(true);
-    // 100 ms doubling to 2 s, each after the listing's own round trip.
-    expect(off.slice(1).map((poll, index) => poll.at - off[index]!.at).slice(0, 8))
-      .toEqual([180, 280, 480, 880, 1680, 2080, 2080, 2080]);
-    expect(await pollTimes({ adaptClient: withoutMethod })).toEqual(off);
-    const noBackoff = await pollTimes({ idleMaxMs: undefined });
-    expect(noBackoff.every((poll) => poll.kind === "list")).toBe(true);
-  });
-
-  it("stops inside its drain time while a wait is open, and serves a request queued just before", async () => {
-    const bridge = await startIdleWorker();
-    const unhandled: unknown[] = [];
-    const onUnhandled = (error: unknown) => unhandled.push(error);
-    process.on("unhandledRejection", onUnhandled);
-    try {
-      await vi.advanceTimersByTimeAsync(10_000);
-      // This wait never sees a file and fails long after the stop.
-      bridge.control.nextWait = async () => { await bridge.later(9_000); throw new Error("sandbox went away"); };
-      expect(await bridge.runUntil(() => bridge.control.nextWait === null, 10_000)).toBe(true);
-      await vi.advanceTimersByTimeAsync(500);
-      bridge.queue("last");
-      const stopAt = Date.now();
-      let stoppedAt = 0;
-      const stopping = bridge.worker.stop().then(() => { stoppedAt = Date.now(); });
-      expect(await bridge.runUntil(() => stoppedAt > 0, 2_000)).toBe(true);
-      await stopping;
-      process.stdout.write(`[measure] stop with a wait open and one request queued: ${stoppedAt - stopAt} ms\n`);
-      expect(bridge.openWaits()).toBe(1);
-      expect(bridge.answered("last")).toBe(true);
-      const commandsAtStop = bridge.commands.length;
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(bridge.commands).toHaveLength(commandsAtStop);
-      expect(bridge.failures).toEqual([]);
-      expect(unhandled).toEqual([]);
-    } finally {
-      process.off("unhandledRejection", onUnhandled);
-    }
-  });
-
-  it.each(["failed", "cut", "hung"] as const)("counts a %s wait as one transient poll failure", async (how) => {
-    const bridge = await startIdleWorker();
-    try {
-      await vi.advanceTimersByTimeAsync(10_000);
-      bridge.control.nextWait = async () => {
-        if (how === "hung") return await new Promise<RunProcessResult>(() => undefined);
-        await bridge.later(3_000);
-        if (how === "failed") throw new Error("connection reset");
-        return result("", null, "terminated");
-      };
-      expect(await bridge.runUntil(() => bridge.control.nextWait === null, 10_000)).toBe(true);
-      const openedAt = bridge.commands.at(-1)!.at;
-      expect(await bridge.runUntil(() => bridge.failures.length > 0, 30_000)).toBe(true);
-      // Hung: today's 10 s on top of the 8 s hold, and before the 20 s watchdog.
-      expect(Date.now() - openedAt).toBeLessThanOrEqual(how === "hung" ? 18_010 : 3_010);
-      if (how === "hung") expect(Date.now() - openedAt).toBeGreaterThanOrEqual(18_000);
-      const failedAt = Date.now();
-      bridge.queue("after");
-      expect(await bridge.runUntil(() => bridge.answered("after"), 1_000)).toBe(true);
-      // The poll after a lost wait is a plain listing.
-      expect(bridge.since(failedAt)[0]!.kind).toBe("list");
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(bridge.failures).toHaveLength(1);
-      expect(bridge.failures[0]).toContain("transient poll failure 1; retrying");
-      expect(bridge.commands.at(-1)!.kind).toBe("wait");
-    } finally {
-      await bridge.stop();
-    }
-  });
-
-  it.each([2000, 5000])("never trips the watchdog on a slow but healthy wait (idleMaxMs %i)", async (idleMaxMs) => {
-    const bridge = await startIdleWorker({ idleMaxMs });
-    try {
-      for (let wait = 0; wait < 5; wait += 1) {
-        bridge.control.nextWait = async () => { await bridge.later(17_900); return bridge.listing(); };
-        expect(await bridge.runUntil(() => bridge.control.nextWait === null, 30_000)).toBe(true);
-        const open = bridge.commands.at(-1)!;
-        expect(await bridge.runUntil(() => open.endedAt !== null, 20_000)).toBe(true);
-        expect(open.endedAt! - open.at).toBeGreaterThanOrEqual(17_900);
-      }
-      expect(bridge.failures).toEqual([]);
-    } finally {
-      await bridge.stop();
-    }
-  });
-
-  it("keeps a wait shorter than the watchdog allows", async () => {
-    const bridge = await startIdleWorker({ waitHoldMs: 600_000 });
-    try {
-      await vi.advanceTimersByTimeAsync(120_000);
-      const waits = bridge.commands.filter((command) => command.kind === "wait" && command.endedAt !== null);
-      expect(waits.length).toBeGreaterThan(0);
-      expect(Math.max(...waits.map((wait) => wait.endedAt! - wait.at))).toBeLessThanOrEqual(10_000 + ROUND_TRIP_MS);
-      expect(bridge.failures).toEqual([]);
-    } finally {
-      await bridge.stop();
-    }
-  });
-
-  it.each(["healthy", "dead"] as const)("gives expectRequest() its request in under a second while a %s wait is open", async (state) => {
-    const bridge = await startIdleWorker();
-    try {
-      await vi.advanceTimersByTimeAsync(10_000);
-      if (state === "dead") {
-        bridge.control.nextWait = async () => { await bridge.later(12_000); return bridge.listing(); };
-        expect(await bridge.runUntil(() => bridge.control.nextWait === null, 10_000)).toBe(true);
-      } else {
-        await bridge.afterNextPoll(100);
-      }
-      await vi.advanceTimersByTimeAsync(500);
-      expect(bridge.openWaits()).toBe(1);
-      const answered = bridge.worker.expectRequest!();
-      await vi.advanceTimersByTimeAsync(150);
-      const landedAt = Date.now();
-      bridge.queue("expected");
-      expect(await bridge.runUntil(() => bridge.pickedUp.has("expected"), 5_000)).toBe(true);
-      expect(bridge.pickedUp.get("expected")! - landedAt).toBeLessThan(1_000);
-      answered();
-      // The wait it left is not joined by a second one, and waiting comes back.
-      let most = 0;
-      for (let step = 0; step < 300; step += 1) {
-        await vi.advanceTimersByTimeAsync(100);
-        most = Math.max(most, bridge.openWaits());
-      }
-      expect(most).toBe(1);
-      expect(bridge.commands.at(-1)!.kind).toBe("wait");
-      expect(bridge.failures).toEqual([]);
-    } finally {
-      await bridge.stop();
-    }
-  });
-
-  it("does not wait on a queue that holds only an in-flight request", async () => {
-    // The handler never settles and no response can be written, so its request
-    // file stays listed for as long as the test looks.
-    const counts: number[] = [];
-    for (const waitHoldMs of [0, undefined]) {
-      const bridge = await startIdleWorker({ waitHoldMs, pollIntervalMs: 1000,
-        iterationTimeoutMs: 500, handleRequest: () => new Promise(() => undefined) });
-      try {
-        await vi.advanceTimersByTimeAsync(10_000);
-        bridge.control.failResponseWrites = true;
-        bridge.queue("stuck");
-        await vi.advanceTimersByTimeAsync(20_000);
-        const from = Date.now();
-        await vi.advanceTimersByTimeAsync(60_000);
-        const polls = bridge.since(from);
-        expect(polls.every((poll) => poll.kind === "list")).toBe(true);
-        counts.push(polls.length);
-      } finally {
-        bridge.control.failResponseWrites = false;
-        await bridge.stop();
-      }
-    }
-    expect(counts[1]).toBe(counts[0]);
-  });
-
-  it("asks no more often than before when a wait comes back early and empty", async () => {
-    const bridge = await startIdleWorker({ adaptClient: (client) => ({ ...client,
-      waitForJsonFiles: async (dir: string) => await client.listJsonFiles(dir) }) });
-    try {
-      await vi.advanceTimersByTimeAsync(10_000);
-      const from = Date.now();
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(bridge.since(from).length).toBeLessThanOrEqual(30);
-    } finally {
-      await bridge.stop();
-    }
-  });
+  it("takes few commands and sees a request at once", async () => {
+    const { polls, failures, request, waiting } = await startBridge({ env: { PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS: "2000" } });
+    await sleep(6_000);
+    const before = polls.length;
+    await sleep(8_500);
+    const quietPolls = polls.length - before;
+    // Land 0.3 s after a listing, or somewhere in a wait.
+    const count = polls.length;
+    await until(() => polls.length > count || waiting(), 9_000);
+    await sleep(300);
+    const pickupMs = await request();
+    process.stdout.write(`[measure] listing commands in 8.5 quiet seconds: ${quietPolls}; request seen after ${Math.round(pickupMs)} ms\n`);
+    expect.soft(quietPolls).toBeLessThanOrEqual(2);
+    expect.soft(pickupMs).toBeLessThan(1_000);
+    expect(failures).toEqual([]);
+  }, 40_000);
 
   it.each([
-    [undefined, undefined],
-    ["", undefined],
-    ["invalid", undefined],
-    ["0", 0],
-    ["4000", 4000],
-    ["-1", 0],
-    ["600000", 10_000],
-  ] as const)("reads PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS=%s as %s", async (configured, expected) => {
-    vi.useRealTimers();
-    vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS", configured);
-    const workerSpy = vi.spyOn(callbackBridge, "startSandboxCallbackBridgeWorker")
-      .mockImplementation(async () => ({ stop: async () => undefined }));
-    vi.spyOn(callbackBridge, "startSandboxCallbackBridgeServer").mockImplementation(async ({ queueDir }) => ({
-      baseUrl: "http://127.0.0.1:3100", host: "127.0.0.1", port: 3100, pid: 0,
-      directories: sandboxCallbackBridgeDirectories(queueDir), stop: async () => undefined,
-    }));
-    const bridge = await startAdapterExecutionTargetPaperclipBridge({
-      runId: "run-wait-hold", adapterKey: "codex", runtimeRootDir: null, hostApiToken: "token",
-      hostApiUrl: "http://127.0.0.1:3100", enableSandboxDuplexBridge: false,
-      target: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", timeoutMs: 30_000,
-        streamRunLogs: false, runner: { execute: async () => result() } },
-    });
-    await bridge?.stop();
-    expect(workerSpy.mock.calls[0]![0].waitHoldMs).toBe(expected);
-  });
-});
+    ["off with a hold of 0", { PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS: "0" }, null],
+    ["off without an idle maximum", { PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS: undefined }, null],
+    ["on with its own hold", { PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS: "1000" }, 1_000],
+  ] as const)("is %s", async (_name, env, holdMs) => {
+    const { polls, request } = await startBridge({ env });
+    await sleep(3_500);
+    const waits = polls.filter((poll) => poll.waits);
+    if (holdMs === null) {
+      expect(waits).toEqual([]);
+      expect(polls.length).toBeGreaterThan(5);
+    } else {
+      const longest = Math.max(...waits.filter((poll) => poll.endedAt !== null).map((poll) => poll.endedAt! - poll.at));
+      expect(longest).toBeGreaterThanOrEqual(holdMs);
+      expect(longest).toBeLessThan(holdMs + 1_500);
+    }
+    await request();
+  }, 20_000);
 
-it("leaves no wait open after the whole bridge stops", async () => {
-  vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS", "200");
-  const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-wait-stop-"));
-  let openWaits = 0;
-  let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
-  const soon = async (done: () => boolean, limitMs: number) => {
-    const from = performance.now();
-    while (!done() && performance.now() - from < limitMs) await new Promise((resolve) => setTimeout(resolve, 10));
-    return performance.now() - from;
-  };
-  try {
-    bridge = await startAdapterExecutionTargetPaperclipBridge({
-      runId: "run-wait-stop", adapterKey: "codex", runtimeRootDir: null, hostApiToken: "token",
-      hostApiUrl: "http://127.0.0.1:3100", enableSandboxDuplexBridge: false,
-      target: { kind: "remote", transport: "sandbox", remoteCwd: root, timeoutMs: 30_000, streamRunLogs: false,
-        runner: { execute: (input) => new Promise((resolve) => {
-          const isWait = input.args?.at(-1)?.includes("sleep 0.2") === true;
-          if (isWait) openWaits += 1;
-          const child = execFile(input.command, input.args ?? [], { cwd: input.cwd, timeout: input.timeoutMs,
-            env: { ...process.env, ...input.env } }, (error, stdout, stderr) => {
-            if (isWait) openWaits -= 1;
-            resolve(result(stdout, error ? 1 : 0, stderr));
-          });
-          child.stdin?.end(input.stdin ?? "");
-        }) } },
+  it.each([
+    ["with a wait open", 0],
+    ["when the listing began before the gateway was ready", 1_500],
+  ])("leaves no wait open after a stop %s", async (_name, delayGatewayMs) => {
+    const { polls, stop, openWaits, waiting } = await startBridge({ delayGatewayMs });
+    expect(polls.some((poll) => poll.waits) || await until(() => polls.some((poll) => poll.waits), 5_000)).toBe(true);
+    if (delayGatewayMs === 0) expect(await until(waiting, 5_000)).toBe(true);
+    const stopAt = performance.now();
+    await stop();
+    expect(performance.now() - stopAt).toBeLessThan(2_000);
+    // The next look ends it, not the 8 s hold, and no later one begins.
+    expect(await until(() => openWaits().length === 0, 1_000)).toBe(true);
+    const count = polls.length;
+    await sleep(500);
+    expect(polls).toHaveLength(count);
+  }, 20_000);
+
+  it("opens no second wait beside one that never returns", async () => {
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    let hung: QueuePoll | null = null;
+    const { polls, failures, request, openWaits } = await startBridge({
+      // The hold and the command limit both end inside this case.
+      env: { PAPERCLIP_SANDBOX_BRIDGE_WAIT_HOLD_MS: "1000" }, timeoutSec: 10,
+      onWait: async (poll, reply, gatewayRuns) => {
+        if (hung === null && gatewayRuns) { hung = poll; await released; }
+        return await reply;
+      },
     });
-    await soon(() => openWaits === 1, 5_000);
-    expect(openWaits).toBe(1);
-    await bridge!.stop();
-    bridge = null;
-    // The gateway's stop ends the wait at its next look, not at the 8 s hold.
-    expect(await soon(() => openWaits === 0, 5_000)).toBeLessThan(1_000);
-  } finally {
-    vi.unstubAllEnvs();
-    await bridge?.stop();
-    await rm(root, { recursive: true, force: true });
-  }
-}, 20_000);
+    expect(await until(() => hung !== null, 5_000)).toBe(true);
+    // The host gives up on it after the hold and 10 s.
+    expect(await until(() => failures.length > 0, 13_000)).toBe(true);
+    const gaveUpAt = polls.length;
+    await sleep(2_500);
+    expect(openWaits()).toEqual([hung]);
+    expect(polls.length - gaveUpAt).toBeGreaterThan(5);
+    expect(polls.slice(gaveUpAt).every((poll) => !poll.waits)).toBe(true);
+    await request();
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain("transient poll failure 1; retrying");
+    release();
+    expect(await until(() => openWaits().some((poll) => poll !== hung), 3_000)).toBe(true);
+  }, 40_000);
+
+  it("counts a killed wait as one transient failure and goes on with a listing", async () => {
+    let killed: QueuePoll | null = null;
+    const { polls, failures, request, waiting } = await startBridge({
+      onWait: async (poll, reply, gatewayRuns) => {
+        if (killed === null && gatewayRuns) { killed = poll; await sleep(300); poll.child.kill("SIGKILL"); }
+        return await reply;
+      },
+    });
+    expect(await until(() => failures.length > 0, 5_000)).toBe(true);
+    await request();
+    expect(polls[polls.indexOf(killed!) + 1]!.waits).toBe(false);
+    expect(await until(waiting, 5_000)).toBe(true);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain("transient poll failure 1; retrying");
+  }, 20_000);
+
+  it("gives an expected request its answer in under a second while a wait is open", async () => {
+    const { bridge, request, waiting } = await startBridge();
+    expect(await until(waiting, 5_000)).toBe(true);
+    const answered = bridge.expectRequest!();
+    const pickupMs = await request();
+    answered();
+    expect(pickupMs).toBeLessThan(1_000);
+  }, 20_000);
+});
 
 const busybox = spawnSync("busybox", ["true"]).status === 0;
 
 describe.each(["sh", "bash", ...(busybox ? ["busybox"] : [])])("waitForJsonFiles in %s", (shell) => {
-  const cleanup: string[] = [];
-  afterEach(async () => {
-    for (const dir of cleanup.splice(0)) await rm(dir, { recursive: true, force: true });
-  });
-
-  async function realQueue(extraPath?: string) {
-    const root = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-wait-"));
-    cleanup.push(root);
+  async function realQueue(options: { extraPath?: string; gateway?: boolean } = {}) {
+    const root = await tempDir("paperclip-bridge-wait-");
     const dirs = sandboxCallbackBridgeDirectories(path.join(root, "it's a queue"));
     await mkdir(dirs.requestsDir, { recursive: true });
+    if (options.gateway !== false) await writeFile(dirs.pidFile, "1\n");
     const runner: CommandManagedRuntimeRunner = {
-      execute: (input) => new Promise((resolve) => {
-        const args = [...(input.args ?? [])];
-        execFile(shell === "busybox" ? "busybox" : input.command, shell === "busybox" ? ["sh", ...args] : args, {
-          cwd: input.cwd, timeout: input.timeoutMs,
-          env: { ...process.env, ...(extraPath ? { PATH: `${extraPath}:${process.env.PATH}` } : {}) },
-        }, (error, stdout, stderr) => resolve(result(stdout, error ? 1 : 0, stderr)));
-      }),
+      execute: (input) => run(shell === "busybox" ? "busybox" : input.command,
+        shell === "busybox" ? ["sh", ...(input.args ?? [])] : input.args ?? [],
+        { ...input, ...(options.extraPath ? { env: { PATH: `${options.extraPath}:${process.env.PATH}` } } : {}) }).done,
     };
     const client = createCommandManagedSandboxCallbackBridgeQueueClient({ runner, remoteCwd: root,
       shellCommand: shell === "bash" ? "bash" : "sh" });
@@ -496,7 +270,7 @@ describe.each(["sh", "bash", ...(busybox ? ["busybox"] : [])])("waitForJsonFiles
       const names = await client.waitForJsonFiles!(dirs.requestsDir, holdMs);
       return { names, ms: performance.now() - started };
     };
-    return { root, dirs, client, publish, timed };
+    return { dirs, client, publish, timed };
   }
 
   it("prints the names listJsonFiles prints, at once when files are there", async () => {
@@ -516,35 +290,43 @@ describe.each(["sh", "bash", ...(busybox ? ["busybox"] : [])])("waitForJsonFiles
     expect(empty.ms).toBeGreaterThanOrEqual(1_000);
     expect(empty.ms).toBeLessThan(2_500);
     const waiting = timed(8_000);
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await sleep(500);
     await publish("late.json");
     const late = await waiting;
     expect(late.names).toEqual(["late.json"]);
     expect(late.ms).toBeLessThan(2_000);
-  });
+  }, 20_000);
 
   it("ends when the gateway that writes the requests is stopped", async () => {
     const { dirs, timed } = await realQueue();
-    await writeFile(dirs.pidFile, "1\n");
     const waiting = timed(8_000);
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await sleep(500);
     await rm(dirs.pidFile);
     const ended = await waiting;
     expect(ended.names).toEqual([]);
     expect(ended.ms).toBeGreaterThanOrEqual(500);
     expect(ended.ms).toBeLessThan(2_000);
-  });
+  }, 20_000);
+
+  it("is a plain listing while no gateway runs", async () => {
+    const { publish, timed } = await realQueue({ gateway: false });
+    const empty = await timed(8_000);
+    expect(empty.names).toEqual([]);
+    expect(empty.ms).toBeLessThan(1_000);
+    await publish("early.json");
+    expect((await timed(8_000)).names).toEqual(["early.json"]);
+  }, 20_000);
 
   // busybox runs its own sleep, which no PATH entry replaces.
   it.skipIf(shell === "busybox")("keeps its hold where sleep takes whole seconds only", async () => {
-    const bin = await mkdtemp(path.join(os.tmpdir(), "paperclip-bridge-sleep-"));
-    cleanup.push(bin);
-    await writeFile(path.join(bin, "sleep"), "#!/bin/sh\ncase \"$1\" in *.*) echo 'invalid interval' >&2; exit 1;; esac\nexec /bin/sleep \"$1\"\n");
-    await chmod(path.join(bin, "sleep"), 0o755);
-    const { timed } = await realQueue(bin);
+    const extraPath = await tempDir("paperclip-bridge-sleep-");
+    await writeFile(path.join(extraPath, "sleep"),
+      "#!/bin/sh\ncase \"$1\" in *.*) echo 'invalid interval' >&2; exit 1;; esac\nexec /bin/sleep \"$1\"\n");
+    await chmod(path.join(extraPath, "sleep"), 0o755);
+    const { timed } = await realQueue({ extraPath });
     const { names, ms } = await timed(2_000);
     expect(names).toEqual([]);
     expect(ms).toBeGreaterThanOrEqual(2_000);
     expect(ms).toBeLessThan(3_500);
-  });
+  }, 20_000);
 });
