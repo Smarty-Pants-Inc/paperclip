@@ -7,8 +7,7 @@ import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, assets, heartbeatRuns, issues, nativeRunFinalizations, projects, runnerApiResponseReservations, type Db } from "@paperclipai/db";
-import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
-import { createRunnerdNativeSessionBackend } from "../../../../packages/paperclip-runner/src/backends/codex-native-backend.js";
+import type { NativeExecutionInputV1, NativeSessionBackend } from "@paperclipai/paperclip-runner";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
@@ -19,6 +18,16 @@ import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-to
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import { acquireRunnerApiResponseSlot, RUNNER_API_CAPTURE_BUSY, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_COMPLETED_RESULT_LIMITS } from "./runner-api-response-limits.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
+
+// The package does not export this function, and its source is outside the server's type check: so it is loaded by its address.
+const { createRunnerdNativeSessionBackend } = await import(new URL("../../../../packages/paperclip-runner/src/backends/codex-native-backend.ts", import.meta.url).href) as {
+  createRunnerdNativeSessionBackend(input: NativeExecutionInputV1, options: {
+    runnerInstanceId: string;
+    transportFactory: () => ReturnType<typeof createRunnerdCodexTransport>["transport"];
+    dynamicTools: ReturnType<PaperclipRunnerToolAuthority["definitions"]>;
+    dynamicToolHandler: (call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]) => Promise<unknown>;
+  }): NativeSessionBackend;
+};
 
 // A tool call whose large result must first be saved is always answered. The server, its tool gateway, its file
 // store, the session driver and the Runner are the real ones, and the tools come from an MCP server over HTTP. Only the
