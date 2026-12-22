@@ -469,7 +469,9 @@ export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues
   if (context.forceFreshSession === true || !context[SAVED_INPUT_CONTINUATION_KEY]) return "proceed";
   const { companyId, id: issueId } = task;
   const decision = await savedInputContinuationDecision(tx, { companyId, issueId, context });
-  if (!decision || !freshContinuationKeepsSession(decision.evidence) || restartOwnsKeep(decision.evidence)) return "proceed";
+  // Fork: a cut turn did work. Its own decision pinned its session and is checked where its receiver is admitted.
+  if (!decision || !freshContinuationKeepsSession(decision.evidence) || restartOwnsKeep(decision.evidence)
+    || (decision.evidence.piCutDecisionId && requiresCrashResume(decision.evidence))) return "proceed";
   if (task.assigneeAgentId !== agentId || decision.returnOwnerAgentId !== agentId || !isUuidLike(decision.sourceRunId)) return "wait";
   if (decision.evidence.continuationDelivery !== "not_requested") {
     // The later message and its committed, unclaimed receipt are the release
@@ -567,7 +569,8 @@ export async function bindSavedInputContinuation(tx: Db, input: { companyId: str
   if (!wake || wake.actorType !== "user" || !wake.actorId) return;
   // Release promotes a new comment, not a Retry. Pin it to the decision's
   // writer, never to the current pointer or a field copied from the wake.
-  if (freshContinuationKeepsSession(evidence) && !restartOwnsKeep(evidence) && input.context.forceFreshSession !== true) {
+  if (freshContinuationKeepsSession(evidence) && !restartOwnsKeep(evidence) && !(evidence.piCutDecisionId && requiresCrashResume(evidence))
+    && input.context.forceFreshSession !== true) {
     input.context.preTurnRetrySession = { ...object(object(evidence.freshContinuation).preTurnWriter), receivingRunId: input.receivingRunId };
   }
   const { personRetryOwedQuestionIds } = await import("./fresh-continuation-retry-fold.js");
