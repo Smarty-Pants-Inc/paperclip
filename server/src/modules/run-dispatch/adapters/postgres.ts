@@ -56,7 +56,7 @@ import { isCompletedOnboardingHandoffWake } from "../../../services/chat-complet
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
-import { restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
+import { handedBackStatusVersion, restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
@@ -1400,7 +1400,8 @@ export function createPostgresRunDispatchAdapter(
 
       const restored = await restoreSavedReceipt(tx, row, now);
       if (restored) {
-        await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"savedReceiptReturned":true}'::jsonb` })
+        await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({
+          savedReceiptReturned: true, savedReceiptStatusVersion: await handedBackStatusVersion(tx, row) })}::jsonb` })
           .where(and(eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.id, row.id)));
         await notifyDeferredExecutionWork(tx, { companyId: row.companyId, requestId: restored });
       }

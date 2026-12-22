@@ -58,6 +58,7 @@ import {
   acknowledgedNativeApiStopExecutionHasStopped,
   acknowledgedNativeStopExecutionHasStopped,
 } from "../acknowledged-native-stop.js";
+import { rebuildStoppedRunLog, savedStopMessageMayStart } from "../saved-stop-message.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
   environmentLeaseReleased,
@@ -1361,7 +1362,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ));
         requestedByActorId = author?.id ?? null;
       }
-      if (legacyContinuation || stoppedNativeContinuation) {
+      const stopMessage = await savedStopMessage(run.companyId, issueId, wake);
+      if (stopMessage) {
+        // Admission decides again under its own lock and lifts the hold's block there; nothing is written here.
+        // A later run that owns the task takes its saved messages itself.
+        if (ownerLive || activeRunExecutions.has(run.id)) break;
+        if (!stopMessage.start || !commentId || !requestedByActorId) continue;
+      } else if (legacyContinuation || stoppedNativeContinuation) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
         const [comment] = await db.select().from(issueComments).where(and(
@@ -1406,6 +1413,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
+  }
+
+  /** Whether a message saved behind a stopped run's workspace hold may start, once that run's log could be made final. */
+  async function savedStopMessage(companyId: string, issueId: string, wake: typeof agentWakeupRequests.$inferSelect) {
+    const decide = () => db.transaction(tx => savedStopMessageMayStart(tx as unknown as Db, { companyId, issueId, wake }));
+    const message = await decide();
+    if (!message || message.start || message.reason !== "stopped_log_not_final") return message;
+    await rebuildStoppedRunLog(db, companyId, message.stoppedRunId);
+    return decide();
   }
 
   /** R53: the task waits for a person's message after a refused Git-state Retry restored

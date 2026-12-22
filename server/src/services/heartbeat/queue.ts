@@ -68,6 +68,7 @@ import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
+import { liftForSavedStopMessage, savedStopMessageMayStart } from "../saved-stop-message.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -5268,7 +5269,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // An execution wait without a named hold still needs ordinary
             // explicit-continuation admission and comment adoption below.
             const wait = parseObject(pending?.payload?.executionWait);
-            if (pending && lockedIssue && opts.queuedCommentRequestId === pending.id && pending.requestedByActorType === "user" &&
+            // A person's message saved behind a stopped run's workspace hold, whichever caller sends it (a Pause's
+            // Resume names no request). Its own request is promoted, so its run carries the decision dispatch rechecks.
+            const stopMessage = pending && !durableRequest && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId
+              ? await savedStopMessageMayStart(tx as unknown as Db, { companyId: agent.companyId, issueId, wake: pending }) : null;
+            if (stopMessage) {
+              if (!stopMessage.start) return { kind: "deferred" as const };
+              savedPerson = stopMessage.decision;
+              opts = { ...opts, queuedCommentRequestId: executionWaitRequestId };
+            } else if (pending && lockedIssue && opts.queuedCommentRequestId === pending.id && pending.requestedByActorType === "user" &&
                 wait.reason === "execution_recovery" && wait.recoveryActionId != null && pending.payload?.queuedCommentInterrupt == null) {
               savedPerson = await heldPersonDecision(tx as unknown as Db, lockedIssue, pending);
               if (!savedPerson || pending.runId || !await savedReceiptCurrent(tx as unknown as Db, lockedIssue, agentId, savedPerson))
@@ -5358,6 +5367,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               await tx.update(agentWakeupRequests).set({ payload: pending.payload }).where(and(
                 eq(agentWakeupRequests.id, pending.id), eq(agentWakeupRequests.companyId, agent.companyId),
               ));
+            }
+            if (stopMessage?.start && stopMessage.lift) {
+              // The saved request passed every check above. Lift the hold's block here, so nothing decides between the
+              // lift and the run, and let every later gate read the task as the lift left it.
+              savedPerson = await liftForSavedStopMessage(tx as unknown as Db, stopMessage);
+              if (!savedPerson) return { kind: "deferred" as const };
+              lockedIssue = await lockIssue();
             }
             if (savedPerson) {
               payload = { ...pending.payload };

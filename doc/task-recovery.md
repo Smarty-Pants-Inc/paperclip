@@ -144,6 +144,27 @@ request resumes through normal admission and current repository access checks.
 Unknown execution, operator Stop, changed ownership and missing receipts keep
 the request held. Preservation alone does not authorize automatic replay.
 
+A person can stop a Pi run before any provider turn and write again while that
+run's files are still being saved. The comment route does not reopen a task
+whose workspace repair is unverified, so the message is saved behind the stopped
+run's no-replay hold. Once the save is verified and the stopped run's log is
+final, `savedStopMessageMayStart` decides whether the message may start a run.
+The recovery callback, admission and the release drain all ask it, under the
+task lock:
+
+- The message may start while the task is Todo, In progress or In review, or
+  while it is blocked only by that hold. Admission lifts the hold's block in the
+  transaction that queues the run. Any newer block, and Done, Cancelled or
+  Backlog, keep the message saved.
+- The run carries the task version it was admitted at, and dispatch checks it
+  until the first turn. If dispatch hands the message back, the run records the
+  version it still owned, its own checkout included. The message starts again by
+  itself only while the task is still at that version. After any other change it
+  waits for new input from a person: their next message, a Retry, or a move that
+  starts a run of its own, which takes the message along.
+
+The hold keeps refusing replay of the stopped work.
+
 Preparation can initialize an object run log before provider dispatch. A finalized
 log with zero bytes and the SHA-256 digest of empty content is compatible with
 the no-output proof when its reference binds the exact company, agent and run.
