@@ -375,6 +375,8 @@ function headerSessionId(head: Buffer): string {
 type PiHistoryInput = {
   root: string; normalizedSessionId: string; providerSessionId: string; signal: AbortSignal;
   prefix?: { bytes: number; sha256: string };
+  /** The other conversation that a prior save holds, if the session replaced it itself. */
+  replacedIn?: (root: string) => Promise<string | undefined>;
 };
 
 function piMember(session: string) {
@@ -411,7 +413,11 @@ async function requiredPiPrefixes(input: PiHistoryInput, priorRoots: string[]) {
   const prefixes = input.prefix ? [input.prefix] : [];
   for (const root of priorRoots) {
     if (await hasPiMember(root, input.normalizedSessionId)) {
-      prefixes.push(await readPiHistory({ ...input, root }, true, []));
+      // Fork: the save of a conversation that this session replaced is no prefix of the new one.
+      // It is left out only if its own header names that conversation.
+      const replaced = await input.replacedIn?.(root);
+      const prior = await readPiHistory({ ...input, root, providerSessionId: replaced ?? input.providerSessionId }, true, []);
+      if (!replaced) prefixes.push(prior);
     }
   }
   return prefixes;

@@ -2,7 +2,7 @@
 // provider's API and the model are stand-ins: queue, leases, executor, Runner, journal and stored copies are the product's.
 import { execFileSync, fork, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readlinkSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { chmod, cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { createConnection, type Socket } from "node:net";
@@ -27,19 +27,19 @@ const PROVIDER = "boat";
 
 /** Where every box keeps its files, as seen from inside it: the same path in each box, as a provider's boxes have. */
 const HOME = "/box";
-/** The mounts of a box: the host's own files, its own directory at HOME, and a network of its own. */
+/** A box: the host's own files, its own directory at HOME, and a network and processes of its own. */
 function boxArguments(files?: string): string[] {
-  const args = ["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net"];
+  const args = ["--unshare-user", "--uid", "0", "--gid", "0", "--unshare-net", "--unshare-pid"];
   for (const entry of readdirSync("/", { withFileTypes: true })) {
     const source = join("/", entry.name);
     if (entry.isSymbolicLink()) args.push("--symlink", readlinkSync(source), source);
-    else if (entry.isDirectory()) args.push("--dev-bind-try", source, source);
+    else if (entry.isDirectory() && entry.name !== "proc") args.push("--dev-bind-try", source, source);
   }
   if (files) args.push("--dir", HOME, "--bind", files, HOME);
-  return [...args, "--remount-ro", "/"];
+  return [...args, "--proc", "/proc", "--remount-ro", "/"];
 }
 export const boxSupported = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary())
-  && spawnSync("bwrap", [...boxArguments(), "true"]).status === 0 && spawnSync("nsenter", ["--version"]).status === 0;
+  && spawnSync("bwrap", [...boxArguments(), "true"]).status === 0;
 
 /** A sealed Pi pack. Only the model behind its driver is a stand-in: it keeps its conversation in the Runner's own
  * state directory, so an old conversation opens in a new box only when its files came along. */
@@ -56,10 +56,13 @@ async function sealPack(root: string, shared: string) {
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } = require("node:fs");
+const { basename, dirname, join } = require("node:path");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
-const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transcript = home + "/session.jsonl";
+// As Pi keeps it: one folder for each session, named as the session's own folder in the box.
+const state = process.env.PAPERCLIP_PI_RUNTIME_DIR, home = join(state, "pi-sessions", basename(dirname(state)));
+const transcript = join(home, "session.jsonl");
 mkdirSync(home, { recursive: true, mode: 0o700 });
 const lines = () => existsSync(transcript) ? readFileSync(transcript, "utf8").trim().split("\\n").map(line => JSON.parse(line)) : [];
 const write = entry => appendFileSync(transcript, JSON.stringify(entry) + "\\n");
@@ -76,7 +79,7 @@ createInterface({ input: child.stdout }).on("line", line => {
 createInterface({ input: process.stdin }).on("line", line => {
   const { id, method, params } = JSON.parse(line);
   if (method === "thread/start") {
-    thread = "talk-" + randomUUID();
+    thread = randomUUID();
     write({ type: "session", version: 3, id: thread });
     log({ event: "start", thread });
   }
@@ -111,32 +114,54 @@ child.on("exit", code => process.exit(code ?? 0));
   return root;
 }
 
-/** Everything that runs on the network of this box: a stop leaves nothing alive, and keeps the files. */
+/** Everything in this box but its first process and the provider's: a stop leaves nothing alive, and keeps the files. */
 function killAll(pid: number) {
-  const network = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/net`); } catch { return null; } };
-  const own = network(pid);
-  if (!own || own === network(process.pid)) return;
-  for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && Number(id) !== pid && network(id) === own) {
-    try { process.kill(Number(id), "SIGKILL"); } catch { /* already gone */ }
+  const space = (id: string | number) => { try { return readlinkSync(`/proc/${id}/ns/pid`); } catch { return null; } };
+  const inside = (id: string) => { try { return Number(/^NSpid:.*\t(\d+)$/m.exec(readFileSync(`/proc/${id}/status`, "utf8"))?.[1]); } catch { return 0; } };
+  const own = space(pid);
+  if (!own || own === space(process.pid)) return;
+  for (let left = true; left;) {
+    left = false;
+    for (const id of readdirSync("/proc")) if (/^\d+$/.test(id) && space(id) === own && inside(id) > 2) {
+      left = true;
+      try { process.kill(Number(id), "SIGKILL"); } catch { /* already gone */ }
+    }
   }
 }
 
 async function startBox(root: string, tls: { key: Buffer; cert: Buffer }) {
   const files = join(root, "files");
   await mkdir(files, { recursive: true });
-  const socket = join(root, "in.sock"), router = join(root, "router.cjs");
+  const socket = join(root, "in.sock"), commands = join(root, "run.sock"), router = join(root, "router.cjs");
+  // The provider's own process in the box: it passes connections on to the Runner and runs the commands it is asked for.
   await writeFile(router, `
+const { spawn } = require("node:child_process");
 const { createConnection, createServer } = require("node:net");
+createServer({ allowHalfOpen: true }, call => {
+  let asked = "";
+  call.on("error", () => {}).setEncoding("utf8").on("data", text => { asked += text; }).on("end", () => {
+    const { command, args, cwd, env, stdin, timeoutMs } = JSON.parse(asked);
+    const child = spawn(command, args, { cwd, env }), done = { stdout: "", stderr: "", timedOut: false };
+    for (const name of ["stdout", "stderr"]) child[name].setEncoding("utf8").on("data", text => { done[name] += text; });
+    child.stdin.on("error", () => {}).end(stdin);
+    const timer = setTimeout(() => { done.timedOut = true; child.kill("SIGKILL"); }, timeoutMs);
+    child.on("error", error => { done.stderr += error.message; });
+    child.on("close", (exitCode, signal) => { clearTimeout(timer); call.end(JSON.stringify({ ...done, exitCode, signal })); });
+  });
+}).listen(${JSON.stringify(commands)});
 createServer(outer => {
   const inner = createConnection({ host: "127.0.0.1", port: ${PAPERCLIP_RUNNER_INGRESS_PORT} });
   for (const end of [outer, inner]) end.on("error", () => { outer.destroy(); inner.destroy(); });
   outer.pipe(inner).pipe(outer);
-}).listen(${JSON.stringify(socket)}, () => console.log(process.pid));
+}).listen(${JSON.stringify(socket)}, () => console.log("ready"));
 `);
-  const init = spawn("bwrap", [...boxArguments(files), "--die-with-parent", "--", process.execPath, router], { stdio: ["ignore", "pipe", "inherit"] });
+  const init = spawn("bwrap", [...boxArguments(files), "--die-with-parent", "--info-fd", "3", "--", process.execPath, router],
+    { stdio: ["ignore", "pipe", "inherit", "pipe"] });
+  let info = "";
+  init.stdio[3]!.on("data", chunk => { info += chunk; });
   const pid = await new Promise<number>((resolve, reject) => {
     init.once("error", reject).once("exit", code => reject(new Error(`The box stopped (${code})`)));
-    init.stdout.setEncoding("utf8").once("data", line => resolve(Number(line)));
+    init.stdout!.once("data", () => resolve(JSON.parse(info)["child-pid"]));
   });
   const sockets = new Set<Socket>();
   const server = createServer(tls, outer => {
@@ -153,7 +178,14 @@ createServer(outer => {
   if (!address || typeof address === "string") throw new Error("No ingress port");
   /** The host's path of a file named as the box names it. */
   const outside = (path: string) => path === HOME || path.startsWith(`${HOME}/`) ? join(files, path.slice(HOME.length)) : path;
-  return { pid, outside, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), async stop() {
+  type Result = { exitCode: number | null; signal: string | null; stdout: string; stderr: string; timedOut: boolean };
+  const run = (request: object) => new Promise<Result>((resolve, reject) => {
+    let answer = "";
+    createConnection(commands).once("error", reject).setEncoding("utf8").on("data", text => { answer += text; })
+      .once("end", () => { if (answer) resolve(JSON.parse(answer)); else reject(new Error("The box stopped")); })
+      .end(JSON.stringify(request));
+  });
+  return { pid, outside, run, url: `wss://127.0.0.1:${address.port}`, halt: () => killAll(pid), async stop() {
     killAll(pid);
     for (const end of sockets) end.destroy();
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -229,24 +261,9 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     }
     return { operations: done };
   }
-  async function execute(box: Box, { command, args = [], cwd, env, stdin, timeoutMs }: { command: string; args?: string[]; cwd?: string;
-    env?: Record<string, string>; stdin?: string; timeoutMs?: number }): Promise<{ exitCode: number | null; signal: string | null;
-    stdout: string; stderr: string; timedOut: boolean }> {
-    const child = spawn("nsenter", ["--preserve-credentials", "--user", "--mount", "--net", "--target", String(box.pid),
-      `--wdns=${cwd ?? HOME}`, "--", command, ...args], { env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env }, stdio: ["pipe", "pipe", "pipe"] });
-    let stdout = "", stderr = "", timedOut = false;
-    child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
-    child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
-    child.stdin.on("error", () => undefined);
-    child.stdin.end(stdin);
-    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, timeoutMs ?? 30_000);
-    try {
-      return await new Promise((resolve, reject) => {
-        child.once("error", reject);
-        child.once("close", (exitCode, signal) => resolve({ exitCode, signal, stdout, stderr, timedOut }));
-      });
-    } finally { clearTimeout(timer); }
-  }
+  const execute = (box: Box, { command, args = [], cwd = HOME, env, stdin, timeoutMs = 30_000 }: { command: string; args?: string[];
+    cwd?: string; env?: Record<string, string>; stdin?: string; timeoutMs?: number }) =>
+    box.run({ command, args, cwd, stdin, timeoutMs, env: { PATH: process.env.PATH, HOME, TAR_OPTIONS: "--no-same-owner", ...env } });
   /** What the stand-in model reports as its result: done, under the contract of the run it works for. */
   async function writeResult() {
     const [contract] = await db.select().from(completionContracts)
@@ -264,12 +281,11 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
     await writeResult();
     if (method === "environmentAcquireLease") {
       const providerLeaseId = randomUUID();
-      boxes.set(providerLeaseId, await startBox(join(root, `b${boxes.size}`), tls));
+      boxes.set(providerLeaseId, await startBox(join(root, `b-${providerLeaseId.slice(0, 8)}`), tls));
       return { providerLeaseId, metadata: { remoteCwd: HOME } };
     }
     if (method === "environmentResumeLease") {
-      boxOf(id);
-      return { providerLeaseId: id, metadata: { remoteCwd: HOME } };
+      return boxes.has(id) ? { providerLeaseId: id, metadata: { remoteCwd: HOME } } : { providerLeaseId: null, metadata: { expired: true } };
     }
     if (method === "environmentReleaseLease") return undefined;
     if (method === "environmentStopLease") {
@@ -333,6 +349,11 @@ export async function sandboxConversation(fixture: ReturnType<typeof nativeResta
   return { db, companyId, issueId, startController,
     /** The next download of a saved folder fails once. */
     loseNextSave: () => { loseNextSave = true; },
+    /** The Runner and its provider end, as they do when a box restarts. The box keeps its files. */
+    stopRunner: () => { for (const box of boxes.values()) box.halt(); },
+    async loseBox() {
+      for (const [id, box] of boxes) { boxes.delete(id); await box.stop(); }
+    },
     refuseNextResume: () => writeFile(join(shared, "refuse-next-resume"), ""),
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn").map(({ thread, before }) => ({ thread, before })),

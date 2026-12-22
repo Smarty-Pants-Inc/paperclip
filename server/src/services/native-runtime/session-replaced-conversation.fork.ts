@@ -1,4 +1,6 @@
 // Fork: whether a session itself replaced the conversation that its stored copy holds.
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { canonicalNativeJson } from "./canonical.js";
@@ -34,4 +36,11 @@ export async function sessionReplacedConversation(db: Db, session: { companyId: 
       eq(heartbeatRunEvents.eventType, "session.started"), isNotNull(heartbeatRunEvents.sourceEventId)))
     .orderBy(desc(heartbeatRunEvents.createdAt), desc(heartbeatRunEvents.seq)).limit(1);
   return started?.conversation === current.providerSessionId && started.at > new Date(copy.completedAt);
+}
+
+/** The other conversation that a saved copy on disk holds, if this session replaced it with `current`. */
+export async function replacedConversationIn(db: Db, session: Parameters<typeof sessionReplacedConversation>[1], copyRoot: string,
+  current: Identity): Promise<string | undefined> {
+  const copy = await readFile(join(copyRoot, "manifest.json"), "utf8").then(JSON.parse).catch(() => null);
+  return copy && await sessionReplacedConversation(db, session, copy, current) ? copy.providerSessionIdentity.providerSessionId : undefined;
 }

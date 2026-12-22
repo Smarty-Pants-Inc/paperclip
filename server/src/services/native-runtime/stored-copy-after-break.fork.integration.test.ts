@@ -1,13 +1,15 @@
 // Fork: a session that had to open a new conversation saves that one, though the stored copy of the old one came back.
 import { createHash, randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
-import { afterEach, expect } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { heartbeatRunEvents, heartbeatRuns, nativeHarnessBackups } from "@paperclipai/db";
 import { describeEmbeddedPostgres, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { boxSupported, objectStorage, sandboxConversation } from "../../__tests__/helpers/sandbox-conversation.fork.js";
 import { durableNativeHarnessStorage, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { idlePiHistory, savedPiHistory } from "./native-harness-session-export.js";
 import { sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 
 describeEmbeddedPostgres("the stored copy after a conversation was replaced", () => {
@@ -85,6 +87,25 @@ describeEmbeddedPostgres("the stored copy after a conversation was replaced", ()
     expect(await storedConversation()).toBe(second);
   }, 240_000);
 
+  boxIt.each(["", " after a lost download"])("saves it when its Runner exited idle%s, and the next message goes on in it in a new box", async lost => {
+    const { controller, first, second, copy } = await replaced();
+    expect(await controller.say("Check May.")).toMatchObject(succeeded);
+    expect(await currentCopies()).toEqual([copy]);
+    await controller.kill();
+    t.stopRunner();
+    if (lost) t.loseNextSave();
+    // The next process finds the box with a finished turn that nobody saved. It saves that first, then goes on.
+    const next = await t.startController();
+    expect(await next.say("Check June.")).toMatchObject(succeeded);
+    expect(await storedConversation()).toBe(second);
+    expect((await copies()).find(({ id }) => id === copy.id)).toMatchObject({ status: "superseded", reference: copy.reference });
+    expect(await next.pause()).toMatchObject(saved);
+    await t.loseBox();
+    expect(await next.say("Check July.")).toMatchObject(succeeded);
+    expect((await t.opens()).at(-1)).toEqual({ event: "resume", thread: second });
+    expect(await t.turns()).toEqual([{ thread: first, before: 0 }, ...[0, 1, 2, 3].map(before => ({ thread: second, before }))]);
+  }, 240_000);
+
   boxIt("refuses a conversation that the session did not start, or has replaced since", async () => {
     const { controller, first, second, copy } = await replaced();
     const [run] = await t.db.select().from(heartbeatRuns)
@@ -117,4 +138,51 @@ describeEmbeddedPostgres("the stored copy after a conversation was replaced", ()
     expect(await currentCopies()).toEqual([copy]);
     expect(await storedConversation()).toBe(first);
   }, 240_000);
+});
+
+// An earlier save of a conversation that the session replaced is no prefix of the new one. Every other one is.
+describe.each([["idle", idlePiHistory], ["saved", savedPiHistory]] as const)("the earlier saves of a Pi conversation: %s", (_name, history) => {
+  const normalizedSessionId = randomUUID(), first = randomUUID(), second = randomUUID(), other = randomUUID();
+  let root: string;
+  const bytes = new Map<string, { bytes: number; sha256: string }>();
+  beforeEach(async () => { root = await mkdtemp(join(tmpdir(), "pi-prefix-")); });
+  afterEach(() => rm(root, { recursive: true, force: true }));
+  async function save(name: string, conversation: string, turns: string[]) {
+    const folder = join(root, name, "runner", "pi-sessions", createHash("sha256").update(normalizedSessionId).digest("hex"));
+    await mkdir(folder, { recursive: true });
+    const text = [{ type: "session", id: conversation }, ...turns.map(turn => ({ type: "message", text: turn }))]
+      .map(entry => `${JSON.stringify(entry)}\n`).join("");
+    await writeFile(join(folder, "session.jsonl"), text);
+    bytes.set(join(root, name), { bytes: Buffer.byteLength(text), sha256: createHash("sha256").update(text).digest("hex") });
+    return join(root, name);
+  }
+  const check = async (roots: string[], replacedIn?: (root: string) => Promise<string | undefined>) =>
+    history({ root: join(root, "live"), normalizedSessionId, providerSessionId: second, signal: new AbortController().signal, replacedIn }, roots);
+
+  it("leaves out the replaced conversation in any place, and still requires the live one's own", async () => {
+    await save("live", second, ["April", "May"]);
+    const replaced = [await save("private-previous", first, ["March"]), await save("current", first, ["March"]), await save("previous", first, ["March"])];
+    const own = await save("private-current", second, ["April"]);
+    const replacedIn = async (copy: string) => replaced.includes(copy) ? first : undefined;
+    await expect(check([own, ...replaced], replacedIn)).resolves.toMatchObject({ bytes: expect.any(Number) });
+    for (const copy of replaced) await expect(check([copy])).rejects.toThrow("export_session_identity_conflict");
+    await save("private-current", second, ["April", "June"]);
+    await expect(check([...replaced, own], replacedIn)).rejects.toThrow("export_session_identity_conflict");
+  });
+
+  it("refuses a save whose header names neither the live conversation nor the replaced one", async () => {
+    await save("live", second, ["April"]);
+    const copy = await save("current", other, ["March"]);
+    await expect(check([copy], async () => first)).rejects.toThrow("export_session_identity_conflict");
+  });
+
+  it("never names the replaced conversation among what the box must still have after a torn transfer", async () => {
+    await save("live", second, ["April"]);
+    const replaced = [await save("private-previous", first, ["March"]), await save("current", first, ["March"]), await save("previous", first, ["March"])];
+    const own = await save("private-current", second, ["April", "May"]);
+    const torn = await check([replaced[0]!, own, ...replaced.slice(1)], async copy => replaced.includes(copy) ? first : undefined).catch(error => error);
+    // Only the idle save repeats a torn transfer, so only its refusal names them.
+    expect({ code: torn.code, prefixes: torn.prefixes }).toEqual({ code: "export_session_identity_conflict",
+      prefixes: history === idlePiHistory ? [bytes.get(own)] : undefined });
+  });
 });

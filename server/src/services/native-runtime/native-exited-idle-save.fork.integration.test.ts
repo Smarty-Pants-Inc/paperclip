@@ -46,6 +46,8 @@ suite("published idle turn after a failed transfer", () => {
     "ready private newer", "ready published newer",
     "rotation private", "rotation published", "rotation private repeat", "rotation published repeat",
     "rotation older", "rotation older repeat", "rotation foreign current", "rotation foreign previous",
+    "rotation replaced current", "rotation replaced previous", "rotation replaced previous repeat", "rotation replaced previous torn",
+    "rotation published older replaced",
     "exact repeat", "shorter repeat", "shorter transfer only", "shorter private repeat", "older private repeat",
     "exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
     "changed transcript", "truncated transcript", "foreign header", "one turn behind", "local setup error",
@@ -157,15 +159,27 @@ suite("published idle turn after a failed transfer", () => {
       // A cut between the two renames leaves the only complete copy in previous.
       const rotating = fault.startsWith("rotation published") ? backupRoot : captureRoot;
       const previous = join(dirname(rotating), "previous");
-      const foreign = history.replace(thread, randomUUID());
+      const otherThread = randomUUID(), foreign = history.replace(thread, otherThread);
+      // Another conversation's copy counts as replaced only by the receipt that this session started the live one after it.
+      const replaced = fault.includes("replaced"), another = replaced || fault.includes("foreign");
+      const elsewhere = { ...manifest, providerSessionIdentity: { ...manifest.providerSessionIdentity as object, providerSessionId: otherThread } };
+      if (replaced) await db.insert(heartbeatRunEvents).values({ companyId, runId: priorId, agentId, seq: 1, stream: "system",
+        eventType: "session.started", sourceInstanceId: runnerInstanceId, sourceEventId: `${runnerInstanceId}:${priorId}:1`, sourceSeq: 1,
+        payload: { prpEvent: { payload: { driverSessionId: thread } } }, createdAt: new Date(+finishedAt + 200) });
       if (rotation) {
         if (fault.startsWith("rotation older")) {
           await cp(rotating, previous, { recursive: true });
           await put(join(previous, "runner", transcript), previousHistory);
+        } else if (fault === "rotation published older replaced") {
+          // After the live conversation's first save, the replaced one is in previous.
+          await cp(rotating, previous, { recursive: true });
+          await put(join(previous, "runner", transcript), foreign);
+          await put(join(previous, "manifest.json"), elsewhere);
         } else {
           if (rotating === backupRoot) await put(join(captureRoot, "runner", transcript), previousHistory);
-          await put(join(rotating, "runner", transcript), fault.includes("foreign") ? foreign : history);
-          if (fault !== "rotation foreign current") await rename(rotating, previous);
+          await put(join(rotating, "runner", transcript), another ? foreign : history);
+          if (another) await put(join(rotating, "manifest.json"), elsewhere);
+          if (!fault.endsWith("current")) await rename(rotating, previous);
         }
       }
       if (fault.startsWith("reconnect")) {
@@ -235,8 +249,10 @@ suite("published idle turn after a failed transfer", () => {
                 !resolve(file.targetPath).startsWith(`${root}/failover-backups/warm/.pending-`)) throw new Error("outside fixture");
             if (rotation) {
               if (transfers === 1 && fault.endsWith("repeat")) throw new Error("Boat signed download failed");
-              if (!fault.includes("older") && !fault.includes("foreign")) await put(join(stateDir, transcript), previousHistory);
+              if (!fault.includes("older") && !another) await put(join(stateDir, transcript), previousHistory);
               await cp(stateDir, file.targetPath, { recursive: true });
+              // The box still has every byte of the live conversation's own save, and nothing of the replaced one.
+              if (transfers === 1 && fault.endsWith("torn")) await put(join(file.targetPath, transcript), previousHistory);
               return { operations: [] };
             }
             if (fault.endsWith("repeat") || fault === "shorter transfer only") {
@@ -286,12 +302,12 @@ suite("published idle turn after a failed transfer", () => {
           launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
           revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => { admissions++; } } });
       if (rotation) {
-        const keep = fault.startsWith("rotation older");
+        const keep = fault.startsWith("rotation older") || replaced;
         if (keep) await expect(prepare).resolves.toHaveProperty("recoverSession");
         else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
-        expect(transfers).toBe(fault.endsWith("repeat") ? 2 : 1);
+        expect(transfers).toBe(fault.endsWith("repeat") || fault.endsWith("torn") ? 2 : 1);
         expect(admissions).toBe(keep ? 1 : 0);
-        const retained = keep || fault === "rotation foreign current" ? rotating : previous;
+        const retained = replaced ? captureRoot : keep || fault === "rotation foreign current" ? rotating : previous;
         expect(await readFile(join(retained, "runner", transcript), "utf8")).toBe(fault.includes("foreign") ? foreign : history);
         return;
       }

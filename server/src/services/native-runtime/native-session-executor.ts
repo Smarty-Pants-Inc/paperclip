@@ -49,7 +49,7 @@ import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.j
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
-import { sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
+import { replacedConversationIn, sessionReplacedConversation } from "./session-replaced-conversation.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -26121,7 +26121,8 @@ async function createRunnerdBackendWithinSessionClaim(
                     const predecessor = exitedIdlePredecessor;
                     await measureNativeRunnerSpan(input.trace, "sandbox.lease.resume", async () => {
                       await input.remoteWarmRecovery?.revalidate();
-                      const state = await inspectRemoteHarnessState("live", "idle_ready");
+                      // Fork: this relaunch only suspends and saves, so it accepts what a save accepts.
+                      const state = await inspectRemoteHarnessState("live", "idle_ready", undefined, true);
                       if (!state.complete || state.runnerState?.runId !== predecessor.runId) {
                         throw new Error("runner_harness_state_mismatch: exited_idle_predecessor_changed");
                       }
@@ -26660,8 +26661,11 @@ async function createRunnerdBackendWithinSessionClaim(
                     const providerSessionId = verified.providerSessionIdentity.providerSessionId;
                     if (typeof providerSessionId !== "string") throw new Error("runner_harness_state_mismatch: exited_idle_provider_changed");
                     const normalizedSessionId = nativeSessionKey(input.execution);
+                    const live = verified.providerSessionIdentity;
                     const historyInput = { normalizedSessionId, providerSessionId,
-                      signal: input.executionContext?.signal ?? new AbortController().signal };
+                      signal: input.executionContext?.signal ?? new AbortController().signal,
+                      replacedIn: (copy: string) => replacedConversationIn(input.db,
+                        { ...input.execution.binding, nativeSessionId: normalizedSessionId }, copy, live) };
                     // After a lost GET both copies could show the same valid but
                     // shorter history. Require both prior prefixes, and compare
                     // the full transfer with the box even if publication lagged.
@@ -26673,9 +26677,9 @@ async function createRunnerdBackendWithinSessionClaim(
                     const prior = lostDownload && await lstat(current).catch((error: NodeJS.ErrnoException) => {
                       if (error.code !== "ENOENT") throw error;
                       return null;
-                    }) ? await savedPiHistory({ ...historyInput, root: current }) : undefined;
+                    }) && !await historyInput.replacedIn(current) ? await savedPiHistory({ ...historyInput, root: current }) : undefined;
                     const prefix = lostDownload
-                      ? await savedPiHistory({ ...historyInput, root: pendingRoot, prefix: prior }, priorRoots)
+                      ? await savedPiHistory({ ...historyInput, root: pendingRoot, prefix: prior }, [...priorRoots, current])
                       : await idlePiHistory({ ...historyInput, root: pendingRoot, prefix: livePrefix }, [...priorRoots, current]);
                     if ((lostDownload || livePrefix) && (!prefix || !verified.runnerBytes || !verified.providerBytes ||
                         !await checkLive(activeRemoteRunner, remoteStateDirectory, { sessionHash: idleHash(normalizedSessionId),
