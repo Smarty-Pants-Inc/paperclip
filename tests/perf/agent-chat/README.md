@@ -6,8 +6,11 @@ assistant events; there are no model calls. It verifies recent-only startup,
 one backward page per upward gesture, delayed/error recovery, an unobscured latest reply, retained rows and
 drafts, Back, older links, one saved live message, and sending before the first upward scroll. The send check uses separate retained fixture files per browser project so queued board input cannot alter the main history dataset. The live-message check posts one reply with a temporary key for the fixture agent, then revokes it. It starts no agent execution. Delayed inline images verify both following the latest reply and retaining an unpinned reading anchor. Additional checks keep message paging available during a receipts outage and verify that successive pages request each newly revealed metadata id once and avoid rereading previously hydrated terminal streams. Native stream recovery still refreshes on retry, resume, mode change, or reconnect. The disposable board user dismisses the current optional announcement before the journeys.
 
-Use a disposable loopback instance with Agent Chat enabled. The first seed needs
-its matching PostgreSQL URL, with a database name ending in `_test`:
+Use a disposable loopback instance in `local_trusted` mode with Agent Chat enabled;
+the spec does not sign in. The first seed needs the instance's PostgreSQL URL: a
+loopback host, a database name ending in `_test`, and no query or fragment. The
+database clients read `host`, `database` and other settings from the query, so the
+fixture refuses one before it writes anything:
 
 ```sh
 PAPERCLIP_ISSUE_PERF_BASE_URL=http://127.0.0.1:3221 \
@@ -113,8 +116,21 @@ Use only synthetic data, a disposable loopback database and a test board session
 The timer inserts chat rows and types and removes a character. It never submits
 an edit, starts an agent run or calls a model.
 
-1. Build each revision's UI from a clean checkout of that commit, into its own
-   directory: `git checkout <sha> && (cd ui && PAPERCLIP_BUILD_COMMIT=<sha> npx vite build --outDir /abs/dist-<sha>)`.
+You need Google Chrome, and an empty PostgreSQL database on this machine whose name
+ends in `_test`. Run every command from the repository root. Discard the server,
+the database, the server home and the cookie jar after the comparison.
+
+1. Install the dependencies in each checkout you use:
+   `pnpm install --frozen-lockfile && pnpm --filter @paperclipai/plugin-sdk ensure-build-deps`.
+2. Build each revision's UI from a clean checkout of that commit, into its own
+   directory, before you start the server. These limits (one CPU, a 1500 MB heap)
+   are for a machine with 4 GB of memory:
+
+```sh
+(cd ui && NODE_OPTIONS=--max-old-space-size=1500 PAPERCLIP_BUILD_COMMIT=<sha> \
+  taskset -c 0 ./node_modules/.bin/vite build --outDir /abs/dist-<sha>)
+```
+
    Identity is the SHA-256 of `index.html`, not the entry script. On the build
    and served document the timer ignores only the contents of the three marked
    blocks the server replaces (`PAPERCLIP_FAVICON`, `PAPERCLIP_RUNTIME_BRANDING`,
@@ -122,21 +138,45 @@ an edit, starts an agent run or calls a model.
    nonce meta insertion. A single preload line distinguishes two builds even
    with identical JavaScript. Use unique names. The timer rejects builds with
    indistinguishable documents before writing rows.
-2. Start a disposable loopback server from `server/` with `server/ui-dist` a
-   symlink to one of the builds. The server reads `index.html` per request and
-   `/assets/` names are hashed, so the timer switches builds by moving the link,
-   without a restart. The page's `paperclip-build-commit` meta tag names the
-   server's commit, not the UI build, so it does not identify the UI.
-3. Seed the chat with this folder's fixture (the first spec run writes
-   `test-results/agent-chat/fixture-600.json`), and save a board session's
-   cookies in a Netscape cookie jar (for example `curl -c`).
-4. Run, with the base build first:
+3. Point `server/ui-dist` at the base build. The server reads `index.html` per
+   request and `/assets/` names are hashed, so the timer switches builds by moving
+   this link, without a restart. The page's `paperclip-build-commit` meta tag names
+   the server's commit, not the UI build, so it does not identify the UI. Set
+   `DB_URL` to the empty database's plain loopback URL, then start the server:
 
 ```sh
-PAPERCLIP_OPEN_TIMER_ORIGIN=http://127.0.0.1:3221 \
-PAPERCLIP_OPEN_TIMER_DATABASE_URL=postgres://paperclip@127.0.0.1:55503/fast_chat_preview_test \
+ln -sfn /abs/dist-<base sha> server/ui-dist
+mkdir -p /tmp/perf-home
+(cd server && env -i PATH="$PATH" HOME=/tmp/perf-home PAPERCLIP_HOME=/tmp/perf-home PAPERCLIP_INSTANCE_ID=perf \
+  NODE_ENV=production PORT=3199 SERVE_UI=true PAPERCLIP_BIND=loopback PAPERCLIP_PUBLIC_URL=http://127.0.0.1:3199 \
+  PAPERCLIP_DEPLOYMENT_MODE=authenticated PAPERCLIP_DEPLOYMENT_EXPOSURE=private PAPERCLIP_OPEN_ON_LISTEN=false \
+  PAPERCLIP_MIGRATION_PROMPT=never PAPERCLIP_MIGRATION_AUTO_APPLY=true DATABASE_URL="$DB_URL" \
+  BETTER_AUTH_SECRET="$(openssl rand -hex 32)" PAPERCLIP_AGENT_JWT_SECRET="$(openssl rand -hex 32)" \
+  PAPERCLIP_TOOL_ACTION_SIGNING_SECRET="$(openssl rand -hex 32)" \
+  taskset -c 0 ./node_modules/.bin/tsx src/index.ts)
+```
+
+4. When `http://127.0.0.1:3199/api/health` answers, seed the chat in a second
+   shell with the same `DB_URL`:
+
+```sh
+PAPERCLIP_ISSUE_PERF_BASE_URL=http://127.0.0.1:3199 PAPERCLIP_CHAT_PERF_DATABASE_URL="$DB_URL" \
+PAPERCLIP_OPEN_TIMER_COOKIE_JAR=/tmp/board.jar \
+  server/node_modules/.bin/tsx tests/perf/agent-chat/seed-chat.ts
+```
+
+   `seed-chat.ts` checks its settings, signs up one test user, makes that user an
+   admin of this server in the database, and writes the same fixture as the spec
+   (`test-results/agent-chat/fixture-600.json`). It saves the user's session in the
+   cookie jar, readable by you only, and prints the chat path. It works once per
+   database, because the test user can sign up only once.
+5. Run the timer, with the base build first:
+
+```sh
+PAPERCLIP_OPEN_TIMER_ORIGIN=http://127.0.0.1:3199 \
+PAPERCLIP_OPEN_TIMER_DATABASE_URL="$DB_URL" \
 PAPERCLIP_OPEN_TIMER_FIXTURE=test-results/agent-chat/fixture-600.json \
-PAPERCLIP_OPEN_TIMER_CHAT_PATH='/<company prefix>/chats/<agent url key>' \
+PAPERCLIP_OPEN_TIMER_CHAT_PATH='<chat path from step 4>' \
 PAPERCLIP_OPEN_TIMER_COOKIE_JAR=/tmp/board.jar \
 PAPERCLIP_OPEN_TIMER_UI_DIST_LINK=server/ui-dist \
 PAPERCLIP_OPEN_TIMER_VARIANTS='base=/abs/dist-<base sha>,head=/abs/dist-<head sha>' \
@@ -144,15 +184,19 @@ PAPERCLIP_OPEN_TIMER_KINDS=afterbuild,nostore,saved \
 PAPERCLIP_OPEN_TIMER_ROUNDS=10 PAPERCLIP_OPEN_TIMER_ITALIC=0 \
 PAPERCLIP_OPEN_TIMER_PHONE=1 PAPERCLIP_OPEN_TIMER_CPU=4 PAPERCLIP_OPEN_TIMER_LATENCY_MS=90 \
 PAPERCLIP_OPEN_TIMER_DOWN_BPS=1125000 PAPERCLIP_OPEN_TIMER_UP_BPS=187500 \
-PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results/agent-chat/open-timer \
+PAPERCLIP_OPEN_TIMER_CHROME_CPUS=1 PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results/agent-chat/open-timer \
   node tests/perf/agent-chat/open-timer.mjs > test-results/agent-chat/open-timer.jsonl
 ```
 
-Use a bare HTTP(S) loopback origin and a local chat path. The examples omit
-passwords. Configuration errors identify settings, not their contents. Variant
-labels (letters, digits, underscores, hyphens and non-leading dots), kinds and
-request paths appear in the results; keep them synthetic. Request diagnostics
-omit URL credentials, queries and fragments.
+   Run `PAPERCLIP_OPEN_TIMER_ITALIC=0` before `=1`, with separate output names, so
+   that no italic message is on screen in the plain run.
+
+Use a bare HTTP(S) loopback origin, a loopback database URL with no query or
+fragment, and a local chat path. A rejected setting is named in the error and its
+value is not printed. Accepted settings are not hidden: variant labels (letters,
+digits, underscores, hyphens and non-leading dots), kinds, the network and CPU
+settings and request paths appear in the results, so keep them synthetic. Request
+diagnostics omit URL credentials, queries and fragments.
 
 - **Fixture text.** Before each open the timer adds one agent row to the chat.
   `PAPERCLIP_OPEN_TIMER_ITALIC=1` (the default) requests an italic run in that
@@ -204,15 +248,19 @@ omit URL credentials, queries and fragments.
   finishes collecting the rounds, then exits 1 if any measured open was invalid,
   0 otherwise. Configuration errors also exit non-zero.
 
-Run the black-box CLI check from the repo root with workspace dependencies and
-Chrome installed (`PAPERCLIP_OPEN_TIMER_CHROME` can select the binary):
+Run the black-box checks from the repo root with workspace dependencies installed:
 
 ```sh
 node --test --test-reporter=spec tests/perf/agent-chat/open-timer.integration.test.mjs
+node --test --test-reporter=spec tests/perf/agent-chat/chat-seed.integration.test.mjs
 ```
 
-The check starts its own loopback HTTP/WebSocket fixture and disposable embedded
-Postgres. It needs no Paperclip server, account or existing session.
+Both start their own disposable embedded Postgres on loopback, which does not run as
+root. The first needs Chrome (`PAPERCLIP_OPEN_TIMER_CHROME` can select the binary)
+and starts its own HTTP/WebSocket fixture. The second needs a UI build in `ui/dist`
+or `server/ui-dist` and Playwright's Chromium (`pnpm exec playwright install
+chromium`). It starts two real Paperclip servers, and runs `seed-chat.ts` and the
+browser spec against them.
 
 Stop builds and other suites while timing, and keep the server and Chrome on
 separate CPUs where you can (`PAPERCLIP_OPEN_TIMER_CHROME_CPUS`).
