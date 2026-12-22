@@ -487,6 +487,7 @@ import { stalledReviewDecisionService } from "../services/stalled-review-decisio
 import { environmentService } from "../services/environments.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { ensurePersonalPrivateProject } from "../services/projects.js";
+import { isPersonalDashboardConversation } from "../services/responsibility-privacy.js";
 import { privateRequestActor } from "./private-request-actor.js";
 import { redactSensitiveText } from "../redaction.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
@@ -4077,7 +4078,7 @@ export function issueRoutes(
     // the real source run on the comment. Treat that durable provenance as the
     // author identity for wake routing.
     if (!comment.createdByRunId || !assigneeAgentId) return false;
-    const sourceRun = await heartbeat.getRun(comment.createdByRunId);
+    const sourceRun = await heartbeat.getRun(comment.createdByRunId, { stateOnly: true });
     return (
       sourceRun?.companyId === comment.companyId &&
       sourceRun.agentId === assigneeAgentId
@@ -16487,7 +16488,7 @@ export function issueRoutes(
       (req.body.assigneeAgentId === undefined || req.body.assigneeAgentId === issue.assigneeAgentId) &&
       (req.body.assigneeUserId === undefined || req.body.assigneeUserId === issue.assigneeUserId);
     if (!keepsAssignment) return;
-    const run = await heartbeat.getRun(runId);
+    const run = await heartbeat.getRun(runId, { stateOnly: true });
     if (!run || run.runtimeMode !== "native" || run.status !== "running"
       || run.agentId !== req.actor.agentId || run.companyId !== issue.companyId) return;
     if (options.allowStageApproval && requestedStatus === "done" && issue.status === "in_review" &&
@@ -16566,7 +16567,7 @@ export function issueRoutes(
     const lockRunIds = [...new Set([lock.executionRunId, lock.checkoutRunId])]
       .filter((runId): runId is string => Boolean(runId) && runId !== actorRunId);
     for (const runId of lockRunIds) {
-      const run = await heartbeat.getRun(runId);
+      const run = await heartbeat.getRun(runId, { stateOnly: true });
       if (!run || run.companyId !== issue.companyId || run.id === actorRunId) continue;
       if (run.status !== "running" && run.status !== "queued") continue;
       if (change.stopsGoalOnCompletion && requestedStatus === "done" && issue.assigneeAgentId) {
@@ -17670,7 +17671,9 @@ export function issueRoutes(
           ? existing.assigneeUserId
           : (updateFields.assigneeUserId as string | null);
       let expectedPersonalProjectResponsibleUserId: string | undefined;
-      if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined) {
+      // Fork: a personal conversation is private and stays unfiled, as when it was made.
+      if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined
+        && !isPersonalDashboardConversation(existing.originKind ?? null)) {
         const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
           previousAssigneeAgentId: existing.assigneeAgentId,
           previousAssigneeUserId: existing.assigneeUserId,
