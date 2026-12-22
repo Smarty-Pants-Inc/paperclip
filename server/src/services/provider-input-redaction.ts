@@ -9,7 +9,7 @@ import { redactionForms, redactRegisteredSecretValues, registeredSecretEdges, re
  * Ours: the masker for a person's input on its way to a provider: a wake's own comments, the messages a run's first turn
  * takes, a goal-comment steer and a question's answers. It masks, as one set and longest first, every value registered for the issue's runs and for the
  * live run, in BOTH registries (paperclipSecretRedactions, and paperclipOutputSecretRedactions: a run's resolved
- * environment secrets). It throws when that cannot be done: no run and no issue, a malformed registry (read strictly, never
+ * environment secrets), except an AI connection's address (shownAiAddresses). It throws when that cannot be done: no run and no issue, a malformed registry (read strictly, never
  * as empty) or a failed decryption. Callers then send nothing and keep the input on its normal queued path, or fail the
  * preparation of a wake rather than send an unmasked copy.
  */
@@ -53,11 +53,25 @@ export async function providerInputRedactor(db: Db, input: {
       if (isSecretProviderClientError(error)) throw new Error(PROVIDER_INPUT_UNMASKABLE);
       throw error;
     });
-  const values = [...new Set([...[...byRun.values()].flat(), ...(input.extraValues ?? []).filter(value => typeof value === "string" && value)])]
-    .sort((left, right) => right.length - left.length);
+  const registered = [...new Set([...[...byRun.values()].flat(), ...(input.extraValues ?? []).filter(value => typeof value === "string" && value)])];
+  const shown = await shownAiAddresses(executor, input, registered);
+  const values = registered.filter(value => !shown.has(value)).sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
   if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
   return Object.assign(<T>(value: T): T => maskProviderText(value, values, input.providerExcerpts), { values });
+}
+
+/**
+ * The registered values that are only the address of an AI connection the server itself shows the reading agent
+ * (GET /companies/:companyId/ai-connections). A run on a managed connection registers every value of its AI environment, the
+ * address with the key. The address is no secret, so it masks nothing here. A longer value that holds it still does.
+ */
+async function shownAiAddresses(db: Db, input: { companyId: string; runId?: string | null }, registered: readonly string[]): Promise<ReadonlySet<string>> {
+  if (!registered.some(value => /^https?:\/\//i.test(value))) return new Set();
+  const [run] = input.runId ? await db.select({ userId: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))) : [];
+  const { aiConnectionService } = await import("./ai-connections.js");
+  return new Set(await aiConnectionService(db).shownAddresses(input.companyId, run?.userId ?? null));
 }
 
 type SourceRange = { start: number; end: number };
