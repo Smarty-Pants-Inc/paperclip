@@ -16,7 +16,7 @@ import { notifyInstructionCollection } from "../../../services/instruction-colle
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, isRunLimitContinuationCode } from "../../../services/native-runtime/native-tool-call-limit.js";
-import { beforeCapTurn, capStart } from "../../../services/native-runtime/cap-start.fork.js";
+import { beforeCapTurn, CAP_SOURCE_STOP, capStart } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
@@ -1111,7 +1111,10 @@ export function createPostgresRunDispatchAdapter(
       let gate = decideScheduledRetryGate(factsResult.facts, now);
       if (beforeCapTurn(run)) {
         const result = await capStart(tx, run, gate.allowed ? "check" : "refusal", publications);
-        if (result === "restored" || (gate.allowed && result === "superseded")) {
+        // Fork: a late Stop on the source cancels the cap, not the task.
+        if (result === "source_stopped") {
+          gate = { allowed: false, issueId: factsResult.facts.issueId, ...CAP_SOURCE_STOP, details: {} };
+        } else if (result === "restored" || (gate.allowed && result === "superseded")) {
           gate = { allowed: false, issueId: factsResult.facts.issueId, errorCode: CAP_START_REFUSED,
             reason: CAP_START_MESSAGE, details: {} };
         }
@@ -1699,6 +1702,9 @@ export function createPostgresRunDispatchAdapter(
       // the continuation at the predecessor check or create a cleanup retry.
       if (issueId && run.status === "queued" && beforeCapTurn(run)) {
         const result = await capStart(tx, run, decision.stale ? "refusal" : "check", publications);
+        if (result === "source_stopped") {
+          return cancelStaleRunInTx(tx, run, issueId, { stale: true, ...CAP_SOURCE_STOP, details: {} }, "queued", input.now);
+        }
         if (result === "restored" || (!decision.stale && result === "superseded")) {
           return cancelStaleRunInTx(tx, run, issueId, { stale: true, reason: CAP_START_MESSAGE, details: {},
             errorCode: result === "restored" ? CAP_START_REFUSED : "issue_execution_lock_changed" }, "queued", input.now);

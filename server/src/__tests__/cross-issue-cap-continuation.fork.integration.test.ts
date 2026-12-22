@@ -5,14 +5,16 @@
 // finalizer, arbiter, committer and dispatch gate; nothing is mocked.
 import { randomUUID } from "node:crypto";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, completionContracts, heartbeatRuns,
   issueComments, issues, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
 import { attentionService } from "../services/attention.js";
-import { filterZombieCoalesceTarget } from "../services/heartbeat.js";
+import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
+import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
+import { requestedRunCancellation } from "../services/run-cancellation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
 import { createHeartbeatRunState, shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
@@ -62,6 +64,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
   }, 90_000);
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     process.env[LIMIT_ENV] = String(LIMIT);
   });
 
@@ -179,7 +182,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
 
     /** The run ends: the Runner reports its result and Paperclip finalizes it. */
     const end = async (t: Task, run: Run, how: "plain reply" | "extra evidence" | "real finish" | "failed" | "cancelled" | Blocker = "plain reply",
-      beforeFinalize?: () => Promise<void>, suppressImmediateRecovery = true) => {
+      beforeFinalize?: () => Promise<void>, suppressImmediateRecovery = true, afterDecision?: () => Promise<void>) => {
       const result: PrpStructuredRunResult = typeof how === "object"
         ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "blocked", summary: how.unblockAction, blocker: how,
           completionClaim: { contractRevision: t.revision, objectiveSatisfied: false,
@@ -198,7 +201,10 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       const terminal: PrpTerminalState = { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: result.reportedWorkDisposition,
         ...(how === "failed" || how === "cancelled" ? { turnTerminalState: how, runTerminalState: how } : {}) };
       await run.port.completeRun({ result, terminal, turnId: `turn-${run.runId}`, callerResultId: `${run.runId}:result` });
-      await db.update(heartbeatRuns).set({ status: terminal.runTerminalState, finishedAt: new Date() })
+      if (afterDecision) {
+        await finalizeNativeRun({ db, runId: run.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: false });
+        await afterDecision();
+      } else await db.update(heartbeatRuns).set({ status: terminal.runTerminalState, finishedAt: new Date() })
         .where(eq(heartbeatRuns.id, run.runId));
       await beforeFinalize?.();
       await finalizeNativeRun({ db, runId: run.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
@@ -513,6 +519,88 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     expect(stopped.decision.reasonCode).toBe(stop === "a Stop on the turn" ? "response_wake_waiting_for_input" : "cancellation_run_only");
     expect(stopped.issue.unblockDescriptor ?? null).toBeNull();
   }, 180_000);
+
+  async function expectStopped(w: Awaited<ReturnType<typeof world>>, t: Awaited<ReturnType<typeof w.task>>) {
+    const { db, companyId } = w;
+    const sweep = assignedWorkSweep(db, { enqueueWakeup: heartbeatService(db).wakeup, now: () => new Date(Date.now() + 600_000) });
+    const [issue] = await db.select().from(issues).where(eq(issues.id, t.issueId));
+    expect.soft(await taskInterruptionPresentation(db, issue!)).toMatchObject({ state: "waiting_for_user", canRetry: true });
+    expect.soft(await sweep.checkIssue({ companyId, issueId: t.issueId })).toMatchObject({ verdict: { reason: "user_stop" } });
+  }
+
+  it("honours a person's Stop on the cap source after its decision but before settlement", async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    const w = await world(), t = await w.task(), source = await w.start(t);
+    const { db, companyId } = w;
+    await w.writeUntilRefused(source);
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } } })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, source.runId)));
+    const finished = await w.end(t, source, "plain reply", undefined, true, async () => {
+      const committed = await w.outcome(t, source.runId);
+      expect(committed.decision.reasonCode).toBe(CODE);
+      expect(committed.retries).toMatchObject([{ status: "scheduled_retry" }]);
+      const response = await fetch(`${server.apiUrl}/api/heartbeat-runs/${source.runId}/cancel`, { method: "POST",
+        headers: { Cookie: cookie, Origin: server.apiUrl, "Content-Type": "application/json" }, body: "{}" });
+      expect(response.status).toBe(200);
+      const [stopped] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, source.runId)));
+      expect(stopped).toMatchObject({ status: "running", resultJson: { personStop: { userId }, personStopPresses: [{ target: "finalization" }] } });
+    });
+    expect.soft(await w.promote(finished.retries[0]!)).toMatchObject({ outcome: "gate_suppressed", errorCode: "operator_interrupted" });
+    const after = await w.outcome(t, source.runId);
+    expect.soft(after.retries).toMatchObject([{ status: "cancelled", startedAt: null }]);
+    expect.soft(after.issue).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+    await expectStopped(w, t);
+
+    // The Stop belongs to the automatic continuation, not the person's next message.
+    vi.unstubAllEnvs();
+    await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
+      args: ["-e", "console.log('received')"], cwd: process.cwd() } }).where(eq(agents.id, w.worker.id));
+    const response = await fetch(`${server.apiUrl}/api/issues/${t.issueId}/comments`, { method: "POST",
+      headers: { Cookie: cookie, Origin: server.apiUrl, "Content-Type": "application/json" },
+      body: JSON.stringify({ body: "Please finish the remaining work now." }) });
+    expect(response.status).toBe(201);
+    const comment = await response.json() as { id: string };
+    await expect.poll(async () => db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, t.issueId),
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${comment.id}`)), { timeout: 30_000 }).toEqual([{ status: "succeeded" }]);
+  }, 120_000);
+
+  it.each(["source", "older run", "system"])("after queueing the cap continuation, check the Stop on: %s", async scenario => {
+    const w = await world(), t = await w.task();
+    const { db, companyId } = w;
+    const older = scenario === "older run" ? await w.cappedRun(t) : null;
+    const parent = older?.retries[0];
+    if (parent) expect(await w.promote(parent)).toMatchObject({ outcome: "promoted" });
+    const source = await w.start(t, parent?.id);
+    await w.writeUntilRefused(source);
+    const [cap] = (await w.end(t, source)).retries;
+    expect(await w.promote(cap!)).toMatchObject({ outcome: "promoted" });
+    // A persisted receipt becomes visible to the queued check after promotion.
+    // The HTTP case above exercises the actual admission of a late Stop.
+    const receipt = scenario === "system" ? { startupCancellation: { requestedAt: new Date().toISOString() },
+      cancellation: requestedRunCancellation({}, "System cleanup") } : { personStop: { requestedAt: new Date().toISOString(), userId } };
+    await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify(receipt)}::jsonb` })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, older?.run.runId ?? source.runId)));
+    const check = await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId, runId: cap!.id, expectedStatus: "queued", now: new Date() });
+    expect.soft(check.outcome).toBe(scenario === "source" ? "cancelled" : "not_stale");
+    const after = await w.outcome(t, source.runId);
+    expect.soft(after.retries).toMatchObject([{ status: scenario === "source" ? "cancelled" : "queued", startedAt: null }]);
+    expect(after.issue).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+    if (scenario === "source") {
+      await expectStopped(w, t);
+      await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
+        args: ["-e", "console.log('received')"], cwd: process.cwd() } }).where(eq(agents.id, w.worker.id));
+      const retry = await fetch(`${server.apiUrl}/api/issues/${t.issueId}/retry`, { method: "POST",
+        headers: { Cookie: cookie, Origin: server.apiUrl, "Content-Type": "application/json" },
+        body: JSON.stringify({ observedRunId: cap!.id, idempotencyKey: randomUUID() }) });
+      expect(retry.status).toBe(202);
+      expect(await retry.json()).toMatchObject({ accepted: true, stale: false });
+      await expect.poll(async () => db.select({ status: heartbeatRuns.status, count: heartbeatRuns.scheduledRetryAttempt,
+        reason: heartbeatRuns.scheduledRetryReason }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.issueId, t.issueId), sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'task_retry'`)),
+      { timeout: 30_000 }).toEqual([{ status: "succeeded", count: 0, reason: null }]);
+    }
+  }, 120_000);
 
   it("does not continue on a blocked task: not when a person blocks it during the run, nor after the continuation is scheduled", async () => {
     const w = await world();
