@@ -61,7 +61,7 @@ async function sealPack(root: string, shared: string) {
   const piProxy = await artifact("dist/cli/pi-app-server-proxy.cjs", `
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
-const { appendFileSync, existsSync, mkdirSync, readFileSync } = require("node:fs");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
@@ -76,7 +76,10 @@ let thread = lines()[0]?.id;
 createInterface({ input: child.stdout }).on("line", line => {
   const frame = JSON.parse(line);
   if (frame.method === "item/tool/call") frame.params.arguments = JSON.parse(readFileSync(shared + "/result.json", "utf8"));
-  if (frame.method === "turn/completed") write({ type: "message", message: { role: "assistant", content: "Checked." } });
+  if (frame.method === "turn/completed") {
+    write({ type: "message", message: { role: "assistant", content: "Checked." } });
+    appendFileSync(shared + "/answers", "answer\\n");
+  }
   process.stdout.write(JSON.stringify(frame).replaceAll("codex-thread-1", thread) + "\\n");
 });
 createInterface({ input: process.stdin }).on("line", line => {
@@ -88,6 +91,10 @@ createInterface({ input: process.stdin }).on("line", line => {
   }
   if (method === "thread/resume") {
     log({ event: "resume", thread: params.threadId });
+    if (existsSync(shared + "/hold-next-resume")) {
+      renameSync(shared + "/hold-next-resume", shared + "/held");
+      return;
+    }
     if (params.threadId !== thread) {
       const message = "pi_startup_refused: Pi requires a settled, complete owned session identity";
       process.stdout.write(JSON.stringify({ id, error: { code: -32000, message, data: { providerFailure: { schema: "paperclip.provider-failure.v1",
@@ -99,6 +106,10 @@ createInterface({ input: process.stdin }).on("line", line => {
     const text = JSON.stringify(params.input), before = lines().filter(entry => entry.message?.role === "user").length;
     write({ type: "message", message: { role: "user", content: text } });
     log({ event: "turn", thread, text, before });
+    if (existsSync(shared + "/hold-next-turn")) {
+      renameSync(shared + "/hold-next-turn", shared + "/turn-held");
+      return;
+    }
   }
   child.stdin.write((thread ? line.replaceAll(thread, "codex-thread-1") : line) + "\\n");
 });
@@ -389,6 +400,9 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
   const model = async () => existsSync(join(shared, "model.jsonl")) ? (await readFile(join(shared, "model.jsonl"), "utf8")).trim().split("\n")
     .map(line => JSON.parse(line) as { event: "start" | "resume" | "turn"; thread: string; text?: string; before?: number }) : [];
   return { db, heartbeat, agentFiles, companyId, agentId, issueId, owner, environmentId, provider, transfers, boxes, runs, drain, wake, say, model,
+    holdNextResume: () => writeFile(join(shared, "hold-next-resume"), ""),
+    holdNextTurn: () => writeFile(join(shared, "hold-next-turn"), ""),
+    answerCount: async () => (await readFile(join(shared, "answers"), "utf8")).trim().split("\n").length,
     opens: async () => (await model()).filter(e => e.event !== "turn").map(({ event, thread }) => ({ event, thread })),
     turns: async () => (await model()).filter(e => e.event === "turn"),
     /** How often these words reached the model. */

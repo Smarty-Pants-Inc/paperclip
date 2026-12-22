@@ -268,7 +268,7 @@ import {
 import { cp, lstat, readFile, readdir, readlink, stat, symlink } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, lockNativeRunnerCheckpointOwner, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointError, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, lockNativeRunnerCheckpointOwner, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointError, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, registeredNativeRunnerCheckpointOwner, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { REMOTE_CONTROLLER_LEASE_MS, REMOTE_RUNNER_RECONNECT_GRACE_MS, localRunnerProcessReconnectGraceMs } from "./native-runner-recovery-contract.js";
 import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
 import { basename, dirname, join, posix, resolve } from "node:path";
@@ -22262,6 +22262,25 @@ const REMOTE_RUNNER_IDENTITY_FIELDS = [
   "itemId",
 ] as const;
 
+// Fork: after registration the disk file can be just an external marker.
+// Only this claim's registered journal can prove the same unanswered attach.
+export async function registeredPendingPiAttach(plane: DurablePrpControlPlane, bootId: string | undefined,
+  claim: Pick<NativeRestartRecoveryClaim, "runId" | "leaseOwner" | "controllerGeneration">, runner: Record<string, unknown>) {
+  const owner = registeredNativeRunnerCheckpointOwner(plane, claim.runId);
+  if (!owner || owner.bootId !== bootId || owner.authorityRunId !== claim.runId || owner.leaseOwner !== claim.leaseOwner ||
+      owner.generation !== claim.controllerGeneration) return false;
+  // store exposes only published commands. Do not miss a queued turn.
+  await plane.flushCheckpoint();
+  const state = plane.store.state, attach = state.commands[0];
+  if (owner !== registeredNativeRunnerCheckpointOwner(plane, claim.runId) || state.identity.runId !== claim.runId ||
+      !REMOTE_RUNNER_IDENTITY_FIELDS.every(key => state.identity[key] === runner[key]) || state.commands.length !== 1 ||
+      attach?.type !== "run.attach" || attach.status !== "pending" || attach.result != null) return false;
+  const processed = record(runner.processedCommands);
+  const receipt = record(processed[attach.commandId]);
+  return runner.lifecycle === "ready" && runner.lastControllerCommandSeq === 1 && Object.keys(processed).length === 1 &&
+    receipt.commandType === "run.attach" && receipt.status === "pending" && runnerdStateHasNoTurnCommand(record(state));
+}
+
 function remoteRunnerStateDirectory(remoteCwd: string, normalizedSessionId: string) {
   return posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
     createHash("sha256").update(normalizedSessionId).digest("hex"), "runner");
@@ -25551,7 +25570,9 @@ async function createRunnerdBackendWithinSessionClaim(
     const exitedBeforeSessionOpen = input.restartRecovery?.kind === "reattach_remote_runner"
       && input.restartRecovery.exitedBeforeSessionOpen === true;
     return runnerStateRequestsFreshBootstrap(runnerState)
-      || (runnerdStateProvesNoRemoteTurnCommand(root)
+      || ((runnerdStateProvesNoRemoteTurnCommand(root) || (runnerControlPlane && input.execution.provider.kind === "pi_rpc"
+          && input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.runId === input.execution.binding.runId
+          && await registeredPendingPiAttach(runnerControlPlane, input.controllerPersistence?.bootId, input.restartRecovery, runnerState)))
         && runnerStateMatchesSettledExitPolicy(runnerState, "settled_pre_turn"))
       || (exitedBeforeSessionOpen && remoteRunnerStateNeverReachedByController(runnerState));
   };
