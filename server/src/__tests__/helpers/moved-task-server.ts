@@ -111,6 +111,11 @@ child.on("exit", (code) => process.exit(code ?? 0));
 
 export type Json = Record<string, any>;
 
+/** For a run that ends without a comment, the server queues a next run, which copies that run. The periodic recovery can
+ * clear the task's lock just before that, and then no next run comes, whether the task moved or not. Cases that need the
+ * next run start the server without that recovery. A native run's own retry needs it. */
+export const WITHOUT_PERIODIC_RECOVERY = { HEARTBEAT_SCHEDULER_ENABLED: "false" };
+
 export async function startServer(extraEnv: Record<string, string> = {}) {
   const work = mkdtempSync(path.join(os.tmpdir(), "paperclip-moved-task-"));
   const providerDir = path.join(work, "provider"), tmp = path.join(work, "tmp"), agentDir = path.join(work, "agent");
@@ -124,7 +129,7 @@ export async function startServer(extraEnv: Record<string, string> = {}) {
     PAPERCLIP_INSTANCE_ID: instanceId, PAPERCLIP_CONFIG: config,
     PAPERCLIP_E2E_BUILD_UI: "0", SERVE_UI: "false", PAPERCLIP_UI_DEV_MIDDLEWARE: "false", PAPERCLIP_OPEN_ON_LISTEN: "false",
     PAPERCLIP_API_URL: base, PAPERCLIP_AGENT_JWT_SECRET: secret(), PAPERCLIP_DECISION_SIGNING_SECRET: secret(),
-    PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: secret(), PAPERCLIP_TELEMETRY_DISABLED: "1", HEARTBEAT_SCHEDULER_INTERVAL_MS: "5000",
+    PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: secret(), PAPERCLIP_TELEMETRY_DISABLED: "1", HEARTBEAT_SCHEDULER_INTERVAL_MS: "10000",
     PAPERCLIP_STOP_CODEX_COMMAND: writeProviderCommand(providerDir), CODEX_HOME: codexHome, OPENAI_API_KEY: "made-up-fixture-key",
     PAPERCLIP_RUNNER_BINARY: runnerd,
     NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${path.join(repoRoot, "tests/e2e/fixtures/composer-stop-codex-loader.mjs")}`,
@@ -172,7 +177,7 @@ export async function startServer(extraEnv: Record<string, string> = {}) {
       try {
         res = await fetch(`${base}/api${url}`, { method, headers: { "content-type": "application/json" },
           body: body === undefined ? undefined : JSON.stringify(body) });
-      } catch { throw new Error(`${label} -> no answer`); }
+      } catch (error) { throw new Error(`${label} -> no answer: ${String((error as Error).cause ?? error)}`, { cause: error }); }
       const text = await res.text();
       if (!res.ok) throw new Error(`${label} -> ${res.status} ${text.slice(0, 200)}`);
       return (text ? JSON.parse(text) : null) as T;
@@ -245,9 +250,10 @@ export async function holdsOf(server: Server, companyId: string, runIds: string[
   return rows.map(r => ({ run: r.run_id as string, project: (r.project_id ?? null) as string | null, state: r.state as string }));
 }
 
+/** The task's open cards for a person. An item that its agent owns is not one: a comment on a waiting task makes one for a moment, moved or not. */
 export async function cardsOf(server: Server, companyId: string, issueId: string) {
   const rows = await server.db.execute<Json>(sql`select kind, status, owner_type from issue_recovery_actions
-    where company_id = ${companyId} and source_issue_id = ${issueId} and status = 'active'`);
+    where company_id = ${companyId} and source_issue_id = ${issueId} and status = 'active' and owner_type <> 'agent'`);
   return rows.map(r => ({ kind: r.kind as string, owner: r.owner_type as string }));
 }
 
