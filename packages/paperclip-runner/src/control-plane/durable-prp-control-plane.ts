@@ -464,8 +464,14 @@ type CheckpointHeader = {
   runnerVersion: string;
   runnerDigest: string;
   hasRunAttachTemplatePart?: true;
-  state: Omit<StoredCoreState, "commands" | "committedEvents" | "ackedSourceSeq" | "replayDeliveries" | "stagedRunAttachment" | "runAttachTemplate">
-    & { runAttachTemplate?: null; stagedRunAttachment?: Omit<StagedRunAttachment, "runAttachTemplate"> };
+  // Fork: the completed warm-transition command is its own checkpoint part, so a header-only save stays small.
+  hasCompletedWarmTransitionCommandPart?: true;
+  state: Omit<StoredCoreState, "commands" | "committedEvents" | "ackedSourceSeq" | "replayDeliveries" | "stagedRunAttachment" | "runAttachTemplate" | "completedWarmTransition">
+    & {
+      runAttachTemplate?: null;
+      stagedRunAttachment?: Omit<StagedRunAttachment, "runAttachTemplate">;
+      completedWarmTransition?: { receipt: DurableWarmRunTransition };
+    };
 };
 
 function checkpointRunId(state: StoredCoreState): string {
@@ -648,6 +654,8 @@ interface IncrementalCheckpointSnapshot {
   readonly stagedTemplateJson: string | undefined;
   readonly runAttachTemplateRef: StoredCoreState["runAttachTemplate"];
   readonly runAttachTemplateJson: string | undefined;
+  readonly completedWarmTransitionCommandRef: DurableRecoveryCoreCommand | undefined;
+  readonly completedWarmTransitionCommandJson: string | undefined;
   readonly commands: VersionedRecordMap;
   readonly commandEntries: readonly CheckpointRecord[];
   readonly events: VersionedRecordMap;
@@ -670,6 +678,10 @@ function materializeSnapshotRecords(snapshot: IncrementalCheckpointSnapshot, wri
   }
   if (snapshot.runAttachTemplateJson !== undefined) {
     records.set("run-attach-template", snapshot.runAttachTemplateJson);
+  }
+  // Fork: the command part is written beside the header, not inside it.
+  if (snapshot.completedWarmTransitionCommandJson !== undefined) {
+    records.set("completed-warm-transition-command", snapshot.completedWarmTransitionCommandJson);
   }
   for (const [key, entry] of snapshot.commands.materialize()) {
     records.set(key, persistedText(entry));
@@ -719,6 +731,10 @@ function computeSnapshotDelta(current: IncrementalCheckpointSnapshot, previous?:
   if (current.runAttachTemplateJson !== previous.runAttachTemplateJson) {
     if (current.runAttachTemplateJson !== undefined) changedRecords.set("run-attach-template", current.runAttachTemplateJson);
     else removedRecords.push("run-attach-template");
+  }
+  if (current.completedWarmTransitionCommandJson !== previous.completedWarmTransitionCommandJson) {
+    if (current.completedWarmTransitionCommandJson !== undefined) changedRecords.set("completed-warm-transition-command", current.completedWarmTransitionCommandJson);
+    else removedRecords.push("completed-warm-transition-command");
   }
   if (!current.commands.diffFrom(previous.commands, changedRecords, removedRecords, written)) {
     diffSectionMaps(previous.commands.materialize(), current.commands.materialize(), changedRecords, removedRecords, written);
@@ -831,10 +847,12 @@ function serializeCheckpointHeader(
   runnerVersion: string,
   runnerDigest: string,
   cachedAttachTemplate?: { ref: StoredCoreState["runAttachTemplate"]; json: string | undefined },
+  cachedCompletedCommand?: { ref: DurableRecoveryCoreCommand; json: string | undefined },
 ): {
   headerJson: string;
   stagedTemplateJson: string | undefined;
   runAttachTemplateJson: string | undefined;
+  completedWarmTransitionCommandJson: string | undefined;
 } {
   const {
     commands: _commands,
@@ -843,6 +861,7 @@ function serializeCheckpointHeader(
     replayDeliveries: _replays,
     stagedRunAttachment,
     runAttachTemplate,
+    completedWarmTransition,
     ...metadata
   } = state;
   const stagedDescriptor = stagedRunAttachment ? (({ runAttachTemplate: _template, ...descriptor }) => descriptor)(stagedRunAttachment) : undefined;
@@ -853,19 +872,29 @@ function serializeCheckpointHeader(
         ? cachedAttachTemplate.json
         : JSON.stringify(runAttachTemplate))
     : undefined;
+  // Fork: keep only the receipt in the header; the command goes to its own part.
+  const completedCommand = completedWarmTransition?.command;
+  const hasCompletedCommandPart = completedCommand !== undefined;
+  const completedWarmTransitionCommandJson = hasCompletedCommandPart
+    ? (cachedCompletedCommand && cachedCompletedCommand.ref === completedCommand && cachedCompletedCommand.json !== undefined
+        ? cachedCompletedCommand.json
+        : JSON.stringify(completedCommand))
+    : undefined;
   const header: CheckpointHeader = {
     schema: "paperclip.runner.controller-checkpoint.v2",
     runnerVersion,
     runnerDigest,
     ...(hasRunAttachTemplatePart ? { hasRunAttachTemplatePart: true } : {}),
+    ...(hasCompletedCommandPart ? { hasCompletedWarmTransitionCommandPart: true } : {}),
     state: {
       ...metadata,
       ...(runAttachTemplate === null ? { runAttachTemplate: null } : {}),
       ...(stagedDescriptor ? { stagedRunAttachment: stagedDescriptor } : {}),
+      ...(completedWarmTransition ? { completedWarmTransition: { receipt: completedWarmTransition.receipt } } : {}),
       checkpointEventPolicy: "control-v1",
     },
   };
-  return { headerJson: JSON.stringify(header), stagedTemplateJson, runAttachTemplateJson };
+  return { headerJson: JSON.stringify(header), stagedTemplateJson, runAttachTemplateJson, completedWarmTransitionCommandJson };
 }
 
 class CheckpointRecordCache {
@@ -1048,9 +1077,10 @@ function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runner
   const runId = checkpointRunId(state);
   const records = new Map<string, string>();
   const { commands, committedEvents } = state;
-  const { headerJson, stagedTemplateJson, runAttachTemplateJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
+  const { headerJson, stagedTemplateJson, runAttachTemplateJson, completedWarmTransitionCommandJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
   if (stagedTemplateJson !== undefined) records.set("staged-attachment-template", stagedTemplateJson);
   if (runAttachTemplateJson !== undefined) records.set("run-attach-template", runAttachTemplateJson);
+  if (completedWarmTransitionCommandJson !== undefined) records.set("completed-warm-transition-command", completedWarmTransitionCommandJson);
   let latestUsage: DurableRecoveryCommittedEvent | undefined;
   for (let i = committedEvents.length - 1; i >= 0; i -= 1) {
     const candidate = committedEvents[i]!;
@@ -1176,15 +1206,18 @@ export function inspectStagedRunAttachmentHeader(contents: string): {
       || state.checkpointEventPolicy !== "control-v1" || !validStagedRunAttachment(state, true)
       || !state.stagedRunAttachment) return null;
     const transition = state.warmTransition;
-    const completed = stagedTargetActivated(state) ? state.completedWarmTransition : undefined;
+    const completed = stagedTargetActivated(state, true) ? state.completedWarmTransition : undefined;
     const bound = transition ?? completed;
     if (bound) {
       const receipt = bound.receipt;
-      const result = transition?.phase === "awaiting_result" ? transition.expectedResult : bound.command.result;
-      const expected = warmTransitionReceipt(receipt.oldIdentity, bound.command, result!, receipt.oldAckedSourceSeq,
-        { leaseId: receipt.leaseId, expiresAtUnixMs: receipt.leaseExpiresAtUnixMs, revocationEpoch: receipt.leaseRevocationEpoch },
-        header.runnerVersion, header.runnerDigest);
-      if (canonicalJson(expected) !== canonicalJson(receipt)) return null;
+      if (!isRecord(receipt) || typeof receipt.transitionId !== "string") return null;
+      if (transition || bound.command !== undefined) {
+        const result = transition?.phase === "awaiting_result" ? transition.expectedResult : bound.command.result;
+        const expected = warmTransitionReceipt(receipt.oldIdentity, bound.command, result!, receipt.oldAckedSourceSeq,
+          { leaseId: receipt.leaseId, expiresAtUnixMs: receipt.leaseExpiresAtUnixMs, revocationEpoch: receipt.leaseRevocationEpoch },
+          header.runnerVersion, header.runnerDigest);
+        if (canonicalJson(expected) !== canonicalJson(receipt)) return null;
+      }
     }
     return { attachment: structuredClone(state.stagedRunAttachment), protocolIdentity: structuredClone(state.identity),
       phase: transition?.phase ?? (completed ? "completed" : state.stagedRunAttachment.commandId ? "attachment_queued" : "source_bootstrap"),
@@ -1219,10 +1252,18 @@ function checkpointState(records: ReadonlyMap<string, string>) {
   if (hasAttachTemplatePart && (!v2 || header.state.runAttachTemplate !== undefined)) {
     throw new Error("native_runner_checkpoint_invalid");
   }
+  if (header.hasCompletedWarmTransitionCommandPart !== undefined && header.hasCompletedWarmTransitionCommandPart !== true) {
+    throw new Error("native_runner_checkpoint_invalid");
+  }
+  const hasCompletedCommandPart = header.hasCompletedWarmTransitionCommandPart === true;
+  if (hasCompletedCommandPart && (!v2 || !isRecord(header.state.completedWarmTransition)
+    || header.state.completedWarmTransition.command !== undefined)) {
+    throw new Error("native_runner_checkpoint_invalid");
+  }
   const hasStagedTemplatePart = isRecord(header.state.stagedRunAttachment) && header.state.stagedRunAttachment.commandId === null;
   const cursor = v2 ? read("cursor") : header.state;
   if (!isRecord(cursor) || (v2 && (cursor.commandCount !== commandKeys.length || cursor.eventCount !== eventKeys.length
-    || records.size !== commandKeys.length + eventKeys.length + 2 + (hasStagedTemplatePart ? 1 : 0) + (hasAttachTemplatePart ? 1 : 0)))) throw new Error("native_runner_checkpoint_incomplete");
+    || records.size !== commandKeys.length + eventKeys.length + 2 + (hasStagedTemplatePart ? 1 : 0) + (hasAttachTemplatePart ? 1 : 0) + (hasCompletedCommandPart ? 1 : 0)))) throw new Error("native_runner_checkpoint_incomplete");
   const state = { ...header.state, ackedSourceSeq: cursor.ackedSourceSeq, replayDeliveries: cursor.replayDeliveries,
     commands: commandKeys.map(read), committedEvents: eventKeys.map(read) } as unknown as StoredCoreState;
   if (hasAttachTemplatePart) {
@@ -1234,6 +1275,12 @@ function checkpointState(records: ReadonlyMap<string, string>) {
     const template = read("staged-attachment-template");
     if (!isRecord(template)) throw new Error("native_runner_checkpoint_invalid");
     state.stagedRunAttachment = { ...state.stagedRunAttachment, runAttachTemplate: template };
+  }
+  if (hasCompletedCommandPart) {
+    const command = read("completed-warm-transition-command");
+    if (!isRecord(command)) throw new Error("native_runner_checkpoint_invalid");
+    const completed = header.state.completedWarmTransition as { receipt: DurableWarmRunTransition };
+    state.completedWarmTransition = { receipt: completed.receipt, command: command as unknown as DurableRecoveryCoreCommand };
   }
   if (!isStoredCoreState(state, header.state.identity)) throw new Error("native_runner_checkpoint_invalid");
   if (state.commands.some((command, index) => commandKeys[index] !== `command:${command.controllerSeq}`)
@@ -1277,7 +1324,8 @@ export function inspectUnclaimedBootstrapCheckpoint(
   records: ReadonlyMap<string, string>, expected: DurableRecoveryIdentity,
 ): { fingerprint: string; runnerVersion: string; runnerDigest: string } | null {
   try {
-    const expectedSize = 4 + (records.has("run-attach-template") ? 1 : 0);
+    const expectedSize = 4 + (records.has("run-attach-template") ? 1 : 0)
+      + (records.has("completed-warm-transition-command") ? 1 : 0);
     if (records.size !== expectedSize || [...records.values()].reduce((bytes, value) => bytes + Buffer.byteLength(value), 0) > 8 * 1024 * 1024) return null;
     const { state, runnerVersion, runnerDigest } = checkpointState(records);
     if (!isUnclaimedBootstrapState(state, expected)) return null;
@@ -1921,14 +1969,17 @@ function stagedAttachmentTemplate(state: StoredCoreState): Record<string, unknow
   return template;
 }
 
-function stagedTargetActivated(state: StoredCoreState): boolean {
+function stagedTargetActivated(state: StoredCoreState, headerOnly = false): boolean {
   const staged = state.stagedRunAttachment, completed = state.completedWarmTransition;
-  return !!staged && !state.warmTransition && !!completed
-    && canonicalJson(state.identity) === canonicalJson(staged.targetIdentity)
-    && completed.receipt.commandId === staged.commandId
-    && canonicalJson(completed.receipt.oldIdentity) === canonicalJson(staged.sourceIdentity)
-    && canonicalJson(completed.receipt.newIdentity) === canonicalJson(staged.targetIdentity)
-    && stagedCommandMatches(staged, completed.command);
+  if (!staged || state.warmTransition || !completed
+    || canonicalJson(state.identity) !== canonicalJson(staged.targetIdentity)
+    || completed.receipt.commandId !== staged.commandId
+    || canonicalJson(completed.receipt.oldIdentity) !== canonicalJson(staged.sourceIdentity)
+    || canonicalJson(completed.receipt.newIdentity) !== canonicalJson(staged.targetIdentity)) return false;
+  // The completed command body lives in its own part; header-only evidence
+  // checks the receipt binding, and full restoration verifies the command.
+  if (headerOnly && completed.command === undefined) return true;
+  return stagedCommandMatches(staged, completed.command);
 }
 
 function validStagedRunAttachment(state: StoredCoreState, headerOnly = false): boolean {
@@ -1955,7 +2006,7 @@ function validStagedRunAttachment(state: StoredCoreState, headerOnly = false): b
       && canonicalJson(transition.receipt.newIdentity) === canonicalJson(staged.targetIdentity)
       && (sourceCurrent ? transition.phase !== "activated" : transition.phase === "activated");
   }
-  if (!sourceCurrent) return stagedTargetActivated(state);
+  if (!sourceCurrent) return stagedTargetActivated(state, headerOnly);
   if (staged.commandId === null) return true;
   // Header-only inspection cannot certify the separate command record. Full
   // restoration below requires its exact tuple, payload and command ID.
@@ -3435,6 +3486,7 @@ export class DurablePrpControlPlane {
   #publishedStore?: DurablePrpControlPlaneStore;
   #publicationHeader?: { record: string; state: CheckpointHeader["state"] };
   #publicationAttachTemplate?: { record: string; template: Record<string, unknown> };
+  #publicationCompletedCommand?: { record: string; command: DurableRecoveryCoreCommand };
   #publicationCommands = new Map<string, { entry: CheckpointRecord; command: DurableRecoveryCoreCommand }>();
   #publicationCommandVersion?: VersionedRecordMap;
   #publicationCommandList: DurableRecoveryCoreCommand[] = [];
@@ -3648,7 +3700,7 @@ export class DurablePrpControlPlane {
 
     if (prev === null) {
       const runId = checkpointRunId(state);
-      const { headerJson, stagedTemplateJson, runAttachTemplateJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
+      const { headerJson, stagedTemplateJson, runAttachTemplateJson, completedWarmTransitionCommandJson } = serializeCheckpointHeader(state, runnerVersion, runnerDigest);
       const cmdSection = this.#buildCommandSection(state.commands);
       const evtSection = this.#buildEventSection(state.committedEvents);
       const cursorJson = JSON.stringify({
@@ -3664,6 +3716,8 @@ export class DurablePrpControlPlane {
         stagedTemplateJson,
         runAttachTemplateRef: state.runAttachTemplate,
         runAttachTemplateJson,
+        completedWarmTransitionCommandRef: state.completedWarmTransition?.command,
+        completedWarmTransitionCommandJson,
         commands: cmdSection.commands,
         commandEntries: cmdSection.commandEntries,
         events: evtSection.events,
@@ -3691,16 +3745,20 @@ export class DurablePrpControlPlane {
     let headerJson = prev.headerJson;
     let stagedTemplateJson = prev.stagedTemplateJson;
     let runAttachTemplateJson = prev.runAttachTemplateJson;
+    let completedWarmTransitionCommandJson = prev.completedWarmTransitionCommandJson;
     if (headerDirty) {
       const serialized = serializeCheckpointHeader(state, runnerVersion, runnerDigest, {
         ref: prev.runAttachTemplateRef,
         json: prev.runAttachTemplateJson,
-      });
+      }, state.completedWarmTransition?.command !== undefined && prev.completedWarmTransitionCommandRef === state.completedWarmTransition.command
+        ? { ref: state.completedWarmTransition.command, json: prev.completedWarmTransitionCommandJson } : undefined);
       headerJson = serialized.headerJson === prev.headerJson ? prev.headerJson : serialized.headerJson;
       stagedTemplateJson = serialized.stagedTemplateJson === prev.stagedTemplateJson
         ? prev.stagedTemplateJson : serialized.stagedTemplateJson;
       runAttachTemplateJson = serialized.runAttachTemplateJson === prev.runAttachTemplateJson
         ? prev.runAttachTemplateJson : serialized.runAttachTemplateJson;
+      completedWarmTransitionCommandJson = serialized.completedWarmTransitionCommandJson === prev.completedWarmTransitionCommandJson
+        ? prev.completedWarmTransitionCommandJson : serialized.completedWarmTransitionCommandJson;
     }
 
     let commands = prev.commands;
@@ -3815,6 +3873,8 @@ export class DurablePrpControlPlane {
       stagedTemplateJson,
       runAttachTemplateRef: state.runAttachTemplate,
       runAttachTemplateJson,
+      completedWarmTransitionCommandRef: state.completedWarmTransition?.command,
+      completedWarmTransitionCommandJson,
       commands,
       commandEntries,
       events,
@@ -3879,10 +3939,23 @@ export class DurablePrpControlPlane {
         runAttachTemplate = parsed;
       }
     }
+    let completedWarmTransition: StoredCoreState["completedWarmTransition"] = headerState.completedWarmTransition as unknown as StoredCoreState["completedWarmTransition"];
+    if (completedWarmTransition && snapshot.completedWarmTransitionCommandJson !== undefined) {
+      let command: DurableRecoveryCoreCommand;
+      if (this.#publicationCompletedCommand?.record === snapshot.completedWarmTransitionCommandJson) {
+        command = this.#publicationCompletedCommand.command;
+      } else {
+        command = JSON.parse(snapshot.completedWarmTransitionCommandJson) as DurableRecoveryCoreCommand;
+        this.#publicationCompletedCommand = { record: snapshot.completedWarmTransitionCommandJson, command };
+      }
+      completedWarmTransition = { receipt: completedWarmTransition.receipt, command };
+    }
+    const { completedWarmTransition: _headerCompleted, ...headerMetadata } = headerState;
     return {
-      ...headerState,
+      ...headerMetadata,
       ...(runAttachTemplate !== undefined ? { runAttachTemplate } : {}),
       ...(staged ? { stagedRunAttachment: staged } : {}),
+      ...(completedWarmTransition !== undefined ? { completedWarmTransition } : {}),
       ackedSourceSeq: snapshot.ackedSourceSeq,
       replayDeliveries: snapshot.replayDeliveries,
       commands: publishedCommands,
