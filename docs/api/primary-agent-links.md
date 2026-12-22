@@ -220,12 +220,14 @@ someone else here, the person's own make answers `409 peer_conflict` with
 | GET | `/oidc/companies/{companyId}/primary-agent-links/jwks.json` | the company's link key set; `404` while the guard is off |
 | POST | `/api/primary-agent-link-exchange` | `200 { ok, state, generation }` for `hello` and `stop` |
 
-Exchange refusals: `401 assertion_invalid`, `404 no_link`, `409 stopped` or `paused`,
-`413 body_too_large` and `400` or `422 envelope_invalid`; for `hello` and `stop` also
-`409 stale_generation` or `statement_replayed` and `429 statement_limit`; for a person's
-code also `403` or `404 claim_invalid`, `409 claim_replayed`, `claim_expired`,
-`peer_conflict` or `link_limit`, `429 link_change_limit` when the ended half it would open
-again has had its 60 changes of the hour, and the `422` codes of a make; and `503 server_error` while the
+Exchange refusals: `401 assertion_invalid`, `404 no_link`, `409 paused` while links or
+the company's setting are off here, `413 body_too_large` and `400` or
+`422 envelope_invalid`; for `hello` also `409 stopped` or `paused` by the half's own
+state; for `hello` and `stop` also `409 stale_generation` or `statement_replayed` and
+`429 statement_limit`; for a person's code also `403` or `404 claim_invalid`,
+`409 claim_replayed`, `claim_expired`, `peer_conflict` or `link_limit`,
+`429 link_change_limit` when the ended half it would open again has had its 60 changes of
+the hour, and the `422` codes of a make; and `503 server_error` while the
 sender's key set cannot be read: a set older than five minutes is not trusted until
 it is read again. The sender tries again later, and nothing is marked for re-issue. No company name is ever sent. The person's label for the
 other company comes only from the admin's make call.
@@ -240,9 +242,10 @@ other company comes only from the admin's make call.
   id each have a 1,024-byte limit (`422 link_field_too_long`).
 - A person keeps at most 64 claims in a company (`409 link_limit`). A new claim for the
   same other company takes the place of the one before it, and the row stays. An unused
-  claim is worth nothing ten minutes after it was made. Its row is removed only when the
-  same person makes a claim here for another company for which they have none yet, and
-  only once it has been expired for a day. Nothing removes it by itself.
+  claim is worth nothing ten minutes after it was made. Its row goes in two cases only.
+  When the person links the same two companies with a claim of the other server instead,
+  the one made here goes at once, expired or not. And when they make a claim here for
+  another company for which they have none yet, those that have been expired for a day go.
 - All of a company's links share up to 32 signing keys. The last slot is
   unavailable to a planned rotation. Before adding a key, the server removes
   only keys retired for more than 24 hours, never an active, next or retiring
