@@ -5,7 +5,7 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentTaskSessions, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions,
   nativeRunFinalizations, type Db } from "@paperclipai/db";
-import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
+import { FRESH_CONTINUATION_SUPERSEDED_KEY, freshContinuationSupersededSql } from "../../agent-run-cancellation.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
 import { FRESH_CONTINUATION_SCHEMA } from "../recovery/continuation-ledger.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
@@ -69,7 +69,7 @@ export async function pinKeptRestart(db: Db, source: Source, checkpoint: unknown
   const [pointer] = await db.select({ id: agentTaskSessions.id, lastRunId: agentTaskSessions.lastRunId,
     previousId: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, mode: heartbeatRuns.runtimeMode,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
-    superseded: sql<boolean>`coalesce(${heartbeatRuns.resultJson} ? ${FRESH_CONTINUATION_SUPERSEDED_KEY}, false)`,
+    superseded: freshContinuationSupersededSql(),
     phase: nativeRunFinalizations.phase, result: nativeRunFinalizations.resultId,
   }).from(agentTaskSessions).innerJoin(failed, and(eq(failed.companyId, companyId), eq(failed.agentId, agentId),
     eq(failed.id, source.id), eq(failed.nativeIssueId, issueId), eq(failed.nativeSessionId, sessionId),

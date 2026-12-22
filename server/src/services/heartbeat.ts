@@ -2623,9 +2623,11 @@ export function heartbeatService(
       const selectedAdapter = claimedAdapterType(run);
       // A direct adapter never enters native selection. Reject a changed provider
       // before either path can prepare work or publish a different session.
-      if (dispatchIssueId && (run.contextSnapshot?.requireSameSession === true || run.contextSnapshot?.preTurnRetrySession != null)
-        && run.runtimeMode !== "native" &&
-        (agent.adapterType !== "paperclip_runner" || (run.contextSnapshot.requireSameSession === true && agent.adapterConfig?.provider !== "pi_rpc") ||
+      // Fork: even a cut with no checkpoint was authorized only for the Pi provider.
+      if (dispatchIssueId && (run.contextSnapshot?.requireSameSession === true || run.contextSnapshot?.piCutDecisionId
+        || run.contextSnapshot?.preTurnRetrySession != null) && run.runtimeMode !== "native" &&
+        (agent.adapterType !== "paperclip_runner" ||
+          ((run.contextSnapshot.requireSameSession === true || run.contextSnapshot.piCutDecisionId) && agent.adapterConfig?.provider !== "pi_rpc") ||
           (selectedAdapter && selectedAdapter !== agent.adapterType) || run.runtimeModeResolvedAt)) {
         throw new StaleExecutionContinuationError("continuation_provider_changed");
       }
@@ -3937,7 +3939,8 @@ export function heartbeatService(
       const admitReplacementRunnerLaunch = async () => {
         const admission = await runDispatch.admitReplacementRunnerLaunch({
           runId: run.id, companyId: run.companyId, expectedStatus: "running",
-          enforceContinuationOwnership: automaticCrash || Boolean(saved),
+          // Fork: an owner's Send may have taken over the cut before its worker.
+          enforceContinuationOwnership: automaticCrash || Boolean(saved || context.piCutDecisionId),
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });
@@ -4469,8 +4472,9 @@ export function heartbeatService(
           workspaceId: persistedExecutionWorkspace?.id ?? null,
         });
         // Routing may also replace the configured provider during preparation.
-        if ((context.requireSameSession === true || context.preTurnRetrySession != null) && (nativeRuntimeResolution.kind !== "native" ||
-            nativeRuntimeResolution.profile.backend !== (context.requireSameSession === true ? "pi_rpc" : parseObject(context.preTurnRetrySession).driverKind))) {
+        if ((context.requireSameSession === true || context.piCutDecisionId || context.preTurnRetrySession != null) && (nativeRuntimeResolution.kind !== "native" ||
+            nativeRuntimeResolution.profile.backend !== (context.requireSameSession === true || context.piCutDecisionId ? "pi_rpc"
+              : parseObject(context.preTurnRetrySession).driverKind))) {
           throw new StaleExecutionContinuationError("continuation_provider_changed");
         }
         const hasInstructionFilesystem = nativeRuntimeResolution.kind !== "native"

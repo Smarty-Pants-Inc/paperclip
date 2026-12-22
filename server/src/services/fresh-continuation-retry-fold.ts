@@ -3,7 +3,7 @@ import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type 
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { preTurnRetrySession, samePreTurnWriter } from "./native-runtime/pre-turn-session.js";
 import { FRESH_CONTINUATION_SCHEMA, freshContinuationKeepsSession, requiresCrashResume, restartOwnsKeep, settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
-import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, crashSourceStillSaved, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, piCutWatchdog } from "./native-runtime/native-terminal-hold.js";
 import { inSavedOrder, unansweredHandedInputs } from "./conversation-owed-input.js";
 
 const LIVE_CONTINUATION_STATUSES = ["queued", "running"];
@@ -149,7 +149,7 @@ export async function invalidateReassignedCrash(tx: Db, companyId: string, issue
     || '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"reassigned"}'::jsonb` })
     .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.returnOwnerAgentId, agentId), eq(issueRecoveryActions.kind, "active_run_watchdog"),
-      eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), eq(issueRecoveryActions.status, "resolved"),
+      or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), piCutWatchdog()), eq(issueRecoveryActions.status, "resolved"),
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`))
     .returning({ id: issueRecoveryActions.id });
   for (const row of retired) await settleCoalescedFreshContinuationHolds(tx, { companyId, primaryId: row.id, delivery: "invalidated" });
@@ -157,20 +157,28 @@ export async function invalidateReassignedCrash(tx: Db, companyId: string, issue
 
 export type UndeliveredContinuation = { recoveryActionId: string; sourceRunId: string; isolation: string | null;
   /** The continuation resumes the task's session (freshContinuation.session 'kept'). */
-  sessionKept: boolean; requireSameSession?: true };
+  sessionKept: boolean; requireSameSession?: true; savedPiCut?: true; piCutDecisionId?: string };
 
 /** Caller holds the task row lock. The task's recorded continuation that no run took yet: a run admitted now is that continuation. */
-export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string }): Promise<UndeliveredContinuation | null> {
+export async function undeliveredContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string;
+  savedPiCut?: { actionId: string; sourceRunId: string } }): Promise<UndeliveredContinuation | null> {
+  // Fork: a parked chat receipt, not the system outbox, owns this delivery.
+  const saved = input.savedPiCut;
   const [record] = await tx.select({ id: issueRecoveryActions.id, evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     eq(issueRecoveryActions.returnOwnerAgentId, input.agentId), eq(issueRecoveryActions.status, "resolved"),
-    sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
+    saved ? and(eq(issueRecoveryActions.id, saved.actionId), eq(issueRecoveryActions.ownerType, "system"),
+      eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.outcome, "restored"), piCutWatchdog(),
+      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'not_requested'`,
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'saved_input'`,
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${saved.sourceRunId}`)
+      : sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`))
     .orderBy(desc(sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`)).limit(1).for("update");
   if (!record) return null;
   // A person can still send a message or press Retry after parking a task. The old
   // system continuation no longer supplies the lineage or policy for that request.
-  if (requiresCrashResume(record.evidence)) {
+  if (requiresCrashResume(record.evidence) || record.evidence.piCutDecisionId) {
     const [task] = await tx.select({ status: issues.status, statusVersion: issues.statusVersion,
       lastStatusDecisionId: issues.lastStatusDecisionId }).from(issues).where(and(eq(issues.companyId, input.companyId),
       eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId)));
@@ -179,6 +187,7 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
   const fresh = record.evidence.freshContinuation as { recordedAt?: unknown; isolation?: unknown; preTurnWriter?: unknown } | undefined;
   const sourceRunId = (record.evidence.executionReconciliation as { runId?: unknown } | undefined)?.runId;
   if (typeof sourceRunId !== "string" || typeof fresh?.recordedAt !== "string") return null;
+  if (saved && (sourceRunId !== saved.sourceRunId || !requiresCrashResume(record.evidence) || !freshContinuationKeepsSession(record.evidence))) return null;
   if (requiresCrashResume(record.evidence)) {
     if (!await crashSourceStillSaved(tx, { ...input, runId: sourceRunId })) return null;
   } else if (!restartOwnsKeep(record.evidence) && freshContinuationKeepsSession(record.evidence) && !samePreTurnWriter(fresh.preTurnWriter,
@@ -190,7 +199,8 @@ export async function undeliveredContinuation(tx: Db, input: { companyId: string
     sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
   if (intervening) return null;
   return { recoveryActionId: record.id, sourceRunId, isolation: typeof fresh.isolation === "string" ? fresh.isolation : null,
-    sessionKept: freshContinuationKeepsSession(record.evidence),
+    sessionKept: freshContinuationKeepsSession(record.evidence), ...(saved && { savedPiCut: true as const }),
+    ...(typeof record.evidence.piCutDecisionId === "string" && { piCutDecisionId: record.evidence.piCutDecisionId }),
     ...(requiresCrashResume(record.evidence) ? { requireSameSession: true } : {}) };
 }
 
@@ -214,7 +224,8 @@ export async function deliverContinuationAsRun(tx: Db, input: { companyId: strin
     continuationDelivery: "delivered", continuationRunId: input.runId, continuationDeliveredByPersonRun: true })}::jsonb` })
     .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, continuation.recoveryActionId),
       eq(issueRecoveryActions.sourceIssueId, input.issueId), eq(issueRecoveryActions.returnOwnerAgentId, run.agentId),
-      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`)).returning({ id: issueRecoveryActions.id });
+      sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = ${continuation.savedPiCut ? "not_requested" : "pending"}`))
+    .returning({ id: issueRecoveryActions.id });
   if (!delivered) throw new Error("continuation_delivery_owner_changed");
   await settleCoalescedFreshContinuationHolds(tx, { companyId: input.companyId, primaryId: continuation.recoveryActionId,
     delivery: "delivered", continuationRunId: input.runId });

@@ -11,7 +11,7 @@ import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
 import { crashDecisionCurrent, isAmbiguousNativeInterruption, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
-  systemHeldNativeTerminalHoldCondition, systemHeldProviderCrashCondition, systemSignInWait, systemSignInWaitCondition, SIGN_IN_HANDOFF } from "./native-runtime/native-terminal-hold.js";
+  piCutWatchdog, systemHeldNativeTerminalHoldCondition, systemHeldProviderCrashCondition, systemSignInWait, systemSignInWaitCondition, SIGN_IN_HANDOFF } from "./native-runtime/native-terminal-hold.js";
 
 export function nativeInterruptionHold() {
   return and(
@@ -60,7 +60,8 @@ export async function handOffChangedCrashProvider(db: Db, run: typeof heartbeatR
     if (!current || await hasNewerIssueRun(tx as unknown as Db, { companyId, issueId, runId: run.id })) return;
     const [action] = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, issueId), eq(issueRecoveryActions.returnOwnerAgentId, agentId),
-      eq(issueRecoveryActions.kind, "active_run_watchdog"), eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE),
+      // Fork: the automatic cut follow-up also refuses a provider change.
+      eq(issueRecoveryActions.kind, "active_run_watchdog"), or(eq(issueRecoveryActions.cause, NATIVE_PROVIDER_CRASH_HOLD_CAUSE), piCutWatchdog()),
       eq(issueRecoveryActions.ownerType, "system"), eq(issueRecoveryActions.status, "resolved"),
       sql`${issueRecoveryActions.id}::text = ${run.contextSnapshot?.recoveryActionId}`,
       sql`${issueRecoveryActions.evidence}->>'runId' = ${retryOfRunId}`,
