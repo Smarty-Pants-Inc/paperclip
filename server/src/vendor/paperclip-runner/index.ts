@@ -103,6 +103,7 @@ export const protocolEnumValues = runner.protocolEnumValues;
 export const CURSOR_CLOUD_DEFAULT_TIMEOUT_MS = runner.CURSOR_CLOUD_DEFAULT_TIMEOUT_MS;
 export const RUNNER_TOOL_SCOPE_TOKEN_HEADER = runner.RUNNER_TOOL_SCOPE_TOKEN_HEADER;
 export const DurablePrpControlPlane = runner.DurablePrpControlPlane;
+export const RUNNER_STARTUP_WAIT_MS = runner.RUNNER_STARTUP_WAIT_MS; // Fork
 export const providerFailureFromError = runner.providerFailureFromError;
 export const providerStartupFailedStage = runner.providerStartupFailedStage;
 export const isPrpAutomaticallyContinuedBlocker = runner.isPrpAutomaticallyContinuedBlocker;

@@ -1,18 +1,18 @@
-// Fork: a sign-in ticket may last 150 s only for a Runner reached at a sandbox provider's own address; on any other way
-// the control plane refuses more than 60 s. The longer time changes nothing else: one run, one Runner build, one use, and
-// a warm transition's ticket still ends with its box lease.
+// Fork: a sign-in ticket may outlast the controller's wait that it is for by 30 s; with no wait named the control plane
+// refuses more than 60 s. The longer time changes nothing else: one run, one Runner build, one use, and a warm
+// transition's ticket still ends with its box lease.
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { DurablePrpControlPlane, durableRecoveryInternals } from "./durable-prp-control-plane.js";
+import { DurablePrpControlPlane, durableRecoveryInternals, RUNNER_STARTUP_WAIT_MS } from "./durable-prp-control-plane.js";
 import type { DurableRecoveryIdentity } from "./prp-transport-types.js";
 
 const identity: DurableRecoveryIdentity = { runnerInstanceId: "runner", environmentLeaseId: "lease", runId: "run",
   normalizedSessionId: "session", turnId: "turn", itemId: "item" };
 const build = { version: "0.4.0", digest: `sha256:${"a".repeat(64)}` };
-const OTHER_WAYS = [["an SSH tunnel", "ssh_loopback_websocket"], ["a way that is not named", undefined]] as const;
+const WAITS = [["the ordinary wait", RUNNER_STARTUP_WAIT_MS, 150_000], ["a wait of 20 s", 20_000, 50_000], ["no wait", undefined, 60_000]] as const;
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
 let root: string, core: DurablePrpControlPlane;
@@ -48,33 +48,28 @@ function preparedTransition(leaseMs: number) {
     warmTransition: { receipt: { ...body, transitionId }, phase: "prepared", command: wire, result } } } };
 }
 
-it("allows 150 s, and no more, for a provider's address", () => {
+it.each(WAITS)("for %s allows a ticket its longest life, and no more", (_name, wait, longest) => {
   const from = Date.now();
-  core.issueBootstrapTicket(150_000, "authenticated_websocket");
-  expect(newest().expiresAtUnixMs - from).toBeGreaterThanOrEqual(150_000);
+  core.issueBootstrapTicket(longest, wait);
+  expect(newest().expiresAtUnixMs - from).toBeGreaterThanOrEqual(longest);
   expect(newest()).toMatchObject({ identity, runnerVersion: build.version, runnerDigest: build.digest, usedAt: null });
-  expect(() => core.issueBootstrapTicket(150_001, "authenticated_websocket")).toThrow("Durable PRP bootstrap TTL is invalid.");
-});
-
-it.each(OTHER_WAYS)("refuses more than 60 s for %s", (_way, kind) => {
-  core.issueBootstrapTicket(60_000, kind);
   const made = Object.keys(core.store.state.tickets);
-  expect(() => core.issueBootstrapTicket(60_001, kind)).toThrow("Durable PRP bootstrap TTL is invalid.");
-  expect(() => core.issueBootstrapTicket(150_000, kind)).toThrow("Durable PRP bootstrap TTL is invalid.");
+  expect(() => core.issueBootstrapTicket(longest + 1, wait)).toThrow("Durable PRP bootstrap TTL is invalid.");
   expect(Object.keys(core.store.state.tickets)).toEqual(made);
 });
 
-it.each(OTHER_WAYS)("refuses more than 60 s for a warm transition on %s", (_way, kind) => {
+it.each(WAITS)("for %s allows a warm transition's ticket its longest life, and no more", (_name, wait, longest) => {
   const { input } = preparedTransition(3_600_000);
-  expect(() => core.issueWarmTransitionBootstrapTicket(input, 60_001, kind)).toThrow("Warm transition bootstrap snapshot proof is not authorized.");
+  expect(() => core.issueWarmTransitionBootstrapTicket(input, longest + 1, wait)).toThrow("Warm transition bootstrap snapshot proof is not authorized.");
   expect(core.store.state.tickets).toEqual({});
   const from = Date.now();
-  core.issueWarmTransitionBootstrapTicket(input, 60_000, kind);
-  expect(newest().expiresAtUnixMs - from).toBeLessThan(65_000);
+  core.issueWarmTransitionBootstrapTicket(input, longest, wait);
+  expect(newest().expiresAtUnixMs - from).toBeGreaterThanOrEqual(longest);
+  expect(newest().expiresAtUnixMs - from).toBeLessThan(longest + 5_000);
 });
 
 it("ends a warm transition's 150 s ticket with its box lease", () => {
   const { input, leaseEnd } = preparedTransition(90_000);
-  core.issueWarmTransitionBootstrapTicket(input, 150_000, "authenticated_websocket");
+  core.issueWarmTransitionBootstrapTicket(input, 150_000, RUNNER_STARTUP_WAIT_MS);
   expect(newest()).toMatchObject({ expiresAtUnixMs: leaseEnd, usedAt: null, warmTransitionId: input.transitionId });
 });

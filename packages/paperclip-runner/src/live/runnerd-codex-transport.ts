@@ -101,11 +101,11 @@ import {
   durableRecoveryInternals,
   inspectWarmRunTransition,
   isRunnerRecoveryMaintenanceCommand,
-  longestBootstrapTicketTtlMs,
+  launchTicketTtlMs,
+  RUNNER_STARTUP_WAIT_MS,
   spawnRunner,
   waitForProcess,
   type RunnerProcessHandle,
-  type RunnerIngressKind,
   type RunnerProcessConnection,
   type DurablePrpControlPlaneOptions,
   runAttachToolCatalogFits,
@@ -4873,8 +4873,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /** Close found that this controller no longer owns the run; it left the Runner alive. */
   #runnerStopRefused = false;
   #restartConnection: RunnerProcessConnection | undefined;
-  /** Fork: how the controller dials the Runner of the current route; undefined when the Runner connects by itself. */
-  #ingressKind: RunnerIngressKind | undefined;
+  /** Fork: how long the current route waits for a Runner launched now. */
+  #startupWaitMs = RUNNER_STARTUP_WAIT_MS;
   /** Quiesce hooks of the registered routes that have not been released yet. */
   readonly #controlPlaneQuiesces = new Set<() => void>();
   #nextTraceDebugSequence = 1;
@@ -6089,7 +6089,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       activationStarted = true;
       core.rotateRunIdentity(desired, runAttachTemplate);
       this.#restartConnection = connection;
-      this.#ingressKind = registration?.ingressKind; // Fork
+      this.#startupWaitMs = registration?.startupWaitMs ?? RUNNER_STARTUP_WAIT_MS; // Fork
       if (core.store.state.stagedRunAttachment && this.options.readRunnerState
         && (registration?.connection?.mode === "listen" || registration?.connection?.mode === "external")) {
         await measureAttachStep("runner.attach.physical_proof", async () => {
@@ -6608,14 +6608,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return operation;
   }
 
-  /** Fork: a Runner launched now gets a ticket that lives as long as its way in allows. */
-  #launchTicketTerms(): [ttlMs: number, ingressKind: RunnerIngressKind | undefined] {
-    return [longestBootstrapTicketTtlMs(this.#ingressKind), this.#ingressKind];
+  /** Fork: a Runner launched now gets a ticket that outlives the wait for it. */
+  #launchTicketTerms(): [ttlMs: number, startupWaitMs: number] {
+    return [launchTicketTtlMs(this.#startupWaitMs), this.#startupWaitMs];
   }
 
   async #refreshBootstrapTicket(core: DurablePrpControlPlane): Promise<string> {
     this.#assertStartupOpen();
-    const ticket = core.issueBootstrapTicket(...this.#launchTicketTerms()); // Fork: by way in
+    const ticket = core.issueBootstrapTicket(...this.#launchTicketTerms()); // Fork: outlives the wait
     await core.flushCheckpoint();
     this.#assertStartupOpen();
     return ticket;
@@ -6636,7 +6636,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         transitionId: warmRecovery.transitionId,
         runnerState: warmRecovery.runnerState,
       },
-      ...this.#launchTicketTerms(), // Fork: by way in
+      ...this.#launchTicketTerms(), // Fork: outlives the wait
     );
     await core.flushCheckpoint();
     this.#assertStartupOpen();
@@ -7667,7 +7667,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       : null;
     this.#startupFailureCode =
       registration?.startupFailureCode ?? "runner_local_connect_failed";
-    this.#ingressKind = registration?.ingressKind; // Fork
+    this.#startupWaitMs = registration?.startupWaitMs ?? RUNNER_STARTUP_WAIT_MS; // Fork
     if (registration === null) await core.start();
     else {
       this.#controlPlaneCheckpoint = registration.checkpoint ?? null;
@@ -7679,7 +7679,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       await release?.();
     }
     this.#assertStartupOpen();
-    const bootstrapTicket = core.issueBootstrapTicket(...this.#launchTicketTerms()); // Fork: by way in
+    const bootstrapTicket = core.issueBootstrapTicket(...this.#launchTicketTerms()); // Fork: outlives the wait
     await core.flushCheckpoint();
     this.#assertStartupOpen();
     this.#startupSteps?.begin("runner.process.launch");
@@ -8532,7 +8532,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         ? await measureResumeStep("runner.resume.registration", () => this.#registerControlPlane(core, this.#retainsSourceInputs() ? identity : this.#sourceRecoveryIdentity ?? undefined)) : null;
     this.#startupFailureCode =
       registration?.startupFailureCode ?? "runner_local_connect_failed";
-    this.#ingressKind = registration?.ingressKind; // Fork
+    this.#startupWaitMs = registration?.startupWaitMs ?? RUNNER_STARTUP_WAIT_MS; // Fork
     if (registration === null) {
       let queuedPort: number | undefined;
       if (queuedSourceAttachment) {
@@ -8621,9 +8621,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               transitionId: warmRecovery.transitionId,
               runnerState: warmRecovery.runnerState,
             },
-            ...this.#launchTicketTerms(), // Fork: by way in
+            ...this.#launchTicketTerms(), // Fork: outlives the wait
           )
-        : core.issueBootstrapTicket(...this.#launchTicketTerms()); // Fork: by way in
+        : core.issueBootstrapTicket(...this.#launchTicketTerms()); // Fork: outlives the wait
     if (!checkpointFlushedByClaim) {
       await core.flushCheckpoint();
     }
@@ -10961,7 +10961,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const priorConnectionCount = this.#core.store.state.connectionCount;
         let recoveredHandle: RunnerProcessHandle;
         try {
-          const ticket = this.#core.issueBootstrapTicket(...this.#launchTicketTerms()); // Fork: by way in
+          const ticket = this.#core.issueBootstrapTicket(...this.#launchTicketTerms()); // Fork: outlives the wait
           await this.#core.flushCheckpoint();
           if (this.#closed || this.#failure !== null) return;
           recoveredHandle = restart(ticket, this.#core.store.state.identity, this.#restartConnection);

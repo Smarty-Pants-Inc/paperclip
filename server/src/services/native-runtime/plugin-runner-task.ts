@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { environmentTaskOperationSchema, environmentTaskResultSchema, parseEnvironmentTaskResult, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult, type PluginEnvironmentTaskCredential } from "@paperclipai/plugin-sdk";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
+import { RUNNER_STARTUP_WAIT_MS } from "../../vendor/paperclip-runner/index.js"; // Fork
 import { RUNNER_PRP_PROTOCOL_MIN, RUNNER_PRP_PROTOCOL_MAX, acpxProfileSupportsHostParking, runnerHarnessSupportsHostParking, runnerLaunchPreparationDigest, runnerLaunchRunDigest, type AcpxHostParkingProfileInput, type RunnerProcessHandle, type RunnerProcessLaunchSpec,
   type DurablePrpControlPlane, type RunnerExecutionDriver, type RunnerReleaseResumeOutcome, type RunnerLaunchPreparer, type DurableRecoveryIdentity, type PrpEvent,
 } from "../../vendor/paperclip-runner/index.js";
@@ -516,7 +517,7 @@ export function createPluginRunnerTaskOwner(input: {
     };
     return {
       connection: { mode: "external" as const },
-      ingressKind: "authenticated_websocket" as const, // Fork: the only kind of address a plug-in's connection may name
+      startupWaitMs: RUNNER_STARTUP_WAIT_MS, // Fork: the dial's own deadline, below
       startupFailureCode: "runner_ingress_unavailable" as const,
       prefetchEndpoint: () => {
         if (registrationReleased || signal?.aborted || prefetchedEndpoint) return;
@@ -552,6 +553,7 @@ export function createPluginRunnerTaskOwner(input: {
           outbound = connectRunnerPrpIngress({
             authority,
             endpoint: ingress,
+            startupDeadlineMs: RUNNER_STARTUP_WAIT_MS, // Fork: named in the registration too, for the ticket
             runnerJustLaunched: !input.adoptIdentity, // Fork
             onDialRefused: refusal => input.onDialRefused?.(refusal), // the current run's, after a warm rebind
             onStateChange: state => {

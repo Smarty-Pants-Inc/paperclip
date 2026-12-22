@@ -9,7 +9,7 @@ import {
   type PaperclipRunnerTransport,
 } from "@paperclipai/adapter-utils/runner-connectivity";
 import { acquireSshRunnerIngress } from "@paperclipai/adapter-utils/ssh-runner-tunnel";
-import type { RunnerExecutionDriver } from "../../vendor/paperclip-runner/index.js";
+import { RUNNER_STARTUP_WAIT_MS, type RunnerExecutionDriver } from "../../vendor/paperclip-runner/index.js"; // Fork
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import type { NativeRunTrace } from "./native-run-trace.js";
@@ -409,7 +409,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               listenPort: ingressTransport.listenPort,
               listenPath: ingressTransport.listenPath,
             },
-            ingressKind: ingressTransport.ingress.kind, // Fork
+            startupWaitMs: RUNNER_STARTUP_WAIT_MS, // Fork: the dial's own deadline, below
             activate: () => {
               activation = timing.measure(
                 "runner.transport.activation",
@@ -422,6 +422,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
                   outbound = connectRunnerPrpIngress({
                     authority,
                     endpoint: ingressTransport.ingress,
+                    startupDeadlineMs: RUNNER_STARTUP_WAIT_MS, // Fork: named in the registration too, for the ticket
                     onStateChange: (state, failureCode) => {
                       void effectiveOnLog?.(
                         "stderr",

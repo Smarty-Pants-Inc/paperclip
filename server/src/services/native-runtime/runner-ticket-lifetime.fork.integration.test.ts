@@ -1,6 +1,6 @@
-// Fork: the server waits up to 120 s only for a Runner that it reaches at a sandbox provider's own address, so only that
-// Runner's one-use sign-in ticket lives 150 s. The real drivers register the way in, the real transport makes the ticket,
-// and the real control plane holds the ticket's end time that these cases read.
+// Fork: a launched Runner's one-use sign-in ticket lives 30 s longer than the server's wait for that Runner, whatever the
+// way in, and is short only where that wait is short. The real drivers register the way in, the real transport makes the
+// ticket, and the real control plane holds the ticket's end time that these cases read.
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -54,7 +54,7 @@ const ways: Record<string, (runId: string) => Register> = {
   "this machine": runId => createNativeRunnerExecutionDriver({ target: { kind: "local" }, binding: { companyId: "company", runId } }).controlPlaneRegistration!,
 };
 
-describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("sign-in ticket lifetime by way in", () => {
+describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("sign-in ticket lifetime by the server's wait", () => {
   // The server's own listener, which a direct or local Runner is told to connect to.
   const listener = createServer();
   beforeAll(async () => {
@@ -76,9 +76,9 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("sign-in ti
   it.each([
     ["a sandbox provider's address", 150],
     ["a plug-in's provider address", 150],
-    ["a direct connection", 60],
-    ["an SSH tunnel", 60],
-    ["this machine", 60],
+    ["a direct connection", 150],
+    ["an SSH tunnel", 150],
+    ["this machine", 150],
   ] as const)("a Runner launched for %s gets a ticket of %i s, and so does its fresh ticket after a slow launch", async (way, seconds) => {
     const runId = randomUUID(), root = await stateRoot(), register = ways[way]!(runId);
     let core!: DurablePrpControlPlane;
@@ -105,10 +105,9 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("sign-in ti
   }, 30_000);
 
   it.each([
-    ["a sandbox provider's address", "authenticated_websocket", 150],
-    ["an SSH tunnel", "ssh_loopback_websocket", 60],
-    ["a way that is not named", undefined, 60],
-  ] as const)("a real Runner started again inside a live run, or for a resumed one, keeps the ticket time of %s", async (_way, ingressKind, seconds) => {
+    ["a wait that is not named", undefined, 150],
+    ["a wait of 20 s", 20_000, 50],
+  ] as const)("a real Runner started again inside a live run, or for a resumed one, keeps the ticket time of %s", async (_wait, startupWaitMs, seconds) => {
     const runId = randomUUID(), root = await stateRoot();
     let core!: DurablePrpControlPlane;
     const open = (resume?: { id: string; sessionId: string }) => {
@@ -119,7 +118,7 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("sign-in ti
         controlPlaneRegistration: async authority => {
           core = authority;
           await authority.start();
-          return { ...(ingressKind ? { ingressKind } : {}), release: () => undefined };
+          return { ...(startupWaitMs ? { startupWaitMs } : {}), release: () => undefined };
         } });
       cleanups.push(() => bundle.transport.close().catch(() => undefined));
       return bundle;

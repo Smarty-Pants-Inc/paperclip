@@ -1,6 +1,7 @@
 import WebSocket from "ws";
 import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "../services/native-runtime/native-runner-recovery-contract.js";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
+import { RUNNER_STARTUP_WAIT_MS } from "../vendor/paperclip-runner/index.js"; // Fork
 import type {
   DurablePrpControlPlane,
   PrpAuthStage,
@@ -10,8 +11,8 @@ import type {
 
 // Fork: a sandbox provider's edge can shut out every new connection from this server for about 65 s at a time (HTTP
 // 429, or a refused or held dial). A start waits past one whole shut-out instead of giving up inside it; the Runner's
-// one-use bootstrap ticket lives longer than this wait there (longestBootstrapTicketTtlMs).
-const DEFAULT_STARTUP_DEADLINE_MS = 120_000;
+// one-use bootstrap ticket is made from the same number and lives longer than this wait (launchTicketTtlMs).
+const DEFAULT_STARTUP_DEADLINE_MS = RUNNER_STARTUP_WAIT_MS;
 const DEFAULT_RECOVERY_GRACE_MS = REMOTE_RUNNER_RECONNECT_GRACE_MS;
 const MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const RECONNECT_DELAYS_MS = [250, 500, 1_000, 2_000, 5_000] as const;

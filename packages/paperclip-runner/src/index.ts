@@ -41,6 +41,7 @@ export * from "./native-provider-turn-wait.js";
 export * from "./steering-delivery.js";
 export {
   DurablePrpControlPlane,
+  RUNNER_STARTUP_WAIT_MS, // Fork
   RUNNER_PRP_PROTOCOL_MIN,
   RUNNER_PRP_PROTOCOL_MAX,
   inspectWarmRunTransition,

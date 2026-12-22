@@ -122,12 +122,15 @@ const runnerDigestPattern = /^sha256:[0-9a-f]{64}$/;
 export function isRunnerRecoveryMaintenanceCommand(type: string): boolean {
   return ["session.snapshot", "session.goal.get", "runner.drain", "runner.suspend", "runner.shutdown", "turn.stop"].includes(type);
 }
-// Fork: the longest life of a one-use bootstrap ticket, by the way the controller reaches the Runner. It must outlive the
-// controller's whole wait for a Runner it launched. At a sandbox provider's own address that is 120 s, the checkpoint flush
-// and launch before it, and the last dial's 15 s handshake and sign-in after it. Any other way, or one not known, has 60 s.
-export function longestBootstrapTicketTtlMs(ingressKind?: RunnerIngressKind): number {
-  return ingressKind === "authenticated_websocket" ? 150_000 : 60_000;
+/** Fork: how long the controller waits for a Runner it launched. The server's dials use this same number as their deadline. */
+export const RUNNER_STARTUP_WAIT_MS = 120_000;
+// Fork: a launched Runner's one-use ticket must outlive the controller's whole wait for it: the wait itself, the checkpoint
+// flush and launch before it, and the last dial's 15 s handshake and sign-in after it. No longer than that.
+export function launchTicketTtlMs(startupWaitMs: number): number {
+  return startupWaitMs + 30_000;
 }
+/** Fork: the longest life of a ticket. More than 60 s needs the wait that the ticket is for. */
+const longestBootstrapTicketTtlMs = (startupWaitMs?: number) => startupWaitMs === undefined ? 60_000 : launchTicketTtlMs(startupWaitMs);
 const orderIndependentResultTypes = new Set(["session.snapshot", "session.goal.get", "runner.drain", "semantic_tool.result"]);
 const attachBurstCoalescibleEventTypes = new Set([
   "session.started",
@@ -1365,9 +1368,6 @@ export type RunnerProcessConnection =
       listenPort: number;
       listenPath: string;
     };
-
-/** Fork: how the controller dials a Runner that listens: at a sandbox provider's own address, or through an SSH tunnel. */
-export type RunnerIngressKind = "authenticated_websocket" | "ssh_loopback_websocket";
 
 export interface RunnerProcessLaunchSpec {
   /** Structured data for process owners. Plugins never receive the shell specification. */
@@ -4634,15 +4634,15 @@ export class DurablePrpControlPlane {
     this.#expectedRunnerDigest = runner.digest;
   }
 
-  // Fork: `ingressKind` is the way in; only a provider's address allows more than 60 s.
-  issueBootstrapTicket(ttlMs = 5_000, ingressKind?: RunnerIngressKind): string {
+  // Fork: `startupWaitMs` is the controller's wait that this ticket is for; without one a ticket has at most 60 s.
+  issueBootstrapTicket(ttlMs = 5_000, startupWaitMs?: number): string {
     this.#store.assertWritable();
     if (this.#store.state.warmTransition) {
       throw new Error(
         "Warm transition recovery requires its explicit one-use bootstrap capability.",
       );
     }
-    if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > longestBootstrapTicketTtlMs(ingressKind)) { // Fork: by way in
+    if (!Number.isInteger(ttlMs) || ttlMs < 1_000 || ttlMs > longestBootstrapTicketTtlMs(startupWaitMs)) { // Fork: by wait
       throw new Error("Durable PRP bootstrap TTL is invalid.");
     }
     this.#pruneCredentials();
@@ -4690,7 +4690,7 @@ export class DurablePrpControlPlane {
       runnerState: Record<string, unknown>;
     },
     ttlMs = 5_000,
-    ingressKind?: RunnerIngressKind, // Fork: as for issueBootstrapTicket
+    startupWaitMs?: number, // Fork: as for issueBootstrapTicket
   ): string {
     this.#store.assertWritable();
     const pending = input.runnerState.warmTransition;
@@ -4708,7 +4708,7 @@ export class DurablePrpControlPlane {
       input.transitionId !== proof.transition.receipt.transitionId ||
       !Number.isInteger(ttlMs) ||
       ttlMs < 1_000 ||
-      ttlMs > longestBootstrapTicketTtlMs(ingressKind) // Fork: by way in
+      ttlMs > longestBootstrapTicketTtlMs(startupWaitMs) // Fork: by wait
     ) {
       throw new Error(
         "Warm transition bootstrap snapshot proof is not authorized.",

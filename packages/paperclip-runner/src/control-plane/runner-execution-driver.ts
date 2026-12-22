@@ -1,5 +1,5 @@
 import type { RunnerLaunchPreparer } from "../live/runner-provider-launch.js";
-import type { attachRoundTripSpans, DurablePrpControlPlane, RunnerIngressKind, RunnerProcessConnection, RunnerProcessHandle, RunnerProcessLaunchSpec } from "./durable-prp-control-plane.js";
+import type { attachRoundTripSpans, DurablePrpControlPlane, RunnerProcessConnection, RunnerProcessHandle, RunnerProcessLaunchSpec } from "./durable-prp-control-plane.js";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 
 /** Environment ownership shared by local, SSH, and sandbox Runner execution.
@@ -50,8 +50,9 @@ export interface RunnerExecutionDriver {
   ) => Promise<{
     connectUrl?: string;
     connection?: RunnerProcessConnection;
-    /** Fork: set when the controller dials the Runner. It decides how long the Runner's launch ticket lives. */
-    ingressKind?: RunnerIngressKind;
+    /** Fork: how long this route waits for a Runner launched now, in ms. The Runner's launch ticket outlives it.
+     * Omission means RUNNER_STARTUP_WAIT_MS. A route that waits longer must name its wait. */
+    startupWaitMs?: number;
     /** Optional read-only prefetch of the next ingress endpoint before activate(). */
     prefetchEndpoint?: () => void;
     activate?: () => Promise<void> | void;

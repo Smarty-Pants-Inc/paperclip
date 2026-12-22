@@ -165,7 +165,6 @@ describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("runner dia
         launches += 1;
         return {
           connection: { mode: "listen" as const, listenAddress: "127.0.0.1" as const, listenPort: runnerPort, listenPath },
-          ingressKind: endpoint.kind,
           activate: () => {
             const dial = () => {
               outbound = connectRunnerPrpIngress({ authority, endpoint, ...waits, runnerJustLaunched: !box,
