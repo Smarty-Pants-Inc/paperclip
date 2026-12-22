@@ -645,7 +645,8 @@ export function projectRoutes(db: Db) {
         const targetDb = tx as unknown as Db;
         // Fork: some names are for a person to set. Compared with the locked row, so a value that changed meanwhile isn't put back.
         if (req.actor.type === "agent") {
-          const [stored] = await tx.select({ env: projects.env }).from(projects).where(eq(projects.id, id)).for("update");
+          const [stored] = await tx.select({ env: projects.env }).from(projects)
+            .where(and(eq(projects.id, id), eq(projects.companyId, existing.companyId))).for("update");
           assertAgentMaySaveScopedEnv(stored?.env, body.env);
         }
         const updated = await projectService(targetDb, { companyId: existing.companyId }).update(id, body);
