@@ -1,0 +1,31 @@
+Commit: c9776a2a3131a9ebb2fbb5780c79ea7d41b9576e
+Command: node --test --test-reporter=spec tests/perf/agent-chat/chat-seed.integration.test.mjs
+
+▶ chat seed and browser spec
+  ✔ the browser spec refuses ?host= before any write (3927.360244ms)
+  ✔ without a saved chat the browser spec needs a database before any write (1402.674807ms)
+  ✔ a dropped seed call prints no session cookie (649.505777ms)
+  ✔ the seed command signs in on an authenticated server and saves a chat the session can read (5681.693011ms)
+  ✔ the seed command refuses a database in the query before any write (593.629437ms)
+  ✔ the seed command refuses a host in the query before any write (516.868643ms)
+  ✔ the seed command refuses a name that does not end in _test before any write (534.137023ms)
+  ✔ the seed command refuses another host before any write (493.68772ms)
+  ✔ the seed command refuses a malformed address before any write (545.714025ms)
+  ✔ the seed command refuses a server that is not on loopback (501.492208ms)
+  ✔ the browser spec seeds without printing a database notice (9620.789075ms)
+  ✔ even with a saved chat the browser spec refuses ?host= before any write (1999.633803ms)
+  ✔ a full-history read with an empty query fails "cold long chat" (5288.700911ms)
+  ✔ a full-history read with an empty query fails "older comment link" (5615.62247ms)
+  ✔ a dropped reply prints no agent key, and the key is revoked (4894.680011ms)
+  ✔ a lost 201 response from key creation still leaves the new key revoked (5180.287633ms)
+✔ chat seed and browser spec (67036.198856ms)
+ℹ tests 17
+ℹ suites 0
+ℹ pass 17
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 67137.74711
+
+Exit: 0

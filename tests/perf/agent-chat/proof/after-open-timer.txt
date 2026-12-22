@@ -1,0 +1,71 @@
+Commit: c9776a2a3131a9ebb2fbb5780c79ea7d41b9576e
+Command: node --test --test-reporter=spec tests/perf/agent-chat/open-timer.integration.test.mjs
+
+✔ open timer rejects malformed DATABASE_URL without echoing credentials (71.349351ms)
+✔ open timer rejects non-loopback DATABASE_URL without echoing credentials (54.953162ms)
+✔ open timer rejects malformed ORIGIN without echoing credentials (57.337403ms)
+✔ open timer rejects non-loopback ORIGIN without echoing credentials (56.078461ms)
+✔ open timer refuses a database URL whose query names another database (62.074284ms)
+▶ open timer CLI
+  ✔ open timer refuses a missing database name before connecting (94.332134ms)
+  ✔ open timer refuses a name without _test before connecting (74.068462ms)
+  ▶ setting errors never forward filesystem, database or process diagnostics
+    ✔ DATABASE_URL (84.269052ms)
+    ✔ FIXTURE (95.32293ms)
+    ✔ COOKIE_JAR (100.003714ms)
+    ✔ VARIANTS (69.528161ms)
+    ✔ CHROME (431.771475ms)
+    ✔ UI_DIST_LINK (134.196621ms)
+    ✔ REQUEST_LOG (74.72609ms)
+    ✔ KINDS (78.19844ms)
+  ✔ setting errors never forward filesystem, database or process diagnostics (1075.86205ms)
+  ▶ a temporary folder failure names TMPDIR, not its path
+    ✔ work folder (128.910765ms)
+    ✔ cold profile (6618.38744ms)
+  ✔ a temporary folder failure names TMPDIR, not its path (6752.932857ms)
+  ▶ a rejected live upgrade and an inert ancestor each invalidate an open
+    ✔ rejected (0.916396ms)
+    ✔ inert (0.156585ms)
+    ✔ control (0.096742ms)
+    ✔ closed (0.070062ms)
+    ✔ pointer (0.025899ms)
+    ✔ blur (0.024386ms)
+    ✔ blocked (0.023825ms)
+    ✔ errors (0.103756ms)
+  ✔ a rejected live upgrade and an inert ancestor each invalidate an open (54815.038699ms)
+  ✔ identical JS, one preload apart: both valid and paired (24812.496746ms)
+  ✔ even pairs use the midpoint of the two middle Ready differences (42074.586737ms)
+  ✔ a plain new message cannot borrow an older italic face (italic=true) (12581.593581ms)
+  ✔ a plain new message cannot borrow an older italic face (italic=false) (12611.768887ms)
+  ✔ the wrong HTML with the right entry excludes only its pair (36363.961332ms)
+  ✔ indistinguishable documents are refused before measuring (88.708064ms)
+✔ open timer CLI (192833.237531ms)
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["rejected","inert","control","closed","pointer","blur","blocked","errors"],"code":1,"summary":{"opens":8,"invalid":7,"invalidByReason":{"socket":2,"composer":4,"missingSeen":1,"failedRequest":1,"httpError":1}},"pairs":[],"opens":[{"mode":"rejected","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"inert","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":234,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"closed","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"pointer","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"blur","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"blocked","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"errors","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["missingSeen","failedRequest","httpError"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","rich"],"code":0,"summary":{"opens":2,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[7],"medianMs":7,"faster":0,"pairs":1}],"opens":[{"mode":"control","variant":"base","ready":218,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"rich","variant":"head","ready":225,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","font-first","control","rich"],"code":0,"summary":{"opens":4,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[258,14],"medianMs":136,"faster":0,"pairs":2}],"opens":[{"mode":"control","variant":"base","ready":1152,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"font-first","variant":"head","ready":1410,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":1151,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"rich","variant":"base","ready":1137,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["older-italic"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"older-italic","variant":"base","ready":266,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":null,"italicMissing":true}]}
+ℹ {"modes":["older-italic"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"older-italic","variant":"base","ready":211,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":false,"italicPlatform":null,"italicMissing":false}]}
+ℹ {"modes":["control","control","stale","control"],"code":1,"summary":{"opens":4,"invalid":1,"invalidByReason":{"wrongArtifact":1}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[38],"medianMs":38,"faster":0,"pairs":1}],"opens":[{"mode":"control","variant":"base","ready":189,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":227,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"stale","variant":"head","ready":null,"artifactOk":false,"valid":false,"invalidReasons":["wrongArtifact"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":184,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","control"],"code":1,"pairs":[],"opens":[]}
+ℹ tests 35
+ℹ suites 0
+ℹ pass 35
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 193338.247123
+
+Exit: 0

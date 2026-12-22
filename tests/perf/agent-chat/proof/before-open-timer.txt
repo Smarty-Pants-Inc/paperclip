@@ -1,0 +1,197 @@
+Commit: 15dcf1c9f2c8345c0853caa243c750cb110e8a7b
+Command: node --test --test-reporter=spec tests/perf/agent-chat/open-timer.integration.test.mjs
+
+✔ open timer rejects malformed DATABASE_URL without echoing credentials (47.238565ms)
+✔ open timer rejects non-loopback DATABASE_URL without echoing credentials (44.738347ms)
+✔ open timer rejects malformed ORIGIN without echoing credentials (42.618857ms)
+✔ open timer rejects non-loopback ORIGIN without echoing credentials (40.003513ms)
+✖ open timer refuses a database URL whose query names another database (43.636173ms)
+▶ open timer CLI
+  ✖ open timer refuses a missing database name before connecting (74.172763ms)
+  ✖ open timer refuses a name without _test before connecting (80.361875ms)
+  ▶ setting errors never forward filesystem, database or process diagnostics
+    ✔ DATABASE_URL (68.043414ms)
+    ✔ FIXTURE (44.567155ms)
+    ✔ COOKIE_JAR (63.589558ms)
+    ✔ VARIANTS (47.841871ms)
+    ✔ CHROME (381.499918ms)
+    ✔ UI_DIST_LINK (90.149153ms)
+    ✔ REQUEST_LOG (55.71873ms)
+    ✔ KINDS (48.518926ms)
+  ✔ setting errors never forward filesystem, database or process diagnostics (804.259085ms)
+  ▶ a temporary folder failure names TMPDIR, not its path
+    ✖ work folder (67.784706ms)
+    ✖ cold profile (6149.314348ms)
+  ✖ a temporary folder failure names TMPDIR, not its path (6218.06897ms)
+  ▶ a rejected live upgrade and an inert ancestor each invalidate an open
+    ✔ rejected (0.649593ms)
+    ✔ inert (0.173216ms)
+    ✔ control (0.136517ms)
+    ✔ closed (0.060444ms)
+    ✔ pointer (0.03716ms)
+    ✔ blur (0.031009ms)
+    ✔ blocked (0.147528ms)
+    ✔ errors (0.199105ms)
+  ✔ a rejected live upgrade and an inert ancestor each invalidate an open (50225.551291ms)
+  ✔ identical JS, one preload apart: both valid and paired (22605.824524ms)
+  ✔ even pairs use the midpoint of the two middle Ready differences (38668.47646ms)
+  ✔ a plain new message cannot borrow an older italic face (italic=true) (11172.724036ms)
+  ✔ a plain new message cannot borrow an older italic face (italic=false) (11154.355739ms)
+  ✔ the wrong HTML with the right entry excludes only its pair (33288.808531ms)
+  ✔ indistinguishable documents are refused before measuring (55.801892ms)
+✖ open timer CLI (175415.4255ms)
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["rejected","inert","control","closed","pointer","blur","blocked","errors"],"code":1,"summary":{"opens":8,"invalid":7,"invalidByReason":{"socket":2,"composer":4,"missingSeen":1,"failedRequest":1,"httpError":1}},"pairs":[],"opens":[{"mode":"rejected","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"inert","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":75,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"closed","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"pointer","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"blur","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"blocked","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"errors","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["missingSeen","failedRequest","httpError"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","rich"],"code":0,"summary":{"opens":2,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[-6],"medianMs":-6,"faster":1,"pairs":1}],"opens":[{"mode":"control","variant":"base","ready":82,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"rich","variant":"head","ready":76,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","font-first","control","rich"],"code":0,"summary":{"opens":4,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[264,-1],"medianMs":131.5,"faster":1,"pairs":2}],"opens":[{"mode":"control","variant":"base","ready":1043,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"font-first","variant":"head","ready":1307,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":1032,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"rich","variant":"base","ready":1033,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["older-italic"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"older-italic","variant":"base","ready":49,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":null,"italicMissing":true}]}
+ℹ {"modes":["older-italic"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"older-italic","variant":"base","ready":56,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":false,"italicPlatform":null,"italicMissing":false}]}
+ℹ {"modes":["control","control","stale","control"],"code":1,"summary":{"opens":4,"invalid":1,"invalidByReason":{"wrongArtifact":1}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[24],"medianMs":24,"faster":0,"pairs":1}],"opens":[{"mode":"control","variant":"base","ready":47,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":71,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"stale","variant":"head","ready":null,"artifactOk":false,"valid":false,"invalidReasons":["wrongArtifact"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":72,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","control"],"code":1,"pairs":[],"opens":[]}
+ℹ tests 35
+ℹ suites 0
+ℹ pass 28
+ℹ fail 7
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 175746.859066
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:92:1
+✖ open timer refuses a database URL whose query names another database (43.636173ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   namesSetting: false,
+  -   namesSetting: true,
+      printsPassword: false,
+      printsValue: false
+    }
+
+      at checkRejection (tests/perf/agent-chat/open-timer.integration.test.mjs:72:10)
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:96:3)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+      at Test.run (node:internal/test_runner/test:1467:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { namesSetting: false, printsPassword: false, printsValue: false },
+    expected: { namesSetting: true, printsPassword: false, printsValue: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:186:13
+✖ open timer refuses a missing database name before connecting (74.172763ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+  2 !== 0
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:193:16)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:186:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 2,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:186:13
+✖ open timer refuses a name without _test before connecting (80.361875ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+  2 !== 0
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:193:16)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:186:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 2,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:215:13
+✖ work folder (67.784706ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   namesSetting: false,
+  +   printsPath: true
+  -   namesSetting: true,
+  -   printsPath: false
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:219:14)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:215:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:213:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { namesSetting: false, printsPath: true },
+    expected: { namesSetting: true, printsPath: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:221:13
+✖ cold profile (6149.314348ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   namesSetting: false,
+  +   printsPath: true
+  -   namesSetting: true,
+  -   printsPath: false
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:235:14)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:221:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:213:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { namesSetting: false, printsPath: true },
+    expected: { namesSetting: true, printsPath: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+Exit: 1

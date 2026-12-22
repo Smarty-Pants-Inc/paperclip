@@ -1,0 +1,26 @@
+Commit: c9776a2a3131a9ebb2fbb5780c79ea7d41b9576e
+Command: TMPDIR=/dev/null node --test --test-reporter=spec --test-name-pattern='^open timer CLI$' tests/perf/agent-chat/open-timer.integration.test.mjs
+
+✖ open timer CLI (1.681218ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 147.09546
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:99:1
+✖ open timer CLI (1.681218ms)
+  Error: Cannot create a temporary folder; check TMPDIR
+      at temporaryFolder (tests/perf/agent-chat/test-support.mjs:16:69)
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:100:15)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.start (node:internal/test_runner/test:1262:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:387:17)
+
+Exit: 1 (expected)

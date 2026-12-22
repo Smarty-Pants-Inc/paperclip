@@ -1,0 +1,456 @@
+Commit: 15dcf1c9f2c8345c0853caa243c750cb110e8a7b
+Command: node --test --test-reporter=spec tests/perf/agent-chat/chat-seed.integration.test.mjs
+
+▶ chat seed and browser spec
+  ✖ the browser spec refuses ?host= before any write (11885.945545ms)
+  ✖ without a saved chat the browser spec needs a database before any write (2167.302693ms)
+  ✖ a dropped seed call prints no session cookie (923.932044ms)
+  ✖ the seed command signs in on an authenticated server and saves a chat the session can read (7476.624189ms)
+  ✖ the seed command refuses a database in the query before any write (3560.872207ms)
+  ✖ the seed command refuses a host in the query before any write (650.152738ms)
+  ✖ the seed command refuses a name that does not end in _test before any write (712.35695ms)
+  ✖ the seed command refuses another host before any write (700.299855ms)
+  ✖ the seed command refuses a malformed address before any write (702.923715ms)
+  ✖ the seed command refuses a server that is not on loopback (619.153812ms)
+  ✖ the browser spec seeds without printing a database notice (9245.521342ms)
+  ✖ even with a saved chat the browser spec refuses ?host= before any write (5119.716897ms)
+  ✖ a full-history read with an empty query fails "cold long chat" (4995.823396ms)
+  ✖ a full-history read with an empty query fails "older comment link" (5237.102556ms)
+  ✖ a dropped reply prints no agent key, and the key is revoked (4437.46188ms)
+  ✖ a lost 201 response from key creation still leaves the new key revoked (4957.229796ms)
+✖ chat seed and browser spec (89221.648317ms)
+ℹ tests 17
+ℹ suites 0
+ℹ pass 0
+ℹ fail 17
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 89354.898035
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:141:11
+✖ the browser spec refuses ?host= before any write (11885.945545ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   companies: 1,
+  +   connections: 1,
+  -   companies: 0,
+  -   connections: 0,
+      namesSetting: true,
+      printsPassword: false,
+      printsValue: false,
+  +   writes: 4
+  -   writes: 0
+    }
+
+      at expectNoSpecWrite (tests/perf/agent-chat/chat-seed.integration.test.mjs:137:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:141:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { writes: 4, connections: 1, companies: 1, namesSetting: true, printsValue: false, printsPassword: false },
+    expected: { writes: 0, connections: 0, companies: 0, namesSetting: true, printsValue: false, printsPassword: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:142:11
+✖ without a saved chat the browser spec needs a database before any write (2167.302693ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+      companies: 0,
+      connections: 0,
+      namesSetting: true,
+      printsPassword: false,
+      printsValue: false,
+  +   writes: 1
+  -   writes: 0
+    }
+
+      at expectNoSpecWrite (tests/perf/agent-chat/chat-seed.integration.test.mjs:137:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:142:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { writes: 1, connections: 0, companies: 0, namesSetting: true, printsValue: false, printsPassword: false },
+    expected: { writes: 0, connections: 0, companies: 0, namesSetting: true, printsValue: false, printsPassword: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:144:11
+✖ a dropped seed call prints no session cookie (923.932044ms)
+  AssertionError [ERR_ASSERTION]: The output holds the session cookie
+
+  true !== false
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:155:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:144:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:158:11
+✖ the seed command signs in on an authenticated server and saves a chat the session can read (7476.624189ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   printsNotice: true,
+  -   printsNotice: false,
+      printsPassword: false
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:163:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:158:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { printsNotice: true, printsPassword: false },
+    expected: { printsNotice: false, printsPassword: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:179:15
+✖ the seed command refuses a database in the query before any write (3560.872207ms)
+  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+    assert.ok(code > 0)
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:184:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:179:7)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:179:15
+✖ the seed command refuses a host in the query before any write (650.152738ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   calls: 1,
+  -   calls: 0,
+      connections: 0,
+  +   namesSetting: false,
+  -   namesSetting: true,
+      printsPassword: false,
+      printsValue: false,
+      roles: 0
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:185:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:179:7)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { calls: 1, connections: 0, roles: 0, namesSetting: false, printsValue: false, printsPassword: false },
+    expected: { calls: 0, connections: 0, roles: 0, namesSetting: true, printsValue: false, printsPassword: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:179:15
+✖ the seed command refuses a name that does not end in _test before any write (712.35695ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   calls: 1,
+  -   calls: 0,
+      connections: 0,
+  +   namesSetting: false,
+  -   namesSetting: true,
+      printsPassword: false,
+      printsValue: false,
+      roles: 0
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:185:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:179:7)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { calls: 1, connections: 0, roles: 0, namesSetting: false, printsValue: false, printsPassword: false },
+    expected: { calls: 0, connections: 0, roles: 0, namesSetting: true, printsValue: false, printsPassword: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:179:15
+✖ the seed command refuses another host before any write (700.299855ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   calls: 1,
+  -   calls: 0,
+      connections: 0,
+  +   namesSetting: false,
+  -   namesSetting: true,
+      printsPassword: false,
+      printsValue: false,
+      roles: 0
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:185:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:179:7)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { calls: 1, connections: 0, roles: 0, namesSetting: false, printsValue: false, printsPassword: false },
+    expected: { calls: 0, connections: 0, roles: 0, namesSetting: true, printsValue: false, printsPassword: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:179:15
+✖ the seed command refuses a malformed address before any write (702.923715ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   calls: 1,
+  -   calls: 0,
+      connections: 0,
+  +   namesSetting: false,
+  -   namesSetting: true,
+      printsPassword: false,
+      printsValue: false,
+      roles: 0
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:185:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:179:7)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { calls: 1, connections: 0, roles: 0, namesSetting: false, printsValue: false, printsPassword: false },
+    expected: { calls: 0, connections: 0, roles: 0, namesSetting: true, printsValue: false, printsPassword: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:190:11
+✖ the seed command refuses a server that is not on loopback (619.153812ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   namesSetting: false,
+  +   printsValue: true
+  -   namesSetting: true,
+  -   printsValue: false
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:194:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:190:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { namesSetting: false, printsValue: true },
+    expected: { namesSetting: true, printsValue: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:197:11
+✖ the browser spec seeds without printing a database notice (9245.521342ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+      code: 0,
+      passed: true,
+  +   printsNotice: true
+  -   printsNotice: false
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:199:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:197:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { code: 0, passed: true, printsNotice: true },
+    expected: { code: 0, passed: true, printsNotice: false },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:202:11
+✖ even with a saved chat the browser spec refuses ?host= before any write (5119.716897ms)
+  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+    assert.ok(code > 0)
+
+      at expectNoSpecWrite (tests/perf/agent-chat/chat-seed.integration.test.mjs:135:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:202:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:204:73
+✖ a full-history read with an empty query fails "cold long chat" (4995.823396ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   failed: false,
+  +   namesRead: false
+  -   failed: true,
+  -   namesRead: true
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:212:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:204:65)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { failed: false, namesRead: false },
+    expected: { failed: true, namesRead: true },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:204:73
+✖ a full-history read with an empty query fails "older comment link" (5237.102556ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+      failed: true,
+  +   namesRead: false
+  -   namesRead: true
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:212:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:204:65)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { failed: true, namesRead: false },
+    expected: { failed: true, namesRead: true },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:215:11
+✖ a dropped reply prints no agent key, and the key is revoked (4437.46188ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+  +   liveKeys: 1,
+  +   printsKey: true
+  -   liveKeys: 0,
+  -   printsKey: false
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:227:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:215:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { printsKey: true, liveKeys: 1 },
+    expected: { printsKey: false, liveKeys: 0 },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/chat-seed.integration.test.mjs:230:11
+✖ a lost 201 response from key creation still leaves the new key revoked (4957.229796ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    {
+      created: 1,
+      dropped: true,
+      failed: true,
+  +   live: 2,
+  +   namesStep: false
+  -   live: 0,
+  -   namesStep: true
+    }
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:241:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/chat-seed.integration.test.mjs:230:3)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: { dropped: true, failed: true, namesStep: false, created: 1, live: 2 },
+    expected: { dropped: true, failed: true, namesStep: true, created: 1, live: 0 },
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+Exit: 1

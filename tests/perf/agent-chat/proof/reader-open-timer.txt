@@ -1,0 +1,114 @@
+Tools: b4f5c51e211f52b1c2f62b5714d6ec0c908cce9e
+Only the two integration tests changed at run time. Identical tree committed as: 17182dce9b3f8cce6a32d14bcd63224ad0979d29
+Command: node --test --test-reporter=spec tests/perf/agent-chat/open-timer.integration.test.mjs
+
+✔ open timer rejects malformed DATABASE_URL without echoing credentials (56.947267ms)
+✔ open timer rejects non-loopback DATABASE_URL without echoing credentials (48.372593ms)
+✔ open timer rejects malformed ORIGIN without echoing credentials (44.203573ms)
+✔ open timer rejects non-loopback ORIGIN without echoing credentials (41.613488ms)
+✔ open timer refuses a database URL whose query names another database (42.063252ms)
+▶ open timer CLI
+  ✖ open timer refuses a missing database name before connecting (68.247635ms)
+  ✖ open timer refuses a name without _test before connecting (78.924188ms)
+  ▶ setting errors never forward filesystem, database or process diagnostics
+    ✔ DATABASE_URL (47.334906ms)
+    ✔ FIXTURE (43.887301ms)
+    ✔ COOKIE_JAR (53.637464ms)
+    ✔ VARIANTS (42.388185ms)
+    ✔ CHROME (376.40371ms)
+    ✔ UI_DIST_LINK (74.656425ms)
+    ✔ REQUEST_LOG (36.858641ms)
+    ✔ KINDS (42.779041ms)
+  ✔ setting errors never forward filesystem, database or process diagnostics (720.810682ms)
+  ▶ a temporary folder failure names TMPDIR, not its path
+    ✔ work folder (58.199655ms)
+    ✔ cold profile (6173.639744ms)
+  ✔ a temporary folder failure names TMPDIR, not its path (6232.774976ms)
+  ▶ a rejected live upgrade and an inert ancestor each invalidate an open
+    ✔ rejected (0.705257ms)
+    ✔ inert (0.115577ms)
+    ✔ control (0.089448ms)
+    ✔ closed (0.057668ms)
+    ✔ pointer (0.039835ms)
+    ✔ blur (0.042951ms)
+    ✔ blocked (0.048111ms)
+    ✔ errors (0.159129ms)
+  ✔ a rejected live upgrade and an inert ancestor each invalidate an open (51656.863062ms)
+  ✔ identical JS, one preload apart: both valid and paired (23417.969487ms)
+  ✔ even pairs use the midpoint of the two middle Ready differences (38587.736404ms)
+  ✔ a plain new message cannot borrow an older italic face (italic=true) (11429.139833ms)
+  ✔ a plain new message cannot borrow an older italic face (italic=false) (11211.284006ms)
+  ✔ the wrong HTML with the right entry excludes only its pair (33247.585515ms)
+  ✔ indistinguishable documents are refused before measuring (46.804004ms)
+✖ open timer CLI (177780.498855ms)
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["control"],"code":1,"pairs":[],"opens":[]}
+ℹ {"modes":["rejected","inert","control","closed","pointer","blur","blocked","errors"],"code":1,"summary":{"opens":8,"invalid":7,"invalidByReason":{"socket":2,"composer":4,"missingSeen":1,"failedRequest":1,"httpError":1}},"pairs":[],"opens":[{"mode":"rejected","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"inert","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":143,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"closed","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["socket"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"pointer","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"blur","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"blocked","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["composer"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"errors","variant":"base","ready":null,"artifactOk":true,"valid":false,"invalidReasons":["missingSeen","failedRequest","httpError"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","rich"],"code":0,"summary":{"opens":2,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[-12],"medianMs":-12,"faster":1,"pairs":1}],"opens":[{"mode":"control","variant":"base","ready":130,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"rich","variant":"head","ready":118,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","font-first","control","rich"],"code":0,"summary":{"opens":4,"invalid":0,"invalidByReason":{}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[273,-1],"medianMs":136,"faster":1,"pairs":2}],"opens":[{"mode":"control","variant":"base","ready":1042,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"font-first","variant":"head","ready":1315,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":1043,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"rich","variant":"base","ready":1044,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["older-italic"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"older-italic","variant":"base","ready":65,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":null,"italicMissing":true}]}
+ℹ {"modes":["older-italic"],"code":0,"summary":{"opens":1,"invalid":0,"invalidByReason":{}},"pairs":[],"opens":[{"mode":"older-italic","variant":"base","ready":53,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":false,"italicPlatform":null,"italicMissing":false}]}
+ℹ {"modes":["control","control","stale","control"],"code":1,"summary":{"opens":4,"invalid":1,"invalidByReason":{"wrongArtifact":1}},"pairs":[{"compare":"head - base","kind":"afterbuild","readyDeltaMs":[4],"medianMs":4,"faster":0,"pairs":1}],"opens":[{"mode":"control","variant":"base","ready":61,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"head","ready":65,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"stale","variant":"head","ready":null,"artifactOk":false,"valid":false,"invalidReasons":["wrongArtifact"],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false},{"mode":"control","variant":"base","ready":70,"artifactOk":true,"valid":true,"invalidReasons":[],"italic":true,"italicPlatform":"Inter Variable/InterVariableItalic(web)","italicMissing":false}]}
+ℹ {"modes":["control","control"],"code":1,"pairs":[],"opens":[]}
+ℹ tests 35
+ℹ suites 0
+ℹ pass 32
+ℹ fail 3
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 178150.358566
+
+✖ failing tests:
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:186:13
+✖ open timer refuses a missing database name before connecting (68.247635ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+  5 !== 0
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:193:16)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:186:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 5,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at tests/perf/agent-chat/open-timer.integration.test.mjs:186:13
+✖ open timer refuses a name without _test before connecting (78.924188ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+  2 !== 0
+
+      at TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:193:16)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async TestContext.<anonymous> (tests/perf/agent-chat/open-timer.integration.test.mjs:186:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 2,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+Exit: 1
