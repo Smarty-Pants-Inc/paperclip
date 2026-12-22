@@ -34,6 +34,7 @@
   "server/src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/native-refused-save.fork.integration.test.ts",
   "server/src/services/native-runtime/stop-before-start-keeps-folder.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-exited-idle-save.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-continuation.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-handoff.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-ownership.fork.integration.test.ts",
@@ -60,6 +61,7 @@
   "server/src/services/native-runtime/pi-declared-pack-successor.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-pack-successor-cold-resume.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-pack-successor-driver-path.fork.integration.test.ts",
+  "server/src/services/native-runtime/pi-exited-idle-settle.fork.integration.test.ts",
   "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts",
   "server/src/__tests__/new-session-reason-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/native-new-session-reason.fork.integration.test.ts",
@@ -67,4 +69,5 @@
   "server/src/__tests__/moved-task-first-preparation.fork.integration.test.ts",
   "server/src/__tests__/moved-task-first-preparation-edges.fork.integration.test.ts",
   "server/src/__tests__/replaced-sandbox-selection.fork.integration.test.ts"
+  "server/src/services/native-runtime/stored-copy-after-break.fork.integration.test.ts"
 ]
