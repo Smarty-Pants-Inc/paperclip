@@ -28,6 +28,8 @@ import {
   issueTreeHolds,
   issueThreadInteractions,
   issues,
+  statusDecisions,
+  workAssessments,
   type Db,
 } from "@paperclipai/db";
 
@@ -39,6 +41,7 @@ import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { ensureChatCardWaitNotice } from "./chat-card-wait-notice.js";
+import { isDueCheckWake } from "../modules/run-dispatch/index.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "./onboarding-chat-prompt.js";
 import { ensureOnboardingWelcomeChoice } from "./onboarding-chat.js";
 
@@ -192,6 +195,9 @@ export async function prepareConversationTurn(
         (issue.checkoutRunId !== null && issue.checkoutRunId !== run.id))) {
       throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
     }
+    // Fork: activating the chat for its due check would lift a block set since the check was queued.
+    if (issue.status === "blocked" && isDueCheckWake(context))
+      throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
     let generation = issue.conversationSessionGeneration;
     if (
       typeof context.conversationSessionGeneration === "number" &&
@@ -377,6 +383,9 @@ export async function settleConversationTurn(
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
         conversationState: issues.conversationState, conversationSessionGeneration: issues.conversationSessionGeneration,
         executionRunId: issues.executionRunId,
+        // Fork: bind the restored check to the decision still current under this lock.
+        lastStatusDecisionId: issues.lastStatusDecisionId, monitorNextCheckAt: issues.monitorNextCheckAt,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -486,6 +495,21 @@ export async function settleConversationTurn(
     // Only a turn that succeeded: the model-selection failure path also parks the chat, on a system notice of its own.
     if (run.status === "succeeded" && !pending && !response && interaction) {
       cardWait = { issueId: issue.id, agentId: issue.conversationAgentId!, ownerUserId: issue.conversationUserId ?? null };
+    }
+    // Fork: parking an answered chat would suppress the timer that owns its
+    // next turn. Keep only this run's applied restoration and exact schedule.
+    if (!pending && response && run.status === "succeeded" && issue.lastStatusDecisionId && issue.monitorNextCheckAt &&
+        issue.assigneeAgentId === issue.conversationAgentId && !issue.assigneeUserId && issue.conversationState === "active") {
+      const [restored] = await tx.select({ id: statusDecisions.id }).from(statusDecisions)
+        .innerJoin(workAssessments, eq(workAssessments.id, statusDecisions.assessmentId))
+        .where(and(
+          eq(statusDecisions.id, issue.lastStatusDecisionId), eq(statusDecisions.companyId, issue.companyId),
+          eq(statusDecisions.issueId, issue.id), eq(statusDecisions.runId, run.id),
+          eq(statusDecisions.applicationState, "applied"), eq(statusDecisions.reasonCode, "scheduled_monitor_preserved"),
+          eq(statusDecisions.fromStatus, "blocked"), eq(statusDecisions.toStatus, issue.status),
+          sql`${workAssessments.assessmentJson} #>> '{preservedMonitorWait,nextCheckAt}' = ${issue.monitorNextCheckAt.toISOString()}`,
+        ));
+      if (restored) return true;
     }
     const status = pending ? "in_progress" : "in_review";
     const conversationState = pending ? "active" : "waiting";
@@ -924,6 +948,10 @@ export function conversationNativeDecision(input: {
     input.terminalState !== "succeeded" ||
     input.workspaceFinalizeStatus !== "succeeded" ||
     input.hasGovernanceGate ||
+    // Fork: finishing the chat must not preserve the export block. The
+    // committer rechecks the monitor and its restoration proof under lock.
+    (input.priorStatus === "blocked" && input.decision.reasonCode === "scheduled_monitor_preserved" &&
+      input.decision.statusAction !== "preserve") ||
     input.decision.statusAction === "blocked" ||
     input.decision.effects.some(
       (effect) =>

@@ -95,6 +95,7 @@ import {
   WORKSPACE_BUSY_RETRY_REASON,
   allowsIssueInteractionWake,
   deriveCommentId,
+  isDueCheckWake,
   isNonAssigneeWorkspaceBusyRetry,
   isResolvedInteractionContinuationWakeContext,
 } from "../domain/wake-context.js";
@@ -874,6 +875,7 @@ export function createPostgresRunDispatchAdapter(
       pendingAddressedCardId,
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
+      isDueCheckWake: isDueCheckWake(context),
       isCompletedOnboardingHandoffWake: completedOnboardingHandoffWake,
       continuationParkApplies,
       continuationParksExecutor,

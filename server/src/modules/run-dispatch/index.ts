@@ -36,6 +36,7 @@ export {
   workspaceBusyWaitKey,
   extractWakeCommentIds,
   deriveCommentId,
+  isDueCheckWake,
   allowsIssueInteractionWake,
   allowsDependencyBlockedWake,
   isResolvedInteractionContinuationWakeContext,
