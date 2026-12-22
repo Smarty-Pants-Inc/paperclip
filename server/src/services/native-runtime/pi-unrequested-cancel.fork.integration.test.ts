@@ -9,11 +9,12 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
+import { activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, heartbeatRunEvents, heartbeatRuns, issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, personStopReceipts, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { issueService } from "../issues.js";
+import { deliverConversationComments } from "../agent-conversations.js";
 import { conversationOwedInputs } from "../conversation-owed-input.js";
 import { issueApprovalService } from "../issue-approvals.js";
 import { prepareIssueMonitorUpdate } from "../issue-monitors.js";
@@ -78,6 +79,35 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
       eq(issueComments.issueId, t.issueId), eq(issueComments.authorAgentId, t.agentId), eq(issueComments.createdByRunId, reply.id)))).toHaveLength(1);
     expect((await conversationOwedInputs(t.db, t.companyId, [t.issueId])).has(t.issueId)).toBe(false);
     expect(await t.status()).toBe("in_review");
+  }, 120_000);
+
+  realProcessIt.each(["before", "after"] as const)("a second chat message %s settlement continues the interrupted thread once", async order => {
+    const t = await task("cut", "chat", undefined, "in_review");
+    const { result } = (await decision(t))!;
+    const readResult = async () => (await t.db.select().from(nativeRunResults).where(and(
+      eq(nativeRunResults.companyId, t.companyId), eq(nativeRunResults.issueId, t.issueId),
+      eq(nativeRunResults.runId, t.crashed.id), eq(nativeRunResults.id, result!))))[0]!;
+    const original = await readResult();
+    expect(original.canonicalSha256).toBeTruthy();
+    const readRun = async () => (await t.db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, t.companyId), eq(heartbeatRuns.id, t.crashed.id))))[0]!.result!;
+    const prior = await readRun();
+    t.edits.holdClaim = true;
+    if (order === "after") await t.settle();
+    const note = await issueService(t.db).addComment(t.issueId, "Check the green ledger.", { userId: t.owner },
+      { authorType: "user", clientRequestId: randomUUID() });
+    await deliverConversationComments(t.db, { companyId: t.companyId, id: t.issueId, conversationAgentId: t.agentId }, t.heartbeat.wakeup);
+    await pass(t);
+    const queued = (await t.runs()).filter(r => r.status === "queued");
+    expect.soft(queued).toMatchObject([{ contextSnapshot: { source: "issue.comment", wakeCommentId: note.id, requireSameSession: true } }]);
+    expect.soft(queued[0]?.contextSnapshot?.forceFreshSession).not.toBe(true);
+    await exact(t);
+    expect(await readFile(`${t.root}/deliveries`, "utf8")).toBe("other\nmessage\nedit\n");
+    expect((await conversationOwedInputs(t.db, t.companyId, [t.issueId])).has(t.issueId)).toBe(false);
+    expect(await readResult()).toEqual(original);
+    const { freshContinuationSupersededAt, ...rest } = await readRun();
+    expect(freshContinuationSupersededAt).toEqual(expect.any(String));
+    expect(rest).toEqual(prior);
   }, 120_000);
 
   realProcessIt("a changed message is still owed on the retained chat", async () => {

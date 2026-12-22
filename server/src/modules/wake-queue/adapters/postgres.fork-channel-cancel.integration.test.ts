@@ -37,14 +37,14 @@ describe("release after a native channel run ends", () => {
   afterAll(async () => { await heartbeat?.drainActiveRunExecutions(); });
 
   async function complete(source: "review" | "message" | "automation" | "retry" | "unlinked" | "mixed",
-    end: "cancelled" | "stop" | "failed" | "personStop" | "requested" | "detached" | "no checkpoint" = "cancelled",
+    end: "cancelled" | "stop" | "failed" | "personStop" | "requested" | "detached" | "no checkpoint" | "partial checkpoint" = "cancelled",
     bot?: Awaited<ReturnType<typeof reviewBotFixture>>) {
     const { companyId, assignedAgentId: agentId } = bot ?? await h.seedCompany();
     const userId = "owner-user", issueId = randomUUID();
     const runId = randomUUID(), contractId = randomUUID(), wakeId = randomUUID(), commentId = randomUUID();
     const now = new Date();
     await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
-    const cut = end === "detached" || end === "no checkpoint";
+    const cut = end === "detached" || end === "no checkpoint" || end === "partial checkpoint";
     await db.update(agents).set({ status: "running", adapterType: cut ? "paperclip_runner" : "process",
       ...(cut && { adapterConfig: { provider: "pi_rpc", model: "example/model" } }),
       runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: true } } }).where(eq(agents.id, agentId));
@@ -135,6 +135,10 @@ describe("release after a native channel run ends", () => {
       if (end === "requested") resultJson!.cancellation = { ...resultJson!.cancellation as object, expected: true };
       await db.update(heartbeatRuns).set({ resultJson, errorCode: "cancelled" }).where(eq(heartbeatRuns.id, runId));
     }
+    if (end === "partial checkpoint") await db.update(heartbeatRuns).set({ runnerProfileJson: sql`
+      coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ sessionCheckpoint: {
+        identity: { companyId, issueId, agentId, runId, sessionId: runId }, sessionId: randomUUID(), driverKind: "pi_rpc",
+      } })}::jsonb` }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
     await db.insert(workspaceOperations).values({ companyId, heartbeatRunId: runId, issueId, phase: "workspace_finalize", status: "succeeded" });
     if (end === "failed") {
       // Live heartbeat dispatches the status retry immediately after finalization.
@@ -166,6 +170,18 @@ describe("release after a native channel run ends", () => {
   }
 
   afterEach(() => { vi.unstubAllEnvs(); });
+  it("a stored Pi checkpoint missing its provider id is held rather than treated as absent", async () => {
+    vi.stubEnv("PAPERCLIP_PI_CUT_CONTINUATION", "on");
+    const f = await complete("automation", "partial checkpoint");
+    await settleUnrecoverableExecutions(db, new Date());
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const successors = await db.select({ fresh: sql`${heartbeatRuns.contextSnapshot}->'forceFreshSession'` }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId), eq(heartbeatRuns.retryOfRunId, f.runId)));
+    expect.soft(successors).toEqual([]);
+    expect(f.holds).toMatchObject([{ ownerType: "board" }]);
+    expect(f.cards).toHaveLength(1);
+  });
+
   it.each(["detached", "no checkpoint"] as const)("a finalizer with no saved Pi checkpoint: %s", async end => {
     vi.stubEnv("PAPERCLIP_PI_CUT_CONTINUATION", "on");
     const f = await complete("automation", end);
