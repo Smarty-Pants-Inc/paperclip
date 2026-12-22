@@ -4,13 +4,26 @@ const INITIAL_ROWS = 100;
 const ROW_BATCH = 150;
 const rememberedBudgets = new Map<string, number>();
 
+export interface RowBudgetOptions {
+  /** Rows in the first frame. */
+  initial?: number;
+  /** Rows added each time the end of the drawn rows comes near. */
+  batch?: number;
+  /** How far below the visible area the end counts as near, as an IntersectionObserver margin. */
+  ahead?: string;
+  /** Start from the rows this view had when it was last open. Default true. */
+  restore?: boolean;
+}
+
 /** Bound React work across the whole tree. A view/filter change resets the
  * budget; paging and background changes retain every already revealed row. */
-export function useTaskRowBudget(rowIds: readonly string[], viewKey: string) {
+export function useTaskRowBudget(rowIds: readonly string[], viewKey: string, options: RowBudgetOptions = {}) {
+  const { initial = INITIAL_ROWS, batch = ROW_BATCH, ahead = "0px", restore = true } = options;
   const key = rowIds.join("\0");
-  const [budget, setBudget] = useState(() => ({ viewKey, key, ids: rowIds, limit: rememberedBudgets.get(viewKey) ?? INITIAL_ROWS }));
+  const openingLimit = () => (restore ? rememberedBudgets.get(viewKey) : undefined) ?? initial;
+  const [budget, setBudget] = useState(() => ({ viewKey, key, ids: rowIds, limit: openingLimit() }));
   const sameView = budget.viewKey === viewKey;
-  let limit = sameView ? budget.limit : rememberedBudgets.get(viewKey) ?? INITIAL_ROWS;
+  let limit = sameView ? budget.limit : openingLimit();
   if (sameView && budget.key !== key) {
     const revealed = new Set(budget.ids.slice(0, budget.limit));
     // Older pages can sort before existing rows. Keep the last revealed row
@@ -19,7 +32,7 @@ export function useTaskRowBudget(rowIds: readonly string[], viewKey: string) {
   }
   const hasMore = rowIds.length > limit;
   const sentinel = useRef<HTMLDivElement>(null);
-  const loadMore = () => setBudget({ viewKey, key, ids: rowIds, limit: limit + ROW_BATCH });
+  const loadMore = () => setBudget({ viewKey, key, ids: rowIds, limit: limit + batch });
 
   useEffect(() => {
     if (!sameView || budget.key !== key || budget.limit !== limit) setBudget({ viewKey, key, ids: rowIds, limit });
@@ -40,11 +53,11 @@ export function useTaskRowBudget(rowIds: readonly string[], viewKey: string) {
       root = root.parentElement;
     }
     const observer = new IntersectionObserver(entries => {
-      if (entries.some(entry => entry.isIntersecting)) setBudget({ viewKey, key, ids: rowIds, limit: limit + ROW_BATCH });
-    }, { root: root === document.body ? null : root });
+      if (entries.some(entry => entry.isIntersecting)) setBudget({ viewKey, key, ids: rowIds, limit: limit + batch });
+    }, { root: root === document.body ? null : root, rootMargin: `0px 0px ${ahead} 0px` });
     observer.observe(element);
     return () => observer.disconnect();
-  }, [hasMore, viewKey, key, limit, rowIds]);
+  }, [hasMore, viewKey, key, limit, rowIds, batch, ahead]);
 
   return { limit, hasMore, sentinel, loadMore };
 }
