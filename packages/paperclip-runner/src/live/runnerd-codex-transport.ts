@@ -1647,7 +1647,7 @@ const RUNNER_SUSPENSION_PROOF_SETTLE_MS = 3_000;
 const RUNNER_CLOSE_EXIT_PROBE_SLICE_MS = 5_000;
 const RUNNER_CONNECTED_EXIT_PROBE_SLICE_MS = 1_000;
 
-type CloseTimingStep = "exitProbe" | "barrierExitProbe" | "retainProbe" | "adoptedExitProbe" | "lateProofRead";
+type CloseTimingStep = "exitProbe" | "barrierExitProbe" | "retainProbe" | "adoptedExitProbe" | "settledExitProbe" | "lateProofRead";
 type CloseTimings = Record<string, number>;
 
 async function closeStepWithin<T>(
@@ -2195,6 +2195,11 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   onDiagnostic?: (message: string) => void;
   /** After a close that settled: the step durations in ms (stop, drain, suspend, probes, checkpoint, release, total). Numbers only. */
   onCloseTimings?: (timings: Readonly<Record<string, number>>) => void;
+  /** Fork: the receipt of a close that ended the session in good order: the Runner durably suspended, everything it owed was
+   * delivered, its checkpoint, where the control plane keeps one, was then saved as settled, and its process is proven gone.
+   * Without such a checkpoint the state must stay in the caller's own state directory. A crash stop, whose processes are only
+   * proven gone, a refused stop, a Runner that is still seen or cannot be probed, and a failed checkpoint give none. */
+  onCloseSettled?: () => void;
   /** Each release, retire_controller and checkpoint wait of a close, in order, with its phase name and milliseconds. Timing only. */
   onCloseWait?: (wait: RunnerCloseWaitTiming) => void;
   /** After an in-run recovery is watched: how the replaced runnerd ended. Never its output, which onDiagnostic carried. */
@@ -7038,6 +7043,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       suspensionState = null;
       this.#diagnostic("runner suspension proven from its durable state after an earlier close could not read it");
     };
+    // Fork: for onCloseSettled. A Runner without a control-plane checkpoint keeps the conversation in its own suspended state,
+    // unless that state lies in this transport's temporary directory, which the close removes.
+    let suspendedStateSaved = this.#controlPlaneCheckpoint === null && !this.#ownsRoot
+      && !(adoptedRunner && !this.#adoptedRunnerAuthenticated);
     const finishClose = async (finishDeadline: number) => {
       // A lost local runnerd cannot suspend, and its provider and tools were
       // re-parented when it died. When runnerd's own lineage journal proves
@@ -7077,10 +7086,20 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         rmSync(this.#root, { recursive: true, force: true });
       }
       this.#publish();
+      if (this.options.onCloseSettled && runnerSettled && suspendedStateSaved) {
+        // A suspended Runner can still live: an adopted one has no handle to wait on, and its stop signal can fail to arrive.
+        try {
+          if (await this.#runnerExitObservedWithin(Date.now() + RUNNER_CLOSE_EXIT_PROBE_SLICE_MS, "settledExitProbe")) this.options.onCloseSettled();
+        } catch { /* a receipt never changes the close, and a probe that fails gives none */ }
+      }
     };
-    const checkpoint = adoptedRunner && !this.#adoptedRunnerAuthenticated
+    const saveCheckpoint = adoptedRunner && !this.#adoptedRunnerAuthenticated
       ? null
       : this.#controlPlaneCheckpoint;
+    const checkpoint: typeof saveCheckpoint = saveCheckpoint && (async settlement => {
+      await saveCheckpoint(settlement);
+      if (settlement === "settled") suspendedStateSaved = true;
+    });
     const release = this.#controlPlaneRelease;
     let checkpointFailed = false;
     let releaseFailed = false;
