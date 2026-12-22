@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, assets, heartbeatRuns, issues, projects, runnerApiResponseReservations, type Db } from "@paperclipai/db";
+import { agents, assets, heartbeatRuns, issues, nativeRunFinalizations, projects, runnerApiResponseReservations, type Db } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { createRunnerdNativeSessionBackend } from "../../../../packages/paperclip-runner/src/backends/codex-native-backend.js";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
@@ -351,7 +351,6 @@ for await (const line of createInterface({ input: process.stdin })) {
   it("saves the results of one company while another company's burst fills its own share", async () => {
     const store = lateStore();
     const { held, start } = await burst(40, 4, 314_000, store.storage), other = await task({ storage: store.storage });
-    
     let otherAnswers: Answer[] = [];
     await store.during(start(), async () => {
       await vi.waitFor(() => expect({ held: held() }).toEqual({ held: 18 }), { timeout: 12_000 });
@@ -398,6 +397,37 @@ for await (const line of createInterface({ input: process.stdin })) {
     const unsaved = answers.map((answer) => JSON.parse(answer.text)).filter((answer) => !answer.artifact);
     expect(unsaved).toHaveLength(3);
     for (const answer of unsaved) expect(answer).toMatchObject({ responseCaptureError: "tool_result_not_saved", guidance: expect.stringMatching(/^The action has been carried out/) });
+  }, 90_000);
+
+  it.each(["stopped by a person", "recorded for the other company", "working on a task of the other company"])("ends only the waits of a run that is %s while another company's results wait too", async (how) => {
+    const store = lateStore();
+    const { db, queries } = watchedDb();
+    const run = await task({ storage: store.storage, db }), other = await task({ storage: store.storage, db });
+    const { companyId, issueId, runId } = run.fixture;
+    const moveTo = (company: string) => how === "recorded for the other company"
+      ? server.db.update(heartbeatRuns).set({ companyId: company }).where(eq(heartbeatRuns.id, runId))
+      : server.db.update(issues).set({ companyId: company }).where(eq(issues.id, issueId));
+    const [answers, otherAnswers] = await store.during(Promise.all([run, other].map((each) => turn(each, files314(each.write, 5)))), async () => {
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 10, uploads: 4 }), { timeout: 10_000 });
+      if (how === "stopped by a person") {
+        // The executor writes this row when it starts a run; a stop needs it.
+        await server.db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed" });
+        const stopped = await fetch(`${server.apiUrl}/api/heartbeat-runs/${runId}/cancel`, { method: "POST" });
+        expect(stopped.ok, await stopped.text()).toBe(true);
+      } else await moveTo(other.fixture.companyId);
+      try {
+        await vi.waitFor(() => expect({ ended: run.ended.length, others: other.ended.length }).toEqual({ ended: 3, others: 0 }), { timeout: 5_000 });
+        // The next look leaves the other company's results waiting too.
+        queries.length = 0;
+        await vi.waitFor(() => expect(queries.length).toBeGreaterThan(1), { timeout: 5_000 });
+        expect(other.ended).toHaveLength(0);
+      } finally { if (how !== "stopped by a person") await moveTo(companyId); }
+    });
+    const unsaved = answers!.map((answer) => JSON.parse(answer.text)).filter((answer) => !answer.artifact);
+    expect(unsaved).toHaveLength(3);
+    for (const answer of unsaved) expect(answer).toMatchObject({ responseCaptureError: "tool_result_not_saved", guidance: expect.stringMatching(/^The action has been carried out/) });
+    expect(otherAnswers!.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true, true, true]);
+    expect(store.uploads).toHaveLength(7);
   }, 90_000);
 
   it("answers a result that waits in vain when its time is over", async () => {

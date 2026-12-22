@@ -2540,7 +2540,7 @@ export class PaperclipRunnerToolAuthority {
     let waited = false;
     // Fork: the wait for a completed result also ends when the run is stopped or replaced, and when this authority closes.
     const release = completedBytes !== undefined
-      ? await whileRunContinues(this.db, this.binding.runId, signal => waitForRunnerApiResponseSlot(this.binding.companyId, AbortSignal.any([this.#scriptAbortController.signal, signal]), undefined, completedBytes))
+      ? await whileRunContinues(this.db, this.binding, signal => waitForRunnerApiResponseSlot(this.binding.companyId, AbortSignal.any([this.#scriptAbortController.signal, signal]), undefined, completedBytes))
       : wait
       ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal, () => { waited = true; })
       : acquireRunnerApiResponseSlot(this.binding.companyId);
