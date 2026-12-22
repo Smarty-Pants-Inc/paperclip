@@ -305,6 +305,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableFastResponses: parsed.data.enableFastResponses ?? false,
       enableDecisionPrioritization: parsed.data.enableDecisionPrioritization ?? false,
       enableGoalsSidebarLink: parsed.data.enableGoalsSidebarLink ?? false,
+      enableStuckTaskQuietPeriod: parsed.data.enableStuckTaskQuietPeriod ?? false,
+      enableAgentsFirstStuckTasks: parsed.data.enableAgentsFirstStuckTasks ?? false,
       enableServerInfoDebugView: parsed.data.enableServerInfoDebugView ?? false,
       enablePaperclipDeveloperMode: parsed.data.enablePaperclipDeveloperMode ?? false,
       enableSimplifiedEnglishInteractions: parsed.data.enableSimplifiedEnglishInteractions ?? false,
@@ -773,6 +775,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
         if (currentView.enableMuse !== nextView.enableMuse || currentView.enableNativeRunner !== nextView.enableNativeRunner) await notifyMuseContactVerification(tx);
         if (patch.enableExternalObjects !== undefined) await notifyExternalObjectRefresh(tx);
+        if (patch.enableStuckTaskQuietPeriod !== undefined || patch.enableWorktreeRunExecution !== undefined) await notifyDeliveryWork(tx, DELIVERY_QUEUES.stuckTasks);
         if (patch.enableWorktreeRunExecution !== undefined) await notifyScheduledRetryCancellation(tx);
         if (patch.enableWorktreeRunExecution !== undefined) {
           await notifyRunDispatch(tx);
