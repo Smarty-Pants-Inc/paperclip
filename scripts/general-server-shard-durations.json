@@ -266,6 +266,7 @@
     "server/src/__tests__/chat-channels/github-review.fork-admission-refusal.integration.test.ts": 30014,
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 20202,
     "server/src/__tests__/chat-channels/github-webhook-recovery-mixed-list.fork.integration.test.ts": 1938,
+    "server/src/__tests__/chat-channels/github-setup-ping.fork.integration.test.ts": 35000,
     "server/src/__tests__/chat-channels/github-webhook-recovery.integration.test.ts": 20859,
     "server/src/__tests__/chat-channels/message-after-stop.integration.test.ts": 9303,
     "server/src/__tests__/chat-channels/person-stop-linked-message.fork.integration.test.ts": 11429,
