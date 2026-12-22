@@ -1,24 +1,44 @@
-import type { AskUserQuestionsAnswer, AskUserQuestionsPayload, IssueThreadInteraction, PaperclipQuestionSetPayload } from "@paperclipai/shared";
+// Fork: the stored-only closed stamp for switched-off custom answers.
+import { DISABLED_CUSTOM_ANSWER_STORAGE_STAMP, type AskUserQuestionsAnswer, type AskUserQuestionsPayload, type IssueThreadInteraction, type PaperclipQuestionSetPayload } from "@paperclipai/shared";
 import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
+// Ours: an acknowledgement (the form's only question: required, one option, no customAnswer) has one answer, so it gets no implicit Other.
+const isAcknowledgement = (questionSet: PaperclipQuestionSetPayload | undefined, question: PaperclipQuestionSetPayload["questions"][number]) =>
+  questionSet?.questions.length === 1 && question.answerMode === "single_select" && question.required && question.options?.length === 1 && !question.customAnswer;
+
 export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
   if (payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:")) return payload;
-  const canonical = new Map(payload.questionSet?.questions.map(question => [question.id, question]));
+  // Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key. The stamp never leaves the server.
+  const { disabledCustomAnswerStamp, ...basePayload } = payload;
+  const closedQuestionIds = new Set(
+    disabledCustomAnswerStamp?.stamp === DISABLED_CUSTOM_ANSWER_STORAGE_STAMP
+      ? disabledCustomAnswerStamp.questionIds
+      : [],
+  );
+  const canonical = new Map(basePayload.questionSet?.questions.map(question => [question.id, question]));
+  // Stored disabled custom answers drop customAnswer {enabled:false} for rollback
+  // safety. Only the exact normalizer stamp means closed; a missing key stays open.
+  const closedByStorageMarker = (question: PaperclipQuestionSetPayload["questions"][number]) =>
+    closedQuestionIds.has(question.id);
   return {
-    ...payload,
-    questions: payload.questions.map(question => {
+    ...basePayload,
+    questions: basePayload.questions.map(question => {
       const source = canonical.get(question.id);
-      const allowOther = source ? source.customAnswer?.enabled !== false : question.allowOther !== false;
+      const allowOther = source
+        ? closedByStorageMarker(source) ? false : !isAcknowledgement(basePayload.questionSet, source) && source.customAnswer?.enabled !== false
+        : question.allowOther !== false;
       return { ...question, allowOther };
     }),
-    ...(payload.questionSet ? { questionSet: {
-      ...payload.questionSet,
-      questions: payload.questionSet.questions.map(question =>
-        question.answerMode === "text" || question.customAnswer ? question : {
-          ...question, customAnswer: { enabled: true as const },
-        }),
+    // Fork: the review read is built from the payload without the stamp.
+    ...(basePayload.questionSet ? { questionSet: {
+      ...basePayload.questionSet,
+      questions: basePayload.questionSet.questions.map(question => {
+        if (question.answerMode === "text" || question.customAnswer) return question;
+        if (closedByStorageMarker(question)) return { ...question, customAnswer: { enabled: false } };
+        return isAcknowledgement(basePayload.questionSet, question) ? question : { ...question, customAnswer: { enabled: true as const } };
+      }),
     } } : {}),
   };
 }

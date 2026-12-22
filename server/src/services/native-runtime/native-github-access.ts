@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   cleanupGitHubOperationLaunchers,
   adapterExecutionTargetEnablesSandboxDuplexBridge,
@@ -19,6 +20,18 @@ export type NativeGitHubAccessStep = "github_access_bridge" | "github_access_pro
 export type NativeGitHubAccess = Awaited<ReturnType<typeof createNativeGitHubAccess>>;
 
 const launcherOwners = new Map<string, symbol>();
+
+// A deferred check that fails is repeated while the session lives, so one slow
+// check does not cost the rest of the run its GitHub access. After a server
+// restart every live run is adopted at once and each command a controller sends
+// to a box is slow: the file bridge's round trip can pass the first check's
+// 10 s. Repeated checks wait longer. Until a check passes, launchers wait (503);
+// after RECHECKS_BEFORE_ANONYMOUS failed checks they run without managed access
+// until one passes, and then the broker is published again.
+const RECHECK_DELAYS_MS = [5_000, 10_000, 20_000, 30_000, 60_000];
+const RECHECKS_BEFORE_ANONYMOUS = 3;
+const FIRST_CHECK_TIMEOUT_MS = 10_000;
+const RECHECK_TIMEOUT_MS = 25_000;
 
 /** A process-lifetime transport, with authority only while its controller owns a run.
  * No run token or GitHub credential is stored in the provider's environment/files.
@@ -61,6 +74,8 @@ export async function createNativeGitHubAccess(input: {
   // False only while a deferred transport check has not passed.
   let verified = true;
   let verification: Promise<void> | undefined;
+  // Ends a wait between deferred checks when the session stops.
+  const stopWaits = new AbortController();
   let stopping: Promise<void> | undefined;
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
   const stopBridge = async () => {
@@ -127,6 +142,7 @@ export async function createNativeGitHubAccess(input: {
   const stop = (options: { preserveLaunchers?: boolean } = {}) => stopping ??= (async () => {
     stopped = true;
     active = null;
+    stopWaits.abort();
     server.closeAllConnections();
     // A deferred check may still own the bridge; let it settle before cleanup.
     await verification?.catch(() => undefined);
@@ -168,7 +184,7 @@ export async function createNativeGitHubAccess(input: {
       }
       return bridge;
     };
-    const checkTransport = async (started: NonNullable<typeof bridge>) => {
+    const checkTransport = async (started: NonNullable<typeof bridge>, timeoutMs = FIRST_CHECK_TIMEOUT_MS) => {
       // A gateway greeting does not prove that HTTP/2 can carry a request.
       // Probe from the execution target before publishing its endpoint. No run
       // is active yet, so this checks transport/authentication without acquiring
@@ -179,14 +195,14 @@ export async function createNativeGitHubAccess(input: {
       const probe = await time("github_access_probe", () => runProcess(location.runId, input.target, "node", ["-e", `
         (async () => {
           const response = await fetch(process.env.PAPERCLIP_API_URL + '/runtime-tools/github/credentials', {
-            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10000),
+            method: 'POST', redirect: 'error', signal: AbortSignal.timeout(${timeoutMs}),
             headers: { authorization: 'Bearer ' + process.env.PAPERCLIP_API_KEY, 'content-type': 'application/json' },
             body: '{}',
           });
           const body = await response.json();
           if (response.status !== 403 || body.error !== 'No active GitHub run') process.exitCode = 1;
         })().catch(() => { process.exitCode = 1; });
-      `], { cwd: input.cwd, env: started.env, timeoutSec: 15, graceSec: 1, onLog: async () => {} })
+      `], { cwd: input.cwd, env: started.env, timeoutSec: Math.ceil(timeoutMs / 1000) + 5, graceSec: 1, onLog: async () => {} })
         .finally(() => probeAnswered?.()));
       if (probe.exitCode !== 0 || probe.timedOut || started.readRunDisposition?.().failed) {
         throw new Error("GitHub session transport verification failed");
@@ -317,19 +333,70 @@ export async function createNativeGitHubAccess(input: {
     // Refuse credentials before the launchers can name this unchecked bridge.
     if (check) verified = false;
     const staging = stageLaunchers(broker);
+    // One check of the current bridge. A failed HTTP/2 check moves to the file
+    // bridge, which is checked at once; any other failure keeps the bridge for
+    // the next check. False when the check failed or no bridge is left.
+    const checkPasses = async (attempt: () => Promise<void>) => {
+      try {
+        await attempt();
+        return true;
+      } catch {
+        if (stopped || !duplexRequested || bridge?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") return false;
+        // Only the inactive readiness probe can have crossed this bridge.
+        // Replacing it cannot replay an agent command or change its identity.
+        await stopBridge();
+        await input.onLog?.("stderr", "[paperclip] GitHub HTTP/2 startup check failed; retrying with the file bridge.\n").catch(() => undefined);
+        try {
+          await startCheckedBridge(false);
+          return bridge !== null;
+        } catch {
+          return false;
+        }
+      }
+    };
     if (check) {
       verification = (async () => {
-        await settleTransport(check);
+        let passed = await checkPasses(check);
         // Never publish a settled broker under the first staging.
         await staging.catch(() => undefined);
+        let published = broker;
+        const owned = () => launcherOwners.get(launcherDirectory) === launcherOwner;
+        let anonymous = false;
+        for (let failed = 1; !passed; failed++) {
+          if (stopped) return;
+          if (!bridge) {
+            // No bridge is left to check: the session has no managed access.
+            await giveUpTransport();
+            if (owned()) await stageLaunchers(currentBroker());
+            return;
+          }
+          if (failed === RECHECKS_BEFORE_ANONYMOUS && !anonymous) {
+            // Let commands run without managed access instead of waiting, and keep checking.
+            anonymous = true;
+            ready = false;
+            published = currentBroker();
+            if (owned()) await stageLaunchers(published);
+            await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access until a new check passes.\n").catch(() => undefined);
+          }
+          const waited = await delay(RECHECK_DELAYS_MS[Math.min(failed - 1, RECHECK_DELAYS_MS.length - 1)], true, { signal: stopWaits.signal })
+            .catch(() => false);
+          if (!waited || stopped || !bridge) continue;
+          const current = bridge;
+          passed = await checkPasses(() => checkTransport(current, RECHECK_TIMEOUT_MS));
+        }
         if (stopped) return;
+        ready = true;
         const settled = currentBroker();
-        // A replacement bridge, or none: remote launchers read broker.json on
-        // every request, so publish where the settled broker is before serving.
-        if ((settled.url !== broker.url || settled.token !== broker.token) && launcherOwners.get(launcherDirectory) === launcherOwner) {
+        // A replacement bridge, or a broker withheld while unchecked: remote launchers
+        // read broker.json on every request, so publish the settled broker before serving.
+        if ((settled.url !== published.url || settled.token !== published.token) && owned()) {
           await stageLaunchers(settled);
         }
-        if (ready && !stopped) verified = true;
+        if (stopped) return;
+        verified = true;
+        if (anonymous) {
+          await input.onLog?.("stderr", "[paperclip] GitHub runtime transport check passed; managed GitHub access is back.\n").catch(() => undefined);
+        }
       })().catch(async () => {
         ready = false;
         await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
