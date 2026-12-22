@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { expect, type APIRequestContext } from "@playwright/test";
+import { createRequire } from "node:module";
+import type { APIRequestContext, APIResponse } from "@playwright/test";
 
 export interface ChatFixture {
   company: { id: string; issuePrefix: string };
@@ -8,6 +9,31 @@ export interface ChatFixture {
   issue: { id: string };
   comments: { id: string; body: string }[];
 }
+
+// A failed Playwright call reports every request header, so its own error can hold a token or a session cookie.
+export async function answered(step: string, pending: Promise<APIResponse>) {
+  return pending.catch(() => { throw new Error(`${step}: no response`); });
+}
+export async function succeeded(step: string, pending: Promise<APIResponse>) {
+  const response = await answered(step, pending);
+  if (!response.ok()) throw new Error(`${step}: HTTP ${response.status()}`);
+  return response;
+}
+
+// Refuse a query: the database clients read `host`, `database` and other settings from it, so it can replace the address checked here.
+export function fixtureDatabaseUrl() {
+  const value = process.env.PAPERCLIP_CHAT_PERF_DATABASE_URL;
+  if (!value) throw new Error("Set PAPERCLIP_CHAT_PERF_DATABASE_URL for a disposable local PostgreSQL database, or retain a seed file");
+  const target = URL.parse(value);
+  if (!target || !["postgres:", "postgresql:"].includes(target.protocol) || !["localhost", "127.0.0.1", "[::1]"].includes(target.hostname) ||
+      !target.pathname.endsWith("_test") || target.search || target.hash)
+    throw new Error("PAPERCLIP_CHAT_PERF_DATABASE_URL must point to a disposable loopback database ending in _test, with no query or fragment");
+  return target.href;
+}
+const dbRequire = createRequire(new URL("../../../packages/db/package.json", import.meta.url));
+// The shared client has no notice option, and the driver prints notices by default.
+export const connectFixtureDatabase = (url: string) => dbRequire("postgres")(url, { max: 1, onnotice() {} });
+
 export async function longChatFixture(request: APIRequestContext, suffix = "", options: { delayedImage?: boolean } = {}): Promise<ChatFixture> {
   const count = Number(process.env.PAPERCLIP_CHAT_PERF_MESSAGES ?? 600);
   if (!Number.isSafeInteger(count) || count < 100 || count > 10_000) throw new Error("PAPERCLIP_CHAT_PERF_MESSAGES must be 100–10000");
@@ -17,24 +43,16 @@ export async function longChatFixture(request: APIRequestContext, suffix = "", o
     if (error.code !== "ENOENT") throw new Error("Cannot read PAPERCLIP_CHAT_PERF_SEED_FILE");
     return null;
   });
-  if (saved && (await request.get(`/api/issues/${saved.issue.id}`)).ok()) return saved;
-  const databaseUrl = process.env.PAPERCLIP_CHAT_PERF_DATABASE_URL;
-  if (!databaseUrl) throw new Error("Set PAPERCLIP_CHAT_PERF_DATABASE_URL for a disposable local PostgreSQL database, or retain a seed file");
-  const target = URL.parse(databaseUrl);
-  if (!target || !["postgres:", "postgresql:"].includes(target.protocol) ||
-      !["localhost", "127.0.0.1", "[::1]"].includes(target.hostname) || !target.pathname.endsWith("_test"))
-    throw new Error("PAPERCLIP_CHAT_PERF_DATABASE_URL must point to a disposable loopback database ending in _test");
-  const { createDb, closeRegisteredClients, heartbeatRuns, heartbeatRunEvents, issueComments, activityLog } = await import("../../../packages/db/src/index");
-  const companyResponse = await request.post("/api/companies", { data: { name: `Long chat ${count}` } });
-  expect(companyResponse.ok(), `Create company: HTTP ${companyResponse.status()}`).toBeTruthy();
+  if (saved && (await answered("Read saved chat", request.get(`/api/issues/${saved.issue.id}`))).ok()) return saved;
+  const databaseUrl = fixtureDatabaseUrl();
+  const { heartbeatRuns, heartbeatRunEvents, issueComments, activityLog } = await import("../../../packages/db/src/index");
+  const companyResponse = await succeeded("Create company", request.post("/api/companies", { data: { name: `Long chat ${count}` } }));
   const company = await companyResponse.json();
-  const agentResponse = await request.post(`/api/companies/${company.id}/agents`, { data: {
+  const agentResponse = await succeeded("Create agent", request.post(`/api/companies/${company.id}/agents`, { data: {
     name: "History Fixture", role: "engineer", status: "paused", adapterType: "process", adapterConfig: { command: "/usr/bin/true" },
-  } });
-  expect(agentResponse.ok(), `Create agent: HTTP ${agentResponse.status()}`).toBeTruthy();
+  } }));
   const agent = await agentResponse.json();
-  const chatResponse = await request.post(`/api/companies/${company.id}/chats/${agent.id}`, { data: {} });
-  expect(chatResponse.ok(), `Create chat: HTTP ${chatResponse.status()}`).toBeTruthy();
+  const chatResponse = await succeeded("Create chat", request.post(`/api/companies/${company.id}/chats/${agent.id}`, { data: {} }));
   const issue = await chatResponse.json();
   const comments: (typeof issueComments.$inferInsert)[] = [];
   const runs: (typeof heartbeatRuns.$inferInsert)[] = [];
@@ -58,8 +76,9 @@ export async function longChatFixture(request: APIRequestContext, suffix = "", o
     activity.push({ companyId: company.id, actorType: human ? "user" : "agent", actorId: human ? issue.conversationUserId : agent.id,
       agentId: human ? null : agent.id, runId, entityType: "issue", entityId: issue.id, action: "issue.comment_added", details: { commentId: id }, createdAt });
   }
+  const sql = connectFixtureDatabase(databaseUrl);
   try {
-    const db = createDb(target.href);
+    const db = dbRequire("drizzle-orm/postgres-js").drizzle(sql);
     for (let start = 0; start < runs.length; start += 100) await db.insert(heartbeatRuns).values(runs.slice(start, start + 100));
     for (let start = 0; start < comments.length; start += 100) await db.insert(issueComments).values(comments.slice(start, start + 100));
     for (let start = 0; start < events.length; start += 100) await db.insert(heartbeatRunEvents).values(events.slice(start, start + 100));
@@ -67,7 +86,7 @@ export async function longChatFixture(request: APIRequestContext, suffix = "", o
   } catch {
     throw new Error("Seed failed; check PAPERCLIP_CHAT_PERF_DATABASE_URL");
   } finally {
-    await closeRegisteredClients(target.href).catch(() => {
+    await sql.end().catch(() => {
       throw new Error("Close failed; check PAPERCLIP_CHAT_PERF_DATABASE_URL");
     });
   }

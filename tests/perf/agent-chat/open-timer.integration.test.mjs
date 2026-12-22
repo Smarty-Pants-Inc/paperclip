@@ -3,20 +3,16 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { host, listen, startPostgres, temporaryFolder } from "./test-support.mjs";
 
-const dbRequire = createRequire(new URL("../../../packages/db/package.json", import.meta.url));
-const { default: EmbeddedPostgres } = dbRequire("embedded-postgres");
-const postgres = dbRequire("postgres");
 const { WebSocketServer } = createRequire(new URL("../../../server/package.json", import.meta.url))("ws");
 const cli = fileURLToPath(new URL("./open-timer.mjs", import.meta.url));
-const host = "127.0.0.1";
 const fixture = { company: { id: randomUUID() }, issue: { id: randomUUID() }, agent: { id: randomUUID() } };
 const live = `/api/companies/${fixture.company.id}/events/ws`;
 const plan = `/api/issues/${fixture.issue.id}/documents/plan`;
@@ -68,12 +64,6 @@ if (mode === 'blocked') field.onbeforeinput = e => e.preventDefault();
 wrapper.append(field); document.body.append(wrapper);
 `;
 
-async function listen(server) {
-  server.listen(0, host);
-  await once(server, "listening");
-  return server.address().port;
-}
-
 // Check the captured streams without including the offending text in a failing assertion.
 function checkRejection(code, stdout, stderr, name, value, marker) {
   assert.ok(code > 0);
@@ -98,8 +88,40 @@ for (const [name, scheme] of [["DATABASE_URL", "postgres"], ["ORIGIN", "http"]])
   }
 }
 
+test("open timer refuses a database URL whose query names another database", () => {
+  const marker = `made-up-${randomUUID()}`, value = `postgres://${host}/test?database=${marker}`;
+  const env = { PAPERCLIP_OPEN_TIMER_ORIGIN: `http://${host}`, PAPERCLIP_OPEN_TIMER_DATABASE_URL: value };
+  const { status, stdout, stderr } = spawnSync(process.execPath, [cli], { env, encoding: "utf8" });
+  checkRejection(status, stdout, stderr, "DATABASE_URL", value, marker);
+});
+
+// The tests' own process must be as quiet as the timer. Run their support module in a child and read all it prints.
+function runSupport(body, env) {
+  const source = `const { startPostgres, temporaryFolder } = await import(${JSON.stringify(new URL("./test-support.mjs", import.meta.url).href)});\n${body}`;
+  const { status, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "-e", source], { env: { ...process.env, ...env }, encoding: "utf8" });
+  return { status, output: stdout + stderr };
+}
+
+test("the tests' own temporary folder failure names TMPDIR, not its path", () => {
+  const marker = `made-up-${randomUUID()}`;
+  const { status, output } = runSupport('temporaryFolder("chat-open-test-");', { TMPDIR: `/${marker}` });
+  assert.ok(status > 0);
+  assert.deepEqual({ namesSetting: output.includes("TMPDIR"), printsPath: output.includes(marker) }, { namesSetting: true, printsPath: false });
+});
+
+test("the tests' own database client prints no notice", () => {
+  const marker = `made-up-${randomUUID()}`, dir = temporaryFolder("chat-open-test-");
+  try {
+    const { status, output } = runSupport(`const db = await startPostgres(process.env.DIR);
+      await db.connect("postgres").unsafe("do $$ begin raise warning '" + process.env.MARKER + "'; end $$");
+      await db.stop(); console.log("stopped");`, { DIR: dir, MARKER: marker });
+    assert.equal(status, 0);
+    assert.deepEqual({ stopped: output.includes("stopped"), printsNotice: output.includes(marker) }, { stopped: true, printsNotice: false });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("open timer CLI", async t => {
-  const dir = mkdtempSync(join(tmpdir(), "chat-open-test-"));
+  const dir = temporaryFolder("chat-open-test-");
   const cleanup = [];
   t.after(async () => {
     for (const close of cleanup.reverse()) await close();
@@ -112,27 +134,20 @@ test("open timer CLI", async t => {
   }
   writeFileSync(join(dir, "fixture.json"), JSON.stringify(fixture));
   writeFileSync(join(dir, "empty.jar"), "");
-  const reservation = createServer();
-  const port = await listen(reservation);
-  await new Promise(resolve => reservation.close(resolve));
-  const password = randomUUID();
-  const db = new EmbeddedPostgres({ databaseDir: join(dir, "pg"), port, user: "timer", password,
-    postgresFlags: ["-h", host, "-k", dir], initdbFlags: ["--locale=C", "--encoding=UTF8"], onLog() {} });
-  await db.initialise();
-  await db.start();
-  const url = `postgres://timer:${password}@${host}:${port}/postgres`;
-  const sql = postgres(url, { max: 1 });
-  cleanup.push(async () => { await sql.end(); await db.stop(); });
+  const db = await startPostgres(dir), { password } = db;
+  const url = db.url("postgres"), sql = db.connect("postgres");
+  cleanup.push(db.stop);
   await sql`create table issue_comments (id serial primary key, company_id uuid, issue_id uuid,
     author_agent_id uuid, author_type text, body text, created_at timestamptz, updated_at timestamptz)`;
 
-  let cases, mode;
+  let cases, mode, onPrime;
   const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     if (req.url === "/chat") {
       const [{ id }] = await sql`select id from issue_comments order by id desc limit 1`;
       // Row one primes the profiles. Each subsequent insert is one measured open.
       mode = cases[id - 2] ?? "control";
+      if (id === 1) { onPrime?.(); onPrime = undefined; }
       const build = mode === "stale" ? "base" : basename(realpathSync(link));
       const index = readFileSync(join(dir, build, "index.html"), "utf8");
       res.setHeader("Content-Type", "text/html");
@@ -162,14 +177,14 @@ test("open timer CLI", async t => {
   cleanup.push(() => { for (const ws of sockets.clients) ws.terminate(); sockets.close(); server.close(); });
 
   const base = `base=${join(dir, "base")}`;
-  async function run(modes, variants = base, options = {}) {
+  async function run(modes, variants = base, options = {}, processEnv = {}) {
     await sql`truncate issue_comments restart identity`;
     cases = modes;
     const settings = { ORIGIN: origin, DATABASE_URL: url, CHAT_PATH: "/chat", FIXTURE: join(dir, "fixture.json"),
       COOKIE_JAR: join(dir, "empty.jar"), UI_DIST_LINK: link, VARIANTS: variants, KINDS: "afterbuild",
       ROUNDS: modes.length / variants.split(",").length, CHROME: process.env.PAPERCLIP_OPEN_TIMER_CHROME ?? "google-chrome",
       ...options };
-    const env = { PATH: process.env.PATH, HOME: dir, TMPDIR: dir };
+    const env = { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, ...processEnv };
     for (const [name, value] of Object.entries(settings)) env[`PAPERCLIP_OPEN_TIMER_${name}`] = String(value);
     const proc = spawn(process.execPath, [cli], { env, timeout: 480_000 });
     let stdout = "", stderr = "";
@@ -200,6 +215,32 @@ test("open timer CLI", async t => {
     })) await t.test(name, async () => {
       const { code, stdout, stderr } = await run(["control"], base, { [name]: value });
       checkRejection(code, stdout, stderr, name, value, marker);
+    });
+  });
+
+  await t.test("a temporary folder failure names TMPDIR, not its path", async t => {
+    const marker = `made-up-${randomUUID()}`;
+    await t.test("work folder", async () => {
+      const { code, stdout, stderr } = await run(["control"], base, {}, { TMPDIR: join(dir, marker) });
+      assert.ok(code > 0);
+      const output = stdout + stderr;
+      assert.deepEqual({ namesSetting: output.includes("TMPDIR"), printsPath: output.includes(marker) }, { namesSetting: true, printsPath: false });
+    });
+    await t.test("cold profile", async () => {
+      const cold = randomBytes(4).toString("hex"), temp = join(dir, cold); // Chrome's socket path here must stay under 108 bytes.
+      mkdirSync(temp);
+      // While the first page loads, make the timer's work folder read-only. The next cold profile cannot be created.
+      let work;
+      onPrime = () => {
+        work = join(temp, readdirSync(temp).find(name => name.startsWith("open-timer-")));
+        chmodSync(work, 0o500);
+      };
+      const { code, samples, stdout, stderr } = await run(["control"], base, {}, { TMPDIR: temp });
+      chmodSync(work, 0o700);
+      assert.ok(code > 0);
+      assert.equal(samples.length, 0);
+      const output = stdout + stderr;
+      assert.deepEqual({ namesSetting: output.includes("TMPDIR"), printsPath: output.includes(cold) }, { namesSetting: true, printsPath: false });
     });
   });
 
