@@ -12,7 +12,8 @@ export interface NativeDiagnosticOwner {
 export interface NativeDiagnosticLease {
   retire(): void;
   sandboxDiskFullObserved(): boolean;
-  runnerReplacedObserved(): { exitCode: number | null; signal: string | null } | null;
+  /** Told each time the Runner is replaced while this lease's run owns the session, also in a retained session. */
+  onRunnerReplaced(observe: (exit: RunnerReplacedDiagnostic) => void): void;
 }
 
 export type NativeIdleDiagnosticKind = "transport_close_requested" | "session_diagnostic" | "runner_replaced";
@@ -54,7 +55,7 @@ const warmCloseReasons = new Set([
 ]);
 
 type Sink = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
-type Epoch = { owner: NativeDiagnosticOwner; sink?: Sink; sandboxDiskFull?: boolean; runnerReplaced?: RunnerReplacedDiagnostic };
+type Epoch = { owner: NativeDiagnosticOwner; sink?: Sink; sandboxDiskFull?: boolean; runnerReplaced?: (exit: RunnerReplacedDiagnostic) => void };
 const sessions = new WeakMap<object, NativeSessionDiagnostics>();
 
 export class NativeSessionDiagnostics {
@@ -102,7 +103,7 @@ export class NativeSessionDiagnostics {
     return {
       retire: () => { if (this.active === epoch) this.active = undefined; },
       sandboxDiskFullObserved: () => epoch.sandboxDiskFull === true,
-      runnerReplacedObserved: () => epoch.runnerReplaced ? { ...epoch.runnerReplaced } : null,
+      onRunnerReplaced: observe => { epoch.runnerReplaced = observe; },
     };
   }
 
@@ -177,7 +178,7 @@ export class NativeSessionDiagnostics {
   runnerReplaced(exit: { code: number | null; signal: string | null }): void {
     const exitCode = Number.isSafeInteger(exit.code) ? exit.code : null;
     const signal = typeof exit.signal === "string" && /^SIG[A-Z0-9]{1,16}$/.test(exit.signal) ? exit.signal : null;
-    if (this.active) this.active.runnerReplaced = { exitCode, signal };
+    this.active?.runnerReplaced?.({ exitCode, signal });
     const ended = `${exitCode === null ? "" : ` with code ${exitCode}`}${signal ? ` (signal ${signal})` : ""}`;
     this.report(() => this.reportDiagnostic(this.active?.owner ?? this.lastOwner, "runner_replaced", { exitCode, signal }));
     this.write(`[paperclip-runner] runnerd diagnostic: the runnerd this recovery replaced ended${ended || " with no exit code or signal"}\n`);

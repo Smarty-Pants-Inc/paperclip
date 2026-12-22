@@ -6,7 +6,6 @@ import { NativePullRequestCompletionError, verifyNativePullRequestCompletion } f
 import { nativeEffectiveTerminal } from "./native-accepted-outcome.js";
 import { notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import { currentRunFailureText } from "./native-exact-resume-failure.js";
-import { nativeRunnerLostToolCalls, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
@@ -1054,14 +1053,7 @@ async function materializeDecisionEffect(input: {
           .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
         // Project one diagnostic line, not a stored stderr/stack tail. Reapply
         // redaction because not every writer of run.error is PRP ingestion.
-        // Fork: a runner lost mid-tool-call carries its message in the run's
-        // recorded loss evidence, so the continuation names it even when the
-        // failed turn recorded no error text of its own.
-        const lossRecord = run.resultJson && typeof run.resultJson === "object"
-          ? (run.resultJson as Record<string, unknown>).nativeRunnerLost : undefined;
-        const lossText = lossRecord !== undefined
-          ? nativeRunnerLostTurnMessage(nativeRunnerLostToolCalls(lossRecord)) : null;
-        const reason = currentRunFailureText(run)?.trim() || failure?.message?.trim() || lossText;
+        const reason = currentRunFailureText(run)?.trim() || failure?.message?.trim();
         retrySummary = reason ? Array.from(redactSensitiveText(reason).split(/\r?\n/)[0]!.trim()).slice(0, 1_500).join("")
           || "The failure reason was not recorded." : "The failure reason was not recorded.";
       } else retrySummary = "The failure reason was not recorded.";

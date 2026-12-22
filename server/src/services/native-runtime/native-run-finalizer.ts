@@ -48,7 +48,7 @@ import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CO
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
-import { nativeRunnerLostToolCalls, nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
+import { nativeRunnerLostTurnMessage } from "./native-runner-lost.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -2608,11 +2608,10 @@ export async function finalizeNativeRun(input: {
       const turnExplanation = explainNativeTurnFailure(turnFailure) ?? NATIVE_RUN_FAILED_UNEXPLAINED;
       const sandboxDiskFull = !providerFailure && record(run.resultJson).sandboxDiskFull !== undefined
         ? { errorCode: turnExplanation.errorCode, error: NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } : null;
-      // Ours: the Runner was lost in the middle of a tool call and the restored turn failed with no provider cause.
-      // The message names the lost Runner, its tool call and the one-batch advice; the ordinary code still continues.
+      // Ours: the Runner was lost in the middle of the turn, and the restored turn failed with no provider cause. The
+      // message names the loss and the tool call it cut off; the ordinary code still continues the task.
       const runnerLost = !providerFailure && record(run.resultJson).nativeRunnerLost !== undefined
-        ? { errorCode: turnExplanation.errorCode, error: nativeRunnerLostTurnMessage(
-          nativeRunnerLostToolCalls(record(run.resultJson).nativeRunnerLost)) } : null;
+        ? { errorCode: turnExplanation.errorCode, error: nativeRunnerLostTurnMessage(record(run.resultJson).nativeRunnerLost) } : null;
       const explained = projectsFailedStatus
         ? explainFailedRun(sandboxDiskFull ?? runnerLost ?? turnExplanation, { error: nextError, errorCode: nextErrorCode })
         : null;

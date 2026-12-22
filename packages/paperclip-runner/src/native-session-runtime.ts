@@ -377,6 +377,8 @@ export interface ExecuteNativeSessionOptions {
    * interrupted turn, so the continuation delivers them.
    */
   getUnreadSteeredMessages?: () => Promise<Array<{ id: string; text: string }>>;
+  /** Fork: one sentence on how the interrupted turn was lost, read when a restart continuation starts. Null adds nothing. */
+  describeTurnLoss?: () => string | null;
   /** Durable launch intent, after cleanup admission and before provider calls. */
   onSessionAdmission?: () => Promise<void>;
   input: NativeExecutionInput;
@@ -3311,11 +3313,12 @@ export async function executeNativeSession(
       return snapshot;
     };
     const recoveredSnapshot = await session.snapshot();
-    const restartContinuation = (steeredMessages: Array<{ id: string; text: string }>, attachmentPrompt?: string) => ({
+    const restartContinuation = (steeredMessages: Array<{ id: string; text: string }>, attachmentPrompt?: string, turnLoss?: string | null) => ({
       message: { role: "user" as const, text: JSON.stringify({
         schema: "paperclip.native-continuation.v1",
         events: [
           "This is a resumed session. The process running the previous turn was lost, for example in a Paperclip restart. Paperclip restored this same conversation and workspace; that loss interrupted the previous turn.",
+          ...(turnLoss ? [turnLoss] : []),
           "Continue the current user request from the recorded progress and preserved workspace.",
           ...(steeredMessages.length > 0 ? [
             "During the interrupted turn the user sent the messages in steeredMessages. The interruption happened before you read them. Handle each one in this turn, oldest first, together with the current request.",
@@ -3385,7 +3388,7 @@ export async function executeNativeSession(
         // The fenced checkpoint proves this controller still owns the run
         // right before the submit; input preparation above may have taken a while.
         await checkpoint(signal);
-        const started = await session.startTurn(restartContinuation(steeredMessages, attachmentPrompt));
+        const started = await session.startTurn(restartContinuation(steeredMessages, attachmentPrompt, options.describeTurnLoss?.()));
         restartContinuationTurnId = started.turnId;
         if (started.borrowedDispositionMarker === true) borrowedContinuationTurnId = started.turnId;
         await checkpoint(signal);

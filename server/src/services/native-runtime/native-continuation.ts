@@ -82,7 +82,7 @@ export function buildNativeContinuationPrompt(input: {
       !(externalChat && wake.reason === "External chat message received")) ||
     wake.recovery || continuation?.interruptedRunId ||
     (wake.externalChatExecutionBound && !externalChat) || wake.externalChatQuestionResponse ||
-    wake.taskWatchdog || wake.livenessContinuation || wake.nativeStatusRetry || wake.activeTreeHold ||
+    wake.taskWatchdog || wake.livenessContinuation || wake.activeTreeHold ||
     wake.skillTest || wake.executionStage || wake.agentMessage ||
     wake.documentReviewContext || wake.annotationDeltas.length > 0
   ) return null;
@@ -99,6 +99,7 @@ export function buildNativeContinuationPrompt(input: {
   const connectionNotices = asString(parseObject(rawWake.connectionInstructions).text, "").trim();
   const held = rawWake.tasksHeldByOtherRuns;
   const events = {
+    ...(wake.runnerLost ? { previousTurnFailed: wake.runnerLost } : {}),
     ...(connectionNotices ? { connectionNotices } : {}),
     // The live task list replaces the previous one. A missing read is not evidence that all holds ended.
     ...(typeof held === "string" ? { tasksHeldByOtherRuns: { state: "active", advisory: held } }
