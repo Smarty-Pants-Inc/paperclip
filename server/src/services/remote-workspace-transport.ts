@@ -348,7 +348,7 @@ const treeFingerprint=async(root,ms)=>{const crypto=require('node:crypto'),hash=
     if(Date.now()>until)return false;if(!rel&&name==='.paperclip-runtime')continue;const r=rel?rel+'/'+name:name,abs=path.join(root,r);
     const s=await fs.lstat(abs,{bigint:true});entries++;for(const t of [s.mtimeNs,s.ctimeNs])if(t>newest)newest=t;
     hash.update([r,s.mode,s.size,s.mtimeNs,s.ctimeNs,s.dev,s.ino,s.nlink,s.isSymbolicLink()?await fs.readlink(abs):''].join('\0')+'\n');
-    if(r.endsWith('/logs/refs/stash'))hash.update('stash log saved\n');
+    if(s.isFile()&&/(?:^|\/)\.git\/(?:.+\/)?logs\/refs\/stash$/.test(r))hash.update('stash log saved\n');
     if((name==='.git'||r.split('/').includes('.git'))&&!await gitCovered(dir,name,s,abs))return false;
     if(s.isDirectory()&&!await walk(r))return false;}return true;};
   if(!await walk(''))return null;const mark=path.join(await ensureCaptureCacheDir(root),'clock');await fs.writeFile(mark,'');

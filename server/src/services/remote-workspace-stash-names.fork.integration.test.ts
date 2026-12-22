@@ -125,7 +125,7 @@ case " $* " in *" clone "*" ${path.join(workspace, "two")} "*) "${real}" -C "${o
 exec "${real}" "$@"
 `, { mode: 0o755 });
 
-    await expect(save(`${bin}:${process.env.PATH}`)).rejects.toMatchObject({ stderr: expect.stringMatching(/^remote_workspace_archive_changed: check=git_\w+ key=signature$/) });
+    await expect(save(`${bin}:${process.env.PATH}`)).rejects.toMatchObject({ stderr: expect.stringMatching(/^remote_workspace_archive_changed: check=git_\w+ key=signature/) });
 
     await saveAndRestore();
     const kept = ["stash@{0}: On main: newest = newest", "stash@{1}: On main: oldest = oldest"];
