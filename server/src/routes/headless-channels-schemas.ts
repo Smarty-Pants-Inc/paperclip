@@ -104,6 +104,7 @@ import {
   tryResolveFastBoardReadActor,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
+import { messageCredentialOf } from "../services/message-credential.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
 import {
   createBatchIssuesPlan,
@@ -726,6 +727,7 @@ export function headlessChannelsSchemasRoutes(
             ? b.clientRequestId.trim()
             : null;
       const authorUserId = actor.agentId ? null : (actor.userId ?? "local-board");
+      const senderCredential = targetIssue.conversationAgentId ? messageCredentialOf(req.actor) : null;
       const identifier = targetIssue.identifier ?? targetIssue.id;
 
       // A peer message is run-authored even when sent through the headless API.
@@ -743,6 +745,7 @@ export function headlessChannelsSchemasRoutes(
             targetIssue,
             channelPath,
             authorUserId,
+            senderCredential,
             bodyText,
             mergedKvLabels,
             validatedBlocks,
@@ -848,6 +851,7 @@ export function headlessChannelsSchemasRoutes(
             schemaBlocks: validatedBlocks,
             noSync: Boolean(b.internal),
             clientRequestId,
+            senderCredential,
             createdAt: now,
             updatedAt: now,
           })

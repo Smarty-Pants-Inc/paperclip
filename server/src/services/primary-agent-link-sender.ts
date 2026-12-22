@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, isNull, ne } from "drizzle-orm";
 import {
   agentApiKeys,
   agentWakeupRequests,
@@ -8,6 +8,7 @@ import {
   issues,
   nativeRunResults,
   primaryAgentLinks,
+  runIdentityContexts,
   type Db,
 } from "@paperclipai/db";
 import {
@@ -23,6 +24,7 @@ import {
 import { HttpError } from "../errors.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { canActorReadIssuePrivacy, currentPrimaryAgentLinkSender, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
+import { credentialIsSignedInPerson } from "./message-credential.js";
 import { readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { nativeRunKeyScope } from "./native-runtime/native-skill-test-scope.js";
 import type { PrimaryAgentLinkRow } from "./primary-agent-link-trust.js";
@@ -263,13 +265,17 @@ function personChatRequest(request: WakeReceipt, chatId: string, person: string)
   return commentId;
 }
 
-/** Test 4: the comment is the person's own, written by the person in this chat, by the server's own definition of a direct human message. */
+/**
+ * Test 4: the comment is the person's own, written by the person in this chat, by the server's own definition of a direct
+ * human message, and sent while signed in. An assistant connection, a board key and a support login write as the person
+ * too; only the mark the server saved with the message tells them apart, and a message with no mark is refused.
+ */
 function personWrote(comment: Comment | undefined, chatId: string, companyId: string, person: string) {
   if (!comment) return false;
   const metadata = comment.metadata as Record<string, unknown> | null;
   return comment.companyId === companyId && comment.issueId === chatId && comment.authorUserId === person
     && !comment.authorAgentId && !comment.derivedAuthorAgentId && !comment.createdByRunId
-    && (comment.authorType === "user" || !comment.authorType)
+    && (comment.authorType === "user" || !comment.authorType) && credentialIsSignedInPerson(comment.senderCredential)
     && !(metadata && typeof metadata === "object" && "sourceChannel" in metadata && metadata.sourceChannel);
 }
 
@@ -279,16 +285,18 @@ function personWrote(comment: Comment | undefined, chatId: string, companyId: st
  * 1. The run's task is the person's chat with this agent (`origin_not_person` otherwise).
  * 2. The run has a recorded start (`origin_unproven` otherwise).
  * 3. The initiating request is the chat's delivery of one comment, asked for by the person, for this chat.
- * 4. That comment is the person's own direct message in the chat (3 or 4 failing: `origin_not_person`).
+ * 4. That comment is the person's own direct message in the chat, sent signed in (3 or 4 failing: `origin_not_person`).
  * 5. Every other request joined to the run passes 3 and 4 too, and 6. every comment the run's context names is one
  *    of those (`origin_mixed` otherwise). A steer the person sent into the run counts as theirs.
+ * 7. Everything steered into the live turn is a message that passes 4 too (`origin_mixed` otherwise).
  * A missing row or a form the check does not know refuses (`origin_unproven`). The predicate proves that the person's
  * message started the run; it does not prove that they asked for the particular call.
  */
 export async function primaryAgentLinkActOrigin(tx: Db, input: { context: RunContext; agentId: string; person: string }) {
   const { run, source } = input.context;
-  const notPerson = () => refuse(403, ACT_CODES.originNotPerson, "This run was not started by the person's own message in their chat with you; ask them again there.");
-  const mixed = () => refuse(403, ACT_CODES.originMixed, "This run also holds input the person did not write; ask them again in their chat.");
+  const notPerson = () => refuse(403, ACT_CODES.originNotPerson, "This run was not started by a message the person sent signed in, in their chat with you; ask them again there.");
+  const mixed = () => refuse(403, ACT_CODES.originMixed, "This run also holds input the person did not write signed in; ask them again in their chat.");
+  const steeredByOther = () => refuse(403, ACT_CODES.originMixed, "A message that the person did not send signed in arrived while this turn was running, so this turn can't act on the other server. Finish the turn, and ask the person to write again after it.");
   const unproven = () => refuse(403, ACT_CODES.originUnproven, "This run's start is not recorded; ask the person again in their chat.");
   if (source.companyId !== run.companyId || source.conversationAgentId !== input.agentId || source.conversationUserId !== input.person) throw notPerson();
   if (!run.wakeupRequestId) throw unproven();
@@ -320,6 +328,18 @@ export async function primaryAgentLinkActOrigin(tx: Db, input: { context: RunCon
   for (const id of named) {
     if (typeof id !== "string" || !isUuidLike(id)) throw unproven();
     if (!verified.has(id)) throw mixed();
+  }
+  // A message steered into the live turn is on no request of the run. Its record is the identity the run reserves for it
+  // before it is sent; a card's answer reserves one too, and is not a message. An acknowledged steer has one as well.
+  const steered = await tx.select({ messageId: runIdentityContexts.messageId }).from(runIdentityContexts).where(and(
+    eq(runIdentityContexts.companyId, run.companyId), eq(runIdentityContexts.runId, run.id),
+    eq(runIdentityContexts.cause, "steering"), ne(runIdentityContexts.status, "rejected"),
+  ));
+  const acknowledged = Object.keys((run.resultJson?.queuedSteeringAcknowledgements ?? {}) as Record<string, unknown>);
+  if (acknowledged.some((id) => !steered.some(({ messageId }) => messageId === id))) throw steeredByOther();
+  for (const { messageId } of steered) {
+    const comment = messageId ? await readComment(messageId) : undefined;
+    if (!personWrote(comment, source.id, run.companyId, input.person)) throw steeredByOther();
   }
   return { originCommentId: initialComment };
 }

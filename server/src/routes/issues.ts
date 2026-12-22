@@ -21,6 +21,7 @@ import {
   withoutHandoffTextForSupportSession,
   withoutRecoveryTextForSupportSession,
 } from "../services/cloud-support-session.js";
+import { messageCredentialOf } from "../services/message-credential.js";
 import { interactionsCarryingGoogleWorkspaceAction } from "../services/tool-access/connections/google-content-retention.js";
 import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { isAppQuestionCardKey } from "../services/mcp-elicitation.js";
@@ -20279,6 +20280,7 @@ export function issueRoutes(
           queueId: req.body.queueId,
           revision: req.body.revision,
           body: req.body.body,
+          senderCredential: messageCredentialOf(req.actor),
           now: new Date(),
         }),
       );
@@ -22612,6 +22614,7 @@ export function issueRoutes(
           const resubmittedCommentIds = req.body.resubmittedCommentIds;
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            senderCredential: messageCredentialOf(req.actor),
             ...(resubmittedCommentIds ? { metadata: { version: 1, sections: [], resubmittedCommentIds } } : {}),
             ...(req.body.bodyFormat === "plain" ? { bodyFormat: "plain" as const } : {}),
             ...(chatDeliveryIntent ? { chatDeliveryIntent } : {}),
@@ -24071,6 +24074,7 @@ export function issueRoutes(
         attachment = await svc.createAttachment({
           issueId,
           issueCommentId: parsedMeta.data.issueCommentId ?? null,
+          senderCredential: messageCredentialOf(req.actor),
           issueLevel: parsedMeta.data.issueLevel === true,
           provider: stored.provider,
           objectKey: stored.objectKey,

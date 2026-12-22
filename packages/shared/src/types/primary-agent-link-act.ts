@@ -31,8 +31,8 @@ export type PrimaryAgentLinkActAttempt = (typeof PRIMARY_AGENT_LINK_ACT_ATTEMPTS
  * - `outcome_unknown`: no usable answer reached the sender, or the receiving server stopped while running it. It
  *   may have run; it never runs again. The sender asks the other server what became of it (a status query), and
  *   the agent reads the agent's model to learn where it stands;
- * - `not_executed` (sender only): the other server has no record of it, so it never ran there. A later run the
- *   person's own message started may send it again with the same key.
+ * - `not_executed` (sender only): the other server has no record of it and can no longer accept the attempt, so it
+ *   never ran there. A later run the person's own message started may send it again with the same key.
  */
 export const PRIMARY_AGENT_LINK_ACT_STATES = ["in_progress", "settled", "outcome_unknown", "not_executed"] as const;
 export type PrimaryAgentLinkActState = (typeof PRIMARY_AGENT_LINK_ACT_STATES)[number];

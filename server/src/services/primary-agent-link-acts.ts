@@ -722,6 +722,10 @@ export async function sendPrimaryAgentLinkAct(
   if (!parsed.success) throw refuse(400, ACT_CODES.argumentsInvalid, "An act needs operation, arguments and idempotencyKey only.");
   const input = parsed.data;
   const scope = standardScope(actor);
+  // Whose message started the calling run decides. Its own token proves which run calls; a stored key only names one.
+  if (actor.source !== "agent_jwt") {
+    throw refuse(403, CODES.runNotTaskBound, "An act must come from the run itself: call with the run's own token, not with an API key.");
+  }
   if (!isUuidLike(linkId)) throw refuse(404, "not_found", "Link not found.");
   // Refused before anything is read, written or sent: an operation that is not listed, or arguments that do not fit it.
   if (!isListed(input.operation)) {

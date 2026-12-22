@@ -73,8 +73,9 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
   // before then still leaves them queued. Queue edits keep them.
   let heldByFirstTurn: string[] = [];
   return {
-    async updateCommentBody({ issueId, commentId, body, updatedAt }) {
-      const [existing] = await tx.select({ body: issueComments.body, chatDeliveryIntent: issueComments.chatDeliveryIntent }).from(issueComments).where(and(
+    async updateCommentBody({ issueId, commentId, body, senderCredential, updatedAt }) {
+      const [existing] = await tx.select({ body: issueComments.body, chatDeliveryIntent: issueComments.chatDeliveryIntent,
+        senderCredential: issueComments.senderCredential }).from(issueComments).where(and(
         eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)));
       if (!existing) return false;
       await assertAgentInteraction(tx, { companyId, actorAgentId: actor.actorType === "agent" ? actor.actorId : null,
@@ -98,7 +99,9 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       const textChanged = body !== existing.body;
       const updated = await tx
         .update(issueComments)
-        .set({ body, chatDeliveryIntent, ...(textChanged ? { updatedAt } : {}) })
+        // The mark says who sent the text. Another kind of sign-in changed it, so it no longer does.
+        .set({ body, chatDeliveryIntent, ...(textChanged ? { updatedAt } : {}),
+          ...(textChanged && existing.senderCredential !== (senderCredential ?? null) ? { senderCredential: null } : {}) })
         .where(and(eq(issueComments.id, commentId), eq(issueComments.issueId, issueId), eq(issueComments.companyId, companyId)))
         .returning({ id: issueComments.id })
         .then((rows) => rows[0] ?? null);

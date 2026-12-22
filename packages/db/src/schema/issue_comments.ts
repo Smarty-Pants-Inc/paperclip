@@ -34,6 +34,8 @@ export const issueComments = pgTable(
     derivedCreatedByRunId: uuid("derived_created_by_run_id").references(() => heartbeatRuns.id, { onDelete: "set null" }),
     derivedAuthorSource: text("derived_author_source").$type<IssueCommentDerivedAuthorSource>(),
     clientRequestId: text("client_request_id"),
+    // The kind of sign-in that sent a message in a person's chat; the server sets it (services/message-credential.ts).
+    senderCredential: text("sender_credential"),
     conversationSessionGeneration: integer("conversation_session_generation"),
     origin: text("origin").$type<"comment" | "fast_response">().notNull().default("comment"),
     fastResponseRequestId: uuid("fast_response_request_id"),

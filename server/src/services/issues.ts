@@ -30,6 +30,7 @@ import { assertOnboardingFirstTaskCreationAllowed, assertOnboardingFirstTaskDepe
 import { readPersistedConfirmationDecision } from "./confirmation-decision.js";
 import { resolveConnectionIntentContinuationSource, resolveItemVerdictContinuationWake } from "./chat-interaction-continuation.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
+import { withoutSenderCredential, type MessageCredential } from "./message-credential.js";
 import { commentReadFields, omitAbsentStoppedFinalReceipt } from "./stopped-final-comment-receipt.js";
 import { retryDeadlockVictim, retryTransientLockContention } from "./transient-lock-contention.js";
 import { measureRunTransaction } from "./execution-transaction-timing.js";
@@ -15906,6 +15907,8 @@ export function issueService(db: Db) {
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
+        /** Server-only: the kind of sign-in that sends this chat message (messageCredentialOf). */
+        senderCredential?: MessageCredential | null;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** The headless route owns the locked cursor and request-key check, not run/body deduplication. */
         headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
@@ -16008,7 +16011,7 @@ export function issueService(db: Db) {
           eq(issueComments.authorUserId, actor.userId), eq(issueComments.clientRequestId, options.clientRequestId)));
         if (existing) {
           if (existing.body !== redactedBody) throw conflict("Message request ID was already used for different content");
-          return existing;
+          return withoutSenderCredential(existing);
         }
       }
       if (options?.metadata?.chatMessage && !options.proactiveChatMessage) {
@@ -16315,6 +16318,7 @@ export function issueService(db: Db) {
             noSync: options.headlessPeerComment.noSync,
           } : {}),
           clientRequestId: options?.clientRequestId ?? null,
+          senderCredential: options?.senderCredential ?? null,
           presentation,
           metadata,
           chatDeliveryIntent: options?.chatDeliveryIntent ?? null,
@@ -16737,6 +16741,8 @@ export function issueService(db: Db) {
     createAttachment: async (input: {
       issueId: string;
       issueCommentId?: string | null;
+      /** The kind of sign-in that adds the file (messageCredentialOf). */
+      senderCredential?: MessageCredential | null;
       issueLevel?: boolean;
       provider: string;
       objectKey: string;
@@ -16805,6 +16811,7 @@ export function issueService(db: Db) {
                 authorAgentId: issueComments.authorAgentId,
                 createdByRunId: issueComments.createdByRunId,
                 metadata: issueComments.metadata,
+                senderCredential: issueComments.senderCredential,
               })
               .from(issueComments)
               .where(
@@ -16898,6 +16905,11 @@ export function issueService(db: Db) {
             originatingRunId: registeredRunId,
           })
           .returning();
+        // A file is part of the message: from another kind of sign-in, the mark no longer says who sent all of it.
+        if (parentComment?.senderCredential && parentComment.senderCredential !== input.senderCredential) {
+          await tx.update(issueComments).set({ senderCredential: null }).where(and(
+            eq(issueComments.id, parentComment.id), eq(issueComments.companyId, issue.companyId)));
+        }
         const contentPath = `/api/attachments/${attachment.id}/content`;
         const [artifactWorkProduct] = registeredRunId
           ? await tx

@@ -1,0 +1,1 @@
+ALTER TABLE "issue_comments" ADD COLUMN IF NOT EXISTS "sender_credential" text;

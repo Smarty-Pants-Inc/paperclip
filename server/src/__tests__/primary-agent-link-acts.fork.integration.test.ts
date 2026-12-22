@@ -3,8 +3,8 @@
 // Acts over a link between one person's primary agents on two servers: a primary agent on server A reads and changes
 // the model of the same person's primary agent on server B, and reads that agent's last run. Everything is driven
 // through the servers' own entry points: instance admins sign in to make the links and turn the switches, people sign
-// in to write in their chats and to stop their links, and each primary agent calls its own routes with its own key on
-// a live run. Server B is reached through a pass-through proxy at B's public address, which can drop one answer, so a
+// in to write in their chats and to stop their links, and each primary agent calls its own routes with the token of its
+// live run. Server B is reached through a pass-through proxy at B's public address, which can drop one answer, so a
 // lost answer happens on the real HTTP path. What each server stored is read back from its own routes and database.
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from "node:crypto";
 import { once } from "node:events";
@@ -13,14 +13,15 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, agents, approvals, authUsers,
   companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issueComments, issues, primaryAgentLinkActs,
-  primaryAgentLinks, userCompanyPreferences, type Db,
+  primaryAgentLinks, runIdentityContexts, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createApp } from "../app.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
@@ -34,6 +35,7 @@ const M3 = "gpt-5.4-mini";
 const env = {
   PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK: "true",
   PAPERCLIP_SECRETS_MASTER_KEY: randomBytes(32).toString("hex"),
+  PAPERCLIP_AGENT_JWT_SECRET: randomBytes(32).toString("hex"),
 } as const;
 
 type TestServer = {
@@ -245,6 +247,12 @@ const support = await getEmbeddedPostgresTestSupport();
     }
     return id;
   }
+  /** The run's own token, as the server gives it to the adapter when the run starts. */
+  async function runToken(s: TestServer, companyId: string, agentId: string, runId: string, responsibleUserId: string) {
+    const [row] = await s.db.select({ adapterType: agents.adapterType }).from(agents).where(eq(agents.id, agentId));
+    return createLocalAgentJwt(agentId, companyId, row!.adapterType, runId, responsibleUserId)!;
+  }
+  /** A stored key of the agent's, which names a run only in a header. */
   async function agentKey(s: TestServer, companyId: string, agentId: string, responsibleUserId: string) {
     const token = `agent-${randomUUID()}`;
     await s.db.insert(agentApiKeys).values({ companyId, agentId, name: "Run key", responsibleUserId,
@@ -292,7 +300,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await s.db.update(agentWakeupRequests).set({ status: "claimed", runId, claimedAt: new Date() }).where(eq(agentWakeupRequests.id, input.receiptId));
     }
     await s.db.update(issues).set({ status: "in_progress", executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, input.issueId));
-    const token = await agentKey(s, input.companyId, input.agentId, input.keyUserId);
+    const token = await runToken(s, input.companyId, input.agentId, runId, input.keyUserId);
     return { runId, issueId: input.issueId, headers: { authorization: `Bearer ${token}`, "x-paperclip-run-id": runId } };
   }
 
@@ -310,20 +318,26 @@ const support = await getEmbeddedPostgresTestSupport();
     return row!.id;
   }
 
+  /** A message sent through the server's comment route with the given sign-in. */
+  async function writeAs(s: TestServer, headers: Record<string, string>, issueId: string) {
+    const sent = await request(s.origin).post(`/api/issues/${issueId}/comments`).set(headers)
+      .send({ body: "Please check the other company's agent.", clientRequestId: randomUUID() });
+    expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+    return sent.body.id as string;
+  }
+
   /**
    * The person writes in their own chat with their primary agent through the server's comment route; the run the
-   * message starts is then the one that acts.
+   * message starts is then the one that acts. `write` sends the message as the person in another way.
    */
-  async function personMessageRun(s: TestServer, companyId: string, agentId: string, userId: string): Promise<Run & { commentId: string }> {
+  async function personMessageRun(s: TestServer, companyId: string, agentId: string, userId: string,
+    write?: (issueId: string) => Promise<string>): Promise<Run & { commentId: string }> {
     const issueId = await chatOf(s, companyId, agentId, userId);
     // The chat's earlier turn has ended, as it has before a person writes again.
     await s.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
       .where(and(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "running")));
     await s.db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
-    const sent = await request(s.origin).post(`/api/issues/${issueId}/comments`).set(asPerson(userId))
-      .send({ body: "Please check the other company's agent.", clientRequestId: randomUUID() });
-    expect(sent.status, JSON.stringify(sent.body)).toBe(201);
-    const commentId = sent.body.id as string;
+    const commentId = await (write ?? ((chat) => writeAs(s, asPerson(userId), chat)))(issueId);
     // The chat's delivery asked the heartbeat for a wake; the heartbeat admitted it and queued its run.
     const [receipt] = await s.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${commentId}`)));
@@ -334,7 +348,7 @@ const support = await getEmbeddedPostgresTestSupport();
     // It starts now, as the heartbeat starts a queued run when a slot frees.
     await s.db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, queued!.id));
     await s.db.update(issues).set({ status: "in_progress", executionRunId: queued!.id, checkoutRunId: queued!.id }).where(eq(issues.id, issueId));
-    const token = await agentKey(s, companyId, agentId, userId);
+    const token = await runToken(s, companyId, agentId, queued!.id, userId);
     return { runId: queued!.id, issueId, commentId, headers: { authorization: `Bearer ${token}`, "x-paperclip-run-id": queued!.id } };
   }
 
@@ -1574,7 +1588,8 @@ const support = await getEmbeddedPostgresTestSupport();
         arguments: { model, expectedConfigurationRevision: configurationRevision } }) };
     };
     return {
-      linkB, change, message: () => personMessageRun(a, w.oa, agentA, userA),
+      userA, agentA, linkB, change,
+      message: (write?: (issueId: string) => Promise<string>) => personMessageRun(a, w.oa, agentA, userA, write),
       saved: async () => (await configuration(b, w.adminB, target)).adapterConfig.model,
       onB: async (verb: "admin-stop" | "admin-restart") => {
         const res = await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${linkB}/${verb}`).set(asPerson(w.adminB)).send({});
@@ -1841,5 +1856,189 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally {
       await peer.close();
     }
+  }, 120_000);
+
+  /** An act of the person's that never reached B, so that a later run may send it again. */
+  async function lostAct(who: Awaited<ReturnType<typeof linkedPerson>>, key: string) {
+    const change = await who.change(key);
+    const run = await who.message();
+    proxy.holdNextAct();
+    const unsent = await change.send(run);
+    await age(unsent.body.actId);
+    expect(shapeOf(await change.send(run))).toEqual(["not_executed", null, null]);
+    return { ...change, actId: unsent.body.actId as string };
+  }
+  /** A board key the person makes for themself on the server's own route. */
+  async function boardKeyOf(userId: string) {
+    const made = await request(a.origin).post("/api/board-api-keys").set(asPerson(userId)).send({ name: "Script", requestedCompanyId: w.oa });
+    expect(made.status, JSON.stringify(made.body)).toBe(201);
+    return { authorization: `Bearer ${made.body.token ?? made.body.key}` };
+  }
+  /** An outside assistant the person connects: registered, consented to by them, and calling the public tool endpoint with its own token. */
+  async function assistantOf(userId: string) {
+    const redirect = "http://127.0.0.1:9/callback";
+    const verifier = randomBytes(32).toString("base64url");
+    const resource = `${a.origin}/mcp/paperclip`;
+    const client = await request(a.origin).post("/mcp/oauth/register").send({ client_name: "Outside assistant", redirect_uris: [redirect] });
+    const asked = await request(a.origin).get("/mcp/oauth/authorize").redirects(0).query({ client_id: client.body.client_id, redirect_uri: redirect,
+      response_type: "code", resource, scope: "paperclip:read paperclip:write", code_challenge_method: "S256",
+      code_challenge: createHash("sha256").update(verifier).digest("base64url") });
+    const consent = await request(a.origin).post(`/api/mcp/requests/${asked.headers.location!.split("?")[0]!.split("/").at(-1)}/consent`)
+      .set({ ...asPerson(userId), origin: a.origin }).send({ decision: "approve", companyId: w.oa, allowWrites: true });
+    expect(consent.status, JSON.stringify(consent.body)).toBe(200);
+    const token = await request(a.origin).post("/mcp/oauth/token").type("form").send({ grant_type: "authorization_code", client_id: client.body.client_id,
+      redirect_uri: redirect, resource, code: new URL(consent.body.redirectUrl).searchParams.get("code"), code_verifier: verifier });
+    return async (issueId: string) => {
+      const said = await request(a.origin).post("/mcp/paperclip")
+        .set({ authorization: `Bearer ${token.body.access_token}`, accept: "application/json, text/event-stream" })
+        .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "paperclip_add_comment",
+          arguments: { companyId: w.oa, taskId: issueId, requestId: randomUUID(), body: "Please check the other company's agent." } } });
+      const id = said.body.result?.structuredContent?.comment?.id;
+      expect(id, JSON.stringify(said.body)).toBeDefined();
+      return id as string;
+    };
+  }
+  /** Joins a message to the run as one more request of the run's: bound to it, and named in its context. */
+  async function joins(run: Run & { commentId: string }, messageId: string) {
+    const bound = await a.db.update(agentWakeupRequests).set({ status: "claimed", reason: "issue_commented", runId: run.runId })
+      .where(eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${messageId}`)).returning();
+    expect(bound.length, "the message's own request").toBe(1);
+    await a.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: run.issueId, wakeCommentIds: [run.commentId, messageId] } })
+      .where(eq(heartbeatRuns.id, run.runId));
+    return run;
+  }
+  /** The records that a message steered into the live turn leaves: the identity the run reserves for it before it is sent, and what the provider acknowledged. */
+  async function steers(run: Run, messageId: string | null, status = "accepted", acknowledged?: string) {
+    await a.db.delete(runIdentityContexts).where(and(eq(runIdentityContexts.runId, run.runId), eq(runIdentityContexts.cause, "steering")));
+    await a.db.insert(runIdentityContexts).values({ companyId: w.oa, runId: run.runId, revision: 90, messageId, cause: "steering",
+      correlationId: `message:${messageId}`, status });
+    await a.db.update(heartbeatRuns).set({ resultJson: acknowledged ? { queuedSteeringAcknowledgements: { [acknowledged]: {} } } : null })
+      .where(eq(heartbeatRuns.id, run.runId));
+  }
+
+  it("takes an act only from the run's own token, and not from a stored key that names the run", async () => {
+    const kit = await linkedPerson("Kit");
+    const lost = await lostAct(kit, "kit-lost");
+    const next = await kit.change("kit-new");
+    const before = await kit.saved();
+    const run = await kit.message();
+    const named = { ...run, headers: { ...run.headers, authorization: `Bearer ${await agentKey(a, w.oa, kit.agentA, kit.userA)}` } };
+    const answers = [await next.send(named), await lost.send(named)];
+    expect(answers.map((res) => [res.status, res.body.code])).toEqual([[403, "run_not_task_bound"], [403, "run_not_task_bound"]]);
+    expect(answers[0]!.body.error).toContain("must come from the run itself");
+    expect([await kit.saved(), await inboundActs(kit.linkB)]).toEqual([before, []]);
+    // Reading the links stays open to the key, and the run's own token acts.
+    expect((await list(a, named)).status).toBe(200);
+    expect(shapeOf(await lost.send(run))).toEqual(["settled", 200, null]);
+    expect(await kit.saved()).toBe(lost.model);
+  }, 120_000);
+
+  it("counts only a message the person sent signed in, whether it starts the run or joins it, for a new act and for one sent again", async () => {
+    const lee = await linkedPerson("Lee");
+    const lost = await lostAct(lee, "lee-lost");
+    const next = await lee.change("lee-new");
+    const before = await lee.saved();
+    const key = await boardKeyOf(lee.userA);
+    const own = (issueId: string) => writeAs(a, asPerson(lee.userA), issueId);
+    const codes = async (run: Run) => [(await next.send(run)).body.code, (await lost.send(run)).body.code];
+    /** A turn that the other message starts, then one that the person's message starts and the other joins. */
+    const turns = async (other: typeof own) => {
+      const starts = await codes(await lee.message(other));
+      const run = await lee.message();
+      return { starts, joins: await codes(await joins(run, await other(run.issueId))) };
+    };
+    const refused = { starts: ["origin_not_person", "origin_not_person"], joins: ["origin_mixed", "origin_mixed"] };
+    expect({ assistant: await turns(await assistantOf(lee.userA)), boardKey: await turns((issueId) => writeAs(a, key, issueId)) })
+      .toEqual({ assistant: refused, boardKey: refused });
+    // A message from before the mark existed has none.
+    expect(await turns(async (issueId) => {
+      const id = await own(issueId);
+      await a.db.update(issueComments).set({ senderCredential: null }).where(eq(issueComments.id, id));
+      return id;
+    })).toEqual(refused);
+    expect([await lee.saved(), await inboundActs(lee.linkB)]).toEqual([before, []]);
+    // Two messages of the person's own, both sent signed in, act.
+    const both = await lee.message();
+    expect(shapeOf(await lost.send(await joins(both, await own(both.issueId))))).toEqual(["settled", 200, null]);
+  }, 240_000);
+
+  it("refuses an act in a turn into which anything but the person's own signed-in message was steered", async () => {
+    const max = await linkedPerson("Max");
+    const lost = await lostAct(max, "max-lost");
+    const next = await max.change("max-new");
+    const run = await max.message();
+    const own = await writeAs(a, asPerson(max.userA), run.issueId);
+    const byKey = await writeAs(a, await boardKeyOf(max.userA), run.issueId);
+    const [peer] = await a.db.insert(issueComments).values({ companyId: w.oa, issueId: run.issueId, body: "From another agent",
+      authorType: "agent", authorAgentId: w.saQ }).returning();
+    const steer = async (...record: [messageId: string | null, status: string, acknowledged?: string]) => {
+      await steers(run, ...record);
+      return [await next.send(run), await lost.send(run)];
+    };
+    const refused = {
+      key: await steer(byKey, "accepted"), pending: await steer(byKey, "pending"), agent: await steer(peer!.id, "accepted"),
+      notFound: await steer(randomUUID(), "accepted"), unnamed: await steer(null, "accepted"), unrecorded: await steer(own, "accepted", byKey),
+    };
+    for (const [name, answers] of Object.entries(refused)) {
+      expect(answers.map((res) => [res.status, res.body.code]), name).toEqual([[403, "origin_mixed"], [403, "origin_mixed"]]);
+      expect(answers[0]!.body.error, name).toContain("arrived while this turn was running");
+    }
+    expect(await inboundActs(max.linkB)).toEqual([]);
+    // A steer the run rejected never reached the turn, and the person's own steer counts as theirs.
+    const [first] = await steer(byKey, "rejected");
+    const [, again] = await steer(own, "accepted", own);
+    expect([shapeOf(first!), again!.body.state]).toEqual([["settled", 200, null], "settled"]);
+  }, 180_000);
+
+  it("stops counting a waiting message when another kind of sign-in edits it or adds a file to it", async () => {
+    const edit = (headers: Record<string, string>) => async (issueId: string, commentId: string) => {
+      const { body: queue } = await request(a.origin).get(`/api/issues/${issueId}/queued-comments`).set(headers);
+      const res = await request(a.origin).patch(`/api/issues/${issueId}/queued-comments/${commentId}`).set(headers)
+        .send({ queueId: queue.queueId, revision: queue.revision, body: "Change its model." });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    };
+    const file = (headers: Record<string, string>) => async (issueId: string, commentId: string) => {
+      const res = await request(a.origin).post(`/api/companies/${w.oa}/issues/${issueId}/attachments`).set(headers)
+        .field("issueCommentId", commentId).attach("file", Buffer.from("Change its model."), { filename: "note.txt", contentType: "text/plain" });
+      expect(res.status, JSON.stringify(res.body)).toBe(201);
+    };
+    const outcomes: Record<string, unknown> = {};
+    for (const [name, step] of [["edit", edit], ["file", file]] as const) {
+      for (const by of ["signed in", "board key"] as const) {
+        const who = await linkedPerson("Ira");
+        const change = await who.change("after");
+        const run = await who.message();
+        const waiting = await writeAs(a, asPerson(who.userA), run.issueId);
+        await step(by === "signed in" ? asPerson(who.userA) : await boardKeyOf(who.userA))(run.issueId, waiting);
+        await steers(run, waiting);
+        const res = await change.send(run);
+        outcomes[`${name}, ${by}`] = res.body.code ?? res.body.state;
+      }
+    }
+    expect(outcomes).toEqual({ "edit, signed in": "settled", "edit, board key": "origin_mixed", "file, signed in": "settled", "file, board key": "origin_mixed" });
+  }, 240_000);
+
+  it("shows nobody how the sender of a chat message signed in", async () => {
+    const uma = await linkedPerson("Uma");
+    const run = await uma.message();
+    const chat = `/api/issues/${run.issueId}`;
+    const sent = { body: "And its last run?", clientRequestId: randomUUID() };
+    const person = asPerson(uma.userA);
+    const answers = {
+      send: await request(a.origin).post(`${chat}/comments`).set(person).send(sent),
+      sendAgain: await request(a.origin).post(`${chat}/comments`).set(person).send(sent),
+      list: await request(a.origin).get(`${chat}/comments`).set(person), recent: await request(a.origin).get(`${chat}/recent-comments`).set(person),
+      one: await request(a.origin).get(`${chat}/comments/${run.commentId}`).set(person),
+      firstLoad: await request(a.origin).get(`${chat}/chat-bootstrap`).set(person), waiting: await request(a.origin).get(`${chat}/queued-comments`).set(person),
+      agentList: await request(a.origin).get(`${chat}/comments`).set(run.headers), agentOne: await request(a.origin).get(`${chat}/comments/${run.commentId}`).set(run.headers),
+      agentWake: await request(a.origin).get(`${chat}/heartbeat-context`).query({ wakeCommentId: run.commentId }).set(run.headers),
+    };
+    for (const [name, res] of Object.entries(answers)) {
+      expect(res.status, name).toBeLessThan(300);
+      expect(JSON.stringify(res.body), name).toMatch(/other company's agent|its last run/);
+      expect(JSON.stringify(res.body), name).not.toMatch(/sender_?credential/i);
+    }
+    const [saved] = await a.db.select().from(issueComments).where(eq(issueComments.id, answers.send.body.id));
+    expect(saved!.senderCredential).toBe("session");
   }, 120_000);
 });

@@ -94,6 +94,7 @@ export interface QueuedCommentQueueTransaction {
     issueId: string;
     commentId: string;
     body: string;
+    senderCredential?: string | null;
     updatedAt: Date;
   }): Promise<boolean>;
   touchIssueUpdatedAt(input: { issueId: string; updatedAt: Date }): Promise<void>;

@@ -4138,6 +4138,13 @@
       "when": 1797825093682,
       "tag": "0599_primary_agent_link_acts",
       "breakpoints": true
+    },
+    {
+      "idx": 600,
+      "version": "7",
+      "when": 1797910580461,
+      "tag": "0600_issue_comment_sender_credential",
+      "breakpoints": true
     }
   ]
 }

@@ -338,18 +338,32 @@ still being set up takes no act (`409 receiver_agent_unavailable`).
 
 ### Where an act may start
 
+Only from the run itself: the call carries the run's own token
+(`PAPERCLIP_API_KEY` in the run). A stored API key that names a live run is
+refused `403 run_not_task_bound`; it can still list the links and read a
+receipt.
+
 Only from a run whose server-recorded initiating delivery is a message the
-person wrote in their own chat with this primary agent, in this company. Every
-other input delivered into that run must be the person's own message in the
-same chat, and a direct message by the server's own definition (no agent
-author, no run author, no outside chat channel). Refused `403 origin_not_person`
-for a task that is not that chat, or a run that a routine, a monitor, a
-continuation, an assignment, a retry or another agent's comment started;
-`403 origin_mixed` when the person's message was joined by input they did not
-write; `403 origin_unproven` when the start is not recorded or a record is
-missing. A steer the person sent into a run their message started counts as
-theirs; it never makes eligible a run something else started. A later wake the person did not start cannot
-act: the primary agent asks the person again.
+person wrote in their own chat with this primary agent, in this company,
+while signed in. The server saves with each chat message which kind of
+sign-in sent it. A message sent with a board key, by an assistant the person
+connected or by a support login does not count, and neither does a message
+from before that record existed. If another kind of sign-in edits a waiting
+message or adds a file to it, it stops counting. Every other input delivered
+into that run must be the person's own message in the same chat, and a
+direct message by the server's own definition (no agent author, no run
+author, no outside chat channel), sent signed in. Refused
+`403 origin_not_person` for a task that is not that chat, or a run that a
+message sent another way, a routine, a monitor, a continuation, an
+assignment, a retry or another agent's comment started; `403 origin_mixed`
+when the person's message was joined by input they did not write;
+`403 origin_unproven` when the start is not recorded or a record is missing.
+A steer the person sent into a run their message started counts as theirs;
+it never makes eligible a run something else started. Anything else steered
+into the turn refuses its acts from then on (`403 origin_mixed`): the
+primary agent finishes the turn and asks the person to write again. A later
+wake the person did not start cannot act: the primary agent asks the person
+again.
 
 ### One act, one outcome
 
