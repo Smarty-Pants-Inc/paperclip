@@ -2367,6 +2367,8 @@ export function renderPaperclipWakePrompt(
 ): string {
   const instructions = asString(parseObject(value).connectorSkillInstructions, "").trim();
   return joinPromptSections([
+    // Fork: server-rendered once, when a kept conversation's settings changed.
+    asString(parseObject(value).settingsChangeNotice, "").trim(),
     // Server-rendered once, when a kept conversation's agent instructions changed.
     asString(parseObject(value).agentInstructionsUpdate, "").trim(),
     // Server-rendered once, on the turn after this agent's own change to its agent files was refused and put back.
@@ -2827,6 +2829,12 @@ function renderPaperclipWakePromptBody(
       ? normalized.comments.filter((comment) => comment.id && comment.body.trim() && continuation.messages.some((message) =>
         message.id === comment.id && !message.deleted && message.body.trim() === comment.body.trim()))
       : [];
+    // Fork: recovery can append the interrupted request after the new one.
+    // Label them in the task's history order, not the wake's delivery order.
+    if (wakeCommentsInHistory.length > 1) {
+      const order = new Map(continuation.messages.map((message, index) => [message.id, index]));
+      wakeCommentsInHistory.sort((a, b) => order.get(a.id!)! - order.get(b.id!)!);
+    }
     const shownAbove = new Set<string>();
     for (const [index, comment] of wakeCommentsInHistory.entries()) {
       if (!comment.id) continue;
