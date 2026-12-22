@@ -32,7 +32,7 @@ const realPiHarnessAvailable = process.platform === "linux"
   && existsSync(piResourcesDirectory)
   && existsSync(join(providerPackRoot, "node_modules/node/bin/node"))
   && existsSync(join(providerPackRoot, "pi-runtime/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"));
-const realPiIt: typeof it = realPiHarnessAvailable ? it : it.skip;
+const realPiIt = realPiHarnessAvailable ? it : it.skip;
 
 // A fresh local Pi session whose provider refuses the selected model at
 // thread/start: the runnerd command result carries the typed startup refusal
