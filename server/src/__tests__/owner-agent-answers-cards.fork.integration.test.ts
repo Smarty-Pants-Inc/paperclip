@@ -41,6 +41,8 @@ import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
@@ -177,7 +179,8 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       sourceRunId: w.xRun, requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only",
       resolverPolicyProvenance: "explicit", effectiveResolverPolicySource: "requested", addresseeUserId: w.P,
       title: "Ship the draft?", payload: CONFIRMATION, ...values, issueId } as never).returning();
-    return row!;
+    // The record of whose card it is, as the interaction route writes it in the same step.
+    return recordCardOwner(ctx.db, row!);
   }
 
   const accept = (http: ReturnType<typeof app>, issueId: string, cardId: string) =>
@@ -226,6 +229,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
       sourceRunId: w.xRun, requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only",
       resolverPolicyProvenance: "explicit", effectiveResolverPolicySource: "requested",
       idempotencyKey: `native-question:${w.xRun}:request-1`, title: "Pick a color", payload: QUESTION } as never).returning();
+    await recordCardOwner(ctx.db, question!);
     const sp = await runFrom(w, w.SP, w.P, w.pChat);
     const res = await request(sp.http).post(`/api/issues/${pTask}/interactions/${question!.id}/respond`)
       .send({ answers: [{ questionId: "color", optionIds: ["green"] }] });
@@ -557,6 +561,7 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
         requestedByAgentId: closed, payload: { title: "Approve the closed plan" } }).returning();
       const closedTask = await task(w, { assigneeAgentId: closed, createdByAgentId: closed });
       await ctx.db.execute(sql`insert into issue_approvals (company_id, issue_id, approval_id) values (${w.companyId}, ${closedTask}, ${fromClosed!.id})`);
+      await recordApprovalOwner(ctx.db, w.companyId, fromClosed!.id);
       const closedDecision = await decide(fromClosed!.id, "approve");
       expect(closedDecision.res.status, closedDecision.res.text).toBe(200);
       await expect.poll(async () => (await wakesOf(closed)).map(row => [row.reason, row.status, row.error,
@@ -1430,6 +1435,208 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     const changed = await change();
     expect(changed.status, changed.text).toBe(200);
     expect((await change()).status).toBe(403);
+  }, 60_000);
+
+  /** A card or an approval that X raises through the routes, so that the server records whose it is. */
+  function raising(w: World) {
+    const x = app({ type: "agent", source: "agent_jwt", companyId: w.companyId, agentId: w.X, runId: w.xRun });
+    const card = async (issueId: string, extra: Record<string, unknown> = {}) => {
+      const made = await request(x).post(`/api/issues/${issueId}/interactions`).send({ kind: "request_confirmation",
+        resolverPolicy: "human_only", sourceRunId: w.xRun, title: "Ship the draft?", payload: CONFIRMATION, ...extra });
+      expect(made.status, made.text).toBe(201);
+      return made.body as { id: string; issueId: string };
+    };
+    const approval = async (issueIds: string[], payload: Record<string, unknown> = { title: "Order the banner" }) => {
+      const made = await request(x).post(`/api/companies/${w.companyId}/approvals`)
+        .send({ type: "request_board_approval", payload, ...(issueIds.length > 0 ? { issueIds } : {}) });
+      expect(made.status, made.text).toBe(201);
+      return made.body as { id: string };
+    };
+    return { x, card, approval };
+  }
+  /** Nobody's agent works on the task, so another agent may change it. */
+  const FREE = { status: "todo", assigneeAgentId: null };
+  const madeBy = (userId: string) => ({ ...FREE, createdByAgentId: null, createdByUserId: userId });
+  const change = async (http: ReturnType<typeof app>, issueId: string, body: Record<string, unknown>) => {
+    const res = await request(http).patch(`/api/issues/${issueId}`).send(body);
+    expect(res.status, res.text).toBe(200);
+  };
+  const answerOf = (res: request.Response) => [res.status, codeOf(res) ?? null];
+  const approve = async (http: ReturnType<typeof app>, id: string) => answerOf(await request(http).post(`/api/approvals/${id}/approve`).send({}));
+  const NOT_THEIRS = [403, "not_recorded_as_theirs"];
+  /** What P himself then sees: the card or approval is still pending. */
+  const approvalStatus = async (id: string) => (await ctx.db.select({ status: approvals.status }).from(approvals).where(eq(approvals.id, id)))[0]!.status;
+
+  it("A29: a card that was another person's or the company's when it was made stays theirs, whoever moves its task to P", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { card: raise } = raising(w);
+    const [pProject] = await ctx.db.insert(projects).values({ companyId: w.companyId, name: "Pat's project", decisionOwnerUserId: w.P } as never).returning();
+    const pParent = await task(w, madeBy(w.P));
+    const roads: Array<[string, Record<string, unknown>, Record<string, unknown>]> = [
+      ["K is the assignee, assigned to P", { ...FREE, assigneeUserId: w.K }, { assigneeUserId: w.P }],
+      ["K made the task, assigned to P", madeBy(w.K), { assigneeUserId: w.P }],
+      ["P made the task, K's assignment cleared", { ...madeBy(w.P), assigneeUserId: w.K }, { assigneeUserId: null }],
+      ["the company's, assigned to P", FREE, { assigneeUserId: w.P }],
+      ["the company's, moved to P's project", FREE, { projectId: pProject!.id }],
+      ["the company's, put under P's task", FREE, { parentId: pParent }],
+    ];
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const worker = await runFrom(w, w.W, w.P, w.pChat);
+    const outcomes: unknown[][] = [];
+    for (const [road, values, move] of roads) {
+      for (const [who, http] of [["SP", sp.http], ["another agent", worker.http]] as Array<[string, ReturnType<typeof app>]>) {
+        const row = await raise(await task(w, values));
+        const before = answerOf(await acceptCard(sp.http, row));
+        await change(http, row.issueId, move);
+        // It is P's now by the fresh audience, and it was not when it was made.
+        outcomes.push([road, who, before, answerOf(await acceptCard(sp.http, row)), await status(row.id)]);
+      }
+    }
+    expect(outcomes).toEqual(roads.flatMap(([road]) => ["SP", "another agent"].map(who =>
+      [road, who, [403, "interaction_human_only"], NOT_THEIRS, "pending"])));
+  }, 180_000);
+
+  it("A29b: P's own card is answered while its task stays as it was; moved away and back it is refused, addressed or not", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { card: raise } = raising(w);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    for (const extra of [{}, { addresseeUserId: w.P }]) {
+      // The same assignee written again, a new title and another status are no change of whose task it is.
+      const kept = await raise(await task(w, { ...FREE, assigneeUserId: w.P }), extra);
+      await change(sp.http, kept.issueId, { assigneeUserId: w.P, title: "Launch step, renamed", priority: "high" });
+      const answered = await acceptCard(sp.http, kept);
+      expect(answered.status, answered.text).toBe(200);
+      expect(answered.body).toMatchObject({ status: "accepted", resolvedByAgentId: w.SP, resolvedForUserId: w.P });
+      // P gives the task to K; P's agent takes it back.
+      const moved = await raise(await task(w, { ...FREE, assigneeUserId: w.P }), extra);
+      await change(app(w.asP), moved.issueId, { assigneeUserId: w.K });
+      await change(sp.http, moved.issueId, { assigneeUserId: w.P });
+      expect([answerOf(await acceptCard(sp.http, moved)), await status(moved.id)]).toEqual([NOT_THEIRS, "pending"]);
+      const byP = await acceptCard(app(w.asP), moved);
+      expect(byP.status, byP.text).toBe(200);
+    }
+  }, 90_000);
+
+  it("A29c: an approval is P's agent's only as it was made: moved tasks, a link made or taken away later, and there and back are refused", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    await ctx.db.update(agents).set({ permissions: { canCreateAgents: true } }).where(eq(agents.id, w.SP));
+    const { approval: raise } = raising(w);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const link = async (issueId: string, id: string) =>
+      expect((await request(sp.http).post(`/api/issues/${issueId}/approvals`).send({ approvalId: id })).status).toBe(201);
+    const unlink = async (issueId: string, id: string) =>
+      expect((await request(sp.http).delete(`/api/issues/${issueId}/approvals/${id}`).send({})).status).toBeLessThan(300);
+    const outcomes: Record<string, unknown> = {};
+    const kTask = await task(w, { ...FREE, assigneeUserId: w.K });
+    const ofK = await raise([kTask]);
+    await change(sp.http, kTask, { assigneeUserId: w.P });
+    outcomes["K's, its task assigned to P"] = [await approve(sp.http, ofK.id), await approvalStatus(ofK.id)];
+    const unlinked = await raise([]);
+    await link(await task(w, madeBy(w.P)), unlinked.id);
+    outcomes["unlinked, then linked to P's task"] = [await approve(sp.http, unlinked.id), await approvalStatus(unlinked.id)];
+    // The first link by id decides whose it is: P's task gets the lower id, so the approval turns into P's.
+    const ofK2 = await raise([await task(w, { ...FREE, assigneeUserId: w.K })]);
+    await link(await task(w, { ...madeBy(w.P), id: `00000000-${randomUUID().slice(9)}` }), ofK2.id);
+    outcomes["K's, with a second link to P's task"] = [await approve(sp.http, ofK2.id), await approvalStatus(ofK2.id)];
+    const pTask = await task(w, { ...FREE, assigneeUserId: w.P });
+    const thereAndBack = await raise([pTask]);
+    await change(app(w.asP), pTask, { assigneeUserId: w.K });
+    await change(sp.http, pTask, { assigneeUserId: w.P });
+    outcomes["P's, its task given to K and taken back"] = [await approve(sp.http, thereAndBack.id), await approvalStatus(thereAndBack.id)];
+    const relinkedTask = await task(w, madeBy(w.P));
+    const relinked = await raise([relinkedTask]);
+    await unlink(relinkedTask, relinked.id);
+    await link(relinkedTask, relinked.id);
+    outcomes["P's, its link taken away and made again"] = [await approve(sp.http, relinked.id), await approvalStatus(relinked.id)];
+    expect(outcomes).toEqual(Object.fromEntries(Object.keys(outcomes).map(name => [name, [NOT_THEIRS, "pending"]])));
+    // As it was made: approved for P. Sent back and in again by its asker, it is still P's.
+    const plain = await raise([await task(w, madeBy(w.P))]);
+    expect((await request(sp.http).post(`/api/approvals/${plain.id}/request-revision`).send({ decisionNote: "Cheaper." })).status).toBe(200);
+    expect((await request(raising(w).x).post(`/api/approvals/${plain.id}/resubmit`).send({ payload: { title: "Order a smaller banner" } })).status).toBe(200);
+    expect(await approve(sp.http, plain.id)).toEqual([200, null]);
+  }, 120_000);
+
+  it("A29d: the record is written once: the same request sent again and a card handed over do not write it", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { card: raise } = raising(w);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    const issueId = await task(w, { ...FREE, assigneeUserId: w.K });
+    const first = await raise(issueId, { idempotencyKey: "ship" });
+    await change(sp.http, issueId, { assigneeUserId: w.P });
+    expect((await raise(issueId, { idempotencyKey: "ship" })).id).toBe(first.id);
+    expect([answerOf(await acceptCard(sp.http, first)), await status(first.id)]).toEqual([NOT_THEIRS, "pending"]);
+    // K hands K's own card to P.
+    const ofK = await raise(await task(w, { ...FREE, assigneeUserId: w.K }), { addresseeUserId: w.K });
+    const handed = await request(app(w.asK)).post(`/api/companies/${w.companyId}/attention/issue_thread_interaction/${ofK.id}/transfer`)
+      .send({ userId: w.P });
+    expect(handed.status, handed.text).toBeLessThan(300);
+    expect([answerOf(await acceptCard(sp.http, ofK)), await status(ofK.id)]).toEqual([NOT_THEIRS, "pending"]);
+  }, 60_000);
+
+  it("A29e: a card that an agent raises with its request_human_input tool on P's task is answered by SP for P", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const pTask = await task(w, { createdByAgentId: null, createdByUserId: w.P });
+    const runId = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: w.companyId, agentId: w.X, status: "running", runtimeMode: "native",
+      invocationSource: "assignment", issueId: pTask, nativeIssueId: pTask, startedAt: new Date(), contextSnapshot: { issueId: pTask } } as never);
+    await ctx.db.update(issues).set({ checkoutRunId: runId, executionRunId: runId }).where(eq(issues.id, pTask));
+    const tools = new PaperclipRunnerToolAuthority(ctx.db, { companyId: w.companyId, agentId: w.X, issueId: pTask, runId } as never);
+    const made = await tools.execute({ tool: "request_human_input", callId: "ask-1", arguments: { interactionKind: "confirmation",
+      title: "Ship the draft?", prompt: "Ship the draft?", resolverPolicy: "human_only", continuationPolicy: "wake_assignee",
+      idempotencyKey: "ship-the-draft", payload: { acceptLabel: "Ship", rejectLabel: "Hold" } } } as never) as { interaction: { id: string } };
+    const res = await accept((await runFrom(w, w.SP, w.P, w.pChat)).http, pTask, made.interaction.id);
+    expect(res.status, res.text).toBe(200);
+    expect(res.body).toMatchObject({ status: "accepted", resolvedByAgentId: w.SP, resolvedForUserId: w.P });
+  }, 60_000);
+
+  it("A30: a card P raised himself stays P's after the review rule is dropped or the task leaves review and returns; X's card there does not", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    // P sends a task for review that someone else must decide, and raises the review's card.
+    const sent = async () => {
+      const issueId = await task(w, { ...madeBy(w.P), reviewPolicy: "not_creator" });
+      await change(app(w.asP), issueId, { status: "in_review" });
+      const made = await request(app(w.asP)).post(`/api/issues/${issueId}/interactions`).send({ kind: "request_confirmation",
+        resolverPolicy: "human_only", title: "Approve the work?", payload: { ...CONFIRMATION, prompt: "Approve the work?" } });
+      expect(made.status, made.text).toBe(201);
+      return made.body as { id: string; issueId: string };
+    };
+    const own = await sent();
+    expect(answerOf(await acceptCard(app(w.asP), own))).toEqual([403, "review_policy_denied"]);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    await change(sp.http, own.issueId, { reviewPolicy: "anyone" });
+    expect([answerOf(await acceptCard(sp.http, own)), await status(own.id)]).toEqual([[403, "card_raised_by_person"], "pending"]);
+    const again = await sent();
+    const worker = await runFrom(w, w.W, w.P, w.pChat);
+    await change(worker.http, again.issueId, { status: "todo" });
+    await change(worker.http, again.issueId, { status: "in_review" });
+    expect([answerOf(await acceptCard(sp.http, again)), await status(again.id)]).toEqual([[403, "card_raised_by_person"], "pending"]);
+    // Another agent's ordinary card on a task that P sent for review.
+    const reviewed = await task(w, madeBy(w.P));
+    await change(app(w.asP), reviewed, { status: "in_review" });
+    const ordinary = await acceptCard(sp.http, await raising(w).card(reviewed));
+    expect(ordinary.status, ordinary.text).toBe(200);
+  }, 90_000);
+
+  it("A31: an approval made with the tool gateway's or a record review's marker is never P's agent's, also when its asker sends it in again without the marker", async () => {
+    const w = await world();
+    await switchFor(w, w.asP, true);
+    const { x, approval: raise } = raising(w);
+    const sp = await runFrom(w, w.SP, w.P, w.pChat);
+    for (const marker of [{ source: "tool_gateway" }, { kind: "record_requirement_review" }]) {
+      const made = await raise([await task(w, madeBy(w.P))], { title: "Run the tool", ...marker });
+      expect((await approve(sp.http, made.id))[0]).toBe(403);
+      // P asks for a revision (written as the route writes it: a record review's own sync needs its record).
+      await ctx.db.update(approvals).set({ status: "revision_requested", decidedByUserId: w.P, decidedAt: new Date() }).where(eq(approvals.id, made.id));
+      const again = await request(x).post(`/api/approvals/${made.id}/resubmit`).send({ payload: { title: "Run the tool" } });
+      expect(again.status, again.text).toBe(200);
+      expect([await approve(sp.http, made.id), await approvalStatus(made.id)]).toEqual([NOT_THEIRS, "pending"]);
+    }
   }, 60_000);
 
   it("the switch: only P signed in sets it, it writes and touches no grant, and agents cannot set it", async () => {

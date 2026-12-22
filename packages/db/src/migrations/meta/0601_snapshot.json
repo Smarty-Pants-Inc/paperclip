@@ -1,5 +1,5 @@
 {
-  "id": "7207c641-0bfd-4b03-8772-8abdd10ead46",
+  "id": "7c1a8bcc-f3b2-401e-8eef-19818cbdf5e9",
   "prevId": "321f8c01-6cf6-4646-8b43-a01d2004a29a",
   "version": "7",
   "dialect": "postgresql",
@@ -6658,6 +6658,18 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "recorded_for_user_id": {
+          "name": "recorded_for_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recorded_task_state": {
+          "name": "recorded_task_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "decided_at": {
           "name": "decided_at",
@@ -50426,6 +50438,18 @@
           "notNull": true,
           "default": false
         },
+        "recorded_for_user_id": {
+          "name": "recorded_for_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "recorded_task_state": {
+          "name": "recorded_task_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "payload": {
           "name": "payload",
           "type": "jsonb",
@@ -52134,6 +52158,13 @@
         "status_version": {
           "name": "status_version",
           "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "owner_change_count": {
+          "name": "owner_change_count",
+          "type": "integer",
           "primaryKey": false,
           "notNull": true,
           "default": 0

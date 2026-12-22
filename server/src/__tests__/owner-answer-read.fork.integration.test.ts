@@ -13,6 +13,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
+import { recordApprovalOwner, recordCardOwner } from "../services/owner-answer-record.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("primary agent answers require the person's own read", () => {
@@ -77,7 +78,10 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     const id = randomUUID();
     await ctx.db.insert(approvals).values({ id, companyId, type, requestedByAgentId: requesterId,
       payload: { title: "Review the draft", ...(via === "link" || via === "nothing" ? {} : { [via]: taskId }) } });
-    if (via === "link") await ctx.db.insert(issueApprovals).values({ companyId, issueId: taskId, approvalId: id });
+    if (via === "link") {
+      await ctx.db.insert(issueApprovals).values({ companyId, issueId: taskId, approvalId: id });
+      await recordApprovalOwner(ctx.db, companyId, id);
+    }
     const [initial] = await ctx.db.select().from(approvals).where(eq(approvals.id, id));
     const path = `/api/approvals/${id}`;
     const decide = (verb: string) => request(w.agent).post(`${path}/${verb}`).send({ decisionNote: "Review the draft." });
@@ -188,11 +192,12 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     await ctx.db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: requesterId, status: "running",
       invocationSource: "assignment", issueId: taskId, startedAt: new Date() });
     const id = randomUUID();
-    await ctx.db.insert(issueThreadInteractions).values({ id, companyId, issueId: taskId, sourceRunId,
+    const [card] = await ctx.db.insert(issueThreadInteractions).values({ id, companyId, issueId: taskId, sourceRunId,
       kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee", createdByAgentId: requesterId,
       requestedResolverPolicy: "human_only", effectiveResolverPolicy: "human_only", resolverPolicyProvenance: "explicit",
       effectiveResolverPolicySource: "requested", addresseeUserId: userId, title: "Publish the draft?",
-      payload: { version: 1, prompt: "Publish the draft?", acceptLabel: "Publish", rejectLabel: "Hold" } });
+      payload: { version: 1, prompt: "Publish the draft?", acceptLabel: "Publish", rejectLabel: "Hold" } }).returning();
+    await recordCardOwner(ctx.db, card!);
     const path = `/api/issues/${taskId}`;
     const accept = () => request(w.agent).post(`${path}/interactions/${id}/accept`).send({});
     const read = async () => (await ctx.db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id)))[0]!;

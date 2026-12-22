@@ -40,8 +40,10 @@ export function OwnerAgentAnswersControl({ agent }: { agent: Pick<Agent, "id" | 
             When you write to your main agent in its chat, in that turn it may read your Inbox and answer the cards and
             approvals that are yours. It does not do this from a routine, a monitor or another agent&apos;s request.
             This switch never lets it answer cards that need your own click, cards that ask you to consent to a change of
-            another agent or of a skill, suggested tasks, approvals that are not linked to a task, governed decisions, a
-            connected app&apos;s questions or other people&apos;s decisions. Turn this off to stop it at once.
+            another agent or of a skill, cards you raised yourself, suggested tasks, approvals that are not linked to a
+            task, governed decisions, a connected app&apos;s questions or other people&apos;s decisions. A card or an
+            approval also stays with you if it was not yours when it was made, or if its task has since changed its
+            assigned person, project or parent task. Turn this off to stop it at once.
           </p>
           <p>
             Rights given another way, such as an admin&apos;s grant or the org&apos;s Inbox policy, are separate from this

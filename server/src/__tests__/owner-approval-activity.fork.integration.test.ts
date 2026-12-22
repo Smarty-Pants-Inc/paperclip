@@ -9,6 +9,7 @@ import {
 import { approvalRoutes } from "../routes/approvals.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
+import { recordApprovalOwner } from "../services/owner-answer-record.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("primary agent approval activity", () => {
@@ -84,6 +85,7 @@ describeEmbeddedPostgres("primary agent approval activity", () => {
     const linkedId = randomUUID();
     await db.insert(issues).values({ id: linkedId, companyId, title: "Prepare plan", status: "in_progress", assigneeAgentId: requesterId });
     await db.insert(issueApprovals).values({ companyId, issueId: linkedId, approvalId: id });
+    await recordApprovalOwner(db, companyId, id);
 
     // Fail the actual INSERT, not the caller. NOT VALID leaves prior cases' events alone.
     await db.execute(sql`alter table activity_log add constraint refuse_decision check

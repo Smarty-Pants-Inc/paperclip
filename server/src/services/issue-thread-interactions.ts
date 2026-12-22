@@ -9,6 +9,7 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyMergeConfirmationWork, type MergeConfirmationScope } from "./merged-pr-confirmation-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyIssueReviewState } from "./issue-review-state-notifications.js";
+import { recordCardOwner, withoutOwnerRecord } from "./owner-answer-record.js";
 import { notifyChatConfirmationResolution } from "./chat-confirmation-notifications.js";
 import { releaseDecisionHeldExecution } from "./deferred-execution-wait.js";
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
@@ -850,7 +851,7 @@ export function hydrateInteraction(
     storedEffectiveResolverPolicy,
   );
   const base = {
-    ...row,
+    ...withoutOwnerRecord(row),
     idempotencyKey: row.idempotencyKey ?? null,
     addresseeAgentId: row.addresseeAgentId ?? null,
     addresseeUserId: row.addresseeUserId ?? null,
@@ -5978,7 +5979,7 @@ export function issueThreadInteractionService(
             await notifyNativeStatusReassessment(tx, { companyId: issue.companyId, issueId: issue.id });
           }
           if (data.kind === "request_confirmation") await notifyMergeConfirmationWork(tx, { companyId: issue.companyId, issueId: issue.id });
-          const [row] = await tx
+          const [inserted] = await tx
             .insert(issueThreadInteractions)
             .values({
               companyId: issue.companyId,
@@ -6008,6 +6009,8 @@ export function issueThreadInteractionService(
             })
             .returning();
 
+          // Whose card it is, once, while this transaction holds the task's lock.
+          const row = await recordCardOwner(tx as unknown as Db, inserted!);
           await options.afterInsertInTransaction?.(tx as unknown as Db, row);
           if (row.addresseeAgentId || row.addresseeUserId) {
             const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));

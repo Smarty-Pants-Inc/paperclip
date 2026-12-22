@@ -12,12 +12,10 @@ import {
 import {
   isAgentStatusInvokable,
   normalizeIssueThreadInteractionResolverPolicy,
-  type AttentionAudience,
   type InteractionResolverGovernance,
   type IssueThreadInteractionKind,
 } from "@paperclipai/shared";
 import { approvalSubmittedByAgentId } from "../lib/approval-records.js";
-import { resolveAttentionCardAudience } from "./attention-receipts.js";
 import { canActorReadApproval, issueReadSqlCondition, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
 import { isChangeConsentCard } from "./change-consent-gate.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
@@ -29,6 +27,7 @@ import {
   OWN_CLICK_REQUIRED_MESSAGE,
   type IssueThreadInteractionResolverAudienceInput,
 } from "./issue-thread-interaction-resolution.js";
+import { audienceIsPersonal, OWNER_PRIMARY_AGENT_INTERACTION_KINDS, recordStillNames } from "./owner-answer-record.js";
 import { evaluatePersonMessageOrigin, type PersonMessageOriginCode } from "./person-message-origin.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
@@ -51,6 +50,10 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  * - P's own switch is on, read again under the card's lock;
  * - P's inbox agent policy is not `disabled`, and an `allowlist` names the agent;
  * - the run was started by P's own message in P's own chat with this agent, and by nothing else;
+ * - the card or approval was P's when it was made, by the record the server wrote then, and the user assignee, project
+ *   and parent of its task, and an approval's links, have not changed since (owner-answer-record.ts);
+ * - P did not raise the card himself, by any sign-in: the review rule that keeps the sender of a task from deciding it
+ *   holds for his agent too, also after that rule or the sender was changed;
  * - none of P's primary agents raised the card, requested the approval or submitted it (read in the card's
  *   company: a card's creator is an agent of that company, and so is P's primary agent there);
  * - the card is not marked `own_click_required`;
@@ -63,29 +66,6 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  * gives today's refusal and code), `refused` with this check's own code, or `eligible` with P and the message that
  * started the run.
  */
-
-export const OWNER_PRIMARY_AGENT_AUDIENCE_REASONS = [
-  "assignee",
-  "conversation",
-  "reviewer",
-  "instigator",
-  "responsible",
-  "project_owner",
-  "escalation_owner",
-] as const;
-
-/**
- * Interaction kinds on the first list. A confirmation that carries a governed action is never on it, and neither is a
- * question that a connected app asks through the tool gateway (refused with `app_question_his_own`). Suggested tasks
- * are not on it either: a task that the agent accepts would not take the person as the one its work runs for.
- */
-export const OWNER_PRIMARY_AGENT_INTERACTION_KINDS: readonly IssueThreadInteractionKind[] = [
-  "ask_user_questions",
-  "request_confirmation",
-  "request_checkbox_confirmation",
-  "request_item_verdicts",
-  "request_decision_view",
-];
 
 /**
  * Approval types on the first list, when a plain site made the approval (see approvalFromPlainSite) and it is linked to
@@ -121,6 +101,8 @@ export type OwnerPrimaryAgentRefusalCode =
   | "interaction_creator_excluded"
   | "approval_requester_excluded"
   | "card_raised_by_owner_agent"
+  | "card_raised_by_person"
+  | "not_recorded_as_theirs"
   | "own_click_required"
   | "change_consent_his_own"
   | "app_question_his_own"
@@ -184,6 +166,9 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
   approval_requester_excluded: "This agent requested this approval itself, so it cannot decide it.",
   card_raised_by_owner_agent:
     "This agent or another primary agent of this person raised this card, so it waits for the person's own answer: they answer it on the card, or tell the agent that raised it in its own chat so it can record their reply.",
+  card_raised_by_person: "This person raised this card themself, so their agent cannot answer it for them.",
+  not_recorded_as_theirs:
+    "The server has no record that this was the person's own when it was made, or its task has since changed its user assignee, project or parent, or its links have changed. Only the person answers it.",
   own_click_required: OWN_CLICK_REQUIRED_MESSAGE,
   change_consent_his_own:
     "This card asks the person to consent to a change of another agent or of a skill. Only the person answers it, on the card.",
@@ -209,13 +194,6 @@ function refused(
 
 function readObject(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-/** The fresh audience names P for one of the listed reasons, or P is the addressee. */
-function audienceIsPersonal(audience: AttentionAudience | null | undefined, userId: string) {
-  if (!audience || audience.kind !== "user" || audience.userId !== userId) return null;
-  if (audience.reason === "addressee") return "addressee";
-  return (OWNER_PRIMARY_AGENT_AUDIENCE_REASONS as readonly string[]).includes(audience.reason) ? audience.reason : null;
 }
 
 /**
@@ -345,6 +323,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     if (interaction.addresseeUserId) {
       audienceReason = interaction.addresseeUserId === forUserId ? "addressee" : null;
     } else {
+      const { resolveAttentionCardAudience } = await import("./attention-receipts.js");
       const fresh = await resolveAttentionCardAudience(db, companyId,
         { sourceKind: "issue_thread_interaction", sourceId: interaction.id }, Date.now(), { fresh: true });
       audienceReason = audienceIsPersonal(fresh?.audience, forUserId);
@@ -372,6 +351,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     // The route checks the agent on entry. Recheck under lock, including all linked and payload tasks.
     if (input.lock && !await canActorReadApproval(db, actor, card.approval.id, companyId)) return NOT_APPLICABLE;
     if (!await canActorReadApproval(db, person, card.approval.id, companyId)) return NOT_APPLICABLE;
+    const { resolveAttentionCardAudience } = await import("./attention-receipts.js");
     const fresh = await resolveAttentionCardAudience(db, companyId,
       { sourceKind: "approval", sourceId: card.approval.id }, Date.now(), { fresh: true });
     audienceReason = audienceIsPersonal(fresh?.audience, forUserId);
@@ -409,8 +389,12 @@ export async function evaluateOwnerPrimaryAgentAnswer(
       || (interaction.createdByAgentId && ownAgents.has(interaction.createdByAgentId))) {
       return refused("card_raised_by_owner_agent", baseDetails);
     }
+    if (interaction.createdByUserId === forUserId && !interaction.createdByAgentId) return refused("card_raised_by_person", baseDetails);
     if (interaction.ownClickRequired) return refused("own_click_required", baseDetails);
     if (isChangeConsentCard(interaction)) return refused("change_consent_his_own", baseDetails);
+    if (!await recordStillNames(db, forUserId, { kind: "card", companyId, id: interaction.id })) {
+      return refused("not_recorded_as_theirs", baseDetails);
+    }
     // The relay's own limits: a company cap of human_only for this kind, or a quality review, stays on-card.
     const payload = readObject(interaction.payload);
     if (payload.qualityReview || await companyCapRequiresHuman(db, companyId, interaction.kind)) return NOT_APPLICABLE;
@@ -422,9 +406,13 @@ export async function evaluateOwnerPrimaryAgentAnswer(
       if (raisedBy && ownAgents.has(raisedBy)) return refused("card_raised_by_owner_agent", baseDetails);
     }
     if (card.approval.ownClickRequired) return refused("own_click_required", baseDetails);
-    // The wake's own query: a task that only the payload names is not linked. Last, so every other refusal keeps its code.
+    // The wake's own query: a task that only the payload names is not linked. After it only the record, so every other
+    // refusal keeps its code.
     const linkedTasks = await issueApprovalService(db).listIssuesForApproval(card.approval.id, { companyId });
     if (linkedTasks.length === 0) return refused("approval_without_linked_task", baseDetails);
+    if (!await recordStillNames(db, forUserId, { kind: "approval", companyId, id: card.approval.id })) {
+      return refused("not_recorded_as_theirs", baseDetails);
+    }
   }
 
   return { kind: "eligible", forUserId, agentId, runId, originCommentId: origin.originCommentId, audienceReason };

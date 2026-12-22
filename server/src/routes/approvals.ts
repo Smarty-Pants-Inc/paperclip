@@ -10,7 +10,8 @@ import {
   resubmitApprovalSchema,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import { evaluateOwnerPrimaryAgentAnswer } from "../services/owner-primary-agent-answers.js";
+import { approvalTasksBefore, recordRouteApprovalOwner, withoutOwnerRecord } from "../services/owner-answer-record.js";
+import { approvalFromPlainSite, evaluateOwnerPrimaryAgentAnswer } from "../services/owner-primary-agent-answers.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
 import { attentionAlreadyClosedError } from "../services/attention-already-closed.js";
 import { attentionHandledDetails, attentionHandledFor, ownerPrimaryAgentHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
@@ -34,7 +35,7 @@ import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-pa
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {
-    ...approval,
+    ...withoutOwnerRecord(approval),
     payload: redactEventPayload(approval.payload) ?? {},
   };
 }
@@ -464,6 +465,11 @@ export function approvalRoutes(
     }
 
     const actor = getActorInfo(req);
+    // Whose approval it is gets recorded only here, for a plain one with a linked task. One that carries a marker of the
+    // tool gateway or a record review is never plain, so it has no record, and gets none when it is sent in again without it.
+    const tasksBefore = uniqueIssueIds.length > 0
+      && approvalFromPlainSite({ type: approvalInput.type, payload: approvalInput.payload })
+      ? await approvalTasksBefore(db, companyId, uniqueIssueIds) : null;
     const approval = await svc.create(companyId, {
       ...approvalInput,
       requestedByUserId: actor.actorType === "user" ? actor.actorId : null,
@@ -483,6 +489,7 @@ export function approvalRoutes(
         userId: actor.actorType === "user" ? actor.actorId : null,
       });
     }
+    await recordRouteApprovalOwner(db, companyId, approval.id, tasksBefore);
 
     await logActivity(db, {
       companyId,

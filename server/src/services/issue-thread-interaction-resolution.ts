@@ -25,6 +25,8 @@ export const ISSUE_THREAD_INTERACTION_RESOLUTION_DENIAL_CODES = [
   "inbox_management_disabled",
   "inbox_agent_not_allowed",
   "card_raised_by_owner_agent",
+  "card_raised_by_person",
+  "not_recorded_as_theirs",
   "approval_requester_excluded",
   "own_click_required",
   "change_consent_his_own",

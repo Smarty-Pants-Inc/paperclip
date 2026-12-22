@@ -11,6 +11,7 @@ import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
+import { recordCardOwner } from "../services/owner-answer-record.js";
 import { describeEmbeddedPostgres, routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("a card's answer by the person's own primary agent", () => {
@@ -78,10 +79,11 @@ describeEmbeddedPostgres("a card's answer by the person's own primary agent", ()
       await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId: askerId, status: "running",
         invocationSource: "assignment", issueId, startedAt: new Date() });
       const id = randomUUID();
-      await db.insert(issueThreadInteractions).values({ id, companyId, issueId, sourceRunId, kind, status: "pending",
+      const [made] = await db.insert(issueThreadInteractions).values({ id, companyId, issueId, sourceRunId, kind, status: "pending",
         continuationPolicy: "wake_assignee", createdByAgentId: askerId, requestedResolverPolicy: "human_only",
         effectiveResolverPolicy: "human_only", resolverPolicyProvenance: "explicit", effectiveResolverPolicySource: "requested",
-        addresseeUserId: userId, title: "For the person", payload: { version: 1, ...payload } } as typeof issueThreadInteractions.$inferInsert);
+        addresseeUserId: userId, title: "For the person", payload: { version: 1, ...payload } } as typeof issueThreadInteractions.$inferInsert).returning();
+      await recordCardOwner(db, made!);
       const answer = (app: typeof person, verb: string, body: Record<string, unknown> = {}) =>
         request(app).post(`/api/issues/${issueId}/interactions/${id}/${verb}`).send(body);
       const read = async () => (await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, id)))[0]!;

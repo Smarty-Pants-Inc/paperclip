@@ -1,0 +1,182 @@
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { approvals, issueApprovals, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import type { AttentionAudience, IssueThreadInteractionKind } from "@paperclipai/shared";
+import { logger } from "../middleware/logger.js";
+
+/**
+ * Whose card or approval it is, recorded when it is made (`recorded_for_user_id`), with the state its task and links
+ * had then (`recorded_task_state`). A person's own primary agent may answer it for them only while the record names
+ * them and the state is unchanged (owner-primary-agent-answers.ts), so no later change of the task, by anyone, can
+ * bring another person's card to the agent.
+ *
+ * - The record is written once, by the server, when it makes the card or the approval, by the same fresh audience that
+ *   the check reads. No caller sets it, and nothing writes it again: not the same request sent
+ *   again, a resubmitted approval, a card handed over or another link.
+ * - Only two places write it: the ordinary card insert (issue-thread-interactions.ts, `create`) and
+ *   POST /companies/{companyId}/approvals for a plain approval with a linked task. A card or approval that another
+ *   place makes has no record, and stays the person's own.
+ * - A task's part of the state is `issues.owner_change_count`, which a database trigger raises when the task's user
+ *   assignee, project or parent really changes. A change further up the parent chain does not raise it.
+ */
+
+/** The reasons, besides being the addressee, for which a card's fresh audience makes it a person's own. */
+export const OWNER_PRIMARY_AGENT_AUDIENCE_REASONS = [
+  "assignee",
+  "conversation",
+  "reviewer",
+  "instigator",
+  "responsible",
+  "project_owner",
+  "escalation_owner",
+] as const;
+
+/**
+ * Interaction kinds on the first list. A confirmation that carries a governed action is never on it, and neither is a
+ * question that a connected app asks through the tool gateway (refused with `app_question_his_own`). Suggested tasks
+ * are not on it either: a task that the agent accepts would not take the person as the one its work runs for.
+ */
+export const OWNER_PRIMARY_AGENT_INTERACTION_KINDS: readonly IssueThreadInteractionKind[] = [
+  "ask_user_questions",
+  "request_confirmation",
+  "request_checkbox_confirmation",
+  "request_item_verdicts",
+  "request_decision_view",
+];
+
+/** Why the fresh audience makes the card this person's own, or null when it does not. */
+export function audienceIsPersonal(audience: AttentionAudience | null | undefined, userId: string) {
+  if (!audience || audience.kind !== "user" || audience.userId !== userId) return null;
+  if (audience.reason === "addressee") return "addressee";
+  return (OWNER_PRIMARY_AGENT_AUDIENCE_REASONS as readonly string[]).includes(audience.reason) ? audience.reason : null;
+}
+
+/** The person whose own card or approval the fresh audience says it is, or null. */
+async function personOf(db: Db, companyId: string, sourceKind: "issue_thread_interaction" | "approval", sourceId: string) {
+  // Loaded on use: the attention feed it brings subscribes to live events as soon as it loads.
+  const { resolveAttentionCardAudience } = await import("./attention-receipts.js");
+  const audience = (await resolveAttentionCardAudience(db, companyId, { sourceKind, sourceId }, Date.now(), { fresh: true }))?.audience;
+  return audience?.kind === "user" && audience.userId && audienceIsPersonal(audience, audience.userId) ? audience.userId : null;
+}
+
+/** Each task's part of the recorded state: its id and its count. A task that cannot be read has none. */
+async function taskStates(db: Db, companyId: string, issueIds: string[]): Promise<Map<string, string>> {
+  const tasks = await db.select({ id: issues.id, count: issues.ownerChangeCount }).from(issues)
+    .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)));
+  return new Map(tasks.map((task) => [task.id, `${task.id}:${task.count}`]));
+}
+
+/** Every linked task's state with the moment of its link: taking a link away and making it again is a change. */
+async function approvalLinks(db: Db, companyId: string, approvalId: string) {
+  const links = await db.select({ issueId: issueApprovals.issueId, linkedAt: sql<string>`extract(epoch from ${issueApprovals.createdAt})::text` })
+    .from(issueApprovals)
+    .where(and(eq(issueApprovals.companyId, companyId), eq(issueApprovals.approvalId, approvalId)))
+    .orderBy(issueApprovals.issueId);
+  const states = links.length > 0 ? await taskStates(db, companyId, links.map((link) => link.issueId)) : new Map<string, string>();
+  return links.map((link) => ({ ...link, state: states.get(link.issueId) ?? null }));
+}
+
+/** The state of an approval's tasks and links as one text, or null when it has no link or a task has no state. */
+function approvalState(links: Awaited<ReturnType<typeof approvalLinks>>): string | null {
+  if (links.length === 0 || links.some((link) => !link.state)) return null;
+  return links.map((link) => `${link.state}@${link.linkedAt}`).join(",");
+}
+
+/** A card's or an approval's row without its record, which is for the server's own check, for every answer that carries it. */
+export function withoutOwnerRecord<T extends object>(row: T): T {
+  if (!("recordedForUserId" in row) && !("recordedTaskState" in row)) return row;
+  const visible = { ...row } as T & { recordedForUserId?: unknown; recordedTaskState?: unknown };
+  delete visible.recordedForUserId;
+  delete visible.recordedTaskState;
+  return visible;
+}
+
+type InteractionRow = typeof issueThreadInteractions.$inferSelect;
+
+/**
+ * Record whose card `row` is, in the transaction that inserted it. The caller holds the task's row lock, so the task
+ * cannot change between the insert and the record. A card that names no maker gets no record.
+ */
+export async function recordCardOwner(tx: Db, row: InteractionRow): Promise<InteractionRow> {
+  if (!row.createdByAgentId && !row.createdByUserId) return row;
+  if (!OWNER_PRIMARY_AGENT_INTERACTION_KINDS.includes(row.kind as IssueThreadInteractionKind)) return row;
+  const userId = row.addresseeUserId ?? await personOf(tx, row.companyId, "issue_thread_interaction", row.id);
+  const state = userId ? (await taskStates(tx, row.companyId, [row.issueId])).get(row.issueId) : undefined;
+  if (!userId || !state) return row;
+  const [recorded] = await tx.update(issueThreadInteractions)
+    .set({ recordedForUserId: userId, recordedTaskState: state })
+    .where(and(eq(issueThreadInteractions.companyId, row.companyId), eq(issueThreadInteractions.id, row.id)))
+    .returning();
+  return recorded ?? row;
+}
+
+/**
+ * Record whose approval it is, after its links. With `before`, the state its tasks had before the approval was made, it
+ * records nothing when a task or a link is not as it was then.
+ */
+export async function recordApprovalOwner(tx: Db, companyId: string, approvalId: string, before?: ReadonlyMap<string, string>) {
+  const userId = await personOf(tx, companyId, "approval", approvalId);
+  // Read after the audience: a change in between leaves a state that no longer matches.
+  const links = await approvalLinks(tx, companyId, approvalId);
+  const state = approvalState(links);
+  if (!userId || !state) return;
+  if (before && (links.length !== before.size || links.some((link) => before.get(link.issueId) !== link.state))) return;
+  await tx.update(approvals).set({ recordedForUserId: userId, recordedTaskState: state })
+    .where(and(eq(approvals.companyId, companyId), eq(approvals.id, approvalId)));
+}
+
+function recordFailed(companyId: string, step: "before" | "after", err: unknown) {
+  // Only the error's kind: a failed query's text can carry its parameters.
+  logger.warn({ companyId, step, errorName: err instanceof Error ? err.name : null },
+    "could not record whose approval it is; it stays the person's own");
+}
+
+/**
+ * For the approvals route, which makes the approval and its links in steps of their own: the tasks' state before the
+ * first step, and the record after the last one. A task that moved in between, or any failure here, leaves the approval
+ * without a record, so the person answers it.
+ */
+export async function approvalTasksBefore(db: Db, companyId: string, issueIds: string[]): Promise<ReadonlyMap<string, string> | null> {
+  try {
+    const states = await taskStates(db, companyId, issueIds);
+    return states.size === issueIds.length ? states : null;
+  } catch (err) {
+    recordFailed(companyId, "before", err);
+    return null;
+  }
+}
+
+export async function recordRouteApprovalOwner(db: Db, companyId: string, approvalId: string, before: ReadonlyMap<string, string> | null) {
+  if (!before) return;
+  try {
+    await db.transaction(async (tx) => {
+      // The tasks' locks first, in id order, then the approval's.
+      await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.companyId, companyId), inArray(issues.id, [...before.keys()]))).orderBy(issues.id).for("update");
+      await recordApprovalOwner(tx as unknown as Db, companyId, approvalId, before);
+    });
+  } catch (err) {
+    recordFailed(companyId, "after", err);
+  }
+}
+
+/** Whether the record names this person and nothing it depends on has changed since. */
+export async function recordStillNames(
+  db: Db,
+  userId: string,
+  source:
+    | { kind: "card"; companyId: string; id: string }
+    | { kind: "approval"; companyId: string; id: string },
+): Promise<boolean> {
+  if (source.kind === "card") {
+    const [card] = await db.select({ userId: issueThreadInteractions.recordedForUserId,
+      state: issueThreadInteractions.recordedTaskState, issueId: issueThreadInteractions.issueId })
+      .from(issueThreadInteractions)
+      .where(and(eq(issueThreadInteractions.companyId, source.companyId), eq(issueThreadInteractions.id, source.id)));
+    return Boolean(card?.state) && card!.userId === userId
+      && card!.state === (await taskStates(db, source.companyId, [card!.issueId])).get(card!.issueId);
+  }
+  const [approval] = await db.select({ userId: approvals.recordedForUserId, state: approvals.recordedTaskState })
+    .from(approvals).where(and(eq(approvals.companyId, source.companyId), eq(approvals.id, source.id)));
+  return Boolean(approval?.state) && approval!.userId === userId
+    && approval!.state === approvalState(await approvalLinks(db, source.companyId, source.id));
+}

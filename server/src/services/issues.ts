@@ -3994,8 +3994,10 @@ function resolveIssueLabelsForRow(
   return { kvLabels: unifiedKvLabels, labels: projectedLabels, labelIds };
 }
 
-type IssueListInputRow = Omit<IssueRow, "claimTokenHash"> & {
+type IssueListInputRow = Omit<IssueRow, "claimTokenHash" | "ownerChangeCount"> & {
   claimTokenHash?: unknown;
+  /** For the answer check only (owner-answer-record.ts); no list reads it. */
+  ownerChangeCount?: number;
 };
 
 function cloneRowWithoutClaimTokenHash<T extends Record<string, unknown>>(
