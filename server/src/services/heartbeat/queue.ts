@@ -93,6 +93,7 @@ import {
   isWaitingConversation,
 } from "../agent-conversations.js";
 import { onboardingGreetingNeeded } from "../onboarding-chat.js";
+import { primaryAgentLinkStopHoldsRun } from "../recovery/onboarding-first-task-wait.js";
 import { ONBOARDING_CHAT_GREETING_REASON } from "../onboarding-chat-prompt.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { createWorkScheduler } from "../work-scheduler.js";
@@ -178,6 +179,7 @@ import {
   issueRelations,
   issues,
   nativeRunFinalizations,
+  primaryAgentLinks,
 } from "@paperclipai/db";
 import {
   conflict,
@@ -259,7 +261,7 @@ import {
   type AgentOrgRow,
 } from "../agent-invokability.js";
 import { isHeartbeatWakeOnDemandEnabled, supportsUnscopedHeartbeat, supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
-import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isAgentStatusInvokable, isUuidLike } from "@paperclipai/shared";
+import { ISSUE_BLOCKER_STALLED_WAKE_REASON, PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES as PRIMARY_AGENT_LINK_CODES, PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON, isAgentStatusInvokable, isUuidLike } from "@paperclipai/shared";
 import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
 
 import type { HeartbeatServiceOptions } from "../heartbeat.js";
@@ -1771,6 +1773,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         }
         return null;
       }
+    }
+    // A stop of a primary agent link holds the runs that still wait in its thread too, whatever asked for them. What came in
+    // stays unread until the link works again; liveness recovery starts it then.
+    if (!run.startedAt && continuedIssueId && await primaryAgentLinkStopHoldsRun(db, {
+      companyId: run.companyId, issueId: continuedIssueId, forMessage: systemContinuationReason === PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
+    })) {
+      const errorCode = "primary_agent_link_stopped";
+      // Under the locks of the run and its wake: a message of the person's own that joins it meanwhile is never lost with it.
+      const held = await cancelClosedTaskContinuation(run, continuedIssueId, { errorCode, error: "The link this message came over is stopped." });
+      if (held.kind === "cancelled") {
+        await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: held.run.finishedAt ?? new Date(), error: errorCode });
+        await releaseIssueExecutionAndPromote(held.run, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      }
+      // With an undelivered message of the person's on it, it runs as their follow-up.
+      if (held.kind !== "carries_person_message") return null;
     }
     if (systemContinuationReason && SYSTEM_CONTINUATION_WAKE_REASONS.has(systemContinuationReason) && continuedIssueId
       && runContext.onboardingCompletion !== true) {
@@ -4374,6 +4391,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const contextSnapshot: Record<string, unknown> = {
       ...(opts.contextSnapshot ?? {}),
     };
+    // The link person is server-owned: only a validated durable link request below may set it.
+    delete contextSnapshot.primaryAgentLinkResponsibleUserId;
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
     // Only the board queue route can record interruption authority on an
@@ -4671,12 +4690,46 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         opts.idempotencyKey !== museRequest.idempotencyKey)) {
       throw conflict("Muse work request does not match its admission authority.");
     }
-    const receiptRequest = durableRequest ?? dotRequest ?? museRequest;
+    const linkRequest = opts.durablePrimaryAgentLinkRequest;
+    if (linkRequest && (durableRequest || dotRequest || museRequest || linkRequest.agentId !== agentId ||
+        linkRequest.companyId !== agent.companyId || linkRequest.issueId !== issueId ||
+        payload?.linkId !== linkRequest.linkId || payload?.messageId !== linkRequest.messageId ||
+        source !== "automation" || reason !== PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON ||
+        opts.requestedByActorType !== "system" || opts.idempotencyKey !== linkRequest.idempotencyKey)) {
+      throw conflict("Primary agent link wake does not match its delivered message.");
+    }
+    const assertPrimaryAgentLinkAuthority = async (reader: Db) => {
+      if (!linkRequest) return;
+      const responsibleUserId = readNonEmptyString(linkRequest.responsibleUserId);
+      if (!responsibleUserId) {
+        throw conflict("Primary agent link wake has no responsible person.", { code: PRIMARY_AGENT_LINK_CODES.responsiblePersonMissing });
+      }
+      const [link] = await reader.select().from(primaryAgentLinks).where(and(
+        eq(primaryAgentLinks.companyId, linkRequest.companyId), eq(primaryAgentLinks.id, linkRequest.linkId),
+      )).limit(1);
+      if (!link || link.userId !== responsibleUserId) {
+        throw conflict("Primary agent link wake names another person than the link.", { code: PRIMARY_AGENT_LINK_CODES.responsiblePersonMismatch });
+      }
+      if (link.primaryAgentId !== agentId) {
+        throw conflict("Primary agent link wake names an agent that is no longer the link's primary agent.", { code: PRIMARY_AGENT_LINK_CODES.linkAgentMismatch });
+      }
+    };
+    if (reason === PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON && !linkRequest) {
+      throw conflict("Primary agent link wake has no responsible person.", { code: PRIMARY_AGENT_LINK_CODES.responsiblePersonMissing });
+    }
+    await assertPrimaryAgentLinkAuthority(db);
+    if (linkRequest) {
+      // Carry the validated server-owned person through issue-wake admission, whose own port reads context only.
+      enrichedContextSnapshot.primaryAgentLinkResponsibleUserId = linkRequest.responsibleUserId;
+      enrichedContextSnapshot.responsibleUserId = linkRequest.responsibleUserId;
+    }
+    const receiptRequest = durableRequest ?? dotRequest ?? museRequest ?? linkRequest;
     const durableReceiptFields = receiptRequest
       ? { id: receiptRequest.id, requestedAt: receiptRequest.requestedAt }
       : {};
     const existingDurableReceipt = async (queryDb: Db) => {
       if (!receiptRequest) return null;
+      await assertPrimaryAgentLinkAuthority(queryDb);
       const receipt = await queryDb
         .select()
         .from(agentWakeupRequests)
@@ -4690,6 +4743,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           receipt.idempotencyKey !== dotRequest.idempotencyKey || receipt.payload?.issueId !== dotRequest.issueId ||
           receipt.payload?.dotRequestId !== dotRequest.requestId)) {
         throw conflict("requestId was reused for another task.");
+      }
+      if (receipt && linkRequest && (receipt.companyId !== linkRequest.companyId ||
+          receipt.agentId !== linkRequest.agentId || receipt.source !== "automation" ||
+          receipt.idempotencyKey !== linkRequest.idempotencyKey || receipt.payload?.issueId !== linkRequest.issueId ||
+          receipt.payload?.linkId !== linkRequest.linkId || receipt.payload?.messageId !== linkRequest.messageId)) {
+        throw conflict("Primary agent link wake receipt was reused for another message.");
       }
       if (receipt && museRequest && (receipt.companyId !== museRequest.companyId ||
           receipt.agentId !== museRequest.agentId || receipt.source !== "assignment" ||
@@ -5054,6 +5113,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           requestedByActorId: opts.requestedByActorId ?? null,
           source,
           triggerDetail,
+          durablePrimaryAgentLinkRequest: linkRequest ?? null,
           reader,
         });
       if (!queuedResponsibleUserId) {
@@ -7632,6 +7692,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     const queuedRunId = randomUUID();
     const queueOutcome = await db.transaction(async (tx) => {
+      await assertPrimaryAgentLinkAuthority(tx as unknown as Db);
       await notifyRunDispatch(tx, { companyId: agent.companyId, agentId, issueId: readNonEmptyString(enrichedContextSnapshot.issueId),
         runId: readNonEmptyString(enrichedContextSnapshot.issueId) ? undefined : queuedRunId });
       await tx.execute(
