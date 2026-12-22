@@ -387,10 +387,12 @@ describe("without the setting on the process that holds the page", () => {
     const wire = createDb(database.connectionString, { maxConnections: 1 });
     onTestFinished(() => wire.$client.end({ timeout: 0 }));
     const received = new Map(runs.map(run => [run.runId, [] as Array<number | string>]));
-    const fence = randomUUID(), exited = Promise.withResolvers<void>();
+    const fence = randomUUID();
+    let passed!: () => void;
+    const exited = new Promise<void>(resolve => { passed = resolve; });
     await wire.$client.listen(DATABASE_WORK_CHANNEL, raw => {
       const notice = JSON.parse(raw) as { topic: string; hints?: string[] };
-      if (notice.topic === fence) exited.resolve();
+      if (notice.topic === fence) passed();
       if (notice.topic !== "live-events") return;
       for (const packet of notice.hints ?? []) {
         for (const [kind, event] of JSON.parse(packet)[5]) {
@@ -409,7 +411,7 @@ describe("without the setting on the process that holds the page", () => {
     await controller.tell({ do: "server-shutdown" });
     await controller.finish(true);
     await db.execute(sql`select pg_notify(${DATABASE_WORK_CHANNEL}, ${JSON.stringify({ topic: fence })})`);
-    await exited.promise;
+    await exited;
     const all = [...received.values()].flat();
     const live = all.filter(value => typeof value === "number").length;
     const ended = all.filter(value => value === "succeeded").length;
