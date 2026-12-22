@@ -2,6 +2,7 @@ import { and, eq, isNull } from "drizzle-orm";
 import {
   chatActions,
   chatGitHubConfigurations,
+  chatGitHubReleaseAlarms,
   chatGitHubReleaseEdges,
   chatGitHubReleaseHeadClaims,
   type Db,
@@ -149,6 +150,25 @@ export async function appendGitHubReleaseEdge(
   return row?.position ?? null;
 }
 
+/** The owner and read-back compete for one resolution. Only the winner closes the drain alarm. */
+export async function recordGitHubReleasePcrResolution(
+  tx: Transaction,
+  scope: ReleaseScope,
+  headSha: string | null,
+  attemptKey: string,
+  resolution: { kind: "pcr_pass" | "pcr_non_pass" | "pcr_resolved"; detail: Record<string, unknown> },
+) {
+  const position = await appendGitHubReleaseEdge(tx, scope, {
+    headSha, source: "pcr", sourceKey: `${attemptKey}:resolved`, ...resolution,
+  });
+  if (position === null) return false;
+  await tx.update(chatGitHubReleaseAlarms).set({ resolvedAt: new Date() }).where(and(
+    eq(chatGitHubReleaseAlarms.companyId, scope.companyId), eq(chatGitHubReleaseAlarms.endpointId, scope.endpointId),
+    eq(chatGitHubReleaseAlarms.alarmKey, `pcr:${scope.pullNumber}:${attemptKey}`),
+    isNull(chatGitHubReleaseAlarms.resolvedAt)));
+  return true;
+}
+
 /**
  * PCR's own publications, for a repository whose release step is not `off`.
  * An intent edge is committed before the `/check-runs` request; the outcome
@@ -189,14 +209,15 @@ export function githubReleasePcrEdges(db: Db, scope: ReleaseScope, headSha: stri
      * exactly what it sent: record its outcome without sending it again. It
      * takes the attempt's one resolution key, the one the owner's resolution
      * uses, so it is recorded once, and only while the attempt is unresolved.
+     * The resolution also closes the attempt's alarm.
      */
     async readBack(commit: <R>(write: (tx: Transaction) => Promise<R>) => Promise<R>, attempt: string,
       conclusion: string | null) {
       await commit(async tx => {
         const writes = await unresolvedGitHubReleasePcrWrites(tx, { ...scope, headSha });
         if (!writes.some(write => write.attemptKey === attempt)) return;
-        await appendGitHubReleaseEdge(tx, scope, { headSha, source: "pcr",
-          kind: conclusion === "success" ? "pcr_pass" : "pcr_non_pass", sourceKey: `${attempt}:resolved`,
+        await recordGitHubReleasePcrResolution(tx, scope, headSha, attempt, {
+          kind: conclusion === "success" ? "pcr_pass" : "pcr_non_pass",
           detail: { conclusion, readBack: true } });
       });
     },

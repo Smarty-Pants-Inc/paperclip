@@ -51,6 +51,7 @@ import {
   appendGitHubReleaseEdge,
   githubRepositoryRelease,
   githubWriteFailure,
+  recordGitHubReleasePcrResolution,
   stageGitHubReleaseWork,
   unresolvedGitHubReleasePcrWrites,
   type ReleaseScope,
@@ -1165,13 +1166,9 @@ export function githubReleaseService(db: Db, fetchImpl: typeof fetch = fetch) {
       if (!repository) return null;
       const scope = { companyId: input.companyId, endpointId: input.endpointId, repositoryId: input.repositoryId,
         repository, pullNumber: input.pullNumber };
-      await appendGitHubReleaseEdge(tx, scope, { headSha: write.headSha, source: "pcr", kind: "pcr_resolved",
-        sourceKey: `${input.attemptKey}:resolved`, actorId: null,
-        detail: { landed: input.landed, resolvedBy: input.actorUserId, note: input.note } });
-      await tx.update(chatGitHubReleaseAlarms).set({ resolvedAt: new Date() }).where(and(
-        eq(chatGitHubReleaseAlarms.companyId, input.companyId), eq(chatGitHubReleaseAlarms.endpointId, input.endpointId),
-        eq(chatGitHubReleaseAlarms.alarmKey, `pcr:${input.pullNumber}:${input.attemptKey}`),
-        isNull(chatGitHubReleaseAlarms.resolvedAt)));
+      const recorded = await recordGitHubReleasePcrResolution(tx, scope, write.headSha, input.attemptKey, {
+        kind: "pcr_resolved", detail: { landed: input.landed, resolvedBy: input.actorUserId, note: input.note } });
+      if (!recorded) return null;
       await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "user", actorId: input.actorUserId,
         action: "chat_github.release_pcr_write_resolved", entityType: "chat_github_release_pcr_write",
         entityId: `${input.repositoryId}:${input.pullNumber}:${input.attemptKey}`,

@@ -98,8 +98,8 @@ export type GitHubReviewCheckStanding = { newest: boolean; claimed: readonly str
  *   correction of it; a new status or another review starts a new run.
  * - An older review writes only its own unfinished run, while no newer review
  *   has claimed it. Otherwise it steps aside (`superseded`).
- * - A write whose reply was lost is read back where it landed, even below a
- *   newer run, so its release ledger attempt is settled once (`landed`).
+ * - A write whose reply was lost is read back where GitHub's listing still
+ *   shows it, so its release ledger attempt is settled once (`landed`).
  */
 export function githubReviewCheckAttempt(
   runs: readonly GitHubReviewCheckRun[],
