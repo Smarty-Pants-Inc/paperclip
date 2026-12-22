@@ -208,18 +208,20 @@ describe.skipIf(!support.supported)("a card an agent addresses to a person", () 
   });
 
   it.each([["private", "tool"], ["private", "route"], ["ordinary", "tool"], ["ordinary", "route"]] as const)(
-    "an instance admin who belongs to another company only can't be named (%s task, by the %s), since they could never answer", async (kind, way) => {
+    "an instance admin who isn't an active member here can't be named (%s task, by the %s), since they could never answer", async (kind, way) => {
       const g = await garden();
       const other = await garden();
       const task = kind === "private" ? (await g.privateTask("task")).task : await g.newTask({});
       const ask = await g.work(task.id);
       const membership = and(eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, g.stranger));
       const before = await g.grants();
-      for (const leaves of ["was never a member", "left"] as const) {
+      for (const leaves of ["was never a member", "left", "belongs to no company"] as const) {
         const mine = and(membership, eq(companyMemberships.companyId, g.companyId));
         if (leaves === "left") await g.db.insert(companyMemberships).values({ companyId: g.companyId, principalType: "user", principalId: g.stranger, membershipRole: "owner", status: "archived" });
         else await g.db.delete(companyMemberships).where(mine);
-        expect((await g.db.select().from(companyMemberships).where(and(membership, eq(companyMemberships.companyId, other.companyId))))).toHaveLength(1);
+        const elsewhere = and(membership, eq(companyMemberships.companyId, other.companyId));
+        if (leaves === "belongs to no company") await g.db.delete(companyMemberships).where(membership);
+        expect(await g.db.select().from(companyMemberships).where(elsewhere)).toHaveLength(leaves === "belongs to no company" ? 0 : 1);
         await g.db.insert(instanceUserRoles).values({ userId: g.stranger, role: "instance_admin" });
         try {
           expect(await g.reads(g.stranger, task.id), "their own page").toBe(404);

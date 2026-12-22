@@ -20934,6 +20934,7 @@ export function issueRoutes(
           agentId: actor.agentId,
           userId: actor.actorType === "user" ? actor.actorId : null,
         },
+        { requireMemberAddressee: true }, // Fork: a person an agent names must be able to answer.
       );
 
       await logActivity(db, {

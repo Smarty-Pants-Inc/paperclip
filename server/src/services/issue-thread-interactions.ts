@@ -262,6 +262,8 @@ type CreateInteractionOptions = {
   allowAgentHumanOnlyQuestion?: boolean;
   replayAcceptedInteractionIds?: readonly string[];
   requireAcceptedReplay?: boolean;
+  /** Fork: the runner tool and the agent's API route. The person an agent names must belong to the task's company, or no page lets them answer. */
+  requireMemberAddressee?: boolean;
   /** Runs once, in the insert transaction, only when this call created the card (never on an idempotent replay). */
   afterInsertInTransaction?: (tx: Db, row: IssueThreadInteractionRow) => Promise<void>;
 };
@@ -1086,16 +1088,17 @@ async function assertAgentNamedAddresseeAllowed(
   issue: { id: string; companyId: string },
   issueRow: Record<string, unknown>,
   userId: string,
+  requireMember: boolean,
 ) {
   await assertInteractionAddresseeUserAvailable(tx, issue, issueRow, userId);
   const actor = interactionAddresseeActor(userId);
   // Every page and answer route lets a signed-in person into their own companies only, an instance admin too, while the
-  // decisions here allow an instance admin everywhere. A card for one from another company could never be answered.
-  // An instance admin who belongs to no company at all stays allowed, as before.
-  if (actor.source !== "local_implicit") {
-    const memberships = await tx.select({ companyId: companyMemberships.companyId, status: companyMemberships.status })
-      .from(companyMemberships).where(and(eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userId)));
-    if (memberships.length > 0 && !memberships.some(({ companyId, status }) => companyId === issue.companyId && status === "active")) {
+  // decisions here allow an instance admin everywhere. Without a membership here they could never open or answer the card.
+  if (requireMember && actor.source !== "local_implicit") {
+    const [member] = await tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, issue.companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userId), eq(companyMemberships.status, "active"))).limit(1);
+    if (!member) {
       throw unprocessable("The person in addresseeUserId is not an active member of this company, so they could never answer. No card was made.",
         { code: "interaction_addressee_user_unavailable" });
     }
@@ -5885,7 +5888,7 @@ export function issueThreadInteractionService(
             throw conflict("Cannot create an interaction on a closed issue");
           }
           if (agentNamedUserId) {
-            await assertAgentNamedAddresseeAllowed(tx as unknown as Db, issue, issueRow, agentNamedUserId); // Fork: an agent's card shares nothing.
+            await assertAgentNamedAddresseeAllowed(tx as unknown as Db, issue, issueRow, agentNamedUserId, options.requireMemberAddressee === true); // Fork: an agent's card shares nothing.
           } else if (data.addresseeUserId) {
             await assertInteractionAddresseeUserAvailable(tx as unknown as Db, issue, issueRow, data.addresseeUserId);
           }
