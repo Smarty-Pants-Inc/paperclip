@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
@@ -36,7 +37,7 @@ import { notifyRoutineExecutionStatus } from "./routine-execution-status-notific
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
-import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
+import { gitStateSaveRest, infrastructureRetryDelayMs, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
@@ -202,6 +203,31 @@ export function requiresCrashResume(evidence: Record<string, unknown>): boolean 
 }
 
 export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.fork.js";
+
+/** Fork: the bounded, jittered transient delay for a task's n-th stage-upload continuation in the window. */
+function stageUploadContinuationDelayMs(sourceRunId: string, n: number): number {
+  const sample = createHash("sha256").update(`stage-upload-continuation:${sourceRunId}:${n}`)
+    .digest().readUInt32BE(0) / 0xffffffff;
+  return infrastructureRetryDelayMs(n, sample);
+}
+
+/** Fork: how many continuations of this task came from a stage-upload loss in the rolling window. */
+async function stageUploadContinuationCount(tx: Pick<Db, "select">, input: { companyId: string; issueId: string; now: Date }): Promise<number> {
+  const since = new Date(input.now.getTime() - FRESH_CONTINUATION_WINDOW_MS);
+  const rows = await tx.select({ recordedAt: sql<string>`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}'`,
+    errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
+    .from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+      sql`${heartbeatRuns.id}::text = ${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}'`))
+    .where(and(eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}' > ${since.toISOString()}`)).limit(64);
+  return rows.filter(row => {
+    const recordedAt = new Date(String(row.recordedAt));
+    return Number.isFinite(recordedAt.getTime()) && recordedAt.getTime() > since.getTime()
+      && failedAtRunnerStageUpload({ errorCode: row.errorCode, error: row.error });
+  }).length;
+}
 
 /**
  * A native run that failed only because a controller's lease or hand-over did not complete (`failedOnlyOnControllerLease`),
@@ -1188,6 +1214,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   let primaryId: string;
   const continuationDelivery = delivery === "recorded" ? "pending" : "not_requested";
+  // Fork: a run lost at the Runner stage upload starts again only after the bounded transient retry delay,
+  // counted across this task's stage-upload continuations in the current window. No new stored key: the
+  // continuation delivery pass and its scheduler already honor continuationDeliveryRetryAt.
+  const stageUploadRetryAt = continuationDelivery === "pending" && failedAtRunnerStageUpload(run)
+    ? new Date(now.getTime() + stageUploadContinuationDelayMs(run.id,
+        await stageUploadContinuationCount(tx, { companyId, issueId: issue.id, now }) + 1))
+    : null;
+  const continuationRetryEvidence = stageUploadRetryAt ? { continuationDeliveryRetryAt: stageUploadRetryAt.toISOString() } : {};
   if (ownerHold) {
     primaryId = ownerHold.id;
     // After a restore without a turn, one hold stays active as the person's wait:
@@ -1204,7 +1238,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
           evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
             ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
             [GIT_STATE_RESTORED_KEY]: { sourceRunId: run.id, restoredAt: now.toISOString() },
-            ...(primary ? { freshContinuation, continuationDelivery }
+            ...(primary ? { freshContinuation, continuationDelivery, ...continuationRetryEvidence }
               : { continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: ownerHold.id }) },
         }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
         continue;
@@ -1219,7 +1253,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         resolutionNote: "continued_fresh_from_last_saved",
         evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
-          ...(primary ? { freshContinuation, continuationDelivery }
+          ...(primary ? { freshContinuation, continuationDelivery, ...continuationRetryEvidence }
             : { continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: ownerHold.id }) },
       }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
     }
@@ -1229,7 +1263,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       returnOwnerAgentId: run.agentId, cause: FRESH_CONTINUATION_CAUSE, fingerprint: `fresh-continuation:${run.id}`,
       nextAction: USER_TEXT, resolutionNote: "continued_fresh_from_last_saved", resolvedAt: now, attemptCount: 1,
       evidence: { runId: run.id, originalFailureCode: run.errorCode ?? null, executionReconciliation: reconciliation,
-        freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
+        freshContinuationSettlement: settlement, freshContinuation, continuationDelivery, ...continuationRetryEvidence } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
   }
   const settleCoordinator = Boolean(
