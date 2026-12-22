@@ -6751,10 +6751,19 @@ impl CodexCommandExecutor {
                         .provider
                         .as_ref()
                         .and_then(|provider| provider.last_output_age_ms());
+                    let last_rpc_frames = self
+                        .provider
+                        .as_ref()
+                        .map(|provider| provider.recent_rpc_frames())
+                        .unwrap_or_default();
                     let stderr_tail = self
                         .provider
                         .as_mut()
                         .map(|provider| provider.recent_stderr_tail());
+                    let exit_path = self
+                        .provider
+                        .as_ref()
+                        .map(|provider| provider.exit_path_diagnostic(exit_code, signal));
                     self.provider = None;
                     if !success {
                         let state = self
@@ -6774,6 +6783,8 @@ impl CodexCommandExecutor {
                                 "signal": signal,
                                 "lastOutputAgeMs": last_output_age_ms,
                                 "stderrTail": stderr_tail,
+                                "lastRpcFrames": last_rpc_frames,
+                                "exitPath": exit_path,
                                 "processGeneration": process_generation,
                             }),
                         });

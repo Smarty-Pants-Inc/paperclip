@@ -478,6 +478,7 @@ import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
+import { announceSameTaskRoute } from "@/lib/open-route.fork";
 
 
 const LazyIssuesList = lazy(() =>
@@ -7546,11 +7547,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         location.search,
       );
       const taskPath = createIssueDetailPath(canonicalRef);
+      const pathname = taskCompany
+        ? `/${taskCompany.issuePrefix}${taskPath}`
+        : taskPath;
+      // Fork: loadedIssue is this route's task, so an open being timed continues.
+      announceSameTaskRoute(location.pathname, pathname);
       navigate(
         {
-          pathname: taskCompany
-            ? `/${taskCompany.issuePrefix}${taskPath}`
-            : taskPath,
+          pathname,
           search: legacyQuery ? "" : location.search,
           hash: location.hash,
         },

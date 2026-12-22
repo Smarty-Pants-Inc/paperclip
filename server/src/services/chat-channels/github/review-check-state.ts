@@ -265,10 +265,15 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     // Read the delivery's few comments first. A join lets the planner walk
     // the agent's whole run history by creation time; a known comment list
     // uses the wake-comment index, and no comment means no run to find.
+    // A review the review sweep started again has a request of its own. An
+    // older check of the same head reads that request's run, so it never
+    // binds the first attempt's ended run to the new attempt.
+    const reviewDeliveryId: unknown = review.event?.deliveryId;
+    const sweptAgain = typeof reviewDeliveryId === "string" && reviewDeliveryId.startsWith("review-sweep:");
     const commentIds = [...new Set((await deliveryCommentsStatement(db).execute({
       companyId: action.companyId,
       endpointId: action.endpointId,
-      deliveryId: event.deliveryId,
+      deliveryId: sweptAgain ? reviewDeliveryId : event.deliveryId,
     })).map(link => link.commentId!))];
     if (commentIds.length) {
       [run] = await wakeCommentRunStatement(db).execute({
