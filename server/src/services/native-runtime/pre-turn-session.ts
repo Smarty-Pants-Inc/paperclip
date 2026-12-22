@@ -1,8 +1,10 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
+import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { inspectStagedRunAttachmentHeader, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
-import { agentTaskSessions, chatConversations, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations,
+import { agentTaskSessions, chatConversations, heartbeatRunEvents, heartbeatRuns, issueComments, nativeRunFinalizations,
   nativeRunResults, nativeRunnerCheckpoints, toolInvocations, type Db } from "@paperclipai/db";
 import { failedOnlyOnControllerLease } from "../continuation-cause.js";
 import { failedAtRunnerStageUpload } from "./kept-restart-source.fork.js";
@@ -24,7 +26,7 @@ export async function preTurnFailure(db: Reader, input: Source, legacy = false) 
     mode: heartbeatRuns.runtimeMode, createdAt: heartbeatRuns.createdAt, sessionIdBefore: heartbeatRuns.sessionIdBefore,
     adapter: sql<string | null>`${heartbeatRuns.runnerProfileJson}#>>'{adapterDispatch,adapterType}'`,
     errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
-    contextSnapshot: heartbeatRuns.contextSnapshot,
+    contextSnapshot: heartbeatRuns.contextSnapshot, person: heartbeatRuns.responsibleUserId,
     adopted: sql<boolean>`${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery' is not null`,
     resultJson: heartbeatRuns.resultJson, sessionIdAfter: heartbeatRuns.sessionIdAfter,
     checkpoint: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint'`,
@@ -142,6 +144,18 @@ export async function preTurnRetrySession(db: Reader, input: Required<Source>, l
   // Fork: the restart lane checks the effective person at preparation. A
   // pre-selection process loss has no checkpoint of its own to pin over it.
   if (fromScheduler && source.mode === "legacy" && source.errorCode === "process_lost") return null;
+  // Fork: a failed opening may already carry somebody else's instruction.
+  // Only the interrupted person's own comments qualify for this exception.
+  const context = source.contextSnapshot;
+  const ids = [...new Set([...queuedCommentIdsFromRunContext(context), context?.wakeCommentId, context?.commentId]
+    .filter((id): id is string => typeof id === "string" && !!id))];
+  if (ids.length) {
+    if (!source.person || !ids.every(isUuidLike)) return null;
+    const own = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), inArray(issueComments.id, ids),
+      eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, source.person), isNull(issueComments.deletedAt)));
+    if (own.length !== ids.length) return null;
+  }
   const saved = await savedTaskSession(db, input, lockWriter);
   if (!saved || saved.createdAt > source.createdAt || (source.sessionId && source.sessionId !== saved.sessionId)) return null;
   return { id: saved.id, lastRunId: saved.lastRunId, sessionId: saved.sessionId, driverKind: saved.driverKind };
