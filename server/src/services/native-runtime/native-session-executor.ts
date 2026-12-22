@@ -267,6 +267,7 @@ import {
 import { cp, lstat, readFile, readdir, readlink, stat, symlink } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, lockNativeRunnerCheckpointOwner, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointError, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { REMOTE_CONTROLLER_LEASE_MS, REMOTE_RUNNER_RECONNECT_GRACE_MS, localRunnerProcessReconnectGraceMs } from "./native-runner-recovery-contract.js";
 import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
@@ -26654,7 +26655,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     "stderr",
                     `[paperclip-runner] remote checkpoint read interrupted (attempt ${attempt} of ${attempts}); reading the settled state again\n`,
                   ), REMOTE_CHECKPOINT_CAPTURE_RETRY_MS, allowTransportRetry,
-                ).catch(error => {
+                ).catch(async error => {
                   // Fork: one lost signed GET on the private copy. Start with
                   // empty staging, recheck the exact cut before transfer, and
                   // retain the live and copied journal checks after it. Keep
@@ -26665,6 +26666,10 @@ async function createRunnerdBackendWithinSessionClaim(
                   logger.warn({ runId: runCtx.execution.binding.runId, httpStatus: diagnostic?.httpStatus,
                     retryAfterMs: Number.isSafeInteger(retryAfterMs) ? retryAfterMs : undefined },
                     "Repeating the exited idle Runner's private capture after a lost signed download");
+                  // The SDK hint may pace this already authorized read, never grant it.
+                  if (typeof retryAfterMs === "number" && Number.isInteger(retryAfterMs) && retryAfterMs >= 1 && retryAfterMs <= 10_000) {
+                    await delay(retryAfterMs, undefined, { signal: input.executionContext?.signal });
+                  }
                   return captureSettledState(2);
                 });
                 // Only the real suspended save publishes a transferred directory.
