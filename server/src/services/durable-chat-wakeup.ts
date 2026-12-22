@@ -81,7 +81,7 @@ export async function authorizeCommittedChatResponse(
   await authority(tx, input);
 }
 
-type InboundChatSenderAuthority = (tx: Db, input: { companyId: string; issueId: string; commentId: string }) => Promise<boolean>;
+type InboundChatSenderAuthority = (input: { companyId: string; issueId: string; commentId: string }) => Promise<boolean>;
 
 const inboundChatSenderAuthorities = new WeakMap<Db, InboundChatSenderAuthority>();
 
@@ -93,23 +93,19 @@ export function registerInboundChatSenderAuthority(db: Db, authority: InboundCha
   };
 }
 
-export function inboundChatSenderAuthority(db: Db): InboundChatSenderAuthority | undefined {
-  return inboundChatSenderAuthorities.get(db);
+/** The messages of one run whose senders may no longer start work. An incoming message locks its sender's identity and
+ * then the task, so ask this before the task is locked; each message is asked on its own and holds nothing afterwards. */
+export async function refusedInboundChatMessages(db: Db, input: { companyId: string; issueId: string; commentIds: string[] }): Promise<Set<string>> {
+  const authority = inboundChatSenderAuthorities.get(db);
+  const refused = new Set<string>();
+  if (!authority) return refused;
+  for (const commentId of input.commentIds) {
+    if (!(await authority({ companyId: input.companyId, issueId: input.issueId, commentId }))) refused.add(commentId);
+  }
+  return refused;
 }
 
-/** The same question for every message of one run, in a transaction of its own because the answer waits for row locks. */
-export async function inboundChatSendersMayStart(db: Db, input: { companyId: string; issueId: string; commentIds: string[] }): Promise<boolean> {
-  const authority = inboundChatSenderAuthority(db);
-  if (!authority) return true;
-  return db.transaction(async (tx) => {
-    for (const commentId of input.commentIds) {
-      if (!(await authority(tx as unknown as Db, { companyId: input.companyId, issueId: input.issueId, commentId }))) return false;
-    }
-    return true;
-  });
-}
-
-/** A chat run on a task in review is not checked out; its setup asks the chat about every sender instead. */
+/** A chat run on a task in review is not checked out. When none of its messages may start work, its setup refuses it, not the claim. */
 export function isReviewedChatRun(issueStatus: string | null | undefined, source: unknown): boolean {
   return issueStatus === "in_review" &&
     CHAT_PROVIDERS.some((provider) => source === `chat:${provider}` || source === `chat:${provider}:recovery`);

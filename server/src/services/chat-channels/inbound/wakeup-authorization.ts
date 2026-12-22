@@ -362,17 +362,19 @@ export function createInboundWakeAuthority(db: Db, options: WakeAuthorityOptions
     return current;
   }
 
-  /** At a run's start: may the sender of this message still start work? True for a message that is not inbound chat. */
-  async function inboundSenderMayStart(tx: DbOrTransaction, input: { companyId: string; issueId: string; commentId: string }) {
-    const [source] = await tx.select({ endpoint: chatEndpoints, delivery: chatDeliveries, authorUserId: issueComments.authorUserId })
+  /** At a run's start: may the sender of this message still start work? True for a message that is not inbound chat.
+   * It takes an incoming message's locks in a transaction of its own, so the caller must not hold the task's row. */
+  async function inboundSenderMayStart(input: { companyId: string; issueId: string; commentId: string }) {
+    const [source] = await db.select({ endpoint: chatEndpoints, delivery: chatDeliveries, authorUserId: issueComments.authorUserId })
       .from(chatMessageLinks)
       .innerJoin(issueComments, and(eq(issueComments.id, chatMessageLinks.commentId), eq(issueComments.issueId, input.issueId)))
       .innerJoin(chatDeliveries, and(eq(chatDeliveries.id, chatMessageLinks.deliveryId), eq(chatDeliveries.companyId, input.companyId)))
       .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatDeliveries.endpointId), eq(chatEndpoints.companyId, input.companyId)))
       .where(and(eq(chatMessageLinks.companyId, input.companyId), eq(chatMessageLinks.commentId, input.commentId),
         eq(chatMessageLinks.direction, "inbound"))).limit(1);
-    if (!source?.delivery.principalId) return true;
-    const access = await lockCurrentPrincipalAuthorization(tx, source.endpoint, source.delivery.principalId);
+    const principalId = source?.delivery.principalId;
+    if (!source || !principalId) return true;
+    const access = await db.transaction(tx => lockCurrentPrincipalAuthorization(tx, source.endpoint, principalId));
     // An automatic GitHub request runs for the policy's user, not its sender's; admission already judged that policy.
     return access.allowed && (isGitHubAutomaticDelivery(source.delivery) || Boolean(source.delivery.normalizedEvent.githubIssue)
       || access.userId === source.authorUserId);

@@ -18,7 +18,7 @@ import { describeEmbeddedPostgres, makeMessage, makeThread } from "./providers.j
 
 // A chat message can wait before its run starts: for a server slot, or behind the task's running turn. The run's
 // claim asks the chat again whether each message's sender may still start work, and drops only the messages whose
-// sender may not. A run on a task in review is not refused at the claim: its setup asks the same question, and fails it.
+// sender may not. When none is left on a task in review, the run's setup asks the same question and fails it.
 // Real PostgreSQL, chat service, heartbeat and child processes; the slot is held by a real turn.
 describeEmbeddedPostgres("the sender of a queued chat message at the start of its run", () => {
   const h = createChatChannelHarness();
@@ -90,7 +90,7 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
   }
 
   async function linkedSender(companyId: string, endpointId: string, externalId: string, userId: string) {
-    const now = await member(companyId, userId);
+    const now = userId === "owner-user" ? new Date() : await member(companyId, userId);
     const [principal] = await h.db.insert(chatExternalPrincipals)
       .values({ companyId, provider: "slack", providerAccountId: "T-PAPERCLIP", externalId }).returning();
     await h.db.insert(chatIdentityLinks).values({ companyId, endpointId, principalId: principal!.id, paperclipUserId: userId, status: "linked", confirmedAt: now });
@@ -172,6 +172,28 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     else await expectRefusedBySetup(queued!.id, f.turn);
   }, 240_000);
 
+  it.each(["first", "last"])("two chat identities of one person on a task in review: the %s message's identity goes to another account", async moved => {
+    const f = await slackChat();
+    await linkedSender(f.companyId, f.slack.endpoint.id, "USECOND", "owner-user");
+    const freeSlot = await fullServer(f.companyId, f.replacementAgentId, f.heartbeat, f.turn);
+    const [first, last] = moved === "first" ? ["UBOARD", "USECOND"] : ["USECOND", "UBOARD"];
+    await f.say("500.1", "draft the notes", first);
+    await f.say("500.2", "use the March figures", last);
+    const issueId = await f.issueId();
+    const comments = await h.readIssueCommentsByIssueId(issueId);
+    const kept = comments.find(comment => comment.body.includes(moved === "first" ? "March figures" : "draft the notes"))!;
+    await toReview(issueId);
+    const waiting = await runsOf(issueId);
+    expect(waiting.map(run => run.status)).toEqual(["queued"]);
+    expect(extractWakeCommentIds(waiting[0]!.contextSnapshot)).toHaveLength(2);
+    await f.linkAnotherAccount();
+    await freeSlot();
+
+    const ran = (await runsOf(issueId)).filter(run => f.turn.executed().includes(run.id));
+    expect(ran[0]!.id).toBe(waiting[0]!.id);
+    expect(new Set(ran.flatMap(run => extractWakeCommentIds(run.contextSnapshot)))).toEqual(new Set([kept.id]));
+  }, 240_000);
+
   // None of these ends the sender's access, so none may drop the message.
   it.each(["the connection is paused, then resumed", "another writer holds the connection", "another writer holds the sender's link"])(
     "keeps a message at its run's start while %s", async change => {
@@ -209,6 +231,48 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
       expect((await runsOf(issueId)).map(run => [run.id, run.status])).toEqual([[queued!.id, "succeeded"]]);
       expect(f.turn.executed().filter(id => id === queued!.id)).toHaveLength(1);
     }, 240_000);
+
+  // An incoming message locks its sender's identity, then the task. The claim of that sender's waiting run asks about
+  // the same identity and locks the same task, so it must not hold the task while it asks.
+  it("a second message that arrives while the first one's run is being claimed: neither ends in a deadlock", async () => {
+    const f = await slackChat();
+    const freeSlot = await fullServer(f.companyId, f.replacementAgentId, f.heartbeat, f.turn);
+    await f.say("500.1", "draft the notes");
+    const issueId = await f.issueId();
+    const [queued] = await runsOf(issueId);
+    expect(queued).toMatchObject({ status: "queued", startedAt: null });
+    const deadlocks = async () => Number((await h.db.execute(sql`select deadlocks from pg_stat_database where datname = current_database()`))[0]!.deadlocks);
+    const waiting = async () => (await h.db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`)).length;
+    const before = await deadlocks();
+
+    // Someone else's short write on the task puts the two in line: the claim first, then the message.
+    const held = Promise.withResolvers<void>(), done = Promise.withResolvers<void>();
+    const writer = h.db.transaction(async tx => {
+      await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+      held.resolve();
+      await done.promise;
+    });
+    await held.promise;
+    const freed = freeSlot();
+    let second: Promise<void> | undefined;
+    try {
+      await vi.waitFor(async () => expect(await waiting()).toBeGreaterThan(0), wait);
+      const claimWaits = await waiting();
+      second = f.say("500.2", "use the March figures");
+      await vi.waitFor(async () => expect(await waiting()).toBeGreaterThan(claimWaits), wait);
+    } finally { done.resolve(); }
+    await Promise.all([writer, second, freed]);
+    await f.heartbeat.resumeQueuedRuns();
+    await f.heartbeat.drainActiveRunExecutions();
+
+    expect(await deadlocks()).toBe(before);
+    const comments = await h.readIssueCommentsByIssueId(issueId);
+    for (const text of ["draft the notes", "March figures"]) expect(comments.filter(comment => comment.body.includes(text))).toHaveLength(1);
+    const ran = (await runsOf(issueId)).filter(run => f.turn.executed().includes(run.id));
+    expect(ran[0]!.id).toBe(queued!.id);
+    const read = ran.flatMap(run => extractWakeCommentIds(run.contextSnapshot));
+    for (const comment of comments.filter(comment => comment.authorUserId)) expect(read).toContain(comment.id);
+  }, 240_000);
 
   it("messages merged behind a running turn: only the message of the sender who kept access runs", async () => {
     const f = await slackChat();
