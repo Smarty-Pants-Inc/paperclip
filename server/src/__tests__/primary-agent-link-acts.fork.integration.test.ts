@@ -2136,6 +2136,15 @@ const support = await getEmbeddedPostgresTestSupport();
         .field("issueCommentId", commentId).attach("file", Buffer.from("Change its model."), { filename: "note.txt", contentType: "text/plain" });
       expect(res.status, JSON.stringify(res.body)).toBe(201);
     };
+    // A file can't be added to a comment of another company: that comment is not even found.
+    const ada = await linkedPerson("Ada");
+    const ownChat = await ada.message();
+    const elsewhere = await company(a, "Cedar");
+    const [foreignIssue] = await a.db.insert(issues).values({ companyId: elsewhere, title: "Another company's task" }).returning();
+    const [foreignComment] = await a.db.insert(issueComments).values({ companyId: elsewhere, issueId: foreignIssue!.id, body: "Theirs." }).returning();
+    const refused = await request(a.origin).post(`/api/companies/${w.oa}/issues/${ownChat.issueId}/attachments`).set(asPerson(ada.userA))
+      .field("issueCommentId", foreignComment!.id).attach("file", Buffer.from("x"), { filename: "note.txt", contentType: "text/plain" });
+    expect([refused.status, refused.body.error]).toEqual([404, "Issue comment not found"]);
     const outcomes: Record<string, unknown> = {};
     for (const [name, step] of [["edit", edit], ["file", file]] as const) {
       for (const by of ["signed in", "board key"] as const) {

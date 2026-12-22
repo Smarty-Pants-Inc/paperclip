@@ -16817,6 +16817,7 @@ export function issueService(db: Db) {
               .where(
                 and(
                   eq(issueComments.id, input.issueCommentId),
+                  eq(issueComments.companyId, issue.companyId),
                   isNull(issueComments.deletedAt),
                 ),
               )

@@ -399,7 +399,7 @@ export async function primaryAgentLinkActOrigin(tx: Db, input: { context: RunCon
       eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.runtimeMode, "native"),
       or(eq(heartbeatRuns.nativeIssueId, source.id), eq(heartbeatRuns.issueId, source.id)), ne(heartbeatRuns.id, run.id),
       lte(heartbeatRuns.createdAt, run.createdAt),
-      sql`${generation} is not distinct from (select this_run.context_snapshot -> 'conversationSessionGeneration' from heartbeat_runs this_run where this_run.id = ${run.id})`,
+      sql`${generation} is not distinct from (select this_run.context_snapshot -> 'conversationSessionGeneration' from heartbeat_runs this_run where this_run.id = ${run.id} and this_run.company_id = ${run.companyId})`,
     )).limit(1);
     if (earlier) throw sessionReset();
   }
