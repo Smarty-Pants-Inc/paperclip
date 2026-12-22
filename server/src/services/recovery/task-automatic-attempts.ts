@@ -1,7 +1,7 @@
 import { and, desc, eq, gte, inArray, or, sql } from "drizzle-orm";
 import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
 import { ASSIGNED_WORK_CONTINUED_ACTION, AUTOMATIC_RETRY_REASONS, SCHEDULER_TRANSIENT_RETRY_REASON, freshContinuationTimes, startedOrPendingAutomaticRetry } from "./continuation-ledger.js";
-import { notFreshContinuationRun } from "./continuation-ledger.js";
+import { immediateRecoveryRun, nextConsecutiveContinuation, notFreshContinuationRun } from "./continuation-ledger.js";
 import { CONTINUATION_CAP, CONTINUATION_CAP_WINDOW_MS } from "./assigned-work-invariant.js";
 import { STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE } from "./stranded-succeeded-in-progress.js";
 
@@ -10,7 +10,7 @@ export const PAUSED_FOR_AUTOMATIC_WORK = "pausedForAutomaticWork";
 
 export async function taskAutomaticAttempts(db: Db, companyId: string, issueId: string, at: Date) {
   const since = new Date(at.getTime() - CONTINUATION_CAP_WINDOW_MS);
-  const [continuations, transientRetries] = await Promise.all([
+  const [continuations, transientRetries, immediateRecoveries] = await Promise.all([
     db.select({ createdAt: activityLog.createdAt, outcome: sql<string | null>`${activityLog.details}->>'outcome'` }).from(activityLog).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
       eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION), gte(activityLog.createdAt, since),
@@ -27,18 +27,35 @@ export async function taskAutomaticAttempts(db: Db, companyId: string, issueId: 
       notFreshContinuationRun(issueId, since),
       startedOrPendingAutomaticRetry()))
       .orderBy(desc(heartbeatRuns.createdAt)).limit(64),
+    db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+      immediateRecoveryRun(), gte(heartbeatRuns.createdAt, since), startedOrPendingAutomaticRetry()))
+      .orderBy(desc(heartbeatRuns.createdAt)).limit(64),
   ]);
   const freshRecords = await freshContinuationTimes(db, companyId, issueId, since);
   const sweepFresh = freshRecords.filter(record => record.trigger === "assigned_work").map(record => record.at);
   const fresh = freshRecords.filter(record => record.trigger !== "assigned_work").map(record => record.at);
-  const sweep = [...continuations.map(row => row.createdAt), ...sweepFresh];
+  // Fork: a successor the release starts itself is a continuation like the sweep's, never a bounded retry.
+  const immediate = immediateRecoveries.map(row => row.createdAt);
+  const sweep = [...continuations.map(row => row.createdAt), ...sweepFresh, ...immediate];
   const others = [...transientRetries.map(row => row.createdAt), ...fresh];
   const all = [...sweep, ...others];
-  const started = [...continuations.filter(row => row.outcome !== "not_started").map(row => row.createdAt), ...sweepFresh, ...others];
+  const started = [...continuations.filter(row => row.outcome !== "not_started").map(row => row.createdAt), ...sweepFresh, ...immediate, ...others];
   return { continuations: sweep, all, started };
 }
 
 export async function transientRetryWithinTaskCap(db: Db, companyId: string, issueId: string, at: Date) {
   const attempts = await taskAutomaticAttempts(db, companyId, issueId, at);
-  return attempts.continuations.length === 0 || attempts.started.length < CONTINUATION_CAP;
+  if (attempts.continuations.length > 0 && attempts.started.length >= CONTINUATION_CAP) return false;
+  return !(await nextConsecutiveContinuation(db, companyId, issueId)).spent;
+}
+
+/** Fork: whether a failed run's release may start the next run at once. It obeys the hourly and the consecutive
+ * limit of the other lanes and their spacing; past them, the sweep, the bounded retry and the fresh continuation decide
+ * when the task goes on. */
+export async function immediateRecoveryWithinTaskCap(db: Db, companyId: string, issueId: string, at: Date) {
+  const attempts = await taskAutomaticAttempts(db, companyId, issueId, at);
+  if (attempts.started.length >= CONTINUATION_CAP) return false;
+  const next = await nextConsecutiveContinuation(db, companyId, issueId);
+  return !next.spent && !(next.notBefore && next.notBefore > at);
 }

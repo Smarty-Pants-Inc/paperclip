@@ -95,6 +95,7 @@ import { issueRecoveryActionService } from "../../../services/issue-recovery-act
 import { readContinuationAttempt } from "../../../services/recovery/run-liveness-continuations.js";
 import { admitExplicitNativeContinuation } from "../../../services/explicit-native-continuation.js";
 import { inSavedOrder } from "../../../services/conversation-owed-input.js";
+import { immediateRecoveryWithinTaskCap } from "../../../services/recovery/task-automatic-attempts.js";
 import { withRecoveryContext } from "../../../services/recovery/status-only-context.js";
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
@@ -2111,6 +2112,12 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // Drain independently authorized input normally. Only the recovery
         // tail (immediate or review) would act on this attempt's authority.
         if (run.issueId && lockedIssueIds.includes(run.issueId) && await refuseCapRetry(tx, run)) {
+          runSnapshot.automaticRecoveryRefused = true;
+        }
+        // Fork: the immediate successor obeys the task's own limits on automatic starts.
+        if (!runSnapshot.automaticRecoveryRefused && contextIssueId && lockedIssueIds.includes(contextIssueId)
+          && ["failed", "timed_out", "cancelled"].includes(run.status)
+          && !await immediateRecoveryWithinTaskCap(tx, input.companyId, contextIssueId, input.now)) {
           runSnapshot.automaticRecoveryRefused = true;
         }
         const candidateIssues = lockedIssueIds.length === 0

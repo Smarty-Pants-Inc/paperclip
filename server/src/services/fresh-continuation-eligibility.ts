@@ -9,6 +9,7 @@ import { RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES, continuationCauseIsSy
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
+import { serverRetryWakeSql } from "./recovery/continuation-ledger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 const object = (value: unknown): Record<string, unknown> =>
@@ -290,6 +291,7 @@ export function freshContinuationCheckDue(now: Date) {
       and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is null
       and (exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${issueRecoveryActions.companyId}
           and w.requested_by_actor_type = 'user' and w.status <> 'cancelled'
+          and not ${serverRetryWakeSql({ payload: sql`w.payload`, idempotencyKey: sql`w.idempotency_key` })}
           and w.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text
           and extract(epoch from w.requested_at) * 1000 > coalesce((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,checkedAt}')::bigint, 0))
         or exists (select 1 from ${issueComments} c where c.company_id = ${issueRecoveryActions.companyId}

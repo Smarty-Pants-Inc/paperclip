@@ -80,6 +80,7 @@ import { logActivity } from "../activity-log.js";
 import { readContinuationAttempt } from "../recovery/index.js";
 import type { StrandedWorkspaceRetry } from "../recovery/service.js";
 import { workspaceWaitContext } from "../recovery/run-context-read.js";
+import { nextConsecutiveContinuation } from "../recovery/continuation-ledger.js";
 import { transientRetryWithinTaskCap } from "../recovery/task-automatic-attempts.js";
 import { withRecoveryContext } from "../recovery/status-only-context.js";
 import {
@@ -689,8 +690,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               opts?.random,
             )
           : null;
+    // Fork: the last tries of a task that keeps failing are spread, on this lane too.
+    const spacedUntil = computedBaseSchedule && transientIssueId !== null
+      ? (await nextConsecutiveContinuation(db, run.companyId, transientIssueId)).notBefore : null;
     const baseSchedule = computedBaseSchedule
-      ? { ...computedBaseSchedule, maxAttempts }
+      ? { ...computedBaseSchedule, maxAttempts, ...(spacedUntil && spacedUntil > computedBaseSchedule.dueAt
+        ? { dueAt: spacedUntil, delayMs: spacedUntil.getTime() - now.getTime() } : {}) }
       : null;
     const transientRecovery =
       (retryReason === BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON
