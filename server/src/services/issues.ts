@@ -4,6 +4,7 @@ import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
+import { PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
@@ -4863,6 +4864,9 @@ export async function ensureAssignmentIssueAccessGrant(
   actor: { agentId?: string | null; userId?: string | null },
 ) {
   if (issue.visibility !== "private") return null;
+  // The thread of a primary agent link is its person's and their current primary agent's by its kind. A grant would
+  // add nothing, outlive a replaced agent, and name the thread and the agent in the company's feed.
+  if (issue.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND) return null;
   const subject = issue.assigneeAgentId
     ? { subjectType: "agent" as const, subjectId: issue.assigneeAgentId }
     : issue.assigneeUserId
@@ -12941,9 +12945,12 @@ export function issueService(db: Db) {
           }
         }
 
-        // A private root is private by its own mark. Inherited privacy and the welcome chat pass.
+        // A private root is private by its own mark. Inherited privacy and the welcome chat pass, and so does the thread of
+        // a person's primary agent link: the server alone makes it, no request or plugin can name its kind, and an open one
+        // would show one company's words to everybody in the other.
         if (issueData.visibility === "private" && !inheritedPrivateSubtree && !inPrivateProject && !inPrivateChannel &&
-          !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId) &&
+          !(issueData.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND && issueData.originId)) {
           assertNewPrivateRootAllowed("task");
         }
 
@@ -13608,6 +13615,16 @@ export function issueService(db: Db) {
         }
       } else if (data.scope === "chat") {
         throw unprocessable("Non-conversation issues cannot have scope 'chat'");
+      }
+      if (existing.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND) {
+        // The server owns a link thread's identity: its person, its primary agent, its privacy and its place.
+        const fixed = ["assigneeAgentId", "assigneeUserId", "responsibleUserId", "visibility", "projectId", "parentId",
+          "channelId", "originKind", "originId", "privacyParentIssueId", "conversationAgentId", "conversationUserId"] as const;
+        const requested = data as Record<string, unknown>;
+        const current = existing as unknown as Record<string, unknown>;
+        if (fixed.some((field) => requested[field] !== undefined && requested[field] !== current[field])) {
+          throw unprocessable("A primary agent link thread keeps its person, its primary agent and its privacy");
+        }
       }
 
       const {

@@ -79,6 +79,7 @@ import {
   // Agent
   submitAgentCommentarySchema,
   sendChatMessageSchema,
+  sendPrimaryAgentLinkMessageSchema,
   markIssueReadSchema,
   agentCommentaryQuerySchema,
   AGENT_PALETTE_IDS,
@@ -1883,6 +1884,7 @@ function resolveOperationAuthLevel(
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
   if (key === "POST /api/companies/{companyId}/primary-agents/{userId}/messages") return "agent_heartbeat";
+  if (key === "GET /api/agents/me/primary-agent-links" || key === "POST /api/agents/me/primary-agent-links/{linkId}/messages") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
@@ -2481,6 +2483,8 @@ const linkChangeLimit = {
   ...r.tooManyRequests,
   description: "link_change_limit: 60 changes in the last hour, counted separately for personal stops and restarts and for admin changes and ends on each half, and for each switch per company. Changes that cut contact count but are never refused at the limit.",
 };
+// A switch or a half has a fixed number of recorded changes for good; past it only a change that cuts contact is saved.
+const linkChangesUsedUp = { ...r.conflict, description: "link_limit: this half or switch has reached its 4,096 recorded changes. Changes that cut contact are never refused." };
 const linkAuditTooLarge = { ...r.unprocessable, description: "link_audit_too_large: audit entry exceeds 8 KiB" };
 
 registry.registerPath({
@@ -2495,6 +2499,7 @@ registry.registerPath({
   },
   responses: {
     200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
+    409: linkChangesUsedUp,
     422: { ...linkAuditTooLarge, description: "link_audit_too_large: enabling would write an audit entry over 8 KiB" },
     429: linkChangeLimit,
   },
@@ -2508,12 +2513,12 @@ const primaryAgentLinkPersonNote = "The signed-in person only (a session, or the
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/primary-agent-links", tags: ["primary-agent-links"],
   summary: "Make a link between a person's primary agents in this company and another company",
-  description: `${primaryAgentLinkAdminNote} Makes this company's half of the link for the named local person and the other company (on this server or another, given as an https origin). Answers 201 for a new half. For a half that exists for this person and other company it answers 200 and changes nothing (created false, remade false), in any state; it remakes it (remade true) only after a recorded end (membership ended, primary agent replaced) with a checkedAt later than the end, and never clears a person's or an admin's stop. Refusals: 409 peer_conflict (with the existing link) or link_limit, 422 links_disabled, company_setting_off, kill_switch_on, member_inactive, no_primary_agent, self_link, invalid_peer_server, no_public_origin, checked_at_in_future or link_field_too_long, 429 link_change_limit on remake.`,
+  description: `${primaryAgentLinkAdminNote} Makes this company's half of the link for the named local person and the other company (on this server or another, given as an https origin). Answers 201 for a new half. For a half that exists for this person and other company it answers 200 and changes nothing (created false, remade false), in any state; it remakes it (remade true) only after a recorded end (membership ended, primary agent replaced) with a checkedAt later than the end, and never clears a person's or an admin's stop. Refusals: 409 peer_conflict (with the existing link) or link_limit, 422 links_disabled, company_setting_off, kill_switch_on, member_inactive, no_primary_agent, self_link, invalid_peer_server, peer_server_not_approved, no_public_origin, checked_at_in_future, link_field_too_long or link_audit_too_large, 429 link_change_limit on remake.`,
   request: { params: primaryAgentLinkParams, body: jsonBody(makePrimaryAgentLinkSchema) },
   responses: {
     200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
-    409: { ...r.conflict, description: "peer_conflict or link_limit (company or peer company at capacity)" },
-    422: { ...r.unprocessable, description: "Cannot make this link, including link_field_too_long" },
+    409: { ...r.conflict, description: "peer_conflict, or link_limit (the company or the peer company at capacity, or a remake past the half's 4,096 recorded changes)" },
+    422: { ...r.unprocessable, description: "Cannot make this link: one of the codes above, from links_disabled to link_field_too_long and link_audit_too_large" },
     429: linkChangeLimit,
   },
 });
@@ -2546,7 +2551,7 @@ for (const [action, summary] of [
     request: { params: primaryAgentLinkItemParams, body: jsonBody(primaryAgentLinkEmptyBodySchema) },
     responses: {
       200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
-      ...(action === "admin-restart" ? { 422: linkAuditTooLarge, 429: linkChangeLimit } : {}),
+      ...(action === "admin-restart" ? { 409: linkChangesUsedUp, 422: linkAuditTooLarge, 429: linkChangeLimit } : {}),
     },
   });
 }
@@ -2554,12 +2559,12 @@ for (const [action, summary] of [
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/primary-agent-links/{linkId}/reissue", tags: ["primary-agent-links"],
   summary: "Re-issue a primary agent link half",
-  description: `${primaryAgentLinkAdminNote} Clears "needs re-issue", re-binds the half to this server's current address and says hello. A new address for the other server needs a checkedAt later than the half's (422 checked_at_required) and passes the same checks as a make; it keeps every stop and drops the old confirmation and all waiting work. 409 peer_conflict, 422 invalid_peer_server, links_disabled, link_field_too_long or link_audit_too_large, 429 link_change_limit.`,
+  description: `${primaryAgentLinkAdminNote} Clears "needs re-issue", re-binds the half to this server's current address and says hello. A new address for the other server needs a checkedAt later than the half's (422 checked_at_required) and passes the same checks as a make; it keeps every stop and drops the old confirmation and all waiting work. 409 peer_conflict (with the existing link) or link_limit, 422 links_disabled, no_public_origin, invalid_peer_server, peer_server_not_approved, checked_at_in_future, checked_at_required, self_link, company_setting_off, kill_switch_on, member_inactive, no_primary_agent, link_field_too_long or link_audit_too_large, 429 link_change_limit.`,
   request: { params: primaryAgentLinkItemParams, body: jsonBody(reissuePrimaryAgentLinkSchema) },
   responses: {
     200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
-    409: r.conflict,
-    422: { ...r.unprocessable, description: "Cannot re-issue this link, including link_field_too_long or link_audit_too_large" },
+    409: { ...r.conflict, description: "peer_conflict (a new address), or link_limit (the half's 4,096 recorded changes are used up)" },
+    422: { ...r.unprocessable, description: "Cannot re-issue this link: one of the codes above, from links_disabled to link_field_too_long and link_audit_too_large" },
     429: linkChangeLimit,
   },
 });
@@ -2583,7 +2588,7 @@ for (const [action, summary] of [
     request: { params: primaryAgentLinkItemParams, body: jsonBody(primaryAgentLinkEmptyBodySchema) },
     responses: {
       200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound,
-      ...(action === "restart" ? { 429: linkChangeLimit } : {}),
+      ...(action === "restart" ? { 409: linkChangesUsedUp, 429: linkChangeLimit } : {}),
     },
   });
 }
@@ -2591,27 +2596,29 @@ for (const [action, summary] of [
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/primary-agent-account-links", tags: ["primary-agent-links"],
   summary: "Link my own accounts in two companies",
-  description: `${primaryAgentLinkPersonNote} With peer.server omitted, or this server's own origin, both halves are checked and written together: peer.userId must be the caller, who must be an active member with a primary agent in both companies. With another server, claimToken is required: the person mints it signed in on that server, which checks it before it writes its half; a refused claim removes a half this call made. Answers 201 when a half was made, else 200. Never clears a stored stop. 409 peer_conflict or link_limit, 422 self_link, peer_server_not_approved, claim_required, no_public_origin, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent, 502 when the other server gives no usable answer; its own refusal keeps its status and code.`,
+  description: `${primaryAgentLinkPersonNote} With peer.server omitted, or this server's own origin, both halves are checked and written together: peer.userId must be the caller, who must be an active member with a primary agent in both companies. With another server, claimToken is required: the person mints it signed in on that server, which checks it before it writes its half; a refused claim removes a half this call made. Answers 201 when a half was made, else 200. Never clears a stored stop. 403 not_link_person for another person's account on this server. 409 peer_conflict (with the existing link, or link null when the account is linked with somebody else) or link_limit, 422 self_link, invalid_peer_server, peer_server_not_approved, claim_required, no_public_origin, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent, link_field_too_long or link_audit_too_large. The other server's refusal keeps its status and code: 401 assertion_invalid, 403 or 404 claim_invalid, 404 no_link, 409 claim_replayed, claim_expired, peer_conflict, link_limit, paused or stopped, 422 for what is missing there. 502 when it gives no usable answer.`,
   request: { params: primaryAgentLinkParams, body: jsonBody(makeOwnAccountLinkSchema) },
-  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: { ...r.conflict, description: "peer_conflict or link_limit (a company at capacity, here or on the other server)" }, 422: r.unprocessable, 429: linkChangeLimit, 502: { description: "The other server gave no usable answer" } },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: { ...r.unauthorized, description: "Not signed in, or assertion_invalid: the other server refused this server's signed statement" }, 403: { ...r.forbidden, description: "signed_in_person_required, not_link_person, or claim_invalid from the other server" }, 404: { ...r.notFound, description: "Company not found, or claim_invalid or no_link from the other server" }, 409: { ...r.conflict, description: "peer_conflict, link_limit (a company at capacity, here or on the other server, or a half's 4,096 recorded changes), or the other server's claim_replayed, claim_expired, paused or stopped" }, 422: { ...r.unprocessable, description: "Cannot link these accounts: one of the codes above" }, 429: linkChangeLimit, 502: { description: "The other server gave no usable answer: unreachable or invalid_answer" } },
 });
 
 registry.registerPath({
   method: "post", path: "/api/companies/{companyId}/primary-agent-account-links/claims", tags: ["primary-agent-links"],
   summary: "Mint a claim for linking my account here from another server",
-  description: `${primaryAgentLinkPersonNote} A single-use token for the named account and company on the other server, valid 10 minutes and shown only in this answer; this server stores its hash. A new claim for the same pair replaces an unused one. 409 peer_conflict once a claim for the pair was accepted, link_limit at 64 claims of one person in a company. 422 self_link, peer_server_not_approved, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent.`,
+  description: `${primaryAgentLinkPersonNote} A single-use token for the named account and company on the other server, valid 10 minutes and shown only in this answer; this server stores its hash. A new claim for the same two companies replaces the one before it, used or not: with it the person links again after a lost answer or an end. 409 peer_conflict only when the person already has a link there, or a used claim, for another account than the one named; link_limit at 64 claims of one person in a company. 422 self_link, invalid_peer_server, peer_server_not_approved, links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or link_field_too_long.`,
   request: { params: primaryAgentLinkParams, body: jsonBody(createAccountLinkClaimSchema) },
-  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: { ...r.conflict, description: "peer_conflict (another account over there is linked already) or link_limit (64 claims)" }, 422: { ...r.unprocessable, description: "Cannot make a claim: one of the codes above" } },
 });
 
 registry.registerPath({
   method: "post", path: "/api/primary-agent-link-exchange", tags: ["primary-agent-links"],
   summary: "A call from the other server of a primary agent link",
-  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation. 401 assertion_invalid, 404 no_link, 409 stopped, paused, stale_generation or statement_replayed, 413 body_too_large, 422 envelope_invalid, 429 statement_limit (more current statements for one half than its cap of 20).",
+  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation; for account_link also the ids of the half and of the claim; for message, whether it is new here. For every kind: 400 or 422 envelope_invalid, 401 assertion_invalid, 404 no_link, 409 stopped or paused, 413 body_too_large, 503 server_error while the sender's link key set cannot be read. For hello and stop also 409 stale_generation or statement_replayed, 429 statement_limit (more current statements for one half than its cap of 20). For account_link also 403 or 404 claim_invalid, 409 claim_replayed, claim_expired, peer_conflict or link_limit, 422 links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or no_public_origin, 429 link_change_limit. For message also 409 stale_generation, message_id_conflict or link_limit, 429 link_rate_limited.",
   request: { body: jsonBody(primaryAgentLinkExchangeEnvelopeSchema) },
   responses: {
-    200: r.ok(), 401: r.unauthorized, 404: r.notFound, 409: r.conflict, 413: r.payloadTooLarge, 422: r.unprocessable,
-    429: { ...r.tooManyRequests, description: "statement_limit: no free or reusable statement slot on this half" },
+    200: r.ok(), 400: { ...r.badRequest, description: "envelope_invalid: the body could not be read" }, 401: r.unauthorized,
+    403: { ...r.forbidden, description: "claim_invalid" }, 404: r.notFound, 409: r.conflict, 413: r.payloadTooLarge, 422: r.unprocessable,
+    429: { ...r.tooManyRequests, description: "statement_limit (no free or reusable statement slot on this half), link_change_limit (a person's code would open an ended half again that has had 60 changes in the last hour) or link_rate_limited (its messages of the last hour)" },
+    503: { ...r.serverError, description: "server_error: the sender's link key set cannot be read now; the same call may be tried again" },
   },
 });
 
@@ -6810,6 +6817,25 @@ registry.registerPath({
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 429: r.tooManyRequests },
 });
 
+registry.registerPath({
+  method: "get", path: "/api/agents/me/primary-agent-links", tags: ["agents"],
+  summary: "List your links to your person's primary agents in other companies",
+  description: "Requires the calling primary agent's live, task-bound run, with standard credentials issued for the run's one responsible person, whose current primary agent the caller is. Returns that person's links in this company: the link id, the label the instance admin gave the other company, the state and the person's thread here. Workers and other people's primary agents are refused 403.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agents/me/primary-agent-links/{linkId}/messages", tags: ["agents"],
+  summary: "Send a message to your person's primary agent in another company",
+  description: "Text only, at most 20,000 characters. Others in the company may read what you send from an open task or from the chat; send something private from this link's thread. The same live-run, person and credential checks as the list (403 not_a_primary_agent, responsible_person_mismatch, run_not_task_bound or scoped_credential), plus: the link belongs to that person (403 not_link_person); the source task is public, the person's own chat with you, or this link's thread (403 source_private otherwise); the run's responsible person is the link's person (403 responsible_person_mismatch). The message is saved in the person's private thread here, then sent once; the receipt says delivered, refused, cancelled, undelivered or not_confirmed (the other server has not answered yet; it is retried). The same idempotencyKey from the same task returns the same message id and tries a waiting one again; with other text it is refused 409 idempotency_conflict. A stopped or paused link answers 409 link_stopped, link_paused or needs_reissue; 409 waits_for_person after ten answers without a word from the person, 409 link_limit at 100,000 messages of one half, 429 link_rate_limited at 120 in an hour, 413 message_too_long.",
+  request: {
+    params: z.object({ linkId: z.string().uuid() }),
+    body: jsonBody(sendPrimaryAgentLinkMessageSchema),
+  },
+  responses: { 200: r.ok(), 201: { ...r.ok(), description: "Message saved" }, 400: r.badRequest,
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 413: { ...r.payloadTooLarge, description: "message_too_long" }, 429: r.tooManyRequests },
+});
+
 const agentCommentaryAcknowledgementSchema = z.object({
   id: z.string().uuid(),
   kind: z.enum(["complaint", "suggestion"]),
@@ -8348,7 +8374,7 @@ registry.registerPath({
   tags: ["instance"],
   summary: "Update general instance settings",
   request: { body: jsonBody(patchInstanceGeneralSettingsSchema) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 429: linkChangeLimit },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: linkChangesUsedUp, 429: linkChangeLimit },
 });
 
 registry.registerPath({
@@ -8367,7 +8393,7 @@ registry.registerPath({
   summary: "Update experimental instance settings",
   description: `${EXPERIMENTAL_SETTINGS_PAGE} Requires instance-admin access or a trusted Cloud stack admin. Only instance admins can read or change principalAgentIds. Operator-hidden settings and Cloud-managed feature restrictions still apply. This does not grant access to other instance administration operations. Agent Chat is always on for every person on every instance and needs no setup. enableAgentChat is a retired compatibility key: it always reads true and written values are ignored. If someone asks to enable Agent Chat, tell them it is already on, since they are using it now; do not send them to a settings toggle.`,
   request: { body: jsonBody(patchInstanceExperimentalSettingsSchema) },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 429: linkChangeLimit },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: linkChangesUsedUp, 429: linkChangeLimit },
 });
 
 registry.registerPath({
