@@ -13,8 +13,8 @@ import { readTranscriptRequest } from "./read-transcript-request";
 
 const EVENT_PAGE_SIZE = 1_000;
 const EVENT_POLL_INTERVAL_MS = 2_000;
-// A chat's live line becomes ready within a second or two of the chat opening. A history read this young goes on through that;
-// an older one may hang on a connection that died with the socket, or in sleep, and starts again.
+// Once the live line has been lost, or the page has slept, a history read older than this may hang on a connection that died with
+// it, and starts again. A line that is only getting ready, however late, says nothing against a read under way.
 const YOUNG_READ_MS = 5_000;
 
 interface SavedNativeHistory {
@@ -107,6 +107,8 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
   const readStartedAtRef = useRef(new WeakMap<AbortSignal, number>());
   // A reader outlives a change of the live line's state, so it asks for the state as it is now.
   const streamHealthyRef = useRef(false);
+  const streamWasReadyRef = useRef(false);
+  const wakesRef = useRef(0);
   const interruptedReadsRef = useRef(new Set<string>());
   // Runs whose terminal status the socket delivered before the run list caught up.
   const endedRunsRef = useRef(new Set<string>());
@@ -130,6 +132,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     projectionCacheRef.current.clear(); cursorByRunRef.current.clear(); conversationOnlyByRunRef.current.clear();
     persistedEventsByRunRef.current.clear(); pendingEventsByRunRef.current.clear();
     setLiveEnvironmentByRun(new Map());
+    streamWasReadyRef.current = false;
     sequencesRef.current.clear(); gapPendingRef.current.clear(); setCatchingUpRunIds(new Set()); interruptedReadsRef.current.clear(); endedRunsRef.current.clear(); readThroughRef.current.clear();
   }, [options.companyId]);
   const stream = useTranscriptLiveStream(nativeRuns.filter(run => isLive(run.status)).map(run => run.id), options, event => {
@@ -190,9 +193,14 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
 
   useEffect(() => {
     streamHealthyRef.current = stream.healthy;
+    const woke = stream.wakes !== wakesRef.current;
+    wakesRef.current = stream.wakes;
     const context = [stream.healthy, stream.epoch, retryGeneration, options.enabled, options.companyId, queryClient];
     const changed = context.map((value, index) => value !== refreshContextRef.current[index]);
     const streamChanged = changed[0] || changed[1];
+    // The epoch moves when the line opens, closes or resyncs. Before the line was ever ready here, that is still the first opening.
+    const lineLost = woke || (changed[1]! && streamWasReadyRef.current);
+    if (stream.healthy) streamWasReadyRef.current = true;
     if (streamChanged) for (const run of nativeRuns) if (isLive(run.status)) readThroughRef.current.add(run.id);
     const refreshExisting = changed.slice(2).some(Boolean);
     refreshContextRef.current = context;
@@ -204,7 +212,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
     // Started again from the first row, a read under way would only fetch the same history twice.
     const readingNow = (id: string) => {
       const read = historyReadsRef.current.get(id);
-      return read !== undefined && Date.now() - (readStartedAtRef.current.get(read) ?? 0) < YOUNG_READ_MS;
+      return read !== undefined && (!lineLost || Date.now() - (readStartedAtRef.current.get(read) ?? 0) < YOUNG_READ_MS);
     };
     // Reconcile each run's reader, not the whole effect's shared lifetime.
     // Adding/removing a sibling or changing its status must not abort this run.
@@ -430,7 +438,7 @@ export function useNativeRunTranscripts(runs: readonly NativeRunTranscriptSource
       if (refreshExisting || changedModes.has(run.id) || interruptedReadsRef.current.has(run.id) || isLive(run.status)
         || hydratedStatusByRun.get(run.id)?.status !== run.status || errorsByRun.has(run.id) || sequence(run.id).needsCatchup) void refreshRun();
     }
-  }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, queryClient, savedHistory]);
+  }, [nativeRuns, retryGeneration, options.enabled, options.companyId, stream.healthy, stream.epoch, stream.wakes, queryClient, savedHistory]);
 
   const { transcriptByRun, activityLabelByRun, stopReturnedByRun, environmentStartupByRun } = useMemo(() => {
     const transcripts = new Map<string, TranscriptEntry[]>();

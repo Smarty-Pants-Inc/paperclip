@@ -2,11 +2,12 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
 import { json, setup } from "./agent-chat.shared";
 
 // Ours. A chat opened while a reply runs reads the history of the runs on screen. The page's live line for the running reply
-// becomes ready a moment later; that says nothing new about a finished run, so its history is not read a second time.
+// becomes ready a moment later, or much later on a slow phone; that says nothing new about a finished run, so its history is not
+// read a second time. Once that line has been ready and is lost, an old read may hang on the same dead connection and starts again.
 test.setTimeout(120_000);
 
 const FINISHED = 4;
@@ -44,36 +45,97 @@ async function seedRuns(companyId: string, agentId: string, issueId: string, gen
   return finished;
 }
 
-test("opening a chat while a reply runs reads each finished run's history once", async ({ page, request }) => {
+/** The page's live line, connected to the server only when told: no machine's speed decides what comes first, the line or a history. */
+async function heldLine(page: Page) {
+  let connect!: () => void, ready = 0;
+  const told = new Promise<void>(resolve => { connect = resolve; });
+  const open = new Set<WebSocketRoute>();
+  await page.routeWebSocket("**/api/companies/*/events/ws", async client => {
+    await told;
+    const server = client.connectToServer();
+    open.add(client);
+    server.onMessage(message => {
+      client.send(message);
+      if (String(message).includes('"live.subscribed"')) ready += 1;
+    });
+    client.onClose((code, reason) => { open.delete(client); void server.close({ code, reason }); });
+    server.onClose((code, reason) => { open.delete(client); void client.close({ code, reason }); });
+  });
+  const lose = () => Promise.all([...open].map(client => { open.delete(client); return client.close({ code: 1012, reason: "test" }); }));
+  return { connect, lose, ready: () => ready };
+}
+
+/** The reads of the runs' histories, each answered only when told. */
+async function heldHistories(page: Page) {
+  const reads: { run: string; ms: number; query: string }[] = [], started = Date.now();
+  let answer!: () => void;
+  const told = new Promise<void>(resolve => { answer = resolve; });
+  await page.route(/\/api\/heartbeat-runs\/[^/]+\/events/, async route => {
+    const url = new URL(route.request().url());
+    reads.push({ run: url.pathname.split("/")[3]!, ms: Date.now() - started, query: url.search });
+    const response = await route.fetch().catch(() => null);
+    await told;
+    if (response) await route.fulfill({ response }).catch(() => {});
+  });
+  return { reads, answer };
+}
+
+// Longer than the page trusts a read once its line is lost, and well inside the 15 s it gives one request.
+const OLD = 5_500;
+
+test("opening a chat while a reply runs reads each finished run's history once, however late the live line is ready", async ({ page, request }) => {
   const f = await setup(request);
   try {
     const chat = await json(await request.post(`/api/companies/${f.company.id}/chats/${f.agent.id}`, { data: {} }));
     const finished = await seedRuns(f.company.id, f.agent.id, chat.id, chat.conversationSessionGeneration, chat.conversationUserId);
-
-    // Each history answer takes a while, as a long one does on a real line: the live line is ready before it.
-    const reads: { run: string; ms: number; query: string }[] = [];
-    const started = Date.now();
-    await page.route(/\/api\/heartbeat-runs\/[^/]+\/events/, async route => {
-      const url = new URL(route.request().url());
-      reads.push({ run: url.pathname.split("/")[3]!, ms: Date.now() - started, query: url.search });
-      const answer = await route.fetch().catch(() => null);
-      await new Promise(resolve => setTimeout(resolve, 1_200));
-      if (answer) await route.fulfill({ response: answer }).catch(() => {});
-    });
+    const line = await heldLine(page), { reads, answer } = await heldHistories(page);
     await page.goto(`/${f.company.issuePrefix}/chats/${f.agent.id}`);
     await expect(page.getByText(`Answer ${FINISHED - 1}`, { exact: true })).toBeVisible({ timeout: 45_000 });
     await expect.poll(() => finished.filter(id => reads.some(read => read.run === id)).length, { timeout: 20_000 }).toBeGreaterThan(0);
+    await page.waitForTimeout(OLD);
+    line.connect();
+    await expect.poll(line.ready, { message: "the live line is ready", timeout: 20_000 }).toBeGreaterThan(0);
+    await page.waitForTimeout(500);
+    const readyAt = reads.length;
+    answer();
     await page.waitForTimeout(6_000); // Every read, and any second one, is out by now.
     const live = () => reads.filter(read => !finished.includes(read.run));
     const settledAt = live().length;
     await page.waitForTimeout(5_000); // Longer than two rounds of the poll that stands in for a live line that is not ready.
     const perRun = finished.map(id => reads.filter(read => read.run === id).map(read => `${read.ms}${read.query}`));
-    console.log("chat-history-read-once", JSON.stringify({ utc: new Date().toISOString(), finished: perRun, live: live().map(read => `${read.ms}${read.query}`) }));
+    console.log("chat-history-read-once", JSON.stringify({ utc: new Date().toISOString(), readsUntilReady: readyAt, finished: perRun, live: live().map(read => `${read.ms}${read.query}`) }));
     expect(Math.max(...perRun.map(list => list.length)), "reads of one finished run's history").toBe(1);
     expect(live().filter(read => read.query.includes("afterSeq=0&")).length, "reads of the running reply's history from its first row").toBe(1);
     expect(live().length - settledAt, "reads of the running reply while its live line is ready and brings nothing new").toBe(0);
   } finally {
     // The run that "is running" has no process behind it: end it in the database, where it was made.
+    const sql = database();
+    await sql`update heartbeat_runs set status = 'cancelled', finished_at = now() where company_id = ${f.company.id} and status = 'running'`
+      .finally(() => sql.end());
+    await f.restore();
+  }
+});
+
+test("a history read under way starts again when the live line is lost", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const chat = await json(await request.post(`/api/companies/${f.company.id}/chats/${f.agent.id}`, { data: {} }));
+    const finished = await seedRuns(f.company.id, f.agent.id, chat.id, chat.conversationSessionGeneration, chat.conversationUserId);
+    const line = await heldLine(page), { reads, answer } = await heldHistories(page);
+    line.connect();
+    await page.goto(`/${f.company.issuePrefix}/chats/${f.agent.id}`);
+    await expect(page.getByText(`Answer ${FINISHED - 1}`, { exact: true })).toBeVisible({ timeout: 45_000 });
+    const read = () => reads.filter(entry => entry.run === finished.at(-1));
+    await expect.poll(() => read().length, { timeout: 20_000 }).toBe(1);
+    await expect.poll(line.ready, { message: "the live line is ready", timeout: 20_000 }).toBeGreaterThan(0);
+    await page.waitForTimeout(OLD);
+    expect(read().length, "reads before the line is lost").toBe(1);
+    await line.lose();
+    // Sooner than the 15 s after which a request gives up by itself.
+    await expect.poll(() => read().length, { message: "reads after the line is lost", timeout: 5_000 }).toBe(2);
+    answer();
+    console.log("chat-history-read-again", JSON.stringify({ utc: new Date().toISOString(), reads: read().map(entry => `${entry.ms}${entry.query}`) }));
+  } finally {
     const sql = database();
     await sql`update heartbeat_runs set status = 'cancelled', finished_at = now() where company_id = ${f.company.id} and status = 'running'`
       .finally(() => sql.end());
