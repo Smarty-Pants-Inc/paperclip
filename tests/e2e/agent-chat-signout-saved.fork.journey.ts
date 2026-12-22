@@ -596,7 +596,8 @@ test("account switch never shows the previous account's saved agent-only chat", 
     try {
       await tab.goto(url, { waitUntil: "commit" });
       await expect.poll(() => identitySeen, { timeout: 30_000 }).toBe(true);
-      await expect.poll(() => frames.filter(frame => frame.chatMounted).length, { timeout: 30_000 }).toBeGreaterThan(60);
+      // The other person has no saved records, so the page waits for the identity answer before it opens the chat.
+      await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(60);
       const held = frames.map(frame => ({ ...frame, exposed: [...frame.exposed] }));
       const answerPromise = tab.waitForResponse(response => new URL(response.url()).pathname === "/api/auth/get-session", { timeout: 30_000 });
       identityGate.open();
