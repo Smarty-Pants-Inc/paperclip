@@ -159,8 +159,14 @@ async function operatorAuthorized(tx: Db, run: Run, actionId: string) {
  * authority to a replacement, regardless of the scheduler's retry reason. */
 export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">,
   reconciliationActionId?: string | null) {
-  if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE || !candidate.issueId) return false;
+  if (!candidate.scheduledRetryReason || !candidate.issueId) return false;
   const issueId = candidate.issueId;
+  if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE) {
+    // The second try has its own retry reason. Only its key says that it still carries a cap.
+    const [keyed] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
+      eq(heartbeatRuns.id, candidate.id), sql`${heartbeatRuns.contextSnapshot} ? ${CAP_START_RETRY_KEY}`));
+    if (!keyed) return false;
+  }
   return db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, candidate.companyId))).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
@@ -173,7 +179,9 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
       await hasNewerIssueRun(tx as unknown as Db, { companyId: run.companyId, issueId, runId: run.id })) return true;
     // The server recorded that this start did no provider work and that the next attempt takes a fresh box.
     // While nothing else waits on the task, the continuation keeps that second try, as any other run does.
-    const freshBoxNext = run.status === "failed" && readPredecessorRetirementFallback(run.resultJson) !== null;
+    // It has no third one: recovery's own next run knows nothing of the cap and would start over a later decision.
+    const freshBoxNext = run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && run.status === "failed" &&
+      readPredecessorRetirementFallback(run.resultJson) !== null;
     const result = await capStart(tx as unknown as Db, run, freshBoxNext ? "check" : "contention");
     if (result === "quiet") return false;
     if (result === "restored" && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })

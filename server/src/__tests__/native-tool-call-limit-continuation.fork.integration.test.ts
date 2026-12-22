@@ -16,7 +16,7 @@ import { firstPiCrashSession } from "../services/native-runtime/native-terminal-
 import { materializeNativeResumeRefusedContinuation } from "../services/native-runtime/native-provider-capacity-retry.js";
 import { reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
 import { recoveryService } from "../services/recovery/service.js";
-import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
+import { continueHeldExecutions, ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -1437,7 +1437,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   // The server's own start of a run, up to the hand-off to the Runner: there the previous run's Runner on the
   // reused box cannot be retired. The next attempt of an ordinary run then takes a fresh box by itself.
   it.each(["an ordinary retry", "quiet", "person Retry", "blocked while it waits", "blocked as its session opens",
-    "approval as its session opens", "blocked during the start"])(
+    "approval as its session opens", "blocked during the start", "second start fails too", "second start fails too, then blocked",
+    "second start fails too, then approval"])(
     "gives a cap continuation that only its old box stopped the same second try: %s", async order => {
       const { worker, issueId, runId, cap, due, routes, wakes, runs, processWorker } = await pendingCap(`old box, ${order}`);
       await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-opus-5-5" } }).where(eq(agents.id, worker));
@@ -1448,12 +1449,18 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: "transient_failure_retry" } }).where(eq(heartbeatRuns.id, cap.id));
       const block = () => issueService(db).updateForCompany(issueId, companyId,
         { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
+      const linkApproval = async () => {
+        const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+          requestedByAgentId: worker, payload: { title: "Proceed?" } }).returning();
+        await issueApprovalService(db).link(issueId, approval!.id, { userId });
+      };
       expect(await due()).toMatchObject({ outcome: "promoted" });
+      let previous = runId;
       const starting = heartbeatService(db, { beforeRunAttempt: async id => {
         await db.insert(environmentLeases).values({ ...box, heartbeatRunId: id, status: "active" });
         if (order === "blocked during the start") await block();
       }, nativeSessionBackendFactory: () => {
-        throw new NativePredecessorRetirementUnprovenError(runId, box.providerLeaseId, new Error("the transfer was refused"));
+        throw new NativePredecessorRetirementUnprovenError(previous, box.providerLeaseId, new Error("the transfer was refused"));
       } });
       await starting.resumeQueuedRunsForAgent(companyId, worker);
       await starting.drainActiveRunExecutions();
@@ -1478,6 +1485,35 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       // The box's provider has settled the failed start's hold on it; this fixture has no provider.
       await db.update(environmentLeases).set({ status: "retained", cleanupStatus: "success" }).where(and(
         eq(environmentLeases.heartbeatRunId, cap.id), eq(environmentLeases.provider, "sandbox")));
+      if (order.startsWith("second start fails too")) {
+        previous = cap.id;
+        await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: second!.id, now: second!.scheduledRetryAt! });
+        await starting.resumeQueuedRunsForAgent(companyId, worker);
+        await starting.drainActiveRunExecutions();
+        await db.update(environmentLeases).set({ status: "retained", cleanupStatus: "success" }).where(and(
+          eq(environmentLeases.heartbeatRunId, second!.id), eq(environmentLeases.provider, "sandbox")));
+        await processWorker();
+        // Recovery decides while the agent's only place is taken. The task changes before that place is free again.
+        const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker, responsibleUserId: userId,
+          status: "running", startedAt: new Date(), contextSnapshot: {} }).returning();
+        const recover = async (now: Date) => {
+          await reconcileSafeNativeReplacements(db, now);
+          await settleUnrecoverableExecutions(db, now);
+          await continueHeldExecutions(db, now);
+          await deliverReconciledExecutions(db, routes.heartbeat.wakeup);
+        };
+        await recover(new Date());
+        if (order.endsWith("then blocked")) await block();
+        if (order.endsWith("then approval")) await linkApproval();
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, other!.id));
+        await recover(new Date(Date.now() + 600_000));
+        await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+        await routes.heartbeat.drainActiveRunExecutions();
+        expect.soft((await later()).map(row => [row.id, row.status])).toEqual([[second!.id, "failed"]]);
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
+          action: order.endsWith("then blocked") ? "Wait for the release owner." : externalBlocker.unblockAction } });
+        return;
+      }
       if (!order.endsWith("as its session opens")) await processWorker();
       if (order === "blocked while it waits") await block();
       const request = order === "person Retry" ? await routes.boardRetry(issueId, second!.id, randomUUID()) : null;
@@ -1493,11 +1529,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
               runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }) as never,
             openSession: async () => {
               if (order.startsWith("blocked")) await block();
-              else {
-                const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
-                  requestedByAgentId: worker, payload: { title: "Proceed?" } }).returning();
-                await issueApprovalService(db).link(issueId, approval!.id, { userId });
-              }
+              else await linkApproval();
               return { identity: () => identity, capabilities: async () => capabilities,
                 events: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
                 startTurn: async () => { turns.push(binding.runId); return { turnId: "turn-1" }; }, steer: async () => {}, interrupt: async () => {},
