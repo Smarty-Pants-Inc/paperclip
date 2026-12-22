@@ -3,7 +3,8 @@ import { json } from "./agent-chat.shared";
 
 // A problem that solves itself while the person looks at their Inbox keeps its card, greyed, until they leave the page. It
 // used to vanish under their eyes. A card they close themselves leaves at once, as before.
-test("a problem that ends by itself keeps its place in the open Inbox, greyed, until the page is left", async ({ page, request }, info) => {
+for (const width of [1280, 393]) test(`a problem that ends by itself keeps its place in the open Inbox, greyed, until the page is left (${width}px)`, async ({ page, request }, info) => {
+  await page.setViewportSize({ width, height: 852 });
   const company = await json(await request.post("/api/companies", { data: { name: "Ended problems" } }));
   const preferences = await json(await request.get("/api/workspace-preferences/me"));
   await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: { ...preferences, coordinatorWorkspaceEnabled: true } }));
@@ -34,7 +35,10 @@ test("a problem that ends by itself keeps its place in the open Inbox, greyed, u
   const ended = card(titles[1]!);
   await expect(ended).toContainText("No longer stuck. Nothing for you to do.", { timeout: 30_000 });
   await expect(ended).toHaveAttribute("data-attention-ended", "true");
+  // Nothing untrue and nothing to press is left on it, also not for the keyboard.
   await expect(ended.getByRole("button")).toHaveCount(0);
+  await expect(ended.getByRole("link")).toHaveCount(0);
+  await expect(ended.getByText("Blocked", { exact: true })).toBeHidden();
   await expect(page.locator("[data-needs-you-summary]")).toHaveText("2 problems");
   expect(Math.abs((await card(titles[0]!).boundingBox())!.y - below!.y)).toBeLessThanOrEqual(1);
   await page.screenshot({ path: info.outputPath("ended.png"), fullPage: true });

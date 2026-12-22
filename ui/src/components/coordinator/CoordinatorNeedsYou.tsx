@@ -125,6 +125,8 @@ const EMPTY_VIEW_TEXT: Record<AttentionPersonalView, string> = {
   all: "No open cards for anyone.",
 };
 
+const SHOWN_WHEN_ENDED = { visibility: "visible" } as const;
+
 export function CoordinatorNeedsYou() {
   const { selectedCompanyId } = useCompany();
   const { userId } = useCoordinatorWorkspaceEnabled();
@@ -719,9 +721,13 @@ export function CoordinatorNeedsYou() {
     };
     const title = coordinatorCardTitle(item);
     const ended = !receipt && endedProblems.get(id)?.moving === true;
-    const detail = ended ? "No longer stuck. Nothing for you to do." : coordinatorCardDetail(item, attentionDetailLine(item));
+    const detail = coordinatorCardDetail(item, attentionDetailLine(item));
     // The ask, with one plain line under it (UI1).
-    const heading = <div className={cn("space-y-1.5", ANALYTICS_MASK_CLASS)}><h2>{title}</h2>{detail && !sameText(detail, title) ? <p role={ended ? "status" : undefined} className="text-sm text-muted-foreground">{detail}</p> : null}</div>;
+    // An ended card keeps the room of its old line, so that no card below it moves.
+    const heading = <div className={cn("space-y-1.5", ANALYTICS_MASK_CLASS)} style={ended ? SHOWN_WHEN_ENDED : undefined}><h2>{title}</h2>{ended
+      ? <div className="grid text-sm text-muted-foreground"><p role="status" className="col-start-1 row-start-1">No longer stuck. Nothing for you to do.</p>
+        <p aria-hidden="true" className="invisible col-start-1 row-start-1">{detail}</p></div>
+      : detail && !sameText(detail, title) ? <p className="text-sm text-muted-foreground">{detail}</p> : null}</div>;
     const footerContext = <AttentionObligationEvidence item={item} evidence={endedProblems.get(id)?.evidence ?? attentionObligationEvidence(obligations, item)} />;
     const type = attentionCardType(item);
     const requestContext = (
@@ -761,13 +767,13 @@ export function CoordinatorNeedsYou() {
       onClickCapture={openMentionedDocument}
       onMouseDownCapture={() => setSelectedCardId(item.id)}
       tabIndex={-1}
-      // Its actions keep their room, so the cards below do not move, but there is nothing left to press.
+      // Only what is still true stays in sight: the ask, struck off by its line. The rest keeps its room, out of reach.
       className={cn("coordinator-decision-card space-y-3 focus:outline-none", receipt && "hidden",
-        ended && "opacity-60 [&_button]:invisible [&_[data-slot=button]]:invisible [&_[data-needs-you-panel]]:invisible [&_[data-attention-obligation]]:invisible")}
+        ended && "opacity-60 [&>*]:invisible [&_button]:invisible")}
       data-attention-ended={ended || undefined}
       data-attention-card={receipt ? undefined : item.id} data-card-type={type} data-card-kind={needsYouSection(item) === "problems" ? "problem" : "decision"} data-reviewing={reviewing || undefined}
       data-keyboard-selected={!receipt && selectedCardId === item.id ? "true" : undefined}>
-      <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")}>
+      <div className={cn("flex", isMobile ? "flex-col" : "flex-wrap items-center justify-between gap-3")} style={ended ? SHOWN_WHEN_ENDED : undefined}>
         {isMobile ? [ownershipContext, requestContext] : [requestContext, ownershipContext]}
       </div>
       <AttentionForOtherGate item={item} currentUserId={userId} userLabelMap={userLabelMap}>
