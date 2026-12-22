@@ -67,6 +67,7 @@ export function dashboardConversationCondition(actor: AuthorizationActor | { typ
   return isCloudSupportSession(actor) ? sql<boolean>`(${personal} and ${issues.originKind} is distinct from 'skill_test')` : personal;
 }
 
+// A primary agent link half is the person's own: its activity shows only to them, and the company bus carries an invalidation.
 const entities = ["responsibility", "responsibility_area", "responsibility_dashboard_version", "primary_agent_link"];
 export function isDashboardActivity(entityType: unknown) {
   return typeof entityType === "string" && entities.includes(entityType);
@@ -81,6 +82,7 @@ export function dashboardActivityCondition(userId?: string | null) {
     when 'responsibility' then exists (select 1 from responsibilities r where r.id = ${entityUuid} and r.company_id = ${activityLog.companyId} and r.owner_user_id = ${userId})
     when 'responsibility_area' then exists (select 1 from responsibility_areas a where a.id = ${entityUuid} and a.company_id = ${activityLog.companyId} and a.owner_user_id = ${userId})
     when 'responsibility_dashboard_version' then exists (select 1 from responsibility_dashboard_versions v where v.id = ${entityUuid} and v.company_id = ${activityLog.companyId} and v.owner_user_id = ${userId})
+    when 'primary_agent_link' then exists (select 1 from primary_agent_links l where l.id = ${entityUuid} and l.company_id = ${activityLog.companyId} and l.user_id = ${userId})
     else false end)`;
 }
 
