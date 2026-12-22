@@ -568,13 +568,21 @@ export async function buildExecutionContinuation(input: {
   const newestByPerson = new Map<string | null, string>();
   for (const message of messages) if (isPersonMessage(message) && !message.deleted) newestByPerson.set(message.authorId, message.id);
   const newestOfAPerson = new Set(newestByPerson.values());
+  // Fork: a run that did not succeed and whose turn the provider never completed was cut in that turn. Nothing shows that
+  // the conversation a later run resumes holds what the turn carried, so its opening proves nothing; what the run itself
+  // counted as told before stays told. A failed turn's event is no proof: a lost Runner's turn gets one too.
+  const cutInTurn = async (run: { id: string; status: string }) => run.status !== "succeeded"
+    && !(await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId),
+      eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "turn.completed"))).limit(1)).length;
+  const previousCut = !!previousRun && !!accepted && await cutInTurn({ id: input.previousContextRunId!, status: previousRun.status });
+  let readRunCut = previousCut;
   /** The revisions a run's opening told its session of (its receipts, in the form it submitted) and those it carried
    * forward, and whether that is every message of its snapshot but the ones it owes. */
   const wholeDelivery = (run: { profile: Record<string, unknown>; envelope: Record<string, unknown>; opening: boolean;
-    generationEvent: string | null; warmAttached: boolean }) => {
+    cut: boolean; generationEvent: string | null; warmAttached: boolean }) => {
     const proven = new Map<string, string>();
-    const delivered = run.opening ? object(run.profile.nativeDeliveredContinuationMessages) : {};
-    const bootstrap = object(run.profile.nativeBootstrapDeliveredContinuationMessages);
+    const delivered = run.opening && !run.cut ? object(run.profile.nativeDeliveredContinuationMessages) : {};
+    const bootstrap = run.cut ? {} : object(run.profile.nativeBootstrapDeliveredContinuationMessages);
     const compact = typeof object(run.profile.nativeExecutionInput).continuationPrompt === "string";
     const submittedForm = !compact || run.warmAttached ? "delivered" : !run.generationEvent ? "both"
       : run.generationEvent === "session.started" ? "bootstrap" : "delivered";
@@ -588,7 +596,7 @@ export async function buildExecutionContinuation(input: {
     // thread proves nothing about the new one.
     const replacedThread = run.generationEvent === "session.started" && !run.warmAttached;
     const forms = (submittedForm === "both" ? ["delivered", "bootstrap"] as const : [submittedForm] as const)
-      .map(form => ({ whole: form === "bootstrap" ? bootstrap : delivered, history: run.opening ? readOpeningHistory(run.profile, form) : null }));
+      .map(form => ({ whole: form === "bootstrap" ? bootstrap : delivered, history: run.opening && !run.cut ? readOpeningHistory(run.profile, form) : null }));
     const told = (id: string, revision: string) => forms.every(({ whole, history }) => whole[id] === revision
       || (!!history && (history.of === "snapshot" || !!ownDelta?.has(id)) && history.owed[id] !== revision
         && !(history.cut[id] === revision && newestOfAPerson.has(id))));
@@ -600,7 +608,7 @@ export async function buildExecutionContinuation(input: {
     return { proven, accounted: forms.every(({ history }) => history !== null)
       || (!replacedThread && object(run.envelope.resumeDelta).historyAccounted === true) };
   };
-  let { proven: provenWhole, accounted: historyAccounted } = receiptWitness ? wholeDelivery({ profile: previousProfile, envelope: priorEnvelope, opening: taskOpening,
+  let { proven: provenWhole, accounted: historyAccounted } = receiptWitness ? wholeDelivery({ profile: previousProfile, envelope: priorEnvelope, opening: taskOpening, cut: previousCut,
     generationEvent: savingEventProviderId ? previousGeneration?.eventType ?? null : null, warmAttached: !!warmAttached })
     : { proven: new Map<string, string>(), accounted: false };
   const omitted = accepted && taskOpening && input.nativeSessionId && savingSessionId === input.nativeSessionId
@@ -671,6 +679,7 @@ export async function buildExecutionContinuation(input: {
       )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
     readEnvelope = lastAccepted ? object(lastAccepted.envelope) : null;
     readRun = lastAccepted ? { id: lastAccepted.id, status: lastAccepted.status, context: { [FIRST_TURN_QUEUED_INPUT_KEY]: lastAccepted.firstTurnQueuedInput } } : null;
+    readRunCut = !!lastAccepted && await cutInTurn(lastAccepted);
     // The run found delivered what its own receipt proves, as on the direct path: under its read state always, under an
     // event or its coverage when it recorded one.
     const foundProfile = object(lastAccepted?.profile);
@@ -686,7 +695,7 @@ export async function buildExecutionContinuation(input: {
       const attached = beforeAcceptance.some(event => event.type === "run.attached"
         && object(object(object(event.payload).prpEvent).payload).sameSession === true
         && object(object(object(event.payload).prpEvent).payload).runId === lastAccepted.id);
-      ({ proven: provenWhole, accounted: historyAccounted } = wholeDelivery({ profile: foundProfile, envelope: readEnvelope, opening: true, generationEvent, warmAttached: attached }));
+      ({ proven: provenWhole, accounted: historyAccounted } = wholeDelivery({ profile: foundProfile, envelope: readEnvelope, opening: true, cut: readRunCut, generationEvent, warmAttached: attached }));
       foundByReceipt = true;
     }
   }
@@ -696,7 +705,7 @@ export async function buildExecutionContinuation(input: {
   // them whole. A later edit, or a message cut at the first turn's limits, is still owed. Same evidence as firstTurnDeliveredSql (queued-comment-delivery.ts).
   const firstTurnReceipt = readRun ? readFirstTurnQueuedInputReceipt({ id: readRun.id, contextSnapshot: readRun.context }) : null;
   const firstTurnSealedAt = firstTurnReceipt ? Date.parse(firstTurnReceipt.claimedAt) : Number.NaN;
-  const joinedFirstTurn = (message: ExecutionContinuationEnvelope["messages"][number]) => !!firstTurnReceipt
+  const joinedFirstTurn = (message: ExecutionContinuationEnvelope["messages"][number]) => !!firstTurnReceipt && !readRunCut
     && Number.isFinite(firstTurnSealedAt) && firstTurnReceipt.commentIds.includes(message.id)
     // Only a message the first turn carried whole: a cut one still owes its rest.
     && !!firstTurnReceipt.wholeCommentIds?.includes(message.id)

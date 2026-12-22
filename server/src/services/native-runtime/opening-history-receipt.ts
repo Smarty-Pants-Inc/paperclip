@@ -39,6 +39,16 @@ const record = (value: unknown): Record<string, unknown> =>
 export const isPersonMessage = (message: Pick<Message, "authorType" | "createdByRunId">) =>
   message.authorType === "user" && !message.createdByRunId;
 
+/** The messages this turn must not only name: those the run was woken for, and a person's messages the conversation was never told of. */
+const mustTellIds = (continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">) =>
+  new Set([...(continuation.originCommentIds ?? []), ...(continuation.resumeDelta?.owedMessageIds ?? [])]);
+
+/** The messages that go whole in a later turn when an opening carries them cut. */
+export function messagesOwedWhole(continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">) {
+  const mustTell = mustTellIds(continuation);
+  return (message: Message) => isPersonMessage(message) || mustTell.has(message.id);
+}
+
 /** The receipt of one form, or null when the form left out a message without saying so: then only what it carried whole counts. */
 export function openingHistory(input: {
   of: OpeningHistory["of"];
@@ -51,7 +61,7 @@ export function openingHistory(input: {
   fitsShortTurn: (message: Message) => boolean;
 }): OpeningHistory | null {
   const shown = new Map(input.shown.map(message => [message.id, message]));
-  const mustTell = new Set([...(input.continuation.originCommentIds ?? []), ...(input.continuation.resumeDelta?.owedMessageIds ?? [])]);
+  const mustTell = mustTellIds(input.continuation), owedWhole = messagesOwedWhole(input.continuation);
   const cut: Revisions = {}, owed: Revisions = {};
   let leftOut = 0;
   for (const message of input.source) {
@@ -62,7 +72,7 @@ export function openingHistory(input: {
     } else if (carried.bodyTruncated === true) {
       // A person's cut message follows whole, and so does one the run was woken for. Only a message that no short turn
       // can hold stays cut once such a turn showed it.
-      const follows = (isPersonMessage(message) || mustTell.has(message.id)) && (input.of === "snapshot" || input.fitsShortTurn(message));
+      const follows = owedWhole(message) && (input.of === "snapshot" || input.fitsShortTurn(message));
       (follows ? owed : cut)[message.id] = message.updatedAt;
     }
   }

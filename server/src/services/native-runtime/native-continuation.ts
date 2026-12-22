@@ -2,6 +2,7 @@ import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePa
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
+import { messagesOwedWhole } from "./opening-history-receipt.js";
 
 /** Only new, authorized events belong in an already retained provider conversation.
  * Full bootstrap input is kept separately for an actual provider resume failure.
@@ -30,13 +31,14 @@ function cutMessage(message: DeltaMessage, maxChars: number, issueId: string): D
 
 /**
  * Fork: the new messages of a kept conversation when they are over the short turn's limit. Every one stays in the turn:
- * the wake's own and then the newest go whole while there is room, the others are cut. Null when even that is too large.
+ * in the order of writing: the wake's own and then the newest go whole while there is room, the others are cut. The turn
+ * says how many of those follow whole in a later one. Null when even that is too large.
  */
 function boundDeltaMessages(messages: DeltaMessage[], input: { issueId: string; wakeCommentIds: ReadonlySet<string>;
-  render: (messages: DeltaMessage[]) => string }): string | null {
+  followsWhole: (message: DeltaMessage) => boolean; render: (messages: DeltaMessage[], shortened: number) => string }): string | null {
   for (const maxChars of [CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, 2_000]) {
     const bounded = messages.map((message) => cutMessage(message, maxChars, input.issueId));
-    let room = NATIVE_CONTINUATION_PROMPT_MAX_BYTES - commandBytes(input.render(bounded));
+    let room = NATIVE_CONTINUATION_PROMPT_MAX_BYTES - commandBytes(input.render(bounded, messages.length));
     if (room < 0) continue;
     const newestFirst = messages.map((_message, index) => index).reverse();
     for (const index of [...newestFirst.filter((at) => input.wakeCommentIds.has(messages[at]!.id)),
@@ -46,7 +48,7 @@ function boundDeltaMessages(messages: DeltaMessage[], input: { issueId: string; 
       bounded[index] = messages[index]!;
       room -= extra;
     }
-    return input.render(bounded);
+    return input.render(bounded, messages.filter((message, index) => bounded[index] !== message && input.followsWhole(message)).length);
   }
   return null;
 }
@@ -193,8 +195,11 @@ export function buildNativeContinuationPrompt(input: {
   if (!framedWake && !events.messages.length && !humanResponses.length && !wake.childIssueSummaries.length && !Object.keys(taskChanges).length) return null;
   // Model-facing, as the full framing's history is: an agent comment's internal run id is hidden (a person's comment
   // shows only that it came from a run). A message from no run is sent as it is.
-  const render = (messages: DeltaMessage[]) => JSON.stringify({ ...events, messages: messages.map((message) =>
-    message.createdByRunId == null ? message : withoutModelHiddenRunIds(message)) });
+  const render = (messages: DeltaMessage[], shortened = 0) => JSON.stringify({ ...events, messages: messages.map((message) =>
+    message.createdByRunId == null ? message : withoutModelHiddenRunIds(message)),
+    // Fork: what the turn does with new messages that don't fit in it together (boundDeltaMessages).
+    ...(shortened ? { messagesNote: shortened === 1 ? "1 earlier message is shortened here; it follows whole."
+      : `${shortened} earlier messages are shortened here; they follow whole.` } : {}) });
   const compact = render(events.messages);
   // One turn travels in a ~510 KiB PRP command. A delta too large for it uses
   // the bootstrap prompt instead, whose continuation history is bounded. The
@@ -205,6 +210,7 @@ export function buildNativeContinuationPrompt(input: {
   // cut these same messages. The short turn cuts them instead. A delta that still holds history it was never told of
   // (an older server's receipt) takes the long form, once.
   if (!delta.historyAccounted || externalChat) return null;
+  const owedWhole = messagesOwedWhole(continuation!);
   return boundDeltaMessages(events.messages, { render, wakeCommentIds: new Set(wake.commentIds),
-    issueId: continuation?.issueId ?? wake.issue?.id ?? "" });
+    followsWhole: (message) => owedWhole(message) && fitsShortTurn(message), issueId: continuation?.issueId ?? wake.issue?.id ?? "" });
 }
