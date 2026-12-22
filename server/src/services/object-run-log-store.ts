@@ -426,6 +426,10 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         state.releaseUploadDemand();
       }
     },
+    async closedSourceCursor(handle, bytes, signal) {
+      const head = (await journal(handle.logRef, "interactive").head(signal, bytes))?.head;
+      return head?.closed && !head.deleted && head.end === bytes ? head.sourceCursor : null;
+    },
     async read(handle, opts = {}) {
       if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
       const { requireSealedBytes } = opts;

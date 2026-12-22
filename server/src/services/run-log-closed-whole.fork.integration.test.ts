@@ -1,8 +1,8 @@
 // Fork-only: the log of an ended run is closed only when it holds every committed event of the run, once and in order.
 //
 // The processes are real ones. A controller process owns the run and writes its log (fixtures/run-log-end-controller.fork.ts), the real
-// API routes serve it, and the operator's repair runs as its own process. They share PostgreSQL, with every migration. The log goes
-// through the real S3 provider to an object store on the loopback interface, behind a door that can refuse a request, as S3 does.
+// API routes serve it from another process. They share PostgreSQL, with every migration. The log goes through the real S3 provider to an
+// object store on the loopback interface, behind a door that can refuse a request, as S3 does, or hold it.
 import { fork, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, expect, it, onTestFinished } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns,
-  instanceUserRoles, issues, nativeRunFinalizations, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+  instanceUserRoles, issues, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import type { EndControllerCommand } from "../__tests__/fixtures/run-log-end-controller.fork.js";
 import { startLoopbackObjectStore } from "../__tests__/helpers/loopback-object-store.fork.js";
 import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
@@ -92,7 +92,7 @@ beforeAll(async () => {
   await db.insert(authUsers).values({ id: person, name: "Reader", email: `${person}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
   await db.insert(instanceUserRoles).values({ userId: person, role: "instance_admin" });
   await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person, status: "active", membershipRole: "owner" });
-  api = startProcess("../__tests__/fixtures/run-log-reader-api.fork.ts", [], { RUN_LOG_API_DATABASE_URL: database.connectionString });
+  api = startProcess("../__tests__/fixtures/run-log-reader-api.fork.ts", { RUN_LOG_API_DATABASE_URL: database.connectionString });
   ({ apiUrl } = await answer(api) as { apiUrl: string });
   api.send({ signIn: person });
   ({ cookie } = await answer(api) as { cookie: string });
@@ -112,9 +112,9 @@ afterAll(async () => {
 });
 
 /** One of the server's processes, from its TypeScript source. */
-function startProcess(file: string, args: string[], env: Record<string, string>, stdout: "ignore" | "pipe" = "ignore") {
-  return fork(fileURLToPath(new URL(file, import.meta.url)), args, { execArgv: ["--import", import.meta.resolve("tsx")],
-    stdio: ["ignore", stdout, "inherit", "ipc"], env: { ...process.env, ...environment, LOG_LEVEL: "fatal", ...env } });
+function startProcess(file: string, env: Record<string, string>) {
+  return fork(fileURLToPath(new URL(file, import.meta.url)), { execArgv: ["--import", import.meta.resolve("tsx")],
+    stdio: ["ignore", "ignore", "inherit", "ipc"], env: { ...process.env, ...environment, LOG_LEVEL: "fatal", ...env } });
 }
 async function answer(child: ChildProcess): Promise<unknown> {
   const ended = new AbortController();
@@ -143,7 +143,7 @@ async function startRun() {
     controlPlaneSourceInstanceId: randomUUID(), completionContractId: randomUUID(), completionContractSha256: "fixture" };
   let sent = 0;
   async function controller({ takeover = false, exportsEvents = true } = {}) {
-    const child = startProcess("../__tests__/fixtures/run-log-end-controller.fork.ts", [], {
+    const child = startProcess("../__tests__/fixtures/run-log-end-controller.fork.ts", {
       RUN_LOG_CONTROLLER: JSON.stringify({ databaseUrl: database.connectionString, runId, binding, takeover, exportsEvents }) });
     const exited = once(child, "exit");
     onTestFinished(async () => { child.kill("SIGKILL"); await exited; });
@@ -164,8 +164,10 @@ async function startRun() {
           turnId: "turn-1", itemId: "item-1", priority: 2, emittedAt: new Date().toISOString(), ...shape } as PrpEvent });
       },
       line: (line: string) => tell({ do: "line", text: line }),
-      async end(outcome: "finish" | "fail" = "finish") {
+      /** Ends the run. With `stays`, the process lives on, as a server does. */
+      async end(outcome: "finish" | "fail" = "finish", stays = false) {
         await tell({ do: outcome });
+        if (stays) return;
         child.disconnect();
         await exited;
       },
@@ -212,15 +214,6 @@ async function ended(runId: string) {
 const all = (count: number) => Array.from({ length: count }, (_, index) => index + 1);
 
 const whole = (status: string, log: { bytes: number; sha256: string }) => ({ status, logBytes: log.bytes, logSha256: log.sha256 });
-async function repair(runId: string, ...args: string[]) {
-  const child = startProcess("../maintenance/repair-run-log.fork.ts", args.includes("--company") ? [...args, runId] : [...args, "--company", companyId, runId],
-    { DATABASE_URL: database.connectionString }, "pipe");
-  let printed = "";
-  child.stdout!.setEncoding("utf8").on("data", part => { printed += part as string; });
-  const [code] = await once(child, "close") as [number];
-  return { code, ...JSON.parse(printed) as Record<string, unknown> };
-}
-
 it("closes a whole log after one read fails while another controller takes the run over", async () => {
   const run = await startRun();
   await run.firstControllerDies(all(5).map(n => text(`before ${n}`)));
@@ -272,88 +265,76 @@ it("ends whole after one write is refused in the middle of a run", async () => {
   await write.reached;
   for (const n of all(10)) await controller.emit(text(`after ${n}`));
   await controller.end();
-  expect((await ended(run.runId)).events).toEqual(all(12));
+  const log = await ended(run.runId);
+  expect(log.events).toEqual(all(12));
+  // The run's short preview shows the refused event too, once.
+  const [row] = await db.select({ stdoutExcerpt: heartbeatRuns.stdoutExcerpt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.runId));
+  expect(row!.stdoutExcerpt!.split("refused 再開")).toHaveLength(2);
 }, 120_000);
 
-it("does not call a log whole that lacks an event committed while the log closed", async () => {
+it("adds an event that was committed while the log closed, and one after it, at the next read", async () => {
   const run = await startRun();
   const controller = await run.controller();
   await controller.emit(text("before"));
   await objects.published(run.runId, ({ end }) => end > 0);
   const closing = door.hold({ method: "PUT", matches: key => key.includes(`/${run.runId}/head.json`) });
-  const end = controller.end();
+  const end = controller.end("finish", true);
   await closing.reached;
   await controller.emit(text("while the log closed"));
   closing.release();
   await end;
-  expect(await endOf(run.runId)).toEqual({ status: "succeeded", logBytes: null, logSha256: null });
+  const closed = await endOf(run.runId);
   const log = await ended(run.runId);
   expect(log.events).toEqual(all(2));
-  expect((await endOf(run.runId)).logBytes).toBe(log.bytes);
+  expect(createHash("sha256").update(Buffer.from(log.content).subarray(0, closed.logBytes!)).digest("hex")).toBe(closed.logSha256);
+  await controller.emit(text("after the end"));
+  expect((await ended(run.runId)).events).toEqual(all(3));
+  // The log is whole now, so another read changes nothing.
+  const [row, writes] = [await endOf(run.runId), objects.writes(run.runId)];
+  const again = await ended(run.runId);
+  expect(again.events).toEqual(all(3));
+  expect(again.row).toEqual(row);
+  expect(row.logBytes).toBe(again.bytes);
+  expect(objects.writes(run.runId)).toBe(writes);
 }, 120_000);
 
-it("leaves a log open that it cannot complete, and a later read or the repair completes it", async () => {
+it("leaves a log open that it cannot complete, and a later read completes it", async () => {
   const run = await startRun();
   await run.firstControllerDies(all(5).map(n => text(`before ${n}`)));
   const reads = door.refuse({ method: "GET", matches: run.isSegment });
   const second = await run.controller({ takeover: true });
   for (const n of all(10)) await second.emit(text(`after ${n}`));
-  await second.end();
+  await second.end("finish", true);
   expect(await warnings(run.runId)).toContain("native_log_short_at_run_end");
-  const open = { status: "succeeded", logBytes: null, logSha256: null };
-  expect(await endOf(run.runId)).toEqual(open);
-  // A read that cannot complete the log either must not close it.
-  await expect(ended(run.runId)).rejects.toThrow("the log could not be read");
-  expect(await endOf(run.runId)).toEqual(open);
+  expect(await endOf(run.runId)).toEqual({ status: "succeeded", logBytes: null, logSha256: null });
   expect(objects.publications(run.runId).some(({ closed }) => closed)).toBe(false);
+  await expect(ended(run.runId)).rejects.toThrow("the log could not be read");
+  expect((await endOf(run.runId)).logBytes).toBeNull();
   reads.lift();
   const log = await ended(run.runId);
   expect(log.events).toEqual(all(15));
-  // A page's read records no digest. The repair does.
-  expect(await endOf(run.runId)).toEqual({ ...open, logBytes: log.bytes });
-  expect(await repair(run.runId, "--apply")).toMatchObject({ code: 0, missingEvents: 0, sha256: log.sha256 });
-  expect(await endOf(run.runId)).toEqual(whole("succeeded", log));
+  expect((await endOf(run.runId)).logBytes).toBe(log.bytes);
+  // The controller of the run has nothing left that could notice this event.
+  await second.emit(text("after the read"));
+  expect((await ended(run.runId)).events).toEqual(all(16));
 }, 120_000);
 
-it("repairs a log that was closed short, by adding the missing events at its end", async () => {
+it("completes a log that was closed short, by adding the missing events at its end", async () => {
   const run = await startRun();
   await run.firstControllerDies([text("before"), longCommand(), text("between")]);
   const second = await run.controller({ takeover: true, exportsEvents: false });
   await second.line("[paperclip-runner] a line of the second controller\n");
   for (const n of all(40)) await second.emit(text(`after ${n}`));
   await second.end();
-  const short = await ended(run.runId);
-  // The takeover itself still wrote the events that were there when it looked.
-  const missing = run.sent - short.events.length;
-  expect(missing).toBeGreaterThan(0);
-  expect(short.events).toEqual(all(run.sent - missing));
-  expect(short.row).toEqual(whole("succeeded", short));
-
+  const short = await endOf(run.runId);
+  expect(objects.publications(run.runId).at(-1)).toMatchObject({ end: short.logBytes, closed: true });
   const rows = () => db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.runId)).orderBy(heartbeatRunEvents.seq);
   const rowsBefore = await rows();
-  expect(await repair(run.runId, "--apply", "--company", randomUUID())).toMatchObject({ code: 1, state: "failed" });
-  expect(await repair(run.runId)).toMatchObject({ code: 2, state: "short", missingEvents: missing, bytes: short.bytes, sha256: short.sha256 });
-  expect(await ended(run.runId)).toEqual(short);
 
-  expect(await repair(run.runId, "--apply")).toMatchObject({ code: 0, state: "repaired", missingEvents: 0 });
   const log = await ended(run.runId);
   expect(log.events).toEqual(all(run.sent));
-  expect(log.content.startsWith(short.content)).toBe(true);
-  expect(log.row).toEqual(whole("succeeded", log));
+  expect(log.bytes).toBeGreaterThan(short.logBytes!);
+  expect(createHash("sha256").update(Buffer.from(log.content).subarray(0, short.logBytes!)).digest("hex")).toBe(short.logSha256);
   expect(await rows()).toEqual(rowsBefore);
-  expect(await repair(run.runId, "--apply")).toMatchObject({ code: 0, state: "whole", bytes: log.bytes });
-}, 180_000);
-
-it("finishes a repair that stopped after its last event and before the close", async () => {
-  const run = await startRun();
-  await run.firstControllerDies([text("one"), text("two")]);
-  await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, run.runId));
-  await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.runId));
-  const first = await repair(run.runId);
-  expect(first.code).toBe(2);
-  expect(await repair(run.runId, "--apply")).toMatchObject({ code: 0, state: "repaired", missingEvents: 0 });
-  expect(objects.publications(run.runId).at(-1)!.closed).toBe(true);
-  const log = await ended(run.runId);
-  expect(log.events).toEqual(all(2));
-  expect(log.row).toEqual(whole("succeeded", log));
+  expect(await endOf(run.runId)).toEqual({ status: "succeeded", logBytes: log.bytes, logSha256: null });
 }, 120_000);

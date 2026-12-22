@@ -182,7 +182,6 @@ interface RunCompletionOutput {
   flushOutputProgress: (options?: { force?: boolean }) => Promise<void>;
   settleDeferredLogRecovery?: () => Promise<void>;
   completeNativeLog?: () => Promise<boolean>;
-  reopenShortNativeLog?: () => Promise<void>;
   // Getters in the executor retain output that arrives while finalization awaits I/O.
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
@@ -1015,7 +1014,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : terminalWriteOptions
           ? setRunStatusIfRunning(run.id, status, finalRunPatch, terminalFailureReport, terminalWriteOptions)
           : setRunStatusIfRunning(run.id, status, finalRunPatch, terminalFailureReport));
-    if (persistedRunWrite.updated) await output.reopenShortNativeLog?.();
     let autoRetryScheduled = false;
     let broadcastRun: typeof heartbeatRuns.$inferSelect | null =
       deferFailedStatusBroadcast && persistedRunWrite.updated ? persistedRunWrite.run : null;
@@ -1059,7 +1057,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           .where(and(sameTerminalRun, writeCondition ?? runLogContentNotDeletedSql))
           .returning()
           .then((rows) => rows[0] ?? null);
-        await output.reopenShortNativeLog?.();
         // A person may delete the run's content once it is published terminal.
         // The late result then brings only its accounting fields and exit status.
         if (!persistedRun) {
@@ -2170,7 +2167,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const failedRunWrite = await measureRunPhase("completion.terminal_write", () =>
       setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions, failedRunWriteOptions),
     );
-    await output.reopenShortNativeLog?.();
     if (
       !failedRunWrite.updated &&
       !(

@@ -122,16 +122,6 @@ function isComparableObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value) && finite(value);
 }
 
-/**
- * Fork: all that a failure of a run's log may say in a server log or to an operator. The text of a database or storage error can
- * hold row contents or a signed address.
- */
-export function runLogFailureCode(error: unknown): string {
-  const { name, code, message } = Object(error) as { name?: unknown; code?: unknown; message?: unknown };
-  if (typeof message === "string" && /^[a-z][a-z0-9_]{1,100}$/.test(message)) return message;
-  return [name, code].filter(part => typeof part === "string" && /^\w{1,60}$/.test(part)).join(":") || "unknown";
-}
-
 /** Recover a compactor omission contained within one source-backed JSON string.
  * Retained properties may have any order: JSONB does not retain writer ordering.
  * Reconstruct the complete envelope, prove the exact compactor output, and then
@@ -409,8 +399,6 @@ export function createNativeRunLogExporter(input: {
   };
   return {
     recover: () => serialized(() => replay()),
-    /** Fork: the row number of the last event given to the log. */
-    lastEvent: () => cursor,
     async record(sourceCursor: number, chunk: string) {
       if (!Number.isSafeInteger(sourceCursor) || sourceCursor < 1)
         throw new Error("invalid_native_run_log_cursor");

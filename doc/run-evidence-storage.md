@@ -178,14 +178,24 @@ generic stdout, stderr, and raw provider traces are not reconstructed from event
 rows. The control ACK and sparse checkpoint formats remain unchanged.
 
 The end of a native run compares the log's last event with the run's newest
-exportable row before it closes the log. Missing events are written first. That can
-add at most 30 seconds to the waits for storage that the end of a run already has.
-If it fails, the log stays open, its size and digest stay null in the run's row, and
-a `native_log_short_at_run_end` lifecycle event says so. A recovery that fails also
-leaves the log open. The next read of the log completes it. An event that commits
-while the log closes, or after it, takes the size and digest out of the row again,
-so the next read adds that event too. The run's row is the authority: a log is whole
-when the row has its size. A closed journal alone does not say that.
+exportable row before it closes the log, and writes missing events first. Waiting for
+them can add at most 30 seconds. If that fails, the log stays open, its size and
+digest stay null in the run's row, and a `native_log_short_at_run_end` lifecycle event
+says so. The next read of the log completes it.
+
+An event can still commit while the log closes, or after it. An earlier release could
+also close a log that lacked everything since a controller change. So a read that
+reaches the end of a closed native log compares the source cursor in the log's head
+with the run's newest exportable row. If the log is behind, the run's row gives up the
+size and digest, and the same recovery adds the missing events at the end. Stored
+bytes and event rows never change. The new size is recorded without a digest. A log
+from before heads kept a source cursor is not compared. A log that does not match its
+rows is served as it is, and one process tries it again after ten minutes at the
+earliest.
+
+To repair a known short log, read its last page once through
+`GET /api/heartbeat-runs/{id}/log`. A large log can need a second read, because one
+read has 30 seconds, and each read keeps what the one before it added.
 
 While a run goes on, an export that failed to start is tried again at a later event.
 The wait is one second and doubles, for at most six tries, because each try can read
@@ -194,16 +204,6 @@ the whole saved log.
 A saved record is proved by comparing the complete record with its redacted source
 row. It need not pass the event schema itself, because a redaction mark can be
 longer than the value it replaces.
-
-`node server/dist-runtime/repair-run-log.mjs --company COMPANY_ID RUN_ID...` is for
-ended runs whose log was closed short by an earlier release, or was left open. It
-proves the saved events against their rows and prints how many are missing. It then
-changes neither the log nor the run. With `--apply` it adds the missing events at the
-end of the log and records the new size and digest. It never changes a stored byte or
-an event row, and refuses a log that it cannot prove. It reads the log at most four
-times. If it stops halfway, run it again. Run it with the server's own environment.
-It needs no restart: a server process reads a cached log head again when the run's
-row records a longer log.
 
 Recovery runs before native execution reconnects. If the run settled before its
 archive finished, the normal log API, issue preview, or feedback reader can repair
