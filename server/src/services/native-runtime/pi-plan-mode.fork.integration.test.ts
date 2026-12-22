@@ -7,9 +7,12 @@ import { expect } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, documentRevisions, heartbeatRuns, issueDocuments, issues,
   issueThreadInteractions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
-import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
+import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
+  type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+import { documentService } from "../documents.js";
 import { heartbeatService } from "../heartbeat.js";
+import { nativeCompletionFeedback } from "./native-completion-feedback.js";
 
 const PLAN = "1. Read the March report.\n2. List the gaps.";
 const MODEL = "example/model";
@@ -19,7 +22,10 @@ const MODEL = "example/model";
 describeEmbeddedPostgres("a Plan-mode task on a native Pi agent", () => {
   const fixture = nativeRestartFixture();
 
-  realProcessIt("runs its turn, saves the plan and asks for its review", async () => {
+  type Report = { artifacts?: { kind: string; ref: string }[]; reportedWorkDisposition: string };
+
+  /** One Plan task run to its end. `saved`: the agent saves the plan with its document tool, then reports. */
+  async function planRun(input: { title: string; report: Report; saved?: boolean }) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -61,20 +67,25 @@ child.on('exit', code => process.exit(code ?? 0));
     await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "pi_rpc", model: MODEL, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Plan April", status: "in_progress", priority: "medium",
+    await db.insert(issues).values({ id: issueId, companyId, title: input.title, status: "in_progress", priority: "medium",
       workMode: "planning", assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
 
+    const answers: string[] = [];
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
       const { runId } = execution.binding, contract = execution.completionContract.contract;
       const backend = (async () => {
         const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-        // The final result carries the plan, the way a harness without a native plan mode can return one.
-        await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "needs_review",
+        const result = { schema: "paperclip.run_result.v1" as const,
           summary: "The plan is ready.", completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
             criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
-          evidence: [], verification: [], attentionRequests: [],
-          artifacts: [{ kind: "native_provider_plan", ref: `<proposed_plan>\n${PLAN}\n</proposed_plan>` }] }));
+          evidence: [], verification: [], attentionRequests: [], artifacts: [], ...input.report };
+        if (input.saved) {
+          await documentService(db).upsertIssueDocument({ issueId, key: "plan", title: "Plan", format: "markdown", body: PLAN,
+            baseRevisionId: undefined, createdByAgentId: agentId, createdByRunId: runId });
+          answers.push(await nativeCompletionFeedback(db, runId, result as unknown as PrpStructuredRunResult));
+        }
+        await writeFile(report, JSON.stringify(result));
         return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
           const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: MODEL,
             runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [],
@@ -105,7 +116,24 @@ child.on('exit', code => process.exit(code ?? 0));
       .innerJoin(documentRevisions, eq(documentRevisions.documentId, issueDocuments.documentId))
       .where(and(eq(issueDocuments.issueId, issueId), eq(issueDocuments.key, "plan")));
     expect(plans).toEqual([{ body: PLAN }]);
-    expect(await db.select({ kind: issueThreadInteractions.kind, status: issueThreadInteractions.status }).from(issueThreadInteractions)
-      .where(eq(issueThreadInteractions.issueId, issueId))).toEqual([{ kind: "request_confirmation", status: "pending" }]);
+    const cards = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+    expect(cards.map(card => ({ kind: card.kind, status: card.status, label: (card.payload as { acceptLabel?: string }).acceptLabel })))
+      .toEqual([{ kind: "request_confirmation", status: "pending", label: "Approve plan" }]);
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    return { answers, status: task!.status };
+  }
+
+  realProcessIt("runs its turn, saves the plan and asks for its review", async () => {
+    // The final result carries the plan, the way a harness without a native plan mode can return one.
+    await planRun({ title: "Plan April", report: { reportedWorkDisposition: "needs_review",
+      artifacts: [{ kind: "native_provider_plan", ref: `<proposed_plan>\n${PLAN}\n</proposed_plan>` }] } });
   }, 120_000);
+
+  for (const reportedWorkDisposition of ["done", "needs_review"]) {
+    realProcessIt(`accepts ${reportedWorkDisposition} for a plan it saved with its document tool, though the file it plans isn't there yet`, async () => {
+      const { answers, status } = await planRun({ title: "Create the file welcome.txt with one friendly line", saved: true, report: { reportedWorkDisposition } });
+      expect(answers).toEqual([expect.stringContaining("Paperclip asks the user to approve it")]);
+      expect(status).toBe("in_review");
+    }, 120_000);
+  }
 });
