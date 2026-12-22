@@ -54,12 +54,12 @@ test("a reply being written shows its words while the run's saved log is still b
     await page.route(url => url.pathname === `/api/heartbeat-runs/${runId}/log`, async route => {
       asked += 1;
       await released;
-      // Read the answer here: the browser gives out no answer's body any more once the page has moved on.
-      const response = await route.fetch().catch(() => null);
-      if (!response) return;
-      const body = await response.text();
-      answers.push({ status: response.status(), body });
-      await route.fulfill({ response, body }).catch(() => {});
+      // Read the answer here: the browser gives out no answer's body any more once the page has moved on. The page may ask twice,
+      // and the second answer may still be on its way when the test is over.
+      const answer = await route.fetch().then(async response => ({ response, body: await response.text() })).catch(() => null);
+      if (!answer) return;
+      answers.push({ status: answer.response.status(), body: answer.body });
+      await route.fulfill(answer).catch(() => {});
     });
     const events = page.waitForResponse(response => new URL(response.url()).pathname === `/api/heartbeat-runs/${runId}/events`, { timeout: 90_000 });
     await page.goto(`/${f.company.issuePrefix}/chats/${f.agent.id}`);
