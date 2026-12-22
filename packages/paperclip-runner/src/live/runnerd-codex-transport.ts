@@ -159,6 +159,8 @@ const RUNNER_BOOTSTRAP_TICKET_TTL_MS = 60_000;
 // Fork: the ticket of a Runner launched now. Its controller may have to wait 120 s to reach it (runner-prp-outbound).
 const RUNNER_LAUNCH_TICKET_TTL_MS = 150_000;
 const RUNNER_RESTORE_STABLE_MS = 60_000;
+/** Fork: how long a replaced Runner without a provider process may stay quiet before its open turn is ended. */
+const REPLACED_RUNNER_TURN_QUIET_MS = 30_000;
 const MAX_UNSTABLE_RUNNER_RESTORES = 3;
 // Bounds the one in-place restart after a runner settles an earlier attempt's suspend.
 const CARRIED_SUSPEND_RESTART_GRACE_MS = 30_000;
@@ -2184,6 +2186,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   turnStartTimeoutMs?: number;
   turnStartProgressCeilingMs?: number;
   snapshotTurnStartStallMs?: number;
+  /** Fork: quiet time before a turn a replaced Runner left open is ended; defaults to 30 seconds. */
+  replacedRunnerTurnQuietMs?: number;
   /** Controller-owned opt-in operation timing. No exporter lives in Runner. */
   measureOperation?<T>(phase: string, work: () => Promise<T>, attributes?: Record<string, number | boolean>): Promise<T>;
   recordTimingReceipt?(receipt: unknown): void;
@@ -4810,6 +4814,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #checkpointProviderIdentityConfirmed = false;
   #turnId = "";
   readonly #settledStoppedTurns = new Set<string>();
+  /** Fork: the stop sent for a turn a replaced Runner left open, until its end is delivered. */
+  #openTurnStop: { turnId: string; commandId: string } | null = null;
   readonly #deliveredProviderTurnStarts = new Set<string>();
   #turnStartResponsePending = false;
   #turnStartResponseSettled: Promise<void> = Promise.resolve();
@@ -9879,6 +9885,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       if (event === undefined) {
         this.#eventSourceSeq = Math.max(this.#eventSourceSeq, core.recoveredSourceSeq);
         if (this.#deferredTurnStartEvents.length > 0) return "held";
+        this.#deliverStoppedOpenTurnEnd(core); // Fork: after every event of that turn.
         this.#settleRestoredStoppedTurn(core, null);
         return "none";
       }
@@ -10317,6 +10324,90 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#settledStoppedTurns.add(turnId);
     this.#queue.push({ method: "turn/completed", params: {
       threadId: this.#threadId, turnId, turn: { id: turnId, items: [], ...terminal },
+    } });
+  }
+
+  /**
+   * Fork: a Runner can end itself after its provider's turn completed and
+   * before it recorded that end (its usage accounting did not get quiet in
+   * time). Its replacement restores no provider for such a session and reports
+   * nothing, so the turn would stay open without limit. Once the replacement
+   * is connected, names this turn as active and has no provider process, and
+   * nothing new came for the quiet time, stop the turn. The Runner's receipt
+   * names the turn, and its end reaches this run's own event stream. A turn a
+   * provider still runs, or whose provider the Runner does not report as gone,
+   * is never stopped.
+   */
+  async #endTurnLeftOpenByReplacedRunner(handle: RunnerProcessHandle): Promise<void> {
+    const quietMs = this.options.replacedRunnerTurnQuietMs ?? REPLACED_RUNNER_TURN_QUIET_MS;
+    // A further replacement watches the turn itself.
+    const watching = () => this.#handle === handle && !this.#closed && this.#failure === null && this.#releaseEpisode === null;
+    void this.#closedSignal.then(() => this.#notifyStateChangeWaiters());
+    let withoutProvider = "";
+    while (this.#openTurnStop === null) {
+      if (this.#turnStartResponsePending) {
+        await Promise.race([this.#turnStartAdmission?.settled, this.#closedSignal]);
+        if (!watching()) return;
+      }
+      const turnId = this.#turnId;
+      if (this.#core === null || runnerdTurnOutcome(this.#core.store.state, turnId) !== null) return;
+      let snapshot: Record<string, unknown> | null = null;
+      try {
+        snapshot = await this.#commandResult("session.snapshot", {}, undefined, true);
+      } catch (error) {
+        if (watching()) this.#diagnostic(`replaced runner did not report its open turn; asking again: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (!watching()) return;
+      if (snapshot !== null) {
+        const blockers = snapshot.warmAttachBlockers;
+        if (snapshot.activeProviderTurnId !== turnId || !Array.isArray(blockers) || !blockers.includes("provider_unavailable")) return;
+        if (withoutProvider === turnId) {
+          const commandId = `command_open_turn_stop_${randomUUID().replaceAll("-", "")}`;
+          this.#core.queueCommand("turn.stop", { reason: "the replaced runner left this turn open without a provider" }, commandId, true);
+          this.#openTurnStop = { turnId, commandId };
+          break;
+        }
+        withoutProvider = turnId;
+      }
+      if (!await this.#runnerStaysQuiet(quietMs, watching)) return;
+    }
+    const stop = this.#openTurnStop;
+    if (stop === null) return;
+    await this.#waitCommand("turn.stop", stop.commandId, undefined, true);
+    const command = this.#core?.getCommand(stop.commandId);
+    if (!command || confirmedStopTurnId(command) !== stop.turnId) throw new Error("the runner did not confirm the stop of the open turn");
+    this.#diagnostic(`ended provider turn ${stop.turnId}, which the replaced runner left open`);
+    this.#pumpEventsSafely();
+  }
+
+  /** Fork: true once a connected Runner committed nothing for `quietMs`; false when the watch ended before. */
+  async #runnerStaysQuiet(quietMs: number, watching: () => boolean): Promise<boolean> {
+    let sourceSeq = this.#latestCommittedSourceSeq();
+    let quietSince = Date.now();
+    while (watching()) {
+      const latest = this.#latestCommittedSourceSeq();
+      if (latest !== sourceSeq || this.#core?.activeRunnerConnectionCount() !== 1) {
+        sourceSeq = latest;
+        quietSince = Date.now();
+      }
+      const remaining = quietSince + quietMs - Date.now();
+      if (remaining <= 0) return true;
+      await this.#waitForStateChange(remaining);
+    }
+    return false;
+  }
+
+  /** Fork: puts the end of a turn stopped above behind that turn's last Runner event. */
+  #deliverStoppedOpenTurnEnd(core: DurablePrpControlPlane): void {
+    const stop = this.#openTurnStop;
+    if (stop === null || core.getCommand(stop.commandId)?.status !== "completed") return;
+    this.#openTurnStop = null;
+    const outcome = runnerdTurnOutcome(core.store.state, stop.turnId);
+    // A terminal the Runner recorded meanwhile was delivered as its event.
+    if (outcome === null || outcome.recorded || this.#settledStoppedTurns.has(stop.turnId)) return;
+    this.#settledStoppedTurns.add(stop.turnId);
+    this.#queue.push({ method: "turn/completed", params: {
+      threadId: this.#threadId, turnId: stop.turnId, turn: { id: stop.turnId, items: [], ...outcome.terminal },
     } });
   }
 
@@ -11012,6 +11103,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#watchRunner(recoveredHandle);
           // Reported only once the replacement is watched; a reporting failure never touches recovery.
           try { this.options.onRunnerReplaced?.(replaced); } catch {}
+          // Fork: a replacement can stand ready with this run's turn open and no provider to end it.
+          if (this.#startupComplete && this.#turnId.length > 0) {
+            void this.#endTurnLeftOpenByReplacedRunner(recoveredHandle).catch(async error => {
+              // Losing this Runner too starts its own recovery, which sends the pending stop again.
+              if (this.#handle !== recoveredHandle || await this.#runnerHasExited()) return;
+              this.#failTransport(new Error(`provider_transport_failed: a replaced runner left its turn open and it could not be ended: ${error instanceof Error ? error.message : String(error)}`));
+            });
+          }
           return;
         }
         if (recoveredHandle.isExitConfirmed?.() === false) {
