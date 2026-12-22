@@ -41,6 +41,7 @@ import { measureRunPhase } from "../execution-preparation-timing.js";
 import { measureRunTransaction } from "../execution-transaction-timing.js";
 import { PROJECT_ACCESS_DENIED, ProjectAccessDeniedError } from "../project-access-denial.js";
 import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
+import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "../native-runtime/native-turn-start-refusal.js";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
@@ -332,6 +333,7 @@ function findWorkspaceValidationFailure(error: unknown) {
 
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
   if (error instanceof NativeProviderStateIncompatibleError) return error.code;
+  if (nativeTurnStartRefusalMessage(error)) return NATIVE_TURN_START_REFUSED;
   if (findProjectAccessDeniedError(error)) return PROJECT_ACCESS_DENIED;
   if (findSecretProviderAccessDenied(error)) return "permission_denied";
   const gitAuthCode = findGitAuthenticationFailureCode(error);
@@ -2022,6 +2024,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
     const nonRetryablePreflightCode = nonRetryablePreflightFailureCode(err);
+    const turnStartRefusal = nativeTurnStartRefusalMessage(err);
     const failureErrorCode =
       (err instanceof NativeTurnPromptExceedsCommandBoundError ? err.code : null) ??
       nonRetryablePreflightCode ??
@@ -2045,6 +2048,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? describeRefusedExactResume(interruptedExactResume, thrownMessage)
       // A refused /swarm explains itself in one plain sentence (its provider failure); the
       // Runner's command JSON stays in the run's log and recovery history, not in the error.
+      : failureErrorCode === NATIVE_TURN_START_REFUSED && turnStartRefusal ? turnStartRefusal
       : failureErrorCode === ANTIGRAVITY_SWARM_UNAVAILABLE && providerFailure?.message.trim()
         ? redactFailureText(providerFailure.message.trim())
       : !storageUnavailable ? thrownMessage
@@ -2504,7 +2508,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const thrownFailureCause = failureCauseFromError(outerErr, providerFailure);
     // A lost controller lease takes the code below and its own retry, so only a
     // `storage_unavailable` failure carries the storage wait's text.
-    const message = storageUnavailable && !controllerLeaseLost ? storageUnavailableMessage(outerErr) : withoutSqlStatementText(redactCurrentUserText(
+    const turnStartRefusal = nativeTurnStartRefusalMessage(outerErr);
+    const message = storageUnavailable && !controllerLeaseLost ? storageUnavailableMessage(outerErr) : turnStartRefusal ?? withoutSqlStatementText(redactCurrentUserText(
       identityRedactor.redact(outerErr instanceof Error
         ? outerErr.message
         : "Unknown setup failure"),

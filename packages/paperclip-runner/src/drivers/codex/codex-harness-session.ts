@@ -4,7 +4,7 @@ import type { DurableRecoveryIdentity } from "../../contracts/durable-recovery.j
 import { codexRunUsage, codexUsageBaselineForNextRun, observeCodexUsage } from "./codex-usage-baseline.js";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { NativeProviderTerminalFailure, NativeSessionProtocolIntegrityError } from "../../contracts/native-session-backend.js";
+import { NativeProviderTerminalFailure, NativeSessionProtocolIntegrityError, NativeTurnStartRefusedError } from "../../contracts/native-session-backend.js";
 
 import type {
   HarnessGoalOperation,
@@ -239,7 +239,7 @@ export class CodexHarnessSession
       this.lastContextUsedTokens ??= input.contextTokensBefore;
     }
     if (input.reasoningMode !== undefined && !this.supportsTurnReasoning()) {
-      throw new Error("Per-turn reasoning is not supported by this provider");
+      throw new NativeTurnStartRefusedError("Per-turn reasoning is not supported by this provider", { kind: "turn_reasoning" });
     }
     if (this.protocolFailed && this.protocolFailureCode) {
       throw new NativeProviderTerminalFailure(this.protocolFailureCode, false, this.protocolFailureMessage ?? undefined,
@@ -279,8 +279,10 @@ export class CodexHarnessSession
       input.requestedCollaborationMode &&
       input.requestedCollaborationMode !== effectiveCollaborationMode
     ) {
-      throw new Error(
+      // Fork: the session never changes its mode, so this refusal is final.
+      throw new NativeTurnStartRefusedError(
         `collaboration_mode_mismatch: requested ${input.requestedCollaborationMode}, effective ${effectiveCollaborationMode}`,
+        { kind: "collaboration_mode", requested: input.requestedCollaborationMode },
       );
     }
     if (dispositionOnlyRecovery) {
