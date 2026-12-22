@@ -1167,7 +1167,10 @@ const authorizationDecideSingleAgentIssuesStatement = preparedStatements(
         actorRunId: heartbeatRuns.id,
         actorRunCompanyId: heartbeatRuns.companyId,
         actorRunAgentId: heartbeatRuns.agentId,
-        actorRunContextSnapshot: sql<Record<string, unknown> | null>`case when ${heartbeatRuns.id} is null then null else jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy') end`,
+        // Fork: the caller's run is the same for every task. Read its saved context (it can hold megabytes) in a subquery
+        // without a reference to the task, so that PostgreSQL unpacks it once, not again for each task.
+        actorRunContextSnapshot: sql<Record<string, unknown> | null>`(select jsonb_build_object('executionPolicy', actor_run.context_snapshot->'executionPolicy')
+          from ${heartbeatRuns} actor_run where actor_run.id = ${sql.placeholder("actorRunId")}::uuid)`,
       })
       .from(issues)
       .leftJoin(projects, eq(projects.id, issues.projectId))
