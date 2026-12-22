@@ -1,6 +1,7 @@
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
+import { keptWarmCloseRecord } from "./kept-warm-close-record.fork.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
 import { isContextCompactionRun } from "../context-compaction.js";
@@ -115,6 +116,7 @@ import {
   hasMaterializedNativeReviewResponse,
   restoreNativeChatReviewPresentationInTransaction,
 } from "./native-chat-review-presentation.js";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import {
@@ -325,7 +327,7 @@ async function claimCoordinator(input: {
         recoveryState: null,
         recoveryRequestId: null,
         failureCode: null,
-        failureDetail: null,
+        failureDetail: keptWarmCloseRecord, // Fork: upstream clears it whole.
         nextAttemptAt: null,
         updatedAt: now,
       })
@@ -2046,13 +2048,15 @@ export async function finalizeNativeRun(input: {
         }, authoritativeIssue)
         : Promise.resolve(null),
       terminalState === "succeeded" && input.workspaceFinalizeStatus === "succeeded" &&
-        authoritativeIssue.workMode === "planning" && result.reportedWorkDisposition !== "done" &&
+        // Fork: `done` from a run that was started in Plan mode needs its plan reviewed too. An ordinary run's `done` stays as it is.
+        authoritativeIssue.workMode === "planning" && (result.reportedWorkDisposition !== "done" ||
+          record(record(run.runnerProfileJson).nativeExecutionInput).executionMode === "plan") &&
         !isNativePlanWaitResult(result) &&
         !reviewContext
         ? ensureNativePlanReviewCard(input.db, {
             companyId: run.companyId, issueId: authoritativeIssue.id, runId: run.id, agentId: run.agentId,
           }).catch((error: unknown) => {
-            logger.warn({ runId: run.id, issueId: authoritativeIssue.id, error }, "Plan review card could not be opened at settle; recovery will retry");
+            logger.warn({ runId: run.id, issueId: authoritativeIssue.id, ...boundedErrorFields(error) }, "Plan review card could not be opened at settle; recovery will retry");
             return null;
           })
         : Promise.resolve(null),
