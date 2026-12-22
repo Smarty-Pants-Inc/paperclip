@@ -1073,7 +1073,7 @@ async function materializeDecisionEffect(input: {
       },
       contextSnapshot: {
         nativeStatusRetry: { cause: effect.cause, summary: retrySummary, sourceRunId: input.runId, sourceTurnId,
-          turnSubmitted, providerOutputObserved, sourceTurnCompleted },
+          turnSubmitted, providerOutputObserved, sourceTurnCompleted, ...(effect.unlessHeld ? { unlessHeld: true } : {}) },
         ...(capAccounting ? { executionRetryAccounting: capAccounting } : {}),
       },
     });

@@ -2,7 +2,7 @@ import { boundMaskedText, redactNativeReplyText } from "../../redaction.js";
 import { COMPLETION_REVIEW_STAGE_REASON, COMPLETION_REVIEW_STAGE_REJECTED_REASON, type CompletionReviewStageEntry } from "../issue-execution-policy.js";
 import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
-import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
+import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL, refusalKeepsStatus } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
 import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
   NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
@@ -90,7 +90,8 @@ export type NativeStatusEffect =
       owner: IssueUnblockDescriptor["owner"];
       action: string;
     }
-  | { kind: "schedule_retry"; cause: string; summary: string; agentId: string }
+  /** `unlessHeld`: the claim refuses this retry when the task was put on hold after it was saved (flagRetryHeld). */
+  | { kind: "schedule_retry"; cause: string; summary: string; agentId: string; unlessHeld?: true }
   | {
       kind: "record_finalization_error";
       cause: string;
@@ -242,7 +243,7 @@ export function supersedeHandedOffDecision(
 }
 
 /** Keep the task's status and wake the same agent once, in the same conversation. */
-function continueFailedTurn(input: { agentId: string; priorIssueStatus: NativeAuthoritativeIssueStatus }): NativeStatusDecision {
+function continueFailedTurn(input: { agentId: string; priorIssueStatus: NativeAuthoritativeIssueStatus }, unlessHeld = false): NativeStatusDecision {
   return {
     policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
     statusAction: "preserve",
@@ -256,6 +257,7 @@ function continueFailedTurn(input: { agentId: string; priorIssueStatus: NativeAu
         summary:
           "Resume the persisted native run without opening a second provider session.",
         agentId: input.agentId,
+        ...(unlessHeld ? { unlessHeld } : {}),
       },
     ],
   };
@@ -425,11 +427,10 @@ export function arbitrateNativeStatus(input: {
   if (input.providerPolicyRefused && input.terminalState === "failed") {
     // Never repeat the refused prompt, replace an existing block, or take a task out of review.
     const action = "The provider refused the task's text. Change the text or the model, then start a fresh session.";
-    const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog"
-      || input.priorIssueStatus === "in_review";
+    const preserve = refusalKeepsStatus(input.priorIssueStatus);
     // The first flag from OpenAI continues once, like any failed turn, unless something else holds the task.
     if (input.providerFlagged && !input.failedTurnContinuationUsed && !preserve && !input.governanceGate
-      && !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold) return continueFailedTurn(input);
+      && !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold) return continueFailedTurn(input, true);
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: preserve ? "preserve" : "blocked",

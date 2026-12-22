@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
-  issues, issueTreeHolds, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
+  issueComments, issues, issueTreeHolds, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
 import { attentionService } from "../services/attention.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { buildNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
@@ -23,7 +25,7 @@ const failures = {
   policy: { code: "provider_policy_refusal", message: "Provider declined this request.", providerFailure: {
     schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request",
     message: "Provider declined this request.", providerCode: "provider_policy_refusal", retryability: "requires_action" } },
-  // OpenAI's own words for a request it stopped. The Pi driver types them by the same sentence (paperclip-integration#1194).
+  // OpenAI's own words for a request it stopped. The Pi driver types them by the same sentence.
   flag: { code: "provider_policy_refusal", message: FLAGGED, providerFailure: {
     schema: "paperclip.provider-failure.v1", provider: "pi_rpc", phase: "turn", category: "invalid_request",
     message: FLAGGED, providerCode: "provider_policy_refusal", retryability: "requires_action" } },
@@ -41,7 +43,11 @@ const failures = {
 describeEmbeddedPostgres("a provider refused the first task turn", () => {
   const fixture = nativeRestartFixture();
   const continues = ["after output", "second call", "after tool", "after text", "reasoning", "usage report", "incomplete usage",
-    "ordinary", "overload", "other turn", "flag"] as const;
+    "ordinary", "overload", "other turn", "flag", "flag, then blocked", "flag, then backlog", "flag, then in review",
+    "flag, blocked in the queue", "flag, blocked, then a person's message"] as const;
+  // The first flag's retry is already saved when a person or an agent puts the task on hold.
+  const lateHolds = { "flag, then blocked": "blocked", "flag, then backlog": "backlog", "flag, then in review": "in_review",
+    "flag, blocked in the queue": "blocked", "flag, blocked, then a person's message": "blocked" } as const;
   // A first flag never starts work on a task that something else holds, or that another run has taken over.
   const heldFlags = { "flag, blocked": "blocked", "flag, backlog": "backlog", "flag, in review": "in_review",
     "flag, paused": "in_progress", "flag, taken over": "in_progress" } as const;
@@ -163,6 +169,46 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
         expect(retries[0]?.payload).toMatchObject({ retryCause: "native_run_failed" });
         const [blocked] = await db.update(issues).set({ status: "blocked", unblockDescriptor: board }).where(eq(issues.id, issueId)).returning();
         expect(await taskInterruptionPresentation(db, blocked!)).toMatchObject({ canRetry: true });
+      }
+      if (scenario === "flag" || scenario in lateHolds) {
+        // Deliver the saved retry through the real dispatcher, to an agent that only prints a line.
+        const late = scenario === "flag" ? null : lateHolds[scenario as keyof typeof lateHolds];
+        const [worker] = await db.select().from(agents).where(eq(agents.id, agentId));
+        const hold = () => issueService(db).update(issueId, { status: late!, ...(late === "blocked" ? { unblockDescriptor: board } : {}) });
+        try {
+          await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
+            args: ["-e", "console.log('continued')"], cwd: runtimeRoot } }).where(eq(agents.id, agentId));
+          const inQueue = scenario === "flag, blocked in the queue" || scenario === "flag, blocked, then a person's message";
+          if (late && !inQueue) await hold();
+          const queueOnly = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+          await queueOnly.dispatchPendingNativeStatusWakeups({ companyId, requestId: retries[0]!.id });
+          if (inQueue) await hold();
+          const message = scenario === "flag, blocked, then a person's message";
+          if (message) {
+            // The person's message joins the run that already waits. Now it is their request, not only the server's retry.
+            const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+              body: "Please go on." }).returning();
+            await queueOnly.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+              payload: { issueId, commentId: comment!.id }, requestedByActorType: "user", requestedByActorId: userId,
+              contextSnapshot: { issueId, taskId: issueId, commentId: comment!.id, wakeCommentId: comment!.id,
+                wakeReason: "issue_commented", source: "issue.comment" } });
+          }
+          const heartbeat = heartbeatService(db);
+          await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+          await heartbeat.drainActiveRunExecutions();
+          const continued = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)))
+            .filter(row => row.contextSnapshot?.nativeStatusWakeIntentId === retries[0]!.id);
+          if (!late || message) {
+            expect(continued).toMatchObject([{ status: "succeeded", stdoutExcerpt: expect.stringContaining("continued") }]);
+            return;
+          }
+          expect.soft(continued.map(row => ({ status: row.status, errorCode: row.errorCode, started: !!row.startedAt })))
+            .toEqual([{ status: "cancelled", errorCode: "issue_not_in_progress", started: false }]);
+          const [held] = await db.select().from(issues).where(eq(issues.id, issueId));
+          expect(held).toMatchObject({ status: late, executionRunId: null, unblockDescriptor: late === "blocked" ? board : null });
+        } finally {
+          await db.update(agents).set({ adapterType: worker!.adapterType, adapterConfig: worker!.adapterConfig }).where(eq(agents.id, agentId));
+        }
       }
       return;
     }
