@@ -84,7 +84,7 @@ export function reconsiderQueuedCommentSteering(db: Db, scope: SteeringScope): P
 }
 
 /** The steering request this worker sends: an automatic one, so every locked recheck applies the automatic
- * delivery rules (a message saved before the run was created, a multi-input opening), never a person's Steer rules. */
+ * delivery rules (a message saved before the run was created, a report run), never a person's Steer rules. */
 export function automaticSteeringInput<Input extends Omit<SteerQueuedCommentInput, "automatic">>(input: Input) {
   return { ...input, automatic: true as const };
 }
