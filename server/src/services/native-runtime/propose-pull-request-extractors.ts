@@ -205,8 +205,9 @@ export async function extractLocalWorkspaceGitPatch(input: {
         await utimes(tmpIndex, indexStat.atime, Math.floor(indexStat.mtimeMs / 1000));
       }
     } catch {
-      // Go on with an empty index. Remove a partial copy, or one that kept a newer timestamp.
-      await rm(tmpIndex, { force: true });
+      // Go on without the copy. Fill the private index from HEAD: from an empty one,
+      // a tracked file that .gitignore names would look deleted.
+      await runReadOnlyGit(repoDir, ["read-tree", "HEAD"], { GIT_INDEX_FILE: tmpIndex });
     }
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
     await runReadOnlyGit(repoDir, ["add", "-A"], indexEnv);
