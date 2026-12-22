@@ -26,6 +26,7 @@ export function buildPaperclipTaskMarkdown(input: {
     titleNeedsGeneration?: boolean;
     workMode?: string | null;
     visibility?: string | null;
+    originKind?: string | null;
     conversationAgentId?: string | null;
     description?: string | null;
     executionPolicy?: unknown;

@@ -638,6 +638,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
           titleNeedsGeneration: issueContext?.titleNeedsGeneration,
           workMode: issueRef.workMode,
           visibility: issueContext?.visibility,
+          originKind: issueContext?.originKind,
           conversationAgentId: issueContext?.conversationAgentId,
           executionPolicy: issueContext?.executionPolicy,
           description: issueRef.description,
