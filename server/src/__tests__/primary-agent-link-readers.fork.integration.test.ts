@@ -1,12 +1,13 @@
 // test-budget:allow-standalone-db: exercise the real routes with real rows, sessions, keys and stored files.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agentRuntimeState, agents, agentTaskSessions, assets, authUsers, boardApiKeys, companies, companyLogos, companyMemberships, heartbeatRuns,
-  instanceUserRoles, issueComments, issues, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, principalPermissionGrants, projects, userCompanyPreferences,
+  instanceUserRoles, issueComments, issues, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, primaryAgentLinks, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { __clearIssueListResponseCacheForTests } from "../routes/issues.js";
 import { canActorReadIssuePrivacy } from "../services/authorization.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
@@ -310,5 +311,64 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     expect.soft(await files()).toBe(before);
     const ben = await call(await signedIn(w.ben), `/api/issues/${w.thread}/comments`);
     expect.soft({ status: ben.status, thread: holds(ben.text) }).toEqual({ status: 404, thread: false });
+  }, 60_000);
+
+  it("an agent that is no longer the person's main agent does not see its old task list for some seconds more", async () => {
+    const { db } = server, { companyId } = w;
+    const next = randomUUID();
+    const spare = async (id: string, name: string) => {
+      await db.insert(agents).values({ companyId, id, name, createdByUserId: w.ada, adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } }, status: "idle" });
+      return id;
+    };
+    await spare(next, "Ada's next agent");
+    const link = randomUUID();
+    await db.insert(primaryAgentLinks).values({ id: link, companyId, userId: w.ada, primaryAgentId: w.adasAgent, peerServer: ORIGIN, peerCompanyId: randomUUID(), peerUserId: w.ada,
+      checkedAt: new Date(), localIssuer: ORIGIN });
+    await db.update(issues).set({ originId: link }).where(eq(issues.id, w.thread));
+    const ada = await signedIn(w.ada), ivy = await signedIn(w.ivy);
+    for (const [way, change] of [
+      ["an instance admin sets another", () => call(ivy, `/api/companies/${companyId}/primary-agents/${w.ada}`, { primaryAgentId: next }, "PUT")],
+      ["the person leaves the agent", (agentId: string) => call(ada, `/api/companies/${companyId}/resource-memberships/me/agents/${agentId}`, { state: "left" }, "PUT")],
+    ] as Array<[string, (agentId: string) => ReturnType<typeof call>]>) {
+      const former = await spare(randomUUID(), `Ada's agent before: ${way}`);
+      await db.update(userCompanyPreferences).set({ primaryAgentId: former }).where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, w.ada)));
+      await db.update(primaryAgentLinks).set({ primaryAgentId: former, endedAt: null, endedReason: null }).where(eq(primaryAgentLinks.id, link));
+      await db.update(issues).set({ assigneeAgentId: former }).where(eq(issues.id, w.thread));
+      const work = await task({ title: "Work of the former agent", assigneeAgentId: former });
+      const reader = asAgent(former, await run(work, "running", { agentId: former }), w.ada);
+      const list = async () => {
+        const response = await fetch(`${server.apiUrl}/api/companies/${companyId}/issues?view=compact&limit=200`, { headers: reader });
+        const text = await response.text();
+        return { status: response.status, cache: response.headers.get("x-paperclip-request-cache"), thread: text.includes(w.thread), work: text.includes(work) };
+      };
+      expect.soft({ way, ...await list() }).toEqual({ way, status: 200, cache: "miss", thread: true, work: true });
+      expect.soft({ way, ...await list() }).toEqual({ way, status: 200, cache: "hit", thread: true, work: true });
+      const changed = await change(former);
+      expect.soft({ way, status: changed.status, body: changed.status === 200 ? "" : changed.text }).toEqual({ way, status: 200, body: "" });
+      expect.soft({ way, ...await list() }).toEqual({ way, status: 200, cache: "miss", thread: false, work: true });
+      if (way !== "an instance admin sets another") continue;
+
+      // A list that was begun before the change and ends after it is not kept for the next question.
+      await db.update(userCompanyPreferences).set({ primaryAgentId: former }).where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, w.ada)));
+      await db.update(primaryAgentLinks).set({ primaryAgentId: former, endedAt: null, endedReason: null }).where(eq(primaryAgentLinks.id, link));
+      await db.update(issues).set({ assigneeAgentId: former }).where(eq(issues.id, w.thread));
+      __clearIssueListResponseCacheForTests();
+      let begun!: ReturnType<typeof list>;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`lock table issue_labels in access exclusive mode`);
+        begun = list();
+        const until = Date.now() + 20_000;
+        for (;;) {
+          const waiting = await tx.execute(sql`select 1 from pg_locks where not granted and relation = 'issue_labels'::regclass`);
+          if (waiting.length > 0) break;
+          if (Date.now() > until) throw new Error("The list did not reach the labels");
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        expect.soft((await change(former)).status).toBe(200);
+      });
+      await begun;
+      expect.soft({ way: "begun before", ...await list() }).toEqual({ way: "begun before", status: 200, cache: "miss", thread: false, work: true });
+    }
   }, 60_000);
 });

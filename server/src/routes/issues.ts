@@ -3554,9 +3554,12 @@ function subscribeIssueListInvalidation() {
   if (issueListInvalidationSubscribed) return;
   issueListInvalidationSubscribed = true;
   subscribeAllCompanyLiveEvents((event) => {
-    if (event.type === "activity.logged" && event.payload.entityType === "issue") {
-      invalidateCompanyIssueListResponses(event.companyId);
-    }
+    if (event.type !== "activity.logged") return;
+    // Fork: a person's former main agent reads their link thread no more, so its old list goes at once, also one that is
+    // still being computed. The change is announced after its commit; leaving an agent also ends it as the main agent.
+    const action = String(event.payload.action ?? "");
+    const changesMainAgent = (event.payload.entityType === "user_preference" && action.startsWith("primary_agent.")) || action === "resource_membership.left";
+    if (event.payload.entityType === "issue" || changesMainAgent) invalidateCompanyIssueListResponses(event.companyId);
   });
 }
 
