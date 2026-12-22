@@ -760,7 +760,8 @@ fn pi_compaction(params: &Value) -> Option<NormalizedProviderEvent> {
         _ => return None,
     };
     let id = params.get("compactionId")?.as_str()?;
-    let suffix = id.strip_prefix("cmp_")?;
+    let msg = id.strip_prefix("msg_").filter(|_| reason == "context_window"); // Fork: automatic Anthropic only
+    let suffix = id.strip_prefix("cmp_").or(msg)?; // Fork: both share the same bounds and alphabet
     let before = params.get("preTokens")?.as_u64()?;
     if suffix.is_empty()
         || id.len() > 128
