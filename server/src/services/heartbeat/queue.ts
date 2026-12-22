@@ -197,6 +197,8 @@ import {
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
+import { stalledConversationKeptFor } from "../native-runtime/kept-restart-source.fork.js";
+import { hasRunAfterStalledRun, heldAfterSecondStall, STALLED_CONVERSATION_KEPT, stalledTurnContinuationSource } from "../stalled-turn.fork.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
@@ -5659,9 +5661,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               notInArray(agentWakeupRequests.status, ["skipped", "failed", "cancelled"]),
             )).limit(1).then(rows => rows.length > 0)
           )) return { kind: "skipped" as const };
+          // Fork: a message that waited can start the task's next run before the run that a stalled turn owes. That
+          // run goes on with the work, so the owed one is not started as well.
+          const overtaken = issueStateGuard?.noRunAfterRunId !== undefined
+            && await hasRunAfterStalledRun(tx as unknown as Db, issue.companyId, issue.id, issueStateGuard.noRunAfterRunId);
           if (
             issueStateGuard &&
-            (!issueStateGuard.statuses.includes(issue.status) ||
+            (overtaken ||
+              !issueStateGuard.statuses.includes(issue.status) ||
               issue.assigneeAgentId !== issueStateGuard.assigneeAgentId ||
               (issueStateGuard.statusVersion !== undefined && issue.statusVersion !== issueStateGuard.statusVersion) ||
               (issueStateGuard.monitorNextCheckAt !== undefined && (
@@ -6003,6 +6010,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               .where(waitingPersonReceipt(issue.companyId, issue.id)).limit(1);
             if (waiting) enrichedContextSnapshot.forceFreshSession = true;
           }
+          // Fork: a task held after a second stall in a row goes on only with a person's message or Retry. Every other
+          // wake is saved.
+          const heldAfterStalls = opts.requestedByActorType !== "user" && !taskRetryActorId && agentId === issue.assigneeAgentId
+            ? await heldAfterSecondStall(tx as unknown as Db, issue.companyId, issue.id) : null;
+          if (heldAfterStalls) return deferBlockedExecution({ recoveryActionId: null, cause: STALLED_CONVERSATION_KEPT, nextAction: heldAfterStalls });
           const busyRecovery = await recovery.checkBusyAdmission();
           if (busyRecovery.wait) continuationWait = busyRecovery.wait;
           if (busyRecovery.kind === "blocked") {
@@ -7234,6 +7246,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.wait) continuationWait = freshRecovery.wait;
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
+          let stalledConversationAuthorId: string | undefined;
           if (explicitContinuation) {
             // A verified explicit continuation owns its own run and adopts the
             // saved comments. Do not promote their carrier as another primary.
@@ -7245,7 +7258,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const startupStopper = opts.requestedByActorType === "user" && opts.requestedByActorId
               && explicitContinuation.commentId && !explicitContinuation.taskRetryRequestId
               ? { userId: opts.requestedByActorId, commentId: explicitContinuation.commentId } : null;
-            if (!taskRetryKeepsSession && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+            // Fork: nor for the message that goes on from a stalled run's saved point. Its run takes only its own person's
+            // saved messages; someone else's keeps its own turn.
+            const stalledKept = startupStopper && await stalledConversationKeptFor(tx as unknown as Db,
+              { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper });
+            if (stalledKept) stalledConversationAuthorId = startupStopper.userId;
+            if (!taskRetryKeepsSession && !stalledKept && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
               && !(startupStopper && await personStartupStopDidNoProviderWork(tx as unknown as Db,
                 { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper })))
@@ -7366,14 +7384,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,
-            allowRunCoalescing: opts.allowRunCoalescing,
+            // Fork: the run that a stalled turn owes takes the messages that waited behind that turn.
+            allowRunCoalescing: opts.issueStateGuard?.noRunAfterRunId ? true : opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
             queuedCommentRequestId: opts.queuedCommentRequestId,
             boardRetryReceiptId: failedChatRetry ? undefined : opts.taskRetryRequestId,
             retryQuestionCommentIds,
-            heldInputAuthorId,
+            heldInputAuthorId: stalledConversationAuthorId ?? heldInputAuthorId,
             oneAuthorInput: keepsInputToOnePerson(agent),
             interruptedFollowupCommentId,
             failedChatRetryReceiptId: failedChatRetry ? opts.taskRetryRequestId : undefined,
@@ -7857,6 +7876,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         readNonEmptyString(wakeContext.issueId) ??
         null;
       const dispatchActorId = `native-status-wake-dispatch:${candidate.id}`;
+      // Fork: the run that a stalled turn owes stays here, in this outbox, until the stalled run has ended (its executor
+      // then calls again). Admitted earlier it would wait behind that run's lock, and a restart would strand it there.
+      const stalledRunId = stalledTurnContinuationSource(payload);
+      if (stalledRunId) {
+        const [stalled] = await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.id, stalledRunId)));
+        if (stalled?.status === "running") {
+          input.onDeferredDeadline?.(now.getTime() + 15_000);
+          deferred += 1;
+          continue;
+        }
+      }
       const existingDispatch: NativeDispatchRow | null = usePrepared
         ? await nativeStatusWakeDispatchLookupStatement(db)
             .execute({ companyId: candidate.companyId, dispatchActorId })
@@ -8033,6 +8064,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           return await settleRemovalReadiness(tx as unknown as Db, candidate, issueId, "pending") !== true;
         });
         if (removal) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["todo"] };
+        if (stalledRunId) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["todo", "in_progress"], noRunAfterRunId: stalledRunId };
         if (
           !targetIssue || staleRemoval ||
           (["done", "cancelled"].includes(targetIssue.status) && !onboardingResultReport) ||

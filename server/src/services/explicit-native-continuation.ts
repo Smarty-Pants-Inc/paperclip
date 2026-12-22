@@ -11,6 +11,7 @@ import { canActorRetryConversation } from "../lib/conversation-wake-policy.js";
 import { hasNativeExecutionStartEvidence, suspendedByCleanDrain } from "./native-runtime/native-restart-recovery.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
+import { keepStalledConversation, RUN_STALLED_CODE, stalledStopUnderWay } from "./native-runtime/kept-restart-source.fork.js";
 import { nativeRunTurnStopRequested } from "./native-runtime/status-decision-committer.js";
 import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback, readReplaceBeforeReuseMarker, type PredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "./heartbeat/run-failure-cause.js";
@@ -140,6 +141,9 @@ function hasRequestedStopMark(run: Run): boolean {
 }
 
 function isUnrequestedNativeCancellation(run: Run, coordinator: typeof nativeRunFinalizations.$inferSelect): boolean {
+  // Fork: the watchdog's stop of a stalled turn leaves a stop's records, but no one asked for it.
+  if (run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === RUN_STALLED_CODE
+    && !["user", "agent"].includes(readRunCancellation(run.resultJson)?.initiator.type ?? "")) return true;
   if (run.runtimeMode !== "native" || run.status !== "cancelled" || hasRequestedStopMark(run)) return false;
   // A graceful drain can hand an accepted result to the next finalizer. It projects
   // the cancelled terminal without the executor's cancellation receipt. Only the
@@ -463,7 +467,9 @@ export async function admitExplicitNativeContinuation(input: {
     if (!run || run.agentId !== agentId || !terminal.includes(run.status) ||
         (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issueId ||
         !run.finishedAt) return blocked("source_unavailable", "The previous execution has not finished or its owner changed. Your message is saved.");
-    if (adapterExecutionControls.has(run.id)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
+    if (adapterExecutionControls.has(run.id)
+      // Fork: a stalled run's hold does not say yet whether its conversation goes on.
+      || stalledStopUnderWay(run, action.evidence)) return blocked("execution_settling", "Waiting for the previous run to stop. Your message will start automatically.");
     // The in-process control above is visible only on the server that runs the executor. A requested Stop during a
     // legacy run's preparation (no process, no session, no recovery verdict yet) that its controller is still unwinding
     // may yet be settled as never started, so its hold is not a verdict yet on any server.
@@ -883,6 +889,17 @@ export async function admitExplicitNativeContinuation(input: {
   if (actions.length) await db.transaction(async tx => {
     await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
   for (const action of actions) {
+    // Fork: the message goes on in a stalled run's own conversation, from the point that its hold pinned.
+    const stalled = comment?.authorUserId === actorId && action.cause.startsWith("stalled_") && typeof action.evidence.runId === "string"
+      ? await keepStalledConversation(tx as unknown as Db, { companyId, issueId, agentId, runId: action.evidence.runId, hold: action.evidence,
+        author: actorId, commentId: comment.id }) : null;
+    if (stalled) {
+      await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", ownerType: "system", ownerAgentId: null, ownerUserId: null,
+        resolvedAt: new Date(), updatedAt: new Date(), wakePolicy: null, monitorPolicy: null,
+        nextAction: "The conversation goes on from its saved point.", resolutionNote: "person_message_continues_stalled_conversation",
+        evidence: { ...action.evidence, explicitUserContinuation: authorization, ...stalled } }).where(eq(issueRecoveryActions.id, action.id));
+      continue;
+    }
     await tx.update(issueRecoveryActions).set({
       status: "resolved", outcome: "cancelled", resolvedAt: new Date(), updatedAt: new Date(),
       nextAction: unrecoverable ? unrecoverableSavedFilesNotice(unrecoverable)

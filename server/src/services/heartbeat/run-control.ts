@@ -1,3 +1,5 @@
+import { RUN_STALLED_CODE } from "../native-runtime/kept-restart-source.fork.js";
+import { settleStalledHold } from "../stalled-turn.fork.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -1685,6 +1687,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         runId: run.id,
         companyId: run.companyId,
       });
+      // Fork: pin a stalled run's conversation on its hold before the release reads the task's holds.
+      if (source?.errorCode === RUN_STALLED_CODE) await settleStalledHold(db, { companyId: run.companyId, runId: run.id });
       if (isUuidLike(source?.issueId)) await requeueNativePreDispatchInput(db, run);
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,

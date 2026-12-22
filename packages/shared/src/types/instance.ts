@@ -58,6 +58,8 @@ export interface InstanceExperimentalSettings {
   enableIsolatedWorkspaces: boolean;
   /** Enroll eligible native sandbox workspaces in remote, snapshot-backed storage. */
   remoteWorkspaceStorageEnabled: boolean;
+  /** Fork: let the silent active-run watchdog stop a turn that makes no progress. Off stops nothing new, without a restart. */
+  enableStalledRunStop: boolean;
   /**
    * Move the execution workspace default for a project that carries no policy
    * of its own from the shared project checkout to an isolated per-task
