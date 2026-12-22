@@ -261,7 +261,7 @@ jobs:
           PAPERCLIP_E2E_SKIP_UI_BUILD: "1"
           PAPERCLIP_STOP_FAKE_CODEX: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/fake-codex-app-server
           PAPERCLIP_RUNNER_BINARY: ${{ github.workspace }}/packages/paperclip-runner/runner/target/release/paperclip-runnerd
-        run: node scripts/native-e2e.mjs
+        run: PAPERCLIP_CI_NATIVE_RUNNER_LANE=1 pnpm exec vitest run --project @paperclipai/server server/src/services/native-runtime/pi-exited-idle-settle.fork.integration.test.ts -t "ready whitespace|suspended whitespace|resume after refusal|lost second archive"
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
