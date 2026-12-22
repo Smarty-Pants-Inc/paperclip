@@ -1,5 +1,16 @@
-import { and, eq, isNotNull, ne } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issues, runIdentityContexts, type Db } from "@paperclipai/db";
+import { and, eq, gte, inArray, isNotNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
+import {
+  agents,
+  agentSessionGoalActions,
+  agentTaskSessions,
+  agentWakeupRequests,
+  heartbeatRunEvents,
+  heartbeatRuns,
+  issueComments,
+  issues,
+  runIdentityContexts,
+  type Db,
+} from "@paperclipai/db";
 import { credentialMayAnswer } from "./message-credential.js";
 import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 
@@ -18,6 +29,8 @@ import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-autho
  * - nothing else joined the run: every other wake request with this run's id is the same person's own chat message
  *   in the same chat, written by them;
  * - every message that the run's identity records name is one of those, and none was steered into the live turn;
+ * - the agent's session in the chat had no goal during the run, the person's own included: while it has one, every message
+ *   in the chat may go into the live turn, and no record of the run names those;
  * - the run's context agrees: every comment the run was woken for is one of those messages;
  * - a retry counts only with a recorded start of its own;
  * - a run whose person came from the company's default is never the person's own.
@@ -30,6 +43,7 @@ export type PersonMessageOriginCode =
   | "origin_mixed"
   | "origin_limited_credential"
   | "origin_steered"
+  | "origin_goal"
   | "origin_unproven";
 
 export type PersonMessageOriginResult =
@@ -47,6 +61,9 @@ const ORIGIN_MESSAGES: Record<PersonMessageOriginCode, string> = {
   origin_steered:
     "A message arrived while this turn was running, so this turn cannot answer for the person. Finish the turn, and ask "
     + "the person to write again after it, or to answer on the card. An answer sent during this turn does not help.",
+  origin_goal:
+    "Your session in this chat has a goal, or may have had one during this turn. With a goal, other people's messages in the chat "
+    + "can go into the running turn, so this turn cannot answer for the person. Ask the person to answer on the card.",
   origin_unproven: "The server cannot prove which message started this run.",
 };
 const UNMARKED_MESSAGE =
@@ -86,6 +103,77 @@ function chatMessageCommentId(row: WakeRow, personUserId: string, issueId: strin
   return commentId;
 }
 
+/**
+ * Whether the agent's session in the chat had a goal, or an action on one, at any moment since the run started. The
+ * session is the one the goal service uses (runner-goals.ts). A goal that ended during the run shows in the run's own
+ * events, which are saved whole or as the event's payload alone; a complete one from an earlier run may be repeated there.
+ * A run on a session that an earlier run used found that session's row, so a missing or newer row was removed in the turn,
+ * and any goal with it: that counts too.
+ */
+async function sessionHadGoal(
+  db: Db,
+  run: { id: string; companyId: string; agentId: string; issueId: string; nativeSessionId: string | null; createdAt: Date;
+    since: Date },
+): Promise<boolean> {
+  const [session] = await db
+    .select({ id: agentTaskSessions.id, goal: agentTaskSessions.goalJson, createdAt: agentTaskSessions.createdAt })
+    .from(agentTaskSessions)
+    .innerJoin(agents, and(eq(agents.id, agentTaskSessions.agentId), eq(agents.adapterType, agentTaskSessions.adapterType)))
+    .where(and(
+      eq(agentTaskSessions.companyId, run.companyId),
+      eq(agentTaskSessions.agentId, run.agentId),
+      eq(agentTaskSessions.taskKey, run.issueId),
+    ))
+    .limit(1);
+  if (session?.goal && session.goal.status !== "complete") return true;
+  if (session) {
+    const [action] = await db
+      .select({ id: agentSessionGoalActions.id })
+      .from(agentSessionGoalActions)
+      .where(and(
+        eq(agentSessionGoalActions.sessionId, session.id),
+        or(
+          notInArray(agentSessionGoalActions.status, ["completed", "failed"]),
+          gte(agentSessionGoalActions.createdAt, run.since),
+        ),
+      ))
+      .limit(1);
+    if (action) return true;
+  }
+  if (run.nativeSessionId && !(session && session.createdAt < run.since)) {
+    const [earlier] = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, run.companyId),
+        eq(heartbeatRuns.agentId, run.agentId),
+        eq(heartbeatRuns.nativeSessionId, run.nativeSessionId),
+        ne(heartbeatRuns.id, run.id),
+        lte(heartbeatRuns.createdAt, run.createdAt),
+      ))
+      .limit(1);
+    if (earlier) return true;
+  }
+  const goal = sql`coalesce(${heartbeatRunEvents.payload} #> '{prpEvent,payload,goal}', ${heartbeatRunEvents.payload} #> '{goal}')`;
+  const events = await db
+    .selectDistinct({
+      type: heartbeatRunEvents.eventType,
+      present: sql<boolean>`coalesce(jsonb_typeof(${goal}), 'null') <> 'null'`,
+      status: sql<string | null>`${goal} ->> 'status'`,
+      completedAt: sql<string | null>`${goal} ->> 'completedAt'`,
+    })
+    .from(heartbeatRunEvents)
+    .where(and(
+      eq(heartbeatRunEvents.companyId, run.companyId),
+      eq(heartbeatRunEvents.runId, run.id),
+      inArray(heartbeatRunEvents.eventType, ["session.goal.updated", "session.goal.snapshot", "session.goal.cleared"]),
+    ));
+  // A provider may give the time in whole seconds, and a goal with no time counts as one that ended in this run.
+  const since = Math.floor(run.since.getTime() / 1000) * 1000;
+  return events.some(({ type, present, status, completedAt }) => type === "session.goal.cleared"
+    || (present && (status !== "complete" || (type === "session.goal.updated" && !(Date.parse(completedAt ?? "") < since)))));
+}
+
 export async function evaluatePersonMessageOrigin(
   db: Db,
   input: {
@@ -104,6 +192,9 @@ export async function evaluatePersonMessageOrigin(
       issueId: heartbeatRuns.issueId,
       wakeupRequestId: heartbeatRuns.wakeupRequestId,
       retryOfRunId: heartbeatRuns.retryOfRunId,
+      nativeSessionId: heartbeatRuns.nativeSessionId,
+      createdAt: heartbeatRuns.createdAt,
+      startedAt: heartbeatRuns.startedAt,
       contextSnapshot: heartbeatRuns.contextSnapshot,
     })
     .from(heartbeatRuns)
@@ -223,6 +314,10 @@ export async function evaluatePersonMessageOrigin(
     verified.add(messageId);
   }
   if (taken.some(({ cause }) => cause === "steering")) return refuse("origin_steered");
+  if (await sessionHadGoal(db, { id: run.id, companyId: input.companyId, agentId: input.agentId, issueId,
+    nativeSessionId: run.nativeSessionId, createdAt: run.createdAt, since: run.startedAt ?? run.createdAt })) {
+    return refuse("origin_goal");
+  }
 
   // The server's own test of a direct owner-chat turn must hold too (identity, session, chat outbox).
   if (!(await hasOwnerChatInstructionAuthority(db, {
