@@ -1,10 +1,12 @@
 // Fork: the end of a GitHub review that the system stopped for a newer version is planned. It is not an incident that a
 // person must resolve. One question stays open after such a Stop: has the old Runner really ended? This module answers it,
 // and clears the system's hold on the event that proves it.
-import { and, eq, sql } from "drizzle-orm";
-import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
+import { logger } from "../middleware/logger.js";
 import { nativeStopExecutionHasStopped } from "./acknowledged-native-stop.js";
 import { persistActivity } from "./activity-log.js";
+import { separateReviewComments } from "./held-github-review.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { recordedLocalExecutionStopped } from "./native-local-process-stop.js";
 import { NATIVE_TERMINAL_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
@@ -41,7 +43,7 @@ export async function supersededReviewStopProven(db: Db, run: StoppedRun): Promi
 }
 
 /** Clears the hold that the release of a superseded review left while its Runner was still ending. Files that recovery
- * still saves have their own hold, and it stays. Returns whether a hold was cleared. */
+ * still saves have their own hold, and it stays. Returns whether the stop is proven. */
 export async function settleSupersededReviewHold(db: Db, scope: { companyId: string; issueId: string; runId: string }): Promise<boolean> {
   return db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
@@ -52,6 +54,7 @@ export async function settleSupersededReviewHold(db: Db, scope: { companyId: str
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId),
       eq(heartbeatRuns.id, scope.runId), eq(heartbeatRuns.nativeIssueId, scope.issueId))).for("update");
     if (!task || !run || !await supersededReviewStopProven(tx, run)) return false;
+    await separateSavedComments(tx, { ...scope, agentId: run.agentId });
     const holds = await tx.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, scope.companyId),
       eq(issueRecoveryActions.sourceIssueId, scope.issueId), eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
       eq(issueRecoveryActions.fingerprint, `native-continuation:${scope.runId}`), effectiveReconciliationHoldPredicate(),
@@ -75,6 +78,21 @@ export async function settleSupersededReviewHold(db: Db, scope: { companyId: str
         action: "issue.execution_recovery_settled", entityType: "issue", entityId: scope.issueId, runId: scope.runId,
         details: { recoveryActionId: hold.id, outcome: "cancelled", reason: REPLAY_SETTLED } });
     }
-    return holds.length > 0;
+    return true;
   });
+}
+
+/** A person's comment can have joined a newer review's saved request. That review starts with its own message only, so
+ * the comment gets its own saved request back first. Its author, its time and its place in the queue stay. */
+async function separateSavedComments(tx: Db, scope: { companyId: string; issueId: string; agentId: string }) {
+  const reviews = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
+    sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`)).for("update");
+  for (const review of reviews) {
+    // A request that cannot be separated stays as it is, and never keeps the hold.
+    await tx.transaction(savepoint => separateReviewComments(savepoint as unknown as Db, scope, { id: review.id, siblings: [review.id] }, new Date()))
+      .catch(err => logger.warn({ err, requestId: review.id }, "a comment stays joined to a saved review request"));
+  }
 }

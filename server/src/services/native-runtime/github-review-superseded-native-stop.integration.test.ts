@@ -345,10 +345,15 @@ for await (const line of createInterface({input:process.stdin})) {
     else expect(receipt.id).toBe(f.first.id);
     // The status-change run finds the newer head and is stopped as superseded.
     const statusRun = (await f.runs()).find(run => run.status === "running" && run.contextSnapshot?.source === "issue.status_change")!;
+    // Fork: once the stop is proven, a comment from before it starts by itself. This case is about admission behind a held
+    // run, so its receipt is out of the queue while the run stops, and returns with the hold.
+    const receiptStatus = (status: string) => db.update(agentWakeupRequests).set({ status }).where(eq(agentWakeupRequests.id, receipt.id));
+    await receiptStatus("cancelled");
     await expect(review.execute({ ...f.session, runId: statusRun.id }, "read_pull_request", { section: "metadata" }))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", newerReviewQueued: true } });
     await heartbeat.drainActiveRunExecutions();
     await blockedByEarlierRelease(f, statusRun.id);
+    await receiptStatus("deferred_issue_execution");
     // Without a saved GitHub receipt, the comment keeps a person's rule.
     const refusals: string[] = [];
     const admit = (queued: boolean) => db.transaction(async tx => {

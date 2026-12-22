@@ -328,7 +328,9 @@ export async function admitExplicitNativeContinuation(input: {
     assertDurableChatWakeupReceipt(chatRequest, receipt);
     savedChatRequestId = receipt.id;
     const context = readObject(receipt.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
-    if (context?.source === "chat:github") savedGitHubConversationId = readWakeChatConversationId(context);
+    // Fork: a person's comment that joined this receipt renamed its source, but not its conversation. The stopped run must
+    // be the GitHub review of the same conversation (isSavedGitHubReviewReplacement).
+    if (context) savedGitHubConversationId = readWakeChatConversationId(context);
   }
   let partiallyDeliveredQueue = false;
   if (queuedRequest) {

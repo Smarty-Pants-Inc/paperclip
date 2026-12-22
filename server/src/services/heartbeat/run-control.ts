@@ -1259,8 +1259,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (!issueId) return;
     // Fork: the cleanup that proves a native stop resumes the task here. The proof ends the system's hold of a superseded
     // review, also when no saved request can be admitted now.
-    if (run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === "github_review_superseded" &&
-        !activeRunExecutions.has(run.id)) await settleSupersededReviewHold(db, { companyId: run.companyId, issueId, runId: run.id });
+    const reviewEnded = run.runtimeMode === "native" && run.status === "cancelled" && run.errorCode === "github_review_superseded" &&
+      !activeRunExecutions.has(run.id) && await settleSupersededReviewHold(db, { companyId: run.companyId, issueId, runId: run.id }) &&
+      !(await getExecutionBlocker(db, run.companyId, issueId));
     const currentRun = run.runtimeMode === "native" ? await readNativeStopExecutionEvidence(db, run.companyId, run.id) : null;
     const [coordinator] = currentRun ? await db.select({ phase: nativeRunFinalizations.phase,
       resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner }).from(nativeRunFinalizations).where(and(
@@ -1331,8 +1332,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const chatWake = (wake: typeof pending[number]) => wake.idempotencyKey?.startsWith("chat-inbound:") === true;
     const newestReviewFirst = run.runtimeMode === "native" && run.status === "cancelled" &&
       run.errorCode === "github_review_superseded" && !run.resultJson?.cancelledByActorType && !run.resultJson?.cancelledByUserId;
-    const newestChat = newestReviewFirst ? pending.filter(chatWake).reverse() : [];
-    const ordered = newestReviewFirst ? pending.map(wake => chatWake(wake) ? newestChat.shift()! : wake) : pending;
+    // Fork: a person's comment follows the newest review, also when it was saved before that review's request.
+    const ordered = newestReviewFirst ? [...pending.filter(chatWake).reverse(), ...pending.filter(wake => !chatWake(wake))] : pending;
     for (const wake of ordered) {
       if (chatWake(wake)) {
         await resumeDeferredChatWake(db, { companyId: run.companyId, agentId: run.agentId,
@@ -1366,7 +1367,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ));
         requestedByActorId = author?.id ?? null;
       }
-      if (legacyContinuation || stoppedNativeContinuation) {
+      if (reviewEnded) {
+        // Fork: nobody stopped this task, so a comment from before the system's Stop is still input. No hold is left that
+        // could admit it, so it starts here. A later run of the task (the review admitted above) starts it when it ends.
+        const [later] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
+          or(eq(heartbeatRuns.nativeIssueId, issueId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`),
+          sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (select source.created_at, source.id from heartbeat_runs source
+            where source.company_id = ${run.companyId} and source.id = ${run.id})`)).limit(1);
+        if (later) break;
+      } else if (legacyContinuation || stoppedNativeContinuation) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
         const [comment] = await db.select().from(issueComments).where(and(
