@@ -1778,13 +1778,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       companyId: run.companyId, issueId: continuedIssueId, forMessage: systemContinuationReason === PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
     })) {
       const errorCode = "primary_agent_link_stopped";
-      const cancelled = await cancelRunIfStillQueued(run.id, { finishedAt: new Date(), errorCode,
-        error: "The link this message came over is stopped." });
-      if (cancelled) {
-        await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: cancelled.finishedAt!, error: errorCode });
-        await releaseIssueExecutionAndPromote(cancelled, { suppressImmediateRecovery: true, deferredPostCommitEffects });
+      // Under the locks of the run and its wake: a message of the person's own that joins it meanwhile is never lost with it.
+      const held = await cancelClosedTaskContinuation(run, continuedIssueId, { errorCode, error: "The link this message came over is stopped." });
+      if (held.kind === "cancelled") {
+        await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: held.run.finishedAt ?? new Date(), error: errorCode });
+        await releaseIssueExecutionAndPromote(held.run, { suppressImmediateRecovery: true, deferredPostCommitEffects });
       }
-      return null;
+      // With an undelivered message of the person's on it, it runs as their follow-up.
+      if (held.kind !== "carries_person_message") return null;
     }
     if (systemContinuationReason && SYSTEM_CONTINUATION_WAKE_REASONS.has(systemContinuationReason) && continuedIssueId
       && runContext.onboardingCompletion !== true) {

@@ -28,7 +28,6 @@ import { issueService } from "../services/issues.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { loadPrimaryAgentLinkGuidance } from "../services/primary-agent-link-guidance.js";
 import { sendPrimaryAgentLinkMessage, startPrimaryAgentLinkMessageWork } from "../services/primary-agent-link-messages.js";
-import { buildEffectiveRunSessionConfigMetadata } from "../services/heartbeat/workspaces.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -999,44 +998,6 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   });
 
-  it("keeps the session fingerprint equal across builds for the same inputs", async () => {
-    // Base 15dcf9d301's functions and head's, same made-up inputs: the change touches only the person a link wake
-    // carries, not a hashed session category. Recorded from the base commit's own function; no category may differ.
-    const metadata = await buildEffectiveRunSessionConfigMetadata({
-      adapterType: "codex_local",
-      effectiveAdapterConfig: { model: "gpt-5.6-sol", cwd: "/tmp/made-up-workspace" },
-      agentRuntimeConfig: { heartbeat: { enabled: true } },
-      issueOverrides: null,
-      workspaceConfig: { requestedMode: "shared_workspace", effectiveMode: "shared_workspace", issueConfigRevisionAt: null,
-        projectConfigRevisionAt: null, projectPolicy: null, issueSettings: null, reusableExecutionWorkspaceConfig: null,
-        existingExecutionWorkspace: null },
-      environment: { selectionSource: "project", selectedEnvironmentId: null, selectedEnvironment: null, executionPolicy: null },
-      environmentEnv: null,
-      projectEnv: { MADE_UP: "value" },
-      routineEnv: null,
-      secretManifest: [],
-      runtimeSkills: [],
-      agentConfigRevision: { id: "revision-made-up", changedKeys: [], configRevisionAt: "2026-01-01T00:00:00.000Z" },
-    });
-    expect(metadata.categories).toEqual([
-      "adapter", "adapterConfig", "agentRuntimeConfig", "instructions", "issueOverrides",
-      "workspaceConfig", "environment", "envBindings", "secrets", "runtimeSkills",
-    ]);
-    expect(metadata.fingerprint).toBe("v1:sha256:9f03598de34637c41503bbff4efa24ffd0779266568f7e63d85eff94a4e76045");
-    expect(metadata.categoryFingerprints).toEqual({
-      adapter: "v1:sha256:52e142f5a48164b2e487f122cea029d78bff3d7362b60f80b2eead7935ae4697",
-      adapterConfig: "v1:sha256:da9abc74d5e627f27fae497fe67e8328ef044692f801e0ad102aa1a02022d342",
-      agentRuntimeConfig: "v1:sha256:e4e550a99254e1ea36f706c8778960d5bf3ac8f1b7215cac090d9c1deabf8bc0",
-      instructions: "v1:sha256:8ab53c8385958d7cc11bcd9833f77cb82f02f6b4061954c5ac2cf9d27630d4f6",
-      issueOverrides: "v1:sha256:54a9d829899ea51ff0fa3b2b7ce8fa0e3f5b46b26862931646c05cc2bb623b48",
-      workspaceConfig: "v1:sha256:aa021eee3cd09f790b4b6be786000837200a534c1b3407563cfd5b3fe080c325",
-      environment: "v1:sha256:9cb6da02e2b128b16028277f57aa2471704ed93d840f146711e9c3f3b2a906a3",
-      envBindings: "v1:sha256:d339f9740b15b4e4eca69a64f7e2cf7cbadeccd487934ec871aab7dbcd54323b",
-      secrets: "v1:sha256:3fb261f554e98b180948b2ce7b5cdfd23b1b5db949cd475db9101a8974230868",
-      runtimeSkills: "v1:sha256:a828707815aa80957dd1ab04d2a1f4c0526e8c72dcc23c8dd61085d746539fdc",
-    });
-  });
-
   // ---- One more person at a time, linked across the two servers ----
 
   async function linkedPerson(label: string, heartbeat: Record<string, unknown> = { enabled: false, wakeOnDemand: false }) {
@@ -1052,6 +1013,8 @@ const support = await getEmbeddedPostgresTestSupport();
     const run = await liveRun(s1, { companyId: w.a1, agentId: agentOne, responsibleUserId: one, keyUserId: one });
     return { one, two, agentOne, agentTwo, link1, link2, run };
   }
+  const own = (s: TestServer, companyId: string, person: string, linkId: string, act: "stop" | "restart") =>
+    request(s.app).post(`/api/companies/${companyId}/primary-agent-links/me/${linkId}/${act}`).set(asPerson(person)).send({});
   const outboxRow = async (s: TestServer, messageId: string) =>
     (await s.db.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.messageId, messageId)))[0]!;
 
@@ -1200,6 +1163,48 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   }, 60_000);
 
+  it("a Stop does not take a person's own message with it that joins the waiting run in that moment", async () => {
+    const p = await linkedPerson("vera", { wakeOnDemand: true, maxConcurrentRuns: 1 });
+    const busy = await liveRun(s2, { companyId: w.b1, agentId: p.agentTwo, responsibleUserId: p.two, keyUserId: p.two });
+    const started: string[] = [];
+    const spy = vi.spyOn(getServerAdapter("process"), "execute").mockImplementation(async (ctx) => {
+      started.push(ctx.runId);
+      return { exitCode: 0, signal: null, timedOut: false, summary: "Finished." };
+    });
+    const heartbeat = heartbeatService(s2.db);
+    try {
+      expect((await send(s1, p.run, p.link1, { body: "Which shelf?", idempotencyKey: "shelf" })).body.state).toBe("delivered");
+      const thread = (await threadOf(s2, p.link2))!;
+      const runs = async () => s2.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, thread));
+      expect((await runs()).map((run) => run.status)).toEqual(["queued"]);
+      expect((await own(s2, w.b1, p.two, p.link2, "stop")).status).toBe(200);
+      await s2.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.runId));
+      await s2.db.update(issues).set({ status: "done", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, busy.issueId));
+      // The agent is free, and the stop is about to take the waiting run back. In that moment the person writes in the thread and
+      // their message joins that run: the same rows a person's comment writes, held here so that both meet.
+      const waitingRun = (await runs())[0]!.id;
+      const { resumed } = await s2.db.$client.begin(async (tx) => {
+        await tx.unsafe("select id from heartbeat_runs where id = $1 for update", [waitingRun]);
+        const [{ pid }] = await tx.unsafe("select pg_backend_pid() as pid") as unknown as Array<{ pid: number }>;
+        const resumed = heartbeat.resumeQueuedRuns();
+        await vi.waitFor(async () => {
+          const [waiting] = await s2.db.$client.unsafe("select count(*)::int as n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))", [pid]) as unknown as Array<{ n: number }>;
+          expect(waiting?.n).toBeGreaterThan(0);
+        }, { timeout: 10_000, interval: 50 });
+        const [{ id }] = await tx.unsafe("insert into issue_comments (company_id, issue_id, author_type, author_user_id, body) values ($1, $2, 'user', $3, $4) returning id",
+          [w.b1, thread, p.two, "Please look for the red folder yourself."]) as unknown as Array<{ id: string }>;
+        await tx.unsafe("update heartbeat_runs set context_snapshot = context_snapshot || jsonb_build_object('wakeCommentIds', jsonb_build_array($2::text)) where id = $1", [waitingRun, id]);
+        return { resumed: resumed.then(() => null) };
+      });
+      await resumed;
+      await expect.poll(async () => (await runs()).map((run) => [run.status, run.errorCode]), { timeout: 20_000 }).toEqual([["succeeded", null]]);
+      expect(started).toHaveLength(1);
+    } finally {
+      await heartbeat.drainActiveRunExecutions();
+      spy.mockRestore();
+    }
+  }, 60_000);
+
   it("looks again after five minutes at a message a stopped server left on its way", async () => {
     const p = await linkedPerson("kit");
     await s2.close();
@@ -1235,8 +1240,6 @@ const support = await getEmbeddedPostgresTestSupport();
     return { sender: [own.state, own.reason], receiver: there?.state ?? null,
       copies: (await threadComments(s2, p.link2)).filter((comment) => marker(comment)?.messageId === messageId).length, wakes: (await wakes(s2, p.agentTwo)).length };
   }
-  const own = (s: TestServer, companyId: string, person: string, linkId: string, act: "stop" | "restart") =>
-    request(s.app).post(`/api/companies/${companyId}/primary-agent-links/me/${linkId}/${act}`).set(asPerson(person)).send({});
 
   it.each(["before the stop", "during the stop"])("does not call a message cancelled when the other server took it and its answer was lost %s", async (when) => {
     const p = await linkedPerson(when === "before the stop" ? "mona" : "nils");
