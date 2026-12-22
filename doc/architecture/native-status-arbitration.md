@@ -504,11 +504,28 @@ monitor can have a later deadline; finalization does not restore an older timer.
 
 The server rechecks the accepted source, current monitor, empty execution and
 checkout slots, and governance under the coordinator and task locks. The
-`scheduled_monitor_preserved` decision keeps task status and has no task effects.
+`scheduled_monitor_preserved` decision keeps task status, apart from the restore
+described below, and has no task effects.
 It records the completed result without dispatching another provider turn.
 The existing monitor scheduler receives a transaction-aware notification when
 this finalization blocker clears. Replaying the committed decision sends no
 second notification.
+
+If saving the files failed three times, the finalizer has blocked the task, and
+a monitor cannot run on a blocked task. After the files are recovered, the same
+decision restores the status the task had before that block (in progress or in
+review). It does so only when the current block is the one that this run's
+failed save wrote, the monitor is unchanged, and no prerequisite is open. The
+committer proves all three again under the task lock. A person's block or an
+open prerequisite that arrives before the commit wins. After the commit the
+monitor is an ordinary one.
+
+A check that the scheduler starts does not take over a task that was blocked
+after the check was queued. The run is cancelled before the agent starts, and
+the block stays. The same holds when the task got a new check time before the
+agent started: only the check for the new time runs. A message that joined the
+run, or a check that a person requests on a blocked task, still runs.
+
 Live response selection and committed response repair retain the accepted
 monitor explanation under the existing reply and publication authorization rules.
 

@@ -1,4 +1,5 @@
-import { agentWakeupRequests, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db, type issues } from "@paperclipai/db";
+import { readPreservedNativeResultFinalization } from "./preserved-native-result-finalization.js";
+import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db, type issues } from "@paperclipai/db";
 import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -14,7 +15,9 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 export type NativeMonitorDelivery = { wakeId: string; successorRunId: string };
-export type NativePreservedMonitorWait = { agentId: string; nextCheckAt: string; resultId: string };
+export type NativePreservedMonitorWait = { agentId: string; nextCheckAt: string; resultId: string;
+  // Fork: checked again under the issue lock, never written to the assessment.
+  restore?: { status: "in_progress" | "in_review"; fingerprint: string } };
 
 export function hasClearedNativeMonitorWait(
   issue: typeof issues.$inferSelect,
@@ -37,18 +40,37 @@ export async function readNativePreservedMonitorWait(
   db: Db,
   binding: { companyId: string; issueId: string; runId: string; agentId: string },
   issue: typeof issues.$inferSelect,
+  lockProof = false,
 ): Promise<NativePreservedMonitorWait | null> {
   if (issue.companyId !== binding.companyId || issue.id !== binding.issueId || issue.workMode !== "standard" ||
       issue.executionRunId !== null || issue.checkoutRunId !== null) return null;
-  const nextCheckAt = scheduledIssueMonitorWait(issue, binding.agentId);
+  // Fork: only the finalizer's own, still-current block may be lifted. The
+  // block receipt binds its status version; the same transaction logged the prior status.
+  let restore: NativePreservedMonitorWait["restore"];
+  if (issue.status === "blocked") {
+    if (issue.unblockDescriptor || !issue.monitorNextCheckAt || issue.monitorWakeRequestedAt) return null;
+    const proof = await readPreservedNativeResultFinalization(db, binding, lockProof, "monitor");
+    if (proof?.statusRestoration !== "owned") return null;
+    const transitions = await db.select({ from: sql<string>`${activityLog.details}->>'fromStatus'` }).from(activityLog).where(and(
+      eq(activityLog.companyId, binding.companyId), eq(activityLog.runId, binding.runId), eq(activityLog.entityId, binding.issueId),
+      eq(activityLog.entityType, "issue"), eq(activityLog.action, "issue.updated"), eq(activityLog.actorType, "system"),
+      eq(activityLog.actorId, "native-run-finalizer"), sql`${activityLog.details}->>'source' = 'native_finalization'`,
+      sql`${activityLog.details}->>'toStatus' = 'blocked'`,
+      sql`${activityLog.details}->>'reasonCode' in ('native_workspace_sync_out_retry_exhausted', 'native_workspace_sync_out_unrecoverable')`,
+      sql`${activityLog.details}->>'fromStatus' <> 'blocked'`)).limit(2);
+    const status = transitions[0]?.from;
+    if (transitions.length !== 1 || (status !== "in_progress" && status !== "in_review")) return null;
+    restore = { status, fingerprint: proof.fingerprint };
+  }
+  const nextCheckAt = scheduledIssueMonitorWait(restore ? { ...issue, status: restore.status } : issue, binding.agentId);
   if (!nextCheckAt) return null;
-  const source = await readCompletedNativeMonitorResult(db, binding, true);
-  return source?.hasReceipt ? { agentId: binding.agentId, nextCheckAt, resultId: source.resultId } : null;
+  const source = await readCompletedNativeMonitorResult(db, binding, true, restore ? nextCheckAt : undefined);
+  return source?.hasReceipt ? { agentId: binding.agentId, nextCheckAt, resultId: source.resultId, ...(restore ? { restore } : {}) } : null;
 }
 
 type MonitorBinding = { companyId: string; issueId: string; runId: string; agentId: string };
 
-async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding, allowPendingSuccessProjection = false) {
+async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding, allowPendingSuccessProjection = false, restoreAt?: string) {
   const [source] = await db.select({ resultId: nativeRunResults.id, finishedAt: heartbeatRuns.finishedAt, hasReceipt: sql<boolean>`exists (
     select 1 from jsonb_each(case when jsonb_typeof(${heartbeatRuns.resultJson}->'semanticToolReceipts') = 'object'
       then ${heartbeatRuns.resultJson}->'semanticToolReceipts' else '{}'::jsonb end) receipt
@@ -56,6 +78,7 @@ async function readCompletedNativeMonitorResult(db: Db, binding: MonitorBinding,
       and receipt.value->'result'->>'taskId' = ${binding.issueId}
       and receipt.value->'result'->'monitor'->>'status' = 'scheduled'
       and jsonb_typeof(receipt.value->'result'->'monitor'->'nextCheckAt') = 'string'
+      ${restoreAt ? sql`and receipt.value#>>'{result,monitor,nextCheckAt}' = ${restoreAt}` : sql``}
   )` }).from(heartbeatRuns).innerJoin(nativeRunFinalizations, and(
     eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.issueId, binding.issueId),
     eq(nativeRunFinalizations.runId, heartbeatRuns.id),
