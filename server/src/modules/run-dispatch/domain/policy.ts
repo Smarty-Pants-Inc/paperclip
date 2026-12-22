@@ -681,9 +681,13 @@ export function decideQueuedRunStaleness(
   const statusOutcome = decideIssueStatus({
     status: facts.issueStatus,
     requiresInProgress,
-    terminalBypass: facts.resumeIntent || facts.wakeCommentIdPresent || (
-      facts.isCompletedOnboardingHandoffWake === true &&
-      facts.wakeReason === "issue_children_completed" && facts.issueStatus === "done"
+    // A message may still start a run on a done task. A cancelled task starts
+    // none: a person who wants it to continue reopens it, and it is not cancelled then.
+    terminalBypass: facts.issueStatus === "done" && (
+      facts.resumeIntent || facts.wakeCommentIdPresent || (
+        facts.isCompletedOnboardingHandoffWake === true &&
+        facts.wakeReason === "issue_children_completed"
+      )
     ),
   });
   if (statusOutcome === "terminal") {
