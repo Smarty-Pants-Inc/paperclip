@@ -9,7 +9,8 @@ import request from "supertest";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import {
   agents, agentTaskSessions, agentWakeupRequests, authAccounts, authUsers, companies, companyMemberships,
-  createDb, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
+  createDb, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRunEvents, heartbeatRuns,
+  issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunnerCheckpoints, workspaceOperations,
 } from "@paperclipai/db";
 import { createApp } from "../../app.js";
 import { createBetterAuthInstance, createBetterAuthHandler, resolveBetterAuthSession } from "../../auth/better-auth.js";
@@ -400,20 +401,34 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     return { issueId, runId, prior, pointerId: pointer!.id, earlier: lost.id, open };
   }
 
-  // Fork: drive the two actual Retry routes; a queued keep is not evidence of a resume.
-  realProcessIt.each(["task", "detail"].flatMap(route => ["upload", "lease", "settled", "messages", "accepted", "late work",
-    "board", "identity stopped", ...(route === "task" ? ["identity unbound", "identity missing", "new conversation", "stop", "reset", "new writer", "changed account", "without copy", "handover",
-      "two uploads", "double press", "earlier work"] : []),
-  ].map(cause => ({ route, cause }))))(
-    "a person's $route Retry after $cause respects the current conversation", async ({ route, cause }) => {
+  // Fork: drive the two actual Retry routes and the held-work check. A
+  // queued keep is not evidence of a resume. All cases check the wire.
+  const restoreSteps = ["snapshot_lookup", "snapshot_download", "sandbox_restore"];
+  const common = ["upload", "lease", "settled", "messages", "accepted", "late work", "board", "identity stopped", "download"];
+  const taskControls = ["identity unbound", "identity missing", "new conversation", "stop", "reset", "new writer", "changed account",
+    "without copy", "handover", "two uploads", "double press", "earlier work", "restore unknown", "forced reset", "superseded",
+    "identity remote", "lost Retry", "lease fresh", ...restoreSteps];
+  const automatic = ["settled", "download", "identity stopped", "two uploads", "earlier work", "late download work", "lease fresh",
+    "forced reset", "lost Retry", ...restoreSteps];
+  realProcessIt.each([...["task", "detail"].flatMap(route => [...common, ...(route === "task" ? taskControls : [])].map(cause => ({ route, cause }))),
+    ...automatic.map(cause => ({ route: "held", cause }))])(
+    "the $route continuation after $cause respects the current conversation", async ({ route, cause }) => {
     const author = cause === "messages" ? commenter : owner;
     const f = await lostUpload(author, 1, true);
     const { issueId, prior } = f;
     let runId = f.runId;
-    const repeated = cause === "two uploads" || cause === "earlier work";
+    const repeated = cause === "two uploads" || cause === "earlier work" || cause === "lost Retry";
+    const browser = route !== "held" || cause === "lost Retry" ? await openBoard(author, true) : undefined;
     if (repeated) {
       refuseStageUpload = true;
-      await f.open();
+      if (cause === "lost Retry") {
+        const release = await occupySlot();
+        await browser!.post(`/api/issues/${issueId}/retry`).send({ idempotencyKey: randomUUID(), observedRunId: runId }).expect(202);
+        const queued = (await runs(issueId)).at(-1)!;
+        expect(queued.contextSnapshot).toMatchObject({ forceFreshSession: true, wakeReason: "task_retry", previousRunId: runId });
+        await release();
+        await drain();
+      } else await f.open();
       refuseStageUpload = false;
       const second = (await runs(issueId)).at(-1)!;
       expect(second.id).not.toBe(f.runId);
@@ -428,6 +443,22 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const turn = () => appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType: "turn.accepted",
       stream: "provider", level: "info", message: "The provider accepted a turn" });
     if (cause === "accepted") await turn();
+    if (cause === "forced reset" || cause === "lease fresh") await db.update(heartbeatRuns).set({
+      contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"forceFreshSession":true}'::jsonb`,
+    }).where(source);
+    if (cause === "superseded") await db.update(heartbeatRuns).set({
+      resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || jsonb_build_object('freshContinuationSupersededAt', clock_timestamp())`,
+    }).where(source);
+    const restore = restoreSteps.includes(cause) || cause === "restore unknown";
+    if (cause === "download" || cause === "late download work") await db.update(heartbeatRuns).set({ error: "Boat signed download failed" }).where(source);
+    if (restore) {
+      const step = cause === "restore unknown" ? "after_turn" : cause;
+      await db.update(heartbeatRuns).set({ errorCode: "remote_workspace_restore_failed",
+        error: `remote_workspace_restore_failed: step=${step}; remote_workspace_operation_failed: operation=upload transport=provider_error`,
+      }).where(source);
+      await db.update(nativeRunFinalizations).set({ failureCode: "remote_workspace_restore_failed" })
+        .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
+    }
     if (cause === "without copy") await db.update(heartbeatRuns).set({ nativeSessionId: null,
       runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'sessionCheckpoint' - 'nativeExecutionInput'`,
     }).where(source);
@@ -442,8 +473,8 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       expect(await runs(issueId)).toHaveLength(2);
       return;
     }
-    if (cause === "lease" || cause === "handover") {
-      const code = cause === "lease" ? "controller_lease_lost" : "native_warm_owner_handover_timeout";
+    if (cause === "lease" || cause === "lease fresh" || cause === "handover") {
+      const code = cause === "handover" ? "native_warm_owner_handover_timeout" : "controller_lease_lost";
       await db.update(heartbeatRuns).set({ errorCode: code, error: "controller lease lost" }).where(source);
       await db.update(nativeRunFinalizations).set({ failureCode: code })
         .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
@@ -452,6 +483,22 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       await db.update(heartbeatRuns).set({ error: "runner_remote_process_identity_unavailable" }).where(source);
       const [lease] = await db.update(environmentLeases).set({ provider: "fixture", providerLeaseId: randomUUID() })
         .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId))).returning();
+      if (cause === "identity remote") {
+      // The stopped remote lease used the task's own clean, committed save.
+      // Keep the existing workspace ownership checks, including its operation.
+      const workspaceId = lease!.executionWorkspaceId!, snapshotId = randomUUID(), operationId = randomUUID();
+      const metadata = { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId, source: { kind: "empty" },
+        location: null, writerRunId: null, dirty: false };
+      await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: metadata } })
+        .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, workspaceId)));
+      await db.insert(workspaceOperations).values({ id: operationId, companyId, issueId, heartbeatRunId: prior.id,
+        executionWorkspaceId: workspaceId, phase: "remote_workspace_snapshot", status: "succeeded", finishedAt: new Date() });
+      await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
+        sourceOperationId: operationId, sourceRunId: prior.id, generation: 1, epoch: 1, status: "committed", sha256: "a".repeat(64) });
+      const reference = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId: lease!.id,
+        providerLeaseId: lease!.providerLeaseId, remoteCwd: "/fixture/saved-work", epoch: 1, state: "saved", snapshotId };
+      await db.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ remoteWorkspace: reference })}::jsonb` }).where(source);
+      }
       if (cause !== "identity missing") {
         const receipt = remoteTerminationReceipt(lease!, { providerLeaseId: lease!.providerLeaseId, state: "stopped" });
         await db.update(environmentLeases).set({ metadata: { remoteExecutionTermination: cause === "identity unbound"
@@ -459,12 +506,13 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       }
     }
     let holdId: string | undefined;
-    if (["settled", "messages", "board", "double press"].includes(cause) || repeated || cause.startsWith("identity")) {
+    if (route === "held" || ["settled", "messages", "board", "double press", "download"].includes(cause) || repeated || cause.startsWith("identity") || restore) {
       await db.update(issues).set({ status: "blocked" }).where(taskWhere(issueId));
-      const holds = await db.update(issueRecoveryActions).set(cause === "board" || (cause === "identity stopped" && route === "detail")
+      const holds = await db.update(issueRecoveryActions).set(cause === "board" || (cause === "identity stopped" && route !== "held")
         ? { status: "active", ownerType: "board", cause: "native_session_interrupted", evidence: { runId } }
         : { status: "resolved", outcome: "blocked", resolvedAt: new Date(), ownerType: "system",
-          cause: "native_continuation_requires_reconciliation", evidence: { runId, originalFailureCode: "native_session_interrupted",
+          cause: "native_continuation_requires_reconciliation", evidence: { runId,
+            originalFailureCode: restore ? "remote_workspace_restore_failed" : "native_session_interrupted",
             automaticRecovery: { runId, policy: "preserve_without_replay_v1", replay: "blocked", actionOutcome: "unknown" },
             systemRecovery: { ...createSystemRecovery(runId), state: "complete", phase: "reconcile_effects" }, workspaceRecovery: { status: "recovered" } } })
         .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
@@ -482,17 +530,24 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
           wakeCommentId: commentId, commentId, wakeCommentIds: [commentId], wakeReason: "issue_commented", source: "issue.comment" } } });
       ids.push(commentId);
     }
-    const browser = await openBoard(author, true);
     const release = await occupySlot();
-    const idempotencyKey = randomUUID();
-    const response = cause === "new conversation" ? await browser.post(`/api/agents/${agentId}/wakeup`).send({
-      source: "on_demand", triggerDetail: "manual", reason: "manual", forceFreshSession: true, payload: { issueId },
-    }) : route === "task" ? await browser.post(`/api/issues/${issueId}/retry`)
-      .send({ idempotencyKey, observedRunId: runId }) : await browser.post(`/api/agents/${agentId}/wakeup`)
-      .send({ source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: runId,
-        payload: { issueId }, idempotencyKey: randomUUID() });
-    expect(response.status, response.body.error ?? response.body.message).toBe(202);
-    if (cause === "double press") await browser.post(`/api/issues/${issueId}/retry`).send({ idempotencyKey, observedRunId: runId }).expect(202);
+    if (route === "held") {
+      await issueService(db).update(issueId, { companyGuard: companyId, actorUserId: owner, status: "todo" });
+      expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" }))
+        .toMatchObject({ kind: "continued", delivery: "recorded" });
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+    } else {
+      if (!browser) throw new Error("Retry requires a signed-in person");
+      const idempotencyKey = randomUUID();
+      const response = cause === "new conversation" ? await browser.post(`/api/agents/${agentId}/wakeup`).send({
+        source: "on_demand", triggerDetail: "manual", reason: "manual", forceFreshSession: true, payload: { issueId },
+      }) : route === "task" ? await browser.post(`/api/issues/${issueId}/retry`)
+        .send({ idempotencyKey, observedRunId: runId }) : await browser.post(`/api/agents/${agentId}/wakeup`)
+        .send({ source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: runId,
+          payload: { issueId }, idempotencyKey: randomUUID() });
+      expect(response.status, response.body.error ?? response.body.message).toBe(202);
+      if (cause === "double press") await browser.post(`/api/issues/${issueId}/retry`).send({ idempotencyKey, observedRunId: runId }).expect(202);
+    }
     if (cause === "identity missing" || cause === "identity unbound") {
       expect(await runs(issueId)).toHaveLength(2);
       expect(await opens()).toHaveLength(1);
@@ -501,10 +556,11 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     }
     const carrier = (await runs(issueId)).at(-1)!;
     // A previous-version worker must retain its stock fresh policy.
-    expect(carrier.contextSnapshot?.forceFreshSession).toBe(true);
+    if (route !== "held") expect(carrier.contextSnapshot?.forceFreshSession).toBe(true);
     expect(carrier.status).toBe("queued");
-    const keep = ["upload", "lease", "handover", "settled", "messages", "without copy", "board", "two uploads", "double press", "identity stopped"].includes(cause);
-    if (cause === "late work") await turn();
+    const keep = ["upload", "lease", "handover", "settled", "messages", "without copy", "board", "two uploads", "double press",
+      "identity stopped", "download", "lost Retry", ...restoreSteps].includes(cause);
+    if (cause === "late work" || cause === "late download work") await turn();
     if (cause === "reset") await createHeartbeatRunState(db).clearTaskSessions(companyId, agentId, { taskKey: issueId });
     if (cause === "new writer") {
       const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", invocationSource: "automation" }).returning();
@@ -516,6 +572,14 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     }).where(and(eq(agentTaskSessions.id, f.pointerId), eq(agentTaskSessions.companyId, companyId)));
     const selected = await findNativeSessionResumeRun(db, { companyId, agentId, issueId, normalizedSessionId: prior.nativeSessionId!,
       currentRunId: carrier.id, beforeCreatedAt: carrier.createdAt });
+    if (cause === "identity remote") {
+      // The local test Runner cannot execute a remote-only directory. Prove
+      // this separate admission shape without bypassing environment selection.
+      expect(selected?.id).toBe(prior.id);
+      expect(carrier.runnerProfileJson?.personRetryCheckpoint).toMatchObject({ writerId: prior.id });
+      await release();
+      return;
+    }
     if (keep) expect.soft(selected?.id).toBe(prior.id);
     await release();
     await drain();
@@ -637,7 +701,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(await opens()).toEqual([`thread/start:thread-${previous.nativeSessionId}`, `thread/resume:thread-${previous.nativeSessionId}`]);
   }, 60_000);
 
-  realProcessIt.each(["Retry", "recorded", "upload", "upload Retry", "earlier upload"])(
+  realProcessIt.each(["Retry", "recorded", "upload", "upload Retry", "earlier upload", "lease Retry"])(
     "respects the interrupted run's fresh request: %s", async mode => {
     const automatic = mode.endsWith("Retry");
     const f = mode === "earlier upload" ? await lostUpload(owner, 2)
@@ -646,6 +710,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     // assigns a native session. A different run still owns the old pointer.
     await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"forceFreshSession":true}'::jsonb`,
       ...(mode.startsWith("upload") ? { error: "Boat signed upload failed" } : {}),
+      ...(mode === "lease Retry" ? { errorCode: "controller_lease_lost", error: "controller lease lost" } : {}),
     }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, f.earlier ?? f.runId)));
     if (automatic) {
       const receipt = await requestTaskRetry({ db, companyId, issueId: f.issueId, actorId: owner,
