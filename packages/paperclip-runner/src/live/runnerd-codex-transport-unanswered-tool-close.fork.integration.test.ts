@@ -1,9 +1,10 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmdirSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
 import type { DurablePrpControlPlane, RunnerProcessResult } from "../control-plane/durable-prp-control-plane.js";
@@ -65,7 +66,9 @@ async function warmSession(input: { handler: (call: number) => Promise<Reply>; c
   const sealed: string[] = [];
   const runnerState = async () => JSON.parse(await readFile(join(root, "runner", "runner-state.json"), "utf8")) as Record<string, unknown>;
   let handled = 0;
+  const traceFile = join(root, "provider-trace.ndjson");
   const options: Options = {
+    environment: { ...process.env, PAPERCLIP_PROVIDER_TRACE_PATH: traceFile },
     provider: "pi_rpc", stateDirectory: root, runnerBinary: defaultCapabilityRunnerdBinary(),
     codexCommand: fakeCodex, codexArgs: fakeCodexArgs(root), piRpcModel: "example/model",
     piProxyPath: await writeProxy(root, input.calls ?? 1, input.holdTurn === true),
@@ -96,7 +99,7 @@ async function warmSession(input: { handler: (call: number) => Promise<Reply>; c
   };
   const opened = (await bundle.transport.request("thread/start", { cwd: root, model: "example/model", dynamicTools: tools })).thread as { id: string; sessionId: string };
   return {
-    runId: `run-unanswered-${id}`, core: () => authority!, turn, runnerState, sealed, handled: () => handled,
+    runId: `run-unanswered-${id}`, core: () => authority!, stateFile: join(root, "control-plane", "control-plane-state.json"), traceFile, turn, runnerState, sealed, handled: () => handled,
     sessionBytes: () => sha(sessionFile), runnerPid: () => children[0]!.pid!,
     attach: (runId: string) => (bundle.transport as unknown as { attachRun(next: { runId: string; turnId: string; itemId: string }): Promise<void> })
       .attachRun({ runId, turnId: `${runId}-turn`, itemId: `${runId}-item` }),
@@ -237,6 +240,45 @@ it("goes on to suspend and refuse when the journal has no room for every unanswe
     expect(session.sealed).toEqual([before]);
     expect(session.handled()).toBe(4);
   } finally { await session.dispose(); }
+}, 60_000);
+
+it.each([
+  { fault: "the new file cannot be made", block: (file: string) => renameSync(dirname(file), `${dirname(file)}.away`),
+    clear: (file: string) => renameSync(`${dirname(file)}.away`, dirname(file)) },
+  { fault: "the new file cannot take the old one's place", block: (file: string) => { renameSync(file, `${file}.away`); mkdirSync(file); },
+    clear: (file: string) => { rmdirSync(file); renameSync(`${file}.away`, file); } },
+])("suspends, seals and refuses after a write that failed for a moment at close ($fault)", async ({ block, clear }) => {
+  const session = await warmSession({ handler: never, calls: 4 });
+  const file = session.stateFile;
+  let blocked = false;
+  const unblock = () => { if (blocked) { blocked = false; clear(file); } };
+  const settlement = () => session.core().semanticToolSettlementDiagnostics() as { persistenceFailed: boolean };
+  // The close gives the calls up 5 s after its start. The fault ends as soon as a write has failed, or at 6 s when none was tried.
+  const poll = setInterval(() => { if (settlement().persistenceFailed) unblock(); }, 1);
+  const limit = setTimeout(unblock, 6_000);
+  try {
+    await session.turn(session.runId, 4);
+    const before = await session.sessionBytes();
+    const saved = readFileSync(file, "utf8");
+    block(file);
+    blocked = true;
+    const refusal = await session.close();
+    // The failed result is in neither the journal nor its file, and the later commands of the close are in both.
+    expect(refusal).toMatchObject({ code: "native_session_close_unrecoverable", semanticToolsSettled: false, missingProof: "tool_results_settled",
+      settlement: { runnerSuspended: true, semanticTools: { persistenceFailed: true, callbacksRunning: 4,
+        failures: [{ stage: "persist_result", operationId: "get_task_context" }] } } });
+    const commands = (state: string) => (JSON.parse(state) as { commands: Array<{ type: string; status: string }> }).commands.map(({ type, status }) => ({ type, status }));
+    expect(commands(readFileSync(file, "utf8"))).toEqual([...commands(saved), { type: "runner.suspend", status: "completed" }]);
+    expect(session.toolResults()).toEqual([]);
+    // The Runner suspended, its unsettled state was sealed, and both trace files end with their closing record.
+    expect(await session.runnerState()).toMatchObject({ lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null });
+    expect(session.sealed).toEqual([before]);
+    expect(await session.sessionBytes()).toBe(before);
+    for (const trace of [session.traceFile, `${session.traceFile}.rehydration`]) {
+      expect(JSON.parse(readFileSync(trace, "utf8").trimEnd().split("\n").at(-1)!)).toMatchObject({ kind: "trace_status", status: "complete" });
+    }
+    expect(session.handled()).toBe(4);
+  } finally { clearInterval(poll); clearTimeout(limit); unblock(); await session.dispose(); }
 }, 60_000);
 
 it("never records an outcome for a call whose turn is still open: a Stop in the middle of a turn is refused and says why", async () => {
