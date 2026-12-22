@@ -524,8 +524,14 @@ export function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId
  * this agent on this task, and not edited after that run sealed its input.
  */
 function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: string) {
+  // Fork: a run that ended before the comment's last change cannot have taken it (claimedAt is asked for below), so its
+  // end decides first and its saved context and result, often hundreds of KB, stay closed. Whatever takes a finished run up
+  // again clears its end, so a saved end lies before the run's claim only by the difference of two servers' clocks. Two
+  // hours is far beyond that. An end still earlier would have the message delivered a second time, never dropped.
+  // "offset 0" keeps this a check per comment. Without it the planner joins, and reads every run's JSON before the end.
   return sql`exists (select 1 from ${heartbeatRuns} first_turn_run
       where first_turn_run.company_id = ${companyId} and first_turn_run.agent_id = ${agentId}
+        and (first_turn_run.finished_at is null or first_turn_run.finished_at >= ${issueComments.updatedAt} - interval '2 hours')
         and (first_turn_run.native_issue_id = ${issueId} or first_turn_run.context_snapshot->>'issueId' = ${issueId})
         and not coalesce(first_turn_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
         and first_turn_run.context_snapshot->'firstTurnQueuedInput'->>'schema' = 'paperclip.first-turn-queued-input.v1'
@@ -538,7 +544,7 @@ function firstTurnDeliveredSql(companyId: string, issueId: string, agentId: stri
         and ${firstTurnJoinAnsweredSql({ id: sql`first_turn_run.id`, companyId: sql`first_turn_run.company_id`,
           agentId: sql`first_turn_run.agent_id`, contextSnapshot: sql`first_turn_run.context_snapshot`,
           finishedAt: sql`first_turn_run.finished_at`, resultJson: sql`first_turn_run.result_json`,
-          status: sql`first_turn_run.status`, nativeIssueId: sql`first_turn_run.native_issue_id` }, sql`${issueComments.id}`)})`;
+          status: sql`first_turn_run.status`, nativeIssueId: sql`first_turn_run.native_issue_id` }, sql`${issueComments.id}`)} offset 0)`;
 }
 
 /**

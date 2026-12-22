@@ -1,3 +1,5 @@
+import { newPrivateRootsDisabled } from "../services/new-private-root.js";
+
 const SILENCED_SUCCESS_METHODS = new Set(["GET", "HEAD"]);
 
 const SILENCED_SUCCESS_API_PATHS = [
@@ -42,6 +44,7 @@ function normalizePath(url: string): string {
  * Labels come from this closed list, never from the request URL.
  */
 export type SecretSensitiveRouteFamily =
+  | "person_text"
   | "ephemeral_enrollment"
   | "provider_webhook"
   | "muse"
@@ -96,13 +99,29 @@ const PERSON_TEXT_HTTP_PATHS = [
   /^\/api\/companies\/[^/]+\/imports(?:\/|$)/i,
 ];
 
+/** Collection and plugin writes that can carry a private-work request. */
+const PRIVATE_WORK_HTTP_PATHS = [
+  /^\/api\/companies\/[^/]+\/(?:issues|projects|channels)\/?$/i,
+  /^\/api\/projects\/[^/]+\/?$/i,
+  /^\/api\/companies\/[^/]+\/(?:responsibility-dashboard\/conversation|skills\/[^/]+\/test-runs|records\/[^/]+\/reviews\/request)\/?$/i,
+  /^\/api\/responsibilities\/[^/]+\/(?:bar-conversation|status-report\/request)\/?$/i,
+  /^\/api\/plugins\/(?:tools\/execute|[^/]+\/(?:bridge\/(?:data|action)|(?:data|actions|webhooks)\/[^/]+|api(?:\/.*)?))\/?$/i,
+];
+
+export function isPrivateWorkHttpRequest(method: string | undefined, url: string | undefined): boolean {
+  if (!url || !method || ["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())) return false;
+  const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "").split("?")[0] ?? "";
+  return PRIVATE_WORK_HTTP_PATHS.some(pattern => pattern.test(pathname));
+}
+
 export function isPrivatePersonTextHttpRequest(method: string | undefined, url: string | undefined): boolean {
   if (!url || !method || ["GET", "HEAD", "OPTIONS"].includes(method.toUpperCase())) return false;
   // Express routes are case-insensitive and also accept absolute-form URLs.
   const pathname = normalizePath(url).replace(/^https?:\/\/[^/]*/i, "").split("?")[0] ?? "";
   // The issue itself: its update (title, description) and delete.
   if (/^\/api\/issues\/[^/]+\/?$/i.test(pathname)) return ["PATCH", "PUT", "DELETE"].includes(method.toUpperCase());
-  return PERSON_TEXT_HTTP_PATHS.some((pattern) => pattern.test(pathname));
+  return PERSON_TEXT_HTTP_PATHS.some((pattern) => pattern.test(pathname))
+    || (PRIVATE_WORK_HTTP_PATHS.some(pattern => pattern.test(pathname)) && newPrivateRootsDisabled());
 }
 
 const TOOL_CALL_HTTP_PATHS = [

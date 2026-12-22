@@ -1,4 +1,5 @@
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "../services/new-private-root.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
 import { projectEnvironmentOptions } from "../services/project-environments.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
@@ -464,7 +465,8 @@ export function projectRoutes(db: Db) {
   router.post("/companies/:companyId/projects", validate(createProjectSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    // Check before creation, principal grants, or idempotent receipt replay.
+    // Only keyed requests can recover an earlier successful write.
+    if (req.body.visibility === "private" && !req.body.idempotencyKey) assertNewPrivateRootAllowed("project");
     const privacyActor = req.body.visibility === "private"
       ? await privateRequestActor(db, req.actor, companyId, "project") : null;
     type CreateProjectPayload = Parameters<typeof svc.create>[1] & {
@@ -549,6 +551,7 @@ export function projectRoutes(db: Db) {
         }
       }
       if (receiptOnly) return null;
+      if (receiptKey && projectData.visibility === "private") assertNewPrivateRootAllowed("project");
       if (runContext && !museActor) await projectToolContext(tx as unknown as Db, req.actor, true);
       // Fork: some names are for a person to set.
       if (req.actor.type === "agent") assertAgentMaySaveScopedEnv(null, projectData.env);
@@ -611,6 +614,7 @@ export function projectRoutes(db: Db) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     const body = { ...req.body };
+    if (body.visibility === "private" && existing.visibility !== "private") assertNewPrivateRootAllowed("project");
     if (body.visibility !== undefined) {
       // Publishing still requires the existing privacy-owner/admin authority.
       const privacyActor = body.visibility === "private"
@@ -618,7 +622,7 @@ export function projectRoutes(db: Db) {
       if (!(await assertCanManageProjectPrivacy(req, res, existing, privacyActor))) return;
       if (body.visibility === "private" && !existing.privacyOwnerUserId) body.privacyOwnerUserId = privacyActor.userId ?? null;
     }
-    if (body.visibility === "private") await addActorAsPrivateProjectPrincipal(req, { ...existing, privacyOwnerUserId: body.privacyOwnerUserId ?? existing.privacyOwnerUserId });
+    if (body.visibility === "private" && !newPrivateRootsDisabled()) await addActorAsPrivateProjectPrincipal(req, { ...existing, privacyOwnerUserId: body.privacyOwnerUserId ?? existing.privacyOwnerUserId });
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       collectProjectExecutionWorkspaceCommandPaths(body.executionWorkspacePolicy),
@@ -636,7 +640,7 @@ export function projectRoutes(db: Db) {
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
     const project = body.env === undefined
-      ? await svc.update(id, body)
+      ? await projectService(db, { companyId: existing.companyId }).update(id, body)
       : await db.transaction(async (tx) => {
         const targetDb = tx as unknown as Db;
         // Fork: some names are for a person to set. Compared with the locked row, so a value that changed meanwhile isn't put back.
@@ -644,7 +648,7 @@ export function projectRoutes(db: Db) {
           const [stored] = await tx.select({ env: projects.env }).from(projects).where(eq(projects.id, id)).for("update");
           assertAgentMaySaveScopedEnv(stored?.env, body.env);
         }
-        const updated = await projectService(targetDb).update(id, body);
+        const updated = await projectService(targetDb, { companyId: existing.companyId }).update(id, body);
         if (!updated) return null;
         await secretsSvc.syncEnvBindingsForTarget?.(
           updated.companyId, { targetType: "project", targetId: updated.id }, updated.env, { db: tx },
