@@ -32,7 +32,7 @@ type Provider = "codex" | "pi_rpc";
 
 // The provider: it speaks the app-server frames that the Runner's Codex and Pi drivers share, and keeps its conversations on
 // disk. It records what it receives. It waits at a gate where a case made one, and ends when its Runner ends.
-const standIn = (root: string) => `#!${process.execPath}
+const standIn = (root: string) => `
 const { appendFileSync, existsSync, readFileSync, writeFileSync } = require("node:fs");
 const { readFile } = require("node:fs/promises");
 const { randomUUID } = require("node:crypto");
@@ -177,7 +177,10 @@ describe("a run started again before its provider conversation opened", () => {
     root = await mkdtemp(join(tmpdir(), "handoff-after-restart-"));
     await mkdir(join(root, "threads"));
     await writeFile(join(root, "provider.jsonl"), "");
-    await writeFile(join(root, "provider"), standIn(root), { mode: 0o755 });
+    // The temporary directory can be under a package of ES modules, so the script's name says CommonJS. The server copies the
+    // Codex command into the sandbox under a name of its own, so the command is a launcher.
+    await writeFile(join(root, "provider.cjs"), standIn(root));
+    await writeFile(join(root, "provider"), `#!/bin/sh\nexec '${process.execPath}' '${join(root, "provider.cjs")}' "$@"\n`, { mode: 0o755 });
     const [port, runnerPort] = await Promise.all([freePort(), freePort()]);
     const certificate = await writeLoopbackSandboxPlugin(join(root, "plugin"), join(root, "boxes"), runnerPort);
     // The Runner of the sandbox, on a port that is free here. Its next start fails when the file "port-taken" is there: it gets the
