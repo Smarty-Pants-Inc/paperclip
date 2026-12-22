@@ -5253,6 +5253,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let modelCorrection: PiChatModelRetrySelection | undefined;
           let restartCommentIds: string[] = [];
           let savedPerson: SavedDecision | null = null;
+          let settlingComment: typeof agentWakeupRequests.$inferSelect | undefined;
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -5277,10 +5278,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // explicit-continuation admission and comment adoption below.
             const wait = parseObject(pending?.payload?.executionWait);
             if (pending && lockedIssue && opts.queuedCommentRequestId === pending.id && pending.requestedByActorType === "user" &&
-                wait.reason === "execution_recovery" && wait.recoveryActionId != null && pending.payload?.queuedCommentInterrupt == null) {
-              savedPerson = await heldPersonDecision(tx as unknown as Db, lockedIssue, pending);
-              if (!savedPerson || pending.runId || !await savedReceiptCurrent(tx as unknown as Db, lockedIssue, agentId, savedPerson))
-                return { kind: "deferred" as const };
+                wait.recoveryActionId != null && pending.payload?.queuedCommentInterrupt == null) {
+              if (wait.reason === "execution_recovery") {
+                savedPerson = await heldPersonDecision(tx as unknown as Db, lockedIssue, pending);
+                if (!savedPerson || pending.runId || !await savedReceiptCurrent(tx as unknown as Db, lockedIssue, agentId, savedPerson))
+                  return { kind: "deferred" as const };
+              } else if (wait.reason === "controller_settling" && wakeCommentId && !pending.runId && !pending.payload?.interactionId) {
+                // A concurrent admission can record a busy controller on the same
+                // receipt. That temporary reason is not a new grant to run.
+                settlingComment = { ...pending, payload: { ...pending.payload, executionWait: { ...wait, reason: "execution_recovery" } } };
+              }
             }
             if (pending && opts.queuedCommentRequestId === pending.id && !wakeCommentId && isPersonAnswer()) {
               const answer = await readQueuedInteractionResponse(tx as unknown as Db, agent.companyId, issueId, pending.payload);
@@ -7233,9 +7240,18 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
           if (explicitContinuation) {
-            // A verified explicit continuation owns its own run and adopts the
-            // saved comments. Do not promote their carrier as another primary.
-            if (savedPerson?.kind === "comment") savedPerson = null;
+            // Admission can settle the hold and lift its block. Read our own
+            // status and version change under the same task lock.
+            if (settlingComment) {
+              const currentIssue = await lockIssue();
+              savedPerson = currentIssue && await heldPersonDecision(tx as unknown as Db, currentIssue, settlingComment);
+              if (!savedPerson) throw conflict("The saved comment's recovery changed before admission");
+            }
+            // The continuation gets its own primary receipt. Keep the decision
+            // bound to both that primary and the saved comment it adopts.
+            if (savedPerson?.kind === "comment") {
+              savedPerson = { ...savedPerson, coalescedWakeId: savedPerson.wakeId, wakeId: receiptRequest?.id ?? randomUUID() };
+            }
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. Nor for the person's own next
             // message after their Stop landed while the run was still starting. A reset
@@ -7361,9 +7377,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               idempotencyKey: opts.idempotencyKey ?? null,
             },
             issue: { id: issue.id, assigneeAgentId: issue.assigneeAgentId, isConversation: isConversation(issue) },
-            durableReceipt: receiptRequest,
+            // A new primary is not a later instruction. Keep the original Stop cutoff.
+            durableReceipt: savedPerson?.coalescedWakeId ? { id: savedPerson.wakeId, requestedAt: incomingRequestedAt } : receiptRequest,
             durableChatReceiptId: durableRequest?.id,
-            savedPersonId: savedPerson?.wakeId,
+            savedPersonId: savedPerson?.coalescedWakeId ? undefined : savedPerson?.wakeId,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
