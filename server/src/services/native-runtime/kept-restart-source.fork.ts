@@ -1,9 +1,9 @@
 // Fork: a fresh continuation revokes the old run's write authority. Its
 // decision can still give ONE successor read access to the saved checkpoint.
 import { isDeepStrictEqual } from "node:util";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agentTaskSessions, agentWakeupRequests, authUsers, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions,
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions,
   nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../../lib/queued-comment-context.js";
@@ -233,8 +233,8 @@ export async function readKeptRestart(db: Pick<Db, "select">, input: { companyId
     // The run that was admitted for this message, with no other person's input beside it.
     const admitted = record(evidence.explicitUserContinuation), explicit = record(context?.explicitUserContinuation);
     const inputs = queuedCommentIdsFromRunContext(context);
-    // The stall pin identifies the authorizing comment, not the receipt id. A primary
-    // receipt may also carry earlier messages, but only this person's live input.
+    // The pin identifies the person's authorizing comment, not the last item in the
+    // batch. A colleague may add a comment after admission, before the run starts.
     const { author, id } = pin.wake;
     if (pin.stage || !author || !isDeepStrictEqual(pin.wake.ids, [id]) || !inputs.includes(id) ||
       admitted.runId !== currentRunId || admitted.previousRunId !== source.id || admitted.actorId !== author ||
@@ -242,10 +242,17 @@ export async function readKeptRestart(db: Pick<Db, "select">, input: { companyId
       delivery.kind !== "user" || delivery.actor !== author || delivery.user !== author ||
       delivery.payload?.commentId !== inputs.at(-1) ||
       !isDeepStrictEqual(queuedCommentIdsFromWakePayload(delivery.payload), inputs)) return;
-    const messages = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, inputs),
-      eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, author),
-      isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt)));
+    // Null user alone proves nothing: unlinked channel senders are system comments.
+    // The pin itself must still belong to the person, never to an agent.
+    const messages = await db.select({ id: issueComments.id }).from(issueComments)
+      .leftJoin(agents, and(eq(agents.companyId, companyId), eq(agents.id, issueComments.authorAgentId)))
+      .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+        inArray(issueComments.id, inputs), isNull(issueComments.deletedAt), or(
+          and(eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, author),
+            isNull(issueComments.authorAgentId), isNull(issueComments.createdByRunId)),
+          and(ne(issueComments.id, id), eq(issueComments.authorType, "agent"), isNull(issueComments.authorUserId),
+            isNotNull(agents.id), ne(agents.id, agentId)),
+        )));
     if (messages.length !== inputs.length) return;
   } else return;
   // Recheck settlement here; the selector also checks the standard negative
