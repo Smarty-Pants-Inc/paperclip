@@ -4060,7 +4060,7 @@ export function createHeartbeatWorkspaceResolver(db: Db) {
     const referencedOptions: ResolveRunReferencedProjectsOptions = {
       companyId: agent.companyId,
       actor: { type: "agent", agentId: agent.id, companyId: agent.companyId, source: "agent_key",
-        runId: readNonEmptyString(context.executionIdentityRunId),
+        runId: readNonEmptyString(context.executionIdentityRunId), linkThreadId: issueId,
         onBehalfOfUserId: responsibleUserId === "local-board" ? null : responsibleUserId },
       issues: issueService(db), projects: projectService(db), access: authorizationService(db),
     };
