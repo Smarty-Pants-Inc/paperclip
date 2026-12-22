@@ -317,8 +317,6 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableCodeMode: parsed.data.enableCodeMode ?? false,
       // Absent while unset, so the settings object stays as it was before the key existed.
       ...(parsed.data.principalAgentIds ? { principalAgentIds: parsed.data.principalAgentIds } : {}),
-      // Fork: preserve the old settings shape unless explicitly enabled.
-      ...(parsed.data.enableCodexResumeTimeoutRecovery ? { enableCodexResumeTimeoutRecovery: true } : {}),
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
@@ -668,7 +666,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return Object.hasOwn(patch, "executionMode") ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db);
     },
 
-    updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
+    // Fork: store the operator-only switch beside, not in, the public feature catalog.
+    updateExperimental: async (patch: PatchInstanceExperimentalSettings & {
+      enableCodexResumeTimeoutRecovery?: boolean;
+    }): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
         // Retired always-on keys are ignored on read, so an old client's write must not be rejected.
         if (key === "enablePublicMcp" || key === "enableAwsConnector" || key === "enableGitHubReviewBots") continue;
@@ -740,7 +741,11 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         const rows = await tx
           .update(instanceSettings)
           .set({
-            experimental: { ...nextExperimental },
+            experimental: {
+              ...nextExperimental,
+              ...((patch.enableCodexResumeTimeoutRecovery ?? current.experimental.enableCodexResumeTimeoutRecovery) === true
+                ? { enableCodexResumeTimeoutRecovery: true } : {}),
+            },
             updatedAt: now,
           })
           // Fork: an unrelated edit must not restore a stale rollout choice.

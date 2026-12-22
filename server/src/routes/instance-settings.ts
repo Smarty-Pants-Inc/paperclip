@@ -2,6 +2,7 @@ import type { IdleDeadlineOwners } from "../services/idle-deadline-types.js";
 import { verifiedCloudControlClaims, verifiedIdleCapabilities } from "../middleware/cloud-control.js";
 import { trackIdleWork } from "../services/task-admission.js";
 import { Router, type Request, type RequestHandler } from "express";
+import { z } from "zod";
 import { companies, type Db } from "@paperclipai/db";
 import {
   type InstanceExperimentalSettingsWithManaged,
@@ -102,8 +103,7 @@ function assertCanManageInstanceSettings(req: Request) {
 // The operator's list spans companies. Never send it to members or copy it to company activity.
 function visibleExperimental(settings: InstanceExperimentalSettingsWithManaged, req?: Request) {
   if (req && canManageInstanceSettings(req)) return settings;
-  // Fork: keep the operator's rollout switch out of tenant settings and activity.
-  const { principalAgentIds: _privateIds, enableCodexResumeTimeoutRecovery: _resume, ...visible } = settings;
+  const { principalAgentIds: _privateIds, ...visible } = settings;
   return visible;
 }
 
@@ -275,7 +275,8 @@ export function instanceSettingsRoutes(
 
   router.patch(
     "/instance/settings/experimental",
-    validate(patchInstanceExperimentalSettingsSchema),
+    // Fork: an operator rollout control, not a tenant feature or Cloud catalog entry.
+    validate(patchInstanceExperimentalSettingsSchema.extend({ enableCodexResumeTimeoutRecovery: z.boolean().optional() })),
     async (req, res) => {
       assertCanManageExperimentalSettings(req);
       // Fork: enabling this requires knowing the version of every controller.
@@ -306,7 +307,7 @@ export function instanceSettingsRoutes(
             entityId: updated.id,
             details: {
               experimental: visibleExperimental(updated.experimental),
-              changedKeys: Object.keys(req.body).sort(),
+              changedKeys: Object.keys(req.body).filter(key => key !== "enableCodexResumeTimeoutRecovery").sort(),
             },
           }),
         ),
