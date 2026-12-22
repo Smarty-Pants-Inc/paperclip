@@ -154,7 +154,12 @@ confirmed ones, and the receiver checks them again.
 ## Address rule
 
 A server's address for links is an origin only, over https, on a name: not an IP
-literal and not `localhost`. On an isolated TEST box, and only there, setting
+literal and not `localhost`. A link may name only this server itself or one that
+its operator listed in `PAPERCLIP_PRIMARY_AGENT_LINK_SERVERS`, as comma-separated
+origins; without that list links stay inside the server. Any other server gets
+`422 peer_server_not_approved` when a link, a claim or a move names it, and
+`404 no_link` when it calls. A server taken off the list is not called and not
+answered from then on. On an isolated TEST box, and only there, setting
 `PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK=true` also allows http on
 a loopback address. Calls and key-set reads leave the server process through the
 guarded fetch, never from a run's box.
@@ -277,7 +282,7 @@ other company comes only from the admin's make call.
   re-issue a link wait (`429 link_change_limit`). Stops, recorded ends and
   switches cutting contact still work and count. Since clearing a cutoff
   needs an admitted change, at most one extra personal stop, admin stop and
-  end per half and one extra cutoff per switch can follow: at most 123 rows
+  end per half and one extra cutoff per switch can follow: about 123 rows
   per half plus 183 per company per hour. What messages record is not counted here.
 - Audit inserts are limited to 8 KiB of UTF-8 (`422 link_audit_too_large`).
   For an admin stop or company Off, a user id over 1,024 bytes or shaped

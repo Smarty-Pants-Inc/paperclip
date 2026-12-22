@@ -91,6 +91,7 @@ export const PRIMARY_AGENT_LINK_REFUSAL_CODES = {
   memberInactive: "member_inactive",
   selfLink: "self_link",
   invalidPeerServer: "invalid_peer_server",
+  peerServerNotApproved: "peer_server_not_approved",
   noPublicOrigin: "no_public_origin",
   checkedAtInFuture: "checked_at_in_future",
   checkedAtRequired: "checked_at_required",

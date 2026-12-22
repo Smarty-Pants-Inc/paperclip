@@ -74,7 +74,7 @@ export async function linkCutoffActors(db: Db, companyId: string, actorIds: stri
   return (actorId: string, linkId: string | null) => {
     const receipt = byRef.get(actorId);
     const action = linkId ? "primary_agent_link.stopped" : "company.primary_agents_cross_company_updated";
-    return receipt?.action === action && receipt.entityId === (linkId ?? companyId) ? receipt.actorId : actorId;
+    return receipt?.action === action && receipt.entityId?.toLowerCase() === (linkId ?? companyId).toLowerCase() ? receipt.actorId : actorId;
   };
 }
 
