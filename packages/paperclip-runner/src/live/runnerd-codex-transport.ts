@@ -4651,6 +4651,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #lostWhileClosing: { handle: RunnerProcessHandle; at: number } | null = null;
   #closeReleasedRunner = false;
   #adoptedRunnerMonitor: NodeJS.Timeout | null = null;
+  /** Fork: a wait's liveness probe errored; only the monitor probes until one of its probes answers. */
+  #adoptedRunnerProbeFailing = false;
   #adoptedRunnerAuthenticated = false;
   /** The Runner reported a completed suspend or shutdown; it exits once that is acknowledged. */
   #runnerExitCommitted = false;
@@ -9330,7 +9332,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           if (providerTurnStarted()) break;
           throwIfRunnerFailedStart();
           extendOnProgress();
-          if (await this.#runnerHasExited())
+          if (await this.#runnerProvenExited())
             throw new Error("runnerd exited before provider turn startup");
           if (this.#waitNow() >= deadline - adoptionReserveMs && adoptionCheckedFor !== deadline) {
             adoptionCheckedFor = deadline;
@@ -9534,7 +9536,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#providerIdentityEventType === expectedEventType)
       )
         return;
-      if (await this.#runnerHasExited())
+      if (await this.#runnerProvenExited())
         throw new Error("runnerd exited before provider startup");
       if (this.#waitNow() >= deadline) break;
       await new Promise((resolveWait) => setTimeout(resolveWait, 10));
@@ -9583,7 +9585,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       command: () => commandId === undefined
         ? this.#core?.store.state.commands.find((candidate) => candidate.type === type)
         : this.#core?.getCommand(commandId),
-      runnerHasExited: () => this.#runnerHasExited(),
+      runnerHasExited: () => this.#runnerProvenExited(),
       failureCode: () => this.#startupComplete ? "provider_transport_failed" : this.#startupFailureCode,
       answeredProgressAt: () => {
         const core = this.#core;
@@ -10639,13 +10641,32 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     return !(await adoptedRunner.isAlive());
   }
 
+  /**
+   * Fork: a probe error on an adopted Runner proves neither exit nor life. While its monitor runs, that monitor alone
+   * ends the transport, at the reconnect grace or on a proven exit. A wait goes on until then instead of telling its
+   * caller that a queued request failed when the reconnect may still deliver it. After an error the waits stop probing
+   * too, until the monitor's own probe answers: each probe is a call to the sandbox, and a wait polls every 10 ms.
+   */
+  async #runnerProvenExited(): Promise<boolean> {
+    const monitored = !this.#handle && Boolean(this.options.adoptExistingRunner) && this.#adoptedRunnerMonitor !== null;
+    if (monitored && this.#adoptedRunnerProbeFailing) return this.#evidence.runnerExited;
+    try {
+      return await this.#runnerHasExited();
+    } catch (error) {
+      if (!monitored) throw error;
+      this.#adoptedRunnerProbeFailing = true;
+      return false;
+    }
+  }
+
   #watchAdoptedRunner(
     adoptedRunner: NonNullable<
       CapabilityRunnerdCodexTransportOptions["adoptExistingRunner"]
     >,
   ): void {
     let checking = false;
-    let unverifiedSince: number | null = null;
+    // Fork: an adopted Runner stays unverified until a probe succeeds, so a probe error continues this window.
+    let unverifiedSince: number | null = Date.now();
     this.#adoptedRunnerMonitor = setInterval(() => {
       if (checking || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
       // A connected Runner reports its own end: probe only while it cannot,
@@ -10655,6 +10676,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       void Promise.resolve(adoptedRunner.isAlive())
         .then((alive) => {
           unverifiedSince = null;
+          this.#adoptedRunnerProbeFailing = false;
           if (alive || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
           this.#evidence.runnerExited = true;
           this.#publish();
@@ -10668,8 +10690,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         .catch(() => {
           const now = Date.now();
           unverifiedSince ??= now;
-          if ((this.#core?.activeRunnerConnectionCount() ?? 0) > 0
-            && now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
+          // Fork: probe errors use the reconnect grace even with no live connection.
+          if (now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
           if (!this.#closed && !(this.#releaseEpisode && !this.#releaseEpisode.claimed)) {
             this.#failTransport(
               new Error(

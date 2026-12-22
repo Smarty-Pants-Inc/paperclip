@@ -48,6 +48,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -10170,17 +10171,17 @@ function matchesNativeSessionContinuation(
     (piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
       piSkillVersionsAndInstructionsChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
-  // Match the checkpoint selector against the original provider, not the model-normalized
-  // variant. Replaying a release prompt never makes the old process reusable.
+  // Fork: check the original provider, then compare the admitted selection's
+  // digest. The live-process reuse gate still compares exact, unmodified digests.
   if (previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
     piRuntimePromptRefreshMatches(previous, current, originalContext ? options : undefined) && "runtimeContext" in current &&
-    nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
+    nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
   // Use the same verified connection change as the checkpoint selector. Recheck everything else; this does not allow process reuse.
   if (allowPiConnectionNotice?.length && "runtimeContext" in saved && "runtimeContext" in current && saved.provider.kind === "pi_rpc" &&
     current.provider.kind === "pi_rpc" && previous.binding.runId !== current.binding.runId &&
     previous.binding.issueId === current.binding.issueId) {
     const moved = piConnectionNoticeMoved(saved.runtimeContext, current.runtimeContext, allowPiConnectionNotice);
-    if (moved && matchesNativeSessionContinuation({ ...saved, runtimeContext: moved } as NativeExecutionInput, current,
+    if (moved && matchesNativeSessionContinuation({ ...previous, runtimeContext: moved } as NativeExecutionInput, current,
       { ...options, allowPiConnectionNotice: undefined }, false)) return true;
   }
   return toolRefreshOnResume === true && "runtimeContext" in saved && "runtimeContext" in current &&
@@ -10234,12 +10235,19 @@ export function piPackPredecessorMatches(
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>,
   codeModeEnabled = false,
   allowPiInstructionChange?: boolean,
+  release: Pick<NativeSessionContinuationMatchOptions, "piLegacyMcpDigest" | "allowPiSkillVersionChange"> = {},
 ): boolean {
+  // Fork: only a release crossing can use the selector's prompt-composition
+  // authority. Same-release pack matching keeps its existing rules.
+  const crossing = "runtimeContext" in previous && "runtimeContext" in execution &&
+    previous.runtimeContext.prompt.revision !== execution.runtimeContext.prompt.revision;
   return previous.binding.runId === predecessorRunId && previous.binding.issueId === execution.binding.issueId &&
     previous.provider.kind === "pi_rpc" && previous.provider.model !== execution.provider.model &&
     previous.schema === execution.schema && nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) &&
     matchesNativeSessionContinuation(previous, execution,
-      { executionTargetKind: "remote", toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange });
+      { executionTargetKind: "remote", toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange,
+        piLegacyMcpDigest: crossing ? release.piLegacyMcpDigest : undefined,
+        allowPiSkillVersionChange: crossing && release.allowPiSkillVersionChange });
 }
 
 async function recordedPiPredecessorProviderDigest(input: {
@@ -10248,6 +10256,9 @@ async function recordedPiPredecessorProviderDigest(input: {
   identity: RunnerdDurableIdentity;
   /** Already authenticated by inspectRemoteWarmSessionRecovery, for this identity only. */
   warmPreviousExecution?: NativeExecutionInput;
+  // Fork: carry only the checkpoint selection's verified assignment and replay authority.
+  piLegacyMcpDigest?: string;
+  allowPiSkillVersionChange?: boolean;
   toolRefreshOnResume?: boolean;
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
@@ -10285,7 +10296,9 @@ async function recordedPiPredecessorProviderDigest(input: {
       previous = parseNativeExecutionInput(prior.execution);
     }
     if (!piPackPredecessorMatches(previous, execution, identity.runId, input.toolRefreshOnResume, input.allowPiConnectionNotice,
-      input.codeModeEnabled === true, input.allowPiInstructionChange)) return undefined;
+      input.codeModeEnabled === true, input.allowPiInstructionChange, {
+        piLegacyMcpDigest: input.piLegacyMcpDigest, allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+      })) return undefined;
     // The exact source's persisted PRP header independently binds the Runner
     // and protocol lease. This bounded read does not restore or adopt state.
     const header = await loadNativeRunnerCheckpointHeader(input.db, previous.binding);
@@ -21750,6 +21763,67 @@ export const REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT =
   'elif test -f "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3" && command -v cmp >/dev/null 2>&1 && cmp -s "$1" "$3"; then rm -f -- "$1"; ' +
   'else exit 1; fi; base64 < "$3"';
 
+// Fork: keep ordinary rotations on the existing script. A collision may need
+// the kept Pi decision, not permission to replace the prior conversation.
+export async function archiveRemoteRunnerAuthorityState(input: {
+  runner: Pick<CommandManagedRuntimeRunner, "execute">;
+  remoteStateDirectory: string;
+  remoteSessionRoot: string;
+  archiveKey: string;
+  priorIdentity?: DurableRecoveryIdentity;
+  current?: { db: Db; execution: NativeExecutionInput };
+}): Promise<Record<string, unknown>> {
+  if (!/^[0-9a-f]{24}$/.test(input.archiveKey)) {
+    throw new Error("runner_remote_authority_archive_invalid");
+  }
+  const sourcePath = posix.join(
+    input.remoteStateDirectory,
+    "runner-state.json",
+  );
+  const archiveDirectory = posix.join(
+    input.remoteSessionRoot,
+    "authority-epochs",
+    `epoch-${input.archiveKey}`,
+  );
+  const archivedStatePath = posix.join(
+    archiveDirectory,
+    "runner-state.json",
+  );
+  const result = await input.runner.execute({
+    command: "sh",
+    args: [
+      "-c",
+      REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT,
+      "paperclip-runner-authority-archive",
+      sourcePath,
+      archiveDirectory,
+      archivedStatePath,
+    ],
+    bypassSession: true,
+    timeoutMs: 10_000,
+  });
+  if (result.exitCode === 1 && !result.timedOut && input.priorIdentity) {
+    const resolved = await resolveRunnerAuthorityCollision({ ...input, sourcePath, archivedStatePath,
+      priorIdentity: input.priorIdentity }).catch(() => null);
+    if (resolved) return resolved;
+  }
+  if (result.exitCode !== 0 || result.timedOut) {
+    throw new Error("runner_remote_authority_archive_failed");
+  }
+  try {
+    return record(
+      JSON.parse(
+        Buffer.from(
+          result.stdout.replace(/\s+/g, ""),
+          "base64",
+        ).toString("utf8"),
+      ),
+    );
+  } catch {
+    throw new Error("runner_remote_authority_archive_failed");
+  }
+}
+
 /**
  * A detached remote runnerd has no controller-side stderr. Its stderr goes to
  * this file in its private diagnostics directory instead of /dev/null, so the
@@ -24612,7 +24686,8 @@ async function createRunnerdBackendWithinSessionClaim(
     ? await recordedPiPredecessorProviderDigest({ db: input.db, execution: input.execution,
         identity: piPackPredecessor, warmPreviousExecution: input.remoteWarmRecovery?.previousExecution,
         toolRefreshOnResume: input.toolRefreshOnResume, allowPiConnectionNotice: input.allowPiConnectionNotice,
-        allowPiInstructionChange: input.allowPiInstructionChange, codeModeEnabled: input.codeModeEnabled === true }) : undefined;
+        allowPiInstructionChange: input.allowPiInstructionChange, allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+        piLegacyMcpDigest: input.piLegacyMcpDigest, codeModeEnabled: input.codeModeEnabled === true }) : undefined;
   const providerPackAuthorityBinding = () => ({
     companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
     workspaceId: providerPackWorkspaceId(input.execution.binding.executionWorkspaceId, input.execution.binding.runId, effectiveEnvironmentLeaseId), sessionId: nativeSessionKey(input.execution),
@@ -26609,55 +26684,24 @@ async function createRunnerdBackendWithinSessionClaim(
       : undefined;
   const archiveExternalRunnerState =
     remoteCommandRunner && remoteStateDirectory && remoteSessionRoot
-      ? async (archive: { archiveKey: string }) => {
-          if (!/^[0-9a-f]{24}$/.test(archive.archiveKey)) {
-            throw new Error("runner_remote_authority_archive_invalid");
-          }
-          const sourcePath = posix.join(
+      // Fork: the server, not the sandbox file, supplies the admitted run.
+      ? async (archive: { archiveKey: string; priorIdentity?: DurableRecoveryIdentity }) => {
+          const archivedState = await archiveRemoteRunnerAuthorityState({
+            runner: remoteCommandRunner,
             remoteStateDirectory,
-            "runner-state.json",
-          );
-          const archiveDirectory = posix.join(
+            remoteSessionRoot,
+            archiveKey: archive.archiveKey,
+            priorIdentity: archive.priorIdentity,
+            current: { db: input.db, execution: input.execution },
+          });
+          // A resumed rotation never prepared the host before this move, so
+          // the launch's host preparation must find the state here.
+          archivedRotationRunnerStatePath = posix.join(
             remoteSessionRoot,
             "authority-epochs",
             `epoch-${archive.archiveKey}`,
-          );
-          const archivedStatePath = posix.join(
-            archiveDirectory,
             "runner-state.json",
           );
-          const result = await remoteCommandRunner.execute({
-            command: "sh",
-            args: [
-              "-c",
-              REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT,
-              "paperclip-runner-authority-archive",
-              sourcePath,
-              archiveDirectory,
-              archivedStatePath,
-            ],
-            bypassSession: true,
-            timeoutMs: 10_000,
-          });
-          if (result.exitCode !== 0 || result.timedOut) {
-            throw new Error("runner_remote_authority_archive_failed");
-          }
-          let archivedState: Record<string, unknown>;
-          try {
-            archivedState = record(
-              JSON.parse(
-                Buffer.from(
-                  result.stdout.replace(/\s+/g, ""),
-                  "base64",
-                ).toString("utf8"),
-              ),
-            );
-          } catch {
-            throw new Error("runner_remote_authority_archive_failed");
-          }
-          // A resumed rotation never prepared the host before this move, so
-          // the launch's host preparation must find the state here.
-          archivedRotationRunnerStatePath = archivedStatePath;
           return archivedState;
         }
       : undefined;

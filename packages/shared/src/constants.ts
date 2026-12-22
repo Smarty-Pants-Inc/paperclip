@@ -1271,8 +1271,6 @@ export const PERMISSION_KEYS = [
   "tasks:assign_scope",
   "tasks:manage_active_checkouts",
   "tasks:retry",
-  // Fork: decide board approvals as the granting person; only a board user grants it (see agent-permission-grants.ts).
-  "approvals:decide",
   "joins:approve",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
