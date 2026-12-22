@@ -25,7 +25,7 @@ import { aiConnectionService } from "../ai-connections.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { createDecisionWakeOriginAgent } from "../decision-wakeup.js";
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS } from "../execution-recovery-attempt.js";
-import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { ensureFreshContinuation, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
 import { heartbeatService } from "../heartbeat.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -385,7 +385,23 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     // Each additional failure is the previous loss's own recorded recovery.
     for (let n = 1; n < losses; n++) {
       const release = await occupySlot();
-      expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "recovery_refused" }))
+      const ended = (await runs(issueId)).at(-1)!.finishedAt!;
+      const wait = await ensureFreshContinuation(db, { companyId, runId, trigger: "recovery_refused", now: ended });
+      expect(wait.kind).toBe("backoff");
+      if (wait.kind !== "backoff") throw new Error("the upload was retried immediately");
+      expect(wait.retryAt.getTime() - ended.getTime()).toBeGreaterThanOrEqual(30_000 * 2 ** (n - 1));
+      if (losses === 4) {
+        // The local fixture settles the coordinator above. Project that end onto
+        // the run too, so the disposition worker writes its real retry date.
+        await db.update(heartbeatRuns).set({ nativePhase: "terminal_failure" })
+          .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+        await settleUnrecoverableExecutions(db, ended);
+        const [held] = await db.select({ next: sql<string>`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}'` })
+          .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+            sql`${issueRecoveryActions.evidence}->>'runId' = ${runId} and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'`));
+        expect.soft(Number(held?.next), `recorded upload retry ${n}`).toBe(wait.retryAt.getTime());
+      }
+      expect(await ensureFreshContinuation(db, { companyId, runId, trigger: "recovery_refused", now: wait.retryAt }))
         .toMatchObject({ kind: "continued", delivery: "recorded" });
       await deliverReconciledExecutions(db, heartbeat.wakeup);
       prelaunchFailure = "upload";
@@ -406,11 +422,11 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
   realProcessIt.each(["recorded", "waiting comment", "later Send", "foreign events", "provider started", "superseded writer", "late work",
     "writer changed", "late settlement", "controller checkpoint", "provider event", "reset", "pointer B",
     "no copy on another session", "unrelated pointer", "wrong session", "repeat recorded", "repeat waiting comment", "repeat with work",
-    "four upload losses"])(
+    "four upload losses", "four then waiting comment", "provider delay waiting comment"])(
     "passes a refused Runner-stage upload only to the last committed writer: %s", async mode => {
     const waiting = mode.endsWith("waiting comment") || mode === "later Send";
     const actor = waiting ? commenter : owner;
-    const lost = await lostUpload(actor, mode === "four upload losses" ? 4 : mode.startsWith("repeat") ? 2 : 1);
+    const lost = await lostUpload(actor, mode.startsWith("four") ? 4 : mode.startsWith("repeat") ? 2 : 1);
     const previous = lost.prior;
     const f = { ...lost, commentId: randomUUID() };
     if (mode === "pointer B" || mode === "unrelated pointer") {
@@ -449,7 +465,17 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       await park(f);
     }
     const release = await occupySlot();
-    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused" }))
+    let now = new Date(Date.now() + 8 * 60_000);
+    if (mode === "four then waiting comment") now = new Date();
+    if (mode === "provider delay waiting comment") {
+      const ended = (await runs(f.issueId)).at(-1)!.finishedAt!;
+      await db.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
+        || '{"transferRetryAfterMs":93000}'::jsonb` }).where(eq(nativeRunFinalizations.runId, f.runId));
+      const wait = await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now: ended });
+      now = new Date(ended.getTime() + 93_000);
+      expect(wait).toEqual({ kind: "backoff", retryAt: now });
+    }
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
       .toMatchObject({ kind: "continued", delivery: waiting ? "saved_input" : "recorded" });
     await deliverReconciledExecutions(db, heartbeat.wakeup);
     if (waiting) await drain();
@@ -484,7 +510,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const selected = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: f.issueId, normalizedSessionId: previous.nativeSessionId!,
       currentRunId: carrier.id, beforeCreatedAt: carrier.createdAt });
     const keep = ["waiting comment", "recorded", "foreign events", "pointer B", "no copy on another session", "repeat recorded", "repeat waiting comment",
-      "four upload losses"].includes(mode);
+      "four upload losses", "four then waiting comment", "provider delay waiting comment"].includes(mode);
     expect.soft(selected?.id).toBe(keep ? previous.id : f.runId);
     await release();
     await drain();
@@ -867,7 +893,10 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       expect(receipt.accepted).toBe(true);
       await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
     } else {
-      expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      const release = { companyId, runId: f.runId, trigger: "held_recovery" as const };
+      const decision = await ensureFreshContinuation(db, release);
+      expect(decision.kind).toBe(mode.includes("upload") ? "backoff" : "continued");
+      expect(decision.kind === "backoff" ? await ensureFreshContinuation(db, { ...release, now: decision.retryAt }) : decision)
         .toMatchObject({ kind: "continued", delivery: "recorded" });
       await deliverReconciledExecutions(db, heartbeat.wakeup);
     }
