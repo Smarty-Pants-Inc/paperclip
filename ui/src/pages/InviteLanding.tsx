@@ -328,8 +328,9 @@ export function InviteLandingPage() {
   const recordedNotice = agentNoticeFor(decided);
   const notFound = inviteQuery.error instanceof ApiError && inviteQuery.error.status === 404;
   // Older summaries did not distinguish a reused request from a direct one.
-  const usedUp = !isCurrentMember && !finishing && (invite?.canReplayHumanInvite === false ||
-    (invite?.canReplayHumanInvite === undefined && decided && !namedPrimaryAgent && invite?.activeInviteMember === false));
+  const usedUp = !isCurrentMember && !finishing && inviteJoinRequestType !== "agent" && inviteJoinRequestStatus !== "rejected" &&
+    (invite?.canReplayHumanInvite === false ||
+      (invite?.canReplayHumanInvite === undefined && decided && !namedPrimaryAgent && invite?.activeInviteMember === false));
   const uncertain = error && (inviteQuery.fetchStatus !== "idle" || inviteQuery.isError);
   const offer = namedPrimaryAgent && !decided && (
     <p className="text-sm leading-6" data-testid="invite-primary-agent">
@@ -420,7 +421,8 @@ export function InviteLandingPage() {
     },
     onError: (err) => {
       setError(describeError(err).body);
-      // A lost response can hide a committed decision. Don't block retry on the read.
+      // A plain rejoin can restore membership without a new request. Don't block retry on either read.
+      if (sessionQuery.data && invite?.companyId) void companiesQuery.refetch();
       void inviteQuery.refetch();
     },
   });
@@ -611,7 +613,9 @@ export function InviteLandingPage() {
           <p className="mt-2 text-sm text-muted-foreground">
             {inviteJoinRequestStatus === "rejected"
               ? "This join request was not approved."
-              : "This invite has already been used. Ask an admin to send you a new one."}
+              : usedUp
+                ? "This invite has already been used. Ask an admin to send you a new one."
+                : "This invite has already been used."}
           </p>
           {recordedNotice ? <p role="status" className="mt-2 text-sm">{recordedNotice}</p> : null}
         </div>
@@ -932,7 +936,7 @@ export function InviteLandingPage() {
                       : `This will grant or complete your access to ${companyDisplayName}.`}
                   </p>}
                 </div>
-                {error && !(openOnly && decided?.bound) ? <p role="alert" className={uiStyle("text-xs text-red-400", "text-xs text-destructive")}>{error}</p> : null}
+                {error && !(openOnly && (decided?.bound || !invite.primaryAgent)) ? <p role="alert" className={uiStyle("text-xs text-red-400", "text-xs text-destructive")}>{error}</p> : null}
                 {offer}
                 {shouldAutoAcceptHumanInvite ? (
                   <div className={uiStyle("text-sm text-zinc-400", "text-sm text-muted-foreground")}>

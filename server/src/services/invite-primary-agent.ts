@@ -162,6 +162,7 @@ export async function recordedInviteDecision(db: Db, companyId: string, userId: 
     .leftJoin(userCompanyPreferences, and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId)))
     .where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.entityType, "user_preference"), eq(activityLog.entityId, userId),
+      eq(activityLog.actorType, "user"), eq(activityLog.actorId, userId),
       inArray(activityLog.action, ["primary_agent.bound_from_invite", "primary_agent.invite_binding_refused"]),
       sql`${activityLog.details} ->> 'inviteId' = ${inviteId}`,
     )).orderBy(activityLog.createdAt, activityLog.id).limit(1);

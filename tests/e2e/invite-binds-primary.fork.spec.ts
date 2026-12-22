@@ -20,7 +20,10 @@ async function filmedPage(browser: Browser, who: string): Promise<{ context: Bro
   const dir = path.join(VIDEO_DIR, who);
   fs.mkdirSync(dir, { recursive: true });
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, recordVideo: { dir, size: { width: 1280, height: 800 } } });
-  return { context, page: await context.newPage() };
+  const page = await context.newPage();
+  // Keep interception on: removing the last route can strand a concurrent session read.
+  await page.route("**/keep-interception-on", route => route.continue());
+  return { context, page };
 }
 
 /** The person's own browser calls the product's API, as the app does (same origin, the person's session). */
@@ -249,17 +252,6 @@ test("a person's agent, named in their invite, is their primary agent when they 
     await expect(b.page).not.toHaveURL(/\/invite\//, { timeout: 45_000 });
     expect(await ok(b.page, "GET", `/api/companies/${other.id}/primary-agent/me`)).toMatchObject({ primaryAgentId: free.id });
 
-    // A rejoin reuses the manually approved request. Once archived again, this other link cannot grant access.
-    const { members } = await ok<{ members: Array<{ id: string; principalId: string }> }>(a.page, "GET", `/api/companies/${other.id}/members`);
-    const memberId = members.find(m => m.principalId === beaId)!.id;
-    const archive = () => ok(a.page, "POST", `/api/companies/${other.id}/members/${memberId}/archive`, {});
-    await archive();
-    const rejoin = await make(other.id, free.id);
-    const back = await ok<{ primaryAgent: { bound: boolean } }>(b.page, "POST", `/api/invites/${rejoin.token}/accept`,
-      { requestType: "human", confirmPrimaryAgentId: free.id });
-    expect(back.primaryAgent.bound).toBe(true);
-    await archive();
-
     // Sign in on a used plain link: no agent decision to keep the person here.
     const plainCompany = await ok<{ id: string }>(a.page, "POST", "/api/companies", { name: `TEST plain ${runId}` });
     const plain = await make(plainCompany.id);
@@ -281,6 +273,30 @@ test("a person's agent, named in their invite, is their primary agent when they 
     await b.page.unroute("**/api/invites/*");
     await expect(b.page).not.toHaveURL(/\/invite\//, { timeout: 45_000 });
 
+    // The old request is reused. After a lost plain rejoin answer, only the list
+    // of organizations tells Bea that she got back in.
+    const { members } = await ok<{ members: Array<{ id: string; principalId: string }> }>(a.page, "GET", `/api/companies/${other.id}/members`);
+    const memberId = members.find(m => m.principalId === beaId)!.id;
+    const archive = () => ok(a.page, "POST", `/api/companies/${other.id}/members/${memberId}/archive`, {});
+    await archive();
+    const rejoin = await make(other.id);
+    let rejoined = 0;
+    await b.page.route("**/invites/*/accept", async route => {
+      try { rejoined = (await route.fetch()).status(); }
+      finally { await route.abort("connectionreset"); }
+    }, { times: 1 });
+    const afterRejoin = b.page.waitForResponse(r =>
+      rejoined !== 0 && r.url().endsWith(`/api/invites/${rejoin.token}`) && r.ok(), { timeout: 90_000 });
+    await b.page.goto(rejoin.invitePath);
+    const summary = await (await afterRejoin).json();
+    expect(rejoined).toBe(202);
+    expect(summary.joinRequestStatus).toBe("approved");
+    expect(summary.canReplayHumanInvite).toBe(false);
+    await expect(open, "A lost plain rejoin response must not send a member back to an admin").toBeVisible();
+    await expect(open.locator("..").getByRole("alert")).toHaveCount(0);
+    await archive();
+
+    // Archived again, she cannot use this second link to restore access.
     // Keep the read-only checks last. All four browsers share the server's
     // invite request budget. The page honors Retry-After on a rate-limited read.
     await b.page.goto(rejoin.invitePath);

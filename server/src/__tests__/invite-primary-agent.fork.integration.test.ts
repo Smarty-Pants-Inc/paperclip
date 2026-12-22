@@ -8,6 +8,7 @@ import { errorHandler } from "../middleware/index.js";
 import { primaryAgentRoutes } from "../routes/primary-agent.js";
 import { primaryAgentPolicy } from "../routes/primary-agent-gates.js";
 import { accessRoutes } from "../routes/access.js";
+import { activityRoutes } from "../routes/activity.js";
 import { requestAttribution } from "../lib/request-attribution.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { createPluginEventBus } from "../services/plugin-event-bus.js";
@@ -48,6 +49,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const result = express(); result.use(express.json());
     result.use((req, _res, next) => { req.actor = identity; next(); });
     result.use(requestAttribution());
+    result.use("/api", activityRoutes(db));
     result.use("/api", primaryAgentRoutes(db, primaryAgentPolicy(db)));
     result.use("/api", accessRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "private", bindHost: "127.0.0.1", allowedHostnames: [] }));
     result.use(errorHandler);
@@ -1166,6 +1168,70 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const plain = await invite(admin(c), c, {});
     expect((await accept(who, plain.body.token)).status).toBe(202);
     expect(await member(c, who)).toBe("active");
+    expect((await me(who, c)).primaryAgentId).toBe(agent.id);
+  });
+
+  const postActivity = (companyId: string, userId: string, row: Record<string, unknown>) => {
+    const operator = signedIn(userId, [companyId], { memberships: [{ companyId, membershipRole: "operator", status: "active" }] });
+    return request(app(operator)).post(`/api/companies/${companyId}/activity`).send({ actorType: "user", actorId: userId, ...row });
+  };
+
+  it("reserves join claims for the server even when a member has an approved request", async () => {
+    const { c, token, id } = await interruptedRejoin();
+    const other = await newPerson("Sam");
+    const joined = await accept(other, (await invite(admin(c), c, {})).body.token);
+    expect(joined.status).toBe(202);
+    const result = await postActivity(c, other, {
+      action: "join.requested", entityType: "join_request", entityId: joined.body.id, details: { inviteId: id },
+    });
+    expect(result.status).toBe(403);
+    expect((await readAs(c, other, token)).body.primaryAgent ?? null).toBeNull();
+  });
+
+  it("does not accept primary agent records from the activity route", async () => {
+    const { c, token, id, who, agent } = await offer("Val");
+    const other = await newPerson("Sam");
+    expect((await accept(other, (await invite(admin(c), c, {})).body.token)).status).toBe(202);
+    for (const action of ["primary_agent.invite_binding_refused", "primary_agent.bound_from_invite"]) {
+      const result = await postActivity(c, other, {
+        action, actorId: who, entityType: "user_preference", entityId: who, details: { inviteId: id, code: "primary_agent_unavailable" },
+      });
+      expect(result.status).toBe(403);
+    }
+    expect((await accept(who, token, agent.id)).body.primaryAgent.bound).toBe(true);
+  });
+
+  it("does not deadlock a plain claim with a pending named invite for the same person", async () => {
+    const one = await pending();
+    const plain = await invite(admin(one.c), one.c, {});
+    const sent: Promise<number>[] = [];
+    await db.transaction(async tx => {
+      // Pause the plain claim between writing the membership and approving the pending request.
+      await tx.execute(sql`lock table principal_permission_grants in share mode`);
+      sent.push(accept(one.who, plain.body.token).then(r => r.status));
+      await expect.poll(async () => (await db.execute(sql`select 1 from pg_locks
+        where not granted and relation = 'principal_permission_grants'::regclass`)).length, { timeout: 15_000 }).toBe(1);
+      sent.push(accept(one.who, one.token, one.agent.id).then(r => r.status));
+      await waitForClaims(1);
+    });
+    const statuses = await Promise.all(sent);
+    expect(statuses).toContain(202);
+    expect(statuses.filter(status => status !== 202 && status !== 409)).toEqual([]);
+  }, 30_000);
+
+  it("ignores plugin activity when reading the person's invite decision", async () => {
+    const { c, token, agent, id, who } = await offer("Vic");
+    const host = buildHostServices(db, `plugin-${randomUUID().slice(0, 8)}`, "invite-check", createPluginEventBus());
+    try {
+      await host.activity.log({
+        companyId: c, message: "primary_agent.invite_binding_refused", entityType: "user_preference", entityId: who,
+        metadata: { inviteId: id, code: "primary_agent_unavailable" },
+      });
+    } finally {
+      host.dispose();
+    }
+    expect(await activity(c, "primary_agent.invite_binding_refused")).toMatchObject([{ actorType: "plugin" }]);
+    expect((await accept(who, token, agent.id)).body.primaryAgent.bound).toBe(true);
     expect((await me(who, c)).primaryAgentId).toBe(agent.id);
   });
 });

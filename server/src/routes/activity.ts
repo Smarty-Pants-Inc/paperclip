@@ -409,6 +409,10 @@ export function activityRoutes(db: Db) {
     if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {
       throw forbidden("Plugin lifecycle activity events cannot be submitted directly");
     }
+    // Invite replay relies on the server's own claim and primary agent records.
+    if (normalizedAction === "join.requested" || normalizedAction.startsWith("primary_agent.")) {
+      throw forbidden("Join claims and primary agent events cannot be submitted directly");
+    }
     // Connection content deletion case rows are the server's own record of a case (content-deletion-case.ts).
     if (normalizedEntityType === "connection_content_deletion_case" || normalizedAction.startsWith("tool_connection.content_deletion_case")) {
       throw forbidden("Connection content deletion case events cannot be submitted directly");

@@ -4155,7 +4155,8 @@ export function accessRoutes(
       let approvedNow = false;
       // Both fresh claims and replays lock the person before writing a request.
       const lockPerson = async (tx: Db) => {
-        if (binding) await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, binding.userId)).for("no key update");
+        if (!actorRequestingUserId) return;
+        await tx.select({ id: authUsers.id }).from(authUsers).where(eq(authUsers.id, actorRequestingUserId)).for("no key update");
       };
       const complete = async (tx: Db, row: typeof joinRequests.$inferSelect) => {
         if (requestType !== "human") return row;
