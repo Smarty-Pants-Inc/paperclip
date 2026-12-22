@@ -36,8 +36,8 @@ export const TaskChatSeenCardsContext = createContext<TaskChatSeenCards | null>(
 const at = (value: Date | string) => new Date(value).getTime();
 
 /**
- * Ties each acknowledgement card to the latest agent message of the same run posted before it.
- * A card or a message without a run id is never tied: it is drawn as any other card.
+ * Ties each acknowledgement card to the latest agent message of the same run posted at or before it, else to the first
+ * one after it (a note written as reply text is saved after its card). With no run id on either, it is drawn as any card.
  * Computed once per thread render from the interactions and comments the chat already loaded.
  */
 export function taskChatSeenCards(interactions: readonly { kind: string }[] | undefined, comments: readonly Comment[]) {
@@ -56,7 +56,7 @@ export function taskChatSeenCards(interactions: readonly { kind: string }[] | un
     if (card.kind !== "ask_user_questions" || !card.sourceRunId || !acknowledgementOfCard(card)) continue;
     const cardAt = at(card.createdAt);
     let message: { id: string; at: number } | undefined;
-    for (const candidate of byRun.get(card.sourceRunId) ?? []) if (candidate.at <= cardAt && (!message || candidate.at >= message.at)) message = candidate;
+    for (const next of byRun.get(card.sourceRunId) ?? []) if (!message || (next.at <= cardAt ? message.at > cardAt || next.at >= message.at : next.at < message.at)) message = next;
     if (!message) continue;
     hiddenIds.add(card.id);
     if (card.status === "pending") byMessageId.set(message.id, [...(byMessageId.get(message.id) ?? []), card]);
@@ -80,7 +80,7 @@ export function useSeenCardDraftCleanup(interactions: readonly { kind: string }[
   }, [interactions, hiddenIds, userId]);
 }
 
-/** The thin lines under a message, one for each pending card its run raised after it. */
+/** The thin lines under a message, one for each pending card tied to it. */
 export function TaskChatSeenCard({ messageId }: { messageId: string }) {
   const cards = useContext(TaskChatSeenCardsContext)?.byMessageId.get(messageId);
   return cards ? <>{cards.map(card => <TaskChatSeenLine key={card.id} card={card} />)}</> : null;
