@@ -53,6 +53,7 @@ import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { followRefusalRelay, REFUSAL_RECHECK_MS, refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
+import { readSetupWait, setupWaitCard, setupWaitEvidence, setupWaitText } from "../setup-wait.fork.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { companyDefersStranding } from "./pause-hold-guard.js";
@@ -1145,6 +1146,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
         )).limit(1);
         if (!existingLimitHold) {
+          // Fork: a wait for a computer ends here, and its card says so.
+          const waited = claimed.resolvedHold ? await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions)
+            .where(eq(issueRecoveryActions.id, claimed.resolvedHold.id)).then(rows => readSetupWait(rows[0]?.evidence)) : null;
+          const stopped = waited ? { ...waited, stoppedAt: at.toISOString() } : null;
           await tx.insert(issueRecoveryActions).values({
             companyId: issue.companyId,
             sourceIssueId: issue.id,
@@ -1154,9 +1159,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             returnOwnerAgentId: issue.assigneeAgentId,
             cause: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
             fingerprint,
-            nextAction: "Automatic recovery stopped after repeated failures without progress. Review the failure and retry when ready.",
+            nextAction: stopped ? setupWaitText(setupWaitCard(stopped))
+              : "Automatic recovery stopped after repeated failures without progress. Review the failure and retry when ready.",
             attemptCount: 1,
             evidence: {
+              ...(stopped ? setupWaitEvidence(stopped) : {}),
               runId: facts.latestRun?.id ?? null,
               [FRESH_CONTINUATION_CHECK_KEY]: {
                 kind: "person_owned",
