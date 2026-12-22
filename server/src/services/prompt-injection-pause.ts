@@ -14,6 +14,11 @@ const MAX_RETRY_AFTER_MS = 5 * 60_000;
 const retryDeadlines = new Map<string, number>();
 const silence = new Map<string, { noAnswer: number; until: number; reason: PromptInjectionFallbackReason }>();
 
+/** Recheck only the provider's deadline at admission, without claiming the trial after silence. */
+export function promptInjectionRetryPending(key: string) {
+  return (retryDeadlines.get(key) ?? 0) > Date.now();
+}
+
 /** Why the patterns decide now, or null when a check may be sent. */
 export function promptInjectionPause(key: string): PromptInjectionFallbackReason | null {
   const now = Date.now();

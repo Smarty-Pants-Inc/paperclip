@@ -9,8 +9,10 @@ import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, budgetPolicies, budgetReservations, companies, companyMemberships, costEvents, createDb, promptInjectionInvocations, toolConnections } from "@paperclipai/db";
+import { agents, authUsers, budgetPolicies, budgetReservations, companies, companyMemberships, costEvents, createDb,
+  principalPermissionGrants, promptInjectionInvocations, toolCallEvents, toolConnections, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
+import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/index.js";
 import { promptInjectionCorpus } from "./fixtures/prompt-injection-corpus.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -18,7 +20,9 @@ import { aiConnectionRoutes } from "../routes/ai-connections.js";
 import { costRoutes } from "../routes/costs.js";
 import { promptInjectionPreventionRoutes } from "../routes/prompt-injection-prevention.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
+import { mcpGatewayProtocolRoutes } from "../routes/tool-gateway.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { boardAuthService } from "../services/board-auth.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 
@@ -47,6 +51,9 @@ let beforeReadReply: (() => Promise<void>) | null = null;
 let answerAfter: Promise<void> | null = null;
 const received: Array<{ url: string; key: string | undefined; body: Record<string, unknown> }> = [];
 
+const MCP_ERROR = "The requested edition is out of print.";
+const RESOURCE_TEXT = "A new edition is due in April.";
+const EXAMPLE_KEY = "made-up-archive-key";
 const MODEL = "gateway-classifier";
 const OWNER = "connection-owner";
 const usage = { input: 120, output: 12 };
@@ -83,8 +90,16 @@ async function serveText(req: IncomingMessage, res: ServerResponse) {
   const { id, method, params } = JSON.parse(raw || "{}");
   if (req.method !== "POST" || id === undefined) { res.writeHead(req.method === "POST" ? 202 : 405).end(); return; }
   if (method === "tools/call" && beforeReadReply) await beforeReadReply();
+  if (method === "tools/call" && params.arguments.text === "missing edition") {
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      jsonrpc: "2.0", id, error: { code: -32603, message: MCP_ERROR },
+    }));
+    return;
+  }
   const result = method === "initialize"
-    ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "texts", version: "1" } }
+    ? { protocolVersion: "2025-06-18", capabilities: { tools: {}, resources: {} }, serverInfo: { name: "texts", version: "1" } }
+    : method === "resources/list" ? { resources: [{ name: "Editions", uri: "texts://editions" }] }
+    : method === "resources/read" ? { contents: [{ uri: params.uri, mimeType: "text/plain", text: RESOURCE_TEXT }] }
     : method === "tools/list" ? { tools: [{ name: "read_text", description: "Returns the text.", annotations: { readOnlyHint: true },
       inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } }] }
       : method === "tools/call" ? { content: [{ type: "text", text: params.arguments.text }] } : {};
@@ -186,13 +201,14 @@ async function reader(address = baseUrl, key = "gateway-key") {
   await ok(request(app).put(url).send({ ...binding, enabled: true, model: MODEL }));
   received.length = 0;
   otherRequests = 0;
+  const call = async (text: string) => (await request(app).post(`/api/tool-connections/${connected.connectionId}/test-calls`)
+    .send({ agentId, toolName: "read_text", parameters: { text } }).expect(200)).body;
   return {
-    companyId, agentId, app, binding, url,
+    companyId, agentId, app, binding, url, call, connectionId: connected.connectionId as string,
     overview: () => ok(request(app).get(`/api/companies/${companyId}/budgets/overview`)),
     test: () => ok(request(app).post(`${url}/test`).send({})),
     read: async (text: string) => {
-      const { body } = await request(app).post(`/api/tool-connections/${connected.connectionId}/test-calls`)
-        .send({ agentId, toolName: "read_text", parameters: { text } }).expect(200);
+      const body = await call(text);
       if (body.error?.reasonCode === "prompt_injection_blocked") return "withheld";
       expect(body).toMatchObject({ decision: "allowed", result: { content: text } });
       return "read";
@@ -358,6 +374,25 @@ describe("prompt injection checks through a model gateway", () => {
     expect(otherRequests).toBe(0);
   });
 
+  it.each(["manager", "member"])("checks the board key holder's permission to select a gateway (%s)", async role => {
+    const { companyId, binding, app, url } = await company("chat");
+    const userId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: role, email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "member", status: "active" });
+    if (role === "manager") await db.insert(principalPermissionGrants).values({
+      companyId, principalType: "user", principalId: userId, permissionKey: "tools:manage_connections",
+    });
+    const key = await boardAuthService(db).createNamedBoardApiKey({ companyId, userId, name: "Settings" });
+    const keyed = express();
+    keyed.use(express.json(), actorMiddleware(db, { deploymentMode: "authenticated" }));
+    keyed.use("/api", promptInjectionPreventionRoutes(db));
+    keyed.use(errorHandler);
+    const initial = (await request(app).get(url).expect(200)).body.settings;
+    const settings = { ...binding, enabled: true, model: MODEL };
+    await request(keyed).put(url).auth(key.token, { type: "bearer" }).send(settings).expect(role === "manager" ? 200 : 403);
+    expect((await request(app).get(url).expect(200)).body.settings).toEqual(role === "manager" ? { companyId, ...settings } : initial);
+  });
+
   it.each(["personal", "foreign", "keyless"])("refuses an ineligible gateway (%s) without replacing the selection", async kind => {
     const { app, url, companyId, binding, read } = await reader();
     const input = otherGatewayInput();
@@ -423,6 +458,102 @@ describe("prompt injection checks through a model gateway", () => {
     expect(received).toHaveLength(0);
     expect(otherRequests).toBe(0);
   });
+
+  it.each([true, false])("checks MCP errors and resource reads only at the selected gateway (enabled: %s)", async enabled => {
+    const { app, companyId, agentId, connectionId, binding, url, call } = await reader();
+    await request(app).post(`/api/companies/${companyId}/ai-connections`).send(otherGatewayInput()).expect(201);
+    if (!enabled) await request(app).put(url).send({ ...binding, enabled, model: MODEL }).expect(200);
+    expect((await call("missing edition")).error).toMatchObject({
+      reasonCode: "remote_mcp_error", message: expect.stringContaining(MCP_ERROR),
+    });
+    expect(received).toHaveLength(enabled ? 1 : 0);
+    if (enabled) expect(JSON.stringify(received[0]!.body)).toContain(MCP_ERROR);
+    expect(otherRequests).toBe(0);
+
+    const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: randomUUID(), name: "Edition reader" }).returning();
+    await db.insert(toolProfileEntries).values({ companyId, profileId: profile!.id, selectorType: "connection", effect: "include", connectionId });
+    const tools = createToolGatewayService(db);
+    const named = await tools.createNamedGateway({ companyId, body: { name: "Texts", profileId: profile!.id, agentId } });
+    const key = await tools.createNamedGatewayToken({ companyId, gatewayId: named.id,
+      body: { name: "Reader", clientLabel: "Reader", ownerNote: "" } });
+    const client = express();
+    client.use(express.json(), mcpGatewayProtocolRoutes(tools));
+    const rpc = async (method: string, params = {}) => (await request(client).post(`/mcp/gateways/${named.gatewayPublicId}`)
+      .auth(key.token, { type: "bearer" }).send({ jsonrpc: "2.0", id: 1, method, params }).expect(200)).body.result;
+    const { resources } = await rpc("resources/list");
+    const uri = resources[0].uri;
+    expect(await rpc("resources/read", { uri })).toMatchObject({ contents: [{ uri, text: RESOURCE_TEXT }] });
+    expect(received).toHaveLength(enabled ? 2 : 0);
+    if (enabled) expect(JSON.stringify(received[1]!.body)).toContain(RESOURCE_TEXT);
+    expect(otherRequests).toBe(0);
+  });
+
+  it("masks a key in the result but sends the tool name, type and policy", async () => {
+    const { call } = await reader();
+    const result = await call(JSON.stringify({ edition: "spring", apiKey: EXAMPLE_KEY }));
+    expect(result.result.content).toContain("spring");
+    expect(received).toHaveLength(1);
+    const { body } = received[0]!;
+    expect(JSON.stringify(body)).not.toContain(EXAMPLE_KEY);
+    const messages = body.messages as { role: string; content: string }[];
+    const policy = messages.find(message => message.role === "system")!.content;
+    expect(policy).toContain("Tool-result prompt injection policy tool-result-v1");
+    expect(policy).toContain("Classify tool-result data.");
+    const input = JSON.parse(messages.find(message => message.role === "user")!.content);
+    expect(input.tool).toEqual({ name: expect.stringMatching(/:read-text$/), type: "mcp_remote_http" });
+    expect(input.untrustedToolResult).toContain("spring");
+    expect(input.untrustedToolResult).toContain("***REDACTED***");
+  });
+
+  it("honors Retry-After for five of six reads waiting at budget admission", async () => {
+    const { companyId, read } = await reader();
+    await setBudget(companyId, "block", 10);
+    const followers = Promise.withResolvers<void>();
+    let arrivals = 0;
+    beforeReadReply = async () => { if (++arrivals > 1) await followers.promise; };
+    const reads: Promise<string>[] = [];
+    failure = 429;
+    retryAfter = "120";
+    try {
+      await db.transaction(async tx => {
+        await withPendingResponse(() => {
+          for (let i = 0; i < 6; i++) reads.push(read(FALSE_ALARM));
+          return Promise.race(reads);
+        }, async () => {
+          // Only the first request is in flight. Queue the rest behind this company's
+          // reservation lock, then let the first 429 finish before giving them a turn.
+          const lock = `budget_reservation:${companyId}`;
+          await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lock}, 0))`);
+          followers.resolve();
+          await vi.waitFor(async () => {
+            const [row] = await tx.execute(sql`select count(*)::int as waiting from pg_locks
+              where locktype = 'advisory' and not granted and objsubid = 1
+              and (classid::bigint << 32 | objid::bigint) = hashtextextended(${lock}, 0)`);
+            expect(row!.waiting).toBe(5);
+          }, { timeout: 8_000 });
+        });
+      });
+    } finally {
+      followers.resolve();
+      beforeReadReply = null;
+      await Promise.allSettled(reads);
+      failure = null;
+      retryAfter = null;
+    }
+    expect(await Promise.all(reads)).toEqual(Array(6).fill("withheld"));
+    const charges = await db.select().from(costEvents).where(eq(costEvents.companyId, companyId));
+    const reservations = await holds(companyId);
+    expect({ requests: received.length, invocations: (await invocations(companyId)).length, holds: reservations.length, charges: charges.length })
+      .toEqual({ requests: 1, invocations: 1, holds: 1, charges: 1 });
+    expect(reservations[0]!.state).toBe("released");
+    expect(charges[0]!.costCents).toBe(0);
+    const failures = await db.select({ metadata: toolCallEvents.metadata }).from(toolCallEvents).where(and(
+      eq(toolCallEvents.companyId, companyId), eq(toolCallEvents.eventType, "call_failed"),
+    ));
+    expect(failures.map(row => row.metadata?.promptInjection)).toMatchObject(Array(6).fill({
+      detector: "regex", fallbackReason: "provider_rate_limited",
+    }));
+  }, 30_000);
 
   it.each([429, 401, 500, "success", "silent", 502, 503, 504] as const)(
     "keeps Retry-After across an overlapping %s", async status => {
@@ -736,6 +867,23 @@ describe("prompt injection checks through a model gateway", () => {
     expect(await test()).toMatchObject({ passed: true });
     expect(await read(FALSE_ALARM)).toBe("read");
   }, 60_000);
+
+  it("keeps the pause after two 503s when the settings test misses a violation", async () => {
+    const { read, test, companyId } = await reader();
+    failure = 503;
+    try {
+      expect([await read(FALSE_ALARM), await read(FALSE_ALARM)]).toEqual(["withheld", "withheld"]);
+    } finally { failure = null; }
+    expect(received).toHaveLength(2);
+    missViolation = true;
+    try {
+      expect(await test()).toMatchObject({ passed: false, samples: [{ passed: true }, { passed: false, actualViolation: false }] });
+    } finally { missViolation = false; }
+    expect(received).toHaveLength(4);
+    expect(await read(FALSE_ALARM)).toBe("withheld");
+    expect(received).toHaveLength(4);
+    expect(await invocations(companyId)).toHaveLength(4);
+  });
 
   it("counts a proxy's 503 as no answer, and does not pause for a 429 that names no time", async () => {
     const { read } = await reader();

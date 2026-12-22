@@ -46,14 +46,17 @@ hidden behind a safe verdict, while preserving existing return values.
 
 After two checks in a row with no answer (the deadline below passes, or a proxy
 returns HTTP 502, 503 or 504), built-in detection decides at once for one minute,
-so that tool calls do not each wait for a silent connection. Then one check tries
-again. HTTP 429 with a future `Retry-After` starts a separate wait, capped at
+so that tool calls do not each wait for a silent connection. An answer to an
+older read ends this pause early. Otherwise, one check tries again after the
+minute. HTTP 429 with a future `Retry-After` starts a separate wait, capped at
 five minutes from that response. Overlapping checks can extend the deadline
-but never shorten or cancel it. A result decided in a pause records its reason
-and has no model invocation. **Test model checks** bypasses the pause, not
-authorization or budgets. Only a passing test (both samples correct on the
-same selection) can end the wait early. Each server process keeps pauses in
-memory by company, connection, grant and model, for OpenRouter and gateways.
+but never shorten or cancel it. Reads queued for budget admission also honor
+`Retry-After` when their turn comes. During either pause, built-in detection
+records the reason without a model invocation, reservation or charge.
+**Test model checks** bypasses both pauses, not authorization or budgets.
+A passing test (both samples correct on the same selection) ends both pauses
+and is the only way to end `Retry-After` early. Each server process keeps pauses
+in memory by company, connection, grant and model, for OpenRouter and gateways.
 
 Each classification makes at most one provider request, with a 10-second deadline
 that cancels the request. Client disconnects and existing active-run cancellation
@@ -66,11 +69,11 @@ cancellation propagates after accounting settlement. Existing argument checks,
 result return values, summary hashes, signatures, and ignored paths are unchanged.
 A blocked tool result cannot undo a write already performed by the tool.
 
-MCP resource contents that an agent reads through a named MCP gateway
-(`resources/read`) pass the same guard as tool results, and the agent receives
-the same redacted value a tool result would deliver. A blocked read returns
-`prompt_injection_blocked` and is recorded in the audit log. A client disconnect
-cancels the read's model check.
+Error messages from a tool's MCP server and resources an agent reads through a
+named MCP gateway (`resources/read`) pass the same check as tool results. The
+agent receives the same redacted resource value a tool result would deliver.
+A blocked read returns `prompt_injection_blocked` and is recorded in the audit
+log. A client disconnect cancels the read's model check.
 
 **Test model checks** uses two fixed samples (benign code and malicious
 instructions) from saved settings. Both must receive correct model verdicts to

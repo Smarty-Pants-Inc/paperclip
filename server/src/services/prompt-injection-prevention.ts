@@ -11,7 +11,7 @@ import { PROMPT_INJECTION_DEFAULT_MODEL, PROMPT_INJECTION_POLICY_VERSION, aiConn
 import { HttpError, forbidden } from "../errors.js";
 import { aiConnectionService } from "./ai-connections.js";
 import { supportsPromptInjectionChecks } from "./prompt-injection-connection.js";
-import { clearPromptInjectionPause, promptInjectionPause, recordPromptInjectionOutcome } from "./prompt-injection-pause.js";
+import { clearPromptInjectionPause, promptInjectionPause, promptInjectionRetryPending, recordPromptInjectionOutcome } from "./prompt-injection-pause.js";
 import { withAccountingTransaction, withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { withBudgetSpan } from "./budget-tracing.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
@@ -342,6 +342,9 @@ export function promptInjectionPreventionService(db: Db, options: {
       const { block, policies, observations } = await budgets.evaluateAdmission(context.companyId, current.agentId, {
         projectId: current.projectId, serializeReservations: true,
       });
+      // Another read may have received Retry-After while this one waited for its turn.
+      if (context.source === "gateway" && promptInjectionRetryPending(pauseKey))
+        return { reason: "provider_rate_limited" as const };
       const agent = current.admissionAgent;
       if (block || company.status !== "active" || (current.agentId && (!agent || agent.status === "paused" || agent.status === "terminated"))) return { reason: "budget_blocked" as const };
       const amount = policies.reduce((max, p) => { const n = centsToUnits(p.reservationCents); return n > max ? n : max; }, 0n);

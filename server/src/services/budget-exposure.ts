@@ -165,8 +165,9 @@ async function readObservedSpends(
     //   exposure is recorded, and the activity entry is the board's notice;
     // - a charge that carries a known partial cost;
     // - metered API or subscription billing with no observed tokens, except
-    //   classifier calls outside OpenRouter. Their holds end at settlement
-    //   and the gateway may omit usage even on a successful check.
+    //   classifier calls outside OpenRouter. A gateway may omit usage even
+    //   on success. An unpriced hold ends at settlement only if the saved
+    //   connection still identifies a gateway.
     // Unknown billing with no tokens (for example Cursor Cloud) still counts.
     // The receipt-unavailable exemption covers only that run's settled final
     // charge; later growth from a complete receipt is ordinary usage.
