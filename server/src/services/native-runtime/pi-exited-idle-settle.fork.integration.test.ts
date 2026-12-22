@@ -213,16 +213,21 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           for (let i = 0; i < 64; i++) await appendFile(box.transcriptPath, entry);
         }
         const execute = box.runner.execute.bind(box.runner), sync = box.runner.syncOut!.bind(box.runner);
+        // Change a real field without invalidating the settled cursor: reach
+        // the comparison of two valid journals, not the incomplete-state veto.
+        async function recordReconnect() {
+          const path = join(state, "runner-state.json");
+          const runner = JSON.parse(await readFile(path, "utf8"));
+          await writeFile(path, JSON.stringify({ ...runner, reconnectCount: (runner.reconnectCount ?? 0) + 1 }));
+        }
         box.runner.execute = async request => {
           const script = request.args?.[1] ?? "";
           if (!changed && fault.startsWith("before first GET") && script.includes("base64 <") &&
               script.includes("runner-state.json") && script.includes("codex-provider-state.json")) {
             const initial = await execute(request);
             // Change state after the initial inspection, before the first transfer.
-            if (fault.endsWith("runner")) {
-              const path = join(state, "runner-state.json");
-              await writeFile(path, JSON.stringify({ ...JSON.parse(await readFile(path, "utf8")), nextSourceSeq: 1 }));
-            } else await appendFile(join(state, "codex-provider-state.json"), "\n");
+            if (fault.endsWith("runner")) await recordReconnect();
+            else await appendFile(join(state, "codex-provider-state.json"), "\n");
             changed = true;
             return initial;
           }
@@ -270,7 +275,7 @@ suite("a restored Boat box loses its idle Runner before suspension", () => {
           if ((cut.lifecycle === "ready" && (fault === "two lost GETs" || (copied.length === 1 &&
               ["lost GET", "refused GET", "GET changed runner", "GET changed provider"].includes(fault)))) ||
               (cut.lifecycle === "suspended" && fault === "GET at suspend")) {
-            if (fault === "GET changed runner") await writeFile(join(state, "runner-state.json"), JSON.stringify({ ...cut, nextSourceSeq: 1 }));
+            if (fault === "GET changed runner") await recordReconnect();
             if (fault === "GET changed provider") await appendFile(join(state, "codex-provider-state.json"), "\n");
             if (fault === "two lost GETs" || fault === "refused GET") throw new Error("Boat signed download failed: the transfer was refused", reset);
             throw new Error("Boat signed download failed");
