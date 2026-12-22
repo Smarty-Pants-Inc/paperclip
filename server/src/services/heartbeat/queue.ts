@@ -3,6 +3,7 @@ import { companyAdmitsRuns } from "../company-deletion-fence.js";
 import { stampReadTrackedRun } from "../managed-ai-session-personal-use.js";
 import { runOwingWarmClose } from "../warm-close-owed.js";
 import { recoverCommittedNativeChatResponse } from "../native-runtime/native-run-finalizer.js";
+import { refusedStartKeepsSession } from "../native-runtime/native-turn-start-refusal.js";
 import { wakeWorkspaceWaitersAfterRunEnded } from "../workspace-busy-wake-after-run-end.js";
 import { hasCommittedNativeConversationTurnWait } from "../native-runtime/native-response-wake-wait.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON, TERMINAL_TASK_DEFERRED_WAKE_REASON, WAKE_DISPATCH_SLOT, isAutomaticSteeringWake,
@@ -4484,6 +4485,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const durableRequest = opts.durableChatRequest;
     let taskRetryActorId: string | null = null;
     let taskRetryKeepsSession = false;
+    let startRefused = false;
     let personRetryQuestionSource: { sourceRunId: string; userId: string; automatic?: boolean; unstopped?: boolean } | undefined;
     delete enrichedContextSnapshot.boardMessageRetry;
     if (opts.taskRetryRequestId) {
@@ -4508,7 +4510,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (retry.initiatedBy === "restart_recovery" && retry.restartWithoutSavedInput && !retry.wakeCommentIds?.length) {
         taskRetryKeepsSession = await nativeSessionKeepForSourceRun(db, source);
       }
-      if (!taskRetryKeepsSession && (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, source)))
+      startRefused = await refusedStartKeepsSession(db, source);
+      if (!taskRetryKeepsSession && !startRefused && (!retry.initiatedBy || !await nativeSessionUntouchedBySourceRun(db, source)))
         enrichedContextSnapshot.forceFreshSession = true;
       enrichedContextSnapshot.previousRunId = retry.sourceRunId;
       enrichedContextSnapshot.taskRetryRequestId = receipt.id;
@@ -7322,7 +7325,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const startupStopper = opts.requestedByActorType === "user" && opts.requestedByActorId
               && explicitContinuation.commentId && !explicitContinuation.taskRetryRequestId
               ? { userId: opts.requestedByActorId, commentId: explicitContinuation.commentId } : null;
-            if (!taskRetryKeepsSession
+            if (!taskRetryKeepsSession && !startRefused
               // Fork: nor after a run that only waited until its last turn was saved. The next run tries that save again.
               // Only for the person that run acted for: it can hold what was read with that person's access.
               && !(await waitedRunActedForWriter(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId,

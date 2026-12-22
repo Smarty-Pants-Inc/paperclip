@@ -1341,6 +1341,21 @@ function rebindRuntimeContextsMatch(previous: NativeExecutionInput, current: Nat
   return moved !== null && matches({ ...previous, runtimeContext: moved } as typeof previous);
 }
 
+const PLAN_AND_WORK: ReadonlySet<string> = new Set(["standard", "planning"]);
+
+/**
+ * Fork: a Pi task keeps its conversation when it enters or leaves Plan mode. For Pi the mode is only the tools it is
+ * launched with (`pi-plan-environment.ts`), and Pi records tools taken away and given back in the conversation itself.
+ * Returns the saved input as if it had been written in the current mode. This permits a new launch to resume the
+ * saved conversation, never the reuse of a running Pi: that gate compares the exact inputs.
+ */
+export function savedPiInputInCurrentMode<T extends NativeExecutionInput>(saved: T, current: NativeExecutionInput): T {
+  if (saved.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" || saved.binding.runId === current.binding.runId
+    || saved.binding.issueId !== current.binding.issueId || !("executionMode" in saved) || !("executionMode" in current)
+    || !PLAN_AND_WORK.has(saved.task.workMode) || !PLAN_AND_WORK.has(current.task.workMode)) return saved;
+  return { ...saved, task: { ...saved.task, workMode: current.task.workMode }, executionMode: current.executionMode };
+}
+
 /**
  * Rebind a completed prior run's provider checkpoint to a new heartbeat run.
  * The provider/driver session identity is retained, while every per-turn and
@@ -1505,6 +1520,7 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("execution_parse", "parseable", "invalid"); } catch { /* measuring only */ }
     return null;
   }
+  previousExecution = savedPiInputInCurrentMode(previousExecution, current);
   const providerMatches = nativeSessionProvidersMatch(previousExecution.provider, current.provider,
     input.previousRun.id !== current.binding.runId);
   if (

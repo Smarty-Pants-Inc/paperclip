@@ -88,6 +88,8 @@ const transcript = ${JSON.stringify(input.transcript)};
 require("node:fs").mkdirSync(require("node:path").dirname(transcript), { recursive: true });
 const log = entry => appendFileSync(workspace + "/driver.jsonl", JSON.stringify({ label, pid: process.pid, ...entry }) + "\\n");
 log({ event: "start", command: process.argv[2] });
+if (process.env.PAPERCLIP_PI_READ_ONLY) log({ event: "read only", readOnly: process.env.PAPERCLIP_PI_READ_ONLY,
+  disabled: JSON.parse(process.env.PAPERCLIP_PI_DISABLED_TOOLS), subagents: process.env.PAPERCLIP_PI_SUBAGENTS });
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ["--state-file", workspace + "/provider.json",
   "--terminal-result-file", workspace + "/result.json", "--durable-turn-ids"], { stdio: ["pipe", "pipe", "inherit"] });
 // The protocol peer calls its one thread codex-thread-1. Pi transcripts
@@ -250,7 +252,7 @@ export function usePiBox() {
     let turns = 0;
 
     /** The person's next message: one run of the conversation on the pack the environment maps now. */
-    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean }) => {
+    const send = async (message: { reply: string; pack: { root: string }; model?: string; runnerd?: string; expectFailure?: boolean; planning?: boolean; configured?: Record<string, string> }) => {
       let runId = first.runId, runnerInstanceId = native.runnerInstanceId;
       if (turns++ > 0) {
         runId = randomUUID();
@@ -267,7 +269,9 @@ export function usePiBox() {
       const contracts = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
       const contract = contracts.find(row => row.id === bound?.id) ?? contracts[0]!;
       const request = buildNativeExecutionInput({ companyId, agentId, runId, provider: "pi_rpc", model: message.model ?? "example/first",
-        issue: { id: issueId, identifier: issue!.identifier!, title: issue!.title, description: null, workMode: "standard" },
+        issue: { id: issueId, identifier: issue!.identifier!, title: issue!.title, description: null, workMode: message.planning ? "planning" : "standard" },
+        ...(message.planning ? { executionMode: "plan" as const, planningContext: { documentId: null, baseRevisionId: null, baseRevisionNumber: 0,
+          markdown: "", sha256: hash(""), reviewContext: {} } } : {}),
         taskPrompt: "Answer the person.", workspace: { id: runId, cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
         normalizedSessionId: native.normalizedSessionId, runtimeContext, lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 },
         completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
@@ -304,7 +308,8 @@ export function usePiBox() {
       vi.stubEnv("PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT", JSON.stringify({ [environmentId]: message.pack.root }));
       const options = { execution, useRunnerd: true, runnerInstanceId, runnerIngressAuthorized: true,
         runnerRemoteBinaryPath: message.runnerd ?? defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: message.pack.root,
-        runnerEnvironment: { PATH: process.env.PATH! }, runnerExecutionTarget: target, turnTimeoutMs: 30_000 };
+        runnerEnvironment: { PATH: process.env.PATH!, ...(message.configured ? { ...message.configured,
+          PAPERCLIP_CONFIGURED_ENV_KEYS: JSON.stringify(Object.keys(message.configured).sort()) } : {}) }, runnerExecutionTarget: target, turnTimeoutMs: 30_000 };
       const onLog = async (stream: string, line: string) => { logs.push(`${stream}: ${line.trim().slice(0, 400)}`); };
       const firstController = async () => {
         const child = fork(new URL("./pi-idle-controller.test-worker.ts", import.meta.url), [], {

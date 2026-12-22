@@ -429,6 +429,8 @@ import {
 import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import { parkedInputOpeningIds, ParkedOpeningNotSealedError } from "./first-turn-queued-input.js";
 import { NativeTurnPromptExceedsCommandBoundError, NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-turn-budget.js";
+import { NATIVE_TURN_START_REFUSED, nativeTurnStartRefusalMessage } from "./native-turn-start-refusal.js";
+import { piPlanEnvironment } from "./pi-plan-environment.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
@@ -440,6 +442,7 @@ import {
   nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piLiveAppComparison, piRuntimePromptRefreshMatches,
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
+  savedPiInputInCurrentMode,
 } from "./native-session-resume.js";
 import type { ConnectionReplay } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
@@ -10492,7 +10495,8 @@ function matchesNativeSessionContinuation(
 ): boolean {
   if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
   const { executionTargetKind, toolRefreshOnResume, allowPiConnectionNotice } = options;
-  // Fork: the selection's proof permits cold continuation, not process reuse.
+  // Fork: both permit cold continuation, not process reuse.
+  previous = savedPiInputInCurrentMode(previous, current);
   previous = piLiveAppComparison(previous, current, options);
   if (usesLiveApps(previous) !== usesLiveApps(current)) return false;
   // Same-run recovery can validate its recorded usage. A new turn needs fresh declarations.
@@ -12679,6 +12683,8 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE ||
     sourceFailureCode === ANTIGRAVITY_SWARM_UNAVAILABLE ||
     sourceFailureCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ||
+    // Fork: the same start meets the same refusal until a person changes its cause.
+    sourceFailureCode === NATIVE_TURN_START_REFUSED ||
     sourceFailureCode === PLUGIN_TASK_OPERATION_FAILED_CODE;
   const permissionDeclined = sourceFailureCode === "native_permission_declined";
   const exhausted = permanentFailure || permissionDeclined || attempt >= 3;
@@ -13013,6 +13019,7 @@ function classifyNativeSessionFailure(
   error: unknown,
 ):
   | typeof NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
+  | typeof NATIVE_TURN_START_REFUSED
   | typeof INTERACTION_DELIVERY_DENIED
   | "native_permission_declined"
   | typeof NATIVE_RUN_PAYLOAD_TOO_LARGE
@@ -13086,6 +13093,8 @@ function classifyNativeSessionFailure(
     return "command_journal_full";
   if (error instanceof NativeTurnPromptExceedsCommandBoundError) return error.code;
   if (error instanceof Error && error.message.startsWith(`${NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND}:`)) return NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND;
+  // Fork: before the wrappers a failed start can carry, and before the generic interruption.
+  if (nativeTurnStartRefusalMessage(error)) return NATIVE_TURN_START_REFUSED;
   if (findNativePredecessorRetirementUnproven(error)) return NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE;
   if (findNativeFailedBeforeProviderTurn(error)) return NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE;
   if (isRunnerRevisionMismatch(error)) return RUNNER_REVISION_MISMATCH_CODE;
@@ -19586,7 +19595,8 @@ async function executePaperclipNativeSessionAttempt(
       const originalMessage = redactOutputText(
         error instanceof Error ? error.message : String(error),
       ).slice(0, 2_000);
-      const message = nativeStartupFailureMessage(sourceFailureCode,
+      const turnStartRefusal = sourceFailureCode === NATIVE_TURN_START_REFUSED ? nativeTurnStartRefusalMessage(error) : null;
+      const message = turnStartRefusal ?? nativeStartupFailureMessage(sourceFailureCode,
         redactOutputText(attemptFailure.message).slice(0, 2_000), providerFailure);
       // The stderr tail keeps the error that ended the attempt for diagnostics.
       const sanitizedStderrTail = originalMessage.slice(-4_096);
@@ -19895,6 +19905,8 @@ async function executePaperclipNativeSessionAttempt(
                   ? providerLimit.nextAction
                   : sourceFailureCode === "native_provider_output_without_result"
                   ? "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent."
+                  : turnStartRefusal
+                  ? turnStartRefusal
                   : sourceFailureCode === INTERACTION_DELIVERY_DENIED
                   ? STALL_NOTICE_DENIED_ACTION
                   : sourceFailureCode === "native_permission_declined"
@@ -20134,6 +20146,8 @@ async function executePaperclipNativeSessionAttempt(
               ? providerLimit.nextAction
               : sourceFailureCode === "native_provider_output_without_result"
               ? "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent."
+              : turnStartRefusal
+              ? turnStartRefusal
               : sourceFailureCode === INTERACTION_DELIVERY_DENIED
               ? STALL_NOTICE_DENIED_ACTION
               : sourceFailureCode === "native_permission_declined"
@@ -27614,6 +27628,9 @@ async function createRunnerdBackendWithinSessionClaim(
       agySignIn: input.agySignIn,
     }) : null;
     if (antigravityCredential) effectiveRunnerEnvironmentBase = antigravityCredential.environment;
+    // Fork: Pi has no plan mode of its own; start it without the tools that can change something.
+    if (input.execution.provider.kind === "pi_rpc" && "executionMode" in input.execution && input.execution.executionMode === "plan")
+      effectiveRunnerEnvironmentBase = piPlanEnvironment(effectiveRunnerEnvironmentBase);
     // The server-held tool authority owns this credential. Do not deliver a
     // duplicate HTTP MCP server or its bearer token to the provider.
     delete effectiveRunnerEnvironmentBase.PAPERCLIP_NATIVE_MCP_NAME;
