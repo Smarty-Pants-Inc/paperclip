@@ -227,6 +227,7 @@ import {
 } from "../acknowledged-native-stop.js";
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, runRemoteProviderRead, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
+import { annotateBoatCommandUnconfirmedError, isBoatCommandUnconfirmedForRunnerSupervision } from "./boat-command-unconfirmed.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
 import { selectRemotePiCompanion } from "./remote-pi-companion.js";
 import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuation.js";
@@ -18572,6 +18573,7 @@ async function executePaperclipNativeSessionAttempt(
     // persistence, reporting, logging, or rethrow at this boundary.
     if (error instanceof Error) {
       error = redactNativeFailureError(error, redactIdentityText);
+      error = annotateBoatCommandUnconfirmedError(error);
     } else {
       error = identityRedactor.redact(error);
     }
@@ -23134,7 +23136,7 @@ export function createRemoteRunnerProcessLauncher(input: {
             // Only an unconfirmed read of the same sandbox process qualifies. This is not
             // evidence of exit and grants no authority to resend a tool or relaunch a Runner.
             if (input.target.transport !== "sandbox" || exitCommitted || pendingSignal || !disconnected?.resultsIntact() ||
-                !(error instanceof Error) || error.message !== "Boat command result_unconfirmed, evidence=unknown (possibly ran)." ||
+                !isBoatCommandUnconfirmedForRunnerSupervision(error) ||
                 now >= (grace?.deadline ?? disconnected.deadline)) {
               endGrace("expired");
               throw error;

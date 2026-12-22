@@ -57,6 +57,7 @@ import { ownedWorkspaceRecoveryLease, type WorkspaceRecoverySourceIdentity } fro
 import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareOwedWarmSandboxStop, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
+import { annotateBoatCommandUnconfirmedError } from "./native-runtime/boat-command-unconfirmed.js";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
 import { remoteLeaseCleanupScope, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { nativeSessionCleanupBlock, nativeSessionCleanupRemoteScopes } from "../vendor/paperclip-runner/index.js";
@@ -3414,35 +3415,39 @@ function createSandboxEnvironmentDriver(
             provider: providerKey,
           });
           const sanitizedConfig = stripSandboxProviderEnvelope(config as SandboxEnvironmentConfig);
-          return await pluginWorkerManager.call(pluginId, "environmentExecute", {
-            driverKey: providerKey,
-            companyId: input.lease.companyId,
-            environmentId: input.environment.id,
-            issueId: input.lease.issueId,
-            config: sanitizedConfig,
-            lease: {
-              providerLeaseId: input.lease.providerLeaseId,
-              metadata: input.lease.metadata ?? undefined,
-              expiresAt: input.lease.expiresAt?.toISOString() ?? null,
-            },
-            command: input.command,
-            args: input.args,
-            cwd: input.cwd,
-            env: input.env,
-            stdin: input.stdin,
-            timeoutMs: input.timeoutMs,
-            commandTimeoutMs: input.commandTimeoutMs,
-            // Forward the effective session-bypass flag so a provider that opens
-            // a persistent session skips it for a pre-run or context-less command
-            // (the workspace provision command, the CLI install command, the
-            // resolvability probe, the agent process launch). The session then
-            // opens on the first in-run command that carries a run parent, whose
-            // setup span parents to the run trace.
-            bypassSession,
-          }, resolvePluginExecuteRpcTimeoutMs({
-            requestedTimeoutMs: input.timeoutMs,
-            config: sanitizedConfig,
-          }), input.onLog);
+          try {
+            return await pluginWorkerManager.call(pluginId, "environmentExecute", {
+              driverKey: providerKey,
+              companyId: input.lease.companyId,
+              environmentId: input.environment.id,
+              issueId: input.lease.issueId,
+              config: sanitizedConfig,
+              lease: {
+                providerLeaseId: input.lease.providerLeaseId,
+                metadata: input.lease.metadata ?? undefined,
+                expiresAt: input.lease.expiresAt?.toISOString() ?? null,
+              },
+              command: input.command,
+              args: input.args,
+              cwd: input.cwd,
+              env: input.env,
+              stdin: input.stdin,
+              timeoutMs: input.timeoutMs,
+              commandTimeoutMs: input.commandTimeoutMs,
+              // Forward the effective session-bypass flag so a provider that opens
+              // a persistent session skips it for a pre-run or context-less command
+              // (the workspace provision command, the CLI install command, the
+              // resolvability probe, the agent process launch). The session then
+              // opens on the first in-run command that carries a run parent, whose
+              // setup span parents to the run trace.
+              bypassSession,
+            }, resolvePluginExecuteRpcTimeoutMs({
+              requestedTimeoutMs: input.timeoutMs,
+              config: sanitizedConfig,
+            }), input.onLog);
+          } catch (error) {
+            throw annotateBoatCommandUnconfirmedError(error);
+          }
         }
       }
       throw new Error("Sandbox driver does not support direct command execution for built-in providers.");
