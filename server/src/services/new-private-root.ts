@@ -8,7 +8,7 @@ export function newPrivateRootsDisabled(): boolean {
   return parseHiddenSettingsList(process.env.PAPERCLIP_HIDDEN_SETTINGS).hidden.includes("tasks.privacy");
 }
 
-function operatorRefusal(message: string) {
+export function operatorRefusal(message: string) {
   // The second field carries the refusal through a plugin's worker as a 403, not a worker fault.
   return Object.assign(forbidden(message, { code: SETTINGS_OPERATOR_MANAGED_ERROR_CODE }),
     { hostCallPolicyRefusal: SETTINGS_OPERATOR_MANAGED_ERROR_CODE });

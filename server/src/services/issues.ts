@@ -13174,6 +13174,7 @@ export function issueService(db: Db) {
       ).enableIsolatedWorkspaces;
       await db.transaction(async (tx) => {
         await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+        await assertPlacesOpen(tx, companyId, { projectIds: [...new Set(rows.map((row) => row.projectId))] });
         // Before the interaction locks: serialize with a manager's retirement of each assignee
         // (one sorted lock order) and refuse a retired one.
         for (const agentId of [...new Set(rows.map(row => row.assigneeAgentId).filter((id): id is string => Boolean(id)))].sort()) {

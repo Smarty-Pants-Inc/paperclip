@@ -10,7 +10,8 @@ import { activityLog, agents, agentWakeupRequests, chatDeliveries, chatEndpoints
   companySkillVersions, createDb, instanceUserRoles, issues, projects, projectSkillSources, scheduledBoardPosts } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
-  acceptPlan, expectRefused, freePort, installWriter, signUp, startServerProcess, STARTUP_DEADLINE_MS, untilDatabase, type ServerProcess,
+  acceptPlan, expectRefused, freePort, hold, installWriter, signUp, startServerProcess, STARTUP_DEADLINE_MS, untilDatabase, waitForBlocker,
+  type ServerProcess,
 } from "./helpers/private-work-switch.js";
 
 // With `tasks.privacy` in PAPERCLIP_HIDDEN_SETTINGS, an archived private project is closed: it takes no new task, no
@@ -23,12 +24,17 @@ import {
 const PROJECT_CLOSED = "This project is archived and private, so it takes no new tasks. Pick another project.";
 const FROM_CLOSED = "The task it comes from is in an archived private project, so no new task can come from it.";
 
-// The command of a process agent: in its own run it files one task that names no parent, and reports the answer.
+// The command of a process agent: in its own run it files a task that names no parent, then one under an open task, and
+// reports both answers.
 const ERRAND = `(async () => {
-  const created = await fetch(process.env.PAPERCLIP_API_URL + "/api/companies/" + process.env.PAPERCLIP_COMPANY_ID + "/issues", {
-    method: "POST", headers: { authorization: "Bearer " + process.env.PAPERCLIP_API_KEY, "content-type": "application/json" },
-    body: JSON.stringify({ title: "Errand " + process.env.PAPERCLIP_RUN_ID, parentId: null }) });
-  await fetch(process.env.ERRAND_SINK, { method: "POST", body: JSON.stringify({ status: created.status, body: await created.json() }) });
+  const file = async (title, parentId) => {
+    const created = await fetch(process.env.PAPERCLIP_API_URL + "/api/companies/" + process.env.PAPERCLIP_COMPANY_ID + "/issues", {
+      method: "POST", headers: { authorization: "Bearer " + process.env.PAPERCLIP_API_KEY, "content-type": "application/json" },
+      body: JSON.stringify({ title, parentId }) });
+    return { status: created.status, body: await created.json() };
+  };
+  const answers = { alone: await file("Errand on its own", null), underOpen: await file("Errand under an open task", process.env.ERRAND_PARENT) };
+  await fetch(process.env.ERRAND_SINK, { method: "POST", body: JSON.stringify(answers) });
 })();`;
 
 describe("an archived private project, on the running server", () => {
@@ -39,7 +45,7 @@ describe("an archived private project, on the running server", () => {
   let server: ServerProcess;
   let companyId = "";
   let person = { id: "", cookie: "" };
-  const project: Record<"closed" | "reopened" | "kept" | "shelved" | "open", string> = {} as never;
+  const project: Record<"closed" | "reopened" | "kept" | "late" | "shelved" | "open", string> = {} as never;
   // Made while every project was still in use.
   const old: Record<string, any> = {};
   let agentId = "";
@@ -47,7 +53,8 @@ describe("an archived private project, on the running server", () => {
 
   // The two services outside: where the agent reports, and a mailbox with one letter in it.
   type Answer = { status: number; body: Record<string, any> };
-  let report: (answer: Answer) => void = () => {};
+  type Answers = Record<"alone" | "underOpen", Answer>;
+  let report: (answers: Answers) => void = () => {};
   const mailbox = "orders@agentmail.to";
   let mailArrived = false;
   const outside = createHttpServer(async (req, res) => {
@@ -59,7 +66,7 @@ describe("an archived private project, on the running server", () => {
       let text = "";
       for await (const chunk of req) text += chunk;
       res.writeHead(204).end();
-      return report(JSON.parse(text) as Answer);
+      return report(JSON.parse(text) as Answers);
     }
     const answer = path === "/v0/auth/me" ? { scope_type: "inbox", organization_id: "organization", inbox_id: mailbox }
       : path === `/v0/inboxes/${mailbox}` ? { inbox_id: mailbox }
@@ -104,15 +111,16 @@ describe("an archived private project, on the running server", () => {
     companyId = (await ok("POST", "/companies", { name: "Archive test" })).id;
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person.id, status: "active", membershipRole: "owner" })
       .onConflictDoNothing();
+    old.openWork = await task({ title: "Open work" });
     const [helper, runner] = await db.insert(agents).values([
       { companyId, name: "Helper", role: "general", adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", ""] }, runtimeConfig: {} },
       { companyId, name: "Errand runner", role: "general", adapterType: "process", runtimeConfig: {},
-        adapterConfig: { command: process.execPath, args: ["-e", ERRAND], env: { ERRAND_SINK: `${outsideUrl()}/report` } } },
+        adapterConfig: { command: process.execPath, args: ["-e", ERRAND], env: { ERRAND_SINK: `${outsideUrl()}/report`, ERRAND_PARENT: old.openWork.id } } },
     ]).returning();
     agentId = helper!.id;
     errandAgentId = runner!.id;
     for (const [key, name, visibility] of [["closed", "Old plans", "private"], ["reopened", "Budget", "private"], ["kept", "Hiring", "private"],
-      ["shelved", "Old website", "open"], ["open", "Website", "open"]] as const) {
+      ["late", "Late plans", "private"], ["shelved", "Old website", "open"], ["open", "Website", "open"]] as const) {
       project[key] = (await ok("POST", `${company()}/projects`, { name, visibility })).id;
     }
     for (const subjectId of [agentId, errandAgentId]) {
@@ -261,11 +269,80 @@ describe("an archived private project, on the running server", () => {
       expect(await titled(title)).toHaveLength(0);
     });
 
-    it("refuses a run on an old private task there a task that names no parent", async () => {
-      const answer = new Promise<Answer>((resolve) => { report = resolve; });
+    it("refuses a run on an old private task there a task that names no parent, and lets it file one under an open task", async () => {
+      const answers = new Promise<Answers>((resolve) => { report = resolve; });
       await ok("PATCH", `/issues/${old.errand.id}`, { status: "todo" });
-      expect(await answer).toMatchObject({ status: 403, body: { code: "settings_operator_managed", error: FROM_CLOSED } });
+      const { alone, underOpen } = await answers;
+      expect(alone).toMatchObject({ status: 403, body: { code: "settings_operator_managed", error: FROM_CLOSED } });
+      expect(await titled("Errand on its own")).toHaveLength(0);
+      expect(underOpen, JSON.stringify(underOpen.body)).toMatchObject({ status: 201 });
+      expect(await ok("GET", `/issues/${underOpen.body.id}`)).toMatchObject({ visibility: "open", projectId: null, parentId: old.openWork.id });
     });
+
+    /** A package with a new agent, a task for the open project and a task for the project that `slug` names. */
+    const packageFor = (slug: string, name: string, more: object = {}) => {
+      const file = (...lines: string[]) => ["---", ...lines, "---", "", "From a package.", ""].join("\n");
+      return {
+        source: { type: "inline", files: {
+          "COMPANY.md": file('schema: "agentcompanies/v1"', 'name: "Package"'),
+          "agents/newcomer/AGENTS.md": file(`name: "Newcomer ${name}"`),
+          [`projects/${slug}/PROJECT.md`]: file('name: "Old plans"'),
+          "tasks/first/TASK.md": file(`name: "${name}, first"`, "kind: task", 'project: "website"'),
+          "tasks/second/TASK.md": file(`name: "${name}, second"`, "kind: task", `project: "${slug}"`),
+        } },
+        include: { company: false, agents: true, projects: true, issues: true, skills: false },
+        target: { mode: "existing_company", companyId }, agents: "all", collisionStrategy: "skip", ...more,
+      };
+    };
+    const newcomers = async () => (await db.select({ name: agents.name }).from(agents).where(eq(agents.companyId, companyId)))
+      .map((agent) => agent.name).filter((name) => name.startsWith("Newcomer"));
+
+    it("refuses an import whole when it would file a task there, and says so in the preview", async () => {
+      const reason = 'This import files tasks in the project "old-plans", which is archived and private, so it takes no new tasks. '
+        + "Take the project out of the archive, or give the tasks another project.";
+      const before = await ok("GET", `/projects/${project.closed}`);
+      for (const [name, more] of [["Skip", {}], ["Replace", { collisionStrategy: "replace" }],
+        ["Tasks only", { include: { company: false, agents: false, projects: false, issues: true, skills: false } }]] as const) {
+        const body = packageFor("old-plans", name, more);
+        expect.soft((await ok("POST", "/companies/import/preview", body)).errors, name).toEqual([reason]);
+        for (const path of ["/companies/import", ...(name === "Replace" ? [] : [`${company()}/imports/apply`])]) {
+          const result = await ada("POST", path, body);
+          expect.soft({ status: result.status, code: result.body.code, error: result.body.error }, `${name} ${path}`)
+            .toEqual({ status: 403, code: "settings_operator_managed", error: reason });
+        }
+        for (const title of [`${name}, first`, `${name}, second`]) expect.soft(await titled(title), title).toHaveLength(0);
+      }
+      expect(await newcomers()).toEqual([]);
+      expect(await ok("GET", `/projects/${project.closed}`)).toMatchObject({ name: before.name, description: before.description, archivedAt: before.archivedAt });
+    });
+
+    it("imports the same package into a new project, and tasks for other projects as before", async () => {
+      const body = packageFor("old-plans", "Rename", { collisionStrategy: "rename" });
+      expect((await ok("POST", "/companies/import/preview", body)).errors).toEqual([]);
+      await ok("POST", "/companies/import", body);
+      const [second] = await titled("Rename, second");
+      expect(second).toMatchObject({ visibility: "open" });
+      expect(second!.projectId).not.toBe(project.closed);
+      await ok("POST", "/companies/import", packageFor("old-website", "Not private"));
+      expect(await titled("Not private, second")).toMatchObject([{ projectId: project.shelved }]);
+      await ok("POST", "/companies/import", packageFor("hiring", "In use"));
+      expect(await titled("In use, second")).toMatchObject([{ projectId: project.kept }]);
+    });
+
+    it("files no task of an import in a project that is archived while the import is on its way", async () => {
+      // The import has decided where its tasks go, and waits for the company's row to save them.
+      const held = await hold(db, sql`select id from companies where id = ${companyId}::uuid for no key update`);
+      const importing = ada("POST", "/companies/import",
+        packageFor("late-plans", "Late", { include: { company: false, agents: false, projects: false, issues: true, skills: false } }));
+      try {
+        await waitForBlocker(db, held.pid);
+        await db.update(projects).set({ archivedAt: new Date() }).where(and(eq(projects.companyId, companyId), eq(projects.id, project.late)));
+      } finally {
+        await held.release();
+      }
+      expectRefused(await importing);
+      for (const title of ["Late, first", "Late, second"]) expect.soft(await titled(title), title).toHaveLength(0);
+    }, 90_000);
 
     it("refuses a test of a skill tied to the project before it saves a version of the skill", async () => {
       const { id } = await ok("POST", `${company()}/skills`, { name: "proofread", description: "Check copy" });

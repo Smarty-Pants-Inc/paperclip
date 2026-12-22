@@ -99,6 +99,7 @@ import { documentService } from "./documents.js";
 import { issueService } from "./issues.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { projectService } from "./projects.js";
+import { closedPlace, operatorRefusal } from "./new-private-root.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
 import { secretService } from "./secrets.js";
@@ -763,6 +764,8 @@ type ImportPlanInternal = {
   include: CompanyPortabilityInclude;
   collisionStrategy: CompanyPortabilityCollisionStrategy;
   selectedAgents: CompanyPortabilityAgentManifestEntry[];
+  /** One sentence for each existing project that the import would file tasks in and that takes none. */
+  closedProjects: string[];
 };
 
 type ImportMode = "board_full" | "agent_safe";
@@ -5250,6 +5253,21 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       }
     }
 
+    // A project that takes no new tasks stops the import here, before anything is saved. importIssues asks again.
+    const closedProjects: string[] = [];
+    if (include.issues && input.target.mode === "existing_company") {
+      const createdSlugs = new Set(projectPlans.filter((entry) => entry.action === "create").map((entry) => entry.slug));
+      const filedIn = new Set(manifest.issues.flatMap((issue) =>
+        issue.projectSlug && !issue.recurring && !createdSlugs.has(issue.projectSlug) ? [issue.projectSlug] : []));
+      for (const slug of filedIn) {
+        const existing = existingProjectSlugToProject.get(slug);
+        if (!existing || !await closedPlace(db, input.target.companyId, { projectIds: [existing.id] })) continue;
+        closedProjects.push(`This import files tasks in the project "${slug}", which is archived and private, so it takes no new tasks. `
+          + "Take the project out of the archive, or give the tasks another project.");
+      }
+      errors.push(...closedProjects);
+    }
+
     const preview: CompanyPortabilityPreviewResult = {
       include,
       targetCompanyId,
@@ -5279,6 +5297,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       include,
       collisionStrategy,
       selectedAgents,
+      closedProjects,
     };
   }
 
@@ -5365,6 +5384,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     };
     const mode = resolveImportMode(options);
     const plan = await buildPreview(input, options);
+    if (plan.closedProjects.length > 0) throw operatorRefusal(plan.closedProjects.join(" "));
     if (plan.preview.errors.length > 0) {
       throw unprocessable(`Import preview has errors: ${plan.preview.errors.join("; ")}`);
     }
