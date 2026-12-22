@@ -6,6 +6,7 @@ import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-ta
 import { remoteExecutionHasStopped } from "../remote-execution-termination.js";
 import { assertAgyTarget, type AgySignIn } from "../agy-sign-in.js";
 import type { NativeSessionHandoffLoader } from "./native-session-handoff.js";
+import { previousSessionOffered, savePreviousSessionOffer } from "./previous-session-admission.js";
 import { isAntigravitySwarmExecution } from "../antigravity-swarm.js";
 import { settleStartupStop } from "../person-stop-before-turn.js";
 import { applyNativeAcceptedOutcome, nativeRetainsWarmSession, readNativeAcceptedOutcome, type NativeAcceptedOutcome } from "./native-accepted-outcome.js";
@@ -15557,6 +15558,7 @@ async function executePaperclipNativeSessionAttempt(
   let claimedStopCleanup = false;
   let controllerGeneration = 0;
   let toolCatalogMode: NativeToolCatalogStartup["mode"] = "initial";
+  let previousSessionWasOffered = false;
   const providerPackAdmissionEpoch = randomUUID();
   let providerPackAdmissionSource: NativeProviderPackAdmissionSource | undefined;
   let confirmedLeaseDeadline = 0;
@@ -15810,6 +15812,7 @@ async function executePaperclipNativeSessionAttempt(
             .then((rows) => rows[0] ?? null);
           if (!claimed) throw new Error("native_session_lease_lost");
           if (!stopRecovery) toolCatalogMode = nativeToolCatalogFallbackMode(boundRun.runnerProfileJson, coordinator.runId);
+          previousSessionWasOffered = previousSessionOffered(boundRun.runnerProfileJson, coordinator.runId);
           const providerPackAdmission = prepareNativeProviderPackAdmission(coordinator.runId, boundRun.runnerProfileJson, providerPackAdmissionEpoch);
           providerPackAdmissionSource = providerPackAdmission.source;
           controllerGeneration = nextControllerGeneration;
@@ -17067,6 +17070,7 @@ async function executePaperclipNativeSessionAttempt(
     const createExecutionBackend = () => createRunnerdBackend({
       ...input,
       toolCatalogStartup,
+      previousSessionOffered: previousSessionWasOffered,
       takeWarmAppTools: warmApps.take,
       unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
       onDiagnosticLease: ownDiagnosticLease,
@@ -17455,6 +17459,7 @@ async function executePaperclipNativeSessionAttempt(
         taskAttachmentRead: false,
         dotRuntime: false,
         firstPartyOnly,
+        previousSessionOffered: previousSessionWasOffered,
         museRuntime,
         workspaceRoot: cloudArtifactRoot ?? remoteTarget?.remoteCwd ?? input.execution.workspace.cwd ?? undefined,
         executionTargetKind: target.kind,
@@ -17681,6 +17686,7 @@ async function executePaperclipNativeSessionAttempt(
           unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
           retainedPiTurn,
           toolCatalogStartup,
+          previousSessionOffered: previousSessionWasOffered,
           pluginTaskDescription: undefined,
           onDiagnosticLease: ownDiagnosticLease,
           providerPackAdmissionSource,
@@ -23317,6 +23323,8 @@ export function remoteCheckpointIncompleteFailure(
 /** Production runnerd backend seam, exported so provider wiring can be regression tested. */
 export async function createRunnerdBackend(input: {
   getFreshSessionHandoff?: NativeSessionHandoffLoader;
+  /** This run's own row says that an earlier controller offered the previous-session reader. */
+  previousSessionOffered?: boolean;
   toolCatalogStartup?: NativeToolCatalogStartup;
   takeWarmAppTools?: ReturnType<typeof warmAppCatalog>["take"];
   executionContext?: NativeExecutionContext;
@@ -23959,6 +23967,7 @@ async function createRunnerdBackendWithinSessionClaim(
     taskAttachmentRead: input.execution.schema === "paperclip.native-execution-input.v6" && savedCaller?.config.dotAttachmentAccess === true,
     dotRuntime: input.execution.schema === "paperclip.native-execution-input.v6",
     firstPartyOnly,
+    previousSessionOffered: input.previousSessionOffered,
     museRuntime,
     externalAuthorizingUserId: museAuthorizingUserId,
     assertBridgeAuthority: input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8" ? (database = input.db) => assertExternalNativeRunAuthority(input.db, input.execution, database) : undefined,
@@ -24158,9 +24167,18 @@ async function createRunnerdBackendWithinSessionClaim(
   // Open (including a replacement after failed recovery), never resume or warm attach.
   // Rebuild before thread/start so the provider and the authority see the same tools.
   async function prepareFreshCatalog(signal?: AbortSignal) {
-    if (!input.getFreshSessionHandoff?.hasPreviousSession || input.recoveryPurpose === "stop_cleanup"
-        || isAntigravitySwarmExecution(input.execution)) return false;
-    const changed = await authority.prepareFreshSessionTools(input.getFreshSessionHandoff);
+    const { getFreshSessionHandoff: handoff, toolCatalogStartup: startup, previousSessionOffered: offered } = input;
+    if (!startup || input.recoveryPurpose === "stop_cleanup" || isAntigravitySwarmExecution(input.execution)) return false;
+    // An offer that an earlier controller of this run saved is in the tool list already, also when this one has no handoff.
+    if (!offered && !await handoff?.hasPreviousSession?.()) return false;
+    // Save the offer before the open: a controller that replaces this one reads it, and does not decide again.
+    if (!await savePreviousSessionOffer(input.db, input.execution.binding, startup.claim)) {
+      // Another controller can own the run now, so this one opens nothing. A remote Runner stays with its next owner.
+      if (!remoteTarget) throw new Error("native_session_lease_lost");
+      input.controllerPersistence?.onOwnerLost?.();
+      throw new NativeRemoteRunLostError();
+    }
+    const changed = !offered && handoff ? await authority.prepareFreshSessionTools(handoff) : false;
     signal?.throwIfAborted();
     if (changed) dynamicTools = authorityEpoch.definitions();
     return changed;

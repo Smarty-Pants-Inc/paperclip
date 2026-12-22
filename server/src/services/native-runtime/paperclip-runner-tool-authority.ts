@@ -14,6 +14,7 @@ import {
 } from "../task-assignee-storage-compatibility.js";
 import { DOWNLOAD_ARTIFACT, DOWNLOAD_ARTIFACT_DEFINITION, downloadArtifactSchema, createArtifactInstaller, type ArtifactInstaller } from "./artifact-transfer.js";
 import type { NativeSessionHandoffLoader } from "./native-session-handoff.js";
+import { PREVIOUS_SESSION_NOT_OFFERED } from "./previous-session-admission.js";
 import { PREVIOUS_SESSION_DEFINITION, READ_PREVIOUS_SESSION, readPreviousSession } from "./previous-session-tool.js";
 import { SEARCH_TRACES, callSearchTraces, traceSearchDefinition } from "./trace-search-tool.js";
 import { GENERATE_IMAGE, GENERATE_IMAGE_DEFINITION, GENERATE_IMAGE_MODEL, generateImageSchema, generatedImageDestination, imageChargeCostEvent, imageIdentity, ImageGenerationProviderError, priceGeneratedImage, requestOpenAiImage, uncertainImageCharge, writeGeneratedImageLocally } from "./generate-image-tool.js";
@@ -386,6 +387,8 @@ type Binding = {
   externalAuthorizingUserId?: string;
   /** Grok retains its provider apps; this release exposes first-party Paperclip tools only. */
   firstPartyOnly?: boolean;
+  /** An earlier controller of this run offered its provider the previous-session reader. */
+  previousSessionOffered?: boolean;
   /** Operator-approved Dot attachment access, pinned when the turn opens. */
   taskAttachmentRead?: boolean;
   runtimeContext?: NativeRuntimeContextSnapshot;
@@ -561,7 +564,9 @@ export class PaperclipRunnerToolAuthority {
       return true;
     });
   }
-  constructor(readonly db: Db, readonly binding: Binding) {}
+  constructor(readonly db: Db, readonly binding: Binding) {
+    this.#hasPreviousSession = binding.previousSessionOffered === true;
+  }
 
   async #queueConnectionRefresh(digest: string) {
     const enqueue = this.binding.enqueueWakeup;
@@ -581,7 +586,7 @@ export class PaperclipRunnerToolAuthority {
     }); } catch (error) { if (!(await delivered()).length) throw error; }
   }
 
-  #hasPreviousSession = false;
+  #hasPreviousSession: boolean;
 
   /** Only a fresh open takes a handoff. A named but unreadable session still has a scoped refusal. */
   async prepareFreshSessionTools(handoff: NativeSessionHandoffLoader) {
@@ -1107,7 +1112,11 @@ export class PaperclipRunnerToolAuthority {
     if (call.tool === GENERATE_IMAGE) return this.#generateImage(call.callId, call.arguments);
     if (call.tool === SEARCH_TRACES) return this.#searchTraces(call.arguments);
     if (call.tool === READ_PREVIOUS_SESSION) {
-      if (!this.definitions().some(tool => tool.name === call.tool)) throw forbidden("Tool is not available to this run");
+      if (!this.definitions().some(tool => tool.name === call.tool)) {
+        // A run that is no longer bound still fails here. A read it was not offered costs only this answer.
+        await this.#boundContext({ tool: call.tool });
+        return PREVIOUS_SESSION_NOT_OFFERED;
+      }
       return readPreviousSession(this.db, this.binding, call.arguments, async () =>
         this.#privacyActor((await this.#boundContext({ tool: READ_PREVIOUS_SESSION })).run));
     }
