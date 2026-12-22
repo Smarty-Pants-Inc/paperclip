@@ -224,7 +224,7 @@ export function createNativeRunLogCoverageVerifier(
       envelope = restored;
     }
     if (envelope?.type !== "paperclip.prp.event") return;
-    let event: PrpEvent | undefined;
+    let event: PrpEvent | Record<string, unknown> | undefined;
     try {
       const parsed = validatePrpEvent(envelope.event);
       if (parsed.ok) event = parsed.event;
@@ -233,7 +233,7 @@ export function createNativeRunLogCoverageVerifier(
       // Fork: redaction can lengthen a string past the event schema's limit. For such a record the comparison below, of the
       // complete record with its redacted source event, is the proof.
       if (!options?.redactChunks || !isComparableObject(envelope.event)) throw unproven();
-      event = envelope.event as PrpEvent;
+      event = envelope.event;
     }
     expected ??= await next();
     if (
