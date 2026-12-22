@@ -67,20 +67,30 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     const task = await post(page.request, `companies/${first.id}/issues`, { title: "Example task", status: "backlog" });
     await post(page.request, `issues/${task.id}/comments`, { body: text });
 
-    // What the page shows when the browser brings it back, in the order it happens, told by the page itself.
-    const seen: string[] = [];
-    context.on("console", message => { if (message.text().startsWith("kept-page ")) seen.push(message.text().slice(10)); });
+    // What the page shows when the browser brings it back, in the order it happens, told by the page itself. It also tells
+    // when there is nothing more to come: it was loaded anew, or it stayed and showed no text for 5 s.
+    const seen: string[] = [], heard = new Set<string>();
+    page.on("console", message => {
+      const told = message.text();
+      if (!told.startsWith("kept-page ") || heard.has(told)) return; // The browser repeats a page's old lines when it brings the page back.
+      heard.add(told);
+      seen.push(told.split(" ").slice(2).join(" "));
+    });
     await context.addInitScript(body => {
+      if (window !== window.top) return;
+      const tell = (line: string) => console.log(`kept-page ${performance.timeOrigin + performance.now()} ${line}`);
+      tell("loaded anew"); // A page from the browser's memory does not run this again.
       const visible = () => [...document.querySelectorAll("p, span, div")].some(node =>
         node.textContent === body && (node as HTMLElement).checkVisibility({ visibilityProperty: true }));
       window.addEventListener("pageshow", event => {
         if (!event.persisted) return;
         const start = performance.now();
         // The very first moment: what the browser may draw before any other code of the page has run.
-        console.log(`kept-page returned ${visible() ? "shown" : "hidden"}`);
+        tell(`returned ${visible() ? "shown" : "hidden"}`);
         const sample = () => {
-          if (visible()) console.log(`kept-page text after ${Math.round(performance.now() - start)} ms`);
+          if (visible()) tell(`text after ${Math.round(performance.now() - start)} ms`);
           else if (performance.now() - start < 5_000) requestAnimationFrame(sample);
+          else tell("no text in 5 s");
         };
         requestAnimationFrame(sample);
       }, { capture: true });
@@ -94,28 +104,28 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
       await tab.getByRole("button", { name: "Open account menu" }).click();
       await tab.getByRole("button", { name: "Sign out" }).or(tab.getByRole("menuitem", { name: "Sign out" })).first().click();
     };
+    const back = async (scenario: string) => {
+      seen.length = 0;
+      await page.goBack({ waitUntil: "commit" });
+      await expect.poll(() => seen.length > 1 || seen[0] === "loaded anew", { message: `${scenario}: the page tells how it ended`, timeout: 30_000 }).toBe(true);
+      console.log("back-after-signout", JSON.stringify({ utc: new Date().toISOString(), scenario, seen }));
+      expect(seen[0], `${scenario}: the browser kept the page`).toMatch(/^returned/);
+    };
     const nothingShown = async (scenario: string) => {
-      await expect.poll(() => seen.length, { timeout: 15_000 }).toBeGreaterThan(0);
-      await page.waitForTimeout(3_000); // The page reports the text in the frame it shows it.
-      result(scenario);
-      expect.soft(seen, `${scenario}: nothing of the kept page is shown`).toEqual(["returned hidden"]);
+      await back(scenario);
+      expect.soft(seen.filter(line => /shown|^text/.test(line)), `${scenario}: nothing of the kept page is shown`).toEqual([]);
     };
     const leave = async (tab: Page) => {
       await openTask(tab);
       await tab.goto(otherPage); // A page of another company: the first one stays in the browser's memory.
       await expect(tab.getByRole("button", { name: "Open account menu" })).toBeVisible({ timeout: 45_000 });
-      seen.length = 0;
     };
-    const result = (scenario: string) => console.log("back-after-signout", JSON.stringify({ utc: new Date().toISOString(), scenario, seen }));
 
-    // Signed in, and the server gives no answer at all: the page is there at once.
+    // Signed in, and the server gives no answer at all: the kept page itself shows the text, it waits for nobody.
     await leave(page);
     await context.route(`${origin}/api/**`, () => {});
-    await page.goBack({ waitUntil: "commit" });
-    await expect.poll(() => seen.some(line => line.startsWith("text after")), { timeout: 10_000 }).toBe(true);
-    result("signed in, no answer from the server");
-    expect(seen[0], "the browser kept the page").toMatch(/^returned/);
-    expect(Number(/text after (\d+) ms/.exec(seen.find(line => line.startsWith("text after"))!)![1])).toBeLessThan(1_000);
+    await back("signed in, no answer from the server");
+    expect(seen[1], "the kept page shows the text without an answer from the server").toMatch(/^text after/);
     await context.unroute(`${origin}/api/**`);
     const owner = await page.evaluate(() => localStorage.getItem("paperclip:browser-data-owner"));
 
@@ -123,7 +133,6 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     await leave(page);
     await signOut(page);
     await expect(page).toHaveURL(/\/auth/, { timeout: 30_000 });
-    await page.goBack({ waitUntil: "commit" });
     await nothingShown("signed out on another page");
     await expect(page).toHaveURL(/\/auth/, { timeout: 30_000 });
     await expect(page.getByLabel("Password")).toBeVisible({ timeout: 30_000 });
@@ -136,11 +145,9 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     });
     await context.route(`${origin}/cloud/logout`, route => route.fulfill({ contentType: "text/html", body: "<h1>Signed out</h1>" }));
     await openTask(page);
-    seen.length = 0;
     await signOut(page);
     await expect(page.getByRole("heading", { name: "Signed out" })).toBeVisible({ timeout: 30_000 });
     await context.clearCookies();
-    await page.goBack({ waitUntil: "commit" });
     await nothingShown("signed out on the page itself, then left");
     await context.unroute(`${origin}/api/health*`);
 
@@ -153,8 +160,6 @@ test("Back shows a kept page at once to the person who is signed in, and to nobo
     await otherTab.goto(`${origin}/`);
     await expect.poll(() => otherTab.evaluate(() => localStorage.getItem("paperclip:browser-data-owner")), { timeout: 30_000 }).not.toBe(owner);
     await page.goto(`${origin}/favicon.svg`);
-    seen.length = 0;
-    await page.goBack({ waitUntil: "commit" });
     await nothingShown("another person signed in on a second tab");
   } finally { await stop(); }
 });

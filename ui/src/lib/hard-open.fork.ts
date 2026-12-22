@@ -170,7 +170,7 @@ function observeOpen(chat: boolean, reload: boolean) {
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) stop("hidden");
   }, { signal });
-  window.addEventListener("pagehide", () => stop(reloading ? "reload-before-quiet" : "navigated-away"), { signal });
+  window.addEventListener("pagehide", () => stop(reloading ? "reload-before-quiet" : "navigated-away"), { signal, capture: true });
   window.addEventListener("popstate", () => stop("navigated-away"), { signal });
   timer = window.setTimeout(finish, Math.max(0, DEADLINE_MS - performance.now()));
   frame = requestAnimationFrame(sample);
