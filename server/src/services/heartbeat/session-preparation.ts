@@ -279,7 +279,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // Fork: a change of settings starts the process anew, never the conversation (conversation-keep-rule.fork.ts holds the
   // closed list and the reasons). The exact-match replays below are asked only when this rule does not keep the session.
   const account = { managed: managedAiRuntime !== undefined, routing: runtimeConfig.managedAiRouting, env: runtimeConfig.env, manifest: secretManifest };
-  if (piSession) sessionConfigMetadata.conversationIdentity = conversationIdentityOf({ runId: run.id, person: input.config.responsibleUserId ?? null, context, ...account });
+  if (piSession) sessionConfigMetadata.conversationIdentity = conversationIdentityOf({ reasoningLevel: runtimeConfig.piRpcThinkingLevel, runId: run.id, person: input.config.responsibleUserId ?? null, context, ...account });
   const keepRule = piSession && taskSession ? await decideConversationKeep(db, {
     companyId: agent.companyId, agentId: agent.id, lastRunId: taskSession.lastRunId, settingsDiffer,
     storedModel: storedModel ?? null, configuredModel: configuredModel ?? null,
@@ -595,7 +595,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       connectionInstructions: runtimeConfig.paperclipConnectionInstructions as ConnectionInstructionsSnapshot | null | undefined,
       manifest: secretManifest, agentEnv: parseObjectValue(agent.adapterConfig).env }) : []),
     // The model is not part of the sums: Pi switches it in the saved conversation. Said once, by the same line.
-    ...(storedModel && configuredModel && storedModel !== configuredModel ? [`your model is now ${JSON.stringify(configuredModel)}`] : [])]) : [];
+    ...(storedModel && configuredModel && storedModel !== configuredModel ? [`your model is now ${JSON.stringify(configuredModel)}`] : []),
+    ...(keepRule.savedReasoningLevel !== undefined && keepRule.savedReasoningLevel !== sessionConfigMetadata.conversationIdentity?.reasoningLevel
+      ? [`your reasoning level is now ${JSON.stringify(sessionConfigMetadata.conversationIdentity?.reasoningLevel ?? "default")}`] : [])]) : [];
   if (settingsLines.length > 0) {
     sessionConfigMetadata.settingsNoticeCarried = settingsLines;
     if (isContextCompactionRun(context)) sessionConfigMetadata.settingsNoticeOwed = settingsLines;

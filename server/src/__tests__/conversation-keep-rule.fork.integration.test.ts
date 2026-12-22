@@ -14,7 +14,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 const support = await getEmbeddedPostgresTestSupport();
 type Settings = {
   config?: Record<string, unknown>; env?: Record<string, unknown>; secrets?: unknown[]; policy?: unknown; low?: boolean;
-  managed?: { grant: string; person: string }; person?: string; steeredBy?: string[]; skills?: unknown[]; workspaceId?: string | null; reuse?: boolean; projectPolicy?: unknown; overrides?: Record<string, unknown>;
+  managed?: { grant: string; person: string }; person?: string; steeredBy?: string[]; openedAs?: string[]; skills?: unknown[]; workspaceId?: string | null; reuse?: boolean; projectPolicy?: unknown; overrides?: Record<string, unknown>;
   projectEnv?: Record<string, unknown>; context?: Record<string, unknown>; permissions?: unknown;
 };
 const secret = (envKey: string, version = 1, over: Record<string, unknown> = {}) => ({ configPath: `env.${envKey}`, envKey, secretId: `secret-${envKey}`,
@@ -55,8 +55,11 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
         status: "running", contextSnapshot: { ...context, paperclipHeldConfiguration: { agentEnvFingerprint: stableHash(agentEnv) },
           paperclipSecrets: { manifest: settings.secrets ?? [] } } }).returning();
       const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, agentId));
+      const openedAs = settings.openedAs ?? [];
+      for (const [index, person] of openedAs.entries()) await db.insert(runIdentityContexts).values({ companyId, runId: run!.id, revision: index + 1,
+        responsibleUserId: person, cause: index === openedAs.length - 1 ? "instruction" : "issue_commented", correlationId: `opened-${index}`, status: "accepted" });
       for (const [index, steering] of (settings.steeredBy ?? []).entries()) await db.insert(runIdentityContexts).values({ companyId, runId: run!.id,
-        revision: index + 1, responsibleUserId: steering, cause: "steering", correlationId: `steer-${index}`, status: "accepted" });
+        revision: openedAs.length + index + 1, responsibleUserId: steering, cause: "steering", correlationId: `steer-${index}`, status: "accepted" });
       const identity = settings.managed ? `${settings.managed.grant}:${settings.managed.person}:account:0` : null;
       const runtimeConfig = { ...config, ...(settings.managed ? { managedAiConnection: { ...settings.managed, identity } } : {}) };
       const session = await prepareHeartbeatSession(db, {
@@ -131,6 +134,9 @@ describe.skipIf(!support.supported)("the closed list of reasons that end a saved
     ["another person with the note of a connection of their own", noted("ann"), noted("ben"), { kept: false, reason: PERSON }],
     ["another person, where nothing differs", { person: "ann" }, { person: "ben" }, { kept: true }],
     ["another person, and a setting of the agent changed", { person: "ann" }, { person: "ben", env: { A: "1" } }, { kept: false, reason: PERSON }],
+    ["the same person, whose last turn followed somebody else's", { person: "ann", openedAs: ["ben", "ann"] }, { person: "ann", config: { maxTurns: 3 } }, { kept: true, reason: null }],
+    ["somebody else, whose own turn stood before the last one", { person: "ann", openedAs: ["ben", "ann"] }, { person: "ben", env: { A: "1" } }, { kept: false, reason: PERSON }],
+    ["the same person, whose last turn followed somebody else's and was steered by them", { person: "ann", openedAs: ["ben", "ann"], steeredBy: ["ben"] }, { person: "ann", env: { A: "1" } }, { kept: false, reason: PERSON }],
     ["the same person after somebody else had steered the last turn", { person: "ann", steeredBy: ["ben", "ann"] }, { person: "ann", env: { A: "1" } }, { kept: false, reason: PERSON }],
     ["the same person, with a new version of their own secret", personal("ann"), { ...personal("ann"), secrets: [secret("MAIL_TOKEN", 2, { secretId: "of-ann" })] }, { kept: true }],
     ["nobody in particular before, and a person now, with a change", {}, { person: "ann", env: { A: "1" } }, { kept: false, reason: PERSON }],

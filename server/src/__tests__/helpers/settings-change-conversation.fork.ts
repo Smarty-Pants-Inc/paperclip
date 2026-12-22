@@ -45,7 +45,9 @@ export function settingsChangeFixture() {
     const turns: Turn[] = [], programs: Program[] = [];
     const gate: { duringTurn?: () => Promise<void>; says?: string; failedSaves?: number; archiveOnly?: boolean; closes: number; duringSave?: () => Promise<void>;
       /** The provider confirms each turn, as the real ones do: only then may the next turn carry the news alone. */
-      accepts?: boolean } = { closes: 0 };
+      accepts?: boolean;
+      /** The saved session was selected, and the program cannot open it. */
+      losesSession?: boolean } = { closes: 0 };
     let execution!: Execution;
     const factory: NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> = (current, context) => {
       execution = current;
@@ -119,7 +121,8 @@ export function settingsChangeFixture() {
         descriptor: async () => ({ kind: "mock", name: "secret-version-keeps-session", version: "1", capabilities,
           runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }),
         openSession: async input => start(input.identity, "opened"),
-        recoverSession: async snapshot => ({ recovered: true, session: start(snapshot.identity, "recovered") }),
+        recoverSession: async snapshot => gate.losesSession ? { recovered: false, reason: "resume_failed" }
+          : { recovered: true, session: start(snapshot.identity, "recovered") },
       };
     };
     return { factory, turns, programs, gate };

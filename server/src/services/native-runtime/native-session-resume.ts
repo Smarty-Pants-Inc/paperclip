@@ -1425,7 +1425,12 @@ export function rebindNativeSessionCheckpoint(input: {
       input.currentExecution.provider.kind,
       { codeModeEnabled: input.codeModeEnabled === true, liveApps: usesLiveApps(input.currentExecution) },
     );
-  if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint) {
+  // Fork: code mode switched on or off is a change of settings. Pi takes its tools from each launch, not from the thread, so under
+  // the keep rule the same contract with that one switch the other way continues. Any other contract is refused as before.
+  const codeModeSwitched = () => input.allowPiSettingsChange === true && input.currentExecution.provider.kind === "pi_rpc"
+    && previousProfile.nativeToolContractFingerprint === nativeToolContractFingerprintForTarget(executionTargetKind, "pi_rpc",
+      { codeModeEnabled: input.codeModeEnabled !== true, liveApps: usesLiveApps(input.currentExecution) });
+  if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint && !codeModeSwitched()) {
     // TEST build only (smarty-dev#4605).
     try {
       warnRefusal("tool_contract_fingerprint", expectedToolContractFingerprint, previousProfile.nativeToolContractFingerprint);

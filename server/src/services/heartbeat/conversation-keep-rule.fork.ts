@@ -104,7 +104,9 @@ export function sameModelRoute(before: string | null, after: string | null): boo
 type Trust = "standard" | "low";
 /** Saved with the task session by the run that wrote it. `runId` ties it to that save: a server from before it existed can
  * carry the field through its own save, and the field then says nothing about that server's run. */
-export type SavedConversationIdentity = { runId: string; trust: Trust; account: string; person: string | null };
+export type SavedConversationIdentity = { runId: string; trust: Trust; account: string; person: string | null;
+  /** Only to tell the agent when it changed; it decides nothing. */
+  reasoningLevel?: string | null };
 const MANAGED_ACCOUNT = "managed";
 
 const text = (value: unknown) => typeof value === "string" && value.trim().length > 0 ? value : null;
@@ -161,9 +163,9 @@ function accountOf(input: { managed: boolean; routing: unknown; env: unknown; ma
 }
 
 export function conversationIdentityOf(input: {
-  runId: string; person: string | null; context: unknown; managed: boolean; routing: unknown; env: unknown; manifest: unknown;
+  runId: string; person: string | null; context: unknown; managed: boolean; routing: unknown; env: unknown; manifest: unknown; reasoningLevel: unknown;
 }): SavedConversationIdentity {
-  return { runId: input.runId, person: input.person, trust: trustOfRunContext(input.context), account: accountOf(input) };
+  return { runId: input.runId, person: input.person, trust: trustOfRunContext(input.context), account: accountOf(input), reasoningLevel: text(input.reasoningLevel) };
 }
 
 function readSavedIdentity(value: unknown, lastRunId: string | null): SavedConversationIdentity | null {
@@ -186,9 +188,13 @@ async function readLastRun(db: Db, input: { companyId: string; agentId: string; 
   const [row] = await db.select({
     person: heartbeatRuns.responsibleUserId,
     launchedFor: sql<{ responsibleUserId?: string | null } | null>`${heartbeatRuns.contextSnapshot} -> 'paperclipSecretIdentity'`,
-    actedFor: sql<(string | null)[]>`array(select ${runIdentityContexts.responsibleUserId} from ${runIdentityContexts}
-      where ${runIdentityContexts.companyId} = ${input.companyId}::uuid and ${runIdentityContexts.runId} = ${input.runId}::uuid
-        and ${runIdentityContexts.status} = 'accepted')`,
+    // Read as nativeSessionLineage reads them (managed-ai-session-personal-use.ts): the identity the run opened with is the latest one
+    // that is no steering. A run that follows another person's begins with theirs, a moment before its own instruction replaces it.
+    actedFor: sql<(string | null)[]>`array(select context.responsible_user_id from ${runIdentityContexts} context
+      where context.company_id = ${input.companyId}::uuid and context.run_id = ${input.runId}::uuid
+        and ((context.cause = 'steering' and context.status = 'accepted') or context.id = ${heartbeatRuns.activeIdentityContextId}
+          or context.revision = (select max(opening.revision) from ${runIdentityContexts} opening where opening.company_id = context.company_id
+            and opening.run_id = context.run_id and opening.cause <> 'steering')))`,
     executionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot} -> 'executionPolicy'`,
     manifest: sql<unknown>`${heartbeatRuns.contextSnapshot} #> '{paperclipSecrets,manifest}'`,
     agentEnvFingerprint: sql<string | null>`${heartbeatRuns.contextSnapshot} #>> '{paperclipHeldConfiguration,agentEnvFingerprint}'`,
@@ -235,6 +241,8 @@ async function sameAccountByRecord(db: Db, input: { companyId: string; agentId: 
 export type ConversationKeepDecision = {
   keptCategories: readonly KeptSettingsCategory[]; lastRun: LastRunRecord | null;
   trustReset: boolean; providerReset: boolean; samePerson: boolean; lowTrust: boolean; sameAccount: boolean | null; sameProvider: boolean;
+  /** Undefined where the saved session does not say it. */
+  savedReasoningLevel?: string | null;
 };
 
 /**
@@ -265,6 +273,6 @@ export async function decideConversationKeep(db: Db, input: {
     keptCategories: everyCategory ? CATEGORIES_THAT_KEEP : CATEGORIES_THAT_KEPT_BEFORE,
     providerReset: !sameModelRoute(input.storedModel, input.configuredModel),
     trustReset: savedTrust !== null && savedTrust !== input.current.trust,
-    lastRun, samePerson, lowTrust, sameAccount, sameProvider,
+    lastRun, samePerson, lowTrust, sameAccount, sameProvider, savedReasoningLevel: saved?.reasoningLevel,
   };
 }

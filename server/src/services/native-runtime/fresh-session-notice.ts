@@ -35,12 +35,14 @@ export async function writeFreshSessionMarker(tx: Transaction, input: {
   run: typeof heartbeatRuns.$inferSelect;
   mayInsert: boolean;
   upgradeBase?: boolean;
+  /** Fork: the reason, where the run's own selection named none. */
+  reason?: string;
 }): Promise<ActivityPublication | null> {
   const { issue, run } = input;
   const freshContinuity = parseObject(parseObject(run.runnerProfileJson).sessionContinuity);
   const namedFresh = freshContinuity.freshWithPriorConversation === true;
-  const sections: NonNullable<IssueCommentMetadata["sections"]> = namedFresh ? [{ title: "Conversation", rows: [
-    keyValueRow("Reason", reasonForPerson(String(freshContinuity.reason))),
+  const sections: NonNullable<IssueCommentMetadata["sections"]> = namedFresh || input.reason ? [{ title: "Conversation", rows: [
+    keyValueRow("Reason", reasonForPerson(namedFresh ? String(freshContinuity.reason) : input.reason!)),
     runLinkRow("Run", { id: run.id, status: run.status, agentId: run.agentId }),
   ] }] : [];
   const [marker] = await tx.select({ id: issueComments.id, metadata: issueComments.metadata }).from(issueComments).where(and(

@@ -1,4 +1,5 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { withSaveWaitStage } from "./heartbeat/save-wait-stage.fork.js";
 import { agents as agentsTable, heartbeatRuns, type Db } from "@paperclipai/db";
 import { agentAvatarUrl, resolveAgentAppearance } from "@paperclipai/shared";
 import { executionProjectionsForRuns, executionProjectionForRun } from "./execution-projection.js";
@@ -204,17 +205,19 @@ export function issueRunPresenceService(
         ? heartbeat.buildRunOutputSilences(silenceInputs)
         : Promise.all(silenceInputs.map((run) => heartbeat.buildRunOutputSilence(run)))),
     ]);
+    // Fork: a value of its own, so that the generic call below does not widen the type of a row.
+    const runs = rows.map((run, index) => {
+      const appearance = resolveAgentAppearance(run.agentAppearance, run.agentId);
+      return {
+        ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
+        agentAppearance: appearance,
+        avatarUrl: agentAvatarUrl(appearance, 512),
+        execution: projections.get(run.id) ?? null,
+        outputSilence: silences[index]!,
+      };
+    });
     return {
-      runs: rows.map((run, index) => {
-        const appearance = resolveAgentAppearance(run.agentAppearance, run.agentId);
-        return {
-          ...heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id }),
-          agentAppearance: appearance,
-          avatarUrl: agentAvatarUrl(appearance, 512),
-          execution: projections.get(run.id) ?? null,
-          outputSilence: silences[index]!,
-        };
-      }),
+      runs: await withSaveWaitStage(db, issue.companyId, runs), // Fork: the wait for the save of the turn before
       projections,
     };
   }
@@ -245,7 +248,8 @@ export function issueRunPresenceService(
     ]);
     if (!agent) return null;
 
-    const decoratedRun = heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id });
+    const decorated = heartbeat.decorateActiveRunStatus(run, { companyId: issue.companyId, issueId: issue.id });
+    const [decoratedRun] = await withSaveWaitStage(db, issue.companyId, [decorated]); // Fork: the same
     return {
       ...decoratedRun,
       execution,
@@ -378,6 +382,9 @@ export function issueRunPresenceService(
           outputSilence: silences[index]!,
         });
       });
+      // Fork: in one read for all of them.
+      const told = new Map((await withSaveWaitStage(db, companyId, [...runsByIssue.values()].flat())).map(run => [run.id, run]));
+      for (const [id, runs] of runsByIssue) runsByIssue.set(id, runs.map(run => told.get(run.id) ?? run));
     }
 
     await Promise.all(
