@@ -41,6 +41,7 @@ import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js"
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
+import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "../../../services/native-runtime/native-recovery-wait-codes.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
 import { unrequestedPiCut, piCheckpointSession, piCutStatusAuthor, piCutWatchdog, runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasNewerIssueRun } from "../../../services/native-runtime/native-run-ownership.js";
@@ -2088,6 +2089,22 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
         const contextIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+
+        // Ordinary stranded recovery cannot drain behind a terminal failure.
+        // New messages cannot change that verdict: a resolved hold has its own
+        // pass. Never shortcut a replacement, a refused waiter, a cancellation
+        // (including an obsolete stall), or a coordinator still able to commit.
+        // Input handback and steer settlement have already run. This probe
+        // grants no admission; the locked checks below still decide all work.
+        if (input.resumeStrandedQueue && !input.settledRecoveryHoldId && run.runtimeMode === "native" &&
+            run.status === "failed" && run.errorCode !== NATIVE_WARM_OWNER_HANDOVER_TIMEOUT &&
+            !agentRunSupersededByFreshContinuation(run) && contextIssueId && run.nativeIssueId === contextIssueId) {
+          const [failed] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+            eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id),
+            eq(nativeRunFinalizations.issueId, contextIssueId), eq(nativeRunFinalizations.phase, "terminal_failure"),
+          )).limit(1);
+          if (failed) return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
+        }
 
         const lockedRows = await tx.execute<{ id: string }>(
           contextIssueId
