@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import express from "express";
-import request from "supertest";
-import { expect } from "vitest";
+import { expect, onTestFinished } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
   issues, nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt,
@@ -112,15 +112,17 @@ child.on('exit', code => process.exit(code ?? 0));
     }
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
       assigneeAgentId: agentId, responsibleUserId: avery, createdByUserId: avery });
-    // The history: a person and the agent in turn, one message a minute, the newest a day old.
+    // The history: a person and the agent in turn, one message a minute, the newest a day old. A turn of the agent wrote its answers.
     const start = Date.now() - (history + 24 * 60) * 60_000;
+    const [answering] = history ? await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, status: "succeeded", invocationSource: "on_demand",
+      createdAt: new Date(start), contextSnapshot: { issueId } }).returning({ id: heartbeatRuns.id }) : [];
     const old: string[] = [];
     for (let from = 0; from < history; from += 200) {
       old.push(...(await db.insert(issueComments).values(Array.from({ length: Math.min(200, history - from) }, (_, offset) => {
         const index = from + offset, at = new Date(start + index * 60_000);
         return { companyId, issueId, body: `Entry ${index}: ${"ledger line ".repeat(Math.ceil(bytes / 12)).slice(0, bytes)}`,
           createdAt: at, updatedAt: at,
-          ...(index % 2 ? { authorType: "agent" as const, authorAgentId: agentId } : { authorType: "user" as const, authorUserId: avery }) };
+          ...(index % 2 ? { authorType: "agent" as const, authorAgentId: agentId, createdByRunId: answering!.id } : { authorType: "user" as const, authorUserId: avery }) };
       })).returning({ id: issueComments.id })).map(row => row.id));
     }
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
@@ -174,7 +176,16 @@ child.on('exit', code => process.exit(code ?? 0));
     });
     app.use("/api", agentRoutes(db));
     app.use(errorHandler);
-    const stop = (runId: string) => request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({}).then(response => response.status);
+    // Plain HTTP: supertest never finishes an answer of 500 KB on some Node versions, and a run's row is larger.
+    const server = app.listen(0, "127.0.0.1");
+    onTestFinished(() => { server.closeAllConnections(); server.close(); });
+    const http = async (path: string, init?: RequestInit) => {
+      if (!server.listening) await new Promise(resolve => server.once("listening", resolve));
+      const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${path}`, init);
+      return { status: response.status, body: await response.json() };
+    };
+    const stop = async (runId: string) => (await http(`/api/heartbeat-runs/${runId}/cancel`, { method: "POST",
+      headers: { "content-type": "application/json" }, body: "{}" })).status;
     const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
       .orderBy(asc(heartbeatRuns.createdAt));
     async function turns(): Promise<Turn[]> {
@@ -332,6 +343,83 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(t.ids(third.turn)).toEqual([third.comment.id]);
   }, 300_000);
 
+  // Only this agent's own answer, from a turn that ended well, tells what it was told. Two messages wait before a note of
+  // someone else, or of a turn of this agent that failed.
+  realProcessIt.each(["another agent", "another agent's run, in a person's name", "a failed turn of this agent", "this agent, from no turn"] as const)(
+    "owes a person's messages that the first opening left out, also those before a note by %s", async by => {
+      const t = await task({ history: 6 });
+      const two = [await t.say(`Rates: ${"r".repeat(13_000)} END OF RATES`), await t.say(`Totals: ${"t".repeat(13_000)} END OF TOTALS`)];
+      const [run] = by === "another agent" || by === "this agent, from no turn" ? [] : await t.db.insert(heartbeatRuns).values({ companyId: t.companyId, issueId: t.issueId,
+        agentId: by === "a failed turn of this agent" ? t.agentId : t.helper, invocationSource: "on_demand",
+        status: by === "a failed turn of this agent" ? "failed" : "succeeded", contextSnapshot: { issueId: t.issueId } }).returning();
+      const [note] = await t.db.insert(issueComments).values({ companyId: t.companyId, issueId: t.issueId, body: "I looked at the file.", createdByRunId: run?.id ?? null,
+        ...(by === "another agent's run, in a person's name" ? { authorType: "user" as const, authorUserId: t.avery }
+          : { authorType: "agent" as const, authorAgentId: by === "another agent" ? t.helper : t.agentId }) }).returning();
+      const notes = await tenNotes(t);
+      const first = await t.send("Please check all of it.");
+      // The note itself is new too, unless this agent wrote it.
+      const shown = new Set(inLongOpening(first.turn).filter(({ bodyTruncated }) => !bodyTruncated).map(({ id }) => id));
+      const missed = [...two, ...by.startsWith("another") ? [note!] : [], ...notes].filter(({ id }) => !shown.has(id));
+      expect(missed.map(({ id }) => id), "messages the first opening left out").toEqual(expect.arrayContaining(two.map(({ id }) => id)));
+      await wakeWithoutMessage(t);
+      const second = (await t.turns()).at(-1)!;
+      expect(second).toMatchObject({ compact: true, thread: first.turn.thread });
+      expect(second.messages).toEqual(missed.map(({ id, body }) => expect.objectContaining({ id, body })));
+      const third = await t.send("Which are missing?");
+      expect(t.ids(third.turn)).toEqual([third.comment.id]);
+    }, 300_000);
+
+  // Another agent's message is as new to the conversation as a person's. The brief changes, so the kept conversation takes
+  // the long form, which has no room for all.
+  realProcessIt.each(["first", "last"] as const)("carries another agent's long handoff whole after a long opening cut it or left it out (written %s)", async place => {
+    const t = await task();
+    await t.send("Please check April.");
+    const handoff = () => t.say(`Handoff: ${"h".repeat(20_000)} END OF HANDOFF`, t.helper);
+    const all = place === "first" ? [await handoff(), ...await tenNotes(t)] : [...await tenNotes(t), await handoff()];
+    await t.db.update(issues).set({ description: "April to June." }).where(eq(issues.id, t.issueId));
+    const second = await t.send("Please check all of it.");
+    expect(second.turn.compact).toBe(false);
+    const missed = all.filter(({ body }) => !second.turn.text.includes(body));
+    expect(missed.map(({ body }) => body.slice(0, 7))).toContain("Handoff");
+    const third = await t.send("Which are missing?");
+    expect(third.turn).toMatchObject({ compact: true, thread: second.turn.thread });
+    expect(third.turn.messages).toEqual([...missed, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    const fourth = await t.send("And May.");
+    expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
+  }, 300_000);
+
+  realProcessIt("carries another agent's long handoff whole after a short turn cut it beside a person's long message", async () => {
+    const t = await task();
+    await t.send("Please check April.");
+    const handoff = await t.say(`Handoff: ${"h".repeat(100_000)} END OF HANDOFF`, t.helper), table = await t.say(`Table: ${"t".repeat(200_000)} END OF TABLE`);
+    const second = await t.send("And May."), third = await t.send("And June."), fourth = await t.send("And July.");
+    expect(second.turn.text).toContain("1 earlier message is shortened here; it follows whole.");
+    const whole = [second, third, fourth].map(({ turn }) => turn.messages.filter(message => !message.bodyTruncated).map(({ id }) => id));
+    expect(whole).toEqual([[table.id, second.comment.id], [handoff.id, third.comment.id], [fourth.comment.id]]);
+  }, 300_000);
+
+  // The two came while the agent worked. Its answer stands after them, but no turn showed them to it.
+  realProcessIt("owes a new conversation the messages that came while the agent worked, though its answer stands after them", async () => {
+    const t = await task({ history: 6 });
+    let two: Array<typeof issueComments.$inferSelect> = [];
+    t.gates.beforeClaim = async () => {
+      two = [await t.say(`Rates: ${"r".repeat(13_000)} END OF RATES`), await t.say(`Totals: ${"t".repeat(13_000)} END OF TOTALS`)];
+    };
+    const first = await t.send("Please check April.");
+    for (const { body } of two) expect(first.turn.text).not.toContain(body.slice(-16));
+    const notes = await tenNotes(t);
+    const second = await t.send("Please check all of it.", { context: { forceFreshSession: true } });
+    expect(second.turn.thread).not.toBe(first.turn.thread);
+    const missed = [...two, ...notes].filter(({ body }) => !second.turn.text.includes(body.slice(-16)));
+    expect(missed.map(({ id }) => id), "messages the opening left out").toEqual(expect.arrayContaining(two.map(({ id }) => id)));
+    const third = await t.send("Which are missing?");
+    expect(third.turn.thread).toBe(second.turn.thread);
+    // Not "Please check April.": the agent was shown that one and answered it.
+    expect(said(third.turn)).toEqual([...missed, third.comment].map(({ id, body }) => expect.objectContaining({ id, body })));
+    const fourth = await t.send("And May.");
+    expect(t.ids(fourth.turn)).toEqual([fourth.comment.id]);
+  }, 300_000);
+
   realProcessIt("owes a person's messages that the first opening of a new conversation left out", async () => {
     const t = await task();
     const first = await t.send("Please check April.");
@@ -351,7 +439,7 @@ child.on('exit', code => process.exit(code ?? 0));
   // No agent ever wrote on this task. More than a short turn can hold is not owed: the long form would come at every wake.
   realProcessIt("does not return to the long form on a task whose long history is all a person's", async () => {
     const t = await task();
-    await t.db.update(issueComments).set({ authorType: "user", authorAgentId: null, authorUserId: t.avery }).where(eq(issueComments.issueId, t.issueId));
+    await t.db.update(issueComments).set({ authorType: "user", authorAgentId: null, authorUserId: t.avery, createdByRunId: null }).where(eq(issueComments.issueId, t.issueId));
     const sent: Sent[] = [];
     for (const body of ["Please check April.", "And May.", "And June."]) sent.push(await t.send(body));
     expect(sent.map(({ turn }) => turn.compact)).toEqual([false, true, true]);

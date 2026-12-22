@@ -53,7 +53,7 @@ export interface ExecutionContinuationEnvelope {
   resumeDelta?: {
     baseRunId: string;
     messages: ExecutionContinuationEnvelope["messages"];
-    /** Ours: a person's messages of this delta that the session was never told of. An opening that leaves one out still owes it. */
+    /** Ours: messages of this delta, by anyone but this agent, that the session was never told of. An opening that leaves one out still owes it. */
     owedMessageIds?: string[];
     /** Ours: the session was told of every message outside this delta, so the delta holds only what is new to it. */
     historyAccounted?: true;
@@ -64,6 +64,9 @@ export interface ExecutionContinuationEnvelope {
      * may have acted on them. */
     cutTurnMessageIds?: string[];
   };
+  /** Ours: this agent, its last answer on the task from a turn that ended well (none while it has answered nothing), and the
+   * others' messages before it that no turn showed the agent. Never part of a prompt. */
+  answeredBy?: { agentId: string; lastAnswerId?: string; notShownIds?: string[] };
   recoveryOutcomes?: Array<{ recoveryActionId: string; decision: unknown }>;
   completedWork: string | null;
   /** Start a new turn from history; never replay prior tool calls automatically. */

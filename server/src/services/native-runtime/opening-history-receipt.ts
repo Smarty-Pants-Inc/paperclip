@@ -25,8 +25,8 @@ export type OpeningHistory = {
   leftOut: number;
   /** Carried cut, also when it is owed. A person's message is sent again while it is that person's newest. */
   cut: Revisions;
-  /** Not told, though left out or cut: a message the run was woken for, and a person's message that no earlier turn
-   * told the conversation of or that no agent has written after. The next turn carries it. */
+  /** Not told, though left out or cut: a message the run was woken for, and one by anyone but this agent that no earlier
+   * turn told the conversation of or that this agent has not answered. The next turn carries it. */
   owed: Revisions;
 };
 /** One entry for each form the runner may submit: the resumed turn's, and the bootstrap a failed resume falls back to. */
@@ -39,15 +39,18 @@ const record = (value: unknown): Record<string, unknown> =>
 export const isPersonMessage = (message: Pick<Message, "authorType" | "createdByRunId">) =>
   message.authorType === "user" && !message.createdByRunId;
 
-/** The messages this turn must not only name: those the run was woken for, and a person's messages the conversation was never told of. */
+/** The messages this turn must not only name: those the run was woken for, and those by others the conversation was never told of. */
 const mustTellIds = (continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">) =>
   new Set([...(continuation.originCommentIds ?? []), ...(continuation.resumeDelta?.owedMessageIds ?? [])]);
 
-/** A person's messages since the last one of an agent or a run. The task's whole history has no other sign of what is
- * new when no earlier turn told the conversation anything: at the first opening, and in a new thread. */
-function unansweredMessages(history: readonly Message[]) {
-  const lastAnswer = history.findLastIndex(message => message.authorType !== "system" && !isPersonMessage(message));
-  return history.slice(lastAnswer + 1).filter(message => isPersonMessage(message) && !message.deleted);
+/** The messages of a person or another agent that this agent was not shown or has not answered in a turn that ended well
+ * (answeredBy). A note of another agent, or of a run in a person's name, answers nothing. The task's whole history has no
+ * other sign of what is new when no earlier turn told the conversation anything: at the first opening, and in a new thread. */
+function unansweredMessages(history: readonly Message[], answeredBy: ExecutionContinuationEnvelope["answeredBy"]) {
+  const answeredThrough = answeredBy?.lastAnswerId ? history.findIndex(message => message.id === answeredBy.lastAnswerId) : -1;
+  const notShown = new Set(answeredBy?.notShownIds);
+  return history.filter((message, index) => (index > answeredThrough || notShown.has(message.id)) && !message.deleted
+    && message.authorType !== "system" && !(message.authorType === "agent" && message.authorId === (answeredBy?.agentId ?? message.authorId)));
 }
 
 /** The messages that go whole in a later turn when an opening carries them cut. */
@@ -63,7 +66,7 @@ export function openingHistory(input: {
   shown: readonly Message[];
   /** The left-out messages the form's omission note counts. */
   noted: number;
-  continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta">;
+  continuation: Pick<ExecutionContinuationEnvelope, "originCommentIds" | "resumeDelta" | "answeredBy">;
   /** Whether a short turn could carry this message whole. */
   fitsShortTurn: (message: Message) => boolean;
   /** The newest of these messages that short turns can bring whole. Owing more would bring the long form back at every wake. */
@@ -71,10 +74,13 @@ export function openingHistory(input: {
 }): OpeningHistory | null {
   const shown = new Map(input.shown.map(message => [message.id, message]));
   const mustTell = mustTellIds(input.continuation), owedWhole = messagesOwedWhole(input.continuation);
-  const cut: Revisions = {}, owed: Revisions = {};
+  const cut: Revisions = {}, owed: Revisions = {}, unanswered = new Set<string>();
   let leftOut = 0;
   if (input.of === "snapshot") {
-    for (const { id } of input.newestInShortTurn(unansweredMessages(input.source).filter(message => !shown.has(message.id)))) mustTell.add(id);
+    for (const { id } of unansweredMessages(input.source, input.continuation.answeredBy)) unanswered.add(id);
+    // As many of the newest as short turns can bring, a person's first.
+    const waiting = input.source.filter(message => unanswered.has(message.id) && !shown.has(message.id));
+    for (const { id } of input.newestInShortTurn([...waiting.filter(message => !isPersonMessage(message)), ...waiting.filter(isPersonMessage)])) mustTell.add(id);
   }
   for (const message of input.source) {
     const carried = shown.get(message.id);
@@ -82,9 +88,9 @@ export function openingHistory(input: {
       leftOut += 1;
       if (mustTell.has(message.id) && !message.deleted) owed[message.id] = message.updatedAt;
     } else if (carried.bodyTruncated === true) {
-      // A person's cut message follows whole, and so does one the run was woken for. Only a message that no short turn
-      // can hold stays cut once such a turn showed it.
-      const follows = owedWhole(message) && (input.of === "snapshot" || input.fitsShortTurn(message));
+      // A person's cut message follows whole, and so does another's that is new and one the run was woken for. Only a
+      // message that no short turn can hold stays cut once such a turn showed it.
+      const follows = (owedWhole(message) || unanswered.has(message.id)) && (input.of === "snapshot" || input.fitsShortTurn(message));
       cut[message.id] = message.updatedAt;
       if (follows) owed[message.id] = message.updatedAt;
     }

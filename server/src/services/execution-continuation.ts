@@ -21,7 +21,7 @@ import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js"
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
 import { isContextCompactionRun } from "./context-compaction.js";
-import { readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
+import { deliveredQueuedCommentIds, readByEarlierTurnCommentIds } from "./queued-comment-delivery.js";
 import { FIRST_TURN_QUEUED_INPUT_KEY, readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import type { NativeContinuationReadState } from "./native-runtime/native-turn-budget.js";
 import { continuationResultIdentityKeys } from "./execution-continuation-identity.js";
@@ -614,6 +614,19 @@ export async function buildExecutionContinuation(input: {
     return { proven, carried, accounted: forms.every(({ history }) => history !== null)
       || (!replacedThread && object(run.envelope.resumeDelta).historyAccounted === true) };
   };
+  /** The session events of a run before its first turn was accepted: they tell which form of its opening it submitted. */
+  const submittedOpening = async (runId: string) => {
+    const opening = await db.select({ type: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload, seq: heartbeatRunEvents.seq })
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+        inArray(heartbeatRunEvents.eventType, ["session.started", "session.resumed", "session.reconciled", "run.attached", "turn.accepted", "turn.started"])))
+      .orderBy(asc(heartbeatRunEvents.seq));
+    const firstAccepted = opening.findIndex(event => event.type === "turn.accepted" || event.type === "turn.started");
+    const beforeAcceptance = firstAccepted < 0 ? opening : opening.slice(0, firstAccepted);
+    return { generationEvent: beforeAcceptance.filter(event => event.type.startsWith("session.")).at(-1)?.type ?? null,
+      warmAttached: beforeAcceptance.some(event => event.type === "run.attached"
+        && object(object(object(event.payload).prpEvent).payload).sameSession === true
+        && object(object(object(event.payload).prpEvent).payload).runId === runId) };
+  };
   let { proven: provenWhole, accounted: historyAccounted, carried: lastTurn } = receiptWitness ? wholeDelivery({ profile: previousProfile, envelope: priorEnvelope, opening: taskOpening, cut: previousCut,
     generationEvent: savingEventProviderId ? previousGeneration?.eventType ?? null : null, warmAttached: !!warmAttached })
     : { proven: new Map<string, string>(), accounted: false, carried: { whole: {}, cut: {}, delta: {} } as LastTurn };
@@ -691,17 +704,7 @@ export async function buildExecutionContinuation(input: {
     const foundProfile = object(lastAccepted?.profile);
     if (lastAccepted && readEnvelope && (!lastAccepted.eventOrCoverage || (foundProfile.nativeDeliveredContinuationMessages !== null
       && typeof foundProfile.nativeDeliveredContinuationMessages === "object"))) {
-      const opening = await db.select({ type: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload, seq: heartbeatRunEvents.seq })
-        .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, lastAccepted.id),
-          inArray(heartbeatRunEvents.eventType, ["session.started", "session.resumed", "session.reconciled", "run.attached", "turn.accepted", "turn.started"])))
-        .orderBy(asc(heartbeatRunEvents.seq));
-      const firstAccepted = opening.findIndex(event => event.type === "turn.accepted" || event.type === "turn.started");
-      const beforeAcceptance = firstAccepted < 0 ? opening : opening.slice(0, firstAccepted);
-      const generationEvent = beforeAcceptance.filter(event => event.type.startsWith("session.")).at(-1)?.type ?? null;
-      const attached = beforeAcceptance.some(event => event.type === "run.attached"
-        && object(object(object(event.payload).prpEvent).payload).sameSession === true
-        && object(object(object(event.payload).prpEvent).payload).runId === lastAccepted.id);
-      ({ proven: provenWhole, accounted: historyAccounted, carried: lastTurn } = wholeDelivery({ profile: foundProfile, envelope: readEnvelope, opening: true, cut: readRunCut, generationEvent, warmAttached: attached }));
+      ({ proven: provenWhole, accounted: historyAccounted, carried: lastTurn } = wholeDelivery({ profile: foundProfile, envelope: readEnvelope, opening: true, cut: readRunCut, ...await submittedOpening(lastAccepted.id) }));
       foundByReceipt = true;
     }
   }
@@ -746,6 +749,8 @@ export async function buildExecutionContinuation(input: {
   const ownComment = (message: ExecutionContinuationEnvelope["messages"][number]) => !!readEnvelope && readRun?.status === "succeeded"
     && message.createdByRunId === readRun.id && message.authorType === "agent" && message.authorId === input.agentId
     && !message.deleted && message.updatedAt === message.createdAt;
+  const byOthers = (message: ExecutionContinuationEnvelope["messages"][number]) => message.authorType !== "system"
+    && !(message.authorType === "agent" && message.authorId === input.agentId);
   const resumeDelta: ExecutionContinuationEnvelope["resumeDelta"] =
     deliveredMessages && input.previousContextRunId
       ? {
@@ -776,7 +781,7 @@ export async function buildExecutionContinuation(input: {
     const accounted = (((receiptWitness && readEnvelope === priorEnvelope) || foundByReceipt) && historyAccounted)
       || resumeDelta.messages.every(message => arrived(message) || originCommentIds.includes(message.id));
     const earlierOwed = object(readEnvelope?.resumeDelta).owedMessageIds;
-    const owedMessageIds = resumeDelta.messages.filter(message => isPersonMessage(message) && !message.deleted
+    const owedMessageIds = resumeDelta.messages.filter(message => byOthers(message) && !message.deleted
       && (accounted || arrived(message) || (Array.isArray(earlierOwed) && earlierOwed.includes(message.id)))).map(message => message.id);
     if (owedMessageIds.length) resumeDelta.owedMessageIds = owedMessageIds;
     if (accounted) resumeDelta.historyAccounted = true;
@@ -791,8 +796,6 @@ export async function buildExecutionContinuation(input: {
       && (joinedFirstTurn(message) || lastTurn.whole[message.id] === message.updatedAt);
     const shownCut: Record<string, boolean> = {}, cutTurnMessageIds: string[] = [];
     const earlierCut = object(lastTurn.delta.shownCut), earlierCutTurn = lastTurn.delta.cutTurnMessageIds;
-    const byOthers = (message: ExecutionContinuationEnvelope["messages"][number]) => message.authorType !== "system"
-      && !(message.authorType === "agent" && message.authorId === input.agentId);
     // Of all that a cut turn carried, only what was new in it can have been acted on there.
     const newInLastTurn = new Set<unknown>([...(Array.isArray(readEnvelope?.originCommentIds) ? readEnvelope.originCommentIds : []),
       ...(Array.isArray(object(readEnvelope?.resumeDelta).messages) ? (object(readEnvelope?.resumeDelta).messages as unknown[]).map(message => object(message).id) : [])]);
@@ -810,6 +813,43 @@ export async function buildExecutionContinuation(input: {
     if (Object.keys(shownCut).length) resumeDelta.shownCut = shownCut;
     if (cutTurnMessageIds.length) resumeDelta.cutTurnMessageIds = cutTurnMessageIds;
   }
+  // Fork: what a new conversation of this agent counts as answered (opening-history-receipt.ts): the last answer that a
+  // turn of its own that ended well wrote, and what that turn had shown the agent by then. Another agent's note is no
+  // answer, nor is what this agent wrote in a turn that was cut, or what names no run.
+  const lastAnswer = async (): Promise<{ lastAnswerId?: string; notShownIds?: string[] }> => {
+    const own = messages.filter(message => message.authorType === "agent" && message.authorId === input.agentId && !message.deleted);
+    const runIds = [...new Set(own.flatMap(message => message.createdByRunId && message.createdByRunId !== input.runId ? [message.createdByRunId] : []))];
+    const ownRuns = new Map((runIds.length ? await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, compaction: sql<unknown>`${heartbeatRuns.contextSnapshot}->'contextCompactionRequestId'`,
+      goalControl: sql<unknown>`${heartbeatRuns.contextSnapshot}->'goalControlRequestId'`, goalHeartbeat: sql<unknown>`${heartbeatRuns.contextSnapshot}->'resumeSessionGoalHeartbeat'` })
+      .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, input.agentId), inArray(heartbeatRuns.id, runIds),
+        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`)) : []).map(run => [run.id, run]));
+    for (const answer of own.reverse()) {
+      const run = ownRuns.get(answer.createdByRunId ?? "");
+      if (!run) continue;
+      ownRuns.delete(run.id);
+      if (submitsNoTaskOpening({ contextCompactionRequestId: run.compaction, goalControlRequestId: run.goalControl, resumeSessionGoalHeartbeat: run.goalHeartbeat })
+        || await cutInTurn(run)) continue;
+      const [saved] = run.id === input.previousContextRunId && previousRun ? [{ envelope: priorEnvelope, profile: previousRun.profile }]
+        : await db.select({ envelope: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionContinuation'`, profile: heartbeatRuns.runnerProfileJson })
+          .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+      const envelope = object(saved?.envelope), profile = object(saved?.profile);
+      if (!Array.isArray(envelope.messages)) return { lastAnswerId: answer.id };
+      const inSnapshot = new Map(envelope.messages.map(object).map(message => [message.id, message.updatedAt]));
+      // A run of an older server, or of another runtime, keeps no receipt: what its snapshot holds counts as shown.
+      const { proven, accounted } = wholeDelivery({ profile, envelope, opening: true, cut: false, ...await submittedOpening(run.id) });
+      const unproven = messages.slice(0, messages.indexOf(answer)).filter(message => byOthers(message) && !message.deleted
+        && (accounted ? proven : inSnapshot).get(message.id) !== message.updatedAt);
+      const joined = await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: input.agentId,
+        commentIds: unproven.filter(message => !inSnapshot.has(message.id)).map(message => message.id) });
+      const notShownIds = unproven.filter(message => !joined.has(message.id)).map(message => message.id);
+      return { lastAnswerId: answer.id, ...(notShownIds.length ? { notShownIds } : {}) };
+    }
+    return {};
+  };
+  const answered = await lastAnswer();
+  // Without an answer the field only tells another agent's messages from this agent's own.
+  const answeredBy = answered.lastAnswerId || messages.some(message => message.authorType === "agent" && message.authorId !== input.agentId)
+    ? { agentId: input.agentId, ...answered } : undefined;
   const latestRequest = messages.findLast(
     (row) =>
       row.authorType === "user" && !row.createdByRunId && !row.deleted && row.body.trim().length > 0,
@@ -1004,6 +1044,7 @@ export async function buildExecutionContinuation(input: {
   return {
     ...(interruptedRunId ? { interruptedRunId } : {}),
     ...(resumeDelta ? { resumeDelta } : {}),
+    ...(answeredBy ? { answeredBy } : {}),
     recoveryOutcomes: selectBoundedRecoveryOutcomes(reconciliations, priorityRecoveryRunIds),
     version: 1,
     companyId,

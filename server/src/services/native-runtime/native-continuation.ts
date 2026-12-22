@@ -2,7 +2,7 @@ import { asString, isPaperclipExternalChatContractTurn, normalizePaperclipWakePa
 import { withoutModelHiddenRunIds } from "@paperclipai/adapter-utils/model-facing-history";
 import { CONTINUATION_PROMPT_MESSAGE_BODY_MAX_CHARS, CUT_TURN_MESSAGES_NOTE, shownCutNote } from "@paperclipai/adapter-utils/execution-continuation-bounds";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { messagesOwedWhole } from "./opening-history-receipt.js";
+import { isPersonMessage, messagesOwedWhole } from "./opening-history-receipt.js";
 
 /** Only new, authorized events belong in an already retained provider conversation.
  * Full bootstrap input is kept separately for an actual provider resume failure.
@@ -52,16 +52,18 @@ export function newestInShortTurn(messages: DeltaMessage[]): DeltaMessage[] {
  * Fork: the new messages of a kept conversation when they are over the short turn's limit. Every one stays in the turn:
  * in the order of writing: the wake's own and then the newest go whole while there is room, the others are cut. The turn
  * says how many of those follow whole in a later one. When the long cuts leave no room for any that waited before this
- * wake, the short cuts make room, so that the turns come to an end. Null when even that is too large.
+ * wake, the short cuts make room, so that the turns come to an end: a person's messages first, another agent's only when
+ * that is not enough. Null when even that is too large.
  */
 function boundDeltaMessages(messages: DeltaMessage[], input: { issueId: string; wakeCommentIds: ReadonlySet<string>;
-  followsWhole: (message: DeltaMessage) => boolean; render: (messages: DeltaMessage[], shortened: number) => string }): string | null {
+  followsWhole: (message: DeltaMessage) => boolean; makesRoom: (message: DeltaMessage) => boolean; render: (messages: DeltaMessage[], shortened: number) => string }): string | null {
   const follows = messages.map(input.followsWhole);
   let best: { messages: DeltaMessage[]; shortened: number } | null = null;
-  for (const maxChars of DELTA_CUT_MAX_CHARS) {
+  const [long, short] = DELTA_CUT_MAX_CHARS;
+  for (const [first, others] of [[long, long], [short, long], [short, short]] as const) {
     // The short cuts that make room are for the messages that follow whole: any other is shown only now.
     const bounded = messages.map((message, index) =>
-      cutMessage(message, best && !follows[index] ? DELTA_CUT_MAX_CHARS[0] : maxChars, input.issueId));
+      cutMessage(message, best && !follows[index] ? long : input.makesRoom(message) ? first : others, input.issueId));
     let room = NATIVE_CONTINUATION_PROMPT_MAX_BYTES - commandBytes(input.render(bounded, messages.length));
     if (room < 0) continue;
     const cut = messages.flatMap((message, index) => follows[index] && bounded[index] !== message ? [index] : []);
@@ -247,5 +249,6 @@ export function buildNativeContinuationPrompt(input: {
   if (!delta.historyAccounted || externalChat) return null;
   const owedWhole = messagesOwedWhole(continuation!);
   return boundDeltaMessages(events.messages, { render, wakeCommentIds: new Set(wake.commentIds),
+    makesRoom: (message) => isPersonMessage(message) || !!continuation?.originCommentIds?.includes(message.id),
     followsWhole: (message) => owedWhole(message) && fitsShortTurn(message), issueId: continuation?.issueId ?? wake.issue?.id ?? "" });
 }
