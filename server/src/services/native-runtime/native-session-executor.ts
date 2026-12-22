@@ -18230,6 +18230,7 @@ async function executePaperclipNativeSessionAttempt(
                 const bound = runnerdBackend?.bindManagedSession(session, input.managedAiCredentialHome ? undefined : { releaseResumeOnly: true }) ?? session;
                 if (input.managedAiCredentialHome) managedCredentialSession = bound;
               }
+              let closeRecordTakenBack: Promise<void> | undefined;
               releaseRegisteredGoalController();
               liveQuestions.close();
               if (session?.goal) {
@@ -18260,7 +18261,11 @@ async function executePaperclipNativeSessionAttempt(
                 const { companyId, agentId, issueId } = input.execution.binding;
                 const reopened = { companyId, agentId, issueId, normalizedSessionId: nativeSessionKey(input.execution) };
                 forgetProvenWarmOwnerClose(input.db, reopened);
-                if (!existing) await withdrawWarmSessionOwnerClosed(input.db, { ...reopened, controllerBootId: currentControllerBootId() });
+                // A record that cannot be taken back must not stop the session from opening. It is awaited below, once the
+                // session is registered, so that a later onSession(null) still finds what it has to forget.
+                if (!existing) closeRecordTakenBack = withdrawWarmSessionOwnerClosed(input.db, { ...reopened, controllerBootId: currentControllerBootId() })
+                  .catch(error => logger.warn({ ...boundedErrorFields(error), runId: input.execution.binding.runId },
+                    "could not take back the earlier close record of this warm session"));
                 const nextWarmAttachState = runnerdBackend?.warmAttachState;
                 if (nextWarmAttachState) {
                   nextWarmAttachState.claim();
@@ -18443,6 +18448,7 @@ async function executePaperclipNativeSessionAttempt(
                   await cancelNativeSession(input.execution.binding.runId, "Stop requested during native startup");
                   throw new Error("native_finalization_missing: session returned no semantic result");
                 }
+                await closeRecordTakenBack;
                 // Stop can win after the coordinator claim while the provider
                 // session is still opening. Publishing the handle before this
                 // read closes both sides of the race: earlier Stop is durable;

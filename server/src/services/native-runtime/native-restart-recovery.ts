@@ -10,7 +10,7 @@ import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT } from "./native-controller-recovery.js";
 import { NATIVE_RESUME_PREPARATION_FAILED } from "./native-recovery-wait-codes.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
-import { remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { isUuidLike, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
@@ -196,9 +196,11 @@ export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: s
 /**
  * Fork: the session is open again on the controller that closed it, so its earlier record ends no wait any more. Without
  * this, a run that waits on another controller reads that record although the new session's Runner may still be alive.
+ * A session that belongs to no stored task has no such record.
  */
 export async function withdrawWarmSessionOwnerClosed(db: Db, input: { companyId: string; agentId: string; issueId: string;
   normalizedSessionId: string; controllerBootId: string }) {
+  if (![input.companyId, input.agentId, input.issueId, input.normalizedSessionId].every(isUuidLike)) return;
   await db.update(nativeRunFinalizations)
     .set({ failureDetail: sql`nullif(${nativeRunFinalizations.failureDetail} - 'warmSessionClosed', '{}'::jsonb)` })
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.issueId, input.issueId),

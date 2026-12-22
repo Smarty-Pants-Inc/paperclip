@@ -31,7 +31,7 @@ it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeo
     : close === "after a checkpoint that was never saved" ? Number.POSITIVE_INFINITY : 0;
   const bundle = createCapabilityRunnerdCodexTransport({
     runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex, codexArgs: fakeCodexArgs(root, ...closes[close].provider),
-    stateDirectory: close === "that keeps the state only in its own temporary directory, which it removes" ? undefined : root, closeGraceMs: 1_000,
+    stateDirectory: close === "that keeps the state only in its own temporary directory, which it removes" ? undefined : root,
     controlPlaneRegistration: !checkpoints ? undefined : async authority => {
       await authority.start();
       return {
@@ -109,7 +109,7 @@ it.skipIf(process.platform === "win32").each(Object.keys(takenOver) as (keyof ty
   const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const options = {
     runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodex, codexArgs: fakeCodexArgs(root),
-    stateDirectory: root, closeGraceMs: 1_000, prpIdentity: { runnerInstanceId: "runner-taken-over", environmentLeaseId: "lease-taken-over",
+    stateDirectory: root, prpIdentity: { runnerInstanceId: "runner-taken-over", environmentLeaseId: "lease-taken-over",
       runId: "run-taken-over", normalizedSessionId: "session-taken-over", turnId: "turn-taken-over", itemId: "item-taken-over" },
     lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 },
     controlPlaneRegistration: async (next: DurablePrpControlPlane) => {
