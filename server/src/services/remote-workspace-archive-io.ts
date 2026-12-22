@@ -1,2 +1,58 @@
+import { open } from "node:fs/promises";
+
 export const WORKSPACE_ARCHIVE_IO_BUFFER_BYTES = 1024 * 1024;
 export const REMOTE_WORKSPACE_CAPTURE_TRANSFER_MISMATCH = "remote_workspace_capture_transfer_mismatch";
+
+/** `PCWS1\n`, list length (4 bytes), list, then every file's bytes in the list's order. */
+export const WORKSPACE_ARCHIVE_FORMAT = "paperclip.remote-workspace-archive.v1";
+
+/**
+ * The same archive with each ordinary file compressed on its own:
+ *
+ *   `PCWS2\n`, list length (4), list, expanded size of all files (8), one row for each file (7), stored files
+ *
+ * The list is byte for byte the list of the uncompressed archive of the same tree, so it has the same digest: it
+ * describes the expanded files only. A row says how its file is stored (0 as it is, 1 raw deflate) and its stored
+ * length (6 bytes). Git packs and loose objects, and a file that does not shrink, are stored as they are. Numbers
+ * are big-endian. The rows are not part of the list's digest: a wrong row can only make a file fail its own hash.
+ */
+export const COMPRESSED_WORKSPACE_ARCHIVE_FORMAT = "paperclip.remote-workspace-archive.v2";
+
+export const WORKSPACE_ARCHIVE_HEAD_BYTES = 10;
+export const COMPRESSED_ARCHIVE_TOTAL_BYTES = 8;
+export const COMPRESSED_ARCHIVE_ROW_BYTES = 7;
+
+/** The format an archive's first bytes name, or null when they name neither. */
+export function workspaceArchiveFormat(head: Buffer): typeof WORKSPACE_ARCHIVE_FORMAT | typeof COMPRESSED_WORKSPACE_ARCHIVE_FORMAT | null {
+  const magic = head.subarray(0, 6).toString("latin1");
+  return magic === "PCWS1\n" ? WORKSPACE_ARCHIVE_FORMAT : magic === "PCWS2\n" ? COMPRESSED_WORKSPACE_ARCHIVE_FORMAT : null;
+}
+
+/**
+ * The size an archive has when every file is stored as it is. Limits and time budgets count this size, so a
+ * workspace gets the same answer in both formats. A restore checks the recorded total against the list.
+ */
+export async function expandedWorkspaceArchiveBytes(archiveBytes: number,
+  read: (start: number, length: number) => Promise<Buffer>): Promise<number> {
+  const head = await read(0, WORKSPACE_ARCHIVE_HEAD_BYTES);
+  if (workspaceArchiveFormat(head) !== COMPRESSED_WORKSPACE_ARCHIVE_FORMAT) return archiveBytes;
+  const listEnd = WORKSPACE_ARCHIVE_HEAD_BYTES + head.readUInt32BE(6);
+  const total = await read(listEnd, COMPRESSED_ARCHIVE_TOTAL_BYTES);
+  const expanded = total.length === COMPRESSED_ARCHIVE_TOTAL_BYTES ? listEnd + Number(total.readBigUInt64BE()) : Number.NaN;
+  if (!Number.isSafeInteger(expanded)) throw new Error("remote_workspace_archive_size_mismatch");
+  return expanded;
+}
+
+/** The two facts a sender needs about an archive file on the server's disk. */
+export async function inspectWorkspaceArchiveFile(archivePath: string) {
+  const handle = await open(archivePath, "r");
+  try {
+    const { size } = await handle.stat();
+    const read = async (start: number, length: number) => {
+      const bytes = Buffer.alloc(length);
+      return bytes.subarray(0, (await handle.read(bytes, 0, length, start)).bytesRead);
+    };
+    return { byteSize: size, format: workspaceArchiveFormat(await read(0, WORKSPACE_ARCHIVE_HEAD_BYTES)),
+      expandedBytes: await expandedWorkspaceArchiveBytes(size, read) };
+  } finally { await handle.close(); }
+}
