@@ -224,6 +224,11 @@ that person, with a standard credential.
   current primary agent there. Only those two read it, whatever another agent may read
   for its owner. No grant names it, and no feed row holds its title or
   text; the rows about a run's box carry its bare id, as for every private task.
+  The person reads it signed in: a board key or an assistant connection that acts for
+  them does not. It is in no company export, with none of its files, an agent's sessions
+  and runtime state leave it out for everyone else, and an agent with the right to read
+  the person's inbox does not find it there. An agent's client saves no answer that holds
+  it as a file: page a long one with `responseText`.
 - A delivered message wakes the agent on the other side once. When a primary agent is
   replaced, or the person's membership ends, the thread is taken from it at once: a run
   that still waits is not started. The next agent gets it with the first message after

@@ -817,7 +817,8 @@ function issuePrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalS
       select 1 from ${projects} pp
       where pp.id = ${issues.projectId} and pp.company_id = ${issues.companyId} and pp.visibility = 'private'
     )), false)`;
-  return sql<boolean>`coalesce(${channelPrivacyGate} and (${openUnrestricted} or ${directImplicit} or exists (
+  // Fork: a person's link thread is closed by its kind. A lost mark, a grant or a shared project or parent opens it to nobody else.
+  return sql<boolean>`coalesce(${channelPrivacyGate} and (${ownerRuleCoversTaskCondition} or ${directImplicit}) and (${openUnrestricted} or ${directImplicit} or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id

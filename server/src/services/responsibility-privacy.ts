@@ -34,12 +34,17 @@ export type DashboardConversationFields = {
   assigneeAgentId?: string | null;
 };
 
+/** Fork: a key, or an assistant connection, that acts as a person. A person's link thread opens to the person signed in, not to these. */
+export function actsForThePerson(actor: { type: string; source?: unknown }) {
+  return actor.type === "board" && ["mcp_oauth", "board_key", "cloud_control"].includes(String(actor.source ?? ""));
+}
+
 export function dashboardConversationReadable(actor: AuthorizationActor, issue: DashboardConversationFields) {
   if (isSkillTestTaskHiddenFrom(actor, issue)) return false;
   if (!isPersonalDashboardConversation(issue.originKind ?? null)) return true;
   const ownerId = issue.originKind === "responsibility_dashboard" ? issue.originId : issue.responsibleUserId;
   if (!ownerId) return false;
-  if (actor.type === "board") return actor.userId === ownerId;
+  if (actor.type === "board") return actor.userId === ownerId && (ownerRuleCoversTask(issue) || !actsForThePerson(actor));
   return actor.type === "agent" && !!issue.assigneeAgentId && actor.agentId === issue.assigneeAgentId
     && (!actor.onBehalfOfUserId || actor.onBehalfOfUserId === ownerId)
     && (!actor.authorizingUserId || actor.authorizingUserId === ownerId);
@@ -52,7 +57,7 @@ const personalConversationKinds = sql.join(
 
 export function dashboardConversationCondition(actor: AuthorizationActor | { type: "board"; userId: SQL }) {
   const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end`;
-  const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null}`
+  const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null} and ${actsForThePerson(actor) ? ownerRuleCoversTaskCondition : sql`true`}`
     : actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}
       and ${actor.onBehalfOfUserId ? sql`${owner} = ${actor.onBehalfOfUserId}` : sql`true`}
       and ${actor.authorizingUserId ? sql`${owner} = ${actor.authorizingUserId}` : sql`true`}` : sql`false`;
@@ -84,12 +89,13 @@ export function dashboardActivityCondition(userId?: string | null) {
 /** Audit entries can refer to a conversation directly, through a comment or through a document. */
 export function dashboardAuditConversationCondition(
   userId?: string | null,
-  options?: { joinedIssues?: boolean },
+  /** `actsForPerson` (fork): the reader is a key or an assistant connection of theirs, which reads no link thread. */
+  options?: { joinedIssues?: boolean; actsForPerson?: boolean },
 ) {
   const entityUuid = textAsUuid(activityLog.entityId);
   const unownedByViewer = (alias: "i") =>
     userId
-      ? sql`(case when ${sql.raw(alias)}.origin_kind = 'responsibility_dashboard' then ${sql.raw(alias)}.origin_id else ${sql.raw(alias)}.responsible_user_id end) is distinct from ${userId}`
+      ? sql`(${options?.actsForPerson ? sql`${sql.raw(alias)}.origin_kind = ${sql.raw(`'${PRIMARY_AGENT_LINK_ORIGIN_KIND}'`)} or ` : sql``}(case when ${sql.raw(alias)}.origin_kind = 'responsibility_dashboard' then ${sql.raw(alias)}.origin_id else ${sql.raw(alias)}.responsible_user_id end) is distinct from ${userId})`
       : sql`true`;
   const joinedUnownedByViewer = userId
     ? sql`(case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end) is distinct from ${userId}`

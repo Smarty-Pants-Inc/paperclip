@@ -1,12 +1,13 @@
 // test-budget:allow-standalone-db: exercise the real routes with real rows, sessions, keys and stored files.
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, authUsers, companies, companyLogos, companyMemberships, heartbeatRuns, instanceUserRoles, issueComments, issues, projects,
-  userCompanyPreferences,
+  activityLog, agentRuntimeState, agents, agentTaskSessions, authUsers, boardApiKeys, companies, companyLogos, companyMemberships, heartbeatRuns,
+  instanceUserRoles, issueComments, issues, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, principalPermissionGrants, projects, userCompanyPreferences,
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { canActorReadIssuePrivacy } from "../services/authorization.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
 
@@ -18,7 +19,7 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("hex
 
 describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private link thread", () => {
   let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
-  const old = { PAPERCLIP_AGENT_JWT_SECRET: process.env.PAPERCLIP_AGENT_JWT_SECRET, PAPERCLIP_ISSUE_PRIVACY_MODE: process.env.PAPERCLIP_ISSUE_PRIVACY_MODE };
+  const old = Object.fromEntries(["PAPERCLIP_AGENT_JWT_SECRET", "PAPERCLIP_ISSUE_PRIVACY_MODE", "PAPERCLIP_AUTH_RATE_LIMIT_ENABLED"].map((key) => [key, process.env[key]]));
   // Ada has the link. Olu owns the company, Ben is a member of it, and Ivy is a member and an instance admin.
   const w = {} as { companyId: string; prefix: string; ada: string; ben: string; olu: string; ivy: string; adasAgent: string; olusAgent: string; olusRun: string;
     worker: string; project: string; thread: string; threadIdentifier: string; ordinary: string; threadRun: string; ordinaryRun: string; secret: string; plain: string };
@@ -27,6 +28,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
   beforeAll(async () => {
     process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
     process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = "false"; // Four people sign in from one address.
     server = await startRunnerApiTestServer({ humanSessions: true, authPublicBaseUrl: ORIGIN });
     const { db } = server;
     const f = await server.fixture({ conversation: true, disableWakeOnDemand: true });
@@ -132,5 +134,116 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
       const answer = await call(ben, path);
       expect.soft({ path, refused: [403, 404].includes(answer.status), thread: holds(answer.text) }).toEqual({ path, refused: true, thread: false });
     }
+  }, 60_000);
+
+  it("an agent's session list and runtime state leave the thread out for the owner, the owner's agent and an instance admin", async () => {
+    const { db } = server, { companyId, adasAgent } = w;
+    const session = (agentId: string, taskKey: string, lastRunId: string | null, words: string, minutes: number) => ({ companyId, agentId, adapterType: "paperclip_runner",
+      taskKey, lastRunId, sessionDisplayId: `${words} session`, sessionParamsJson: { note: words }, goalJson: { objective: words }, lastError: words,
+      updatedAt: new Date(Date.now() + minutes * 60_000) });
+    await db.insert(agentTaskSessions).values([session(adasAgent, w.thread, w.threadRun, w.secret, 2), session(adasAgent, w.ordinary, w.ordinaryRun, w.plain, 1)]);
+    const state = { lastRunId: w.threadRun, lastRunStatus: "failed", lastError: w.secret, sessionId: `${w.secret} id`, stateJson: { note: w.secret } };
+    await db.insert(agentRuntimeState).values({ agentId: adasAgent, companyId, adapterType: "paperclip_runner", ...state });
+    // An owner may manage agents: the grant that comes with the role.
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: w.olu, permissionKey: "agents:create" });
+    const managers = [["owner", await signedIn(w.olu)], ["owner's agent", asAgent(w.olusAgent, w.olusRun, w.olu)], ["instance admin", await signedIn(w.ivy)]] as const;
+    for (const [who, reader] of managers) {
+      const list = await call(reader, `/api/agents/${adasAgent}/task-sessions`);
+      expect.soft({ who, status: list.status, ordinary: list.text.includes(w.ordinary), thread: holds(list.text) }).toEqual({ who, status: 200, ordinary: true, thread: false });
+      const runtime = await call(reader, `/api/agents/${adasAgent}/runtime-state`);
+      expect.soft({ who, status: runtime.status, thread: holds(runtime.text), run: runtime.text.includes(w.threadRun) }).toEqual({ who, status: 200, thread: false, run: false });
+    }
+    // The last run was the thread's and a later session an ordinary task's: that session stays readable.
+    await db.update(agentTaskSessions).set({ updatedAt: new Date(Date.now() + 180_000) }).where(eq(agentTaskSessions.taskKey, w.ordinary));
+    const later = await call(managers[0][1], `/api/agents/${adasAgent}/runtime-state`);
+    expect.soft({ thread: holds(later.text), display: later.json.sessionDisplayId, params: later.json.sessionParamsJson })
+      .toEqual({ thread: false, display: `${w.plain} session`, params: { note: w.plain } });
+    // The last run was an ordinary task's: its state is told as before, and the thread's session is not.
+    await db.update(agentRuntimeState).set({ lastRunId: w.ordinaryRun, lastRunStatus: "succeeded", lastError: w.plain, sessionId: null, stateJson: {} }).where(eq(agentRuntimeState.agentId, adasAgent));
+    await db.update(agentTaskSessions).set({ updatedAt: new Date(Date.now() + 240_000) }).where(eq(agentTaskSessions.taskKey, w.thread));
+    const ordinary = await call(managers[0][1], `/api/agents/${adasAgent}/runtime-state`);
+    expect.soft({ thread: holds(ordinary.text), run: ordinary.json.lastRunId, error: ordinary.json.lastError }).toEqual({ thread: false, run: w.ordinaryRun, error: w.plain });
+    // Resetting the sessions answers with the state that is left: nothing of the thread in it either.
+    await db.update(agentRuntimeState).set(state).where(eq(agentRuntimeState.agentId, adasAgent));
+    const reset = await call(await signedIn(w.ivy), `/api/agents/${adasAgent}/runtime-state/reset-session`, { taskKey: w.ordinary });
+    expect.soft({ status: reset.status, thread: holds(reset.text) }).toEqual({ status: 200, thread: false });
+    // The owner still sees the session of the owner's own thread; another member sees nobody's.
+    const own = await task({ title: "The owner's own thread", originKind: "primary_agent_link", originId: randomUUID(), responsibleUserId: w.olu, assigneeAgentId: w.olusAgent });
+    await db.insert(agentTaskSessions).values(session(w.olusAgent, own, null, "The owner's words", 0));
+    expect.soft((await call(await signedIn(w.olu), `/api/agents/${w.olusAgent}/task-sessions`)).text).toContain(own);
+    const ben = await call(await signedIn(w.ben), `/api/agents/${adasAgent}/task-sessions`);
+    expect.soft(holds(ben.text)).toBe(false);
+  }, 60_000);
+
+  it("a board key and a connected assistant that act as the person ask for the thread and get nothing", async () => {
+    const { db } = server, { companyId } = w;
+    const keyOf = async (userId: string): Promise<Reader> => {
+      const token = `pcp_board_${randomBytes(24).toString("hex")}`;
+      await db.insert(boardApiKeys).values({ userId, name: "CLI", keyHash: sha256(token) });
+      return { authorization: `Bearer ${token}` };
+    };
+    const paths = (issue: string, runId: string, words: string) => [`/api/issues/${issue}`, `/api/issues/${issue}/comments`, `/api/issues/${issue}/runs`, `/api/issues/${issue}/activity`,
+      `/api/issues/${issue}/attachments`, `/api/heartbeat-runs/${runId}`, `/api/companies/${companyId}/issues?limit=200`, `/api/companies/${companyId}/issues?q=${encodeURIComponent(words)}`,
+      `/api/companies/${companyId}/search?q=${encodeURIComponent(words)}`];
+    const seen = async (reader: Reader, issue: string, runId: string, words: string) => {
+      const found: string[] = [];
+      for (const path of paths(issue, runId, words)) {
+        const answer = await call(reader, path);
+        // A search answers with the words asked for; a found task is a row with its id.
+        const has = path.includes("/search") ? JSON.stringify(answer.json?.results ?? []).includes(issue) : path.endsWith("/attachments") ? answer.status === 200
+          : answer.status === 200 && (answer.text.includes(issue) || answer.text.includes(words) || answer.text.includes(runId));
+        if (has) found.push(path);
+      }
+      return found;
+    };
+    const ada = await signedIn(w.ada), key = await keyOf(w.ada);
+    const ofThread = paths(w.thread, w.threadRun, w.secret), ofOrdinary = paths(w.ordinary, w.ordinaryRun, w.plain);
+    const withoutActivity = (list: string[]) => list.filter((path) => !path.endsWith("/activity"));
+    // Ada, signed in, finds her thread on every one of these ways. Her key finds her ordinary private task there, and not the thread.
+    expect.soft(withoutActivity(await seen(ada, w.thread, w.threadRun, w.secret))).toEqual(withoutActivity(ofThread));
+    expect.soft(withoutActivity(await seen(key, w.ordinary, w.ordinaryRun, w.plain))).toEqual(withoutActivity(ofOrdinary));
+    expect.soft(await seen(key, w.thread, w.threadRun, w.secret)).toEqual([]);
+    expect.soft(await seen(await keyOf(w.ben), w.thread, w.threadRun, w.secret)).toEqual([]);
+    // The company's audit quotes comments. Ada, who may read it here, finds her thread's words in it signed in, and her key does not.
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: w.ada, permissionKey: "audit:view_agent_actions" });
+    const comments = await db.select().from(issueComments).where(eq(issueComments.companyId, companyId));
+    await db.insert(activityLog).values(comments.filter((comment) => [w.thread, w.ordinary].includes(comment.issueId)).map((comment) => ({ companyId, actorType: "agent", actorId: w.adasAgent,
+      agentId: w.adasAgent, action: "issue.comment_added", entityType: "issue_comment", entityId: comment.id })));
+    const audit = async (reader: Reader) => (await call(reader, `/api/companies/${companyId}/audit/agent-actions`)).text;
+    const signedInAudit = await audit(ada), keyAudit = await audit(key);
+    expect.soft({ thread: signedInAudit.includes(w.secret), ordinary: signedInAudit.includes(w.plain) }).toEqual({ thread: true, ordinary: true });
+    expect.soft({ thread: holds(keyAudit), ordinary: keyAudit.includes(w.plain) }).toEqual({ thread: false, ordinary: true });
+    // The key writes nothing there either.
+    expect.soft((await call(key, `/api/issues/${w.thread}/comments`, { body: "From a script" })).status).toBe(404);
+
+    // Her assistant connection, as its consent page leaves it.
+    const clientId = `client-${randomUUID()}`, token = `pcmcp_at_${randomBytes(32).toString("base64url")}`;
+    await db.insert(mcpOauthClients).values({ id: clientId, name: "Assistant", redirectUris: ["https://assistant.example.test/callback"] });
+    const [grant] = await db.insert(mcpOauthGrants).values({ companyId, userId: w.ada, clientId, resource: `${ORIGIN}/mcp/paperclip`, purpose: "personal",
+      scopes: ["paperclip:read", "paperclip:write"] }).returning();
+    await db.insert(mcpOauthTokens).values({ grantId: grant!.id, tokenHash: sha256(token), kind: "access", expiresAt: new Date(Date.now() + 3_600_000) });
+    const tool = async (name: string, args: Record<string, unknown>) => (await call({ authorization: `Bearer ${token}`, accept: "application/json, text/event-stream" }, "/mcp/paperclip",
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { companyId, ...args } } })).text;
+    expect.soft(await tool("paperclip_read_task", { taskId: w.ordinary })).toContain(w.plain);
+    expect.soft(await tool("paperclip_search_tasks", {})).toContain(w.ordinary);
+    for (const [name, args] of [["paperclip_read_task", { taskId: w.thread }], ["paperclip_list_deliverables", { taskId: w.thread }], ["paperclip_search_tasks", {}],
+      ["paperclip_search_tasks", { query: "Messages with your other agent" }]] as const) {
+      const text = await tool(name, args);
+      expect.soft({ name, args, title: text.includes("Messages with your other agent\\\""), words: text.includes(w.secret), id: text.includes(`\\"id\\":\\"${w.thread}`) })
+        .toEqual({ name, args, title: false, words: false, id: false });
+    }
+  }, 60_000);
+
+  it("the thread's kind closes it, whatever its privacy mark says", async () => {
+    // As if the mark were lost: the row reads open. Nobody else gets it, and a check for "anyone may read this" says no.
+    const open = await task({ title: "A thread without its mark", originKind: "primary_agent_link", originId: randomUUID(), visibility: "open" });
+    const [row] = await server.db.select().from(issues).where(eq(issues.id, open));
+    expect.soft(await canActorReadIssuePrivacy(server.db, { type: "none" }, row!)).toBe(false);
+    expect.soft(await canActorReadIssuePrivacy(server.db, { type: "board", userId: w.ben, source: "session" }, row!)).toBe(false);
+    expect.soft(await canActorReadIssuePrivacy(server.db, { type: "board", userId: w.ada, source: "session" }, row!)).toBe(true);
+    for (const reader of [await signedIn(w.ben), await signedIn(w.olu), asAgent(w.olusAgent, w.olusRun, w.olu)]) {
+      expect.soft((await call(reader, `/api/issues/${open}`)).status).toBe(404);
+    }
+    expect.soft((await call(await signedIn(w.ada), `/api/issues/${open}`)).status).toBe(200);
   }, 60_000);
 });
