@@ -16,6 +16,8 @@ import { GetObjectCommand, S3Client } from "@aws-sdk/client-s3";
 export const TRACE_SEARCH_DENY_FORMAT = "trace-search-deny/v1";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_DENY_LIST_BYTES = 4 * 1024 * 1024;
+/** The whole read: the role, the request and the body. The object is small and in the same region. */
+const DENY_LIST_DEADLINE_MS = 10_000;
 
 export type TraceSearchDenyLocation = { bucket: string; key: string };
 export type TraceSearchQueryIdentity = {
@@ -83,11 +85,13 @@ export function parseTraceSearchDenyList(value: unknown, companyId: string): Set
   return runs;
 }
 
-async function readObjectText(body: unknown): Promise<string> {
+async function readObjectText(body: unknown, signal: AbortSignal): Promise<string> {
   if (!body || typeof (body as AsyncIterable<unknown>)[Symbol.asyncIterator] !== "function") {
     throw new Error("trace_search_deny_list_unreadable");
   }
   const stream = body as AsyncIterable<Uint8Array | Buffer> & { destroy?: () => void };
+  if (signal.aborted) stream.destroy?.();
+  else signal.addEventListener("abort", () => stream.destroy?.(), { once: true });
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of stream) {
@@ -105,21 +109,32 @@ async function readObjectText(body: unknown): Promise<string> {
 /**
  * Read and validate this company's deny list once for one search call. Any unreadable object,
  * malformed document, or document for another company throws a fixed code; the tool maps that
- * to its unavailable refusal (fail closed, never unfiltered results).
+ * to its unavailable refusal (fail closed, never unfiltered results). A read that is not done
+ * within the deadline is refused the same way, and its connection is closed.
  */
 export async function traceSearchDenyRuns(companyId: string, identity: TraceSearchQueryIdentity): Promise<Set<string>> {
   const location = traceSearchDenyLocation(companyId);
   if (!location) throw new Error("trace_search_deny_location_unset");
   if (!identity.credentials) throw new Error("trace_search_deny_query_role_unset");
   const client = new S3Client({ region: identity.region, credentials: identity.credentials });
+  const abort = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error("trace_search_deny_list_timeout")), DENY_LIST_DEADLINE_MS);
+  });
+  const read = async () => {
+    const output = await client.send(new GetObjectCommand({ Bucket: location.bucket, Key: location.key }), { abortSignal: abort.signal });
+    return readObjectText(output.Body, abort.signal);
+  };
   let text: string;
   try {
-    const output = await client.send(new GetObjectCommand({ Bucket: location.bucket, Key: location.key }));
-    text = await readObjectText(output.Body);
+    text = await Promise.race([read(), deadline]);
   } catch (error) {
-    if (error instanceof Error && error.message === "trace_search_deny_list_invalid") throw error;
+    if (error instanceof Error && ["trace_search_deny_list_invalid", "trace_search_deny_list_timeout"].includes(error.message)) throw error;
     throw new Error("trace_search_deny_list_unreadable");
   } finally {
+    clearTimeout(timer);
+    abort.abort();
     client.destroy();
   }
   let parsed: unknown;

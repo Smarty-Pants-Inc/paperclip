@@ -94,6 +94,7 @@ const LOGGED_ERROR_CODES = new Set(["trace_search_assume_role_empty", "trace_sea
   "trace_search_mode_invalid", "trace_search_queries_invalid", "trace_search_top_k_invalid",
   "trace_search_secret_tool_catalog_invalid", "trace_search_secret_tool_catalog_unavailable",
   "trace_search_deny_uris_invalid", "trace_search_deny_location_unset", "trace_search_deny_query_role_unset", "trace_search_deny_list_unreadable",
+  "trace_search_deny_list_timeout",
   "trace_search_deny_list_invalid", "trace_search_deny_list_company_mismatch",
   "search_traces_unavailable", "run_secret_registry_unreadable"]);
 
