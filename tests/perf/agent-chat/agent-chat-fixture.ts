@@ -10,32 +10,32 @@ export interface ChatFixture {
 }
 export async function longChatFixture(request: APIRequestContext, suffix = "", options: { delayedImage?: boolean } = {}): Promise<ChatFixture> {
   const count = Number(process.env.PAPERCLIP_CHAT_PERF_MESSAGES ?? 600);
-  if (!Number.isSafeInteger(count) || count < 100 || count > 10_000) throw new Error("Use 100–10000 synthetic messages");
+  if (!Number.isSafeInteger(count) || count < 100 || count > 10_000) throw new Error("PAPERCLIP_CHAT_PERF_MESSAGES must be 100–10000");
   const baseFile = process.env.PAPERCLIP_CHAT_PERF_SEED_FILE ?? `test-results/agent-chat/fixture-${count}.json`;
   const file = suffix ? `${baseFile}.${suffix}.json` : baseFile;
   const saved: ChatFixture | null = await fs.readFile(file, "utf8").then(JSON.parse).catch(error => {
-    if (error.code !== "ENOENT") throw error;
+    if (error.code !== "ENOENT") throw new Error("Cannot read PAPERCLIP_CHAT_PERF_SEED_FILE");
     return null;
   });
   if (saved && (await request.get(`/api/issues/${saved.issue.id}`)).ok()) return saved;
   const databaseUrl = process.env.PAPERCLIP_CHAT_PERF_DATABASE_URL;
   if (!databaseUrl) throw new Error("Set PAPERCLIP_CHAT_PERF_DATABASE_URL for a disposable local PostgreSQL database, or retain a seed file");
-  const target = new URL(databaseUrl);
-  if (!["localhost", "127.0.0.1", "[::1]"].includes(target.hostname) || !target.pathname.endsWith("_test"))
-    throw new Error("The chat fixture requires a disposable loopback database ending in _test");
+  const target = URL.parse(databaseUrl);
+  if (!target || !["postgres:", "postgresql:"].includes(target.protocol) ||
+      !["localhost", "127.0.0.1", "[::1]"].includes(target.hostname) || !target.pathname.endsWith("_test"))
+    throw new Error("PAPERCLIP_CHAT_PERF_DATABASE_URL must point to a disposable loopback database ending in _test");
   const { createDb, closeRegisteredClients, heartbeatRuns, heartbeatRunEvents, issueComments, activityLog } = await import("../../../packages/db/src/index");
   const companyResponse = await request.post("/api/companies", { data: { name: `Long chat ${count}` } });
-  expect(companyResponse.ok(), await companyResponse.text()).toBeTruthy();
+  expect(companyResponse.ok(), `Create company: HTTP ${companyResponse.status()}`).toBeTruthy();
   const company = await companyResponse.json();
   const agentResponse = await request.post(`/api/companies/${company.id}/agents`, { data: {
     name: "History Fixture", role: "engineer", status: "paused", adapterType: "process", adapterConfig: { command: "/usr/bin/true" },
   } });
-  expect(agentResponse.ok(), await agentResponse.text()).toBeTruthy();
+  expect(agentResponse.ok(), `Create agent: HTTP ${agentResponse.status()}`).toBeTruthy();
   const agent = await agentResponse.json();
   const chatResponse = await request.post(`/api/companies/${company.id}/chats/${agent.id}`, { data: {} });
-  expect(chatResponse.ok(), await chatResponse.text()).toBeTruthy();
+  expect(chatResponse.ok(), `Create chat: HTTP ${chatResponse.status()}`).toBeTruthy();
   const issue = await chatResponse.json();
-  const db = createDb(databaseUrl);
   const comments: (typeof issueComments.$inferInsert)[] = [];
   const runs: (typeof heartbeatRuns.$inferInsert)[] = [];
   const events: (typeof heartbeatRunEvents.$inferInsert)[] = [];
@@ -59,13 +59,22 @@ export async function longChatFixture(request: APIRequestContext, suffix = "", o
       agentId: human ? null : agent.id, runId, entityType: "issue", entityId: issue.id, action: "issue.comment_added", details: { commentId: id }, createdAt });
   }
   try {
+    const db = createDb(target.href);
     for (let start = 0; start < runs.length; start += 100) await db.insert(heartbeatRuns).values(runs.slice(start, start + 100));
     for (let start = 0; start < comments.length; start += 100) await db.insert(issueComments).values(comments.slice(start, start + 100));
     for (let start = 0; start < events.length; start += 100) await db.insert(heartbeatRunEvents).values(events.slice(start, start + 100));
     for (let start = 0; start < activity.length; start += 100) await db.insert(activityLog).values(activity.slice(start, start + 100));
-  } finally { await closeRegisteredClients(databaseUrl); }
+  } catch {
+    throw new Error("Seed failed; check PAPERCLIP_CHAT_PERF_DATABASE_URL");
+  } finally {
+    await closeRegisteredClients(target.href).catch(() => {
+      throw new Error("Close failed; check PAPERCLIP_CHAT_PERF_DATABASE_URL");
+    });
+  }
   const fixture = { company, agent, issue, comments: comments.map(({ id, body }) => ({ id: id!, body })) };
   await fs.mkdir("test-results/agent-chat", { recursive: true });
-  await fs.writeFile(file, JSON.stringify(fixture));
+  await fs.writeFile(file, JSON.stringify(fixture)).catch(() => {
+    throw new Error("Cannot write PAPERCLIP_CHAT_PERF_SEED_FILE");
+  });
   return fixture;
 }

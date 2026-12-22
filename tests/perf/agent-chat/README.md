@@ -11,7 +11,7 @@ its matching PostgreSQL URL, with a database name ending in `_test`:
 
 ```sh
 PAPERCLIP_ISSUE_PERF_BASE_URL=http://127.0.0.1:3221 \
-PAPERCLIP_CHAT_PERF_DATABASE_URL=postgres://paperclip:paperclip@127.0.0.1:55503/fast_chat_preview_test \
+PAPERCLIP_CHAT_PERF_DATABASE_URL=postgres://paperclip@127.0.0.1:55503/fast_chat_preview_test \
   pnpm exec playwright test --config tests/perf/agent-chat/playwright.config.ts
 ```
 
@@ -103,3 +103,116 @@ counts SQL calls and captures the actual interaction query plans.
 in `_test`. `PAPERCLIP_COORDINATOR_HANDOFF_TEST_DATABASE_URL` provides the same
 option for the canonical handoff service tests. These paths retain synthetic
 fixtures when an external test database is used.
+
+## Open timer
+
+`open-timer.mjs` times opening the standing chat on two or more production UI
+builds behind one disposable loopback server. It is opt-in. It writes one JSON
+line per measured open to stdout and paired comparisons and totals to stderr.
+Use only synthetic data, a disposable loopback database and a test board session.
+The timer inserts chat rows and types and removes a character. It never submits
+an edit, starts an agent run or calls a model.
+
+1. Build each revision's UI from a clean checkout of that commit, into its own
+   directory: `git checkout <sha> && (cd ui && PAPERCLIP_BUILD_COMMIT=<sha> npx vite build --outDir /abs/dist-<sha>)`.
+   Identity is the SHA-256 of `index.html`, not the entry script. On the build
+   and served document the timer ignores only the contents of the three marked
+   blocks the server replaces (`PAPERCLIP_FAVICON`, `PAPERCLIP_RUNTIME_BRANDING`,
+   `PAPERCLIP_OPEN_GRAPH`); on the response it also removes the server's CSP
+   nonce meta insertion. A single preload line distinguishes two builds even
+   with identical JavaScript. Use unique names. The timer rejects builds with
+   indistinguishable documents before writing rows.
+2. Start a disposable loopback server from `server/` with `server/ui-dist` a
+   symlink to one of the builds. The server reads `index.html` per request and
+   `/assets/` names are hashed, so the timer switches builds by moving the link,
+   without a restart. The page's `paperclip-build-commit` meta tag names the
+   server's commit, not the UI build, so it does not identify the UI.
+3. Seed the chat with this folder's fixture (the first spec run writes
+   `test-results/agent-chat/fixture-600.json`), and save a board session's
+   cookies in a Netscape cookie jar (for example `curl -c`).
+4. Run, with the base build first:
+
+```sh
+PAPERCLIP_OPEN_TIMER_ORIGIN=http://127.0.0.1:3221 \
+PAPERCLIP_OPEN_TIMER_DATABASE_URL=postgres://paperclip@127.0.0.1:55503/fast_chat_preview_test \
+PAPERCLIP_OPEN_TIMER_FIXTURE=test-results/agent-chat/fixture-600.json \
+PAPERCLIP_OPEN_TIMER_CHAT_PATH='/<company prefix>/chats/<agent url key>' \
+PAPERCLIP_OPEN_TIMER_COOKIE_JAR=/tmp/board.jar \
+PAPERCLIP_OPEN_TIMER_UI_DIST_LINK=server/ui-dist \
+PAPERCLIP_OPEN_TIMER_VARIANTS='base=/abs/dist-<base sha>,head=/abs/dist-<head sha>' \
+PAPERCLIP_OPEN_TIMER_KINDS=afterbuild,nostore,saved \
+PAPERCLIP_OPEN_TIMER_ROUNDS=10 PAPERCLIP_OPEN_TIMER_ITALIC=0 \
+PAPERCLIP_OPEN_TIMER_PHONE=1 PAPERCLIP_OPEN_TIMER_CPU=4 PAPERCLIP_OPEN_TIMER_LATENCY_MS=90 \
+PAPERCLIP_OPEN_TIMER_DOWN_BPS=1125000 PAPERCLIP_OPEN_TIMER_UP_BPS=187500 \
+PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results/agent-chat/open-timer \
+  node tests/perf/agent-chat/open-timer.mjs > test-results/agent-chat/open-timer.jsonl
+```
+
+Use a bare HTTP(S) loopback origin and a local chat path. The examples omit
+passwords. Configuration errors identify settings, not their contents. Variant
+labels (letters, digits, underscores, hyphens and non-leading dots), kinds and
+request paths appear in the results; keep them synthetic. Request diagnostics
+omit URL credentials, queries and fragments.
+
+- **Fixture text.** Before each open the timer adds one agent row to the chat.
+  `PAPERCLIP_OPEN_TIMER_ITALIC=1` (the default) requests an italic run in that
+  row. `PAPERCLIP_OPEN_TIMER_ITALIC=0` gives it none.
+- **Kinds of open** (`PAPERCLIP_OPEN_TIMER_KINDS`, default all three):
+  `afterbuild` is a new browser profile with no cache or storage; `nostore`
+  keeps the build's own profile and its HTTP cache but clears site storage and
+  the service worker; `saved` keeps everything. Each build gets its own kept
+  profile, primed by one open before the first round. One browser runs at a
+  time, and the build order rotates each round.
+- **Clocks** are milliseconds from navigation start. `seen` is the previous
+  visit's newest row painted in view. `wsOpen` is a 101 upgrade for the fixture
+  company's `/api/companies/<id>/events/ws` on this origin, not another socket.
+  `fresh` needs both the new row painted in view and that live socket. A row
+  under the loading shell or hidden while the thread settles does not count.
+  For `ready`, the same socket must stay open through the edit.
+  Chrome must hit a visible, enabled, non-inert field, focus it, type `x` at
+  the end and verify the text changed. The clock includes the input check, not
+  the subsequent Backspace and verification that the original text returned.
+  The timer observes requests for two more seconds, within a 30-second open
+  window. A socket close after the verified edit does not undo `ready`. These
+  are open checks, not proof of sending or receiving a message.
+- **Validity.** An invalid sample has `valid: false`, `ready: null` and all
+  applicable `invalidReasons`: `wrongArtifact`, `missingNavigation`,
+  `missingSeen`, `missingNewRow`, `socket`, `composer`, `failedRequest`,
+  `httpError`. Rejected, missing and already closed sockets do not count.
+  Non-canceled page failures and service-worker failures invalidate the open,
+  as does any HTTP status of 400 or higher except the known 404 for
+  `GET /api/issues/<fixture issue id>/documents/plan` (the chat has no plan).
+  The exception stays in `httpErrors`. Unfinished requests are counted, not
+  assumed to have succeeded. Valid opens have `valid: true` and no reasons.
+- **Per open** it compares `servedHtmlSha256` from Chrome's main document with
+  `expectedHtmlSha256` (`artifactOk`). `servedEntry` is diagnostic only. It
+  records every request of the page and service worker with timing, bytes and
+  source (with
+  `PAPERCLIP_OPEN_TIMER_REQUEST_LOG`), the font files, failed requests, HTTP
+  errors and requests with no recorded end. After the open, not at first paint,
+  `italicPlatform` reports the face Chrome drew for the emphasis in the new
+  marker's paragraph only. If requested but no such face can be read, it is
+  `null` with `italicMissing: true`. With italics off it is `null` with
+  `italicMissing: false`. A face in older history never counts.
+- **Summary and exit.** For each kind and later variant, only rounds with two
+  valid opens contribute to `readyDeltaMs` (variant minus base), `faster` and
+  `pairs` (the number used). `medianMs` is the middle sorted difference, or
+  the unrounded midpoint of the two middle differences for an even count
+  (the fifth and sixth for ten valid pairs). With no pairs it is `null`.
+  The final line gives `opens`,
+  `invalid` and `invalidByReason`; a sample can have several reasons. The CLI
+  finishes collecting the rounds, then exits 1 if any measured open was invalid,
+  0 otherwise. Configuration errors also exit non-zero.
+
+Run the black-box CLI check from the repo root with workspace dependencies and
+Chrome installed (`PAPERCLIP_OPEN_TIMER_CHROME` can select the binary):
+
+```sh
+node --test --test-reporter=spec tests/perf/agent-chat/open-timer.integration.test.mjs
+```
+
+The check starts its own loopback HTTP/WebSocket fixture and disposable embedded
+Postgres. It needs no Paperclip server, account or existing session.
+
+Stop builds and other suites while timing, and keep the server and Chrome on
+separate CPUs where you can (`PAPERCLIP_OPEN_TIMER_CHROME_CPUS`).
