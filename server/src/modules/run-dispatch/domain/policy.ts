@@ -123,6 +123,7 @@ export type QueuedRunStalenessErrorCode =
   | "issue_review_participant_changed"
   | "issue_continuation_waiting_on_review"
   | "issue_in_backlog"
+  | "issue_monitor_rescheduled"
   | "interaction_addressee_cannot_run";
 
 export type StalenessDecision =
@@ -175,6 +176,8 @@ export type QueuedRunFacts = {
   wakeCommentIdPresent: boolean;
   /** Fork: see isDueCheckWake in wake-context.ts. */
   isDueCheckWake?: boolean;
+  /** Fork: the task's next check time is set, and it is not the time that this due check was started for. */
+  dueCheckRescheduled?: boolean;
   /** Verified from current company-scoped parent/child state immediately before dispatch. */
   isCompletedOnboardingHandoffWake?: boolean;
 
@@ -683,6 +686,12 @@ export function decideQueuedRunStaleness(
   if (facts.isDueCheckWake && facts.issueStatus === "blocked") {
     return { stale: true, errorCode: "issue_blocked",
       reason: "Cancelled because the task was blocked before its scheduled check could start",
+      details: { issueId: facts.issueId } };
+  }
+  // Fork: starting a check spends its time, so a time that is set now is newer. The new check replaces this one.
+  if (facts.dueCheckRescheduled) {
+    return { stale: true, errorCode: "issue_monitor_rescheduled",
+      reason: "Cancelled because the task's scheduled check got a new time before this check could start",
       details: { issueId: facts.issueId } };
   }
 

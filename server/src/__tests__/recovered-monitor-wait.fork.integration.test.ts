@@ -10,7 +10,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { createStorageService } from "../storage/service.js";
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, createDb, environmentLeases, environments, heartbeatRuns, issueRecoveryActions,
-  issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, plugins, statusDecisions, workAssessments } from "@paperclipai/db";
+  issueComments, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations, nativeRunResults, plugins, statusDecisions, workAssessments, workspaceOperations } from "@paperclipai/db";
 import type { Environment, EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
@@ -404,9 +404,13 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     expect.soft(await f.task()).toMatchObject({ status: "blocked", unblockDescriptor: newerBlock });
     expect(await db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
       inArray(issueRecoveryActions.status, ["active", "escalated"])))).toEqual([]);
+    // An open row of the cancelled check would hold back every later check of the task.
+    expect(await db.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.runId, checkRunId),
+      eq(nativeRunFinalizations.phase, "observed")))).toEqual([]);
   }, 60_000);
 
-  it.each(["before checkout", "at hand-off", "recovered", "status change", "close", "reassign", "reschedule", "new time first", "Stop"])(
+  it.each(["before checkout", "at hand-off", "recovered", "status change", "close", "reassign", "reschedule", "new time first",
+    "new time second", "new time alone", "Stop"])(
     "honours a board update during a claimed check: %s", async change => {
     const f = await recover(change === "status change" ? "in_progress" : "in_review", "review",
       change === "recovered" ? "recovered check" : "ordinary check");
@@ -423,8 +427,10 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       const fields = change === "close" ? { status: "cancelled" }
         : change === "reassign" ? { status: "in_review", assigneeAgentId: null, assigneeUserId: f.userId }
         : change === "reschedule" ? { status: "in_review", executionPolicy }
+        : change === "new time alone" ? { executionPolicy }
         : { status: "in_review" };
       await request(board(f)).patch(`/api/issues/${issueId}`).send(fields).expect(200);
+      if (change === "new time second") await request(board(f)).patch(`/api/issues/${issueId}`).send({ executionPolicy }).expect(200);
       if (change === "Stop") await heartbeatService(db).cancelRun(check!, "Stop", {
         suppressImmediateRecovery: true, resultJson: { cancelledByActorType: "user", cancelledByUserId: f.userId },
       });
@@ -448,8 +454,68 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     expect(starts, run.errorCode ?? "").toEqual(repeated ? [check] : []);
     if (!repeated) expect(run.status).toBe("cancelled");
     const task = await f.task();
-    expect(task.monitorNextCheckAt).toEqual(change === "reschedule" || change === "new time first" ? replacement : null);
+    const newTime = change === "reschedule" || change.startsWith("new time");
+    expect(task.monitorNextCheckAt).toEqual(newTime ? replacement : null);
     if (repeated) expect(task.monitorAttemptCount).toBe(1);
+    if (!newTime) return;
+    // This fixture made its workspace without the configuration record that a task's first run stores. Its check
+    // therefore logged "configuration changed", which a later run of an unchanged task does not log.
+    await db.delete(workspaceOperations).where(and(eq(workspaceOperations.heartbeatRunId, check!), eq(workspaceOperations.phase, "workspace_config_freshness")));
+    // Only the check for the new time starts, and it starts once.
+    for (let pass = 0; pass < 2; pass++) {
+      await worker.tickIssueMonitors(new Date(replacement.getTime() + 1));
+      await worker.resumeQueuedRunsForAgent(companyId, agentId);
+      await worker.drainActiveRunExecutions();
+    }
+    const [next] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${issueId}:${replacement.toISOString()}`));
+    expect(starts).toEqual([next.runId]);
+  }, 60_000);
+
+  it.each(["a retry", "the same run again"])("a check that booked its next time and then crashed goes on: %s", async again => {
+    const f = await recover("in_review", "review", "ordinary check");
+    const { db, companyId, issueId, agentId } = f;
+    const at = new Date(Date.parse(f.monitor.nextCheckAt) + 1);
+    const check = (await checkDispatch(f, true, at))!;
+    const booked = new Date(at.getTime() + 60_000);
+    await db.transaction(async tx => {
+      const [task] = await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+      const { monitor } = setTaskMonitorSchema.parse({ idempotencyKey: "next", monitor: { nextCheckAt: booked.toISOString(), notes: "Next check" } });
+      await tx.update(issues).set(prepareIssueMonitorUpdate(task, monitor, { type: "agent", agentId })).where(eq(issues.id, issueId));
+    });
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, check));
+    let expected = check;
+    if (again === "a retry") {
+      expected = randomUUID();
+      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, check));
+      const contextSnapshot = { ...source.contextSnapshot, retryOfRunId: check };
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", reason: "issue_monitor_due",
+        status: "queued", requestedByActorType: "system", payload: { issueId } }).returning();
+      await db.insert(heartbeatRuns).values({ id: expected, companyId, agentId, issueId, status: "queued", invocationSource: "automation",
+        wakeupRequestId: wake.id, retryOfRunId: check, responsibleUserId: source.responsibleUserId, contextSnapshot });
+      await db.update(agentWakeupRequests).set({ runId: expected }).where(eq(agentWakeupRequests.id, wake.id));
+      await db.update(issues).set({ executionRunId: expected }).where(eq(issues.id, issueId));
+    } else await db.update(heartbeatRuns).set({ resultJson: { firstTurnDispatchCommitted: true } }).where(eq(heartbeatRuns.id, check));
+    const starts: string[] = [];
+    const worker = heartbeatService(db, { pluginWorkerManager: f.manager,
+      nativeSessionBackendFactory: ({ binding }) => { starts.push(binding.runId); throw new Error("The test ends where the agent would start"); } });
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    expect(starts).toEqual([expected]);
+    expect((await f.task()).monitorNextCheckAt).toEqual(booked);
+  }, 60_000);
+
+  it("tells the owner of a blocked chat about an open question, and keeps the block", async () => {
+    const f = await recover("in_progress", "chat", "ordinary check");
+    const { db, companyId, issueId, agentId } = f;
+    const [card] = await db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId: f.run.id, createdByAgentId: agentId,
+      kind: "ask_user_questions", status: "pending", title: "Which window?", addresseeUserId: f.userId,
+      payload: { version: 1, questions: [{ id: "q", prompt: "Which window?", options: [], selectionMode: "single", required: true, allowOther: true }] } }).returning();
+    await request(board(f)).patch(`/api/issues/${issueId}`).send({ status: "blocked", unblockDescriptor: newerBlock }).expect(200);
+    const blocked = await f.task();
+    for (let pass = 0; pass < 2; pass++) await settleConversationTurnForRun(db, companyId, f.run.id, { cardWaitNotice: true });
+    expect(await f.task()).toMatchObject({ status: "blocked", statusVersion: blocked.statusVersion, unblockDescriptor: newerBlock });
+    const notices = await db.select({ body: issueComments.body }).from(issueComments).where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system")));
+    expect(notices.filter(notice => notice.body.includes(card.id))).toHaveLength(1);
   }, 60_000);
 
   it("still releases a non-monitor execution on a repeated review status", async () => {

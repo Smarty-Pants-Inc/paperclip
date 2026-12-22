@@ -3926,6 +3926,9 @@ export function heartbeatService(
         if (gate.dispatched) return gate;
         if ("admissionBlockReason" in gate) throw conflict(gate.admissionBlockReason);
         if (gate.cancellation.outcome === "cancelled") {
+          // Fork: left open, the row of this check would hold back every later check of the task.
+          if (isDueCheckWake(context)) await runCompletion.settleUnclaimedNativeCoordinator(run).catch(error =>
+            logger.warn({ err: error, runId: run.id }, "could not close the native coordinator of a cancelled check"));
           applyRunDispatchPostCommitEffects(
             gate.cancellation.postCommitEffects,
           );

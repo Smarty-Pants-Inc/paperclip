@@ -522,8 +522,9 @@ monitor is an ordinary one.
 
 A check that the scheduler starts does not take over a task that was blocked
 after the check was queued. The run is cancelled before the agent starts, and
-the block stays. A message that joined the run, or a check that a person
-requests on a blocked task, still runs.
+the block stays. The same holds when the task got a new check time before the
+agent started: only the check for the new time runs. A message that joined the
+run, or a check that a person requests on a blocked task, still runs.
 
 Live response selection and committed response repair retain the accepted
 monitor explanation under the existing reply and publication authorization rules.

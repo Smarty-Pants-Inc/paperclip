@@ -432,9 +432,6 @@ export async function settleConversationTurn(
       issue.conversationSessionGeneration
     )
       return false;
-    // Fork: a block can land after the reply was saved but before this
-    // settlement took the task lock. Parking the chat must not lift it.
-    if (issue.status === "blocked") return true;
     // Messages arriving during the reply remain actionable, including the
     // crash window between their comment commit and wake enqueue.
     const wakeId =
@@ -499,6 +496,9 @@ export async function settleConversationTurn(
     if (run.status === "succeeded" && !pending && !response && interaction) {
       cardWait = { issueId: issue.id, agentId: issue.conversationAgentId!, ownerUserId: issue.conversationUserId ?? null };
     }
+    // Fork: a block can land after the reply was saved but before this settlement took the task lock.
+    // Parking the chat must not lift it. The card and welcome decided above still get their lines.
+    if (issue.status === "blocked") return true;
     // Fork: parking an answered chat would suppress the timer that owns its
     // next turn. Keep only this run's applied restoration and exact schedule.
     if (!pending && response && run.status === "succeeded" && issue.lastStatusDecisionId && issue.monitorNextCheckAt &&
