@@ -511,13 +511,30 @@ take about 0.03% more than its own size. `server/src/services/remote-workspace-a
 the layout. Both formats hold the same list with the same `manifest_digest`: it
 covers each path, type, mode, link, and the size and hash of the expanded file.
 
-**This build reads the second format and does not write it.** The capture has an
-option for it, `compressFiles`, which nothing in the product passes and no
-setting turns on. Do not enable writes until every server, controller and
-cleanup worker runs both this reader and the cleanup that restores the
-replacement when either save is compressed (below). After the first such save,
-do not go back to a build without this reader: it refuses the save with
-`remote_workspace_archive_invalid_header`.
+`PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_COMPRESSION` turns writing of the second
+format `on` or `off`. Not set means `off`, and any other value stops startup.
+Only the server's own environment sets it: no page, API or company setting does.
+Set it on every controller (or the combined server); a process keeps its setting
+until it restarts.
+
+With the switch on, the sandbox writes the second format only for the save at
+the end of a run, also when recovery or a stopped SSH writer's check makes that
+save. Every other save stays in the first format: the saves that
+can come before a first turn (the first save of a workspace, repository and
+checkout saves), the seed of a new folder, imports, and the copy that the server
+makes itself when the sandbox's disk is full. A sandbox whose folder expands to
+more than 32 GiB (below) also writes the first format, so that the save is still
+stored. A retry of the same save takes an archive that an earlier try left in
+the sandbox as it is, in either format. After the switch goes on, a workspace
+whose folder did not change can be saved once more, in the second format.
+
+**Turn it on only when every server, controller and cleanup worker runs a build
+that reads the second format and proves such a save by restoring it** (the
+cleanup below). This is a step of its own after a roll, never part of it. From
+the first compressed save on, no build without the reader may serve: it refuses
+the save with `remote_workspace_archive_invalid_header`. Turning the switch off
+again is safe: later saves are in the first format, and the compressed ones stay
+readable.
 
 Before writing anything, a restore expands each compressed file up to its
 listed size and checks its hash. It expands the files again as it writes them.
@@ -534,7 +551,8 @@ Two limits bound what a compressed archive can put on the server's disk:
   refuses the save before anything is encrypted or sent
   (`remote_workspace_snapshot_expanded_too_large`), and the workspace's last save
   stays. The upload reads the total that the archive records; a restore checks
-  that total against the list. The first format has no such limit.
+  that total against the list. The first format has no such limit, and a
+  sandbox counts the same size before it chooses the format.
 - **At a restore.** On the server's own disk, restore checks free space once
   before expanding a compressed archive. If the listed file sizes would leave
   less than 5% of the disk's whole size free, or less than 256 MiB if that is

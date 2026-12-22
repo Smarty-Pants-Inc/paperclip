@@ -32,7 +32,7 @@ import {
   resolveDefaultSecretsKeyFilePath,
   resolveHomeAwarePath,
 } from "./home-paths.js";
-import { loadRemoteWorkspaceSnapshotRetention, loadStorageConfig, type RemoteWorkspaceSnapshotRetentionConfig, type StorageConfig } from "./storage/config.js";
+import { loadRemoteWorkspaceSnapshotCompression, loadRemoteWorkspaceSnapshotRetention, loadStorageConfig, type RemoteWorkspaceSnapshotRetentionConfig, type StorageConfig } from "./storage/config.js";
 
 if (!isCloudManagedInstance()) {
   const PAPERCLIP_ENV_FILE_PATH = resolvePaperclipEnvPath();
@@ -391,6 +391,8 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   if (resolvedBind.errors.length > 0) {
     throw new Error(resolvedBind.errors[0]);
   }
+  // Each save reads this switch itself. Read it here too, so that an unknown value stops the start.
+  loadRemoteWorkspaceSnapshotCompression();
 
   return {
     deploymentMode,

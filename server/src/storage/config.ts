@@ -37,6 +37,16 @@ export function loadRemoteWorkspaceSnapshotRetention(env: NodeJS.ProcessEnv = pr
   return { mode, excludedCompanyIds, supersededGraceMs: loadSupersededSnapshotGraceMs(env) };
 }
 
+/**
+ * Whether a sandbox writes the save at the end of a run in the compressed format. Only the server's own
+ * environment sets it. Turn it on only as doc/workspace-storage.md describes.
+ */
+export function loadRemoteWorkspaceSnapshotCompression(env: NodeJS.ProcessEnv = process.env) {
+  const value = env.PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_COMPRESSION?.trim() ?? "off";
+  if (value !== "on" && value !== "off") throw new Error("PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_COMPRESSION must be on or off");
+  return value === "on";
+}
+
 export interface StorageConfig {
   storageProvider: StorageProvider;
   storageLocalDiskBaseDir: string;

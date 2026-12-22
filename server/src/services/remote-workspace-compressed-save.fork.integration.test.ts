@@ -4,6 +4,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { deflateRawSync } from "node:zlib";
 import { eq, sql } from "drizzle-orm";
@@ -34,6 +35,10 @@ import { workspaceFileResourceService } from "./workspace-file-resources.js";
 
 const exec = promisify(execFile);
 const PLAIN = "paperclip.remote-workspace-archive.v1", COMPRESSED = "paperclip.remote-workspace-archive.v2";
+const SWITCH = "PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_COMPRESSION";
+/** The server's own setting. Every test says what it needs, whatever the process was started with. */
+const compression = (value: "on" | "off" | undefined) => { vi.stubEnv(SWITCH, value); };
+const DISK_FULL = "remote_workspace_sandbox_disk_full: the sandbox disk is full; free space in the sandbox before saving the workspace";
 // Reading a repository's state here must not write its index: a later save compares the whole list.
 const git = async (cwd: string, ...args: string[]) => (await exec("git", ["-c", "diff.autoRefreshIndex=false", "-C", cwd, ...args], { maxBuffer: 64 * 1024 * 1024, env: {
   PATH: process.env.PATH, HOME: cwd, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: os.devNull, GIT_OPTIONAL_LOCKS: "0", GIT_AUTHOR_NAME: "Fixture", GIT_COMMITTER_NAME: "Fixture",
@@ -101,8 +106,12 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>, directory: string, storage: StorageService;
   let ids: { company: string; agent: string; issue: string; environment: string };
-  /** Whether sandboxes save in the compressed format. Nothing in the product can ask them to yet. */
-  let compressing = false;
+  /** What the server told each capture: its time budget, and the size up to which it may compress. */
+  let captures: string[][] = [];
+  /** A smaller size for the sandbox to read in place of the server's, so a small folder can pass it. */
+  let compressUpTo: number | null = null;
+  /** The sandbox's disk takes nothing more: its archive helper answers as the shipped scripts do then. */
+  let diskFull = false;
   /** Alter an archive before the sandbox reports it, with a matching receipt. */
   let damaging: ((archive: Buffer) => Buffer) | null = null;
   const excludedCompanyIds: string[] = [];
@@ -137,7 +146,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   beforeEach(async () => {
     if (ids) excludedCompanyIds.push(ids.company); // Other tests used separate buckets.
     ids = { company: randomUUID(), agent: randomUUID(), issue: randomUUID(), environment: randomUUID() };
-    compressing = false; damaging = null;
+    compression(undefined); captures = []; compressUpTo = null; diskFull = false; damaging = null;
     await db.insert(companies).values({ id: ids.company, name: "TEST compressed saves", issuePrefix: `C${ids.company.slice(0, 7)}` });
     await db.insert(agents).values({ id: ids.agent, companyId: ids.company, name: "TEST worker", adapterType: "paperclip_runner" });
     await db.insert(environments).values({ id: ids.environment, name: `sandbox-${ids.environment}`, driver: "sandbox", config: {} });
@@ -145,37 +154,44 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   });
 
   /**
-   * A sandbox stand-in: the shipped scripts run as real processes in a folder of their own. When it compresses, it
-   * replaces the archive that the shipped capture left with the compressed capture of the same folder.
+   * A sandbox stand-in: the shipped scripts run as real processes in a folder of their own, and write every archive
+   * themselves. Only for a damaged archive does it replace the one that the shipped capture left.
    */
   function sandbox(lease: EnvironmentLease, remoteCwd: string): AdapterExecutionTarget {
     const transfer: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({ operations: await Promise.all(operations.map(async operation => {
       let bytesTransferred = 0;
       for (const file of operation.files) {
         await fs.mkdir(path.dirname(file.targetPath), { recursive: true });
-        await fs.cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory" });
+        await fs.cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory", verbatimSymlinks: true,
+          filter: source => !(file.exclude ?? []).some(excluded => {
+            const relative = path.relative(file.sourcePath, source).split(path.sep).join("/");
+            return relative === excluded || relative.startsWith(`${excluded}/`);
+          }) });
         if (file.kind === "file") bytesTransferred += (await fs.stat(file.targetPath)).size;
       }
       return { operationId: operation.operationId, filesTransferred: operation.files.length, bytesTransferred };
     })) });
     const runner: CommandManagedRuntimeRunner = { syncIn: transfer, syncOut: transfer, execute: async input => {
       const receipt = { pid: process.pid, startedAt: new Date().toISOString(), signal: null, timedOut: false };
+      let args = input.args ?? [];
+      if (diskFull && args.some(arg => arg.endsWith("/archive.cjs"))) return { ...receipt, exitCode: 1, stdout: "", stderr: DISK_FULL };
+      if (args[2]?.endsWith("/archive.cjs") && args[4]?.includes("/workspace-snapshots/")) {
+        captures.push(args.slice(5));
+        if (compressUpTo !== null && args[6]) args = [...args.slice(0, 6), String(compressUpTo)];
+      }
       try {
-        const { stdout, stderr } = await exec(input.command, input.args ?? [], { cwd: input.cwd ?? remoteCwd, timeout: input.timeoutMs,
+        const { stdout, stderr } = await exec(input.command, args, { cwd: input.cwd ?? remoteCwd, timeout: input.timeoutMs,
           env: { PATH: process.env.PATH, HOME: remoteCwd, TMPDIR: os.tmpdir(), ...input.env }, maxBuffer: 4 * 1024 * 1024 });
-        const [, , helper, root, staging] = input.args ?? [], captured = stdout.includes('"layout":"captured"');
-        if ((!compressing && !damaging) || !captured || !helper?.endsWith("archive.cjs")) return { ...receipt, stdout, stderr, exitCode: 0 };
+        const [, , helper, , staging] = args, captured = stdout.includes('"layout":"captured"');
+        if (!damaging || !captured || !helper?.endsWith("archive.cjs")) return { ...receipt, stdout, stderr, exitCode: 0 };
         const archivePath = path.join(staging!, "captured", "workspace.pcws");
+        const bytes = damaging(await fs.readFile(archivePath));
         await fs.rm(archivePath);
-        const capture = await workspaceArchive({ kind: "capture", cwd: root!, archivePath, compressFiles: compressing });
-        if (damaging) {
-          const bytes = damaging(await fs.readFile(archivePath));
-          await fs.writeFile(archivePath, bytes);
-          Object.assign(capture, { byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
-            manifestDigest: createHash("sha256").update(bytes.subarray(10, 10 + bytes.readUInt32BE(6))).digest("hex") });
-        }
-        await fs.writeFile(path.join(staging!, "captured", "receipt.json"), JSON.stringify(capture));
-        return { ...receipt, stdout: JSON.stringify({ ...JSON.parse(stdout), ...capture }), stderr, exitCode: 0 };
+        await fs.writeFile(archivePath, bytes);
+        const changed = { ...JSON.parse(stdout), byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"),
+          manifestDigest: createHash("sha256").update(bytes.subarray(10, 10 + bytes.readUInt32BE(6))).digest("hex") };
+        await fs.writeFile(path.join(staging!, "captured", "receipt.json"), JSON.stringify(changed));
+        return { ...receipt, stdout: JSON.stringify(changed), stderr, exitCode: 0 };
       } catch (error) {
         const { code, stdout, stderr } = error as { code?: number; stdout?: string; stderr?: string };
         return { ...receipt, exitCode: typeof code === "number" ? code : 1, stdout: stdout ?? "", stderr: stderr ?? "" };
@@ -279,11 +295,14 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     const first = await nextRun(), { root, save } = await first.prepare();
     await work(root);
     const written = (await tree(root)).filter(row => !row.startsWith(".git/")), state = await gitState(root);
+    compression("on");
+    // Not the save at the end of the run, so the first format although the switch is on.
     const ordinary = await save({ boundary: "ordinary" });
     // Without its record of the unchanged tree, the sandbox captures the same folder again.
     await fs.rm(path.join(root, ".paperclip-runtime", "workspace-capture-cache"), { recursive: true, force: true });
-    compressing = true;
     const compressed = await save();
+    // Only the save at the end of the run was told that it may compress, up to 32 GiB.
+    expect(captures.map(told => told.slice(1))).toEqual([[], [], [String(32 * 1024 ** 3)]]);
     expect(ordinary).toMatchObject({ format: PLAIN, manifestDigest: expect.stringMatching(/^[a-f0-9]{64}$/) });
     expect(compressed).toMatchObject({ format: COMPRESSED, status: "committed", manifestDigest: ordinary.manifestDigest });
     // The large log alone shrinks by more than this; the random files do not.
@@ -316,13 +335,99 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     const fromCompressed = await answers();
 
     // The next run gets the folder in a new sandbox, and saves it in today's format with the very same list.
-    compressing = false;
+    compression("off");
     const second = await (await nextRun(first.workspaceId)).prepare();
     expect(await tree(second.root)).toEqual(restored[0]);
     expect(await gitState(second.root)).toEqual(state);
     expect(await second.save()).toMatchObject({ format: PLAIN, status: "committed", manifestDigest: ordinary.manifestDigest });
     expect(await answers()).toEqual(fromCompressed);
   }, 120_000);
+
+  it.each(["off", undefined] as const)("writes the first format, byte for byte, when the switch is %s", async value => {
+    compression(value);
+    const first = await nextRun(), { root, save } = await first.prepare();
+    await work(root);
+    // The capture that no option reaches, of the same folder.
+    const archivePath = path.join(directory, `${randomUUID()}.pcws`);
+    await workspaceArchive({ kind: "capture", cwd: root, archivePath });
+    const saved = await save();
+    expect(saved).toMatchObject({ format: PLAIN, status: "committed" });
+    expect((await fs.readFile(await load(first.workspaceId, saved.id))).equals(await fs.readFile(archivePath))).toBe(true);
+    // No capture was told anything beside its time budget.
+    expect(captures.map(told => told.length)).toEqual([1, 1]);
+  }, 120_000);
+
+  it("keeps the first save of a workspace, before its first turn, in the first format", async () => {
+    compression("on");
+    const first = await nextRun(), { root, save } = await first.prepare();
+    await fs.writeFile(path.join(root, "notes.txt"), "written in the first turn\n".repeat(2000));
+    await save();
+    const saves = await db.select({ format: executionWorkspaceSnapshots.format, operation: workspaceOperations.metadata })
+      .from(executionWorkspaceSnapshots)
+      .innerJoin(workspaceOperations, eq(workspaceOperations.id, executionWorkspaceSnapshots.sourceOperationId))
+      .where(eq(executionWorkspaceSnapshots.executionWorkspaceId, first.workspaceId)).orderBy(executionWorkspaceSnapshots.generation);
+    expect(saves.map(row => [row.operation?.boundary, row.format])).toEqual([["initial", PLAIN], ["final", COMPRESSED]]);
+  }, 120_000);
+
+  it.each([["compressed", "on", "off", COMPRESSED], ["first-format", "off", "on", PLAIN]] as const)(
+    "takes the %s archive that an earlier try of the same save left in the sandbox as it is", async (_, earlier, later, format) => {
+      compression(earlier);
+      const first = await nextRun(), { root, save } = await first.prepare();
+      await work(root);
+      const uploads = () => s3.snapshot().requests.filter(request => request.method === "PUT").length;
+      const initial = uploads();
+      // Stopped after the capture, before anything is sent.
+      let checks = 0;
+      await expect(save({ assertOwned: async () => { if (++checks === 2) throw new Error("server stopped"); } })).rejects.toThrow("server stopped");
+      expect(uploads()).toBe(initial);
+      const left = await fs.readdir(path.join(root, ".paperclip-runtime", "workspace-snapshots"), { recursive: true });
+      expect(left.filter(name => name.endsWith("captured/workspace.pcws"))).toHaveLength(1);
+      compression(later);
+      const saved = await save();
+      expect(saved).toMatchObject({ format, status: "committed" });
+      expect((await inspectWorkspaceArchiveFile(await load(first.workspaceId, saved.id))).format).toBe(format);
+      expect((await download("code.txt")).toString()).toBe("unstaged\n".repeat(400));
+    }, 120_000);
+
+  it("saves the server's own copy in the first format when the sandbox's disk is full", async () => {
+    compression("on");
+    const first = await nextRun(), { root, save } = await first.prepare();
+    await work(root);
+    const before = await save({ boundary: "ordinary" });
+    await fs.writeFile(path.join(root, "notes.txt"), "written before the disk was full\n".repeat(2000));
+    diskFull = true;
+    const saved = await save();
+    expect(saved).toMatchObject({ format: PLAIN, status: "committed", parentSnapshotId: before.id });
+    expect((await download("notes.txt")).toString()).toBe("written before the disk was full\n".repeat(2000));
+  }, 120_000);
+
+  // 32 GiB of files would take hours. The limit travels to the sandbox in the capture's command, so the stand-in
+  // reads a smaller one there: the size of this very folder, and one byte less.
+  it("saves a folder that expands past the limit in the first format, counting its size as the upload does", async () => {
+    const expanded = async (workspaceId: string, id: string) => (await inspectWorkspaceArchiveFile(await load(workspaceId, id))).expandedBytes;
+    const { workspaceId, saved: measured } = await saveNext(null, "first!\n", true);
+    const size = await expanded(workspaceId, measured.id);
+    // Each note is as long as the last, so the folder keeps the size.
+    compressUpTo = size;
+    const { saved: atTheLimit } = await saveNext(workspaceId, "second\n", true);
+    expect(atTheLimit.format).toBe(COMPRESSED);
+    expect(await expanded(workspaceId, atTheLimit.id)).toBe(size);
+    compressUpTo = size - 1;
+    const { saved: past } = await saveNext(workspaceId, "third!\n", true);
+    expect(past).toMatchObject({ format: PLAIN, status: "committed", byteSize: expect.any(Number), parentSnapshotId: atTheLimit.id });
+    expect((await inspectWorkspaceArchiveFile(await load(workspaceId, past.id))).byteSize).toBe(size);
+    expect((await download("notes.txt")).toString()).toBe("third!\n".repeat(2000));
+    // What the server itself sends is the limit of the upload.
+    expect(captures.filter(told => told.length > 1).map(told => told[1])).toEqual(Array(3).fill(String(32 * 1024 ** 3)));
+  }, 120_000);
+
+  it("does not start with any other value of the switch", async () => {
+    // The real server, started as a process of its own: it stops before it serves anything.
+    await expect(exec(process.execPath, ["--import", import.meta.resolve("tsx"), fileURLToPath(new URL("../index.ts", import.meta.url))], {
+      cwd: directory, timeout: 150_000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024,
+      env: { PATH: process.env.PATH, HOME: directory, PAPERCLIP_HOME: directory, DATABASE_URL: database.connectionString, [SWITCH]: "yes" },
+    })).rejects.toMatchObject({ code: 1, stdout: expect.stringContaining(`${SWITCH} must be on or off`) });
+  }, 180_000);
 
   it.each([["shorter", false], ["longer", true]] as const)("gives both formats the same Files limits when the compressed save is the %s one", async (_, grows) => {
     const first = await nextRun(), { root, save } = await first.prepare();
@@ -337,7 +442,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       await opens(snapshotId, { maxScratchBytes: scratch }), await opens(snapshotId, { maxScratchBytes: scratch - 1 })];
     expect(await atTheLimits(ordinary.id)).toEqual(["opens", "too_large", "opens", "workspace_unavailable"]);
     await fs.rm(path.join(root, ".paperclip-runtime", "workspace-capture-cache"), { recursive: true, force: true });
-    compressing = true;
+    compression("on");
     const compressed = await save();
     expect(compressed.format).toBe(COMPRESSED);
     expect(compressed.byteSize! > size).toBe(grows);
@@ -347,7 +452,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   const saveNext = async (workspaceId: string | null, note: string, compressed: boolean) => {
     const run = await nextRun(workspaceId), { root, save } = await run.prepare();
     await fs.writeFile(path.join(root, "notes.txt"), note.repeat(2000));
-    compressing = compressed;
+    compression(compressed ? "on" : "off");
     return { workspaceId: run.workspaceId, saved: await save() };
   };
   const cleanUpWhenDue = async (id: string) => {
@@ -398,7 +503,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     await fs.writeFile(path.join(root, "cache/module/code.txt"), "read only\n".repeat(100), { mode: 0o444 });
     await fs.chmod(path.join(root, "cache/module"), 0o555);
     await fs.writeFile(path.join(root, "notes.txt"), "second\n".repeat(2000));
-    compressing = true;
+    compression("on");
     const compressed = await save();
     expect(ordinary.format).toBe(PLAIN);
     expect(compressed).toMatchObject({ format: COMPRESSED, parentSnapshotId: ordinary.id });
@@ -435,7 +540,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     while (length - Buffer.byteLength(parent) > 240) parent = path.join(parent, "d".repeat(199));
     await fs.mkdir(parent, { recursive: true });
     await fs.writeFile(path.join(parent, "x".repeat(length - Buffer.byteLength(parent) - 1)), "deep\n".repeat(2000));
-    compressing = true;
+    compression("on");
     const replacement = await save();
     expect(replacement).toMatchObject({ format: COMPRESSED, parentSnapshotId: older.id });
     await restoreRemoteWorkspaceArchive({ archivePath: await load(workspaceId, replacement.id),
@@ -556,7 +661,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     const { workspaceId, saved: older } = await saveNext(null, "first\n", false);
     const run = await nextRun(workspaceId), { root, save } = await run.prepare();
     await fs.writeFile(path.join(root, "notes.txt"), "second\n".repeat(2000));
-    compressing = true;
+    compression("on");
     damaging = archive => listedAs(archive, "notes.txt", limit + 1);
     const uploads = () => s3.snapshot().requests.filter(request => request.method === "PUT").length;
     const initial = uploads();
@@ -600,7 +705,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   }, 120_000);
 
   it("finishes a compressed save whose upload was stored before the server stopped", async () => {
-    compressing = true;
+    compression("on");
     const first = await nextRun(), { root, save } = await first.prepare();
     await work(root);
     let checks = 0;
@@ -614,7 +719,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
   }, 120_000);
 
   it("refuses a bad file by name, hands nothing over, and still opens the others", async () => {
-    compressing = true;
+    compression("on");
     const first = await nextRun(), { root, save } = await first.prepare();
     await work(root);
     const good = await save(), scope = { companyId: ids.company, workspaceId: first.workspaceId };
