@@ -177,6 +177,26 @@ cannot append the same source record again. This is a canonical native export;
 generic stdout, stderr, and raw provider traces are not reconstructed from event
 rows. The control ACK and sparse checkpoint formats remain unchanged.
 
+The end of a native run compares the log's last event with the run's newest
+exportable row before it closes the log. Missing events are written first, within
+30 seconds. If that fails, the log stays open, its size and digest stay null in the
+run's row, and a `native_log_short_at_run_end` lifecycle event says so; the next
+read of the log completes it. A closed log whose size and digest match its row is
+therefore whole. While a run goes on, an export that failed is tried again at a
+later event, after one second at first and at most every five minutes.
+
+A saved record is proved by comparing the complete record with its redacted source
+row. It need not pass the event schema itself, because a redaction mark can be
+longer than the value it replaces.
+
+`node dist/maintenance/repair-run-log.fork.js RUN_ID...` is for ended runs whose log
+was closed short by an earlier release. It proves the saved events against their rows
+and prints how many are missing, without a change. With `--apply` it adds them at the
+end of the log and records the new size and digest. It never changes a stored byte
+or an event row, and refuses a log that it cannot prove. Run it with the server's own
+environment. It needs no restart: a server process reads a cached log head again when
+the run's row records a longer log.
+
 Recovery runs before native execution reconnects. If the run settled before its
 archive finished, the normal log API, issue preview, or feedback reader can repair
 it after the native controller lease expires. Concurrent requests share recovery;
