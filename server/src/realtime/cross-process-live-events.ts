@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Db } from "@paperclipai/db";
+import { outsideDatabaseRequestFence, type Db } from "@paperclipai/db";
 import { isUuidLike, LIVE_EVENT_TYPES, type LiveEvent } from "@paperclipai/shared";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
@@ -259,7 +259,9 @@ export function registerCrossProcessLiveEvents(db: Db) {
     queuedBytes += event.bytes;
     queue.push(event);
     if (nextFlushAt === null) nextFlushAt = Date.now() + TICK_MS;
-    sender.wake();
+    // Fork: the flush's timer, and every retry it schedules, belongs to no call. Waking it inside a fenced run API call
+    // made the flush run under that call's fence: 5 statements, a lock on its lease row, and no delivery once it was lost.
+    outsideDatabaseRequestFence(() => sender.wake());
   }
 
   const unsubscribe = subscribeCompanyLivePublications((event, source) => {

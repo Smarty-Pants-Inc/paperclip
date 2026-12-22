@@ -1271,8 +1271,6 @@ export const PERMISSION_KEYS = [
   "tasks:assign_scope",
   "tasks:manage_active_checkouts",
   "tasks:retry",
-  // Fork: decide board approvals as the granting person; only a board user grants it (see agent-permission-grants.ts).
-  "approvals:decide",
   "joins:approve",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
@@ -2000,5 +1998,7 @@ export const PLUGIN_BRIDGE_ERROR_CODES = [
   "UNKNOWN",
   /** The person may not do this: Core refused a host call the action or data handler made for them. */
   "ACCESS_DENIED",
+  /** A hidden operator setting refused the action. */
+  "settings_operator_managed",
 ] as const;
 export type PluginBridgeErrorCode = (typeof PLUGIN_BRIDGE_ERROR_CODES)[number];

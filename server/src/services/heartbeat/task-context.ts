@@ -249,9 +249,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
             }
           : null,
         exposeLowTrustRaw,
-        simplifiedEnglishInteractions:
-          experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
-          true,
+        // Fork: no run is told how to write. A saved "on" for this setting is ignored, and no screen offers it.
+        simplifiedEnglishInteractions: false,
       }),
     ]);
     if (executionContinuationRes.status === "rejected") throw executionContinuationRes.reason;

@@ -41,6 +41,7 @@ import {
   type PluginManagedProjectResolution,
 } from "@paperclipai/shared";
 import { conflict, unprocessable } from "../errors.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
 import { listCurrentRuntimeServicesForProjectWorkspaces } from "./workspace-runtime-read-model.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { mergeProjectWorkspaceRuntimeConfig, readProjectWorkspaceRuntimeConfig } from "./project-workspace-runtime-config.js";
@@ -657,7 +658,7 @@ async function ensureSinglePrimaryWorkspace(
     );
 }
 
-export function projectService(db: Db, options: { captureWorkspaceUpdates?: boolean } = {}) {
+export function projectService(db: Db, options: { captureWorkspaceUpdates?: boolean; companyId?: string } = {}) {
   const createProject = async (
     companyId: string,
     data: Omit<typeof projects.$inferInsert, "companyId"> & { goalIds?: string[] },
@@ -1043,14 +1044,22 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       data: Partial<typeof projects.$inferInsert> & { goalIds?: string[] },
     ): Promise<ProjectWithGoals | null> => db.transaction(async tx => {
       const db = tx as unknown as Db;
+      // A request names the company it was authorized for; a project of another company is then not found.
+      const target = and(eq(projects.id, id), options.companyId ? eq(projects.companyId, options.companyId) : undefined);
       const { goalIds: inputGoalIds, ...projectData } = data;
       const ids = resolveGoalIds({ goalIds: inputGoalIds, goalId: projectData.goalId });
+      // With tasks.privacy set, the company's privacy lock comes before the project's row, as a task's create and move take them.
+      if (data.visibility !== undefined && newPrivateRootsDisabled()) {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('issue-privacy-tree:' || ${projects.companyId}::text, 0))
+          from ${projects} where ${target}`);
+      }
       const existingProject = await db
-        .select({ id: projects.id, companyId: projects.companyId, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .select({ id: projects.id, companyId: projects.companyId, visibility: projects.visibility, name: projects.name, archivedAt: projects.archivedAt, executionWorkspacePolicy: projects.executionWorkspacePolicy })
         .from(projects)
-        .where(eq(projects.id, id)).for("update")
+        .where(target).for("update")
         .then((rows) => rows[0] ?? null);
       if (!existingProject) return null;
+      if (projectData.visibility === "private" && existingProject.visibility !== "private") assertNewPrivateRootAllowed("project");
       projectData.executionWorkspacePolicy = withoutLegacyProjectEnvironment(projectData.executionWorkspacePolicy);
       const currentStorage = parseProjectExecutionWorkspacePolicy(existingProject.executionWorkspacePolicy)?.storageProviderPluginId;
       if (projectData.executionWorkspacePolicy !== undefined) {
