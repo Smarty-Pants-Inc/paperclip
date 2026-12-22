@@ -496,6 +496,38 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(await opens()).toEqual([`thread/start:thread-${previous.nativeSessionId}`, `thread/resume:thread-${previous.nativeSessionId}`]);
   }, 60_000);
 
+  realProcessIt.each(["system", "person"])(
+    "a handover keep still resumes when a late message waits for %s delivery", async path => {
+    const f = await interrupted({ actor: commenter, writer: commenter, hold: true });
+    await db.update(heartbeatRuns).set({ errorCode: "native_warm_owner_handover_timeout", error: "native_warm_owner_handover_timeout" })
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, f.runId)));
+    await db.update(nativeRunFinalizations).set({ failureCode: "native_warm_owner_handover_timeout" })
+      .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, f.runId)));
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    await park(f);
+    const release = await occupySlot();
+    if (path === "system") {
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+    } else {
+      const later = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user", authorUserId: commenter,
+        body: "A separate instruction after settlement." }).returning();
+      await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: commenter, payload: { issueId: f.issueId, commentId: later[0]!.id },
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeCommentId: later[0]!.id, source: "issue.comment" } });
+    }
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier).toMatchObject({ status: "queued", retryOfRunId: f.runId });
+    expect(carrier.contextSnapshot?.wakeCommentIds).toContain(f.commentId);
+    expect(carrier.contextSnapshot?.wakeReason).toBe(path === "system" ? "issue_recovery_action_restored" : "issue_commented");
+    await release();
+    await drain();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await drain();
+    expect(await runs(f.issueId)).toHaveLength(3);
+    expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`, `thread/resume:thread-${f.prior.nativeSessionId}`]);
+  }, 60_000);
+
   realProcessIt.each(["same account", "different account"])(
     "a signed-in Send parked between settlement and delivery starts fresh once: %s", async account => {
     const f = await interrupted({ actor: owner, writer: owner, hold: true });
