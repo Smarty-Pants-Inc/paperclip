@@ -162,7 +162,7 @@ import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
 import { documentService } from "../documents.js";
 import { issueService } from "../issues.js";
-import { issueThreadInteractionService } from "../issue-thread-interactions.js";
+import { assertAgentChatAddressee, issueThreadInteractionService } from "../issue-thread-interactions.js"; // Fork: the chat addressee rule.
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
@@ -672,9 +672,7 @@ export class PaperclipRunnerToolAuthority {
     // and truncated external-chat turns: Codex thread/resume cannot add tools,
     // so a reader missing at thread/start stays missing. Execution still fails
     // closed unless this exact run carries the server-verified binding/scope.
-    if (!this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime && workMode === "standard"
-      && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
-      && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
+    if (this.#downloadArtifactOffered(workMode)) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
     const traceSearchTool = traceSearchDefinition(this.binding.companyId);
     if (traceSearchTool) definitions.push(traceSearchTool);
@@ -1841,6 +1839,7 @@ export class PaperclipRunnerToolAuthority {
       let unchangedSinceBind: CallApiBoundContext | undefined = input.files?.length ? undefined : current;
       const result = await executeRunnerApi(input, { ...context, workMode: current.issue.workMode }, {
         apiUrl, token, callKey,
+        downloadArtifactOffered: current.issue.workMode === "standard" && this.#downloadArtifactOffered(this.binding.workMode ?? "standard"),
         beforeDispatch: async () => {
           const fresh = unchangedSinceBind ?? await this.#boundContext();
           unchangedSinceBind = undefined;
@@ -2460,6 +2459,13 @@ export class PaperclipRunnerToolAuthority {
       saveResponse: async () => { throw new Error("Saved result reads cannot create assets"); },
     });
     return fitRunnerToolResultPage({ ...response, apiOperationId: operationId }, maxBytes);
+  }
+
+  /** definitions() advertises download_artifact on this condition, and call_api replies name it on the same one. */
+  #downloadArtifactOffered(workMode: string): boolean {
+    return !this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime && workMode === "standard"
+      && Boolean(this.binding.workspaceRoot) && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
+      && (this.binding.executionTargetKind === "remote" ? Boolean(this.binding.installRemoteArtifact) : process.platform === "linux");
   }
 
   #responseCaptureIo(source: "runner.call_api" | "runner.assigned_tool"): Pick<RunnerApiIo, "reserveResponseCapture" | "saveResponse"> {
@@ -5041,6 +5047,9 @@ export class PaperclipRunnerToolAuthority {
             ).map(response => response.interactionId);
           }
         } catch {}
+        // Fork: optional user addressee. Chat ownership is checked here; the service checks membership and task access.
+        const addresseeUserId = input.addresseeUserId === undefined ? undefined : requiredString(input.addresseeUserId);
+        assertAgentChatAddressee(context.issue, addresseeUserId);
         const interaction = await issueThreadInteractionService(tx).create(context.issue, {
           kind,
           idempotencyKey,
@@ -5051,6 +5060,7 @@ export class PaperclipRunnerToolAuthority {
               ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, { ...this.binding, joinedReportOnly: true }) } : {}),
           title: requiredString(input.title),
           summary: prompt,
+          ...(addresseeUserId === undefined ? {} : { addresseeUserId }), // Fork
           ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
           continuationPolicy: requiredString(input.continuationPolicy),
           payload: {
@@ -5066,7 +5076,7 @@ export class PaperclipRunnerToolAuthority {
             } : {}),
           },
         } as never, { agentId: this.binding.agentId, runId: this.binding.runId, userId: null, identityContextId },
-        { replayAcceptedInteractionIds, requireAcceptedReplay,
+        { replayAcceptedInteractionIds, requireAcceptedReplay, requireMemberAddressee: true, // Fork: requireMemberAddressee
           // A run's questions on a task each stay answerable, as the other question paths keep them; a newer card
           // never expires an older one. A confirmation still replaces its own earlier draft.
           ...(kind === "ask_user_questions" ? { supersedePendingSiblingInteractions: false } : {}) });
@@ -5086,12 +5096,18 @@ export class PaperclipRunnerToolAuthority {
             interactionKind: interaction.kind,
             interactionStatus: interaction.status,
             continuationPolicy: interaction.continuationPolicy,
+            requestedResolverPolicy: interaction.requestedResolverPolicy,
+            effectiveResolverPolicy: interaction.effectiveResolverPolicy,
+            resolverPolicyProvenance: interaction.resolverPolicyProvenance,
+            effectiveResolverPolicySource:
+              interaction.effectiveResolverPolicySource,
             source: "paperclip_runner_protocol",
           },
         });
         publication = activity.publication;
         return { interaction, disposition: "applied" };
       };
+    // Fork: an agent reads a refused call as its message alone, so the addressee refusals carry their code there.
     const result = await this.#withMutationReceipt(
       "request_human_input", idempotencyKey, input, receiptOnly ? null : apply,
       { ...(callId ? { callId } : {}), beforeReceiptReplay: async (tx, context) => {
@@ -5101,7 +5117,7 @@ export class PaperclipRunnerToolAuthority {
           await apply(tx, context, true);
         }
       } },
-    );
+    ).catch((error: unknown) => { throw withAddresseeRefusalCode(error); });
     if (publication) publishActivity(publication);
     return result;
   }
@@ -5453,6 +5469,16 @@ export class PaperclipRunnerToolAuthority {
     }
     return envelope;
   }
+}
+
+const ADDRESSEE_REFUSAL_CODES = new Set(["interaction_addressee_task_private", "interaction_addressee_user_unavailable", "interaction_chat_addressee_mismatch"]);
+
+/** Fork: put a named person's refusal code in the words the agent reads, as assigned tools do ("code: message"). */
+function withAddresseeRefusalCode(error: unknown): unknown {
+  if (!(error instanceof HttpError)) return error;
+  const { code } = record(error.details);
+  if (typeof code !== "string" || !ADDRESSEE_REFUSAL_CODES.has(code)) return error;
+  return new HttpError(error.status, `${code}: ${error.message}`, error.details);
 }
 
 function requiredString(value: unknown): string {

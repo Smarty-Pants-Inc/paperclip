@@ -222,6 +222,7 @@ import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   findExistingIssueBlockersResolvedWakeForReadyState,
   isDependencyResolvedWakePayload,
+  isOwedDependencyWake,
   dependencyResolvedWakePayloadSql,
 } from "../issue-dependency-wakeups.js";
 import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, removalStillCurrent, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
@@ -2851,7 +2852,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (run.wakeupRequestId) await claimTx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
             )).for("update");
-            const [lockedRun] = await claimTx.select().from(heartbeatRuns).where(and(
+            // Only what the claim reads; the row's large columns stay in the database.
+            const [lockedRun] = await claimTx.select({ status: heartbeatRuns.status, startedAt: heartbeatRuns.startedAt })
+              .from(heartbeatRuns).where(and(
               eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
             )).for("update");
             if (!lockedRun || lockedRun.status !== "queued") return null;
@@ -6406,7 +6409,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Stop or a returned receipt can commit after the backstop's scan.
           // Recheck this cycle under the same lock as admission.
           if (reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON && opts.requestedByActorType === "system" && payload?.backstop &&
-              (issue.status !== "blocked" || issue.assigneeAgentId !== agentId || !dependencyReadiness?.isDependencyReady ||
+              ((issue.status !== "blocked" && !(await isOwedDependencyWake(tx, issue))) ||
+                issue.assigneeAgentId !== agentId || !dependencyReadiness?.isDependencyReady ||
                 await findExistingIssueBlockersResolvedWakeForReadyState(tx as unknown as Db, {
                   companyId: issue.companyId, dependentIssueId: issue.id, blockerIssueIds: dependencyReadiness.blockerIssueIds,
                   blockedTransitionAt: issue.blockedTransitionAt,
