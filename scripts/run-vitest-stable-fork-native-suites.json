@@ -37,8 +37,10 @@
   "server/src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/native-refused-save.fork.integration.test.ts",
   "server/src/services/native-runtime/stop-before-start-keeps-folder.fork.integration.test.ts",
+  "server/src/services/native-runtime/start-cut-off-keeps-folder.fork.integration.test.ts",
   "server/src/services/native-runtime/native-exited-idle-save.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-continuation.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-runner-lost.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-handoff.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-ownership.fork.integration.test.ts",
   "server/src/__tests__/settled-dependency-native.fork.integration.test.ts",
@@ -81,5 +83,6 @@
   "server/src/services/native-runtime/pi-plan-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/new-box-keeps-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/native-ended-run-bridge.fork.integration.test.ts",
-  "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts"
+  "server/src/services/native-runtime/rotated-then-new-box.fork.integration.test.ts",
+  "server/src/services/native-runtime/retry-after-failed-setup.fork.integration.test.ts"
 ]

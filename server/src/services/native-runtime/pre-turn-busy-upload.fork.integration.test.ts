@@ -14,7 +14,7 @@ import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { afterEach, beforeEach, expect } from "vitest";
 import { agentWakeupRequests, authUsers, companies, companyMemberships, environmentLeases, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueThreadInteractions,
-  issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
+  issues, issueRecoveryActions, nativeHarnessBackups, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { inspectDurablePrpCheckpointHeader, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { releaseUnchangedRemoteWorkspaceWriterById } from "../remote-workspace-unchanged-release.js";
 import { loadNativeRunnerCheckpointHeader } from "./native-runner-checkpoint.js";
@@ -164,6 +164,24 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expectSameConversation(first);
   }, 180_000);
 
+  boxIt.each([1, 3])("a new pack is unpacked again within the same start when tar fails: %s time(s)", async times => {
+    const first = await firstTurn();
+    const box = [...t.boxes.keys()][0];
+    await t.upgradePack();
+    let failures = 0;
+    t.provider.refusePack = phase => phase === "extract" && failures < times && ++failures > 0 ? 2 : false;
+    await t.say(WORDS);
+    let last = (await t.drain()).at(-1)!;
+    expect(failures).toBe(times);
+    const due = new Map<string, number>();
+    for (let n = 0; n < 6 && last.status !== "succeeded"; n++) last = await pass(due);
+    // The third failed try of one start ends its run, and the next run goes on in the same conversation.
+    expect((await t.runs()).filter(run => run.status === "failed")).toHaveLength(times === 3 ? 1 : 0);
+    expect([...t.boxes.keys()]).toEqual([box]);
+    await expectSameConversation(first);
+    expect(await t.answerCount()).toBe(2);
+  }, 180_000);
+
   boxIt.each(["extract monitor", "extract", "extract twice", "upload", "reuse", "extract Retry", "extract system", "extract reset"] as const)(
     "a new pack fails before launch: %s", async shape => {
     const first = await firstTurn();
@@ -172,7 +190,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     let failures = 0;
     const count = shape === "extract twice" ? 2 : 1;
     const refuse = () => { if (failures >= count) return false; failures++; return true; };
-    t.provider.refusePack = phase => shape.startsWith(phase) && refuse();
+    // 1 as after a wrong checksum: the start does not unpack again, and the run fails.
+    t.provider.refusePack = phase => shape.startsWith(phase) && refuse() && (phase === "extract" ? 1 : 2);
     t.provider.refuse = transfer => shape === "upload" && transfer.direction === "in" && transfer.to.endsWith("/selected.tar.zst") && refuse();
     const monitor = shape.endsWith("monitor"), system = shape.endsWith("system"), reset = shape.endsWith("reset");
     if (monitor || system) {
@@ -295,6 +314,23 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const { environmentRuntimeService } = await import("../environment-runtime.js");
     const { reconcileRetainedWorkspaces } = await import("../workspace-recovery.js");
     const runtime = environmentRuntimeService(t.db, { pluginWorkerManager: t.pluginWorkerManager });
+    // The watchdog hands off while the file worker still has the box open.
+    // Its first check sees a running save, not yet the exhausted restore.
+    let checkedDuringSave = false;
+    if (shape === "upload and card") {
+      type Call = (plugin: string, method: string, ...args: unknown[]) => Promise<unknown>;
+      const manager = t.pluginWorkerManager as unknown as { call: Call }, call = manager.call;
+      manager.call = async (plugin, method, ...args) => {
+        if (method === "environmentResumeLease" && !checkedDuringSave) {
+          await settleUnrecoverableExecutions(t.db, new Date(Date.now() + 5 * 60_000));
+          const [check] = await t.db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(sql`
+            ${issueRecoveryActions.companyId} = ${t.companyId} and ${issueRecoveryActions.evidence}->>'runId' = ${failed.id}
+            and ${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,reason}' = 'saved_work_recovery_running'`);
+          checkedDuringSave = !!check;
+        }
+        return call.call(manager, plugin, method, ...args);
+      };
+    }
     // Let the file worker run on each side of the interruption's hand-off.
     for (const minute of readFailed ? [60] : [2, 5, 12, 18, 32]) {
       await t.db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(Date.now() - 1000) })
@@ -320,6 +356,7 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
       const runs = await t.drain();
       if (runs.at(-1)?.status === "succeeded") break;
     }
+    if (shape === "upload and card") expect(checkedDuringSave).toBe(true);
     if (card) {
       const answer = (await t.runs()).at(-1)!;
       expect(answer.status, answer.error ?? "card answer").toBe("succeeded");

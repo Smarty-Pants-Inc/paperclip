@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import type { EnvironmentLease } from "@paperclipai/shared";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 import { nativeRunNeverLaunchedRunner } from "../environment-lease-release-deferral.js";
 import { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED } from "../native-process-start-events.js";
@@ -43,7 +44,7 @@ export async function obsoleteBoxHoldsWarmSession(db: Db, box: Box): Promise<boo
   const own = await closeWarmNativeSessionsForEnvironment({ environmentId: box.environmentId, providerLeaseId: box.providerLeaseId,
     runId, reason: "sandbox no longer fits its environment", forceStopUnsettled: false, retryIdleCloseOnFailure: true, db })
     .catch(error => {
-      logger.warn({ err: error, leaseId: box.id }, "could not close the warm session of a sandbox that no longer fits");
+      logger.warn({ ...boundedErrorFields(error), leaseId: box.id }, "could not close the warm session of a sandbox that no longer fits");
       return { busy: 0, failed: 1 };
     });
   return own.busy > 0 || own.failed > 0;

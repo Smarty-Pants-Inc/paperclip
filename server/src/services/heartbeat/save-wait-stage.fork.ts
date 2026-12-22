@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { RunStartupStage } from "@paperclipai/shared";
+import { boundedErrorFields } from "../../lib/bounded-log.js";
 import { logger } from "../../middleware/logger.js";
 
 /**
@@ -20,7 +21,7 @@ export async function withSaveWaitStage<T extends { id: string; status?: string 
       ne(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRunEvents.eventType, "native.runner_connection")))
     .orderBy(heartbeatRunEvents.runId, desc(heartbeatRunEvents.seq))
     // A word on the page. It never costs the page its answer.
-    .catch(err => { logger.warn({ err }, "could not read whether a run waits for a save"); return []; });
+    .catch(err => { logger.warn(boundedErrorFields(err), "could not read whether a run waits for a save"); return []; });
   const waiting = new Set(rows.filter(row => row.state === "saving_last_turn").map(row => row.runId));
   return waiting.size ? runs.map(run => waiting.has(run.id) ? { ...run, startupStage: "saving_last_turn" as const } : run) : runs;
 }
