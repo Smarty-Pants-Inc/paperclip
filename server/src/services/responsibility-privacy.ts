@@ -38,15 +38,16 @@ export const runLinkThreadId = sql<string | null>`(select t.id from ${issues} t 
   and t.origin_kind = ${sql.raw(`'${PRIMARY_AGENT_LINK_ORIGIN_KIND}'`)})`;
 
 /**
- * Fork: an agent with the link thread its stored run works on, the only one it reads; null when it names no run of its own. One
- * read by the run's id, before the tasks are read. Asked about one task that is no such thread, it costs nothing.
+ * Fork: an agent with the link thread its stored run works on, the only one it reads; null when it names no run of its own that is
+ * going. One read by the run's id, before the tasks are read. Asked about one task that is no such thread, it costs nothing.
  */
 export async function withRunLinkThread(db: Pick<Db, "select">, actor: AuthorizationActor, issue?: { originKind?: string | null }): Promise<AuthorizationActor> {
   if (actor.type !== "agent" || actor.linkThreadId !== undefined || (issue && ownerRuleCoversTask(issue))) return actor;
   const { companyId, agentId, runId } = actor;
   const [run] = companyId && agentId && runId && [companyId, agentId, runId].every(isUuidLike)
     ? await db.select({ linkThreadId: runLinkThreadId }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.agentId, agentId))) : [];
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.agentId, agentId),
+        eq(heartbeatRuns.status, "running"))) : [];
   return { ...actor, linkThreadId: run?.linkThreadId ?? null };
 }
 

@@ -16,7 +16,7 @@ import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createRuntimeToolsToken } from "../runtime-tools-token.js";
 import { __clearIssueListResponseCacheForTests } from "../routes/issues.js";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
-import { canActorReadIssuePrivacy } from "../services/authorization.js";
+import { authorizationService, canActorReadIssuePrivacy, issueReadSqlCondition } from "../services/authorization.js";
 import { publishLiveEvent } from "../services/live-events.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
@@ -364,6 +364,15 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     // A run that is over opens nothing: its id stands in the agent's own list of runs, and its token outlives it.
     expect.soft({ from: "a finished run's token", ...await reads(asAgent(w.adasAgent, w.threadRun, w.ada)) }).toEqual({ from: "a finished run's token", ...none });
     expect.soft({ from: "a key that names a finished run", ...await reads({ ...byKey, "x-paperclip-run-id": w.threadRun }) }).toEqual({ from: "a key that names a finished run", ...none });
+    // The same for the server's own work, which names a run and says nothing of a thread: the stored run decides, in one company, while it is going.
+    const inside = async (runId: string | null, more: Record<string, unknown> = {}) => {
+      const actor = { type: "agent" as const, source: "agent_jwt" as const, companyId, agentId: w.adasAgent, runId, onBehalfOfUserId: w.ada, ...more };
+      const decided = await authorizationService(db).decide({ actor, action: "issue:read", resource: { type: "issue", companyId, issueId: w.thread } });
+      const listed = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.id, w.thread), await issueReadSqlCondition(db, actor)));
+      return [decided.allowed, listed.length === 1];
+    };
+    expect.soft({ here: await inside(here), elsewhere: await inside(elsewhere), finished: await inside(w.threadRun), none: await inside(null), anothers: await inside(theirs) })
+      .toEqual({ here: [true, true], elsewhere: [false, false], finished: [false, false], none: [false, false], anothers: [false, false] });
     // It still sees its ordinary private work there, and the person sees the thread as before.
     expect.soft((await call(asAgent(w.adasAgent, inChat, w.ada), `/api/issues/${w.ordinary}`)).status).toBe(200);
     expect.soft(holds((await call(await signedIn(w.ada), `/api/issues/${w.thread}/comments`)).text)).toBe(true);
