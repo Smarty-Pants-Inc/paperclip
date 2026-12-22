@@ -180,7 +180,7 @@ export function TaskChatRichInput({
         // The whole box is the field: a press beside the text keeps the caret, or gives it.
         const target = event.target as Element;
         if (!editorMounted || disabled || !event.currentTarget.contains(target)) return;
-        if (target.closest("button, input, textarea, [contenteditable]")) return;
+        if (target.closest("button, input, textarea, [contenteditable], p")) return;
         event.preventDefault();
         if (!event.currentTarget.querySelector(":is(textarea, [contenteditable]):focus")) editorRef.current?.focus();
       }}
