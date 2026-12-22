@@ -9,7 +9,7 @@ import { logger } from "../../middleware/logger.js";
  * from the run's own event. Only for a run that is still being prepared: it has few events, and the page reads those of a native
  * run itself.
  */
-export async function withSaveWaitStage<T extends { id: string; status: string; startupStage: RunStartupStage | null; runtimeMode?: string | null }>(
+export async function withSaveWaitStage<T extends { id: string; status?: string | null; startupStage: RunStartupStage | null; runtimeMode?: string | null }>(
   db: Db, companyId: string, runs: T[],
 ): Promise<T[]> {
   const unknown = runs.filter(run => run.status === "running" && run.startupStage === null && run.runtimeMode !== "native").map(run => run.id);
