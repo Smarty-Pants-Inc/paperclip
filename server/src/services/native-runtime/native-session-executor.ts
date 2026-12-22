@@ -1520,7 +1520,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   /** Only the Runner's settled close supplies these durations. A refused stop detaches instead. */
   onClosed?: (timings: Readonly<Record<string, number>>) => void;
 }) {
-  // Fork: an earlier close of this run says nothing about the session it holds now (a second attempt opens a new one).
+  // Fork: an earlier close of this conversation says nothing about the session it holds now (a later run opens a new one).
   provenWarmOwnerCloses.delete(provenWarmOwnerCloseKey(entry));
   if (entry.controllerDetachedForRestart) return detachReleasedWarmNativeSession(entry);
   const measure = <T>(phase: Parameters<ReturnType<typeof createRunPreparationTiming>>[0], work: () => Promise<T>) =>
@@ -1692,13 +1692,14 @@ async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
   });
 }
 
-// Fork: when this process closed each run's warm session with proof, newest last. A session that closes at the end of its
-// own turn (its agent files could not be saved while warm, or the turn failed) closes before its run settles, and the
-// settlement clears the coordinator field the close is recorded in. So such a close is remembered here and recorded when
-// a waiting run asks this process for the session.
+// Fork: when this process closed each conversation's warm session with proof, newest last. A session that closes at the
+// end of its own turn (its agent files could not be saved while warm, or the turn failed) closes before its run settles,
+// and the settlement clears the coordinator field the close is recorded in. So such a close is remembered here and
+// recorded when a waiting run asks this process for the session. The waiting run names the conversation's last run that
+// succeeded, not always the run whose turn closed the session: the memory is kept by conversation.
 const PROVEN_WARM_OWNER_CLOSES_MAX = 1_000;
 const provenWarmOwnerCloses = new Map<string, { at: Date; scope: object }>();
-const provenWarmOwnerCloseKey = (owner: { companyId: string; runId: string }) => `${owner.companyId}:${owner.runId}`;
+const provenWarmOwnerCloseKey = (session: { companyId: string; normalizedSessionId: string }) => `${session.companyId}:${session.normalizedSessionId}`;
 
 function rememberProvenWarmOwnerClose(entry: WarmNativeSession): void {
   if (!entry.sandboxLeaseDb) return;
@@ -1708,15 +1709,17 @@ function rememberProvenWarmOwnerClose(entry: WarmNativeSession): void {
 
 /** Fork: answers a waiting run that names a session this process has already closed: the wait ends at its next re-check,
  * not at the idle timeout. A session still held, or one whose close was never proven, is not answered here. */
-function recordClosedWarmOwnersAsked(db: Db, owners: readonly { companyId: string; runId: string }[]): void {
-  const held = new Set(Array.from(warmNativeSessions.values(), provenWarmOwnerCloseKey));
-  for (const owner of owners) {
-    const closed = provenWarmOwnerCloses.get(provenWarmOwnerCloseKey(owner));
-    if (!closed || closed.scope !== databaseWorkScopeKey(db) || held.has(provenWarmOwnerCloseKey(owner))) continue;
-    void recordWarmSessionOwnerClosed(db, { companyId: owner.companyId, runId: owner.runId,
-      controllerBootId: currentControllerBootId(), at: closed.at }).catch(error => {
-      logger.warn({ ...boundedErrorFields(error), runId: owner.runId }, "could not tell a waiting run that the warm native session closed");
-    });
+async function recordClosedWarmOwnersAsked(db: Db, owners: readonly { companyId: string; runId: string }[]): Promise<void> {
+  if (provenWarmOwnerCloses.size === 0) return;
+  for (const { companyId, runId } of owners) {
+    const [run] = await db.select({ normalizedSessionId: heartbeatRuns.nativeSessionId }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
+    if (!run?.normalizedSessionId) continue;
+    const key = provenWarmOwnerCloseKey({ companyId, normalizedSessionId: run.normalizedSessionId });
+    const closed = provenWarmOwnerCloses.get(key);
+    if (!closed || closed.scope !== databaseWorkScopeKey(db)
+      || Array.from(warmNativeSessions.values(), provenWarmOwnerCloseKey).includes(key)) continue;
+    await recordWarmSessionOwnerClosed(db, { companyId, runId, controllerBootId: currentControllerBootId(), at: closed.at });
   }
 }
 
@@ -2058,7 +2061,9 @@ function listenForWarmOwnerHandover(db: Db): void {
       }
       if (named.length > 0) {
         handOverIdleWarmNativeSessions(scope, named);
-        recordClosedWarmOwnersAsked(db, named);
+        void recordClosedWarmOwnersAsked(db, named).catch(error => {
+          logger.warn(boundedErrorFields(error), "could not tell a waiting run that the warm native session closed");
+        });
       } else if (hints === undefined) {
         void warmOwnerRunsWaitedOn(db).then(owners => handOverIdleWarmNativeSessions(scope, owners)).catch(error => {
           logger.warn(boundedErrorFields(error), "could not read the runs waiting on this controller's warm sessions");
