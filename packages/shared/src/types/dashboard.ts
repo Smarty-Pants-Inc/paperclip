@@ -54,11 +54,13 @@ export interface DashboardSummary {
   // Fork: what is being worked on now, counted from run rows of this company only. Optional: an older server
   // does not send it.
   runs?: {
-    /** Runs in status `running`. */
+    /** Runs in status `running`, with a task or without one. The limit counts these. */
     running: number;
+    /** Those of them that belong to a task. */
+    runningOnTasks: number;
     /** Agents with at least one of those runs. */
     agentsRunning: number;
-    /** Runs in status `queued`. */
+    /** Runs in status `queued` that belong to a task. */
     waiting: number;
     /** The server's limit on runs at once, or null when none is set. */
     limit: number | null;

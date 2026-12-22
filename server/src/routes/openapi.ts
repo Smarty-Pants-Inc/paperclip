@@ -7030,6 +7030,7 @@ registry.registerPath({
     200: r.ok(z.object({
       runs: z.object({
         running: z.number().int(),
+        runningOnTasks: z.number().int(),
         agentsRunning: z.number().int(),
         waiting: z.number().int(),
         limit: z.number().int().nullable(),

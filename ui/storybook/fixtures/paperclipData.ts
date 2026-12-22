@@ -1353,7 +1353,7 @@ export const storybookDashboardSummary: DashboardSummary = {
     pausedProjects: 1,
   },
   // Fork: runs going now.
-  runs: { running: 1, agentsRunning: 1, waiting: 0, limit: null },
+  runs: { running: 1, runningOnTasks: 1, agentsRunning: 1, waiting: 0, limit: null },
   runActivity: [
     { date: "2026-04-07", succeeded: 4, failed: 0, recovered: 0, other: 1, total: 5, failedByErrorCode: {} },
     { date: "2026-04-08", succeeded: 5, failed: 1, recovered: 0, other: 0, total: 6, failedByErrorCode: { provider_quota: 1 } },

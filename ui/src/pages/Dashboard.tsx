@@ -631,7 +631,8 @@ function DashboardContent() {
             </div>
           ) : null}
 
-          <div className={cn("grid auto-rows-fr grid-cols-2 items-stretch xl:grid-cols-4", designSandbox ? "gap-4" : "gap-1 sm:gap-2")}>
+          {/* Fork: equal rows from `sm` up only; on a phone the first tile's lines would stretch the second row. */}
+          <div className={cn("grid sm:auto-rows-fr grid-cols-2 items-stretch xl:grid-cols-4", designSandbox ? "gap-4" : "gap-1 sm:gap-2")}>
             <MetricCard
               appearance={designSandbox ? "card" : "plain"}
               icon={Bot}

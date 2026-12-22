@@ -54,6 +54,19 @@ describeEmbeddedPostgres("dashboard runs going now", () => {
     });
   }
 
+  async function readRuns(companyId: string) {
+    const app = express();
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", userId: "board" };
+      next();
+    });
+    app.use("/api", dashboardRoutes(db));
+    app.use(errorHandler);
+    const response = await request(app).get(`/api/companies/${companyId}/dashboard`);
+    expect(response.status).toBe(200);
+    return response.body;
+  }
+
   it("counts this company's running and queued runs, and reports the server's limit when one is set", async () => {
     const own = await seedCompany(2);
     const other = await seedCompany(1);
@@ -64,22 +77,33 @@ describeEmbeddedPostgres("dashboard runs going now", () => {
     await seedRun(other.companyId, other.agentIds[0]!, "running");
     await seedRun(other.companyId, other.agentIds[0]!, "queued");
 
-    const app = express();
-    app.use((req, _res, next) => {
-      req.actor = { type: "board", source: "local_implicit", userId: "board" };
-      next();
-    });
-    app.use("/api", dashboardRoutes(db));
-    app.use(errorHandler);
-
     delete process.env[limitName];
-    const unlimited = await request(app).get(`/api/companies/${own.companyId}/dashboard`);
-    expect(unlimited.status).toBe(200);
-    expect(unlimited.body.runs).toEqual({ running: 5, agentsRunning: 2, waiting: 1, limit: null });
-    expect(unlimited.body.agents).toEqual({ active: 2, running: 0, paused: 0, error: 0 });
+    const counts = { running: 5, runningOnTasks: 5, agentsRunning: 2, waiting: 1 };
+    const unlimited = await readRuns(own.companyId);
+    expect(unlimited.runs).toEqual({ ...counts, limit: null });
+    expect(unlimited.agents).toEqual({ active: 2, running: 0, paused: 0, error: 0 });
 
     process.env[limitName] = "110";
-    const limited = await request(app).get(`/api/companies/${own.companyId}/dashboard`);
-    expect(limited.body.runs).toEqual({ running: 5, agentsRunning: 2, waiting: 1, limit: 110 });
+    expect((await readRuns(own.companyId)).runs).toEqual({ ...counts, limit: 110 });
+  });
+
+  it("counts a run that belongs to no task as a run going now, never as a task", async () => {
+    const own = await seedCompany(3);
+    const [first, second, third] = own.agentIds as [string, string, string];
+    for (const [agentId, status] of [[first, "running"], [second, "running"], [first, "queued"]] as const) {
+      await db.insert(heartbeatRuns).values({ companyId: own.companyId, agentId, status, contextSnapshot: {} });
+    }
+    delete process.env[limitName];
+    expect((await readRuns(own.companyId)).runs)
+      .toEqual({ running: 2, runningOnTasks: 0, agentsRunning: 2, waiting: 0, limit: null });
+
+    // A run can name its task in its wake context only.
+    const contextOnly = [{ issueId: randomUUID() }, { taskId: randomUUID() }];
+    for (const contextSnapshot of contextOnly) {
+      await db.insert(heartbeatRuns).values({ companyId: own.companyId, agentId: third, status: "running", contextSnapshot });
+    }
+    await seedRun(own.companyId, third, "queued");
+    expect((await readRuns(own.companyId)).runs)
+      .toEqual({ running: 4, runningOnTasks: 2, agentsRunning: 3, waiting: 1, limit: null });
   });
 });
