@@ -1,0 +1,39 @@
+// Fork: the last cold attachment owns the Runner files, but a rejected
+// attachment never admitted a pack. Only the exact inherited provider writer
+// can supply its saved model and pack receipt. Never search by model or digest.
+import { and, eq } from "drizzle-orm";
+import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { inspectDurablePrpCheckpointHeader } from "../../vendor/paperclip-runner/index.js";
+import { loadNativeRunnerCheckpointHeader, NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES } from "./native-runner-checkpoint.js";
+import { findNativeSessionResumeRun } from "./native-session-resume.js";
+import { suspendedModelRefusal } from "./startup-refusal-follower.js";
+
+const identityFields = ["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"] as const;
+
+export async function piModelRefusalOwners(db: Db, binding: {
+  companyId: string; agentId: string; issueId: string; runId: string;
+}, refusedRunId: string, expected?: Record<string, unknown>) {
+  const { companyId, agentId, issueId, runId } = binding;
+  const journal = await suspendedModelRefusal(db, { companyId, issueId, runId: refusedRunId });
+  if (!journal) return null;
+  const attachment = inspectDurablePrpCheckpointHeader(journal.records.get("header") ?? "");
+  if (!attachment || attachment.runId !== refusedRunId ||
+      (expected && identityFields.some(key => attachment[key] !== expected[key]))) return null;
+  const [current] = await db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId),
+    eq(heartbeatRuns.nativeSessionId, attachment.normalizedSessionId), eq(heartbeatRuns.id, runId)));
+  if (!current) return null;
+  const selection = { companyId, agentId, issueId, normalizedSessionId: attachment.normalizedSessionId,
+    currentRunId: runId, beforeCreatedAt: current.createdAt };
+  const physical = await findNativeSessionResumeRun(db, { ...selection, includeProgressBarrier: true });
+  if (physical?.id !== attachment.runId) return null;
+  const writer = await findNativeSessionResumeRun(db, selection);
+  if (!writer || writer.id === attachment.runId || writer.status !== "succeeded" || writer.supersededByFreshContinuation) return null;
+  const header = await loadNativeRunnerCheckpointHeader(db, { companyId, issueId, runId: writer.id });
+  const prior = header && Buffer.byteLength(header) <= NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES
+    ? inspectDurablePrpCheckpointHeader(header) : null;
+  if (!prior || prior.runId !== writer.id || prior.runnerInstanceId !== attachment.runnerInstanceId ||
+      prior.environmentLeaseId !== attachment.environmentLeaseId ||
+      prior.normalizedSessionId !== attachment.normalizedSessionId) return null;
+  return { writer: { ...prior }, checkpoint: journal };
+}
