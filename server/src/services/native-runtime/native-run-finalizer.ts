@@ -2198,7 +2198,9 @@ export async function finalizeNativeRun(input: {
         { eventType: "harness.diagnostic", field: "code", value: "completion_wait_refused" }, capSequence) !== null;
     const failedTurnContinuationUsed = unwrapSettled(failedTurnContinuationUsedSettled);
     const publishedExternalReview = unwrapSettled(publishedExternalReviewSettled);
+    const stalledTurn = await endedByStallInterrupt(input.db, { id: run.id, companyId: run.companyId, status: run.status, resultJson: savedStop ?? null });
     const statusInput: Parameters<typeof resolveNativeFinalizerStatus>[0] = {
+      stallInterrupted: stalledTurn !== null,
       requiredQualityReviewSatisfied: qualityReview.satisfied,
       executionStageApprovedByRun: executionStageApproved,
       executionReviewStageStarts: reviewStage.kind === "starts",
@@ -2356,9 +2358,9 @@ export async function finalizeNativeRun(input: {
     // (category pi_stop_returned_input, details returnedCommentIds) and ride the run's personStop mark (the page restores them).
     // A manual Pause's turn stop (pauseTurnStop) gets them back too; they wait for its Resume (tracker #25601).
     // Fork: a stalled turn's interrupt gets them back as well; they wait for the next run (person-stop-before-turn.ts).
-    const stalledTurn = await endedByStallInterrupt(input.db, { id: run.id, companyId: run.companyId, status: run.status, resultJson: savedStop ?? null });
     const returned = !nativeRunTurnStopRequested(savedStop) && !readStallTurnStop(savedStop) ? [] : await input.db.select({ payload: heartbeatRunEvents.payload })
-      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "provider.notice.recorded"),
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, run.companyId),
+        eq(heartbeatRunEvents.runId, run.id), eq(heartbeatRunEvents.eventType, "provider.notice.recorded"),
         sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,category}' = 'pi_stop_returned_input'`));
     const returnedDetails = returned.flatMap(event => {
       const details = record(record(record(event.payload).prpEvent).payload).details;
@@ -2384,14 +2386,21 @@ export async function finalizeNativeRun(input: {
     else if (stoppedStatusOverride || stoppedContinuation)
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
-    // Fork: the watchdog's interrupt ended a stalled turn. Its work is unfinished: the task stays open, and this decision
-    // owes the next run (stalled-turn.fork.ts). A question that the run left open keeps its own wait.
-    if (stalledTurn && !ownQuestion) proposedDecision = ["todo", "in_progress"].includes(authoritativeIssue.status)
-      && authoritativeIssue.assigneeAgentId === run.agentId && !authoritativeIssue.assigneeUserId
-      ? stalledTurnDecision(proposedDecision, stalledTurn, run, await personOfRun(input.db, run))
-      // Someone moved the task on meanwhile: it keeps the status they gave it.
-      : { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
-        reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    // Only replace the interrupted turn's own reply, continuation or ordinary failure.
+    // Independent decisions (including a save repair) keep their effects even on a moved task.
+    // After a repair, replay of this same result still sees the interrupt.
+    const turnOutcome = proposedDecision.statusAction === "done" || [
+      NATIVE_RESPONSE_WAKE_WAITING_REASON, "live_continuation_registered", "completion_evidence_incomplete",
+      "run_failed_partial_evidence_preserved", "native_run_failed_continuation_exhausted", "cancellation_run_only",
+    ].includes(proposedDecision.reasonCode ?? "");
+    if (stalledTurn && turnOutcome && !governanceGate && !ownQuestion && !reviewContext && !pauseHold) {
+      proposedDecision = ["todo", "in_progress"].includes(authoritativeIssue.status)
+        && authoritativeIssue.assigneeAgentId === run.agentId && !authoritativeIssue.assigneeUserId
+        ? stalledTurnDecision(proposedDecision, stalledTurn, run, await personOfRun(input.db, run))
+        // Someone moved the task on meanwhile: it keeps the status they gave it.
+        : { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
+          reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    }
     // A verified stall notice owns no task transition, even when its result
     // would request review, completion or a different blocker. Keep governance
     // and workspace repair, never schedule more work from the notification.
@@ -2734,6 +2743,7 @@ export async function finalizeNativeRun(input: {
         phase: finalizationPhase,
         assessmentId: assessmentRow.id,
         decisionId: committed.decision.id,
+        ...(stalledTurn && decision.reasonCode === "finalization_failed_claim_preserved" ? { stalledWorkspaceRepair: true } : {}),
       };
     } catch (error) {
       if (error instanceof NativeStatusRaceError && attempt < 2) {

@@ -288,7 +288,7 @@ export class NativeWorkspaceFinalizeScheduledError extends Error {
     readonly original: unknown,
     readonly terminalFailure: boolean,
     readonly reasonCode:
-      "workspace_sync_out_failed" | "workspace_sync_out_unrecoverable" | "run_secret_protection_failed",
+      "workspace_sync_out_failed" | "workspace_sync_out_unrecoverable" | "run_secret_protection_failed" | "workspace_finalization_failed",
   ) {
     super("Native workspace finalization recovery has been scheduled.");
     this.name = "NativeWorkspaceFinalizeScheduledError";
@@ -1525,7 +1525,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       const proposedResult = await db
         .select({ resultId: nativeRunFinalizations.resultId })
         .from(nativeRunFinalizations)
-        .where(eq(nativeRunFinalizations.runId, run.id))
+        .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)))
         .limit(1)
         .then((rows) => rows[0]?.resultId ?? null);
       if (proposedResult && runOutputWithheld.has(identityRedactor)) {
@@ -1584,15 +1584,22 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       if (proposedResult) {
         try {
-          await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({
+          const finalized = await measureRunPhase("execution.native_finalize", () => finalizeNativeRun({
             db,
             runId: run.id,
             workspaceFinalizeStatus: "failed",
           }));
+          // A persisted repair owns this run. Falling through to adapter failure would
+          // release the task and queue a second provider turn before the save succeeds.
+          if ("stalledWorkspaceRepair" in finalized && finalized.stalledWorkspaceRepair) {
+            input.effects.onNativeWorkspaceFinalizeScheduled();
+            throw new NativeWorkspaceFinalizeScheduledError(adapterErr, false, "workspace_finalization_failed");
+          }
           await dispatchPendingNativeStatusWakeups({
             companyId: run.companyId,
           });
         } catch (finalizeErr) {
+          if (finalizeErr instanceof NativeWorkspaceFinalizeScheduledError) throw finalizeErr;
           logger.warn(
             { err: finalizeErr, runId: run.id },
             "native result could not be marked workspace_failed; the reconciliation loop will retry persisted results",
