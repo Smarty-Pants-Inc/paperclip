@@ -89,6 +89,13 @@ const THREAD_TITLE = "Messages with your primary agent in another company";
 const FIRST_ATTEMPT_GRACE_MS = 30_000;
 /** An attempt still marked as with the transport after this long was left by a stopped process. */
 const IN_FLIGHT_STALE_MS = 5 * 60_000;
+/**
+ * The reason on a waiting message that left this server at least once and got no answer: the other server may have it. It
+ * is never called cancelled or refused until that server has said that it does not have it.
+ */
+const UNANSWERED = "may_have_arrived";
+/** How soon such a message is looked at again while its link rests. Nothing is sent then. */
+const UNANSWERED_REST_MS = 60_000;
 
 /** A refusal of an agent's message route, answered as `{ error, code }`. */
 export class PrimaryAgentLinkMessageRefusal extends HttpError {
@@ -377,7 +384,8 @@ async function settleOutbound(tx: Db, row: MessageRow, link: PrimaryAgentLinkRow
 
 /**
  * In the transaction of every generation change: a waiting message bound to the old generations is cancelled now. One
- * already handed to the transport keeps its answer: delivered stays delivered, anything else ends cancelled.
+ * already handed to the transport keeps its answer: delivered stays delivered, and without an answer it stays not confirmed,
+ * as does one that got no answer before: the other server may have it.
  */
 registerPrimaryAgentLinkStopHandler(async (tx, { companyId, linkIds, reason }) => {
   if (linkIds.length === 0) return;
@@ -402,6 +410,7 @@ registerPrimaryAgentLinkStopHandler(async (tx, { companyId, linkIds, reason }) =
         .where(messageIn(row));
       continue;
     }
+    if (row.reason === UNANSWERED) continue;
     const link = byId.get(row.linkId);
     if (link) await settleOutbound(tx, row, link, "cancelled", reason);
   }
@@ -435,6 +444,8 @@ function settlementReason(value: string | null): string | null {
 /**
  * One attempt to hand a waiting message to the other half. It is sent only while its half is usable and the two
  * generations it was accepted on are still the confirmed ones; moved generations end it, unconfirmed ones first say `hello`.
+ * One that got no answer before is asked about once more on its old generations when the new ones are confirmed: the other
+ * server answers `delivered` if it has it, and otherwise refuses it as stale, so it cannot arrive late.
  */
 async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "id">, options: { helloFirst?: boolean } = {}): Promise<MessageRow | null> {
   const prepared = await db.transaction(async (rawTx) => {
@@ -448,28 +459,37 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
     const now = new Date();
     // Another attempt holds it: its answer settles it (an attempt left behind by a stopped process is retried later).
     if (row.inFlightAt && now.getTime() - row.inFlightAt.getTime() < IN_FLIGHT_STALE_MS) return { row };
-    if (row.deadlineAt && row.deadlineAt.getTime() <= now.getTime()) return { row: await settleOutbound(tx, row, link, "undelivered", "deadline_passed") };
+    // One that a stopped process left on its way is as unknown as one whose answer was lost.
+    const unanswered = row.reason === UNANSWERED || row.inFlightAt !== null;
+    if (row.deadlineAt && row.deadlineAt.getTime() <= now.getTime()) {
+      return { row: await settleOutbound(tx, row, link, "undelivered", unanswered ? UNANSWERED : "deadline_passed") };
+    }
     if (!evaluation.usable) {
       if (evaluation.blocks.length === 1 && evaluation.blocks[0] === "needs_reissue") {
         await tx.update(primaryAgentLinkMessages).set({ nextAttemptAt: null, updatedAt: now }).where(messageIn(row));
         return { row: { ...row, nextAttemptAt: null } };
       }
+      if (unanswered) {
+        const [resting] = await tx.update(primaryAgentLinkMessages).set({
+          reason: UNANSWERED, inFlightAt: null, nextAttemptAt: new Date(now.getTime() + UNANSWERED_REST_MS), updatedAt: now,
+        }).where(messageIn(row)).returning();
+        return { row: resting! };
+      }
       return { row: await settleOutbound(tx, row, link, "cancelled", evaluation.blocks[0] ?? "link_paused") };
     }
-    if (link.stopGeneration !== row.localGeneration || (link.peerGeneration !== null && link.peerGeneration !== row.peerGeneration)) {
-      return { row: await settleOutbound(tx, row, link, "cancelled", "stop_generation_changed") };
-    }
+    const moved = link.stopGeneration !== row.localGeneration || (link.peerGeneration !== null && link.peerGeneration !== row.peerGeneration);
+    if (moved && !unanswered) return { row: await settleOutbound(tx, row, link, "cancelled", "stop_generation_changed") };
     if (!evaluation.pairConfirmed) return { row, link, hello: true };
     const [comment] = row.commentId
       ? await tx.select({ body: issueComments.body }).from(issueComments).where(and(eq(issueComments.companyId, row.companyId), eq(issueComments.id, row.commentId)))
       : [];
     if (!comment || sha256Hex(comment.body) !== row.bodySha256) {
-      return { row: await settleOutbound(tx, row, link, "cancelled", "local_copy_changed") };
+      return { row: await settleOutbound(tx, row, link, unanswered ? "undelivered" : "cancelled", unanswered ? UNANSWERED : "local_copy_changed") };
     }
     const [inFlight] = await tx.update(primaryAgentLinkMessages).set({
       inFlightAt: now, lastAttemptAt: now, attempts: row.attempts + 1, nextAttemptAt: null, updatedAt: now,
     }).where(messageIn(row)).returning();
-    return { row: inFlight!, link, body: comment.body };
+    return { row: inFlight!, link, body: comment.body, unanswered, moved };
   });
   if (!prepared.row || prepared.row.state !== "not_confirmed" || !("link" in prepared) || !prepared.link) return prepared.row;
   if ("hello" in prepared && prepared.hello) {
@@ -484,7 +504,7 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
     return row ?? null;
   }
   const { row, link } = prepared;
-  const body = (prepared as { body: string }).body;
+  const { body, unanswered, moved } = prepared as { body: string; unanswered: boolean; moved: boolean };
   let answer: PrimaryAgentLinkExchangeAnswer;
   try {
     answer = await sendPrimaryAgentLinkEnvelope(db, link, {
@@ -496,7 +516,8 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
     if (!(error instanceof PrimaryAgentLinkTrustError)) {
       logger.warn({ linkId: link.id, messageId: row.messageId, err: error instanceof Error ? error.name : "Error" }, "primary agent link message attempt failed");
     }
-    answer = { status: 0, json: { code } };
+    // Signing refuses before anything is sent. Any other fault may have come after the other half took it.
+    answer = { status: 0, json: { code, ...(error instanceof PrimaryAgentLinkTrustError ? { sent: false } : {}) } };
   }
   const code = peerCode(answer.json.code);
   const delivered = answer.status === 200 && answer.json.result === "delivered";
@@ -509,10 +530,13 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
     if (!current || current.state !== "not_confirmed") return current ?? null;
     const now = new Date();
     if (delivered && claimed === row.messageId) return settleOutbound(tx, current, link, "delivered", null);
-    if (current.reason === "cancel_requested") return settleOutbound(tx, current, link, "cancelled", "stopped_while_sending", claimed);
-    if (!delivered && code && TERMINAL.has(code) && answer.status >= 400 && answer.status < 500) {
-      return settleOutbound(tx, current, link, "refused", code, claimed);
-    }
+    const refused = !delivered && code !== null && TERMINAL.has(code) && answer.status >= 400 && answer.status < 500;
+    // The other server looks for the message before it refuses one, and then names it. A refusal that names none (its links
+    // are off, a proxy answered) says nothing about an earlier try.
+    const notThere = refused && claimed === row.messageId;
+    const unknown = !notThere && (unanswered || delivered || answer.status >= 500 || (answer.status === 0 && answer.json.sent !== false));
+    if (!unknown && current.reason === "cancel_requested") return settleOutbound(tx, current, link, "cancelled", "stopped_while_sending", claimed);
+    if (!unknown && refused) return settleOutbound(tx, current, link, moved ? "cancelled" : "refused", moved ? "stop_generation_changed" : code, claimed);
     // No answer, a server error, a rate limit, a refused statement, or a delivery naming another id: try again later.
     await recordPrimaryAgentLinkAudit(tx, {
       companyId: current.companyId, linkId: current.linkId, event: "message_attempt", direction: "outbound",
@@ -521,7 +545,7 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
       localGeneration: current.localGeneration, peerGeneration: current.peerGeneration, ...SYSTEM_ACTOR,
     });
     const [waiting] = await tx.update(primaryAgentLinkMessages).set({
-      inFlightAt: null, nextAttemptAt: retryAt(current.attempts, now), updatedAt: now,
+      inFlightAt: null, nextAttemptAt: retryAt(current.attempts, now), reason: unknown ? UNANSWERED : null, updatedAt: now,
     }).where(messageIn(current)).returning();
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.primaryAgentLinkMessages);
     return waiting ?? null;
@@ -806,11 +830,11 @@ async function receiveMessage({ db, link: verified, envelope }: Parameters<Prima
     if (!evaluation.usable || !evaluation.primaryAgentId) {
       const refusal = evaluation.blocks.some((block) => PRIMARY_AGENT_LINK_STORED_BLOCKS.includes(block)) ? "stopped" : "paused";
       await inboundRefusal(tx, link, messageId, inReplyTo, evaluation.blocks[0] ?? "no_primary_agent", envelope.generation);
-      return { answer: { status: 409, json: { error: refusal === "stopped" ? "This link is stopped." : "This link is paused.", code: refusal } } };
+      return { answer: { status: 409, json: { error: refusal === "stopped" ? "This link is stopped." : "This link is paused.", code: refusal, messageId } } };
     }
     if (!evaluation.pairConfirmed || link.peerGeneration !== envelope.generation || link.stopGeneration !== envelope.peerGeneration) {
       await inboundRefusal(tx, link, messageId, inReplyTo, "stale_generation", envelope.generation);
-      return { answer: { status: 409, json: { error: "This message was sent on generations that are no longer the confirmed ones.", code: "stale_generation", generation: link.stopGeneration } } };
+      return { answer: { status: 409, json: { error: "This message was sent on generations that are no longer the confirmed ones.", code: "stale_generation", generation: link.stopGeneration, messageId } } };
     }
     if (await messagesInLastHour(tx, link) >= PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR) {
       return { answer: { status: 429, json: { error: "Too many messages on this link in the last hour.", code: "link_rate_limited" } } };
@@ -908,7 +932,7 @@ export function startPrimaryAgentLinkMessageWork(
         await attemptDelivery(db, row);
       }
       // An attempt left in flight by a stopped process is unknown, not lost: try it again with the same id.
-      await db.update(primaryAgentLinkMessages).set({ inFlightAt: null, nextAttemptAt: now, updatedAt: now }).where(and(
+      await db.update(primaryAgentLinkMessages).set({ inFlightAt: null, nextAttemptAt: now, reason: UNANSWERED, updatedAt: now }).where(and(
         eq(primaryAgentLinkMessages.state, "not_confirmed"), isNotNull(primaryAgentLinkMessages.inFlightAt),
         lte(primaryAgentLinkMessages.inFlightAt, new Date(now.getTime() - IN_FLIGHT_STALE_MS)),
       ));

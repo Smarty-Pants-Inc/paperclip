@@ -222,13 +222,21 @@ that person, with a standard credential.
 
 - Each server keeps one private thread for the link: the person's, assigned to their
   current primary agent there. Only those two read it, whatever another agent may read
-  for its owner. No grant or feed row names it.
+  for its owner. No grant names it, and no feed row holds its title or
+  text; the rows about a run's box carry its bare id, as for every private task.
 - A delivered message wakes the agent on the other side once. When a primary agent is
   replaced, or the person's membership ends, the thread is taken from it at once: a run
   that still waits is not started. The next agent gets it with the first message after
   the link is made again.
 - A message without an answer is tried again for 24 hours, also after a restart, and is
   delivered once.
+- **What a message's state says.** `delivered`: the other server has it. `cancelled` and
+  `refused`: it does not have it and will not get it. `not_confirmed` with the reason
+  `may_have_arrived`: it left this server and no answer came.
+  A stop does not change that one to `cancelled`. While the link rests nothing is sent;
+  when it is open again the other server is asked once more, and then both sides read the
+  same. A message that server does not have is refused then and does not arrive late.
+  `undelivered`: 24 hours passed without a word from the other server.
 - **An agent answers from the thread at most ten times without a word from its person.**
   Then its send gets `409 waits_for_person`, and the person's page shows
   `waitsForPerson: true`. It goes on once the person writes in the thread, or has the

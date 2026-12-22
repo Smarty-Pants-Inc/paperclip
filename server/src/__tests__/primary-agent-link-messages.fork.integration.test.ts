@@ -1220,6 +1220,76 @@ const support = await getEmbeddedPostgresTestSupport();
     await expect.poll(async () => (await outboxRow(s1, sent.body.messageId)).state, { timeout: 20_000 }).toBe("delivered");
   });
 
+  /** Everything one server knows of a message: its row, its comments and its wakes. */
+  async function sides(p: Awaited<ReturnType<typeof linkedPerson>>, messageId: string) {
+    const own = await outboxRow(s1, messageId);
+    const [there] = await s2.db.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.messageId, messageId));
+    return { sender: [own.state, own.reason], receiver: there?.state ?? null,
+      copies: (await threadComments(s2, p.link2)).filter((comment) => marker(comment)?.messageId === messageId).length, wakes: (await wakes(s2, p.agentTwo)).length };
+  }
+  const own = (s: TestServer, companyId: string, person: string, linkId: string, act: "stop" | "restart") =>
+    request(s.app).post(`/api/companies/${companyId}/primary-agent-links/me/${linkId}/${act}`).set(asPerson(person)).send({});
+
+  it.each(["before the stop", "during the stop"])("does not call a message cancelled when the other server took it and its answer was lost %s", async (when) => {
+    const p = await linkedPerson(when === "before the stop" ? "mona" : "nils");
+    const input = { body: "Did the parcel come?", idempotencyKey: "lost-answer" };
+    s2.beforeAnswer(async (kind) => {
+      if (kind !== "message") return false;
+      if (when === "during the stop") expect((await own(s1, w.a1, p.one, p.link1, "stop")).status).toBe(200);
+      return true;
+    });
+    let sent;
+    try { sent = await send(s1, p.run, p.link1, input); } finally { s2.beforeAnswer(null); }
+    if (when === "before the stop") expect((await own(s1, w.a1, p.one, p.link1, "stop")).status).toBe(200);
+    const id = sent.body.messageId as string;
+    // The sender does not know, and says so; the other server has it.
+    expect(await sides(p, id)).toEqual({ sender: ["not_confirmed", "may_have_arrived"], receiver: "delivered", copies: 1, wakes: 1 });
+    const copy = (await threadComments(s1, p.link1)).find((comment) => marker(comment)?.messageId === id);
+    expect(marker(copy!)).toMatchObject({ state: "not_confirmed" });
+    // Nothing leaves while the link is stopped, also when somebody looks again.
+    let calls = 0;
+    s2.beforeAnswer(async (kind) => { if (kind === "message") calls += 1; return false; });
+    try {
+      await s1.db.update(primaryAgentLinkMessages).set({ nextAttemptAt: new Date(0) }).where(eq(primaryAgentLinkMessages.messageId, id));
+      type Work = Parameters<Parameters<typeof startPrimaryAgentLinkMessageWork>[1]["register"]>[1];
+      let work: Work | undefined;
+      startPrimaryAgentLinkMessageWork(s1.db, { register: ((_queue: string, registered: Work) => { work = registered; return {}; }) as never },
+        { wakeup: heartbeatService(s1.db).wakeup as never });
+      await work!.run(new AbortController().signal);
+      await send(s1, p.run, p.link1, input);
+      expect(calls).toBe(0);
+      expect((await sides(p, id)).sender).toEqual(["not_confirmed", "may_have_arrived"]);
+      // Open again: one question, and both sides read the same.
+      expect((await own(s1, w.a1, p.one, p.link1, "restart")).status).toBe(200);
+      const asked = await send(s1, p.run, p.link1, input);
+      expect(asked.body, JSON.stringify(asked.body)).toMatchObject({ messageId: id, state: "delivered", replayed: true });
+    } finally { s2.beforeAnswer(null); }
+    expect(await sides(p, id)).toEqual({ sender: ["delivered", null], receiver: "delivered", copies: 1, wakes: 1 });
+  });
+
+  it("a message without an answer that the other server never got ends cancelled after a stop and a restart, and does not arrive", async () => {
+    const p = await linkedPerson("oona");
+    const input = { body: "Is the gate locked?", idempotencyKey: "never-got" };
+    // Something between the servers takes the call and passes nothing on.
+    await s2.close();
+    const swallow = createServer((req) => { req.on("data", () => undefined); req.on("end", () => req.socket.destroy()); });
+    swallow.listen(Number(new URL(s2.origin).port), "127.0.0.1");
+    await once(swallow, "listening");
+    let sent;
+    try { sent = await send(s1, p.run, p.link1, input); } finally {
+      swallow.closeAllConnections();
+      await new Promise<void>((resolve) => swallow.close(() => resolve()));
+      await s2.reopen();
+    }
+    const id = sent.body.messageId as string;
+    expect((await own(s1, w.a1, p.one, p.link1, "stop")).status).toBe(200);
+    expect(await sides(p, id)).toEqual({ sender: ["not_confirmed", "may_have_arrived"], receiver: null, copies: 0, wakes: 0 });
+    expect((await own(s1, w.a1, p.one, p.link1, "restart")).status).toBe(200);
+    const asked = await send(s1, p.run, p.link1, input);
+    expect(asked.body, JSON.stringify(asked.body)).toMatchObject({ messageId: id, state: "cancelled", reason: "stop_generation_changed" });
+    expect(await sides(p, id)).toEqual({ sender: ["cancelled", "stop_generation_changed"], receiver: null, copies: 0, wakes: 0 });
+  });
+
   it("a failed statement leaves this layer without the message, whichever road called", async () => {
     const p = await linkedPerson("lou");
     await s1.db.execute(sql`create function refuse_zinnia() returns trigger language plpgsql as $$ begin

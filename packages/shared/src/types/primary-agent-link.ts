@@ -130,7 +130,8 @@ export type PrimaryAgentLinkRefusalCode =
 
 /**
  * The settlement of one message in one direction: written once per link, direction and message. A message
- * whose acknowledgement was lost is "unknown" in the outbox until it is reconciled; that is not a settlement.
+ * whose acknowledgement was lost is `not_confirmed`, with the reason `may_have_arrived`, until the other half has said
+ * whether it has it; that is not a settlement.
  */
 export const PRIMARY_AGENT_LINK_MESSAGE_SETTLEMENTS = ["delivered", "refused", "cancelled", "undelivered"] as const;
 export type PrimaryAgentLinkMessageSettlement = (typeof PRIMARY_AGENT_LINK_MESSAGE_SETTLEMENTS)[number];
