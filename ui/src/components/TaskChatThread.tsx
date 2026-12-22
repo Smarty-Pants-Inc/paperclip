@@ -2181,7 +2181,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if ((!nativeHydrated(run.id) &&
         !(historyWaitExpired && isTerminalRunStatus(run.status) && !nativeEventsAreInitiallyHydrating)) ||
         (!["queued", "scheduled_retry"].includes(run.status) && !logHydrated(run.id) && logsAreInitiallyHydrating)) {
-        next.delete(run.id);
+        // A running reply's log grows while it is read, which can take long. Its own events are complete by now: draw
+        // them alone until the log is read, never a half-read log.
+        const events = run.status === "running" && nativeHydrated(run.id) && !nativeTranscriptErrorsByRun.has(run.id)
+          ? nativeTranscriptByRun.get(run.id) : undefined;
+        if (events?.length) next.set(run.id, events);
+        else next.delete(run.id);
         continue;
       }
       const nativeTranscript = nativeTranscriptByRun.get(run.id) ?? [];
