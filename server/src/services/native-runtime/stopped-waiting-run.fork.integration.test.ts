@@ -8,7 +8,7 @@ import { agents, authUsers, companies, companyMemberships, createDb, environment
   issueComments, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { admitExplicitNativeContinuation } from "../explicit-native-continuation.js";
-import { nativeRunOnlyWaitedForPredecessor, PREDECESSOR_WAIT_ENDED, PROCESS_START_REQUESTED } from "../native-local-process-stop.js";
+import { nativeRunOnlyWaitedForPredecessor, PREDECESSOR_WAIT_ENDED, PROCESS_START_REQUESTED, waitedRunActedForWriter } from "../native-local-process-stop.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("a message after a run that only waited for the turn before it", () => {
@@ -42,7 +42,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(heartbeatRuns).values([
       { ...native, id: before, nativeSessionId: otherSession ? randomUUID() : session, status: predecessor, createdAt: at(11), startedAt: at(11),
         finishedAt: predecessor === "running" ? null : at(9), processStartedAt: runnerStartedAt },
-      { ...native, id: runId, nativeSessionId: session, status: "cancelled", createdAt: at(5), startedAt: at(5), finishedAt: at(4), errorCode: "cancelled",
+      { ...native, id: runId, nativeSessionId: session, status: "cancelled", createdAt: at(5), startedAt: at(5), finishedAt: at(4), errorCode: "cancelled", responsibleUserId: person,
         processStartedAt: new Date(runnerStartedAt.getTime() + startedMsLater), resultJson: { cancelledByActorType: "user", cancelledByUserId: person,
           executionCancellation: { state: "requested", requestedAt: at(4).toISOString() } },
         // Stopped while it was being prepared: the run had not chosen its runtime, and carries nothing of a session.
@@ -62,7 +62,7 @@ const support = await getEmbeddedPostgresTestSupport();
     let wait: string | null = null;
     const admitted = await admitExplicitNativeContinuation({ db, companyId, issueId, agentId, actorType: "user", actorId: person,
       reason: "issue_commented", commentId, successorRunId: randomUUID(), dryRun: true, onBlocked: reason => { wait = reason; } });
-    return { runId, admitted, wait, onlyWaited: await nativeRunOnlyWaitedForPredecessor(db, { companyId, runId }) };
+    return { companyId, issueId, person, runId, admitted, wait, onlyWaited: await nativeRunOnlyWaitedForPredecessor(db, { companyId, runId }) };
   }
 
   it("starts although that turn's Runner still lives on this machine", async () => {
@@ -90,5 +90,24 @@ const support = await getEmbeddedPostgresTestSupport();
     ["the run it was copied from has not ended", { predecessor: "running" }],
   ])("waits for the process as before when %s", async (_why, shape) => {
     expect(await stoppedFollowUp(shape)).toMatchObject({ onlyWaited: false, admitted: null, wait: "process_running" });
+  });
+
+  // The person's own words, asked for by that person: nothing less. With "send now" one person can send another one's waiting
+  // message on, and then the words are still the other one's.
+  it.each<[string, { asks: "Avery" | "Blake" | "nobody"; wrote?: "Avery" | "Blake" }, boolean]>([
+    ["Avery writes herself", { asks: "Avery", wrote: "Avery" }, true],
+    ["Blake writes himself", { asks: "Blake", wrote: "Blake" }, false],
+    ["Avery sends Blake's waiting message on", { asks: "Avery", wrote: "Blake" }, false],
+    ["Blake sends Avery's waiting message on", { asks: "Blake", wrote: "Avery" }, false],
+    ["the server goes on by itself", { asks: "nobody" }, true],
+    ["the server takes up Blake's words", { asks: "nobody", wrote: "Blake" }, false],
+  ])("goes on in the conversation of the person the waiting run acted for, or not: %s", async (_who, { asks, wrote }, goesOn) => {
+    const f = await stoppedFollowUp({}), blake = randomUUID();
+    await db.insert(authUsers).values({ id: blake, name: "Blake", email: `${blake}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    const id = { Avery: f.person, Blake: blake, nobody: null };
+    const [comment] = wrote ? await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "user",
+      authorUserId: id[wrote], body: "Only June, please." }).returning() : [];
+    expect(await waitedRunActedForWriter(db, { companyId: f.companyId, runId: f.runId, byPerson: asks !== "nobody", personId: id[asks],
+      commentId: comment?.id ?? null })).toBe(goesOn);
   });
 });

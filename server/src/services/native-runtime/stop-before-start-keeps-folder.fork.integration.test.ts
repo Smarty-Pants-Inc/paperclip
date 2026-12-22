@@ -1,7 +1,10 @@
 // Fork: a person's Stop on a run whose Runner was never launched has written nothing, so it costs neither the task's
 // folder nor its conversation. Real Stop route, queue, worker, PostgreSQL, executor and Runner. The provider is a
 // stand-in at its plug-in's RPC edge: a test holds or refuses exactly the named transfer, and nothing else.
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
@@ -172,7 +175,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
   }), 240_000);
 
   /** A start that is stopped while the server still prepares it: its row says legacy, and it has written nothing. */
-  async function stoppedWhilePrepared() {
+  async function stoppedWhilePrepared(beforeStop?: () => void | Promise<void>) {
     await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"idleTimeoutMs":12000}'::jsonb` }).where(eq(agents.id, t.agentId));
     const first = await firstTurn();
     let refusing = true, refused = 0;
@@ -186,6 +189,7 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     await expect.poll(() => refused, { timeout: 60_000 }).toBeGreaterThan(idle);
     const run = (await t.runs()).at(-1)!;
     expect(run).toMatchObject({ status: "running", runtimeMode: "legacy", executionStage: "preparing" });
+    await beforeStop?.();
     expect((await stop(run.id)).status).toBe(200);
     return { first, run, draining };
   }
@@ -206,26 +210,53 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
   /** The half-minute pass over what an ended owner left behind, as index.ts runs it. Its report on the unsaved folders. */
   const ownershipPass = async () => (await runOwnershipReconciliationPass(t.db, { state: createOwnershipReportState(), record: true }))
     .kinds.find(kind => kind.kind === "remote_workspace_unsaved_files")!;
+  /** The same pass on another server: a process of its own, which shares nothing with this one but the database. */
+  async function ownershipPassElsewhere(): ReturnType<typeof ownershipPass> {
+    const here = (path: string) => fileURLToPath(new URL(path, import.meta.url));
+    const { stdout } = await promisify(execFile)(process.execPath, [here("../../../node_modules/tsx/dist/cli.mjs"),
+      here("../../__tests__/helpers/ownership-pass-process.fork.ts"), fixture.current.temporary.connectionString], { timeout: 60_000, maxBuffer: 16 << 20 });
+    return JSON.parse(stdout.split("\n").find(line => line.startsWith("OWNERSHIP "))!.slice("OWNERSHIP ".length));
+  }
+  /** The box provider answers nothing until it is let go, so a run that needs it to wind down stays at work. */
+  function slowProvider() {
+    const manager = t.pluginWorkerManager as unknown as { call: (...args: unknown[]) => Promise<unknown> }, call = manager.call;
+    let release!: () => void, asked = 0;
+    const over = new Promise<void>(resolve => { release = resolve; });
+    manager.call = async (...args) => { asked++; await over; return call(...args); };
+    return { asked: () => asked, letGo: () => { manager.call = call; release(); } };
+  }
   const ownerAtWork = async (runId: string) => (await t.db.select({ held: runOwnerFenceHeldSql() }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.held;
   const folder = async () => (await workspace()).metadata as { remoteWorkspace: { dirty: boolean; writerRunId: string | null }; remoteWorkspaceAbandonedEpochs?: unknown };
 
   // The pass comes every half minute, whatever a stopped run is still doing. With a slow provider that takes longer than one round.
-  boxIt("keeps folder and conversation when the ownership pass comes while the stopped run still winds down", () => onTask(true, async () => {
-    const { first, run, draining } = await stoppedWhilePrepared();
-    const { verdicts, settled } = await ownershipPass();
-    expect(await ownerAtWork(run.id), "the pass came while its owner was still at work").toBe(true);
-    expect.soft({ gone: verdicts.gone, settled }).toEqual({ gone: 1, settled: 0 });
-    expect.soft((await folder()).remoteWorkspaceAbandonedEpochs, "the folder was given up").toBeUndefined();
-    letGo();
-    await draining;
-    // The next rounds, once it is done.
-    await ownershipPass();
-    expect.soft((await folder()).remoteWorkspaceAbandonedEpochs, "the folder was given up").toBeUndefined();
-    await t.say("Only April, please.");
-    expect.soft(await answered("Only April, please."), "ms until the message was heard").toBeLessThan(28_000);
-    await expectKept(first, "Only April, please.", 2);
-    expect(await ownershipPass(), "nothing is left to settle").toMatchObject({ inProgress: 0, settled: 0 });
-  }), 240_000);
+  boxIt.each(["the same server", "another server"] as const)(
+    "keeps folder and conversation when the ownership pass of %s comes while the stopped run still winds down", where => onTask(true, async () => {
+      const pass = where === "another server" ? ownershipPassElsewhere : ownershipPass;
+      let provider: ReturnType<typeof slowProvider> | undefined;
+      try {
+        const { first, run, draining } = await stoppedWhilePrepared(async () => {
+          // This server makes the same pass by its own clock. It rests here, so that the pass is the other server's.
+          if (where === "another server") await stopServer();
+          provider = slowProvider();
+        });
+        await expect.poll(() => provider!.asked(), { timeout: 30_000 }).toBeGreaterThan(0);
+        const { verdicts, settled } = await pass();
+        expect(await ownerAtWork(run.id), "the pass came while its owner was still at work").toBe(true);
+        expect.soft({ gone: verdicts.gone, settled }).toEqual({ gone: 1, settled: 0 });
+        expect.soft((await folder()).remoteWorkspaceAbandonedEpochs, "the folder was given up").toBeUndefined();
+        letGo();
+        provider!.letGo();
+        await draining;
+        // The next round, once it is done.
+        await pass();
+        if (where === "another server") await startServer();
+        expect.soft((await folder()).remoteWorkspaceAbandonedEpochs, "the folder was given up").toBeUndefined();
+        await t.say("Only April, please.");
+        expect.soft(await answered("Only April, please."), "ms until the message was heard").toBeLessThan(28_000);
+        await expectKept(first, "Only April, please.", 2);
+        expect(await pass(), "nothing is left to settle").toMatchObject({ inProgress: 0, settled: 0 });
+      } finally { provider?.letGo(); }
+    }), 240_000);
 
   // As before. A server that died in the middle leaves exactly this: the run still being prepared, and a fence that ran out.
   boxIt.each([["hands a folder on that is proven to be as it was saved", true], ["gives a folder up that is not proven to be as it was saved", false]] as const)(
@@ -274,6 +305,8 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
       expect(await t.heard("Only June, please.")).toBe(1);
       expect.soft(last.nativeSessionId === first.nativeSessionId, seen).toBe(conversations === 1);
       expect.soft(new Set((await t.opens()).map(open => open.thread)).size, seen).toBe(conversations);
-      expect.soft((await t.turns()).at(-1)!.before, "the turns it knows").toBe(conversations === 1 ? 1 : 0);
+      // The server can try the failed start again first. Then its message is one of the turns before.
+      const turns = await t.turns();
+      expect.soft(turns.at(-1)!.before, "the turns it knows").toBe(conversations === 1 ? turns.length - 1 : 0);
     }), 480_000);
 });
