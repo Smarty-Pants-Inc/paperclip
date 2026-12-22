@@ -2,13 +2,29 @@ import { companySecrets, routineRevisions, routineRuns, routines, type Db } from
 import { envBindingSecretRefSchema, type RoutineRevisionSnapshotV1 } from "@paperclipai/shared";
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 
+/**
+ * Fork: the runner's own settings come from the agent or its environment, never from a project or a routine,
+ * whoever saved them there. PAPERCLIP_PI_PROVIDERS stays: it is documented for the older Pi adapter.
+ */
+export function isAgentScopeName(name: string): boolean {
+  const upper = name.toUpperCase();
+  return upper.startsWith("PAPERCLIP_PI_") && upper !== "PAPERCLIP_PI_PROVIDERS";
+}
+
+/** Fork: the names mergeExecutionEnv leaves out of these project and routine values. */
+export function executionEnvNamesLeftOut(...scopes: Array<Record<string, unknown>>): string[] {
+  return [...new Set(scopes.flatMap(scope => Object.keys(scope)))].filter(isAgentScopeName).sort();
+}
+
 export function mergeExecutionEnv<T>(scopes: {
   environment: Record<string, T>;
   agent: Record<string, T>;
   project: Record<string, T>;
   routine: Record<string, T>;
 }): Record<string, T> {
-  return { ...scopes.environment, ...scopes.agent, ...scopes.project, ...scopes.routine };
+  const work = Object.fromEntries(Object.entries({ ...scopes.project, ...scopes.routine })
+    .filter(([name]) => !isAgentScopeName(name)));
+  return { ...scopes.environment, ...scopes.agent, ...work };
 }
 
 type RoutineExecutionOrigin = { originKind: string | null; originId: string | null; originRunId: string | null };
