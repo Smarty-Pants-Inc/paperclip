@@ -21,7 +21,8 @@ import { models } from "@paperclipai/adapter-codex-local";
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 export function piCrashFixture() {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" | "policy" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat") {
+  async function task(firstFault: "exit" | "timeout" | "policy" | "cut" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat",
+    beforeCut?: (input: { db: ReturnType<typeof createDb>; companyId: string; agentId: string; issueId: string; owner: string; runId: string }) => Promise<void>) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -35,11 +36,17 @@ const { spawn } = require('node:child_process');
 const { appendFileSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
+const cut = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cut';
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
-  ...(policy ? ['--fail-turn-immediately'] : ['--terminal-result-file', ${JSON.stringify(report)}]), '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  ...(policy || cut ? ['--fail-turn-immediately'] : ['--terminal-result-file', ${JSON.stringify(report)}]), '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const requests = new Map();
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
+  // Pi's proxy emits a cancelled turn without an error after the final history
+  // seal succeeds but a refused boundary already aborted the turn.
+  if (cut && frame.method === 'turn/completed') {
+    frame.params.turn = { id: frame.params.turn.id, status: 'cancelled' };
+  }
   // Pi reports the refusal on the failed turn, not on thread/resume.
   if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
     const code = 'provider_policy_refusal', message = 'Provider declined this request.';
@@ -142,6 +149,11 @@ child.on('exit', code => process.exit(code ?? 0));
       },
         recoverSession: async (session, options) => {
           const result = await (await backend).recoverSession!(session, options);
+          if (result.recovered && beforeCut) {
+            const hook = beforeCut;
+            beforeCut = undefined;
+            await hook({ db, companyId, agentId, issueId, owner, runId: execution.binding.runId });
+          }
           if (result.recovered) await edits.afterResume?.();
           if (result.failureClass === "provider_process_crashed" && (duringCrash === "publication" || duringCrash === "reset")) {
             // Hold just this wake, not the issue or the session. failRun waits in setWakeupStatus
@@ -208,7 +220,10 @@ child.on('exit', code => process.exit(code ?? 0));
     const [, crashed] = compaction ? await drain() : await wake();
     if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
     expect(crashed?.nativeSessionId).toBe(first!.nativeSessionId);
-    if (firstFault === "policy") {
+    if (firstFault === "cut") {
+      expect(crashed?.status, crashed?.error ?? "cancelled turn").toBe("cancelled");
+      await writeFile(mode, "ok");
+    } else if (firstFault === "policy") {
       expect(crashed).toMatchObject({ status: "failed", resultJson: { finalizationReasonCode: "provider_policy_refusal",
         providerFailure: { providerCode: "provider_policy_refusal" } } });
       await writeFile(mode, "ok");
