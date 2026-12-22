@@ -102,7 +102,8 @@ function assertCanManageInstanceSettings(req: Request) {
 // The operator's list spans companies. Never send it to members or copy it to company activity.
 function visibleExperimental(settings: InstanceExperimentalSettingsWithManaged, req?: Request) {
   if (req && canManageInstanceSettings(req)) return settings;
-  const { principalAgentIds: _privateIds, ...visible } = settings;
+  // Fork: keep the operator's rollout switch out of tenant settings and activity.
+  const { principalAgentIds: _privateIds, enableCodexResumeTimeoutRecovery: _resume, ...visible } = settings;
   return visible;
 }
 
@@ -277,7 +278,8 @@ export function instanceSettingsRoutes(
     validate(patchInstanceExperimentalSettingsSchema),
     async (req, res) => {
       assertCanManageExperimentalSettings(req);
-      if ("principalAgentIds" in req.body) assertCanManageInstanceSettings(req);
+      // Fork: enabling this requires knowing the version of every controller.
+      if ("principalAgentIds" in req.body || "enableCodexResumeTimeoutRecovery" in req.body) assertCanManageInstanceSettings(req);
       // Hiding the whole Experimental page floors every toggle; otherwise
       // only individually hidden keys are floored.
       const hidden = getHiddenSettings();

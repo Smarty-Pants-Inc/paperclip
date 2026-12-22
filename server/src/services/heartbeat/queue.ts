@@ -22,6 +22,7 @@ import {
 } from "./run-admission.js";
 import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwnsAutomaticWake, isFreshIsolatedContinuationWake, requiresCrashResume, nativeSessionUntouchedBySourceRun, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
+import { codexResumeRefusal, codexTaskCurrent, type CodexRelease } from "../native-runtime/codex-resume-decision.fork.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
@@ -5702,6 +5703,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
           delete enrichedContextSnapshot.requireSameSession;
+          delete enrichedContextSnapshot.codexResumeDecision;
           delete enrichedContextSnapshot.settledDependencyDecision;
           delete enrichedContextSnapshot.savedPersonDecision;
           delete enrichedContextSnapshot.crashStatusVersion;
@@ -5817,7 +5819,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // recorded (active or already finished, from a person's Retry or
             // saved input) consumes it, and a task that moved to review gets none.
             keptCrash = requiresCrashResume(action.evidence);
-            const staleCrash = keptCrash && !crashDecisionCurrent(issue, action.evidence);
+            // Fork: no caller-supplied wake fields authorize a Codex recovery.
+            const codex = parseObject(action.evidence.freshContinuation).codexRelease as CodexRelease | undefined;
+            const staleCrash = (keptCrash && !crashDecisionCurrent(issue, action.evidence)) ||
+              !!codex && (codex.sourceRunId !== sourceRunId || !codexTaskCurrent(issue, codex));
             // A run stood down before any work (a dispatch refusal or a
             // pre-dispatch resource wait) never continued it.
             const freshRecordedAt = readNonEmptyString(parseObject(action.evidence.freshContinuation).recordedAt);
@@ -5855,6 +5860,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               reconciledRestoreRetryCount = executionFailureRetryCount(reconciledRun!);
             }
             reconciledSourceRunId = sourceRunId;
+            if (codex) {
+              const refusal = await codexResumeRefusal(tx as unknown as Db, { companyId: issue.companyId, agentId, issueId: issue.id }, codex);
+              if (refusal) {
+                await blockForProviderCrash(tx as unknown as Db, issue, action, sourceRunId, refusal, new Date());
+                await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: issue.companyId,
+                  primaryId: action.id, delivery: "invalidated" });
+                return { kind: "skipped" as const };
+              }
+              enrichedContextSnapshot.codexResumeDecision = codex;
+            }
             if (keptCrash) {
               if (!await crashSourceStillSaved(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id,
                 agentId, runId: sourceRunId })) {
@@ -5952,9 +5967,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
           const pendingContinuation = maintenance && shouldCheckUndeliveredContinuation ? await readPending() : readyContinuation;
+          // Fork: an automatic signal attributed to an editor cannot take a
+          // Codex delivery. A person's own input uses its independent authority,
+          // not the failed run's retry link or historical session.
+          if (pendingContinuation?.codexRelease && source === "automation" && !wakeCommentId &&
+              !taskRetryActorId && !opts.failedRunId && !hasIndependentConversationWakeCause()) return { kind: "skipped" as const };
           // Run detail names one failed run. Never substitute another run's crash decision.
-          const continuationToDeliver = pendingContinuation?.requireSameSession && opts.failedRunId &&
-            opts.failedRunId !== pendingContinuation.sourceRunId ? null : pendingContinuation;
+          const continuationToDeliver = pendingContinuation?.codexRelease || (pendingContinuation?.requireSameSession && opts.failedRunId &&
+            opts.failedRunId !== pendingContinuation.sourceRunId) ? null : pendingContinuation;
           if (continuationToDeliver) {
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
             // Move Forward and run-detail Retry both request fresh implicitly. Never withdraw /new.
@@ -7327,7 +7347,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,
-            allowRunCoalescing: opts.allowRunCoalescing,
+            // A revocable automatic attempt cannot consume a person's queued input.
+            allowRunCoalescing: enrichedContextSnapshot.codexResumeDecision ? false : opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
             queuedCommentInterruptId: opts.queuedCommentInterruptId,
@@ -7359,7 +7380,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             resolveResponsibleUserId: () => resolveQueuedResponsibleUserId(issue, tx),
             async recordContinuationDelivery(runId) {
               // Bind an automatic crash continuation to its run before dispatch can read the decision.
-              if (ownsReconstructionContinuation || (keptCrash && reconciledSourceRunId)) {
+              if (ownsReconstructionContinuation || ((keptCrash || enrichedContextSnapshot.codexResumeDecision) && reconciledSourceRunId)) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
                   continuationDelivery: "delivered", continuationRunId: runId,
                 })}::jsonb` }).where(and(eq(issueRecoveryActions.companyId, issue.companyId),

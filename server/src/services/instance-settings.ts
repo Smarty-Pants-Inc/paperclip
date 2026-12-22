@@ -58,7 +58,7 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq, is } from "drizzle-orm";
+import { eq, is, sql } from "drizzle-orm";
 import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
@@ -317,6 +317,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableCodeMode: parsed.data.enableCodeMode ?? false,
       // Absent while unset, so the settings object stays as it was before the key existed.
       ...(parsed.data.principalAgentIds ? { principalAgentIds: parsed.data.principalAgentIds } : {}),
+      // Fork: preserve the old settings shape unless explicitly enabled.
+      ...(parsed.data.enableCodexResumeTimeoutRecovery ? { enableCodexResumeTimeoutRecovery: true } : {}),
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
@@ -738,7 +740,11 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         const rows = await tx
           .update(instanceSettings)
           .set({
-            experimental: { ...nextExperimental },
+            // Fork: a concurrent unrelated edit must not restore a stale rollout choice.
+            experimental: Object.hasOwn(patch, "enableCodexResumeTimeoutRecovery") ? { ...nextExperimental }
+              : sql`(${JSON.stringify(nextExperimental)}::jsonb - 'enableCodexResumeTimeoutRecovery') ||
+                  case when ${instanceSettings.experimental}->'enableCodexResumeTimeoutRecovery' = 'true'::jsonb
+                    then '{"enableCodexResumeTimeoutRecovery":true}'::jsonb else '{}'::jsonb end`,
             updatedAt: now,
           })
           .where(eq(instanceSettings.id, current.id))

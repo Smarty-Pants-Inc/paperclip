@@ -3,6 +3,7 @@ import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, nativeR
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "../issue-dependency-wakeups.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
+import { codexDecision, codexTaskCurrent } from "./codex-resume-decision.fork.js";
 
 /**
  * A native run that stops before it finishes on its assignee's open task leaves a terminal hold. The system owns
@@ -44,9 +45,12 @@ export function automaticTurnStillOwned(task: Pick<typeof issues.$inferSelect, k
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId" | "contextSnapshot" | "wakeupRequestId">) {
   const context = run.contextSnapshot ?? {};
   const dependency = settledDependencyDecision(run);
-  if (!dependency && !automaticCrashResume(context)) return true;
+  // Fork: checkout advances the recorded Codex release once. A later board decision wins.
+  const codex = codexDecision(run);
+  if (!codex && !dependency && !automaticCrashResume(context)) return true;
   if (!task || task.id !== context.issueId || task.assigneeAgentId !== run.agentId ||
       task.executionRunId !== run.id || task.checkoutRunId !== run.id) return false;
+  if (codex) return codexTaskCurrent(task, codex, true);
   return dependency ? task.status === "in_progress" && task.statusVersion === dependencyCheckoutVersion(dependency)
     && task.lastStatusDecisionId === dependency.lastStatusDecisionId : crashDecisionCurrent(task, context);
 }
