@@ -1,5 +1,6 @@
 import type { ConnectionReplay } from "../connection-instructions.js";
-import { needsLegacyGateway } from "../native-runtime/app-tool-contract.js";
+import { needsLegacyGateway, usesLiveApps } from "../native-runtime/app-tool-contract.js";
+import { selectHindsightPagesTools } from "../native-runtime/hindsight-pages-controller.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
 import { readClaimedNativeStopRecovery } from "../native-runtime/native-cancellation-request.js";
@@ -36,6 +37,7 @@ import {
   paperclipApiBaseUrl,
   createAdapterRuntimeMcpAccess,
   createManagedMcpRunConfig,
+  openRunStepMcpGateway,
   revokeHeartbeatRunGatewayTokens,
 } from "./run-preparation.js";
 import {
@@ -892,6 +894,15 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               toolRefreshOnResume: input.runtime.toolRefreshOnResume,
               allowPiConnectionNotice: input.runtime.allowPiConnectionNotice,
               piLegacyMcpDigest: input.runtime.piLegacyMcpDigest,
+              // Fork: live apps reach the agent without a gateway of the run, so the Pages step opens its own, with the page tools only.
+              ...(usesLiveApps(nativeExecution) ? { openHindsightPagesGateway: () => openRunStepMcpGateway({
+                db, agent, runId: run.id, selectTools: selectHindsightPagesTools,
+                runIdentity: {
+                  issueId: boundRunIssueId({ nativeIssueId: run.nativeIssueId, issueId: run.issueId, contextSnapshot: context }) ?? issueId ?? null,
+                  responsibleUserId: run.responsibleUserId ?? null,
+                  activeIdentityContextId: run.activeIdentityContextId ?? null,
+                },
+              }) } : {}),
               allowPiInstructionChange: input.runtime.allowPiInstructionChange,
               allowPiSkillVersionChange: input.runtime.allowPiSkillVersionChange,
               conversationMode: isConversation(issueContext),

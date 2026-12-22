@@ -1035,7 +1035,8 @@ function sessionIdFromGatewayToken(token: string) {
   return match?.[1] ?? null;
 }
 
-function namedGatewayTokenId(token: string) {
+// Fork: exported, so the holder of one key can revoke exactly that key.
+export function namedGatewayTokenId(token: string) {
   const match = token.match(/^pcgw_([0-9a-fA-F-]{36})\.[A-Za-z0-9_-]+$/);
   return match?.[1] ?? null;
 }
