@@ -13,8 +13,10 @@
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-lost-lease.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unreachable.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-writers.fork.integration.test.ts",
+  "server/src/__tests__/runner-program-by-environment.fork.integration.test.ts",
   "server/src/__tests__/startup-stop-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/startup-stop-keeps-conversation.fork.integration.test.ts",
+  "server/src/realtime/runner-dial-window.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-owner-handover.fork.integration.test.ts",
   "server/src/__tests__/stop-during-warm-attach-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
@@ -27,7 +29,9 @@
   "server/src/__tests__/policy-refusal-comment.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-session.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-authority-epoch-archive.fork.integration.test.ts",
   "server/src/services/native-runtime/native-failed-first-run-session-continuity.fork.integration.test.ts",
+  "server/src/services/heartbeat/restart-recovery-kept-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/native-retired-runner-reattach.integration.test.ts",
   "server/src/services/native-runtime/remote-runner-monitor-reconnect.fork.integration.test.ts",
   "server/src/services/native-runtime/native-codex-runner.fork-streamed-text.integration.test.ts",
@@ -37,8 +41,11 @@
   "server/src/services/native-runtime/native-adopted-runner-exit-continuation.pi.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-declared-pack-successor.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-pack-successor-cold-resume.fork.integration.test.ts",
+  "server/src/services/native-runtime/pi-pack-successor-driver-path.fork.integration.test.ts",
   "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts",
   "server/src/__tests__/new-session-reason-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/native-new-session-reason.fork.integration.test.ts",
-  "server/src/__tests__/pi-live-app-upgrade.fork.integration.test.ts"
+  "server/src/__tests__/pi-live-app-upgrade.fork.integration.test.ts",
+  "server/src/__tests__/moved-task-first-preparation.fork.integration.test.ts",
+  "server/src/__tests__/moved-task-first-preparation-edges.fork.integration.test.ts"
 ]

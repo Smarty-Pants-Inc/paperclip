@@ -1,6 +1,6 @@
 {
-  "id": "224cc24b-b3a3-4e38-9a96-81e3ae1b04d2",
-  "prevId": "7671aaad-ada5-4fa2-9a94-d2d2aaf19c85",
+  "id": "4d27bf2c-95d3-4cff-a11a-735cf6696fe6",
+  "prevId": "763f03eb-0e0a-486c-a1fc-177f7e1c6dc4",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -4450,6 +4450,34 @@
           ],
           "isUnique": false,
           "where": "\"agent_wakeup_requests\".\"run_id\" IS NOT NULL",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_wakeup_requests_human_assignment_idx": {
+          "name": "agent_wakeup_requests_human_assignment_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "left(coalesce(\"payload\"->>'issueId', \"payload\"->>'taskId',\n        \"payload\"->'_paperclipWakeContext'->>'issueId', \"payload\"->'_paperclipWakeContext'->>'taskId'), 36)",
+              "asc": true,
+              "isExpression": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"agent_wakeup_requests\".\"run_id\" IS NULL AND \"agent_wakeup_requests\".\"reason\" = 'issue_human_assignment' AND \"agent_wakeup_requests\".\"status\" = 'completed'",
           "concurrently": true,
           "method": "btree",
           "with": {}
@@ -60568,6 +60596,326 @@
       },
       "isRLSEnabled": false
     },
+    "public.primary_agent_link_messages": {
+      "name": "primary_agent_link_messages",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "link_id": {
+          "name": "link_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "direction": {
+          "name": "direction",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "message_id": {
+          "name": "message_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "in_reply_to_message_id": {
+          "name": "in_reply_to_message_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "body_sha256": {
+          "name": "body_sha256",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "comment_id": {
+          "name": "comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "state": {
+          "name": "state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "reason": {
+          "name": "reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "local_generation": {
+          "name": "local_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "peer_generation": {
+          "name": "peer_generation",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_task_id": {
+          "name": "source_task_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "source_run_id": {
+          "name": "source_run_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "sender_agent_id": {
+          "name": "sender_agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "attempts": {
+          "name": "attempts",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "next_attempt_at": {
+          "name": "next_attempt_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_attempt_at": {
+          "name": "last_attempt_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "in_flight_at": {
+          "name": "in_flight_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "deadline_at": {
+          "name": "deadline_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "wake_state": {
+          "name": "wake_state",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "wake_request_id": {
+          "name": "wake_request_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "settled_at": {
+          "name": "settled_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        }
+      },
+      "indexes": {
+        "primary_agent_link_messages_message_uq": {
+          "name": "primary_agent_link_messages_message_uq",
+          "columns": [
+            {
+              "expression": "link_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "direction",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "message_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "primary_agent_link_messages_company_link_created_idx": {
+          "name": "primary_agent_link_messages_company_link_created_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "link_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "primary_agent_link_messages_outbox_idx": {
+          "name": "primary_agent_link_messages_outbox_idx",
+          "columns": [
+            {
+              "expression": "next_attempt_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"primary_agent_link_messages\".\"state\" = 'not_confirmed'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "primary_agent_link_messages_pending_wake_idx": {
+          "name": "primary_agent_link_messages_pending_wake_idx",
+          "columns": [
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "where": "\"primary_agent_link_messages\".\"wake_state\" = 'pending'",
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "primary_agent_link_messages_company_id_companies_id_fk": {
+          "name": "primary_agent_link_messages_company_id_companies_id_fk",
+          "tableFrom": "primary_agent_link_messages",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "primary_agent_link_messages_link_id_primary_agent_links_id_fk": {
+          "name": "primary_agent_link_messages_link_id_primary_agent_links_id_fk",
+          "tableFrom": "primary_agent_link_messages",
+          "tableTo": "primary_agent_links",
+          "columnsFrom": [
+            "link_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "primary_agent_link_messages_comment_id_issue_comments_id_fk": {
+          "name": "primary_agent_link_messages_comment_id_issue_comments_id_fk",
+          "tableFrom": "primary_agent_link_messages",
+          "tableTo": "issue_comments",
+          "columnsFrom": [
+            "comment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "primary_agent_link_messages_sender_agent_id_agents_id_fk": {
+          "name": "primary_agent_link_messages_sender_agent_id_agents_id_fk",
+          "tableFrom": "primary_agent_link_messages",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "sender_agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "primary_agent_link_messages_direction_check": {
+          "name": "primary_agent_link_messages_direction_check",
+          "value": "\"primary_agent_link_messages\".\"direction\" in ('outbound', 'inbound')"
+        },
+        "primary_agent_link_messages_state_check": {
+          "name": "primary_agent_link_messages_state_check",
+          "value": "\"primary_agent_link_messages\".\"state\" in ('not_confirmed', 'delivered', 'refused', 'cancelled', 'undelivered')"
+        },
+        "primary_agent_link_messages_wake_state_check": {
+          "name": "primary_agent_link_messages_wake_state_check",
+          "value": "\"primary_agent_link_messages\".\"wake_state\" is null or \"primary_agent_link_messages\".\"wake_state\" in ('pending', 'requested', 'skipped')"
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.primary_agent_link_seen_statements": {
       "name": "primary_agent_link_seen_statements",
       "schema": "",
@@ -80078,6 +80426,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "reasoning_display": {
+          "name": "reasoning_display",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::jsonb"
         },
         "created_at": {
           "name": "created_at",

@@ -503,16 +503,20 @@ exclusion policy omits runtime transport material and proven rebuildable
 dependencies; unsupported entries fail the save.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
-references pin saved data. Unreferenced superseded versions receive a seven-day
-grace. Retention uses committed producer notifications and actual deadlines;
+references pin saved data, including Retry and retained recovery predecessors.
+Unreferenced superseded versions receive a seven-day grace. Before cleanup a
+published save needs a readable committed descendant in the same workspace
+or an explicit owner retirement receipt. Deleting a workspace, losing its
+pointer or retiring an unfinished upload is not such a receipt. Unproven
+legacy cleanup claims return to committed without a deadline. Retention uses committed producer notifications and actual deadlines;
 pinned history and an empty queue do not cause recurring scans. Deletion fences
 new adoption, rechecks references, and removes every recorded upload candidate
 and winning object within the company/workspace prefix.
 
 Configure retention at startup on every controller (or the combined server),
 not just the API process. `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION` accepts
-`on` (default), `dry-run` (log the company and snapshot IDs it would claim,
-without changing rows or touching storage), or `off` (no retention worker).
+`on`, `dry-run` (log the company and snapshot IDs it would claim,
+without changing rows or touching storage), or `off` (default, no retention worker).
 `PAPERCLIP_REMOTE_WORKSPACE_SNAPSHOT_RETENTION_EXCLUDE_COMPANIES` is a
 comma-separated list of company UUIDs to skip, including pending deletion
 retries. Omit the variable for no exclusions. Blank or invalid values for

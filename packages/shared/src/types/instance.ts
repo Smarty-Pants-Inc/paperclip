@@ -264,3 +264,13 @@ export interface InstanceSettings {
   createdAt: Date;
   updatedAt: Date;
 }
+
+/** Fork: a saved model name that the operator's gateway answers with another model. Display only. */
+export interface ModelAnswerName {
+  /** The saved name without its provider prefix. */
+  saved: string;
+  savedLabel: string;
+  shown: string;
+  /** ISO time from which the other model answers. Runs before it keep their own name. */
+  since: string;
+}

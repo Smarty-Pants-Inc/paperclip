@@ -4,7 +4,7 @@ import { useAccountIdentity } from "./api/companies-query";
 import * as React from "react";
 import { lazy, StrictMode, Suspense, useEffect } from "react";
 import * as ReactDOM from "react-dom";
-import { BrowserRouter } from "@/lib/router";
+import { BrowserRouter, useLocation } from "@/lib/router";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { FinishedReasoningDefault } from "@/components/task-chat/reasoning-display";
 import { App } from "./App";
@@ -139,7 +139,8 @@ window.addEventListener("load", () => {
 
 function CompanyAwareBreadcrumbProvider({ children }: { children: React.ReactNode }) {
   const { selectedCompany } = useCompany();
-  return <BreadcrumbProvider companyName={selectedCompany?.name ?? null}>{children}</BreadcrumbProvider>;
+  const { pathname } = useLocation();
+  return <BreadcrumbProvider companyName={selectedCompany?.name ?? null} viewPath={pathname}>{children}</BreadcrumbProvider>;
 }
 
 function CompanyVoiceCalls({ children }: { children: React.ReactNode }) {
@@ -163,7 +164,9 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
       <QueryClientProvider client={queryClient}>
         <SentryGate />
         <ThemeProvider>
-          <BrowserRouter>
+          {/* Fork: draw a change of page at once. By default the router draws it as a transition, and each live update of a
+              running chat starts that draw again, so a click on another page showed nothing for five seconds and more. */}
+          <BrowserRouter useTransitions={false}>
             <CompanyProvider>
               <Suspense fallback={null}>
                 <ReplayWorkContentVisibility />
