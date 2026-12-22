@@ -279,8 +279,8 @@ describe("an archived private project, on the running server", () => {
       expect(await ok("GET", `/issues/${underOpen.body.id}`)).toMatchObject({ visibility: "open", projectId: null, parentId: old.openWork.id });
     });
 
-    /** A package with a new agent, a task for the open project and a task for the project that `slug` names. */
-    const packageFor = (slug: string, name: string, more: object = {}) => {
+    /** A package with a new agent, a project, a task for the open project and a task for `goesTo`, that project if not given. */
+    const packageFor = (slug: string, name: string, more: object = {}, goesTo = slug) => {
       const file = (...lines: string[]) => ["---", ...lines, "---", "", "From a package.", ""].join("\n");
       return {
         source: { type: "inline", files: {
@@ -288,7 +288,7 @@ describe("an archived private project, on the running server", () => {
           "agents/newcomer/AGENTS.md": file(`name: "Newcomer ${name}"`),
           [`projects/${slug}/PROJECT.md`]: file('name: "Old plans"'),
           "tasks/first/TASK.md": file(`name: "${name}, first"`, "kind: task", 'project: "website"'),
-          "tasks/second/TASK.md": file(`name: "${name}, second"`, "kind: task", `project: "${slug}"`),
+          "tasks/second/TASK.md": file(`name: "${name}, second"`, "kind: task", `project: "${goesTo}"`),
         } },
         include: { company: false, agents: true, projects: true, issues: true, skills: false },
         target: { mode: "existing_company", companyId }, agents: "all", collisionStrategy: "skip", ...more,
@@ -298,17 +298,20 @@ describe("an archived private project, on the running server", () => {
       .map((agent) => agent.name).filter((name) => name.startsWith("Newcomer"));
 
     it("refuses an import whole when it would file a task there, and says so in the preview", async () => {
-      const reason = 'This import files tasks in the project "old-plans", which is archived and private, so it takes no new tasks. '
+      const reason = (key: string) => `This import files tasks in the project "${key}", which is archived and private, so it takes no new tasks. `
         + "Take the project out of the archive, or give the tasks another project.";
       const before = await ok("GET", `/projects/${project.closed}`);
-      for (const [name, more] of [["Skip", {}], ["Replace", { collisionStrategy: "replace" }],
-        ["Tasks only", { include: { company: false, agents: false, projects: false, issues: true, skills: false } }]] as const) {
-        const body = packageFor("old-plans", name, more);
-        expect.soft((await ok("POST", "/companies/import/preview", body)).errors, name).toEqual([reason]);
-        for (const path of ["/companies/import", ...(name === "Replace" ? [] : [`${company()}/imports/apply`])]) {
+      // A replace can also rename the project, and a task can go by the name that the project then gets. "Website" is taken.
+      const renamed = (name: string) => ({ collisionStrategy: "replace", nameOverrides: { "old-plans": name } });
+      for (const [name, more, key] of [["Skip", {}, "old-plans"], ["Replace", { collisionStrategy: "replace" }, "old-plans"],
+        ["Renamed", renamed("Updated plans"), "updated-plans"], ["Numbered", renamed("Website"), "website-2"],
+        ["Tasks only", { include: { company: false, agents: false, projects: false, issues: true, skills: false } }, "old-plans"]] as const) {
+        const body = packageFor("old-plans", name, more, key);
+        expect.soft((await ok("POST", "/companies/import/preview", body)).errors, name).toEqual([reason(key)]);
+        for (const path of ["/companies/import", ...("collisionStrategy" in more ? [] : [`${company()}/imports/apply`])]) {
           const result = await ada("POST", path, body);
           expect.soft({ status: result.status, code: result.body.code, error: result.body.error }, `${name} ${path}`)
-            .toEqual({ status: 403, code: "settings_operator_managed", error: reason });
+            .toEqual({ status: 403, code: "settings_operator_managed", error: reason(key) });
         }
         for (const title of [`${name}, first`, `${name}, second`]) expect.soft(await titled(title), title).toHaveLength(0);
       }
@@ -323,6 +326,12 @@ describe("an archived private project, on the running server", () => {
       const [second] = await titled("Rename, second");
       expect(second).toMatchObject({ visibility: "open" });
       expect(second!.projectId).not.toBe(project.closed);
+      // The same by the name that the new project gets.
+      const fresh = packageFor("old-plans", "Fresh", { collisionStrategy: "rename", nameOverrides: { "old-plans": "Fresh plans" } }, "fresh-plans");
+      expect((await ok("POST", "/companies/import/preview", fresh)).errors).toEqual([]);
+      const made = (await ok("POST", "/companies/import", fresh)).projects[0];
+      expect(made).toMatchObject({ action: "created", name: "Fresh plans" });
+      expect(await titled("Fresh, second")).toMatchObject([{ projectId: made.id }]);
       await ok("POST", "/companies/import", packageFor("old-website", "Not private"));
       expect(await titled("Not private, second")).toMatchObject([{ projectId: project.shelved }]);
       await ok("POST", "/companies/import", packageFor("hiring", "In use"));

@@ -66,6 +66,8 @@ import {
   ROUTINE_TRIGGER_KINDS,
   ROUTINE_TRIGGER_SIGNING_MODES,
   deriveProjectUrlKey,
+  hasNonAsciiContent,
+  normalizeProjectUrlKey,
   envConfigSchema,
   issueCommentAuthorTypeSchema,
   issueCommentMetadataSchema,
@@ -99,7 +101,7 @@ import { documentService } from "./documents.js";
 import { issueService } from "./issues.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { projectService } from "./projects.js";
-import { closedPlace, operatorRefusal } from "./new-private-root.js";
+import { closedPlace, newPrivateRootsDisabled, operatorRefusal } from "./new-private-root.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
 import { secretService } from "./secrets.js";
@@ -764,6 +766,8 @@ type ImportPlanInternal = {
   include: CompanyPortabilityInclude;
   collisionStrategy: CompanyPortabilityCollisionStrategy;
   selectedAgents: CompanyPortabilityAgentManifestEntry[];
+  /** The target's projects as the plan read them. The import goes by the same list: two projects can share a key. */
+  existingProjects: Awaited<ReturnType<ReturnType<typeof projectService>["list"]>>;
   /** One sentence for each existing project that the import would file tasks in and that takes none. */
   closedProjects: string[];
 };
@@ -1879,6 +1883,39 @@ function uniqueProjectName(baseName: string, existingProjectSlugs: Set<string>) 
     if (!existingProjectSlugs.has(candidateSlug)) return candidateName;
     idx += 1;
   }
+}
+
+/**
+ * Where importBundle will file a task that names a project, known before it saves anything: each name, and the id of the
+ * existing project behind it, or null for a project that the import makes. It takes the project plans in the order of the
+ * writes, because each write can give a project another key: a replace can rename it, and a name that is taken gets a
+ * number (resolveProjectNameForUniqueShortname). A plan's own slug goes before the key of any project.
+ */
+function plannedTaskProjects(
+  existing: Array<{ id: string; name: string; urlKey: string }>,
+  plans: CompanyPortabilityPreviewResult["plan"]["projectPlans"],
+): Map<string, string | null> {
+  const byKey = new Map<string, string | null>(existing.map((project) => [project.urlKey, project.id]));
+  const bySlug = new Map<string, string | null>();
+  const shortnames = new Map<string, string | null>(existing.map((project) => [project.id, normalizeProjectUrlKey(project.name)]));
+  plans.forEach((plan, index) => {
+    if (plan.action === "skip") return;
+    const existingId = plan.action === "update" ? plan.existingProjectId : null;
+    const row = existingId ?? `new project ${index}`;
+    const wanted = normalizeProjectUrlKey(plan.plannedName);
+    // A name with other than ASCII letters gets no number. Its key ends in a part of the project's id.
+    const plain = wanted !== null && !hasNonAsciiContent(plan.plannedName);
+    let shortname = wanted;
+    if (plain && wanted !== shortnames.get(row)) {
+      const taken = new Set([...shortnames].flatMap(([id, name]) => id === row ? [] : [name]));
+      for (let suffix = 2; taken.has(shortname); suffix += 1) shortname = `${wanted}-${suffix}`;
+    }
+    shortnames.set(row, shortname);
+    if (plain) byKey.set(shortname!, existingId);
+    else if (existingId) byKey.set(deriveProjectUrlKey(plan.plannedName, existingId), existingId);
+    bySlug.set(plan.slug, existingId);
+  });
+  return new Map([...byKey, ...bySlug]);
 }
 
 function normalizeInclude(input?: Partial<CompanyPortabilityInclude>): CompanyPortabilityInclude {
@@ -5067,6 +5104,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     const issuePlans: CompanyPortabilityPreviewResult["plan"]["issuePlans"] = [];
     const existingProjectSlugToProject = new Map<string, { id: string; name: string }>();
     const existingProjectSlugs = new Set<string>();
+    let existingProjects: ImportPlanInternal["existingProjects"] = [];
 
     if (input.target.mode === "existing_company") {
       const existingAgents = await agents.list(input.target.companyId);
@@ -5076,7 +5114,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         existingAgentIds.add(existing.id);
         existingSlugs.add(slug);
       }
-      const existingProjects = await projects.list(input.target.companyId);
+      existingProjects = await projects.list(input.target.companyId);
       for (const existing of existingProjects) {
         if (!existingProjectSlugToProject.has(existing.urlKey)) {
           existingProjectSlugToProject.set(existing.urlKey, { id: existing.id, name: existing.name });
@@ -5255,13 +5293,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
 
     // A project that takes no new tasks stops the import here, before anything is saved. importIssues asks again.
     const closedProjects: string[] = [];
-    if (include.issues && input.target.mode === "existing_company") {
-      const createdSlugs = new Set(projectPlans.filter((entry) => entry.action === "create").map((entry) => entry.slug));
-      const filedIn = new Set(manifest.issues.flatMap((issue) =>
-        issue.projectSlug && !issue.recurring && !createdSlugs.has(issue.projectSlug) ? [issue.projectSlug] : []));
+    if (newPrivateRootsDisabled() && include.issues && input.target.mode === "existing_company") {
+      const taskProjects = plannedTaskProjects(existingProjects, projectPlans);
+      const filedIn = new Set(manifest.issues.flatMap((issue) => issue.projectSlug && !issue.recurring ? [issue.projectSlug] : []));
       for (const slug of filedIn) {
-        const existing = existingProjectSlugToProject.get(slug);
-        if (!existing || !await closedPlace(db, input.target.companyId, { projectIds: [existing.id] })) continue;
+        const projectId = taskProjects.get(slug);
+        if (!projectId || !await closedPlace(db, input.target.companyId, { projectIds: [projectId] })) continue;
         closedProjects.push(`This import files tasks in the project "${slug}", which is archived and private, so it takes no new tasks. `
           + "Take the project out of the archive, or give the tasks another project.");
       }
@@ -5297,6 +5334,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       include,
       collisionStrategy,
       selectedAgents,
+      existingProjects,
       closedProjects,
     };
   }
@@ -5805,10 +5843,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         preImportExistingAgentIds.add(existing.id);
         agentStatusById.set(existing.id, existing.status);
       }
+      // plannedTaskProjects foretells what these two maps say once the projects are saved. Change them together.
       const importedSlugToProjectId = new Map<string, string>();
       const importedProjectWorkspaceIdByProjectSlug = new Map<string, Map<string, string>>();
       const existingProjectSlugToId = new Map<string, string>();
-      const existingProjects = await projects.list(targetCompany.id);
+      const existingProjects = input.target.mode === "existing_company" ? plan.existingProjects : await projects.list(targetCompany.id);
       for (const existing of existingProjects) {
         existingProjectSlugToId.set(existing.urlKey, existing.id);
       }
