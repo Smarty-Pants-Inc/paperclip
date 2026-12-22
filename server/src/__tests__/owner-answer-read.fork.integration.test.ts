@@ -117,14 +117,22 @@ describeEmbeddedPostgres("primary agent answers require the person's own read", 
     expect({ http: result.status, ...await w.state() }).toEqual({ http: 403, ...pending });
   });
 
-  it("keeps the grant's refusal on approve and also refuses a revision through the switch", async () => {
-    const w = await approval("private");
-    await ctx.db.insert(principalPermissionGrants).values({ companyId: w.companyId, principalType: "agent",
-      principalId: w.agentId, permissionKey: "approvals:decide", scope: null, grantedByUserId: w.userId });
-    await w.decide("approve").expect(404);
-    expect(await w.state()).toEqual(pending);
-    const result = await w.decide("request-revision");
-    expect({ http: result.status, ...await w.state() }).toEqual({ http: 403, ...pending });
+  it.each(verbs)("an approvals:decide grant row left in the database does not let the agent %s", async (verb) => {
+    const leftoverGrant = (w: { companyId: string; agentId: string; userId: string }) => ctx.db.insert(principalPermissionGrants)
+      .values({ companyId: w.companyId, principalType: "agent", principalId: w.agentId, permissionKey: "approvals:decide",
+        scope: null, grantedByUserId: w.userId });
+    const unreadable = await approval("private");
+    await leftoverGrant(unreadable);
+    const refused = await unreadable.decide(verb);
+    expect({ http: refused.status, code: refused.body.code ?? refused.body.details?.code, ...await unreadable.state() })
+      .toEqual({ http: 403, code: "board_access_required", ...pending });
+    const switchedOff = await approval("open");
+    await leftoverGrant(switchedOff);
+    await request(switchedOff.person).put(`/api/companies/${switchedOff.companyId}/primary-agent/me/answers`)
+      .send({ enabled: false }).expect(200);
+    const result = await switchedOff.decide(verb);
+    expect({ http: result.status, code: result.body.code, ...await switchedOff.state() })
+      .toEqual({ http: 403, code: "delegation_not_enabled", ...pending });
   });
 
   it("checks the linked task again if it goes private while the decision waits on the approval", async () => {

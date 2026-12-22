@@ -4135,8 +4135,22 @@
     {
       "idx": 599,
       "version": "7",
-      "when": 1797882858415,
-      "tag": "0599_owner_agent_answers",
+      "when": 1797876182515,
+      "tag": "0599_held_interrupted_preparation_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 600,
+      "version": "7",
+      "when": 1797876182516,
+      "tag": "0600_reasoning_display_choices",
+      "breakpoints": true
+    },
+    {
+      "idx": 601,
+      "version": "7",
+      "when": 1797903931986,
+      "tag": "0601_owner_agent_answers",
       "breakpoints": true
     }
   ]

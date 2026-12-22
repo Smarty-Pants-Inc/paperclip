@@ -1162,18 +1162,20 @@ function piReplayMatches(saved: NativeRuntimeContextSnapshot, current: NativeRun
 export function piRuntimePromptRefreshMatches(previous: NativeExecutionInput, current: NativeExecutionInput,
   authority?: PiReplayAuthority): boolean {
   if (!("runtimeContext" in previous && "runtimeContext" in current)) return false;
-  if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc" || JSON.stringify(previous.provider) !== JSON.stringify(current.provider)) return false;
+  if (previous.provider.kind !== "pi_rpc" || current.provider.kind !== "pi_rpc") return false;
   const saved = previous.runtimeContext, next = current.runtimeContext;
   if (isDeepStrictEqual(saved.prompt, next.prompt)) return false;
   const refreshed = { ...saved, prompt: next.prompt };
   refreshed.aggregateDigest = canonicalNativeRuntimeContextDigest(refreshed);
-  // Preserve the existing prompt-only match. Composing other changes requires a different
-  // release and run of this exact session, never a model or connection-text change.
-  if (refreshed.aggregateDigest === next.aggregateDigest) return true;
+  // Fork: keep the prompt-only exception exact. A new Pi launch can also
+  // apply an admitted model or thinking level, but only on another release
+  // and run of this same conversation with all other replay gates intact.
+  if (refreshed.aggregateDigest === next.aggregateDigest && nativeSessionProvidersMatch(previous.provider, current.provider)) return true;
   return authority !== undefined && saved.prompt.revision !== next.prompt.revision &&
     previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
     previous.binding.agentId === current.binding.agentId && previous.binding.companyId === current.binding.companyId &&
-    previous.session.normalizedSessionId === current.session.normalizedSessionId &&
+    !!previous.session.normalizedSessionId && previous.session.normalizedSessionId === current.session.normalizedSessionId &&
+    nativeSessionProvidersMatch(previous.provider, current.provider, true) &&
     isDeepStrictEqual(saved.connectionInstructions, next.connectionInstructions) &&
     piReplayMatches(refreshed, next, authority);
 }
@@ -1217,6 +1219,10 @@ export function piConnectionNoticeMoved(
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
 }
 
+/** Fork: the prompt revisions that were in use while the saved context still held the agent's assigned tools. The change
+ * to live discovery came without a prompt change, so a session with v9 can hold either form. */
+export const ASSIGNED_TOOL_PROMPT_REVISIONS: ReadonlySet<string> = new Set(["paperclip-execution.v8", "paperclip-execution.v9"]);
+
 // Fork: verify the selected legacy assignment and its owner. Only the comparison
 // copy gets the live contract; no old tool declarations are carried forward.
 export function piLiveAppComparison(previous: NativeExecutionInput, current: NativeExecutionInput,
@@ -1229,7 +1235,7 @@ export function piLiveAppComparison(previous: NativeExecutionInput, current: Nat
       previous.session.normalizedSessionId !== current.session.normalizedSessionId ||
       !("runtimeContext" in previous && "runtimeContext" in current)) return previous;
   const saved = previous.runtimeContext, next = current.runtimeContext;
-  if (saved.prompt.revision !== "paperclip-execution.v8" || saved.mcp.assignmentSetId !== `sha256:${digest}` ||
+  if (!ASSIGNED_TOOL_PROMPT_REVISIONS.has(saved.prompt.revision) || saved.mcp.assignmentSetId !== `sha256:${digest}` ||
       saved.mcp.digest !== digest || (saved.mcp.bindingId !== null && saved.mcp.bindingId !== `native-mcp:${previous.binding.runId}`) ||
       !liveAppContext(next) || next.mcp.bindingId !== null || next.mcp.digest !== createHash("sha256").update(LIVE_APP_CONTRACT).digest("hex")) return previous;
   const projected = { ...saved, mcp: next.mcp };

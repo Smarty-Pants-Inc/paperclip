@@ -34,6 +34,7 @@ import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from 
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { bindAccount } from "@/lib/account-scope";
 import { hasUnverifiedSession } from "@/lib/cached-session";
+import { useHoldUnverifiedSavedPaint, useUnverifiedSession } from "@/hooks/useUnverifiedSession";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
@@ -152,6 +153,7 @@ import {
   runtimeRequestReplacesComposerSkip,
 } from "@/components/task-chat/task-chat-model";
 import { TaskChatQuestionInteractionsContext } from "@/components/task-chat/TaskChatQuestionInteractionsContext";
+import { TaskChatSeenCardsContext, taskChatSeenCards, useSeenCardDraftCleanup } from "@/components/task-chat/TaskChatSeenCard";
 type TaskChatInteractionCardComponent =
   typeof import("@/components/task-chat/TaskChatInteractionCard")["TaskChatInteractionCard"];
 let resolvedTaskChatInteractionCard: TaskChatInteractionCardComponent | null = null;
@@ -817,6 +819,7 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   /** Placement belongs to the page; hidden queue entries still drive delivery. */
   sentCommentIds?: ReadonlySet<string>;
   chatSteeringDisposition?: IssueQueuedCommentQueue["steeringDisposition"];
+  chatSendWouldSteer?: boolean;
   /** The server's queue already holds this chat's messages (a pending wake, an admission wait or a message hold). */
   chatDeliveryHeld?: boolean;
   hiddenThreadCommentIds?: ReadonlySet<string>;
@@ -1596,9 +1599,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return Array.isArray(returned) && shownLiveRunIds.current.has(runId) && !wasRunStoppedInThisTab(runId)
       ? returned.filter((id): id is string => typeof id === "string") : [];
   })), [linkedRunMetaById]);
+  // Ours: in a person's chat, a Seen card hangs at the foot of its message (read from what the chat loaded; no fetch).
+  const { byMessageId: seenByMessageId, hiddenIds: seenHiddenIds } = useMemo(
+    () => conversationMode ? taskChatSeenCards(interactions, comments) : { byMessageId: new Map(), hiddenIds: new Set<string>() },
+    [conversationMode, interactions, comments],
+  );
+  useSeenCardDraftCleanup(interactions, seenHiddenIds, currentUserId);
+  const seenCards = useMemo(
+    () => ({ byMessageId: seenByMessageId, hiddenIds: seenHiddenIds, userId: currentUserId, submit: onSubmitInteractionAnswers }),
+    [seenByMessageId, seenHiddenIds, currentUserId, onSubmitInteractionAnswers],
+  );
   const projectedComments = useMemo(
     () => {
       return comments.flatMap((comment) => {
+        if (comment.questionReceipt && seenHiddenIds.has(comment.questionReceipt.id)) return [];
         if (hiddenThreadCommentIds?.has(comment.id) || returnedToAnotherScreen.has(comment.id) || imageReceipts.has(comment.id)) return [];
         const failure = retryRefusedRunIds.has(props.interruption?.observedRunId ?? "") ? props.interruption?.failure : undefined;
         if (failure && props.interruption?.observedRunId === nativeFailureNoticeRunId(comment)) return [{
@@ -1622,7 +1636,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         return [summary ? { ...comment, body: summary } : comment];
       });
     },
-    [comments, hiddenThreadCommentIds, returnedToAnotherScreen, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds],
+    [comments, hiddenThreadCommentIds, returnedToAnotherScreen, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds, seenHiddenIds],
   );
 
   const failureNoticeIds = useSameEntries(useMemo(() => new Map(projectedComments.flatMap(comment => {
@@ -3779,7 +3793,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         : decidedCommentId && answerIds?.includes(decidedCommentId) ? decidedCommentId : null;
       const sourceHasPresentationComment = sourcePresentationCommentId !== null;
       const sourcePresentationItem = sourcePresentationCommentId ? messageItemsById.get(sourcePresentationCommentId) : undefined;
-      const sourcePresentationText = sourcePresentationCommentId ? commentsById.get(sourcePresentationCommentId)?.body : null;
       const sourcePresentationIsStopMarker = sourcePresentationItem != null && stopMarkerCommentIds.has(sourcePresentationItem.id);
       // A yielded wait is not an answer, but prose the agent wrote before it
       // yielded (explaining the question card it posted, say) is. It streamed
@@ -5419,13 +5432,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     const entry = queuedMessageQueue.entries.find(({ comment }) => comment.id === commentId);
     return Boolean(entry && queuedMessageSteersIntoLiveReply({ queue: queuedMessageQueue, entry, joinsLiveReply: queueJoinsLiveReply }));
   }, [queuedMessageQueue, stopPending, stoppingReply, queueAgentStarting, queueJoinsLiveReply]);
-  // A plain Send the composer steers by default (no countdown, steering available, or briefly unavailable with
-  // nothing queued) is saved straight into the live native reply, without a queue entry: until the save lands its
-  // own footer reads the same words instead of "Sending…".
+  // A file or a Queue choice in the tray doesn't hold a later text. During startup
+  // the server can predict that text's delivery before the session accepts steering.
+  const textCanJoin = props.chatSteeringDisposition === "available" ||
+    (props.chatSteeringDisposition === "temporarily_unavailable" && (queuedCommentIds.size === 0 || props.chatSendWouldSteer === true));
   const plainSendSteersIntoLiveReply = Boolean(conversationMode && onInterruptQueued && liveRun?.status === "running" &&
     !tailEnded && !stopPending && !stoppingReply && !queueAgentStarting && !queuedMessageAutoSteerDelayMs &&
-    nativeRuns.some(run => run.id === liveRun.id) &&
-    (props.chatSteeringDisposition === "available" || (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)));
+    nativeRuns.some(run => run.id === liveRun.id) && textCanJoin);
   // A message the queue is known to hold is not going into this reply: a hold on a whole queue (executionWait), or the
   // message's own hold, in either collection (saved entries or entries still posting). It keeps the neutral words,
   // "Sending…" while it posts and "Queued" once held.
@@ -5626,6 +5639,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // Nor do proposed dashboard changes.
           interaction.kind !== "propose_dashboard_changes" &&
           !(coordinatorEnabled && interaction.kind === "suggest_tasks") &&
+          !seenHiddenIds.has(interaction.id) &&
           !shouldHideInteractionCard(interaction),
       )
       .sort((left, right) => toMs(right.createdAt) - toMs(left.createdAt));
@@ -5646,7 +5660,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
     }
     return result;
-  }, [interactions, pendingRuntimeRequest, coordinatorEnabled]);
+  }, [interactions, pendingRuntimeRequest, coordinatorEnabled, seenHiddenIds]);
   const { dismissedQuestionIds: dismissedInputIds, dismissQuestion: dismissInput } = useDismissedTaskQuestions(issueId, currentUserId);
   const isInputDismissed = useCallback((input: PendingComposerInput) =>
     input.kind === "durable"
@@ -6189,7 +6203,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const planPreviewRuns = useMemo(() => planDocument && planDocumentSourceRunId ? { settledRunIds, tailRunId } : { settledRunIds: EMPTY_RUN_IDS, tailRunId: null },
     [planDocument, planDocumentSourceRunId, settledRunIds, tailRunId]);
   const renderInteraction = useCallback(
-    (item: TaskChatInteractionItem) => item.interaction.id === mobileComposerInteractionId ? null : (
+    (item: TaskChatInteractionItem) => item.interaction.id === mobileComposerInteractionId || seenHiddenIds.has(item.interaction.id) ? null : (
       <Suspense fallback={null}>
         <InteractionCardComponent
           item={item}
@@ -6240,6 +6254,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       planPreviewRuns,
       reopenToolReview,
       mobileComposerInteractionId,
+      seenHiddenIds,
     ],
   );
 
@@ -6527,11 +6542,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(() =>
     readyForImmediateReveal ? historyKey : undefined,
   );
+  const sessionUnverified = useUnverifiedSession(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, issueId ?? draftKey);
   // Revealing the cached header also exposes the thread and stays latched
   // after reconnect. A failed health probe cannot verify the saved viewer.
-  const revealCachedHeader = connectionStatus !== "online" && !hasUnverifiedSession(queryClient) && Boolean(threadHeader || pinnedThreadHeader);
+  const revealCachedHeader = connectionStatus !== "online" && !sessionUnverified && Boolean(threadHeader || pinnedThreadHeader);
   const threadHeaderRest = <>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>;
-  const historyRevealed = revealedHistoryKey === historyKey || revealCachedHeader || readyForImmediateReveal;
+  // Restored history is not revealed while the saved session is unverified and the
+  // server is reachable (the identity answer is pending). In a declared outage the
+  // earlier reveal rules apply, including the cached header's own verified check.
+  // A verified owner still reveals the saved chat immediately while other reads are held.
+  const historyRevealed = !holdSavedPaint
+    && (revealedHistoryKey === historyKey || revealCachedHeader || readyForImmediateReveal);
   // The still-loading notice reports a first load that outlived its reveal
   // budget. Once that load has finished, the short reads of a later turn (a
   // new run's first activity read, a finished run's refresh) are not a stall.
@@ -6755,6 +6777,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <TaskChatQueuedLabel.Provider value={queuedLabelFor}>
     <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
+    <TaskChatSeenCardsContext.Provider value={seenCards}>
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>
@@ -7126,14 +7149,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           modelRetryControl={props.modelRetryControl}
                           deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
                             ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog,
-                              // With no queue yet the server has nothing to probe and says temporarily_unavailable,
-                              // but it steers a plain Send into this live reply by default (no countdown).
-                              steersByDefault: !queuedMessageAutoSteerDelayMs && (props.chatSteeringDisposition === "available" ||
-                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog)),
-                              // Steer is offered only where the server would take it into this reply now: steering available,
-                              // or briefly unavailable with no queue yet, nothing waiting and no hold.
-                              offersSteer: props.chatSteeringDisposition === "available" ||
-                                (props.chatSteeringDisposition === "temporarily_unavailable" && !hasBacklog && !chatDeliveryHeld),
+                              steersByDefault: !queuedMessageAutoSteerDelayMs && textCanJoin,
+                              offersSteer: textCanJoin && (props.chatSteeringDisposition === "available" ||
+                                props.chatSendWouldSteer === true || !chatDeliveryHeld),
                               // The agent's own default for a plain Send while it works; Steer (or none saved) keeps today's choice.
                               defaultMode: assigneeChatDelivery === "steer" ? undefined : assigneeChatDelivery,
                               // A saved default the page holds back would still apply on the server: Steer is posted explicitly.
@@ -7208,6 +7226,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </ToolCallProgressProvider>
     </ProviderToolIconsProvider>
     </McpAppIssueProvider>
+    </TaskChatSeenCardsContext.Provider>
     </TaskChatQuestionInteractionsContext.Provider>
     </TaskChatRequestHistoryContext.Provider>
     </TaskChatQueuedLabel.Provider>

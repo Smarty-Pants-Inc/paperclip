@@ -19,12 +19,6 @@ export function approvalDeciderColumns(decider: ApprovalDecider) {
     : { decidedByUserId: null, decidedByAgentId: decider.agentId, decidedByRunId: decider.runId, decidedForUserId: decider.forUserId };
 }
 
-// Fork: hooks let a delegated approval decision validate its grant and write attribution in the decision transaction.
-export type ApprovalResolutionHooks = {
-  beforeWrite?: (database: Db, approval: typeof approvals.$inferSelect) => Promise<void>;
-  afterWrite?: (database: Db, approval: typeof approvals.$inferSelect) => Promise<void>;
-};
-
 // Fork: the immutable submitting agent comes from the approval.created activity row.
 export async function approvalSubmittedByAgentId(database: Db, approval: { companyId: string; id: string }) {
   const [row] = await database.select({
@@ -64,7 +58,8 @@ export function approvalResolutionRecords(db: Db) {
     decisionNote: string | null | undefined,
     database: Db = db,
     beforeDecision?: (approval: ApprovalRecord) => Promise<void>,
-    hooks?: ApprovalResolutionHooks,
+    /** Saves the activity of an agent's decision in the decision's own transaction. */
+    afterWrite?: (database: Db, approval: ApprovalRecord) => Promise<void>,
     /** Every read, lock and write of the decision stays in this company (required for an agent's decision). */
     companyId?: string,
   ): Promise<ResolutionResult> {
@@ -86,8 +81,6 @@ export function approvalResolutionRecords(db: Db) {
     const now = new Date();
     const updated = await writeApprovalChange(database, existing.companyId, async tx => {
       await notifyToolReviewChange(tx, existing.companyId);
-      // Fork: validation and attribution hooks run inside the decision transaction after its approval lock.
-      await hooks?.beforeWrite?.(tx as unknown as Db, existing);
       const row = await tx.update(approvals)
       .set({
         status: targetStatus,
@@ -99,7 +92,7 @@ export function approvalResolutionRecords(db: Db) {
       .where(scoped(and(eq(approvals.id, id), inArray(approvals.status, resolvableStatuses))!))
       .returning()
       .then((rows) => rows[0] ?? null);
-      if (row) await hooks?.afterWrite?.(tx as unknown as Db, row);
+      if (row) await afterWrite?.(tx as unknown as Db, row);
       return row;
     }, { approvalId: id });
 
