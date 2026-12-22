@@ -45,7 +45,6 @@ import { HttpError } from "../errors.js";
 import { contentFreeError, logger } from "../middleware/logger.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { redactSensitiveText } from "../redaction.js";
-import { MIN_SECRET_OUTPUT_VALUE_LENGTH } from "./agent-identity-redaction.js";
 import { canActorReadIssuePrivacy, currentPrimaryAgentLinkSender, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
@@ -681,10 +680,10 @@ async function sendMessage(
     if (sourceTrust) throw refuse(403, CODES.sourcePrivate, "Output of a low-trust run cannot be sent to another company.");
 
     // Keys and passwords go to no other server and into no thread, whatever the agent was told: neither a whole value registered for
-    // this run (a text may well end with the word such a value begins with), nor what the masker of stored texts takes for one. When the
-    // registry can't be read, nothing goes.
+    // this run, however short it is (a text may well end with the word such a value begins with), nor what the masker of stored
+    // texts takes for one. When the registry can't be read, nothing goes.
     const registered = (await registeredSecretValuesForRuns(tx, actor.companyId, [actor.runId!])).get(actor.runId!) ?? [];
-    const held = redactionForms(registered.filter((value) => value.length >= MIN_SECRET_OUTPUT_VALUE_LENGTH)).find((form) => input.body.includes(form));
+    const held = redactionForms(registered).find((form) => form.trim() && input.body.includes(form));
     const shaped = held ? -1 : input.body.search(MORE_KEY_SHAPES);
     const masked = held || shaped >= 0 ? input.body : redactSensitiveText(input.body);
     if (held || shaped >= 0 || masked !== input.body) {

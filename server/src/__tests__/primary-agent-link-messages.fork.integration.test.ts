@@ -1255,14 +1255,14 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 120_000);
 
   it("refuses a text with a key the run was given, or one by its shape: nothing is saved here, nothing leaves, and the answer names only the place", async () => {
-    const p = await linkedPerson("vera"), given = `postgres-made-up-${randomUUID()}`, hex = randomBytes(24).toString("hex");
+    const p = await linkedPerson("vera"), given = `postgres-made-up-${randomUUID()}`, short = "4711x9", hex = randomBytes(24).toString("hex");
     const shapes = [["gh", "p_", hex.slice(0, 36)], ["pcp", "_", hex], ["pcp", "_board_", hex], ["-----BEGIN ", "PRIVATE", " KEY-----\n", hex]].map((parts) => parts.join(""));
     const runId = p.run.headers["x-paperclip-run-id"] as string;
-    await createRunOutputSecretStore(s1.db).registerAll(w.a1, runId, [given, "short"]);
+    await createRunOutputSecretStore(s1.db).registerAll(w.a1, runId, [given, short, " "]); // One of only spaces is in every text and says nothing.
     let calls = 0;
     s2.beforeAnswer(async () => { calls += 1; return false; });
     try {
-      for (const value of [given, ...shapes]) {
+      for (const value of [given, short, ...shapes]) {
         const refused = await send(s1, p.run, p.link1, { body: `${"A long text. ".repeat(1_400)}Use ${value} for it.`, idempotencyKey: "with-key" });
         expect([refused.status, refused.body.code, JSON.stringify(refused.body).includes(value)]).toEqual([422, "message_holds_secret", false]);
         expect(refused.body.error).toContain("at character 18205.");
@@ -1270,7 +1270,7 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally { s2.beforeAnswer(null); }
     expect([calls, (await threadComments(s1, p.link1)).length, (await threadComments(s2, p.link2)).length]).toEqual([0, 0, 0]);
     expect(await s1.db.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.linkId, p.link1))).toEqual([]);
-    // Without the value it goes, also when it names passwords, ends with the word the value begins with, or holds one too short to be told from any word.
+    // Without the value it goes, also when it names passwords or ends with the word the value begins with.
     expect((await send(s1, p.run, p.link1, { body: "In short: his passwords are in the vault, the database is postgres", idempotencyKey: "with-key" })).body).toMatchObject({ state: "delivered" });
   });
 
