@@ -41,6 +41,10 @@ export const CROSS_ISSUE_CAP_HINT = "The previous run reached the limit on write
 export const CROSS_ISSUE_CAP_EXHAUSTED_ACTION =
   `The task needed more than ${RUN_LIMIT_MAX_CONTINUATIONS + 1} runs at the per-run limit on writes to other tasks. `
   + "Split it into smaller tasks, or retry it to give the agent more runs.";
+/** The chain used both limits, so neither limit alone took that many runs. */
+export const mixedRunLimitExhaustedAction = (last: "tool-call limit" | "limit on writes to other tasks") =>
+  `The task needed more than ${RUN_LIMIT_MAX_CONTINUATIONS + 1} runs in a row at the per-run limits on tool calls and on writes to other tasks. `
+  + `The last run reached the ${last}. Split it into smaller tasks, or retry it to give the agent more runs.`;
 
 /** The per-run limits whose continuation shares this mechanism. A run scheduled for one of them is a cap turn. */
 export const RUN_LIMIT_CONTINUATION_CODES: readonly string[] = [NATIVE_TOOL_CALL_LIMIT_CODE, CROSS_ISSUE_CAP_REACHED_CODE];

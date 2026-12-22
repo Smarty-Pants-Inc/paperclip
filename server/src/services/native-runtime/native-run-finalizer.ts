@@ -36,7 +36,7 @@ import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePrese
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
-import { executionFailureRetryCount, runLimitContinuationCount } from "../execution-recovery-attempt.js";
+import { executionFailureRetryCount, executionRetryAttemptCount, runLimitContinuationCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
 import { PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
@@ -45,7 +45,7 @@ import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRun
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
-import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_NOTICE,
+import { CAP_START_MESSAGE, CAP_START_REFUSED, CROSS_ISSUE_CAP_REACHED_CODE, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE,
   isRunLimitDecisionCode } from "./native-tool-call-limit.js";
 import { runReachedCrossIssueInfluenceCap } from "../cross-issue-influence-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
@@ -2226,6 +2226,7 @@ export async function finalizeNativeRun(input: {
       toolCallLimitStopped: capSequence !== null,
       externalWaitRefusedAfterCap,
       runLimitContinuationCount: runLimitContinuationCount(run),
+      otherRunLimitContinued: executionRetryAttemptCount(run, capSequence !== null ? CROSS_ISSUE_CAP_REACHED_CODE : NATIVE_TOOL_CALL_LIMIT_CODE) > 0,
       crossIssueCapReached,
       blockerReasonCode: typeof blockerReason === "string" ? blockerReason : undefined,
       onlyProviderMessage: crossIssueCapReached && reportsOnlyProviderMessage(result),

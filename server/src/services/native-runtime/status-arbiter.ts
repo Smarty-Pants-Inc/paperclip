@@ -5,7 +5,7 @@ import type { IssueUnblockDescriptor } from "@paperclipai/shared";
 import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
 import { CROSS_ISSUE_CAP_EXHAUSTED_ACTION, CROSS_ISSUE_CAP_EXHAUSTED_CODE, CROSS_ISSUE_CAP_REACHED_CODE,
-  NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+  NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, mixedRunLimitExhaustedAction,
   RUN_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
   NATIVE_ENVIRONMENT_BLOCKER_MAX_RETRIES } from "./native-environment-blocker.js";
@@ -316,6 +316,8 @@ export function arbitrateNativeStatus(input: {
   externalWaitRefusedAfterCap?: boolean;
   /** Fork: continuations already used by either run limit in this chain. */
   runLimitContinuationCount?: number;
+  /** Fork: some of those continuations were for the run limit this run did not stop at. */
+  otherRunLimitContinued?: boolean;
   /** Fork: the reported blocker's reason is one only a person can resolve (credential, permission, policy, budget). */
   toolCallLimitBlockerNeedsPerson?: boolean;
   /** Fork: the server refused this run a write for the per-run limit on writes to other tasks. */
@@ -507,18 +509,21 @@ export function arbitrateNativeStatus(input: {
     : reportedDisposition === "yielded" ? yieldedWithoutWait
       : input.terminalState !== "succeeded" && reportedDisposition !== "done" && reportedDisposition !== "needs_review");
   // The verified tool stop wins if both limits fired. A refused write can precede unrelated work:
-  // only a reply alone, a yield without a wait or a block naming this limit qualifies.
+  // only a reply alone, a yield without a wait or a block naming this limit qualifies. A block whose agent
+  // no longer resolves (a renamed agent) belongs to the board and still binds below.
   const writeCapUnfinished = input.terminalState === "succeeded" && (
     (runnerFallbackDone && input.onlyProviderMessage) || yieldedWithoutWait ||
-    (ownBlock && (input.blockerReasonCode === "cross_issue_influence_cap_exceeded" || input.blockerReasonCode === CROSS_ISSUE_CAP_REACHED_CODE))
+    (ownBlock && !limitBlocker.boardOwned && (input.blockerReasonCode === "cross_issue_influence_cap_exceeded" || input.blockerReasonCode === CROSS_ISSUE_CAP_REACHED_CODE))
   );
   const runLimit = input.toolCallLimitStopped
     ? { code: NATIVE_TOOL_CALL_LIMIT_CODE, unfinished: toolCallLimitUnfinished,
-      exhaustedCode: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, exhaustedAction: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION,
+      exhaustedCode: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, exhaustedAction: input.otherRunLimitContinued
+        ? mixedRunLimitExhaustedAction("tool-call limit") : NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION,
       summary: "Continue the task on the same session." }
     : input.crossIssueCapReached
       ? { code: CROSS_ISSUE_CAP_REACHED_CODE, unfinished: writeCapUnfinished,
-        exhaustedCode: CROSS_ISSUE_CAP_EXHAUSTED_CODE, exhaustedAction: CROSS_ISSUE_CAP_EXHAUSTED_ACTION,
+        exhaustedCode: CROSS_ISSUE_CAP_EXHAUSTED_CODE, exhaustedAction: input.otherRunLimitContinued
+          ? mixedRunLimitExhaustedAction("limit on writes to other tasks") : CROSS_ISSUE_CAP_EXHAUSTED_ACTION,
         summary: "Continue the task in a new run." }
       : null;
   // A report that asks a person for an actionable review keeps that request: the review card is made below, never a retry.

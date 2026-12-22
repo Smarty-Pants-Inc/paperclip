@@ -318,7 +318,9 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     const result = await w.end(t, run);
     expect.soft(result.decision.reasonCode).toBe(last === "both" ? "pi_tool_call_limit_continuation_exhausted" : EXHAUSTED);
     expect.soft(result.issue).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
-      action: expect.stringContaining(last === "both" ? "tool-call limit" : "limit on writes to other tasks") } });
+      action: "The task needed more than 4 runs in a row at the per-run limits on tool calls and on writes to other tasks. "
+        + `The last run reached the ${last === "both" ? "tool-call limit" : "limit on writes to other tasks"}. `
+        + "Split it into smaller tasks, or retry it to give the agent more runs." } });
     expect(result.retries.map(row => row.scheduledRetryReason)).toEqual([]);
   }, 180_000);
 
@@ -353,6 +355,22 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
       unblockAction: "Continue the remaining writes in a new run." });
     expect(result.decision.reasonCode).toBe(CODE);
     expect(result.retries).toMatchObject([{ scheduledRetryReason: CODE }]);
+  }, 120_000);
+
+  it.each([false, true])("continues the agent's own block at the limit, but waits for a person if its name no longer resolves (renamed: %s)", async renamed => {
+    const w = await world();
+    const result = await w.cappedRun(await w.task(), { owner: { kind: "agent", name: w.worker.name }, scope: "task_wide", reasonCode: REFUSAL,
+      unblockAction: "Continue the remaining writes in a new run." }, { beforeFinalize: async () => {
+      if (renamed) await w.db.update(agents).set({ name: "Release desk" }).where(eq(agents.id, w.worker.id));
+    } });
+    if (!renamed) {
+      expect(result.decision.reasonCode).toBe(CODE);
+      expect(result.retries).toMatchObject([{ scheduledRetryReason: CODE }]);
+      return;
+    }
+    expect.soft(result.decision.reasonCode).toBe("task_wide_blocker_bound");
+    expect.soft(result.issue).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
+    expect(result.retries).toEqual([]);
   }, 120_000);
 
   it.each(["failed", "cancelled"] as const)("keeps the ordinary %s decision after a refusal", async state => {
