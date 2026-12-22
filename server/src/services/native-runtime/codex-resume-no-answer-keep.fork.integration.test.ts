@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
-  issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
+  issueComments, issueRecoveryActions, issues, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+import { instanceSettingsService } from "../instance-settings.js";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
@@ -28,11 +29,18 @@ import { findNativeSessionResumeRun, rebindNativeSessionCheckpoint } from "./nat
 // Only the app-server process is a fixture. Record the requests even if no reply arrives.
 describeEmbeddedPostgres("Codex conversation recovery", () => {
   const fixture = nativeRestartFixture();
-  realProcessIt.each(["answered", "state unavailable", "no answer", "repeat", "backlog", "blocked", "reset", "provider",
+  realProcessIt.each(["default off block", "default off reset", "off name refused", "answered", "state unavailable", "no answer", "repeat", "backlog", "blocked", "reset", "provider",
     "direct adapter", "reset during setup", "blocked after resume", "blocked before checkout",
-    "reset at selection", "provider after queue", "reset after queue", "blocked after queue", "person comments first"] as const)("thread/resume: %s", async fault => {
+    "reset at selection", "provider after queue", "reset after queue", "blocked after queue", "person comments first",
+    "name refused",
+    "disabled before settlement", "disabled before delivery", "disabled after queue"] as const)("thread/resume: %s", async fault => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
+    const settings = instanceSettingsService(db);
+    const toggle = (enabled: boolean) => settings.updateExperimental({ enableCodexResumeTimeoutRecovery: enabled });
+    const off = fault.startsWith("default off") || fault === "off name refused";
+    const missingState = fault === "state unavailable" || fault.endsWith("name refused");
+    if (!off) await toggle(true);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), command = join(root, "codex"), report = join(root, "result.json"), calls = join(root, "calls");
     await mkdir(root);
@@ -46,7 +54,7 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JS
 createInterface({input:process.stdin}).on('line', line => {
   const {method, params} = JSON.parse(line);
   if (['thread/start','thread/resume','turn/start'].includes(method)) appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
-  if (method === 'thread/resume' && (${fault === "repeat"} || (${fault !== "answered" && fault !== "state unavailable"} && !existsSync(withheld)))) {
+  if (method === 'thread/resume' && (${fault === "repeat"} || (${fault !== "answered" && !missingState} && !existsSync(withheld)))) {
     writeFileSync(withheld, 'first');
     return;
   }
@@ -70,6 +78,7 @@ child.on('exit', code => process.exit(code ?? 0));
       const { runId, executionWorkspaceId } = execution.binding;
       firstRun ??= runId;
       const { runnerInstanceId } = await run(runId);
+      const codexResumeTimeoutRecovery = (await settings.getExperimentalReadOnly()).enableCodexResumeTimeoutRecovery === true;
       const { revision, criteria } = execution.completionContract.contract;
       await writeFile(report, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Checked.",
         completionClaim: { contractRevision: revision, objectiveSatisfied: true,
@@ -78,8 +87,8 @@ child.on('exit', code => process.exit(code ?? 0));
       return createNativeSessionBackend(execution, { runnerInstanceId: runnerInstanceId!, codexTransportFactory: recovery => {
         // Reopen the original durable root, or a new empty allocation when no state survived.
         // A fresh open always has its own directory; never overwrite the old one.
-        const directory = recovery?.persistedSession && fault !== "state unavailable" ? firstRun! : runId;
-        const bundle = createRunnerdCodexTransport({ runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: command,
+        const directory = recovery?.persistedSession && !missingState ? firstRun! : runId;
+        const bundle = createRunnerdCodexTransport({ codexResumeTimeoutRecovery, runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: command,
           codexArgs: [], stateDirectory: join(root, directory), lifecyclePolicy: execution.session.lifecyclePolicy,
           resumeProviderSession: recovery?.persistedSession, providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
           prpIdentity: { runnerInstanceId: runnerInstanceId!, environmentLeaseId: executionWorkspaceId!, runId,
@@ -143,17 +152,68 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(first.status, first.error ?? "opening turn").toBe("succeeded");
     const checkpoint = first.runnerProfileJson!.sessionCheckpoint as { sessionId: string };
     await db.update(issues).set({ status: "in_progress", completedAt: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-    const next = await wake();
+    if (fault.endsWith("name refused")) {
+      await db.execute(sql`create or replace function reject_name() returns trigger language plpgsql as $$
+        begin raise exception 'name unavailable'; end; $$`);
+      await db.execute(sql`create trigger reject_name before update on heartbeat_runs for each row
+        when (new.runner_profile_json ? 'sessionContinuity' and not (old.runner_profile_json ? 'sessionContinuity'))
+        execute function reject_name()`);
+    }
+    const next = await wake().finally(async () => {
+      if (fault.endsWith("name refused")) await db.execute(sql`drop trigger reject_name on heartbeat_runs`);
+    });
     const methods = (await readFile(calls, "utf8")).trim().split("\n");
     const events = await db.select({ type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, next.id)));
     const notice = (id: string) => db.select().from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
       sql`${issueComments.presentation}->>'kind' = 'system_notice'`, sql`${issueComments.metadata}->>'sourceRunId' = ${id}`));
     const notices = await notice(next.id);
-    if (fault !== "state unavailable") expect(notices).toHaveLength(0);
+    if (!off && !missingState) expect(notices).toHaveLength(0);
     const opened = methods.filter(call => call.startsWith("thread/"));
     const resume = `thread/resume:${checkpoint.sessionId}`;
     expect(next.nativeSessionId).toBe(first.nativeSessionId);
+    if (fault.endsWith("name refused")) {
+      const traces = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, next.id),
+        sql`${heartbeatRunEvents.payload}->>'span' = 'provider.session.continuity_break'`));
+      expect(traces).toHaveLength(1);
+      expect(opened).toEqual(["thread/start:-", "thread/start:-"]);
+      expect(next.status).toBe("succeeded");
+      expect(next.runnerProfileJson?.sessionContinuity).toBeUndefined();
+      return;
+    }
+    if (off) {
+      // A mixed fleet must never receive a release or successor which an old worker can claim.
+      holdClaim = true;
+      await settleUnrecoverableExecutions(db);
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, done) => {
+        req.actor = { type: "board", source: "local_implicit", userId: owner, companyIds: [companyId] };
+        done();
+      });
+      app.use("/api", agentRoutes(db));
+      app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
+      app.use(errorHandler);
+      const reset = fault === "default off reset";
+      const response = reset
+        ? await request(app).post(`/api/agents/${agentId}/runtime-state/reset-session`).send({ taskKey: issueId })
+        : await request(app).patch(`/api/issues/${issueId}`).send({ status: "blocked",
+          unblockDescriptor: { owner: { userId: owner }, action: "Wait for a decision." } });
+      expect(response.status, response.body.error).toBe(200);
+      holdClaim = false;
+      await heartbeat.resumeQueuedRuns();
+      await drain();
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(2);
+      expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).toEqual([]);
+      expect(next.status).toBe("succeeded");
+      expect(next.resultJson?.providerCrash).toBeUndefined();
+      expect(next.runnerProfileJson?.sessionContinuity).toBeUndefined();
+      expect(opened).toEqual(["thread/start:-", resume, "thread/start:-"]);
+      if (reset) expect(await heartbeat.listTaskSessions(agentId)).toHaveLength(0);
+      else expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "blocked" }]);
+      return;
+    }
     if (fault === "state unavailable") {
       expect(next.status, next.error ?? "replacement").toBe("succeeded");
       expect(opened).toEqual(["thread/start:-", "thread/start:-"]);
@@ -180,12 +240,39 @@ child.on('exit', code => process.exit(code ?? 0));
       const pointers = await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
         eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId), eq(agentTaskSessions.adapterType, "paperclip_runner")));
       expect(pointers).toMatchObject([{ lastRunId: first.id, sessionParamsJson: { sessionId: first.nativeSessionId } }]);
+      if (fault === "disabled before settlement") {
+        await toggle(false);
+        await settleUnrecoverableExecutions(db);
+        await deliverReconciledExecutions(db, heartbeat.wakeup);
+        await drain();
+        expect(await holds()).toMatchObject([{ ownerType: "board", status: "active" }]);
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, agentId))).toHaveLength(2);
+        return;
+      }
       await settleUnrecoverableExecutions(db);
       expect(await holds()).toMatchObject([{ status: "resolved", ownerType: "system", evidence: { freshContinuation: {
         session: "kept", sourceRunId: next.id }, continuationDelivery: "pending" } }]);
       const source = await findNativeSessionResumeRun(db, { companyId, agentId, issueId,
         normalizedSessionId: first.nativeSessionId!, beforeCreatedAt: new Date() });
       expect(source?.id).toBe(first.id);
+      if (fault === "no answer") {
+        // Even without a turn event, each independent controller witness vetoes the shortcut.
+        for (const witness of ["checkpoint", "recovery"]) {
+          const rollback = new Error("read-only probe");
+          await expect(db.transaction(async tx => {
+            if (witness === "checkpoint") {
+              await tx.insert(nativeRunnerCheckpoints).values({ companyId, issueId, runId: next.id, part: "header", material: { synthetic: true } });
+            } else {
+              await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} ||
+                '{"nativeControllerRecovery":{"schema":"paperclip.native-controller-recovery.v1"}}'::jsonb` }).where(eq(heartbeatRuns.id, next.id));
+            }
+            const selected = await findNativeSessionResumeRun(tx as unknown as Db, { companyId, agentId, issueId,
+              normalizedSessionId: first.nativeSessionId!, beforeCreatedAt: new Date() });
+            expect(selected?.id, witness).not.toBe(first.id);
+            throw rollback;
+          })).rejects.toBe(rollback);
+        }
+      }
       // The superseded writer itself is still refused, even with the same identity.
       const failed = await run(next.id);
       expect(failed.resultJson?.freshContinuationSupersededAt).toBeTruthy();
@@ -235,7 +322,9 @@ child.on('exit', code => process.exit(code ?? 0));
         const change = async () => {
           if (edited) return;
           edited = true;
-          if (fault.startsWith("reset")) {
+          if (fault.startsWith("disabled")) {
+            await toggle(false);
+          } else if (fault.startsWith("reset")) {
             const response = await request(app).post(`/api/agents/${agentId}/runtime-state/reset-session`).send({ taskKey: issueId });
             expect(response.status, response.body.error).toBe(200);
             expect(response.body.clearedTaskSessions).toBe(1);
@@ -286,6 +375,10 @@ child.on('exit', code => process.exit(code ?? 0));
         expect(await log()).toEqual(expected);
         expect(await successorsOfTimeout()).toHaveLength(beforeSweep.length);
         if (fault.startsWith("reset")) expect(await heartbeat.listTaskSessions(agentId)).toHaveLength(0);
+        if (fault.startsWith("disabled")) {
+          expect((await holds()).find(h => h.status === "active")?.nextAction).toContain("Automatic resume was turned off");
+          expect(await heartbeat.listTaskSessions(agentId)).toMatchObject([{ lastRunId: first.id }]);
+        }
         return;
       }
       await deliverReconciledExecutions(db, heartbeat.wakeup);
