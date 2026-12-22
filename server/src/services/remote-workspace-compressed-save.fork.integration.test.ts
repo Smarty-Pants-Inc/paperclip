@@ -223,6 +223,9 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     return JSON.parse(JSON.stringify(seen, (key, value) => ["savedAt", "modifiedAt", "snapshotId"].includes(key) ? undefined : value)) as unknown[];
   }
 
+  /** One pass of the cleanup of replaced saves, which an operator has to switch on. */
+  const cleanUp = (at = new Date()) => remoteWorkspaceSnapshotRetentionService(db, { storage, mode: "on", now: () => at }).tick();
+
   const load = async (workspaceId: string, snapshotId: string) => {
     const archivePath = path.join(directory, `${randomUUID()}.pcws`);
     await loadWorkspaceSnapshotArchive({ storage, targetPath: archivePath,
@@ -265,7 +268,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(grown.body.length).toBeLessThan(grown.size * 1.001);
 
     // Once the retention worker has seen it, an idle workspace with this save lets the server sleep.
-    await remoteWorkspaceSnapshotRetentionService(db, { storage }).tick();
+    await cleanUp();
     expect(await db.execute(sql.raw(`SELECT (${passiveRemoteWorkspace("w")}) AS passive FROM execution_workspaces w WHERE w.id = '${first.workspaceId}'`)))
       .toEqual([{ passive: true }]);
     const fromCompressed = await answers();
@@ -297,6 +300,42 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
     expect(compressed.format).toBe(COMPRESSED);
     expect(compressed.byteSize! > size).toBe(grows);
     expect(await atTheLimits(compressed.id)).toEqual(["opens", "too_large", "opens", "workspace_unavailable"]);
+  }, 120_000);
+
+  it("lets the cleanup of replaced saves count a compressed save as a replacement, and as a replaced one", async () => {
+    const saveNext = async (workspaceId: string | null, note: string, compressed: boolean) => {
+      const run = await nextRun(workspaceId), { root, save } = await run.prepare();
+      await fs.writeFile(path.join(root, "notes.txt"), note.repeat(2000));
+      compressing = compressed;
+      return { workspaceId: run.workspaceId, saved: await save() };
+    };
+    const status = async (id: string) => (await snapshot(id)).status;
+    const stored = async (saved: { objectKey: string | null }) => (await storage.headObject(ids.company, saved.objectKey!)).exists;
+    const { workspaceId, saved: ordinary } = await saveNext(null, "first\n", false);
+    const { saved: compressed } = await saveNext(workspaceId, "second\n", true);
+    expect([ordinary.format, compressed.format]).toEqual([PLAIN, COMPRESSED]);
+    const afterGrace = new Date(Date.now() + 8 * 86400_000);
+
+    // A replacement in a format that this build cannot read proves nothing: the older save stays.
+    await db.update(executionWorkspaceSnapshots).set({ format: "paperclip.remote-workspace-archive.v3" }).where(eq(executionWorkspaceSnapshots.id, compressed.id));
+    await cleanUp(afterGrace);
+    expect([await status(ordinary.id), await stored(ordinary)]).toEqual(["committed", true]);
+    await db.update(executionWorkspaceSnapshots).set({ format: COMPRESSED }).where(eq(executionWorkspaceSnapshots.id, compressed.id));
+
+    // The compressed one can be read, so the older one gets its grace again, and then goes.
+    await cleanUp();
+    expect(await status(ordinary.id)).toBe("superseded");
+    await cleanUp(afterGrace);
+    expect([await status(ordinary.id), await stored(ordinary)]).toEqual(["deleted", false]);
+    expect([await status(compressed.id), await stored(compressed)]).toEqual(["committed", true]);
+    expect((await download("notes.txt")).toString()).toBe("second\n".repeat(2000));
+
+    // Replaced by a save in today's format, the compressed one goes in the same way.
+    const { saved: latest } = await saveNext(workspaceId, "third\n", false);
+    await cleanUp(afterGrace);
+    expect([await status(compressed.id), await stored(compressed)]).toEqual(["deleted", false]);
+    expect([await status(latest.id), await stored(latest)]).toEqual(["committed", true]);
+    expect((await download("notes.txt")).toString()).toBe("third\n".repeat(2000));
   }, 120_000);
 
   it("finishes a compressed save whose upload was stored before the server stopped", async () => {

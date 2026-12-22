@@ -137,7 +137,7 @@ export async function retireWorkspaceSnapshot(db: Db, input: {
  * the bound plaintext digest before its scratch files are discarded. */
 export async function verifyRetentionSnapshot(storage: StorageService, row: SnapshotRow,
   role: "candidate" | "successor", signal?: AbortSignal) {
-  if (row.format !== WORKSPACE_ARCHIVE_FORMAT) failure("format_invalid");
+  if (![WORKSPACE_ARCHIVE_FORMAT, COMPRESSED_WORKSPACE_ARCHIVE_FORMAT].includes(row.format)) failure("format_invalid");
   const ref = reference(row);
   await verifyStoredSize(storage, ref, signal);
   const wrapped = await snapshotKey(ref);
