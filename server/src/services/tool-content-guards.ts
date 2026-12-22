@@ -511,42 +511,48 @@ export const withEventMarkers = (text: string) => text.replaceAll(JSON.stringify
 /** Marks an arguments summary in which a value registered for the run is masked, whole or in pieces. */
 export const RUN_SECRET_MASKED = "run_secret";
 
-/** In JSON text: a field's name with its plain value, or a string alone. The last string of a cut text has no end. */
-const JSON_NAME_AND_VALUE_RE = /("(?:[^"\\]|\\.)*":)(?:-?\d[\d.eE+-]*|true|false)|("(?:[^"\\]|\\.)*":)?"(?:[^"\\]|\\.)*(?:"|$)/gs;
+/** In JSON text: a string or a plain value, with its field's name when it has one. The last string of a cut text has no end. */
+const JSON_NAME_AND_VALUE_RE = /("(?:[^"\\]|\\.)*":)?(?:"(?:[^"\\]|\\.)*(?:"|$)|(?<=[:[,])(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false))/gs;
 /** The end of a string that was cut, with half of a character that the cut left. */
 const CUT_END_RE = /(?:\\ud[89ab][0-9a-f]{2})?\.\.\.\[truncated\]"?$/i;
 
 /** `text`, JSON text of a call's arguments, with a mask for each name and value that `stored`, another masked text of the
- * same arguments, does not show. Masks inside a string of `text` stay, and the text around them is looked for. */
+ * same arguments, does not show. Masks inside a string of `text` stay, and the text around them is looked for. A plain
+ * value is looked for with what stands before and after it, so 47 is not found in 4711. */
 function maskedWhereStoredIs(text: string, stored: string): string {
   const mask = JSON.stringify(REDACTED_EVENT_VALUE);
   const shows = (part: string) => part.replace(CUT_END_RE, "").split(REDACTED_EVENT_VALUE).every((piece) => stored.includes(piece));
-  return text.replace(JSON_NAME_AND_VALUE_RE, (token: string, nameOfPlain: string | undefined, nameOfString: string | undefined) => {
-    if (shows(token)) return token;
-    const field = nameOfPlain ?? nameOfString;
-    return field ? `${shows(field) ? field : `${mask}:`}${mask}` : mask;
+  return text.replace(JSON_NAME_AND_VALUE_RE, (token: string, name: string | undefined, plain: string | undefined, offset: number) => {
+    const ends = plain !== undefined && /[,\]}]/.test(text[offset + token.length] ?? "") ? [",", "]", "}"] : [""];
+    const start = plain !== undefined && !name ? text[offset - 1] ?? "" : "";
+    if (ends.some((end) => shows(start + token + end))) return token;
+    return name ? `${shows(name) ? name : `${mask}:`}${mask}` : mask;
   });
 }
 
-/** An event's arguments summary as it is read. An event stored before events took their invocation's text can show more of
- * the arguments than the invocation does: it is read with the invocation's text, masked as an event's text is, and the
- * row is not rewritten. What the event masks stays masked, and its text past the invocation's cuts is not shown. Deleted
- * content stays deleted. A row with the run's values masked holds the invocation's text already. */
-export function readableEventArguments<T extends ToolRedactedValueSummary | null>(
-  stored: T,
+/** What an event may say of the masks in its invocation's text: that there are some, never the names of fields. */
+const EVENT_MASK_FLAGS = new Set(["sensitive_value", "provider_secret", RUN_SECRET_MASKED]);
+
+/** The arguments summary of a call's event: the text of the call's invocation, with what `own`, the event's own masked
+ * summary of the same arguments, hides masked too. So an event shows only what both show. It holds when the event is
+ * written, and when an event is read that was stored before: it can show more than the invocation does, and the row is
+ * not rewritten. The hash and size stay the event's own. Deleted content stays deleted. A row with the run's values
+ * masked was written this way. */
+export function eventArgumentsSummary<T extends ToolRedactedValueSummary | null>(
+  own: T,
   invocation: ToolRedactedValueSummary | null | undefined,
 ): T {
-  if (!stored || typeof invocation?.summary !== "string" || stored.contentDeletedAt || stored.redactedFields?.includes(RUN_SECRET_MASKED)) return stored;
+  if (!own || typeof invocation?.summary !== "string" || own.contentDeletedAt || own.redactedFields?.includes(RUN_SECRET_MASKED)) return own;
   let text = invocation.summary;
   try {
     const parsed: unknown = JSON.parse(text);
     if (isPlainObject(parsed)) text = stableSerialize(redactEventPayload(parsed));
   } catch { /* A text cut at its end is masked as text only. */ }
   text = withEventMarkers(redactSensitiveText(text));
-  // Its flags cover the whole text, so they also tell of a mask past the end of what was stored.
-  const masksSomething = Boolean(stored.redactedFields?.length) || stored.summary.includes(REDACTED_EVENT_VALUE);
-  return { ...stored, summary: masksSomething ? maskedWhereStoredIs(text, stored.summary) : text,
-    redactedFields: [...new Set([...(stored.redactedFields ?? []), ...(invocation.redactedFields ?? [])])] };
+  // The flags cover the whole text, so they also tell of a mask past the end of the summary.
+  const masksSomething = Boolean(own.redactedFields?.length) || own.summary.includes(REDACTED_EVENT_VALUE);
+  return { ...own, summary: masksSomething ? maskedWhereStoredIs(text, own.summary) : text,
+    redactedFields: [...new Set([...(own.redactedFields ?? []), ...(invocation.redactedFields ?? []).filter((field) => EVENT_MASK_FLAGS.has(field))])] };
 }
 
 /** The hash and size of a value's withheld 1Password item shape, or null when it holds no withheld item. */

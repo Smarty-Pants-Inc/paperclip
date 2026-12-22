@@ -24,7 +24,7 @@ import { accessService } from "../services/index.js";
 import { authorizationDeniedDetails } from "../services/authorization.js";
 import { listConnectionLifecycleEvents } from "../services/tool-connection-activity.js";
 import { readCallTextVisibility, withheldSummary, withheldText } from "../services/tool-access/activity/call-text-visibility.js";
-import { readableEventArguments } from "../services/tool-content-guards.js";
+import { eventArgumentsSummary } from "../services/tool-content-guards.js";
 import { TOOL_CALL_REFUSAL_REASON_CODES } from "../services/tool-call-refusals.js";
 import { logger, logPluginMessage } from "../middleware/logger.js";
 
@@ -1247,7 +1247,7 @@ export function toolGatewayRoutes(db: Db, toolGateway: ToolGatewayService) {
           : application
             ? humanizeConnectionDisplayName(application.name)
             : null;
-        const argumentsSummary = readableEventArguments(row.argumentsSummary ?? row.requestSummary, item.invocationArgumentsSummary);
+        const argumentsSummary = eventArgumentsSummary(row.argumentsSummary ?? row.requestSummary, item.invocationArgumentsSummary);
         const details = {
           ...(row.metadata ?? {}),
           invocationId: row.invocationId,

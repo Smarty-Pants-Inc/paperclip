@@ -1,6 +1,6 @@
 import { toolActionRequests, toolCallEvents, toolInvocations } from "@paperclipai/db";
 import type { ToolActionRequest, ToolCallEvent, ToolInvocation } from "@paperclipai/shared";
-import { readableEventArguments } from "../../tool-content-guards.js";
+import { eventArgumentsSummary } from "../../tool-content-guards.js";
 
 export function toToolInvocation(
   row: typeof toolInvocations.$inferSelect,
@@ -93,9 +93,9 @@ export function toToolCallEvent(
     reasonCode: row.reasonCode,
     outcome: row.outcome,
     latencyMs: row.latencyMs,
-    argumentsSummary: readableEventArguments(row.argumentsSummary ?? null, invocationArguments),
+    argumentsSummary: eventArgumentsSummary(row.argumentsSummary ?? null, invocationArguments),
     requestHash: row.requestHash,
-    requestSummary: readableEventArguments(row.requestSummary ?? null, invocationArguments),
+    requestSummary: eventArgumentsSummary(row.requestSummary ?? null, invocationArguments),
     resultHash: row.resultHash,
     resultSummary: row.resultSummary ?? null,
     resultSizeBytes: row.resultSizeBytes,

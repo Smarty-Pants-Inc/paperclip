@@ -410,14 +410,18 @@ describe.skipIf(!support.supported)("the tool gateway's audit of refused and fai
   };
   const OUTCOMES = [["note_purge", 403, "call_denied"], ["note_read", 200, "call_completed"], ["note_broken", 502, "call_failed"]] as const;
 
-  async function fixtureWithRegisteredValue() {
-    const f = await fixture();
+  async function registerValue(f: Fixture) {
     const secret = await server.api("POST", `/companies/${f.companyId}/secrets`, { name: "Made-up note key", value: REGISTERED });
     expect(secret.status, JSON.stringify(secret.body)).toBe(201);
     const [version] = await db.select().from(companySecretVersions).where(eq(companySecretVersions.secretId, secret.body.id as string));
     await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId, paperclipSecretRedactions: [
       { fingerprintSha256: createHash("sha256").update(REGISTERED).digest("hex"), material: version!.material },
     ] } }).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
+  }
+
+  async function fixtureWithRegisteredValue() {
+    const f = await fixture();
+    await registerValue(f);
     return f;
   }
 
@@ -433,9 +437,8 @@ describe.skipIf(!support.supported)("the tool gateway's audit of refused and fai
 
   /** The three pages that show a call, whole, and the arguments of its event on each. */
   async function pagesOf(f: Fixture, invocationId: string, eventType: string) {
-    const audit = await linesOfCall(f, invocationId);
+    const audit = (await linesOfCall(f, invocationId)).filter((line) => line.action === `tool_gateway.${eventType}`);
     expect(audit).toHaveLength(1);
-    expect(audit[0]!.action).toBe(`tool_gateway.${eventType}`);
     const activity = await server.api("GET", `/tool-connections/${f.connectionId}/activity?limit=100`);
     expect(activity.status, JSON.stringify(activity.body)).toBe(200);
     const decisions = await server.api("GET", `/companies/${f.companyId}/tools/runs/${f.runId}/decisions`);
@@ -531,6 +534,13 @@ describe.skipIf(!support.supported)("the tool gateway's audit of refused and fai
         event: `{"noteId":"n-4","passwd":"${MASK}","zone":"x"}`,
         readable: `{"noteId":"n-4","passwd":"${MASK}","zone":"x...[truncated]`,
       },
+      // A registered number in a list, which also begins another number there.
+      "a number the event masked in a list": {
+        parameters: { codes: [12, 4711, 471147], noteId: "n-5" },
+        invocation: { codes: [12, 4711, 471147], noteId: "n-5" },
+        event: `{"codes":[12,${MASK},471147],"noteId":"n-5"}`,
+        readable: { codes: [12, MASK, 471147], noteId: "n-5" },
+      },
       // The older event's own text ends at 4,000 characters, before the name it masked.
       "a value past the end of the event's text": {
         parameters: { body: "A long note. ".repeat(400), [REGISTERED]: "a name", noteId: "n-3" },
@@ -559,6 +569,77 @@ describe.skipIf(!support.supported)("the tool gateway's audit of refused and fai
       }
       const [after] = await db.select().from(toolCallEvents).where(itsEvent);
       expect(after!.requestSummary).toEqual(before);
+    }
+  });
+
+  /** What is stored and shown of a call's events: the rows, their copies and the event on each page. The invocation beside
+   * an event, and the policy's own rows, hold the invocation's text and are not looked at. */
+  async function eventEverywhere(f: Fixture, invocationId: string, eventType: string) {
+    const { shown } = await pagesOf(f, invocationId, eventType);
+    const events = await db.select().from(toolCallEvents).where(and(eq(toolCallEvents.companyId, f.companyId), eq(toolCallEvents.invocationId, invocationId)));
+    const ofCall = (row: { details?: unknown }) => (row.details as Record<string, unknown> | null)?.invocationId === invocationId;
+    const records = (await db.select().from(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.companyId, f.companyId))).filter(ofCall);
+    const log = await server.api("GET", `/companies/${f.companyId}/activity?limit=200`);
+    expect(log.status, JSON.stringify(log.body)).toBe(200);
+    const logged = (log.body as unknown as Array<{ details?: unknown }>).filter(ofCall);
+    expect(Math.min(events.length, records.length, logged.length), "each kind of row is there").toBeGreaterThan(0);
+    return { shown, everywhere: { ...shown, "stored events": events, "audit records": records, "activity log": logged } as Record<string, unknown> };
+  }
+
+  // An event withholds a password manager's item as a whole. The invocation's text is cut before the item is looked for, so
+  // it can miss one: in a long text that holds the item, or with the field that tells it as the 51st.
+  it("an event withholds a password manager's item also when the invocation's cut makes it hard to recognize", async () => {
+    const f = await fixture();
+    const field = (index: number) => ({ title: `field ${index}`, value: `made-up-content-${index}` });
+    const inText = JSON.stringify({ id: "i-1", vaultId: "v-1", title: "Made-up item", fields: [
+      { fieldType: "Concealed", title: "pin", value: "made-up-pin-7391" }, ...Array.from({ length: 20 }, (_, index) => field(index))] });
+    expect(inText.length).toBeGreaterThan(500);
+    const inList = { id: "i-2", fields: [...Array.from({ length: 50 }, (_, index) => field(index)), { fieldType: "Concealed", title: "pin", value: "made-up-pin-7391" }] };
+    for (const [upstream, status, eventType] of OUTCOMES) {
+      const called = await f.call(upstream, { inText, inList, noteId: "n-1" });
+      expect(called.status, JSON.stringify(called.body)).toBe(status);
+      const [invocation] = await db.select().from(toolInvocations).where(and(eq(toolInvocations.companyId, f.companyId),
+        eq(toolInvocations.runId, f.runId), eq(toolInvocations.toolName, f.gatewayName(upstream))));
+      const { shown, everywhere } = await eventEverywhere(f, invocation!.id, eventType);
+      for (const [where, page] of Object.entries(everywhere)) {
+        for (const words of ["made-up-pin", "made-up-content"]) {
+          expect.soft(JSON.stringify(page).includes(words), `${upstream}: ${where} shows "${words}"`).toBe(false);
+        }
+      }
+      expect(JSON.parse(shown.audit.summary)).toMatchObject({ noteId: "n-1", inText: "***REDACTED***" });
+    }
+  });
+
+  it("an event does not name a registered value that is a field's name among its masked fields", async () => {
+    const f = await fixtureWithRegisteredValue();
+    const called = await f.call("note_read", { [REGISTERED]: { password: "made-up-0003" }, noteId: "n-1" });
+    expect(called.status, JSON.stringify(called.body)).toBe(200);
+    const { everywhere } = await eventEverywhere(f, called.body.invocationId as string, "call_completed");
+    for (const [where, page] of Object.entries(everywhere)) {
+      expect.soft(JSON.stringify(page).includes(REGISTERED), `${where} names the value`).toBe(false);
+    }
+  });
+
+  // The invocation is stored when the call is made. A value registered while a person decides is masked in the event that
+  // follows, and a mask is shorter than the value: no more of the text may move up before the cut for that.
+  it("the event of an approved call shows no more than its invocation when a value is registered while the approval waits", async () => {
+    const f = await fixture();
+    const policy = await server.api("POST", `/companies/${f.companyId}/tools/policies`, { name: "Ask before reading", policyType: "require_approval",
+      priority: 1, selectors: { connectionId: f.connectionId, toolNames: [f.gatewayName("note_read")] } });
+    expect(policy.status, JSON.stringify(policy.body)).toBe(201);
+    const body = `${`${REGISTERED} ${"A long note. ".repeat(40)}`.slice(0, 500)}past the cut`;
+    const asked = await f.call("note_read", { body, noteId: "n-1" });
+    expect(asked.status, JSON.stringify(asked.body)).toBe(409);
+    await registerValue(f);
+    const accepted = await server.api("POST", `/issues/${f.issueId}/interactions/${asked.body.interactionId as string}/accept`, {});
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+    const invocationId = asked.body.invocationId as string;
+    const [event] = await db.select().from(toolCallEvents).where(and(eq(toolCallEvents.companyId, f.companyId),
+      eq(toolCallEvents.invocationId, invocationId), eq(toolCallEvents.eventType, "call_completed")));
+    expect(event, "the approved call's event").toBeTruthy();
+    const { shown } = await pagesOf(f, invocationId, "call_completed");
+    for (const [where, summary] of Object.entries({ ...shown, "stored event": event!.requestSummary! })) {
+      expect.soft(JSON.parse(summary.summary), where).toEqual({ body: "***REDACTED***", noteId: "n-1" });
     }
   });
 

@@ -731,16 +731,15 @@ function summarizeAndRedact(value: unknown, normalizeSensitiveKeys = true, displ
   };
 }
 
-/** `own`, the summary of a call's arguments that a gateway row holds (its hash, size and flags), with the text that the
- * call's invocation stores: an event of the call and its activity-log copy show no more of the arguments than the
- * invocation does. `display` masks the run's registered values, as in the invocation. */
-export function storedArgumentsSummary<T extends { summary: string; redactedFields: string[] }>(
+/** The text that an invocation stores for a call's arguments, on `own`, the caller's summary of them with its hash and
+ * size: for a call whose invocation the gateway stores itself. `display` masks the run's registered values. */
+export function invocationArgumentsSummary<T extends { summary: string; redactedFields: string[] }>(
   args: unknown,
   own: T,
   display?: (text: string) => string,
 ): T {
   const shown = summarizeAndRedact(args ?? {}, true, display, true).summary;
-  return { ...own, summary: withEventMarkers(shown.summary), redactedFields: [...new Set([...own.redactedFields, ...(shown.redactedFields ?? [])])] };
+  return { ...own, summary: shown.summary, redactedFields: [...new Set([...own.redactedFields, ...(shown.redactedFields ?? [])])] };
 }
 
 const RUN_ARGUMENTS_WITHHELD = "[arguments withheld: they could not be checked for the run's secret values]";
