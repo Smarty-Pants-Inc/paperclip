@@ -5,7 +5,7 @@ import { and, desc, eq, exists, inArray, isNull, or, sql, type SQLWrapper } from
 import { HttpError } from "../errors.js";
 import { safeChatWakeAuthorityReason } from "./chat-channels/inbound/wakeup-authorization-error.js";
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
-import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
+import { notifyDeferredExecutionWork, notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
 import { publishLiveEvent } from "./live-events.js";
 import { revisitClosedGitHubDelivery } from "./chat-channels/github/closed-delivery.js";
 
@@ -301,6 +301,8 @@ export async function recordDeferredChatWakeDecline(db: Db,
         ? sql`(${agentWakeupRequests.payload} - ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text) || ${JSON.stringify({ [SILENT_CHAT_WAKE_SETTLEMENT_KEY]: true })}::jsonb`
         : sql`${agentWakeupRequests.payload} - ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text`,
     }).where(eq(agentWakeupRequests.id, scope.requestId));
+    // A later message can have waited for this one's turn.
+    await notifyDeferredWakesForIssue(tx, scope);
     if (silent) return { outcome: "settled" as const, reason, attempts, silent };
     if (reason === "task_closed") await revisitClosedGitHubDelivery(tx, scope);
     await notifyChatInboundWakeNotices(tx, { companyId: scope.companyId, issueId: scope.issueId });

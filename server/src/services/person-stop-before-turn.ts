@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import { claimedAdapterType } from "./conversation-continuation.js";
@@ -238,7 +238,7 @@ export async function stopQueuedRun(db: Db, queued: Run, stop: PersonStop) {
  * a second time.
  * Returns each moved message's own receipt id. The caller holds the issue lock and these wakes' row locks.
  */
-async function splitMergedChatReceipt(tx: Pick<Db, "select" | "update">, input: { companyId: string; runId: string;
+async function splitMergedChatReceipt(tx: Pick<Db, "select" | "update">, input: { companyId: string; runId?: string;
   receipt: typeof agentWakeupRequests.$inferSelect; now: Date }) {
   const moved = new Map<string, string>();
   const { receipt: before } = input;
@@ -271,6 +271,31 @@ async function splitMergedChatReceipt(tx: Pick<Db, "select" | "update">, input: 
         queuedCommentIdsFromWakePayload(before.payload).filter(id => !moved.has(id)), { preserveSource: true }) })
     .where(and(eq(agentWakeupRequests.id, host.id), eq(agentWakeupRequests.companyId, input.companyId)));
   return moved;
+}
+
+/** The chat's own owner admits a waiting receipt with its own message only. Before it judges the receipt, each message the
+ * channel merged into it goes back to its own receipt, as after a Stop. All of them name the run they waited behind, so
+ * they are admitted one by one in arrival order, no other request joins them, and no closed-task batch takes them. */
+export async function splitWaitingChatReceipt(db: Db, scope: { companyId: string; agentId: string; issueId: string; requestId: string }, commentId: string) {
+  const waiting = (tx: Pick<Db, "select">) => tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, scope.requestId),
+    eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, scope.agentId),
+    eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId)));
+  const [seen] = await waiting(db);
+  if (!seen || queuedCommentIdsFromWakePayload(seen.payload).every(id => id === commentId)) return;
+  await db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("no key update");
+    const [receipt] = await waiting(tx).for("update");
+    if (!receipt) return;
+    const [behind] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, scope.companyId),
+      eq(heartbeatRuns.agentId, scope.agentId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${scope.issueId}`))
+      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+    const saved = receipt.payload?.steeredWakeReleasedFromRun, runId = typeof saved === "string" ? saved : behind?.id;
+    const moved = await splitMergedChatReceipt(tx, { companyId: scope.companyId, runId, receipt, now: new Date() });
+    if (!moved.size) return;
+    await tx.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({
+      steeredWakeReleasedFromRun: runId, wakeCommentId: commentId })}::jsonb` }).where(eq(agentWakeupRequests.id, receipt.id));
+    await notifyDeferredWakesForIssue(tx, scope);
+  });
 }
 
 /** A provider's clear_queue receipt cannot move the person's click cutoff. */

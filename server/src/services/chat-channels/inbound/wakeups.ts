@@ -9,7 +9,7 @@ import { enqueueFastResponse } from "../../fast-responses.js";
 import { and, asc, eq, gte, inArray, isNull, sql } from "drizzle-orm";
 import { retryChatControlAdmission } from "../../chat-control-admission-retry.js";
 import type { Db } from "@paperclipai/db";
-import { createDurableChatWakeupRequest, assertDurableChatWakeupReceipt, registerDeferredChatWakeOwner, CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS, type DeferredChatWakeDecline } from "../../durable-chat-wakeup.js";
+import { DEFERRED_CHAT_WAKE_RETRY_KEY, createDurableChatWakeupRequest, assertDurableChatWakeupReceipt, registerDeferredChatWakeOwner, CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS, type DeferredChatWakeDecline } from "../../durable-chat-wakeup.js";
 import { agentWakeupRequests, chatActions, chatConversations, chatDeliveries, chatEndpoints, heartbeatRuns, issues } from "@paperclipai/db";
 import { issueService } from "../../issues.js";
 import { forbidden } from "../../../errors.js";
@@ -18,6 +18,8 @@ import { queueIssueAssignmentWakeup } from "../../issue-assignment-wakeup.js";
 import { isGitHubAutomaticDelivery, acknowledgeGitHubWakeup, GitHubWakeLabelRefreshRequired, readCurrentGitHubWakeLabels, type GitHubWakeLabelCheck } from "../github/wake-authority.js";
 import { githubInboundWakeAdmission, recoverGitHubSteeredWake, steerGitHubInboundWake } from "../github/inbound-steering.js";
 import { inboundWakeScope, type createInboundWakeAuthority } from "./wakeup-authorization.js";
+import { splitWaitingChatReceipt } from "../../person-stop-before-turn.js";
+import { queuedCommentIdsFromWakePayload } from "../../../lib/queued-comment-context.js";
 import type { createInboundAttachments } from "../inbound-attachments.js";
 import type { IssueAssignmentWakeupDeps } from "../../issue-assignment-wakeup.js";
 type InboundAttachmentResult = Awaited<ReturnType<ReturnType<typeof createInboundAttachments>["ingestAttachments"]>>;
@@ -499,14 +501,16 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     )).then(rows => rows[0] ?? null);
     if (!saved || saved.kind !== "inbound_wakeup") return;
     const source = saved;
+    await splitWaitingChatReceipt(db, scope, String(source.payload.commentId));
     const [receipt] = await db.select().from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.id, scope.requestId), eq(agentWakeupRequests.companyId, scope.companyId),
       eq(agentWakeupRequests.agentId, scope.agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     ));
     if (!receipt || receipt.runId) return;
-    // Messages a person's Stop handed back together go back to their own receipts (person-stop-before-turn.ts), and are
-    // admitted in their saved order: while an earlier one from the same Stop still waits, a later one waits too. Its
-    // turn comes when the earlier one's run releases the task, or at a later sweep.
+    // Messages a person's Stop handed back together, or that were merged into one receipt, go back to their own receipts
+    // (person-stop-before-turn.ts), and are admitted in their saved order: while an earlier one of them still waits, a later
+    // one waits too. Its turn comes when the earlier one's run releases the task, or at a later sweep. An earlier one that
+    // was refused and backs off does not hold the later ones.
     const releasedFrom = receipt.payload?.steeredWakeReleasedFromRun;
     if (typeof releasedFrom === "string") {
       const [earlier] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
@@ -515,6 +519,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
         sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
         sql`${agentWakeupRequests.payload}->>'steeredWakeReleasedFromRun' = ${releasedFrom}`,
+        sql`not (${agentWakeupRequests.payload} ? ${DEFERRED_CHAT_WAKE_RETRY_KEY}::text)`,
         // Dispatch order (wake-queue/dispatch-order.ts): a chat receipt keeps its saved time and id.
         sql`(${agentWakeupRequests.requestedAt}, ${agentWakeupRequests.id}) < (select later.requested_at, later.id
           from agent_wakeup_requests later where later.id = ${receipt.id}::uuid and later.company_id = ${scope.companyId}::uuid)`)).limit(1);
@@ -545,6 +550,8 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     // Nor does it take others into its own batch: it would carry their requests under its own (the batch's latest).
     if (closed && typeof releasedFrom !== "string") {
       for (const candidate of await recentClosedTaskChatWakes(scope, source)) {
+        // One that holds merged messages is split and admitted by its own turn here.
+        if (queuedCommentIdsFromWakePayload(candidate.receipt.payload).some(id => id !== candidate.action.payload.commentId)) continue;
         if (candidate.receipt.id !== receipt.id && !(await recoverGitHubSteeredWake(db, candidate.action))) candidates.push(candidate);
       }
     }

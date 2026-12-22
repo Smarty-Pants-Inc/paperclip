@@ -266,6 +266,7 @@
     "server/src/__tests__/chat-channels/github-review.fork-admission-refusal.integration.test.ts": 30014,
     "server/src/__tests__/chat-channels/github-setup-and-access.integration.test.ts": 20202,
     "server/src/__tests__/chat-channels/github-webhook-recovery.integration.test.ts": 20859,
+    "server/src/__tests__/chat-channels/merged-chat-input.fork.integration.test.ts": 40000,
     "server/src/__tests__/chat-channels/message-after-stop.integration.test.ts": 9303,
     "server/src/__tests__/chat-channels/person-stop-linked-message.fork.integration.test.ts": 11429,
     "server/src/__tests__/chat-channels/slack-form-enrollment-wait.integration.test.ts": 12547,
