@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -34,7 +34,7 @@ async function authenticatedServer() {
     await Promise.race([exited, new Promise<void>(resolve => setTimeout(resolve, 5000))]);
     if (server.exitCode === null) server.kill("SIGKILL");
     await exited;
-    await rm(home, { recursive: true, force: true });
+    // The agent runs here; its run logs live under `home`, so the folder is kept, not removed.
   } };
 }
 
@@ -44,7 +44,7 @@ function gate() {
   return { open, pending };
 }
 
-type Frame = { f: number; ms: number; url: string; exposed: string[]; text: string };
+type Frame = { f: number; ms: number; url: string; chatMounted: boolean; exposed: string[]; text: string };
 
 async function installFrameSampler(tab: Page, secrets: string[], log: Frame[]) {
   await tab.exposeBinding("__recordAgentChatFrame", (_source, row: Frame) => {
@@ -61,6 +61,9 @@ async function installFrameSampler(tab: Page, secrets: string[], log: Frame[]) {
       const seen = `${text} ${fields}`;
       const row = {
         f: frame, ms: Math.round(performance.now() - started), url: location.pathname,
+        // The agent chat page itself is on screen: its thread, or its own loading copy.
+        chatMounted: location.pathname.includes("/chats/")
+          && (document.querySelector('[data-testid="task-chat-history-content"]') !== null || text.includes("Loading conversation…")),
         exposed: needles.filter(needle => seen.includes(needle)), text: text.slice(0, 220),
       };
       try {
@@ -241,13 +244,13 @@ test("agent-only saved chat clears and never shows saved text after server-side 
     try {
       await tab.goto(url, { waitUntil: "commit" });
       await expect.poll(() => identitySeen, { timeout: 30_000 }).toBe(true);
-      await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(60);
+      await expect.poll(() => frames.filter(frame => frame.chatMounted).length, { timeout: 30_000 }).toBeGreaterThan(60);
       const held = frames.map(frame => ({ ...frame, exposed: [...frame.exposed] }));
       const heldExposed = held.filter(frame => frame.exposed.length > 0);
       console.log("agent-chat-signout-saved", JSON.stringify({
         utc: new Date().toISOString(), scenario: "signed-out-reopen-held",
         buildMeta: await tab.evaluate(() => document.querySelector('meta[name="paperclip-build-commit"]')?.getAttribute("content") ?? null),
-        heldFrames: held.length, exposedHeldFrames: heldExposed.length,
+        heldFrames: held.length, chatMountedHeldFrames: held.filter(frame => frame.chatMounted).length, exposedHeldFrames: heldExposed.length,
         firstExposed: heldExposed[0] ?? null,
         storageBeforeAnswer: await storageAudit(tab, { userId, text, chatId: chat.id, identifier: chat.identifier }),
       }));
@@ -593,7 +596,7 @@ test("account switch never shows the previous account's saved agent-only chat", 
     try {
       await tab.goto(url, { waitUntil: "commit" });
       await expect.poll(() => identitySeen, { timeout: 30_000 }).toBe(true);
-      await expect.poll(() => frames.length, { timeout: 30_000 }).toBeGreaterThan(60);
+      await expect.poll(() => frames.filter(frame => frame.chatMounted).length, { timeout: 30_000 }).toBeGreaterThan(60);
       const held = frames.map(frame => ({ ...frame, exposed: [...frame.exposed] }));
       const answerPromise = tab.waitForResponse(response => new URL(response.url()).pathname === "/api/auth/get-session", { timeout: 30_000 });
       identityGate.open();
