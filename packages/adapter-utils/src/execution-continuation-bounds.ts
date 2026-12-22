@@ -266,7 +266,8 @@ export function continuationPromptOmissionNote(omitted: ContinuationPromptOmissi
     (omitted.completedWork ?? 0) > 0 ? "the middle of the completed-work summary" : null,
   ].filter((part): part is string => part !== null);
   return `This history is bounded to fit one turn: ${parts.join(", ")} are omitted here. `
-    + "Earlier messages can be read with get_task_history (limit up to 200). The complete continuation, including every completed action, interaction, human answer and recovery decision with its recorded result, "
+    // Fork: get_task_history returns the newest 100 at most, whatever limit it is asked for. An older message has its own call.
+    + "Earlier messages can be read with get_task_history (the newest 100 at most), and any one message by its id with call_api, operationId \"GET /api/issues/{id}/comments/{commentId}\". The complete continuation, including every completed action, interaction, human answer and recovery decision with its recorded result, "
     + "is the executionContinuation field of get_task_context with view=full; read it in pages until nextOffset is null. "
     + "Retrieve only what the current request needs. An omitted answer still applies to its own question; read it before acting on that question. "
     + "An omitted action or result is still completed: do not repeat it.";
