@@ -1069,6 +1069,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const keptCheckpoint = held ? { ...held, stage: true, held: true } : originalPin;
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     ...(keptCheckpoint ? { keptCheckpoint } : {}),
+    // Fork: interrupted setup can keep the prior writer without a checkpoint
+    // of its own. Distinguish that decision from the existing lease-only keep.
+    ...(restart ? { restartWithoutSavedInput: true } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept || held ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     recordedAt: now.toISOString(), isolation,

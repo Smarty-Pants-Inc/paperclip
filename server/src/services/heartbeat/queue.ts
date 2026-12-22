@@ -5986,8 +5986,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Fork: recheck while holding the task lock. A message or Retry
           // parked since settlement cannot inherit a no-input keep. Leave
           // receipt adoption and the separate exact crash policy unchanged.
-          if (!keptCrash && (reconciledSourceRunId || continuationToDeliver?.sessionKept) && enrichedContextSnapshot.forceFreshSession !== true) {
+          const deliveryId = reconciledRecoveryActionId ?? continuationToDeliver?.recoveryActionId;
+          if (!keptCrash && deliveryId && enrichedContextSnapshot.forceFreshSession !== true) {
             const [waiting] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+              .innerJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, issue.companyId),
+                eq(issueRecoveryActions.sourceIssueId, issue.id), eq(issueRecoveryActions.id, deliveryId),
+                sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'recorded'`,
+                // An ordinary lease or handover keep never required an empty queue.
+                or(sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,restartWithoutSavedInput}' = 'true'`,
+                  sql`${issueRecoveryActions.evidence}#>'{freshContinuation,keptCheckpoint}' is not null`)))
               .where(waitingPersonReceipt(issue.companyId, issue.id)).limit(1);
             if (waiting) enrichedContextSnapshot.forceFreshSession = true;
           }
