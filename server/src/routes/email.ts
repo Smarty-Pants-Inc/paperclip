@@ -32,6 +32,9 @@ function actor(req: Request): EmailActor {
       };
 }
 
+/** Fork: who asks to read a task's mail, with the link thread their run works on. */
+const reader = (req: Request): EmailActor => ({ ...actor(req), linkThreadId: req.actor.linkThreadId });
+
 // Provider rejections describe setup/account problems, not Paperclip crashes.
 // Only local messages and operation names reach the UI; never forward a body.
 const agentmailErrorHandler: ErrorRequestHandler = (error, _req, res, next) => {
@@ -281,7 +284,7 @@ export function emailRoutes(db: Db, service: EmailChannelService) {
     await service.authorizeRead(
       companyId,
       issueId,
-      actor(req),
+      reader(req), // Fork
     );
     const thread = await service.thread(
       companyId,
@@ -304,7 +307,7 @@ export function emailRoutes(db: Db, service: EmailChannelService) {
         req.params.publicationId as string,
         companyId,
       );
-      await service.authorizeRead(companyId, delivery.issueId, actor(req));
+      await service.authorizeRead(companyId, delivery.issueId, reader(req)); // Fork
       const thread = await service.thread(companyId, delivery.issueId);
       if (
         req.actor.type === "agent" &&

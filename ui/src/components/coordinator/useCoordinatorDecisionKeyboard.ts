@@ -28,6 +28,8 @@ interface UseCoordinatorDecisionKeyboardOptions {
   activeReviewTabId: string | null;
   reducedMotion: boolean;
   resetKey: string;
+  /** Puts every card of the page on screen before it returns. The page may draw its later cards only as they come near. */
+  drawAllCards: () => void;
   archiveCard: (item: AttentionItem) => void;
   restoreCard: (item: AttentionItem) => Promise<boolean>;
   showReview: (item: AttentionItem) => void;
@@ -63,6 +65,7 @@ export function useCoordinatorDecisionKeyboard({
   activeReviewTabId,
   reducedMotion,
   resetKey,
+  drawAllCards,
   archiveCard,
   restoreCard,
   showReview,
@@ -164,6 +167,7 @@ export function useCoordinatorDecisionKeyboard({
     panelVisible,
     isMobile,
     activeReviewTabId,
+    drawAllCards,
     archiveCard,
     restoreCard,
     showReview,
@@ -180,6 +184,7 @@ export function useCoordinatorDecisionKeyboard({
   stateRef.current.panelVisible = panelVisible;
   stateRef.current.isMobile = isMobile;
   stateRef.current.activeReviewTabId = activeReviewTabId;
+  stateRef.current.drawAllCards = drawAllCards;
   stateRef.current.archiveCard = archiveCard;
   stateRef.current.restoreCard = restoreCard;
   stateRef.current.showReview = showReview;
@@ -236,9 +241,10 @@ export function useCoordinatorDecisionKeyboard({
         return;
       }
 
-      const visibleItems = st.keyboardItems.filter((item) =>
+      const listVisibleItems = () => stateRef.current.keyboardItems.filter((item) =>
         isCardVisible(findCardElement(sectionRef.current, item.id)),
       );
+      let visibleItems = listVisibleItems();
       if (visibleItems.length === 0) return;
 
       if (action === "next" || action === "previous") {
@@ -246,6 +252,11 @@ export function useCoordinatorDecisionKeyboard({
         const currentIndex = st.selectedCardId
           ? visibleItems.findIndex((item) => item.id === st.selectedCardId)
           : -1;
+        // A step past either end goes to the other end of the whole page, not of the cards drawn so far.
+        if (action === "previous" ? currentIndex <= 0 : currentIndex === visibleItems.length - 1) {
+          st.drawAllCards();
+          visibleItems = listVisibleItems();
+        }
         const offset = action === "next" ? 1 : -1;
         const nextIndex = currentIndex < 0
           ? action === "next"
