@@ -72,7 +72,9 @@ async function objectStore(root: string) {
   const server = createServer((req, res) => void (async () => {
     const objectKey = decodeURIComponent(new URL(req.url!, "http://store").pathname.replace(/^\/bucket\//, ""));
     if (req.method === "PUT") {
-      const body = Buffer.concat(await Array.fromAsync(req as AsyncIterable<Buffer>));
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const body = Buffer.concat(chunks);
       await disk.putObject({ objectKey, body, contentType: "application/octet-stream", contentLength: body.length });
       return void res.setHeader("etag", `"${createHash("md5").update(body).digest("hex")}"`).end();
     }
@@ -331,13 +333,14 @@ describeEmbeddedPostgres("a finished turn whose idle save was refused", () => {
       await it.storedIs(second.runId);
       expect(it.lines()).toEqual([AGAIN]);
       expect(saves(), "the refused save and one more").toBe(2);
+      // The server publishes its own copy and stamps the lease after the store has the turn.
+      const lease = async () => (await it.db.select().from(environmentLeases).where(eq(environmentLeases.id, second.leaseId)))[0]!;
+      await waitForCondition("the lease of turn 2 to name the saved copy", async () => verifyNativeHarnessBackupStampAsync(
+        (await lease()).metadata?.nativeHarnessBackup, second.providerLeaseId, new AbortController().signal, it.saved));
+      expect(await lease()).toMatchObject({ heartbeatRunId: second.runId, status: "active", providerLeaseId: second.providerLeaseId });
       const inBox = await it.known(it.inBox), copy = join(it.saved, "runner", it.inRunnerHome);
       expect(inBox.nextTurn).toBe(2);
       expect(await it.known(copy)).toEqual(inBox);
-      const [lease] = await it.db.select().from(environmentLeases).where(eq(environmentLeases.id, second.leaseId));
-      expect(lease).toMatchObject({ heartbeatRunId: second.runId, status: "active", providerLeaseId: second.providerLeaseId });
-      expect(await verifyNativeHarnessBackupStampAsync(lease!.metadata?.nativeHarnessBackup, second.providerLeaseId, new AbortController().signal, it.saved),
-        "the lease of turn 2 names the saved copy").toBe(true);
       expect(idleWarmNativeSessionOwners(), "the Runner stays with turn 2").toContainEqual(expect.objectContaining({ runId: second.runId }));
 
       await it.newBox();
