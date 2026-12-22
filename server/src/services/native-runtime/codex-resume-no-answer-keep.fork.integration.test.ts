@@ -45,7 +45,8 @@ describeEmbeddedPostgres("Codex conversation recovery", () => {
     const duringSilence = fault.endsWith("during second silence");
     const healthy = fault === "answered" || fault === "default off read failed";
     let failedRead = false;
-    if (!off) await toggle(true);
+    // The instance setting survives the preceding task. Keep the initial absent-key cases untouched.
+    if (!off || fault === "default off read failed") await toggle(!off);
     expect(await codexResumeTimeoutEnabled(db)).toBe(!off);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
     const root = join(runtimeRoot, issueId), command = join(root, "codex"), report = join(root, "result.json"), calls = join(root, "calls");

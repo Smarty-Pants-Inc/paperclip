@@ -122,7 +122,7 @@ import { materializeNativeResumeRefusedContinuation } from "./native-provider-ca
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedDecision, savedRunCurrent } from "../saved-receipt-authority.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
-import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
+import { CODEX_AUTOMATIC_RESUME_DISABLED_ACTION, findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
@@ -17890,7 +17890,12 @@ async function executePaperclipNativeSessionAttempt(
             const allowed = await input.db.transaction(async tx => {
               const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
                 eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running")));
-              return current && savedDecision(current)?.kind === "codex" && await savedRunCurrent(tx as unknown as Db, current, "dispatch");
+              if (!current || savedDecision(current)?.kind !== "codex") return false;
+              if (await savedRunCurrent(tx as unknown as Db, current, "dispatch")) return true;
+              if (!await codexResumeTimeoutEnabled(tx)) {
+                throw new NativeCheckpointResumeRefusedError("codex_resume_disabled", CODEX_AUTOMATIC_RESUME_DISABLED_ACTION);
+              }
+              return false;
             });
             if (!allowed) throw new NativeCheckpointResumeRefusedError("codex_resume_refused", "The saved Codex conversation changed before Runner launch.");
           } : undefined;
@@ -18993,6 +18998,8 @@ async function executePaperclipNativeSessionAttempt(
         && await readProviderAttemptOutcome(input.db, { companyId: input.execution.binding.companyId,
           runId: input.execution.binding.runId, sinceSeq: 0 }) === "provider_not_started";
       const codexRetryAction = "Codex did not answer in time. Paperclip will retry the saved conversation.";
+      const refusalAction = automaticCodexResume && findNativeCheckpointResumeRefusal(error)?.reason === "codex_resume_disabled"
+        ? CODEX_AUTOMATIC_RESUME_DISABLED_ACTION : NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION;
       const classifiedSourceFailureCode = codexTimeout ? "native_session_interrupted"
         : adopted ? "native_runner_process_exited" : initialSourceFailureCode;
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
@@ -19438,7 +19445,7 @@ async function executePaperclipNativeSessionAttempt(
                   : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                     ? NATIVE_SANDBOX_DISK_FULL_ACTION
                   : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-                    ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+                    ? refusalAction
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                     ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
                   : sourceFailureCode === "native_provider_terminal_failed"
@@ -19666,7 +19673,7 @@ async function executePaperclipNativeSessionAttempt(
               : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                 ? NATIVE_SANDBOX_DISK_FULL_ACTION
               : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-                ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+                ? refusalAction
               : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                 ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
               : sourceFailureCode === "native_provider_terminal_failed"

@@ -11,7 +11,7 @@ import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
 import { codexDecision, codexResumeRefusal, codexTaskCurrent } from "./native-runtime/codex-resume-decision.fork.js";
-import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-runtime/native-checkpoint-resume-stop.js";
+import { CODEX_AUTOMATIC_RESUME_DISABLED_ACTION, NATIVE_CHECKPOINT_RESUME_REFUSED } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { crashDecisionCurrent, isAmbiguousNativeInterruption, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
   systemHeldNativeTerminalHoldCondition, systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
 
@@ -94,7 +94,7 @@ export async function blockForProviderCrash(tx: Db, task: Pick<typeof issues.$in
     ...(reason === "provider_changed" || reason === "session_changed" || reason === "automatic_resume_disabled" ? {
       status: "active", outcome: null, resolvedAt: null, resolutionNote: null,
       nextAction: reason === "automatic_resume_disabled"
-        ? "Automatic resume was turned off before this task continued. Retry may start a new conversation."
+        ? CODEX_AUTOMATIC_RESUME_DISABLED_ACTION
         : reason === "session_changed"
         ? "The saved conversation changed or was reset. Review the task before retrying."
         : codex ? "The provider or saved Codex conversation changed. Review the task before retrying."
