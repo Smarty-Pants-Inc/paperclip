@@ -5,7 +5,7 @@ import { currentControllerProcess } from "./controller-process-identity.js";
 import { companies, environmentLeases, environments, heartbeatRuns, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { readEnvironmentCreationCleanupError, type PluginEnvironmentLease, type PluginEnvironmentLeaseObservation } from "@paperclipai/plugin-sdk";
 import { assertEnvironmentCompanyBinding, environmentService } from "./environments.js";
-import { ENVIRONMENT_CLEANUP_RETRY_MS, recoverableSandboxCreationCondition } from "./environment-cleanup-state.js";
+import { ENVIRONMENT_CLEANUP_RETRY_MS, recoverableSandboxCreationCondition, REFUSED_SANDBOX_CREATION } from "./environment-cleanup-state.js";
 import { logger } from "../middleware/logger.js";
 import { notifyEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
@@ -65,6 +65,9 @@ type CreationOwner = {
   requestKey?: string;
   configSchema?: Record<string, unknown> | null;
   resolvedConfig?: Record<string, unknown>;
+  /** Fork: refuses this sandbox by throwing. Asked twice: with the intent recorded and nothing asked of the provider yet,
+   * and once more when the sandbox is there, because the provider can take minutes. A refused one goes to the cleanup. */
+  assertAdmitted?: () => Promise<void>;
 };
 
 export async function createOwnedSandbox(
@@ -132,9 +135,21 @@ export async function createOwnedSandbox(
   }
   try {
     crashPoint("sandbox.create.after_intent_before_provider");
+    await owner.assertAdmitted?.().catch(async (refusal: unknown) => {
+      // Fork: the provider was never asked, so this intent owns nothing and needs no reconciliation.
+      await writeEnvironmentCleanup(db, tx => tx.update(sandboxCreationOperations).set({ state: "resolved", updatedAt: new Date() })
+        .where(and(eq(sandboxCreationOperations.id, id), eq(sandboxCreationOperations.state, "pending"))),
+      { companyId: owner.companyId, runId: owner.heartbeatRunId ?? undefined });
+      throw refusal;
+    });
     const lease = await create({ id, runId });
     if (lease.providerLeaseId) await recordSandboxCreationResource(db, { id, companyId: owner.companyId, environmentId: owner.environmentId,
       providerLeaseId: lease.providerLeaseId });
+    await owner.assertAdmitted?.().catch(async (refusal: unknown) => {
+      if (lease.providerLeaseId) await queueSandboxCreationCleanup(db, { id, companyId: owner.companyId, environmentId: owner.environmentId,
+        providerLeaseId: lease.providerLeaseId, providerMetadata: lease.metadata, failureReason: REFUSED_SANDBOX_CREATION });
+      throw refusal;
+    });
     crashPoint("sandbox.create.after_provider_before_lease");
     return { ...lease, metadata: { ...lease.metadata, creationOperationId: id } };
   } catch (error) {
@@ -214,6 +229,8 @@ export async function recordSandboxCreationResource(db: Db, input: {
 export async function queueSandboxCreationCleanup(db: Db, input: {
   id: string; companyId: string; environmentId: string; providerLeaseId: string;
   providerMetadata?: Record<string, unknown>;
+  /** Fork: why the sandbox goes, when its creation was not interrupted. */
+  failureReason?: string;
 }): Promise<void> {
   await db.transaction(async tx => {
     await tx.select({ id: environments.id }).from(environments).where(eq(environments.id, input.environmentId)).for("update");
@@ -248,7 +265,7 @@ export async function queueSandboxCreationCleanup(db: Db, input: {
         providerMetadata: input.providerMetadata ?? operation.metadata.creationProviderMetadata ?? {},
         ...(operation.metadata.runnerTaskLease === true ? { runnerTaskRetiring: true } : {}),
         ...(contextId ? { runnerTaskStartupCleanup: { contextId, requiresPreparationStop: false } } : {}) },
-      failureReason: operation.metadata.purpose === "login" ? "interrupted_login_creation" : "interrupted_task_creation",
+      failureReason: input.failureReason ?? (operation.metadata.purpose === "login" ? "interrupted_login_creation" : "interrupted_task_creation"),
     });
     await tx.update(sandboxCreationOperations).set({ state: "cleanup_pending", leaseId: lease.id, updatedAt: new Date(),
       metadata: { ...operation.metadata, creationProviderLeaseId: input.providerLeaseId,

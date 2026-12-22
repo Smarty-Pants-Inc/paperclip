@@ -2413,6 +2413,7 @@ function createSandboxEnvironmentDriver(
         let replacingUnretiredOwner = false;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         let unretiredOwnerKeepCause: { cause: "committed" | "terminal_failure" | null } = { cause: null };
+        let assertAdmitted: (() => Promise<void>) | undefined;
         let unretiredOwner: ReturnType<typeof readReplaceBeforeReuseMarker> = null;
         let replacementReason:
           | "not_found"
@@ -2443,17 +2444,26 @@ function createSandboxEnvironmentDriver(
           // sandbox asked for a fresh one. Replace it under the same safety
           // rule as a failed resume; otherwise resume it as before.
           unretiredOwner = readReplaceBeforeReuseMarker(reusableLease.metadata);
-          const unretiredOwnerPlan = unretiredOwner ? await reusableSandboxReplacementPlan({
+          let unretiredOwnerPlan = unretiredOwner ? await reusableSandboxReplacementPlan({
             db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
             executionWorkspaceId: input.executionWorkspaceId, adapterType: input.adapterType,
             cause: new Error(NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE),
             unretiredOwnerRunId: unretiredOwner.predecessorRunId,
             onKeepDecision: cause => { unretiredOwnerKeepCause = { cause }; },
           }) : null;
+          // Fork: a kept box that still runs must be stopped. A provider that can't stop one would let both cost, without
+          // an end, so there is no second box and the run resumes the old one as before.
+          if (unretiredOwnerPlan === "keep" && unretiredOwnerKeepCause.cause === "terminal_failure" && reusableLease.status === "retained"
+            && !pluginWorkerVerifiesLifecycleMethod(pluginProvider.resolved.plugin.id, "environmentStopLease")) {
+            unretiredOwnerPlan = null;
+            unretiredOwnerKeepCause = { cause: null };
+          }
           // Fork: the kept box still costs, so the fresh one is a second box. Pass a fresh start's admission before
           // anything is created; a refusal leaves the kept box, its lease and its snapshot as they are.
-          if (unretiredOwnerPlan === "keep" && unretiredOwnerKeepCause.cause === "terminal_failure" && input.heartbeatRunId) {
-            await assertReplacementSandboxAdmitted(db, { companyId: input.companyId, runId: input.heartbeatRunId });
+          const runId = input.heartbeatRunId;
+          if (unretiredOwnerPlan === "keep" && unretiredOwnerKeepCause.cause === "terminal_failure" && runId) {
+            assertAdmitted = () => assertReplacementSandboxAdmitted(db, { companyId: input.companyId, runId });
+            await assertAdmitted();
           }
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
           let idleStartWaitSpent = false;
@@ -2604,6 +2614,7 @@ function createSandboxEnvironmentDriver(
           metadata: { ...sandboxConfigForLeaseMetadata(storedConfig), driver: input.environment.driver,
             pluginId: pluginProvider.resolved.plugin.id, pluginKey: pluginProvider.resolved.plugin.pluginKey, sandboxProviderPlugin: true },
           timeoutMs: resolvePluginSandboxRpcTimeoutMs(workerConfig, pluginProvider.resolved.driver.defaultAcquireTimeoutMs),
+          assertAdmitted,
         }, async identity => {
           try {
             return await measureRunPhase("environment.acquire.create_rpc", () =>

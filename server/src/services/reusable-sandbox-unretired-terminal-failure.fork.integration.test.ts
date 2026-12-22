@@ -400,6 +400,10 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
     created?: string[];
     resumeError?: unknown;
     acquireError?: unknown;
+    /** Runs while the provider makes the sandbox. */
+    whileCreating?: () => Promise<unknown>;
+    /** The provider has no way to stop a sandbox. */
+    withoutStop?: boolean;
   } = {}) {
     const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
     const call = vi.fn(async (_pluginId: string, method: string, params: Record<string, unknown>) => {
@@ -410,6 +414,7 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
       }
       if (method === "environmentAcquireLease") {
         if (options.acquireError) throw options.acquireError;
+        await options.whileCreating?.();
         const providerLeaseId = `fresh-box-${calls.length}`;
         options.created?.push(providerLeaseId);
         return {
@@ -428,7 +433,7 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
       isRunning: (id: string) => id === pluginId,
       call,
       getWorker: () => ({ supportedMethods: [
-        "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease", "environmentStopLease",
+        "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease", ...(options.withoutStop ? [] : ["environmentStopLease"]),
       ] }),
     } as unknown as PluginWorkerManager;
     return { workerManager, call, calls };
@@ -684,6 +689,74 @@ describe("a kept reusable sandbox whose unretired owner ended in terminal_failur
       const acquired = await acquire(f, worker.workerManager);
       expect(created).toEqual([acquired.lease.providerLeaseId]);
     }, 60_000);
+
+  it("creates no second box when another run takes the budget after the first check, before the provider is asked", async () => {
+    const f = await fixture({ owner: "terminal_failure", marker: true, running: true });
+    const created: string[] = [];
+    const worker = pluginWorker(f.pluginId, f.oldProviderLeaseId, { created });
+    const before = await custody(f);
+    // The run's own intent to create waits behind another writer, as behind a slow commit.
+    let release = () => {}, blocked = () => {};
+    const locked = new Promise<void>(resolve => { blocked = resolve; });
+    const blocker = db.transaction(async tx => {
+      await tx.execute(sql`lock table ${sandboxCreationOperations} in exclusive mode`);
+      blocked();
+      await new Promise<void>(resolve => { release = resolve; });
+    });
+    await locked;
+    const refused = refusalOf(acquire(f, worker.workerManager));
+    try {
+      await vi.waitFor(async () => {
+        const [waiting] = await db.execute<{ n: number }>(sql`select count(*)::int n from pg_locks where not granted and relation = 'sandbox_creation_operations'::regclass`);
+        expect(waiting!.n).toBe(1);
+      }, { timeout: 20_000 });
+      await reserveBudgetForAnotherRun(f);
+    } finally { release(); }
+    await blocker;
+
+    expect(await refused).toEqual({ name: "Error", status: 409, message: "Available budget is reserved by unfinished runs" });
+    expect(created).toEqual([]);
+    const after = await custody(f);
+    expect({ ...after, creations: [] }).toEqual({ ...before, creations: [] });
+    // Nothing was asked of the provider, so nothing waits for a person or for a sweep.
+    expect(after.creations.map(operation => operation.state)).toEqual(["resolved"]);
+
+    // The same run starts once there is room again.
+    await db.update(budgetPolicies).set({ amount: 1_000 }).where(eq(budgetPolicies.companyId, f.companyId));
+    expect((await acquire(f, worker.workerManager)).lease.providerLeaseId).toBe(created[0]);
+  }, 60_000);
+
+  it("destroys the second box when another run takes the budget while the provider makes it", async () => {
+    const f = await fixture({ owner: "terminal_failure", marker: true, running: true, ownerLaunched: true });
+    const created: string[] = [];
+    const worker = pluginWorker(f.pluginId, f.oldProviderLeaseId, { created, whileCreating: () => reserveBudgetForAnotherRun(f) });
+    const old = await row(f.leaseId);
+
+    expect(await refusalOf(acquire(f, worker.workerManager)))
+      .toEqual({ name: "Error", status: 409, message: "Available budget is reserved by unfinished runs" });
+    expect(created).toHaveLength(1);
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.nextRunId));
+    await sweep(worker.workerManager);
+
+    // The new box is gone, the old one and its lease are as they were.
+    expect(worker.calls.map(call => [call.method, call.params.providerLeaseId])).toEqual([
+      ["environmentAcquireLease", undefined], ["environmentDestroyLease", created[0]],
+    ]);
+    expect(await row(f.leaseId)).toEqual(old);
+    expect((await custody(f)).kept).toEqual([]);
+  }, 60_000);
+
+  it("makes no second box while the old one runs and the provider can't stop it", async () => {
+    const f = await fixture({ owner: "terminal_failure", marker: true, running: true });
+    const created: string[] = [];
+    const worker = pluginWorker(f.pluginId, f.oldProviderLeaseId, { created, withoutStop: true });
+
+    expect((await acquire(f, worker.workerManager)).lease.providerLeaseId).toBe(f.oldProviderLeaseId);
+
+    expect(created).toEqual([]);
+    expect(worker.calls.map(call => call.method)).toEqual(["environmentResumeLease"]);
+    expect((await custody(f)).kept).toEqual([]);
+  }, 60_000);
 
   it("leaves the old box as it is when the provider has no capacity for the fresh one", async () => {
     const f = await fixture({ owner: "terminal_failure", marker: true, running: true });
