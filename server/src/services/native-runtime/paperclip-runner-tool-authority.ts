@@ -1169,6 +1169,9 @@ export class PaperclipRunnerToolAuthority {
       call.tool !== REUSE_CHAT_ATTACHMENT_TOOL_NAME &&
       call.tool !== READ_CHAT_ATTACHMENT_TOOL_NAME
     ) {
+      // Fork: a conversation that goes on after its apps changed can still know an action by its earlier name.
+      if (this.binding.assignedMcpTools) throw new Error("paperclip_runner_tool_not_advertised: no action has this name in this run. "
+        + "The connected apps can have changed since an earlier turn. Search again with paperclip_search_assigned_tools and use what it returns.");
       throw new Error("paperclip_runner_tool_not_advertised");
     }
     if (

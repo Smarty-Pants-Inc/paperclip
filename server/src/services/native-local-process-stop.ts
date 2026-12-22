@@ -2,7 +2,7 @@ import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { notifyInstructionCollection, notifyInstructionCopyStopEvidence, notifyInstructionCopyStopEvidenceForRuns } from "./instruction-collection-notifications.js";
 import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { preparedStatements } from "./prepared-statements.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -19,6 +19,9 @@ export { PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED };
 /** Server-authored: the runner-state fence refused this run before it asked for
  * a runner, because a prior run's saved state could not be proven finished. */
 export const PRIOR_OWNER_FENCE_REFUSED = "native.prior_owner_fence_refused";
+/** Fork: the run ended, by a Stop or without success, while it waited until the turn before it was closed and saved. It had not
+ * asked for a runner. */
+export const PREDECESSOR_WAIT_ENDED = "native.predecessor_wait_ended";
 const LOCAL_PROCESS_STOPPED = "native.local_process_stopped";
 const SETTLED_RUN_STATUSES = ["failed", "cancelled", "timed_out", "interrupted"];
 const SETTLED_COORDINATOR_PHASES = ["committed", "terminal_failure"];
@@ -281,10 +284,18 @@ async function hasRunEvent(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect, 
 
 export async function nativeRunNeverLaunched(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "runtimeMode" | "status" | "errorCode" | "processPid" | "processGroupId" |
-  "nativeSessionId" | "runnerInstanceId" | "nativeIssueId">): Promise<boolean> {
-  if (run.runtimeMode !== "native" || !SETTLED_RUN_STATUSES.includes(run.status) || run.processPid || run.processGroupId) return false;
+  "nativeSessionId" | "runnerInstanceId" | "nativeIssueId" | "agentId" | "createdAt" | "processStartedAt">): Promise<boolean> {
+  if (!SETTLED_RUN_STATUSES.includes(run.status)) return false;
+  // Fork: a follow-up of a warm session is given the process identity of the run before it when it is admitted, and a later pass
+  // takes it off again. A run that only waited for that run can still carry it. It counts as not its own when an earlier ended
+  // run of the same session recorded exactly the same process.
+  const onlyWaited = await hasRunEvent(db, run, PREDECESSOR_WAIT_ENDED);
+  // Fork: the wait can come while the run is prepared. It has not chosen its runtime then, and its row still says legacy.
+  if (run.runtimeMode !== "native" && !onlyWaited) return false;
+  if ((run.processPid || run.processGroupId) && !(onlyWaited
+    && await (await import("./native-runtime/native-inherited-runner-retry.js")).carriesInheritedRunnerIdentity(db, run))) return false;
   const refusedBeforeLaunch = run.status === "failed" && (run.errorCode === "native_session_cleanup_quarantined" ||
-    await hasRunEvent(db, run, PRIOR_OWNER_FENCE_REFUSED));
+    await hasRunEvent(db, run, PRIOR_OWNER_FENCE_REFUSED)) || onlyWaited; // Fork: the last one
   if (!refusedBeforeLaunch) {
     // A coordinator row requires the run's native issue (foreign key), so the
     // native issue also rules out a coordinator.
@@ -296,6 +307,17 @@ export async function nativeRunNeverLaunched(db: Db, run: Pick<typeof heartbeatR
       inArray(heartbeatRunEvents.eventType, ["adapter.invoke", PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED])),
   )).limit(1);
   return !launch;
+}
+
+/** Fork: the run ended while it waited for the turn before it, and launched nothing: the conversation is as that turn left it. */
+export async function nativeRunOnlyWaitedForPredecessor(db: Db, input: { companyId: string; runId: string }): Promise<boolean> {
+  if (!await hasRunEvent(db, { id: input.runId, companyId: input.companyId }, PREDECESSOR_WAIT_ENDED)) return false;
+  const [run] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
+    errorCode: heartbeatRuns.errorCode, processPid: heartbeatRuns.processPid, processGroupId: heartbeatRuns.processGroupId, nativeSessionId: heartbeatRuns.nativeSessionId,
+    runnerInstanceId: heartbeatRuns.runnerInstanceId, nativeIssueId: heartbeatRuns.nativeIssueId, agentId: heartbeatRuns.agentId,
+    createdAt: heartbeatRuns.createdAt, processStartedAt: heartbeatRuns.processStartedAt,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  return run !== undefined && await nativeRunNeverLaunched(db, run);
 }
 
 /** A native run the cleanup gate refused before it asked for a runner. Its
@@ -742,4 +764,20 @@ export async function releaseOwnedSettledNativeRunProcessesAtShutdown(db: Db, op
   }).finally(() => { for (const done of intake) done(); });
   for (const run of released) pendingSettledProcessReleases.delete(run.runId);
   return { candidates: candidates.length, stillRunning: candidates.length - stopped.length, released: released.length };
+}
+
+/** Fork: whether what the waiting run left goes on for whoever writes now. It is the conversation of the person that run acted
+ * for. Anybody else begins as after any stopped run. A run that nobody asked for, the server's own next one, goes on. */
+export async function waitedRunActedForWriter(db: Db, input: { companyId: string; runId: string;
+  /** Null when no person asked for the new run. */
+  personId: string | null | undefined; byPerson: boolean; commentId: string | null }): Promise<boolean> {
+  if (input.byPerson && !input.personId) return false;
+  const [run] = await db.select({ actedFor: heartbeatRuns.responsibleUserId }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId)));
+  if (!run || (input.byPerson && run.actedFor !== input.personId)) return false;
+  if (!input.commentId) return true;
+  // One person can send another one's waiting message on. The words count, not who released them.
+  const [comment] = await db.select({ author: issueComments.authorUserId }).from(issueComments)
+    .where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.id, input.commentId)));
+  return comment !== undefined && comment.author === run.actedFor;
 }

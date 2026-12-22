@@ -102,6 +102,7 @@ export function isSavedWorkspaceRepository(
 export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, input: {
   workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority;
   callerOwnsWriter?: boolean; allowWithRequiredWorkspaceRecovery?: boolean; wakeWaiters?: boolean;
+  retiredAttachmentOnly?: boolean;
 }): Promise<{ workspace: typeof executionWorkspaces.$inferSelect; authority: RemoteWorkspaceAuthority } | null> {
   const { workspace, authority } = input;
   const runId = authority.writerRunId;
@@ -113,6 +114,7 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
   const proof = await proveRemoteWorkspaceUnchanged(tx as unknown as Db, { workspace, authority,
     callerOwnsWriter: input.callerOwnsWriter,
     allowWithRequiredWorkspaceRecovery: input.allowWithRequiredWorkspaceRecovery,
+    retiredAttachmentOnly: input.retiredAttachmentOnly,
     isSavedRepository: repository => isSavedWorkspaceRepository(workspace, authority, repository) });
   if (!proof.proven) {
     logger.info({ runId, workspaceId: workspace.id, reason: proof.reason }, "Remote workspace keeps its full save");
@@ -138,11 +140,12 @@ export async function releaseUnchangedRemoteWorkspaceWriter(tx: Transaction, inp
 
 /** Locks the workspace and releases `runId` as its unchanged ended writer, if provable. */
 export async function releaseUnchangedRemoteWorkspaceWriterById(tx: Transaction, input: {
-  companyId: string; workspaceId: string; runId: string;
+  companyId: string; workspaceId: string; runId: string; retiredAttachmentOnly?: boolean;
 }) {
   const [workspace] = await tx.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.companyId, input.companyId),
     eq(executionWorkspaces.id, input.workspaceId))).for("update");
   const authority = readRemoteWorkspaceAuthority(workspace?.metadata);
   if (!workspace || !authority || authority.writerRunId !== input.runId) return null;
-  return releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority });
+  return releaseUnchangedRemoteWorkspaceWriter(tx, { workspace, authority,
+    ...(input.retiredAttachmentOnly ? { retiredAttachmentOnly: true, allowWithRequiredWorkspaceRecovery: true } : {}) });
 }
