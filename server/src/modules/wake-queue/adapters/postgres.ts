@@ -348,6 +348,20 @@ async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
     && !await personStoppedRun(tx, run);
 }
 
+// Fork: one handed-back refusal check shared by the release path and fresh-run admission.
+async function handedBackInputRefusalFor(tx: Db, input: {
+  companyId: string; issueId: string; agentId: string; wakeId: string; payload: Record<string, unknown>;
+  activePauseHold: boolean;
+}): Promise<string | null> {
+  const decision = handedBackDecision(input.wakeId, input.payload);
+  if (!decision) return null;
+  // A pause hold keeps handed-back input saved: it is not a verified interaction, and the pause must not cancel it.
+  if (input.activePauseHold) return "pause_hold";
+  const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
+  if (!task) return "task_missing";
+  return await handedBackReceiptCurrent(tx, task, input.agentId, decision) ? null : "not_current";
+}
+
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
   onlyWakeIds?: readonly string[], task?: IssueRow): WakeQueueTransaction {
   const decisions = new Map<string, SavedDecision>();
@@ -615,13 +629,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async handedBackInputRefusal({ companyId, issueId, agentId, wakeId, payload, activePauseHold }) {
-      const decision = handedBackDecision(wakeId, payload);
-      if (!decision) return null;
-      // A pause hold keeps handed-back input saved: it is not a verified interaction, and the pause must not cancel it.
-      if (activePauseHold) return "pause_hold";
-      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
-      if (!task) return "task_missing";
-      return await handedBackReceiptCurrent(tx, task, agentId, decision) ? null : "not_current";
+      return handedBackInputRefusalFor(tx, { companyId, issueId, agentId, wakeId, payload, activePauseHold });
     },
 
     async recheckSavedStoppedInput({ companyId, issueId, candidate, now }) {
@@ -1570,6 +1578,9 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // A passive handback cannot absorb a newly authorized request:
             // it joins that request's first turn instead of inheriting its start.
             sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
+            // Fork: a refused handed-back receipt keeps only its own handed-back input; a later
+            // authorized follow-up gets its own receipt, so the refusal never covers that follow-up.
+            sql`${agentWakeupRequests.payload}->'handedBackInput' is null`,
             // A removal can expire independently. Never let it absorb the
             // next request or leak its dependency trigger into a user comment.
             sql`(${agentWakeupRequests.requestedByActorType} = 'system'
@@ -2422,6 +2433,12 @@ export function createFreshIssueRunStore(
     },
     orderCommentIds(issueId, commentIds) {
       return inSavedOrder(tx, companyId, issueId, commentIds);
+    },
+    // Fork: fresh-run admission honours the release path's handed-back refusal.
+    async handedBackInputRefusal({ issueId, agentId, wakeId, payload }) {
+      if (!handedBackDecision(wakeId, payload)) return null;
+      const activePauseHold = Boolean(await issueTreeControlService(tx).getActivePauseHoldGate(companyId, issueId));
+      return handedBackInputRefusalFor(tx, { companyId, issueId, agentId, wakeId, payload, activePauseHold });
     },
     async bindCarriedReceipt(wakeId, runId) {
       const [run] = await tx.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)

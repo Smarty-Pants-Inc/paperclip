@@ -65,6 +65,15 @@ export type FreshIssueRunStore<Run> = {
   }): Promise<void>;
   bindCarriedReceipt?(wakeId: string, runId: string): Promise<void>;
   orderCommentIds?(issueId: string, commentIds: string[]): Promise<string[]>;
+  // Fork: handed-back refusal hook for fresh-run admission.
+  /**
+   * Input a run handed back unsent (not a new person's act): why it is no longer current, or null to admit it. Null
+   * for any other wake. The fresh-run path honours the release path's authority check: a refused receipt is not
+   * adopted, coalesced or bound, and stays saved for a later drain.
+   */
+  handedBackInputRefusal?(input: {
+    issueId: string; agentId: string; wakeId: string; payload: Record<string, unknown>;
+  }): Promise<string | null>;
 };
 
 type FreshIssueRunInput = {
@@ -173,7 +182,15 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       : undefined;
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
-    const { handoffAgentId, candidates } = await readCandidates();
+    const { handoffAgentId, candidates: readCandidatesResult } = await readCandidates();
+    // Fork: a refused handed-back receipt is not adopted, coalesced or bound; it stays deferred.
+    const candidates: DeferredCommentCandidate[] = [];
+    for (const wake of readCandidatesResult) {
+      if (store.handedBackInputRefusal && await store.handedBackInputRefusal({
+        issueId: issue.id, agentId, wakeId: wake.id, payload: parseObject(wake.payload),
+      })) continue;
+      candidates.push(wake);
+    }
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
