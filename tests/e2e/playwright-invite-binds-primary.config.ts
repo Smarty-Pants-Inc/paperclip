@@ -17,7 +17,8 @@ export default defineConfig({
   timeout: 240_000,
   // People sign in here: no local board, so no browser data is pre-owned by one.
   // PAPERCLIP_E2E_SLOW_MO (ms per browser action) slows the filmed run down enough for a person to follow it.
-  use: { ...base.use, storageState: undefined, launchOptions: { slowMo: Number(process.env.PAPERCLIP_E2E_SLOW_MO ?? 0) } },
+  // No trace, on a retry either: it would keep their passwords, cookies and the invite's token.
+  use: { ...base.use, storageState: undefined, trace: "off", launchOptions: { slowMo: Number(process.env.PAPERCLIP_E2E_SLOW_MO ?? 0) } },
   webServer: {
     ...webServer,
     env: {

@@ -42,6 +42,14 @@ async function ok<T = unknown>(page: Page, method: string, url: string, data?: u
   return result.body;
 }
 
+/** Playwright prints the page's address in its errors, and an invite's address carries its token: the same error without any token. */
+function withoutTokens(error: unknown): Error {
+  const clean = (text: string) => text.replace(/pcp_[A-Za-z0-9_-]+/g, "<token>");
+  const result = new Error(clean(error instanceof Error ? error.message : String(error)));
+  if (error instanceof Error && error.stack) result.stack = clean(error.stack);
+  return result;
+}
+
 const workspaceNav = (page: Page) => page.getByRole("navigation", { name: "Workspace navigation" });
 
 test("a person's agent, named in their invite, is their primary agent when they first sign in", async ({ browser }) => {
@@ -105,6 +113,8 @@ test("a person's agent, named in their invite, is their primary agent when they 
     expect(await ok(a.page, "GET", `/api/companies/${company.id}/primary-agent/me`)).toMatchObject({ primaryAgentId: annAgent.id });
     await a.page.goto(`/${company.issuePrefix}/dashboard`);
     await expect(workspaceNav(a.page).getByRole("link", { name: "Ann's assistant" })).toBeVisible({ timeout: 45_000 });
+  } catch (error) {
+    throw withoutTokens(error);
   } finally {
     await a.context.close();
     await b.context.close();
