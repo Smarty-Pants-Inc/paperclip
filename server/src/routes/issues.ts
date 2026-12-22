@@ -4077,7 +4077,7 @@ export function issueRoutes(
     // the real source run on the comment. Treat that durable provenance as the
     // author identity for wake routing.
     if (!comment.createdByRunId || !assigneeAgentId) return false;
-    const sourceRun = await heartbeat.getRun(comment.createdByRunId);
+    const sourceRun = await heartbeat.getRun(comment.createdByRunId, { stateOnly: true });
     return (
       sourceRun?.companyId === comment.companyId &&
       sourceRun.agentId === assigneeAgentId
@@ -16473,7 +16473,7 @@ export function issueRoutes(
       (req.body.assigneeAgentId === undefined || req.body.assigneeAgentId === issue.assigneeAgentId) &&
       (req.body.assigneeUserId === undefined || req.body.assigneeUserId === issue.assigneeUserId);
     if (!keepsAssignment) return;
-    const run = await heartbeat.getRun(runId);
+    const run = await heartbeat.getRun(runId, { stateOnly: true });
     if (!run || run.runtimeMode !== "native" || run.status !== "running"
       || run.agentId !== req.actor.agentId || run.companyId !== issue.companyId) return;
     if (options.allowStageApproval && requestedStatus === "done" && issue.status === "in_review" &&
@@ -16552,7 +16552,7 @@ export function issueRoutes(
     const lockRunIds = [...new Set([lock.executionRunId, lock.checkoutRunId])]
       .filter((runId): runId is string => Boolean(runId) && runId !== actorRunId);
     for (const runId of lockRunIds) {
-      const run = await heartbeat.getRun(runId);
+      const run = await heartbeat.getRun(runId, { stateOnly: true });
       if (!run || run.companyId !== issue.companyId || run.id === actorRunId) continue;
       if (run.status !== "running" && run.status !== "queued") continue;
       if (change.stopsGoalOnCompletion && requestedStatus === "done" && issue.assigneeAgentId) {
