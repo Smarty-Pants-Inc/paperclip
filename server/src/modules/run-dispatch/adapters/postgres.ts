@@ -15,7 +15,7 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
-import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, isRunLimitContinuationCode } from "../../../services/native-runtime/native-tool-call-limit.js";
 import { beforeCapTurn, capStart } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
@@ -207,17 +207,17 @@ async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
 }
 
 function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: Record<string, unknown>): RetryReasonKind {
-  // Fork: a tool-call-cap continuation stays one through a resource wait (workspace_busy keeps the wake's context):
-  // a person's block after scheduling still stops it.
-  if (contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE) return "native_safe_replacement";
+  // Fork: a run-limit continuation (tool calls, or writes to other tasks) stays one through a resource wait
+  // (workspace_busy keeps the wake's context): a person's block after scheduling still stops it.
+  if (isRunLimitContinuationCode(contextSnapshot?.livenessContinuationReason)) return "native_safe_replacement";
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
   if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
   if (["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
-    "native_resume_refused_continuation", "interrupted_preparation",
-    // Fork: the Pi driver's tool-call cap continuation is owned like the other native continuations: a person's
+    "native_resume_refused_continuation", "interrupted_preparation"].includes(retryReason ?? "")
+    // Fork: a run-limit continuation is owned like the other native continuations: a person's
     // later block or another run's lock stops it before dispatch.
-    NATIVE_TOOL_CALL_LIMIT_CODE].includes(retryReason ?? "")) return "native_safe_replacement";
+    || isRunLimitContinuationCode(retryReason)) return "native_safe_replacement";
   return "other";
 }
 

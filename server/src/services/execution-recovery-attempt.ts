@@ -4,7 +4,7 @@ import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-w
 import { RUNTIME_UPDATE_WAIT_RETRY_REASON } from "./workspace-provider-failure.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT } from "./native-runtime/provider-attempt-outcome.js";
 import { NATIVE_RESUME_REFUSED_CONTINUATION_CODE } from "./native-runtime/native-resume-refused-continuation.js";
-import { NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
+import { CROSS_ISSUE_CAP_REACHED_CODE, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
 import { AGENT_DIRECTORY_BUSY_RETRY_REASON } from "../modules/run-dispatch/index.js";
 
 /**
@@ -36,9 +36,9 @@ const UNCHARGED_RETRY_LANES: ReadonlySet<string> = new Set([
   "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "provider_limit_wait", AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   INTERRUPTED_PREPARATION_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, SERVER_RESTART_RETRY_REASON,
   ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, NATIVE_RESUME_REFUSED_CONTINUATION_CODE, RUNTIME_UPDATE_WAIT_RETRY_REASON,
-  // Fork: a run that reached the tool-call limit made progress; its continuations keep their own count, saved
-  // with the chain (toolCallLimitContinuations) so a resource wait in between never resets it.
+  // Productive continuations share a ceiling, not the failure budget.
   NATIVE_TOOL_CALL_LIMIT_CODE,
+  CROSS_ISSUE_CAP_REACHED_CODE,
 ]);
 
 type RetryRun = {
@@ -66,6 +66,8 @@ export interface ExecutionRetryAccounting {
   runtimeUpdateWaits?: number;
   /** Fork: tool-call-cap continuations in this chain, kept across intervening resource waits. Omitted while zero. */
   toolCallLimitContinuations?: number;
+  /** Fork: continuations at the per-run limit on writes to other tasks, kept across intervening resource waits. Omitted while zero. */
+  crossIssueCapContinuations?: number;
   /** Server-restart continuations in the current window. Omitted while zero. */
   serverRestarts?: number;
   /** Start of the current server-restart window (ISO time). Saved with serverRestarts. */
@@ -88,6 +90,7 @@ function savedAccounting(run: RetryRun): ExecutionRetryAccounting | null {
   const agentDirectoryWaits = count(saved.agentDirectoryWaits) ?? 0;
   const runtimeUpdateWaits = count(saved.runtimeUpdateWaits) ?? 0;
   const toolCallLimitContinuations = count(saved.toolCallLimitContinuations) ?? 0;
+  const crossIssueCapContinuations = count(saved.crossIssueCapContinuations) ?? 0;
   const serverRestarts = count(saved.serverRestarts) ?? 0;
   const windowStartedAt = typeof saved.serverRestartWindowStartedAt === "string"
     && Number.isFinite(Date.parse(saved.serverRestartWindowStartedAt)) ? saved.serverRestartWindowStartedAt : null;
@@ -97,6 +100,7 @@ function savedAccounting(run: RetryRun): ExecutionRetryAccounting | null {
     ...(agentDirectoryWaits > 0 ? { agentDirectoryWaits } : {}),
     ...(runtimeUpdateWaits > 0 ? { runtimeUpdateWaits } : {}),
     ...(toolCallLimitContinuations > 0 ? { toolCallLimitContinuations } : {}),
+    ...(crossIssueCapContinuations > 0 ? { crossIssueCapContinuations } : {}),
     ...(serverRestarts > 0 && windowStartedAt ? { serverRestarts, serverRestartWindowStartedAt: windowStartedAt } : {}) };
 }
 
@@ -128,6 +132,8 @@ export function executionRetryAccounting(run: RetryRun): ExecutionRetryAccountin
     reason === RUNTIME_UPDATE_WAIT_RETRY_REASON ? count(run.scheduledRetryAttempt) ?? 0 : 0);
   const toolCallLimitContinuations = Math.max(saved?.toolCallLimitContinuations ?? 0,
     reason === NATIVE_TOOL_CALL_LIMIT_CODE ? count(run.scheduledRetryAttempt) ?? 0 : 0);
+  const crossIssueCapContinuations = Math.max(saved?.crossIssueCapContinuations ?? 0,
+    reason === CROSS_ISSUE_CAP_REACHED_CODE ? count(run.scheduledRetryAttempt) ?? 0 : 0);
   return {
     version: 1,
     failureRetries: Math.max(saved?.failureRetries ?? 0, saved && nonFailureLane ? 0 : historicalFailureCount(run)),
@@ -138,6 +144,7 @@ export function executionRetryAccounting(run: RetryRun): ExecutionRetryAccountin
     ...(agentDirectoryWaits > 0 ? { agentDirectoryWaits } : {}),
     ...(runtimeUpdateWaits > 0 ? { runtimeUpdateWaits } : {}),
     ...(toolCallLimitContinuations > 0 ? { toolCallLimitContinuations } : {}),
+    ...(crossIssueCapContinuations > 0 ? { crossIssueCapContinuations } : {}),
     ...(saved?.serverRestarts ? { serverRestarts: saved.serverRestarts,
       serverRestartWindowStartedAt: saved.serverRestartWindowStartedAt } : {}),
   };
@@ -161,12 +168,20 @@ export function executionFailureRetryCount(run: RetryRun): number {
   return executionRetryAccounting(run).failureRetries;
 }
 
+/** Keep the saved per-reason counters and attempt numbers readable across upgrades.
+ * A run that hits both limits schedules one successor and increments only its chosen reason. */
+export function runLimitContinuationCount(run: RetryRun): number {
+  const accounting = executionRetryAccounting(run);
+  return (accounting.toolCallLimitContinuations ?? 0) + (accounting.crossIssueCapContinuations ?? 0);
+}
+
 export function executionRetryAttemptCount(run: RetryRun, reason: string): number {
   if (reason === INTERRUPTED_PREPARATION_RETRY_REASON) return executionRetryAccounting(run).interruptedPreparations ?? 0;
   if (reason === STORAGE_UNAVAILABLE_WAIT_RETRY_REASON) return executionRetryAccounting(run).storageWaits ?? 0;
   if (reason === AGENT_DIRECTORY_WAIT_RETRY_REASON) return executionRetryAccounting(run).agentDirectoryWaits ?? 0;
   if (reason === RUNTIME_UPDATE_WAIT_RETRY_REASON) return executionRetryAccounting(run).runtimeUpdateWaits ?? 0;
   if (reason === NATIVE_TOOL_CALL_LIMIT_CODE) return executionRetryAccounting(run).toolCallLimitContinuations ?? 0;
+  if (reason === CROSS_ISSUE_CAP_REACHED_CODE) return executionRetryAccounting(run).crossIssueCapContinuations ?? 0;
   if (UNCHARGED_RETRY_LANES.has(reason)) {
     return run.scheduledRetryReason === reason ? count(run.scheduledRetryAttempt) ?? 0 : 0;
   }
@@ -188,6 +203,7 @@ export function accountingForScheduledRetry(run: RetryRun, reason: string, attem
   else if (reason === AGENT_DIRECTORY_WAIT_RETRY_REASON) accounting.agentDirectoryWaits = attempt;
   else if (reason === RUNTIME_UPDATE_WAIT_RETRY_REASON) accounting.runtimeUpdateWaits = attempt;
   else if (reason === NATIVE_TOOL_CALL_LIMIT_CODE) accounting.toolCallLimitContinuations = attempt;
+  else if (reason === CROSS_ISSUE_CAP_REACHED_CODE) accounting.crossIssueCapContinuations = attempt;
   else if (!UNCHARGED_RETRY_LANES.has(reason)) accounting.failureRetries = attempt;
   return accounting;
 }
