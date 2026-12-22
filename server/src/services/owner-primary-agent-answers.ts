@@ -169,7 +169,9 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
     "This agent or another primary agent of this person raised this card, so it waits for the person's own answer: they answer it on the card, or tell the agent that raised it in its own chat so it can record their reply.",
   card_raised_by_person: "This person raised this card themself, so their agent cannot answer it for them.",
   not_recorded_as_theirs:
-    "The server has no record that this was the person's own when it was made, or its task, or a task above it, has since changed its user assignee, project, parent, channel or responsible person, or its links have changed. Only the person answers it.",
+    "The server has no record that this was the person's own when it was made, the person's primary agent made it or sent it in again, "
+    + "or its task or a task above it has since changed its user assignee, project, parent, channel or responsible person, "
+    + "or its links have changed. Only the person answers it.",
   own_click_required: OWN_CLICK_REQUIRED_MESSAGE,
   change_consent_his_own:
     "This card asks the person to consent to a change of another agent or of a skill. Only the person answers it, on the card.",

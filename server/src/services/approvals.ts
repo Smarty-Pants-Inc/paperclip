@@ -17,7 +17,7 @@ import {
 } from "./coordination/reviews.js";
 
 import { decisionPrioritizationService } from "./decision-prioritization.js";
-import { namesSameTasks, NO_OWNER_RECORD } from "./owner-answer-record.js";
+import { madeByPrimaryAgent, namesSameTasks, NO_OWNER_RECORD } from "./owner-answer-record.js";
 import { approvalFromPlainSite } from "./owner-primary-agent-answers.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
@@ -189,12 +189,14 @@ export function approvalRecords(db: Db) {
         if (locked?.status !== "revision_requested") throw unprocessable("Only revision requested approvals can be resubmitted");
         const prepared = locked.type === "hire_agent"
           ? await prepareHireProposal(tx, locked.companyId, payload, locked.payload) : payload ?? locked.payload;
-        return writeApprovalChange(tx, locked.companyId, database => database.update(approvals)
+        return writeApprovalChange(tx, locked.companyId, async database => database.update(approvals)
           .set({ status: "pending", payload: prepared,
             decisionNote: null, decidedByUserId: null, decidedByAgentId: null, decidedByRunId: null, decidedForUserId: null,
             decidedAt: null, updatedAt: new Date(),
-            // Another task named in the payload ends the record of whose approval it is, also when it is changed back later.
-            ...(namesSameTasks(locked.payload, prepared) ? {} : NO_OWNER_RECORD) })
+            // Changing the named tasks or resubmitting as the person's primary agent ends the record for good.
+            ...(namesSameTasks(locked.payload, prepared)
+              && !await madeByPrimaryAgent(database, locked.companyId, locked.recordedForUserId, locked.requestedByAgentId)
+              ? {} : NO_OWNER_RECORD) })
           .where(and(eq(approvals.companyId, locked.companyId), eq(approvals.id, id), eq(approvals.status, "revision_requested")))
           .returning().then(rows => rows[0]), { approvalId: id });
       });

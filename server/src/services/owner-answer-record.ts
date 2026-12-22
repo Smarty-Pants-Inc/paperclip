@@ -1,5 +1,5 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { approvals, issueApprovals, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { approvals, issueApprovals, issues, issueThreadInteractions, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { AttentionAudience, IssueThreadInteractionKind } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 
@@ -12,6 +12,7 @@ import { logger } from "../middleware/logger.js";
  * - The record is written once, by the server, when it makes the card or the approval, by the same fresh audience that
  *   the check reads. No caller sets it, and nothing writes it again: not the same request sent
  *   again, a resubmitted approval, a card handed over or another link.
+ * - What the person's primary agent makes or resubmits gets no record, even if the person later changes agents.
  * - A change to the approval itself ends its record for good: a link added or taken away later (issue-approvals.ts), or
  *   another task named in its payload when it is sent in again (approvals.ts, `resubmit`). The state alone would not
  *   show a change that was taken back.
@@ -129,6 +130,15 @@ export function withoutOwnerRecord<T extends object>(row: T): T {
   return visible;
 }
 
+/** Check the maker at creation or resubmission, in that transaction and only in the item's company. */
+export async function madeByPrimaryAgent(db: Db, companyId: string, userId: string | null, agentId: string | null) {
+  if (!userId || !agentId) return false;
+  const [match] = await db.select({ id: userCompanyPreferences.primaryAgentId }).from(userCompanyPreferences)
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
+      eq(userCompanyPreferences.primaryAgentId, agentId)));
+  return Boolean(match);
+}
+
 type InteractionRow = typeof issueThreadInteractions.$inferSelect;
 
 /**
@@ -144,8 +154,9 @@ export async function recordCardOwner(tx: Db, row: InteractionRow): Promise<Inte
     return await tx.transaction(async (savepoint) => {
       const record = savepoint as unknown as Db;
       const userId = row.addresseeUserId ?? await personOf(record, row.companyId, "issue_thread_interaction", row.id);
-      const state = userId ? (await taskStates(record, row.companyId, [row.issueId])).get(row.issueId) : undefined;
-      if (!userId || !state) return row;
+      if (!userId || await madeByPrimaryAgent(record, row.companyId, userId, row.createdByAgentId)) return row;
+      const state = (await taskStates(record, row.companyId, [row.issueId])).get(row.issueId);
+      if (!state) return row;
       const [recorded] = await record.update(issueThreadInteractions)
         .set({ recordedForUserId: userId, recordedTaskState: state })
         .where(and(eq(issueThreadInteractions.companyId, row.companyId), eq(issueThreadInteractions.id, row.id)))
@@ -166,10 +177,10 @@ export async function recordApprovalOwner(tx: Db, companyId: string, approvalId:
   const userId = await personOf(tx, companyId, "approval", approvalId);
   // Read after the audience: a change in between leaves a state that no longer matches.
   const links = await approvalLinks(tx, companyId, approvalId);
-  const [approval] = await tx.select({ payload: approvals.payload }).from(approvals)
+  const [approval] = await tx.select({ payload: approvals.payload, requestedByAgentId: approvals.requestedByAgentId }).from(approvals)
     .where(and(eq(approvals.companyId, companyId), eq(approvals.id, approvalId)));
   const state = approvalState(links, approval?.payload);
-  if (!userId || !state) return;
+  if (!userId || !state || !approval || await madeByPrimaryAgent(tx, companyId, userId, approval.requestedByAgentId)) return;
   if (before && (links.length !== before.size || links.some((link) => before.get(link.issueId) !== link.state))) return;
   await tx.update(approvals).set({ recordedForUserId: userId, recordedTaskState: state })
     .where(and(eq(approvals.companyId, companyId), eq(approvals.id, approvalId)));

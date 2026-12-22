@@ -45,6 +45,7 @@ import { attentionRoutes } from "../routes/attention.js";
 import { instanceSettingsRoutes } from "../routes/instance-settings.js";
 import { issueRoutes } from "../routes/issues.js";
 import { primaryAgentListingRoutes } from "../routes/primary-agent-listing.js";
+import { primaryAgentRoutes } from "../routes/primary-agent.js";
 import { primaryConversationWriteGate } from "../routes/primary-agent-gates.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
@@ -2254,4 +2255,60 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
     expect(updates.map(row => [row.actorType, row.actorId, row.details])).toEqual(expect.arrayContaining([
       ["user", w.P, { enabled: true }], ["user", w.P, { enabled: false }]]));
   }, 60_000);
+
+  async function setPrimary(w: World, primaryAgentId: string) {
+    const admin = routeApp(ctx.db, { ...w.asP, isInstanceAdmin: true } as never, primaryAgentRoutes as never);
+    const replaced = await request(admin).put(`/api/companies/${w.companyId}/primary-agents/${w.P}`).send({ primaryAgentId });
+    expect(replaced.status, replaced.text).toBe(200);
+  }
+
+  /** An instance admin replaces P's primary agent. P starts a turn in the new agent's own chat. */
+  async function replacementTurn(w: World) {
+    const next = await agent(w.companyId, "Pat's next agent");
+    await setPrimary(w, next);
+    const nextChat = await task(w, { assigneeAgentId: next, conversationAgentId: next, conversationUserId: w.P,
+      conversationState: "active", createdByAgentId: null, createdByUserId: w.P });
+    return runFrom(w, next, w.P, nextChat);
+  }
+
+  it("A35a: after replacement, P's new primary agent can answer a worker's card but not its predecessor's", async () => {
+    const w = await world();
+    expect((await switchFor(w, w.asP, true)).status).toBe(200);
+    const sp = await taskFor(w, w.SP, w.P);
+    const made = await request(sp.http).post(`/api/issues/${sp.issueId}/interactions`).send({ kind: "request_confirmation",
+      resolverPolicy: "human_only", sourceRunId: sp.runId, addresseeUserId: w.P, title: "Ship the draft?", payload: CONFIRMATION });
+    expect(made.status, made.text).toBe(201);
+    const worker = await raising(w).card(await task(w), { addresseeUserId: w.P });
+    const next = await replacementTurn(w);
+    expect(answerOf(await acceptCard(next.http, worker))).toEqual([200, null]);
+    expect([answerOf(await acceptCard(next.http, made.body)), await status(made.body.id)]).toEqual([NOT_THEIRS, "pending"]);
+    expect((await acceptCard(app(w.asP), made.body)).status).toBe(200);
+  }, 90_000);
+
+  it("A35b: an approval requested by P's primary agent stays P's after an admin replaces that agent", async () => {
+    const w = await world();
+    expect((await switchFor(w, w.asP, true)).status).toBe(200);
+    const sp = await taskFor(w, w.SP, w.P);
+    const asked = await request(sp.http).post(`/api/companies/${w.companyId}/approvals`)
+      .send({ type: "request_board_approval", payload: { title: "Order the banner" }, issueIds: [sp.issueId] });
+    expect(asked.status, asked.text).toBe(201);
+    const next = await replacementTurn(w);
+    expect([await approve(next.http, asked.body.id), await approvalStatus(asked.body.id)]).toEqual([NOT_THEIRS, "pending"]);
+    expect(await approve(app(w.asP), asked.body.id)).toEqual([200, null]);
+  }, 90_000);
+
+  it("A35c: an approval resubmitted while its requester is P's primary agent stays P's after replacement", async () => {
+    const w = await world();
+    expect((await switchFor(w, w.asP, true)).status).toBe(200);
+    const { x, approval: raise } = raising(w);
+    const { id } = await raise([await task(w, madeBy(w.P))]);
+    await setPrimary(w, w.X);
+    const back = await request(app(w.asP)).post(`/api/approvals/${id}/request-revision`).send({ decisionNote: "Smaller." });
+    expect(back.status, back.text).toBe(200);
+    const again = await request(x).post(`/api/approvals/${id}/resubmit`).send({ payload: { title: "Order a smaller banner" } });
+    expect(again.status, again.text).toBe(200);
+    const next = await replacementTurn(w);
+    expect([await approve(next.http, id), await approvalStatus(id)]).toEqual([NOT_THEIRS, "pending"]);
+    expect(await approve(app(w.asP), id)).toEqual([200, null]);
+  }, 90_000);
 });
