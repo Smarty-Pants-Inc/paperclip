@@ -237,6 +237,14 @@ describe("remote check of a new task's repositories", () => {
     expect(walked).toEqual([]);
   }, 120_000);
 
+  it("accepts a configured branch written as a remote-tracking ref without the walk", async () => {
+    const repositories = checkouts(["origin/feature", "remotes/origin/feature", "refs/remotes/origin/feature"]);
+    const { recipe, walked } = await prepare(additional(repositories));
+    expect(recipe?.repositories).toMatchObject(repositories.map((_, index) => (
+      { branch: null, commit: source.commits[index]!.feature })));
+    expect(walked).toEqual([]);
+  }, 120_000);
+
   it("accepts a commit that is only on another remote branch, by the walk", async () => {
     const repositories = checkouts([source.commits[0]!.feature]);
     const { recipe, walked } = await prepare(additional(repositories));

@@ -105,8 +105,11 @@ const exec = require('node:util').promisify(require('node:child_process').execFi
       } catch (e) { if (e.code === 1 || e.code === 128) return false; throw e; }
     };
     // The current branch, then the configured ref as the checkout reads it (a tag or commit id is no remote branch), then the default.
+    // The checkout also takes origin/x, remotes/origin/x and refs/remotes/origin/x for the remote branch x.
+    // The name as it stands goes first: a branch can really be called origin/x.
     const likely = async () => {
-      for (const name of [branch, entry.ref?.replace(/^refs\/heads\//, ''), 'HEAD']) {
+      const ref = entry.ref?.replace(/^refs\/heads\//, '');
+      for (const name of new Set([branch, ref, ref?.replace(/^(?:(?:refs\/)?remotes\/)?origin\//, ''), 'HEAD'])) {
         if (name && await holds('refs/remotes/origin/' + name)) return true;
       }
       return false;
