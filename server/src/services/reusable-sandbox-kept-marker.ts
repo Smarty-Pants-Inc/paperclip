@@ -16,6 +16,16 @@ export function cleanupLastUsedAt(now: Date) {
     else ${environmentLeases.lastUsedAt} end`;
 }
 
+/** Fork: replaced, and to be removed once nothing needs it. A marker without this disposition keeps the sandbox. */
+export function reusableSandboxRetired(lease: Pick<EnvironmentLease, "metadata">): boolean {
+  return reusableSandboxKeptAfterReplacement(lease)
+    && (lease.metadata![REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY] as { disposition?: unknown }).disposition === "retire";
+}
+
+export function reusableSandboxRetiredSql() {
+  return sql`coalesce(${environmentLeases.metadata}->${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}->>'disposition' = 'retire', false)`;
+}
+
 export function reusableSandboxNotKeptAfterReplacementSql() {
   return sql`not coalesce(${environmentLeases.metadata} ? ${REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY}, false)`;
 }

@@ -3844,7 +3844,10 @@ function createSandboxEnvironmentDriver(
     failureReason: string;
     ownedCleanupAttemptId?: string;
   }): Promise<EnvironmentLease | null> {
-    if (reusableSandboxKeptAfterReplacement(input.lease)) {
+    // Fork: another server can mark the box after the caller read it. Its marker counts, not only the caller's copy.
+    const [stored] = await db.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
+      .where(and(eq(environmentLeases.companyId, input.lease.companyId), eq(environmentLeases.id, input.lease.id)));
+    if (reusableSandboxKeptAfterReplacement(input.lease) || (stored && reusableSandboxKeptAfterReplacement(stored))) {
       // Fork: only a retired predecessor's own outstanding cleanup may finish.
       // A kept box, a completed stop or a stale claim never authorizes a destroy.
       const attempt = input.ownedCleanupAttemptId;
@@ -5002,6 +5005,7 @@ export function environmentRuntimeService(
         environment: input.environment,
         lease,
         failureReason: input.failureReason,
+        ownedCleanupAttemptId: attemptId,
       });
       return released ?? (input.runId ? null : lease);
     } catch (error) {

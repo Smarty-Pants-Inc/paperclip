@@ -14,6 +14,9 @@ import { environmentService } from "../services/environments.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { keepReplacedReusableSandboxLease } from "../services/reusable-sandbox-resume-replacement.js";
 import { prepareSandboxStopAndRetain, prepareSupersededWarmSandboxStop } from "../services/sandbox-stop-and-retain.js";
+import { releasableRetainedOrphanCondition } from "../services/environment-retained-orphan-settlement.js";
+import { releaseAbandonedWorkspaceFiles } from "../services/remote-workspace-abandoned-files-hold.js";
+import { REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA } from "../services/remote-workspace-epoch-abandonment.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { buildNativeHarnessBackupManifest } from "../services/native-runtime/native-session-executor.js";
 import { createNativeHarnessBackupStamp, nativeHarnessStateBase } from "../services/native-runtime/native-harness-backup-stamp.js";
@@ -44,7 +47,8 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
   });
   afterAll(async () => { await manager.stopAll(); });
 
-  realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy", "rollback", "stale metadata", "active owner", "claimed stop", "prior keep", "failed", "expired", "other task"] as const)("next message: %s", async mode => {
+  realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy", "rollback", "stale metadata", "active owner", "claimed stop", "prior keep", "failed", "expired", "other task",
+    "held files", "owner ends", "keep during cleanup"] as const)("next message: %s", async mode => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const db = createDb(fixture.current.temporary.connectionString);
     const svc = environmentService(db);
@@ -67,7 +71,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
         contextSnapshot: { issueId, wakeReason: "issue_commented" } });
       const { lease } = await runtime.acquireRunLease({ companyId, agentId, issueId, heartbeatRunId: runId,
         environment: environment as unknown as Environment, adapterType: "paperclip_runner",
-        warmRunnerIdleTimeoutMs: mode === "destroy" ? undefined : 60_000,
+        warmRunnerIdleTimeoutMs: ["destroy", "held files", "owner ends", "keep during cleanup"].includes(mode) ? undefined : 60_000,
         persistedExecutionWorkspace: { id: workspaceId, mode: "isolated_workspace" } });
       return lease;
     };
@@ -141,10 +145,43 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
         } finally { await db.execute(sql`drop trigger refuse_marker on environment_leases; drop function refuse_marker()`); }
         return;
       }
+      if (mode === "keep during cleanup") {
+        // One server's sweep reads the box as doomed, then waits for another server's transaction. That one keeps the box.
+        const replacementLeaseId = randomUUID();
+        await svc.releaseLease(old.id, "pending_cleanup", { cleanupStatus: "failed", failureReason: "unfinished_teardown" });
+        let cleaning!: Promise<unknown>;
+        await db.transaction(async tx => {
+          const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid from environment_leases where id = ${old.id} for update`);
+          cleaning = heartbeat.sweepPendingCleanupLeases();
+          await waitForCondition("the sweep waits to claim the box", async () => {
+            await tx.execute(sql`select pg_stat_clear_snapshot()`);
+            return Boolean((await tx.execute(sql`select 1 from pg_stat_activity where datname = current_database()
+              and ${holder!.pid} = any(pg_blocking_pids(pid)) and query ilike 'update%environment_leases%jsonb_set%'`))[0]);
+          });
+          expect(await keepReplacedReusableSandboxLease({ db: tx as unknown as typeof db, lease: old, companyId,
+            heartbeatRunId: old.heartbeatRunId!, replacementLeaseId })).toBe(true);
+        });
+        await cleaning;
+        await heartbeat.sweepPendingCleanupLeases();
+        const kept = await row(old.id);
+        expect(JSON.parse(await readFile(join(runtimeRoot, "state.json"), "utf8")).state).toBe("active");
+        // Nothing is left to clean: a pending row would be tried for ever and would hold up a stop of the agent.
+        expect(kept).toMatchObject({ status: "retained", metadata: { reusableSandboxKeptAfterReplacement: { replacementLeaseId } } });
+        expect(kept.metadata).not.toHaveProperty("remoteExecutionTermination");
+        // A caller that still holds the row as it was before the keep cannot destroy the box either.
+        expect(await runtime.destroyRunLease({ environment: environment as unknown as Environment, lease: old })).toBeNull();
+        expect(JSON.parse(await readFile(join(runtimeRoot, "state.json"), "utf8")).state).toBe("active");
+        return;
+      }
+      if (mode === "held files") await db.update(executionWorkspaces).set({ metadata: sql`${executionWorkspaces.metadata}
+        || ${JSON.stringify({ remoteWorkspaceAbandonedEpochs: [{ schema: REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA, epoch: 0,
+          runId: old.heartbeatRunId, abandonedAt: new Date().toISOString(), location: { environmentId, leaseId: old.id,
+            providerLeaseId: old.providerLeaseId, remoteCwd: "/workspace" } }] })}::jsonb` })
+        .where(and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, workspaceId)));
       const cleaner: { claim?: Awaited<ReturnType<typeof runtime.claimPredecessorStopOnly>> } = {};
       const snapshot = await row(old.id);
       const previousKeepId = randomUUID();
-      if (mode === "claimed stop" || mode === "prior keep" || mode === "failed" || mode === "expired" || mode === "other task") {
+      if (mode === "claimed stop" || mode === "prior keep" || mode === "failed" || mode === "expired" || mode === "other task" || mode === "owner ends") {
         // Pause after the provider returned its id but before lease attachment.
         const lock = Math.floor(Math.random() * 2 ** 30);
         await db.execute(sql.raw(`create function hold_creation() returns trigger language plpgsql as $$begin
@@ -169,6 +206,10 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
             } else if (mode === "other task") {
               const [other] = await db.insert(issues).values({ companyId, title: "Other task" }).returning();
               await db.update(environmentLeases).set({ issueId: other!.id }).where(scope(old.id));
+            } else if (mode === "owner ends") {
+              // The box's own run is live again on it, as after a restart that recovered the run.
+              await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
+              await db.update(environmentLeases).set({ status: "active" }).where(scope(old.id));
             } else await svc.releaseLease(old.id, mode, { cleanupStatus: "success" });
           });
           if (mode === "other task") {
@@ -194,11 +235,40 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
           metadata: { reusableSandboxKeptAfterReplacement: { replacementLeaseId: previousKeepId } } });
         return;
       }
+      if (mode === "held files" || mode === "owner ends") {
+        const retire = { reusableSandboxKeptAfterReplacement: { replacementLeaseId: living.id, disposition: "retire" } };
+        expect(retired).toMatchObject({ status: mode === "held files" ? "retained" : "active", metadata: retire });
+        // The box is in use or its files are held: no cleanup may touch it yet.
+        if (mode === "owner ends") await svc.releaseLease(old.id, "retained");
+        await heartbeat.sweepPendingCleanupLeases();
+        expect(await row(old.id)).toMatchObject({ status: "retained", metadata: retire });
+        // Then the last hold or owner ends. Nothing else will ever take the replaced box down.
+        if (mode === "held files") expect(await releaseAbandonedWorkspaceFiles(db, { companyId, workspaceId, epoch: 0,
+          reason: "recovered", actorType: "system", actorId: "test" })).toBe(true);
+        else await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, old.heartbeatRunId!));
+        await heartbeat.sweepPendingCleanupLeases();
+        expect(await row(old.id)).toMatchObject({ status: "expired", cleanupStatus: "success",
+          metadata: { remoteExecutionTermination: { state: "destroyed" } } });
+        expect((await row(living.id)).status).toBe("active");
+        return;
+      }
       expect(retired.status).toBe(mode === "failed" || mode === "expired" ? mode : "pending_cleanup");
       if (mode !== "unmarked legacy") expect.soft(retired.metadata?.reusableSandboxKeptAfterReplacement).toMatchObject({
         runId: living.heartbeatRunId, replacementLeaseId: living.id, disposition: "retire" });
       if (mode === "failed" || mode === "expired") {
         expect(retired.cleanupStatus).toBe("success");
+        if (mode === "failed") {
+          // Once its task has no live run, the stopped box is listed for removal as any failed one is. A kept box is not.
+          await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, living.heartbeatRunId!));
+          await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
+            remoteExecutionTermination: { state: "stopped", leaseId: old.id, runId: old.heartbeatRunId } })}::jsonb` }).where(scope(old.id));
+          const listed = async () => (await db.select({ id: environmentLeases.id }).from(environmentLeases)
+            .where(and(scope(old.id), releasableRetainedOrphanCondition()))).length;
+          expect(await listed()).toBe(1);
+          await db.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata}
+            #- '{reusableSandboxKeptAfterReplacement,disposition}'` }).where(scope(old.id));
+          expect(await listed()).toBe(0);
+        }
         return;
       }
       thread = await start(living);
