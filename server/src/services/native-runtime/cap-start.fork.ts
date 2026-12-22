@@ -1,20 +1,51 @@
 import { and, eq, exists, sql } from "drizzle-orm";
-import { agentWakeupRequests, companyMemberships, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
+import { agentWakeupRequests, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
 import type { ActivityPublication } from "../activity-log.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
-import { requestedRunCancellation } from "../run-cancellation.js";
+import { parseObject } from "../../adapters/utils.js";
+import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
+import { readRunCancellation, requestedRunCancellation } from "../run-cancellation.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { hasNewerIssueRun } from "./native-run-ownership.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
-import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
+import { capSourceTurnStopped } from "./native-person-stop-delivery.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, isRunLimitContinuationCode } from "./native-tool-call-limit.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
-export function beforeCapTurn(run: Run) {
-  return run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && Boolean(run.retryOfRunId) &&
+export const CAP_SOURCE_STOP = { errorCode: "operator_interrupted", reason: "The previous run was stopped by a person." } as const;
+
+// Fork: a control-plane fence alone (for example, cleanup) is not a person's Stop.
+function stoppedByPerson(runId: string, result: Run["resultJson"]) {
+  const startup = parseObject(result?.startupCancellation);
+  return Boolean(capSourceTurnStopped(runId, result) || startup.requestedByUserId ||
+    parseObject(startup.requestedBy).type === "board" || result?.cancelledByUserId ||
+    ["user", "board"].includes(String(result?.cancelledByActorType ?? result?.interruptedByActorType)) ||
+    readRunCancellation(result)?.initiator.type === "user");
+}
+
+/** A continuation of a run stopped by a per-run limit (tool calls, or writes to other tasks) that has not reserved its first turn. */
+export function beforeCapTurn(run: Pick<Run, "scheduledRetryReason" | "retryOfRunId" | "contextSnapshot" | "resultJson">) {
+  return isRunLimitContinuationCode(run.scheduledRetryReason) && Boolean(run.retryOfRunId) &&
     run.contextSnapshot?.livenessContinuationSourceRunId === run.retryOfRunId && run.resultJson?.firstTurnDispatchCommitted !== true;
+}
+
+/** An opening stopped at reservation may have no live turn to interrupt.
+ * Its own durable acknowledgement and the exact source's Stop are both
+ * required before releasing without a reconciliation incident. */
+export async function acknowledgedCapSourceStop(tx: Db, run: Pick<Run, "id" | "companyId" | "agentId" | "nativeIssueId" |
+  "status" | "scheduledRetryReason" | "retryOfRunId" | "contextSnapshot" | "resultJson" | "errorCode">) {
+  if (run.status !== "cancelled" || !run.nativeIssueId || !run.retryOfRunId || !beforeCapTurn(run) ||
+      run.errorCode !== CAP_SOURCE_STOP.errorCode || parseObject(run.resultJson?.startupCancellation).errorCode !== CAP_SOURCE_STOP.errorCode ||
+      !hasAcknowledgedNativeRunStopRequest(run)) return false;
+  const [source] = await tx.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.retryOfRunId), eq(heartbeatRuns.agentId, run.agentId),
+    eq(heartbeatRuns.nativeIssueId, run.nativeIssueId), eq(heartbeatRuns.runtimeMode, "native"),
+    sql`not exists (select 1 from ${heartbeatRunEvents} e where e.company_id = ${run.companyId}
+      and e.run_id = ${run.id} and (e.event_type like 'turn.%' or e.event_type like 'tool.execution.%'))`));
+  return !!source && stoppedByPerson(run.retryOfRunId, source.result);
 }
 
 /** Called with the task and attempt locked, before the first turn reservation.
@@ -22,11 +53,11 @@ export function beforeCapTurn(run: Run) {
  * or reverse a later task decision. Only the original owner can restore its wait. */
 export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "contention" | "refusal",
   publications?: ActivityPublication[]) {
-  const source = run.retryOfRunId, issueId = run.issueId;
-  if (!beforeCapTurn(run) || !source || !issueId) return "ordinary";
+  const source = run.retryOfRunId, issueId = run.issueId, limitCode = run.scheduledRetryReason;
+  if (!beforeCapTurn(run) || !source || !issueId || !limitCode) return "ordinary";
   if (run.resultJson?.startupCancellation || run.resultJson?.personStop || run.resultJson?.personStopHeld ||
       nativeRunHasStopRequest(run.resultJson)) return "stopping";
-  const [prior] = await tx.select({ status: heartbeatRuns.status, executionState: issues.executionState,
+  const [prior] = await tx.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson, executionState: issues.executionState,
     executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
     decisionId: statusDecisions.id, assessmentId: workAssessments.id, appliedAt: statusDecisions.appliedAt,
     externalBlock: sql<boolean>`${workAssessments.assessmentJson}->'blocker' @> '{"ownerKind":"external","scope":"task_wide"}'::jsonb`,
@@ -39,9 +70,10 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"),
       eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId),
       eq(nativeRunFinalizations.phase, "committed"), eq(statusDecisions.applicationState, "applied"),
-      eq(statusDecisions.reasonCode, NATIVE_TOOL_CALL_LIMIT_CODE), eq(workAssessments.priorStatusVersion, issues.statusVersion),
+      eq(statusDecisions.reasonCode, limitCode), eq(workAssessments.priorStatusVersion, issues.statusVersion),
       sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`,
-      eq(issues.status, "in_progress"), eq(issues.assigneeAgentId, run.agentId), eq(issues.companyId, run.companyId)));
+      eq(issues.status, "in_progress"), eq(issues.assigneeAgentId, run.agentId), eq(issues.companyId, run.companyId)))
+    .for("share", { of: heartbeatRuns });
   const ownsTask = prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || id === run.id || id === source);
 
   // Both services depend on heartbeat. Resolve them only on the cap path.
@@ -50,7 +82,10 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   ]);
   const sourceSettled = ownsTask && TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) &&
     !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" });
-  if (cause === "check" && sourceSettled) {
+  // Fork: the decision can commit before Stop lands on its still-running
+  // source. Keep that row locked through promotion, claim or reservation.
+  const stopped = prior && stoppedByPerson(source, prior.result);
+  if (cause === "check" && sourceSettled && !stopped) {
     // Use the same authorities as a new turn. Governance includes linked
     // approvals (also revision requests); child reports can be held by a
     // dispatcher claim or a queued run, not only by the deferred queue.
@@ -76,9 +111,11 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   if (run.status === "running") {
     const { runCancellationFenceSql } = await import("../heartbeat/run-control.js");
     await tx.update(heartbeatRuns).set({ resultJson: runCancellationFenceSql({
-      cancellation: requestedRunCancellation({}, CAP_START_MESSAGE), errorCode: CAP_START_REFUSED, preserveCancellation: true,
-    }) }).where(eq(heartbeatRuns.id, run.id));
+      cancellation: requestedRunCancellation({}, stopped ? CAP_SOURCE_STOP.reason : CAP_START_MESSAGE),
+      errorCode: stopped ? CAP_SOURCE_STOP.errorCode : CAP_START_REFUSED, preserveCancellation: true,
+    }) }).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
   }
+  if (stopped) return "source_stopped";
   if (!ownsTask) return "superseded";
   const action = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
   // Restore the reporting run's block, not a new wait by the cancelled attempt.
@@ -150,7 +187,7 @@ async function operatorAuthorized(tx: Db, run: Run, actionId: string) {
  * authority to a replacement, regardless of the scheduler's retry reason. */
 export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">,
   reconciliationActionId?: string | null) {
-  if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE || !candidate.issueId) return false;
+  if (!isRunLimitContinuationCode(candidate.scheduledRetryReason) || !candidate.issueId) return false;
   const issueId = candidate.issueId;
   return db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, candidate.companyId))).for("update");

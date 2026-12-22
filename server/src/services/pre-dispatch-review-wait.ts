@@ -20,6 +20,8 @@ const staleDispatchReconciliationExemptions = {
   issue_dependencies_blocked: true,
   issue_blocked: true,
   pi_tool_call_limit_start_refused: true,
+  // Fork: a Stop is not general proof that a provider never ran.
+  operator_interrupted: false,
   issue_execution_lock_changed: true,
   issue_terminal_status: true,
   issue_review_participant_changed: true,

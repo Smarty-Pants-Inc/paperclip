@@ -2,7 +2,7 @@
 // the Runner records one provider notice whose category is this code on the run's turn. Paperclip then continues the task itself
 // on the same task session, as it does for the Runner's receipt limit, instead of leaving the agent to block the task
 // on its own limit. A bounded count of consecutive continuations; past it, the board gets a plain reason.
-// Constants only: execution-recovery-attempt.ts imports this module. The Runner's notice is read with
+// Constants and pure checks only: execution-recovery-attempt.ts imports this module. The Runner's notice is read with
 // verifiedTurnSignalSequence(db, run, turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE).
 
 export const NATIVE_TOOL_CALL_LIMIT_CODE = "pi_tool_call_limit_reached";
@@ -13,7 +13,7 @@ export const NATIVE_TOOL_CALL_LIMIT_NOTICE = {
 export const CAP_START_REFUSED = "pi_tool_call_limit_start_refused";
 export const CAP_START_MESSAGE = "The automatic continuation stood down. Retry the task when it is ready.";
 export const NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE = "pi_tool_call_limit_continuation_exhausted";
-export const NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS = 3;
+export const RUN_LIMIT_MAX_CONTINUATIONS = 3;
 export const NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS = 5_000;
 export const NATIVE_TOOL_CALL_LIMIT_MESSAGE =
   "The run reached its per-run tool-call limit. Paperclip continues the task in a new run on the same session.";
@@ -23,17 +23,51 @@ export const NATIVE_TOOL_CALL_LIMIT_HINT = "The previous run stopped because it 
   + "and never post a comment or save a document that already exists. Do not re-read data you already have. "
   + "Finish the task when it is actually done; do not report a blocker for the tool-call limit.";
 export const NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION =
-  `The task needed more than ${NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS + 1} runs at the per-run tool-call limit. `
+  `The task needed more than ${RUN_LIMIT_MAX_CONTINUATIONS + 1} runs at the per-run tool-call limit. `
   + "Split it into smaller tasks, or retry it to give the agent more runs.";
+
+// Fork: the per-run limit on writes to other tasks (cross-issue-influence-limit.ts). A run the server refused for it
+// (an issue.cross_issue_influence_cap_rejected row) that ends with its task unfinished continues the same way as a
+// run stopped by the tool-call cap: shared ceiling, delay and admission rules, but its own code and hint.
+// Each new run starts with a fresh write count. Only Pi can keep the task session.
+export const CROSS_ISSUE_CAP_REACHED_CODE = "cross_issue_cap_reached";
+export const CROSS_ISSUE_CAP_EXHAUSTED_CODE = "cross_issue_cap_continuation_exhausted";
+export const CROSS_ISSUE_CAP_CONTINUATION_DELAY_MS = NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS;
+export const CROSS_ISSUE_CAP_MESSAGE =
+  "The run reached its per-run limit on writes to other tasks. Paperclip continues the task in a new run.";
+export const CROSS_ISSUE_CAP_HINT = "The previous run reached the limit on writes to other tasks. "
+  + "Paperclip continued this task in a new run; nothing is blocked. "
+  + "Continue the remaining writes from your own task's list. Check each target before writing, and never repeat a write that landed.";
+export const CROSS_ISSUE_CAP_EXHAUSTED_ACTION =
+  `The task needed more than ${RUN_LIMIT_MAX_CONTINUATIONS + 1} runs at the per-run limit on writes to other tasks. `
+  + "Split it into smaller tasks, or retry it to give the agent more runs.";
+/** The chain used both limits, so neither limit alone took that many runs. */
+export const mixedRunLimitExhaustedAction = (last: "tool-call limit" | "limit on writes to other tasks") =>
+  `The task needed more than ${RUN_LIMIT_MAX_CONTINUATIONS + 1} runs in a row at the per-run limits on tool calls and on writes to other tasks. `
+  + `The last run reached the ${last}. Split it into smaller tasks, or retry it to give the agent more runs.`;
+
+/** The per-run limits whose continuation shares this mechanism. A run scheduled for one of them is a cap turn. */
+export const RUN_LIMIT_CONTINUATION_CODES: readonly string[] = [NATIVE_TOOL_CALL_LIMIT_CODE, CROSS_ISSUE_CAP_REACHED_CODE];
+const RUN_LIMIT_DECISION_CODES: readonly string[] = [...RUN_LIMIT_CONTINUATION_CODES,
+  NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, CROSS_ISSUE_CAP_EXHAUSTED_CODE];
+
+export function isRunLimitContinuationCode(code: unknown): code is string {
+  return typeof code === "string" && RUN_LIMIT_CONTINUATION_CODES.includes(code);
+}
+
+/** A status decision that continues a capped run, or gives the board its plain reason after the last one. */
+export function isRunLimitDecisionCode(code: unknown): code is string {
+  return typeof code === "string" && RUN_LIMIT_DECISION_CODES.includes(code);
+}
 
 
 /**
- * The issue statuses a run's harness checkout may take over. A workspace reconstruction takes only todo. A tool-call-cap
- * continuation never takes a blocked task: a person who blocked it after the run was scheduled keeps the task and its
+ * The issue statuses a run's harness checkout may take over. A workspace reconstruction takes only todo. A run-limit
+ * continuation (tool calls or writes to other tasks) never takes a blocked task: a person who blocked it after the run was scheduled keeps the task and its
  * unblock descriptor (the checkout would set in_progress and clear both). Others: todo, backlog or blocked, as stock.
  */
 export function harnessCheckoutStatuses(context: Record<string, unknown>): string[] {
   if (typeof context.workspaceReconstructionActionId === "string") return ["todo"];
-  if (context.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE) return ["todo", "backlog"];
+  if (isRunLimitContinuationCode(context.livenessContinuationReason)) return ["todo", "backlog"];
   return ["todo", "backlog", "blocked"];
 }

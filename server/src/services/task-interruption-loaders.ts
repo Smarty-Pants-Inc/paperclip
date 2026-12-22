@@ -29,7 +29,7 @@ import {
   savedResultRetryPendingJoinedSql,
 } from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
-import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-runtime/native-tool-call-limit.js";
+import { CAP_START_REFUSED, CROSS_ISSUE_CAP_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-runtime/native-tool-call-limit.js";
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
@@ -213,7 +213,8 @@ export async function loadLatestInterruptionRuns(
       eq(statusDecisions.companyId, heartbeatRuns.companyId),
       eq(statusDecisions.issueId, reqIssue.id),
       eq(statusDecisions.runId, heartbeatRuns.id),
-      inArray(statusDecisions.reasonCode, [NATIVE_AGENT_BLOCKER_HANDOFF_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, CAP_START_REFUSED]),
+      inArray(statusDecisions.reasonCode, [NATIVE_AGENT_BLOCKER_HANDOFF_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+        CROSS_ISSUE_CAP_EXHAUSTED_CODE, CAP_START_REFUSED]),
       sql`${statusDecisions.applicationState} = 'applied'`,
     ))
     .limit(1)
