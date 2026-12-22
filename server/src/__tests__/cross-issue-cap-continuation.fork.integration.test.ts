@@ -491,6 +491,8 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
         .where(eq(heartbeatRuns.id, run.runId));
     } });
     expect(stopped.retries).toEqual([]);
+    // The task waits for the person's next input. The assigned-work sweep reads that wait from this reason.
+    expect(stopped.decision.reasonCode).toBe(stop === "a Stop on the turn" ? "response_wake_waiting_for_input" : "cancellation_run_only");
     expect(stopped.issue.unblockDescriptor ?? null).toBeNull();
   }, 180_000);
 

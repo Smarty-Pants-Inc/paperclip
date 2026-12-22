@@ -2194,9 +2194,10 @@ export async function finalizeNativeRun(input: {
     const capSequence = ownsProviderFailureDecision && !reviewContext && !stopRequested
       ? await verifiedTurnSignalSequence(input.db, run, resultRow.turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE) : null;
     // A write refusal does not stop the run. Failed and cancelled turns keep their ordinary decision.
+    // So does a turn a person stopped or paused: its task waits for their next input (stoppedStatusOverride below).
     const blockerReason = record(result.blocker).reasonCode;
     const crossIssueCapReached = capSequence === null && terminalState === "succeeded"
-      && ownsProviderFailureDecision && !reviewContext && !stopRequested
+      && ownsProviderFailureDecision && !reviewContext && !stopRequested && !nativeRunTurnStopRequested(savedStop)
       && await runReachedCrossIssueInfluenceCap(input.db, { companyId: run.companyId, runId: run.id });
     const externalWaitRefusedAfterCap = capSequence !== null && assessment.blocker?.ownerKind === "external" &&
       await verifiedTurnSignalSequence(input.db, run, resultRow.turnId,
