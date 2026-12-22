@@ -4298,6 +4298,14 @@ function savePluginRunnerCheckpoint(root: string, state: Record<string, unknown>
   renameSync(temporary, path);
 }
 
+/** Fork: names a shut-out in the run's own log, as the execution driver does for its own ingress. */
+function refusedDialLog(onLog: ((stream: "stdout" | "stderr", chunk: string) => Promise<void>) | undefined): Parameters<typeof createPluginRunnerTaskOwner>[0]["onDialRefused"] {
+  return ({ httpStatus, refusals, redialInMs }) => {
+    void onLog?.("stderr", `[paperclip-runner] transport mode=plugin_task dial_refused http_status=${
+      httpStatus ?? "none"} refusals=${refusals} redial_in_ms=${redialInMs ?? "none"}\n`);
+  };
+}
+
 async function logPostTerminalEvents(root: string, onLog: ((stream: "stdout" | "stderr", chunk: string) => Promise<void> | void) | undefined) {
   let summary: string | null = null;
   try {
@@ -17395,6 +17403,7 @@ async function executePaperclipNativeSessionAttempt(
           },
           onDispatched: input.onTaskDispatched,
           mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
+          onDialRefused: refusedDialLog(input.onLog),
         });
       }
       const connectorAssignments = input.execution.provider.kind !== "muse"
@@ -24248,6 +24257,7 @@ async function createRunnerdBackendWithinSessionClaim(
         });
       }, onDispatched: input.onTaskDispatched,
       mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
+      onDialRefused: refusedDialLog(input.onLog),
     };
     if (input.remoteWarmRecovery?.releasedSource && description.releaseResumeVersion !== 1) throw new Error("Plugin Runner release/resume unavailable");
     if (input.execution.session.lifecyclePolicy.mode === "warm" && (!credentials.accountIdentity || description.warmTaskVersion !== 1)) throw new Error("Plugin warm task capability or account unavailable");
