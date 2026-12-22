@@ -423,6 +423,17 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const piModelMaySwitch = piModelSelection && taskSession?.lastRunId != null && taskSession.lastRunId !== run.id
     && storedConfig?.version === sessionConfigMetadata.version && isQualifiedPiSessionModel(storedModel)
     && canSwitchPiSessionModel(runtimeConfig, issueAssigneeOverrides);
+  // Fork (pi_rpc): an agent's first identity key (none -> key) changes the adapter category alone.
+  // The saved session's adapter fingerprint equals this run's adapter fingerprint without a key.
+  // A real key A -> key B change keeps a different saved fingerprint and still resets.
+  const firstIdentityKeyCandidate = piSession && storedConfig && storedFingerprintDiffers &&
+      storedConfig.version === sessionConfigMetadata.version && agentIdentity?.keyId
+    ? await buildEffectiveRunSessionConfigMetadata({ ...sessionConfigMetadataInput, agentIdentityKeyId: undefined })
+    : null;
+  const compatibleFirstIdentityKeyAdapterFingerprint =
+    firstIdentityKeyCandidate && storedConfig?.categoryFingerprints.adapter === firstIdentityKeyCandidate.categoryFingerprints.adapter
+      ? firstIdentityKeyCandidate.categoryFingerprints.adapter
+      : undefined;
   const sessionConfigFreshness = resolveTaskSessionConfigFreshness({
     hasTaskSession: taskSession != null,
     // The complete fingerprint still gates continuation. Keep the exact model for the writer.
@@ -439,6 +450,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // saved conversation at its next turn. The native layer resumes it cold: a warm
     // process holding the old text is never reattached (its config digest differs).
     compatibleChangedCategories: piSession ? PI_SESSION_CARRIED_CATEGORIES : undefined,
+    compatibleFirstIdentityKeyAdapterFingerprint,
     // Every compatible candidate (a skill replay, an earlier hashing, an imported managed bundle, any combination) is also
     // compared with the saved session's categories: one that differs in the allowed category alone keeps it.
     candidateConfigMetadata: compatibleConfigMetadata,

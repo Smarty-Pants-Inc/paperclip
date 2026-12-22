@@ -3452,6 +3452,13 @@ export function resolveTaskSessionConfigFreshness(input: {
    */
   compatibleChangedCategories?: readonly EffectiveRunSessionConfigCategory[];
   /**
+   * Fork (pi_rpc): the adapter category fingerprint of this run's inputs with no agent identity key.
+   * When the saved session's adapter fingerprint equals it, this run's first identity-key mint
+   * (none -> key) may carry the adapter category change. A real key A -> key B change has a
+   * different saved fingerprint and still resets.
+   */
+  compatibleFirstIdentityKeyAdapterFingerprint?: string;
+  /**
    * Every compatibility candidate (the current inputs with an equivalence put back: the saved run's skill versions, an
    * earlier hashing, a retained managed bundle path, in any combination). Used only with `compatibleChangedCategories`:
    * when the current inputs differ from the saved session in more than the allowed categories, the session is still
@@ -3514,7 +3521,14 @@ export function resolveTaskSessionConfigFreshness(input: {
         previous: storedConfig.categoryFingerprints,
         next: input.configMetadata.categoryFingerprints,
       });
-      const allowed = input.compatibleChangedCategories ?? [];
+      const allowed: EffectiveRunSessionConfigCategory[] = [...(input.compatibleChangedCategories ?? [])];
+      if (
+        input.compatibleFirstIdentityKeyAdapterFingerprint &&
+        storedConfig.categoryFingerprints.adapter === input.compatibleFirstIdentityKeyAdapterFingerprint &&
+        !allowed.includes("adapter")
+      ) {
+        allowed.push("adapter");
+      }
       const storedEveryCategory = EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES.every(
         (category) => readNonEmptyString(storedConfig.categoryFingerprints[category]) !== null,
       );
