@@ -41,7 +41,7 @@ export async function requireLinkSlot(tx: Db, companyId: string, peerCompanyId: 
 export async function requireClaimSlot(tx: Db, companyId: string, userId: string, at: Date) {
   const own = and(eq(claims.companyId, companyId), eq(claims.userId, userId));
   await tx.delete(claims).where(and(own, isNull(claims.acceptedAt), lt(claims.claimExpiresAt, new Date(at.getTime() - EXPIRED_CLAIM_HOLD_MS)),
-    sql`not exists (select 1 from ${links} where ${links.accountLinkId} = ${claims.id})`));
+    sql`not exists (select 1 from ${links} where ${links.companyId} = ${claims.companyId} and ${links.accountLinkId} = ${claims.id})`));
   const [full] = await tx.select({ id: claims.id }).from(claims).where(own).offset(CLAIMS_PER_PERSON - 1).limit(1);
   if (full) throw conflict("You have reached the limit of link codes; use one, or try again tomorrow.", { code: "link_limit" });
 }
