@@ -82,7 +82,9 @@ export function readNativeControllerRecovery(value: unknown, snapshot: unknown):
 }
 
 export type NativeControllerRecoveryOutcome =
-  | { kind: "suspended_model_follower"; checkpoint: DurablePrpCheckpoint }
+  | { kind: "suspended_model_follower"; checkpoint: DurablePrpCheckpoint;
+      /** Fork: the last writer's own saved session, and its record when that proves the session's settings. */
+      snapshot: PersistedNativeSession; metadata: NativeControllerRecovery | null }
   | { kind: "recoverable"; snapshot: PersistedNativeSession; metadata: NativeControllerRecovery; checkpoint: DurablePrpCheckpoint }
   | { kind: "waiting_for_owner"; deadline: Date }
   | { kind: "missing_evidence" | "unsupported" | "dependency_unavailable"; reason: string; cause?: unknown }
@@ -590,11 +592,13 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
     return { kind: "missing_evidence", reason: "snapshot_binding" };
   }
   // Fork: no session opened, so there is no new supervisor snapshot. Restore
-  // just the settled command journal. The provider checkpoint comes from the
-  // last writer selected at admission, never from a fabricated recovery record.
+  // just the settled command journal. The provider checkpoint is the one of the
+  // last writer, as at admission, never a fabricated recovery record.
   if (source.errorCode === "native_provider_model_rejected" && profile.nativeControllerRecovery == null) {
     const owners = await piModelRefusalOwners(db, { ...input, runId: input.currentRunId }, source.id);
-    if (owners) return { kind: "suspended_model_follower", checkpoint: owners.checkpoint };
+    if (owners) return { kind: "suspended_model_follower", checkpoint: owners.checkpoint,
+      snapshot: owners.saved.sessionCheckpoint as PersistedNativeSession,
+      metadata: readNativeControllerRecovery(owners.saved.nativeControllerRecovery, owners.saved.sessionCheckpoint) };
   }
   if (record(profile.nativeControllerRecovery).schema !== "paperclip.native-controller-recovery.v1") {
     return { kind: "unsupported", reason: "metadata_format" };

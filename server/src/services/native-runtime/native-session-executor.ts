@@ -10872,8 +10872,18 @@ async function restoreNativeControllerProjections(
   // though this failed follow-up never published a supervisor snapshot.
   if (recovered.kind === "suspended_model_follower") {
     const prior = readRunnerdDurableIdentity(root) ?? readRunnerdDurableIdentity(root, true);
-    if (prior && prior.runId !== recovered.checkpoint.runId) throw new Error("native_runner_checkpoint_projection_held:source_changed");
+    // This server's files can still name an earlier turn when later ones ran on another server. They give way to the
+    // newest journal, as after any other finished run. This run's own files, or another session's, never do.
+    if (prior && prior.runId !== recovered.checkpoint.runId
+        && (prior.runId === execution.binding.runId || !durableIdentityMatchesSession(prior, execution))) {
+      throw new Error("native_runner_checkpoint_projection_held:source_changed");
+    }
     recovered.checkpoint.restoreSessionDirectory(root);
+    // The refused attachment saved no session, so a supervisor file here can be older than the last writer's session.
+    // Put the writer's in its place. Without a record of its settings no digest matches it, and the session that
+    // admission selected, the writer's too, is resumed.
+    if (execution.session.lifecyclePolicy.mode === "warm") persistWarmNativeCheckpoint(execution,
+      recovered.metadata?.configDigest ?? "unrecorded", recovered.snapshot, recovered.metadata?.processConfigDigest ?? undefined);
     return true;
   }
   if (recovered.kind === "no_prior_execution") return false;
