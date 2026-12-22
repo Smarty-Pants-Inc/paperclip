@@ -281,7 +281,7 @@ import type { StorageService } from "../storage/types.js";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
 import * as serviceIndex from "../services/index.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
-import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
+import { attentionHandledDetails, attentionHandledFor, resolveAttentionCardAudience, type AttentionHandledFor } from "../services/attention-receipts.js";
 import {
   accessService,
   agentService,
@@ -20884,6 +20884,8 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
+      // Fork: an outsider who cannot read the task gets a bare 404, before any card is created.
+      if (!(await assertIssueReadAllowed(req, res, issue))) return;
       if (req.body.kind === "request_decision_view") {
         const experimental = await instanceSettings.getExperimental();
         if (experimental.enableInteractiveDecisionViews !== true) {
@@ -21052,7 +21054,27 @@ export function issueRoutes(
           );
       }
 
-      res.status(201).json(interaction);
+      const audience = await resolveAttentionCardAudience(db, issue.companyId, {
+        sourceKind: "issue_thread_interaction",
+        sourceId: interaction.id,
+      })
+        .then((resolved) => resolved?.audience ?? null)
+        .catch((error) => {
+          logger.warn(
+            {
+              companyId: issue.companyId,
+              interactionId: interaction.id,
+              errorClass: boundedErrorFields(error).errorClass,
+            },
+            "could not resolve interaction audience for create response",
+          );
+          return null;
+        });
+
+      res.status(201).json({
+        ...interaction,
+        audience,
+      });
     },
   );
 

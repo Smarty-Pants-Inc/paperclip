@@ -43,6 +43,7 @@ import type {
   IssueThreadInteractionStatus,
   IssueStatus,
 } from "../constants.js";
+import type { AttentionAudience } from "./attention.js";
 import type { ActivityEvent } from "./activity.js";
 import type { Goal } from "./goal.js";
 import type { Project, ProjectWorkspace } from "./project.js";
@@ -1925,6 +1926,8 @@ export interface IssueThreadInteractionBase extends IssueThreadInteractionActorF
   sourceIdentityContextId?: string | null;
   addresseeAgentId?: string | null;
   addresseeUserId?: string | null;
+  /** Resolved attention audience, present on the create response. */
+  audience?: AttentionAudience | null;
   title?: string | null;
   summary?: string | null;
   status: IssueThreadInteractionStatus;
