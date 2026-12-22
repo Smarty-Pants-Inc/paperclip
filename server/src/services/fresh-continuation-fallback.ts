@@ -206,8 +206,8 @@ export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.
  */
 export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot" | "resultJson">): Promise<boolean> {
-  // Fork: a failed upload does not cancel the request to start a new conversation.
-  if (run.contextSnapshot?.forceFreshSession === true && failedAtRunnerStageUpload(run)) return false;
+  // Fork: no pre-turn failure cancels a request for a new conversation.
+  if (run.contextSnapshot?.forceFreshSession === true) return false;
   if (run.runtimeMode !== "native" || !(failedOnlyOnControllerLease(run) || failedAtRunnerStageUpload(run))) return false;
   return await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) === "provider_not_started";
 }
@@ -1028,12 +1028,21 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const savedWake = delivery === "saved_input" ? await markSavedInputContinuation(tx, { companyId, issueId: issue.id,
     agentId: run.agentId, sourceRunId: run.id, sessionKept }) : undefined;
   const stage = untouched && failedAtRunnerStageUpload(run);
-  const keptCheckpoint = restart || (stage && (delivery === "recorded" || savedWake))
+  const originalPin = restart || (stage && (delivery === "recorded" || savedWake))
     ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage, savedWake) : undefined;
+  // Fork: this task settled before the new worker. No older keep decision
+  // exists for an intervening loss, so require the same proof as a Retry.
+  const held = !originalPin && input.trigger === "held_recovery" && delivery === "recorded" && !providerCrash &&
+    !savedWakes.length && holds.some(hold => hold.status === "resolved" && hold.outcome === "blocked" &&
+      hold.evidence.runId === run.id && readSystemRecovery(hold.evidence)?.state === "complete")
+    ? await (await import("./native-runtime/person-retry-checkpoint.fork.js")).untouchedWriter(tx, {
+      companyId, agentId: run.agentId, issueId: issue.id, sourceId: run.id, held: true,
+    }) : undefined;
+  const keptCheckpoint = held ? { ...held, stage: true, held: true } : originalPin;
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
     ...(keptCheckpoint ? { keptCheckpoint } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
-    ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
+    ...(sessionKept || held ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
