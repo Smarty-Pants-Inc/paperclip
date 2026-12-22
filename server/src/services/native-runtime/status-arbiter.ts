@@ -4,9 +4,9 @@ import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
 import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
-import { CROSS_ISSUE_CAP_EXHAUSTED_ACTION, CROSS_ISSUE_CAP_EXHAUSTED_CODE, CROSS_ISSUE_CAP_MAX_CONTINUATIONS, CROSS_ISSUE_CAP_REACHED_CODE,
+import { CROSS_ISSUE_CAP_EXHAUSTED_ACTION, CROSS_ISSUE_CAP_EXHAUSTED_CODE, CROSS_ISSUE_CAP_REACHED_CODE,
   NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
-  NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
+  RUN_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
   NATIVE_ENVIRONMENT_BLOCKER_MAX_RETRIES } from "./native-environment-blocker.js";
 import { planNotProducedDecision } from "./plan-mode-status.js";
@@ -314,14 +314,15 @@ export function arbitrateNativeStatus(input: {
   toolCallLimitStopped?: boolean;
   /** The same turn tried to wait without a pending wait after hitting the cap. */
   externalWaitRefusedAfterCap?: boolean;
-  /** Fork: consecutive tool-call-limit continuations this run already is (0 for a first run). */
-  toolCallLimitContinuationCount?: number;
+  /** Fork: continuations already used by either run limit in this chain. */
+  runLimitContinuationCount?: number;
   /** Fork: the reported blocker's reason is one only a person can resolve (credential, permission, policy, budget). */
   toolCallLimitBlockerNeedsPerson?: boolean;
   /** Fork: the server refused this run a write for the per-run limit on writes to other tasks. */
   crossIssueCapReached?: boolean;
-  /** Fork: consecutive continuations at that limit this run already is (0 for a first run). */
-  crossIssueCapContinuationCount?: number;
+  /** The original report carries the reason and evidence outside the assessed criteria. */
+  blockerReasonCode?: string;
+  onlyProviderMessage?: boolean;
   /** The current owner's blocked report names a system-owned environment or tool outage. */
   environmentBlocker?: boolean;
   agentBlockerRecoverable?: boolean;
@@ -489,35 +490,39 @@ export function arbitrateNativeStatus(input: {
   // Fork: the Pi driver's per-run tool-call cap stopped the run before the task was finished. Paperclip continues
   // the task on the same session. An external wait requires a later refused finish on that turn, not just a cap.
   // A blocker for a person or another agent still binds below.
-  const toolCallLimitBlocker = input.assessment.blocker;
+  const { blocker: limitBlocker, reportedDisposition } = input.assessment;
   // An agent that obeys the cap's refusal ends its turn with a plain reply. The Runner then synthesizes a done
   // result whose only evidence is that reply (provider:<provider>:agent-message, provider_backend.rs terminal_events);
   // after the cap that is unfinished work, never a completion. A real paperclip_finish cites its own evidence.
-  const runnerFallbackDone = input.assessment.reportedDisposition === "done"
+  const runnerFallbackDone = reportedDisposition === "done"
     && input.assessment.criterionAssessments.length > 0
     && input.assessment.criterionAssessments.every(criterion => criterion.evidenceRefs.length > 0
       && criterion.evidenceRefs.every(evidence => /^provider:[a-z0-9_]+:agent-message$/u.test(evidence.ref)));
-  const toolCallLimitUnfinished = runnerFallbackDone || (input.assessment.reportedDisposition === "blocked"
-    ? Boolean(toolCallLimitBlocker) && !toolCallLimitBlocker!.ownerUserId && !input.toolCallLimitBlockerNeedsPerson
-      && !(toolCallLimitBlocker!.ownerAgentId && toolCallLimitBlocker!.ownerAgentId !== input.agentId)
-      && (["agent", "system", "unspecified", undefined].includes(toolCallLimitBlocker!.ownerKind)
-        || (toolCallLimitBlocker!.ownerKind === "external" && input.externalWaitRefusedAfterCap === true))
-    : input.assessment.reportedDisposition === "yielded" ? !input.assessment.continuation
-      : input.terminalState !== "succeeded" && input.assessment.reportedDisposition !== "done"
-        && input.assessment.reportedDisposition !== "needs_review");
-  // Fork: a run refused for the per-run limit on writes to other tasks continues by the same rules, with its own
-  // code, count and plain reason. The tool-call cap's verified notice decides first when a run reached both.
+  const ownBlock = reportedDisposition === "blocked" && limitBlocker && !limitBlocker.ownerUserId
+    && !input.toolCallLimitBlockerNeedsPerson && !(limitBlocker.ownerAgentId && limitBlocker.ownerAgentId !== input.agentId)
+    && (["agent", "system", "unspecified", undefined].includes(limitBlocker.ownerKind)
+      || (input.toolCallLimitStopped && limitBlocker.ownerKind === "external" && input.externalWaitRefusedAfterCap === true));
+  const yieldedWithoutWait = reportedDisposition === "yielded" && !input.assessment.continuation;
+  const toolCallLimitUnfinished = runnerFallbackDone || (reportedDisposition === "blocked" ? ownBlock
+    : reportedDisposition === "yielded" ? yieldedWithoutWait
+      : input.terminalState !== "succeeded" && reportedDisposition !== "done" && reportedDisposition !== "needs_review");
+  // The verified tool stop wins if both limits fired. A refused write can precede unrelated work:
+  // only a reply alone, a yield without a wait or a block naming this limit qualifies.
+  const writeCapUnfinished = input.terminalState === "succeeded" && (
+    (runnerFallbackDone && input.onlyProviderMessage) || yieldedWithoutWait ||
+    (ownBlock && (input.blockerReasonCode === "cross_issue_influence_cap_exceeded" || input.blockerReasonCode === CROSS_ISSUE_CAP_REACHED_CODE))
+  );
   const runLimit = input.toolCallLimitStopped
-    ? { code: NATIVE_TOOL_CALL_LIMIT_CODE, continuations: input.toolCallLimitContinuationCount ?? 0,
-      max: NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS, exhaustedCode: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
-      exhaustedAction: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION }
+    ? { code: NATIVE_TOOL_CALL_LIMIT_CODE, unfinished: toolCallLimitUnfinished,
+      exhaustedCode: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, exhaustedAction: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION,
+      summary: "Continue the task on the same session." }
     : input.crossIssueCapReached
-      ? { code: CROSS_ISSUE_CAP_REACHED_CODE, continuations: input.crossIssueCapContinuationCount ?? 0,
-        max: CROSS_ISSUE_CAP_MAX_CONTINUATIONS, exhaustedCode: CROSS_ISSUE_CAP_EXHAUSTED_CODE,
-        exhaustedAction: CROSS_ISSUE_CAP_EXHAUSTED_ACTION }
+      ? { code: CROSS_ISSUE_CAP_REACHED_CODE, unfinished: writeCapUnfinished,
+        exhaustedCode: CROSS_ISSUE_CAP_EXHAUSTED_CODE, exhaustedAction: CROSS_ISSUE_CAP_EXHAUSTED_ACTION,
+        summary: "Continue the task in a new run." }
       : null;
   // A report that asks a person for an actionable review keeps that request: the review card is made below, never a retry.
-  if (runLimit && toolCallLimitUnfinished && input.assessment.attentionRequests.length === 0
+  if (runLimit?.unfinished && input.assessment.attentionRequests.length === 0
     && !input.nativeReviewOutcome && !input.governanceGate &&
       !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && !input.isConversation &&
       input.priorIssueStatus === "in_progress") {
@@ -530,13 +535,13 @@ export function arbitrateNativeStatus(input: {
         unblockDescriptor: null, effects: [{ kind: "release_checkout" }],
       };
     }
-    if (runLimit.continuations < runLimit.max) {
+    if ((input.runLimitContinuationCount ?? 0) < RUN_LIMIT_MAX_CONTINUATIONS) {
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
         statusAction: "preserve", toStatus: input.priorIssueStatus,
         reasonCode: runLimit.code, unblockDescriptor: null,
         effects: [
-          { kind: "schedule_retry", cause: runLimit.code, summary: "Continue the task on the same session.", agentId: input.agentId },
+          { kind: "schedule_retry", cause: runLimit.code, summary: runLimit.summary, agentId: input.agentId },
           ...(input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : []),
         ],
       };

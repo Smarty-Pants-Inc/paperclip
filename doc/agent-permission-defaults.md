@@ -148,13 +148,19 @@ resolutions, chat deliveries and any write to a chat count wherever they land.
 The server records each counted attempt with its source issue, target issue,
 run, count, and rollout mode, and fails closed with the cap in the error once
 enforcement is active. Writes to the run's own source issue are not counted.
-When a refused native run ends with its own task unfinished and in progress,
-Paperclip continues that task in a new run on the same task session, as for
-the tool-call limit (`cross_issue_cap_reached`); the new run starts a new count.
-After three such continuations in a row the task is blocked for a person
-(`cross_issue_cap_continuation_exhausted`). A run that finished or cancelled its
-task, a run a person stopped, a blocked task and a run with no task are not
-continued.
+A refused chat delivery leaves a rejection but no message or newly opened
+chat. Repeating the same delivery key in that run adds no second rejection.
+A refused write does not stop the run. On a successful native turn with its
+task still in progress, Paperclip continues a plain reply, a yield without a
+continuation or an eligible block that names the write limit. Other blocks,
+failures and cancellations keep their usual handling. A finish, a person's
+Stop, a blocked task or a run with no task gets no write-limit continuation.
+The new run (`cross_issue_cap_reached`) starts with a fresh write count. Pi
+can reuse the task session; other drivers start fresh. The write and tool-call
+limits share three consecutive continuations, including across resource waits.
+A turn that reaches both counts once, as a tool-call stop. The next limit
+blocks the task for a person with the reason for that limit. Retry starts a
+new chain.
 Assignee self-comments do not wake the assignee, and a non-assignee comment
 cannot mint a mention grant.
 

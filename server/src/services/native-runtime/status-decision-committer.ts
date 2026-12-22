@@ -118,7 +118,7 @@ import { materializeCrossIssueCapContinuation, materializeNativeAgentBlockerCont
   materializeNativeProviderCapacityRetry, materializeNativeToolCallLimitContinuation, materializeNativeToolReceiptLimitContinuation,
 } from "./native-provider-capacity-retry.js";
 import { CROSS_ISSUE_CAP_REACHED_CODE, NATIVE_TOOL_CALL_LIMIT_CODE, isRunLimitDecisionCode } from "./native-tool-call-limit.js";
-import { executionRetryAccounting, executionRetryAttemptCount, type ExecutionRetryAccounting } from "../execution-recovery-attempt.js";
+import { executionRetryAccounting, runLimitContinuationCount, type ExecutionRetryAccounting } from "../execution-recovery-attempt.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { NATIVE_PROVIDER_OVERLOADED_CODE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
@@ -1014,8 +1014,7 @@ async function materializeDecisionEffect(input: {
         eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
         eq(heartbeatRuns.agentId, effect.agentId), eq(heartbeatRuns.nativeIssueId, input.issue.id),
       )).limit(1);
-      if (run && (executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE) > 0
-        || executionRetryAttemptCount(run, CROSS_ISSUE_CAP_REACHED_CODE) > 0)) capAccounting = executionRetryAccounting(run);
+      if (run && runLimitContinuationCount(run) > 0) capAccounting = executionRetryAccounting(run);
       if (run?.nativeSessionId && run.runnerInstanceId) {
         // PaperclipControlPlanePort commits these only after validating the
         // run/session/source binding. Session/checkpoint existence is NOT a

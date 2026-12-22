@@ -1,12 +1,13 @@
 // Fork: when the server refuses a run a write for the per-run limit on writes to other tasks, and the run ends with
 // its own task unfinished, Paperclip continues that task in a new run, as it does for the tool-call limit: the same
-// session, a fresh count, three times in a row, then a plain reason for a person.
+// session on Pi, a fresh count, three times in a row across both limits, then a plain reason for a person.
 // Real HTTP routes with a signed agent token and a person's session, a real PostgreSQL, the real control-plane port,
 // finalizer, arbiter, committer and dispatch gate; nothing is mocked.
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, authUsers, companyMemberships, completionContracts, heartbeatRuns, issues, statusDecisions } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, authUsers, companyMemberships, completionContracts, heartbeatRuns,
+  issueComments, issues, statusDecisions, userCompanyPreferences } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { createWakeQueue } from "../modules/wake-queue/index.js";
@@ -21,7 +22,7 @@ import { finalizeNativeRun } from "../services/native-runtime/native-run-finaliz
 import { harnessCheckoutStatuses } from "../services/native-runtime/native-tool-call-limit.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
-import type { PrpStructuredRunResult, PrpTerminalState } from "../vendor/paperclip-runner/index.js";
+import type { PrpEvent, PrpStructuredRunResult, PrpTerminalState } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.js";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
@@ -30,6 +31,9 @@ const LIMIT_ENV = "PAPERCLIP_CROSS_ISSUE_INFLUENCE_LIMIT";
 const OBSERVED = "issue.cross_issue_influence_observed";
 const REJECTED = "issue.cross_issue_influence_cap_rejected";
 const CODE = "cross_issue_cap_reached";
+const REFUSAL = "cross_issue_influence_cap_exceeded";
+const TOOL_LIMIT = "pi_tool_call_limit_reached";
+type Blocker = NonNullable<PrpStructuredRunResult["blocker"]>;
 const EXHAUSTED = "cross_issue_cap_continuation_exhausted";
 const HINT = "The previous run reached the limit on writes to other tasks. Paperclip continued this task in a new run; "
   + "nothing is blocked. Continue the remaining writes from your own task's list. Check each target before writing, "
@@ -69,8 +73,10 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     else process.env[LIMIT_ENV] = originalLimit;
   });
 
-  /** A company with a Pi worker, a person who owns the company, and another agent whose tasks the worker updates. */
-  async function world() {
+  /** A company with a native worker, a person who owns the company, and another agent whose tasks the worker updates. */
+  async function world(driverKind = "pi_rpc") {
+    const provider = driverKind === "pi_rpc" ? "pi_rpc" : "codex";
+    const reply = `provider:${provider}:agent-message`;
     const f = await server.fixture({ disableWakeOnDemand: true });
     const db = server.db;
     const companyId = f.companyId;
@@ -80,7 +86,7 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     let issueNumber = 10;
     const addAgent = async (name: string, heartbeat: Record<string, unknown>) => {
       const [agent] = await db.insert(agents).values({ companyId, name, role: "engineer", status: "idle", adapterType: "paperclip_runner",
-        adapterConfig: { provider: "pi_rpc", model: "test-model" }, runtimeConfig: { heartbeat } }).returning();
+        adapterConfig: { provider, model: "test-model" }, runtimeConfig: { heartbeat } }).returning();
       await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agent!.id, status: "active", membershipRole: "member" });
       return agent!;
     };
@@ -112,15 +118,19 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     };
     type Task = Awaited<ReturnType<typeof task>>;
 
-    /** The Runner starts a Pi run on the task: a new run, or the continuation Paperclip scheduled. */
-    const start = async (t: Task, continuation?: string) => {
+    /** The Runner starts a native run on the task: a new run, or the continuation Paperclip scheduled. */
+    const start = async (t: Task, continuation?: string, afterWait = false) => {
       const runId = continuation ?? randomUUID(), runnerInstanceId = randomUUID();
-      const binding = { status: "running" as const, runtimeMode: "native", driverKind: "pi_rpc", nativeIssueId: t.issueId,
+      const binding = { status: "running" as const, runtimeMode: "native", driverKind, nativeIssueId: t.issueId,
         nativeSessionId: t.sessionId, runnerInstanceId, completionContractId: t.contractId, completionContractSha256: t.contractSha256,
         responsibleUserId: userId, startedAt: new Date() };
       if (continuation) await db.update(heartbeatRuns).set(binding).where(eq(heartbeatRuns.id, continuation));
       else await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId: worker.id, invocationSource: "assignment",
-        triggerDetail: "system", contextSnapshot: { issueId: t.issueId, taskId: t.issueId, taskKey: t.issueId, wakeReason: "issue_assigned" },
+        triggerDetail: "system", ...(afterWait ? { scheduledRetryReason: "workspace_busy", scheduledRetryAttempt: 1 } : {}),
+        contextSnapshot: { issueId: t.issueId, taskId: t.issueId, taskKey: t.issueId,
+          wakeReason: afterWait ? "workspace_busy" : "issue_assigned",
+          ...(afterWait ? { executionRetryAccounting: { version: 1, failureRetries: 0, maxTurnContinuations: 0,
+            toolCallLimitContinuations: 1, crossIssueCapContinuations: 2 } } : {}) },
         ...binding });
       const [row] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       // The harness checkout with the statuses the heartbeat passes for this run, then the first turn's reservation.
@@ -132,7 +142,18 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
         controlPlaneSourceInstanceId: "cross-issue-cap-test" });
       await port.openRun({ identity: { companyId, agentId: worker.id, issueId: t.issueId, runId, sessionId: t.sessionId },
         backendKind: "mock", sourceInstanceId: runnerInstanceId });
-      return { runId, port, token: createLocalAgentJwt(worker.id, companyId, "paperclip_runner", runId, userId)! };
+      const toolLimit = async () => {
+        const schemaVersion = 1;
+        const notice = {
+          schema: `paperclip.prp.event.v${schemaVersion}`, schemaVersion, sourceKind: "runner", sourceInstanceId: runnerInstanceId,
+          sourceEventId: `${runnerInstanceId}:${runId}:1`, sourceSeq: 1, runId, normalizedSessionId: t.sessionId,
+          turnId: `turn-${runId}`, itemId: "limit", eventType: "provider.notice.recorded", priority: 0, emittedAt: new Date().toISOString(),
+          payload: { schema: `paperclip.provider.notice.v${schemaVersion}`, noticeId: "limit", severity: "warning", category: TOOL_LIMIT,
+            scope: "turn", recoverable: true, userActionable: true, summary: "Paperclip tool-call limit for one run reached (450)." },
+        } as PrpEvent;
+        expect((await port.appendEvent(notice)).disposition).toBe("committed");
+      };
+      return { runId, port, toolLimit, token: createLocalAgentJwt(worker.id, companyId, "paperclip_runner", runId, userId)! };
     };
     type Run = Awaited<ReturnType<typeof start>>;
 
@@ -157,21 +178,27 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     };
 
     /** The run ends: the Runner reports its result and Paperclip finalizes it. */
-    const end = async (t: Task, run: Run, how: "plain reply" | "real finish" | "cancelled" = "plain reply",
+    const end = async (t: Task, run: Run, how: "plain reply" | "extra evidence" | "real finish" | "failed" | "cancelled" | Blocker = "plain reply",
       beforeFinalize?: () => Promise<void>) => {
-      const result: PrpStructuredRunResult = how === "real finish"
+      const result: PrpStructuredRunResult = typeof how === "object"
+        ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "blocked", summary: how.unblockAction, blocker: how,
+          completionClaim: { contractRevision: t.revision, objectiveSatisfied: false,
+            criteria: [{ criterionId: "objective", status: "not_satisfied", evidenceRefs: [] }],
+            remainingWork: [{ description: "Move the remaining notes", blocksCompletion: true }] },
+          evidence: [], verification: [], attentionRequests: [] }
+        : how === "real finish"
         ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: t.revision } }
         // An agent that obeys the refusal ends its turn with a plain reply; the Runner synthesizes a done whose only
         // evidence is that reply (provider_backend.rs terminal_events).
         : { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "done", summary: "I stopped writing to other tasks; the rest is on my task.",
           completionClaim: { contractRevision: t.revision, objectiveSatisfied: true,
-            criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: ["provider:pi_rpc:agent-message"] }], remainingWork: [] },
-          evidence: [{ ref: "provider:pi_rpc:agent-message" }], verification: [], attentionRequests: [] } as PrpStructuredRunResult;
-      const terminal: PrpTerminalState = how === "cancelled"
-        ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "cancelled", runTerminalState: "cancelled" }
-        : { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "done" };
+            criteria: [{ criterionId: "objective", status: "satisfied", evidenceRefs: [reply] }], remainingWork: [] },
+          evidence: [{ ref: reply }, ...(how === "extra evidence" ? CONTROL_PLANE_CONFORMANCE_RESULT.evidence : [])],
+          verification: [], attentionRequests: [] } as PrpStructuredRunResult;
+      const terminal: PrpTerminalState = { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: result.reportedWorkDisposition,
+        ...(how === "failed" || how === "cancelled" ? { turnTerminalState: how, runTerminalState: how } : {}) };
       await run.port.completeRun({ result, terminal, turnId: `turn-${run.runId}`, callerResultId: `${run.runId}:result` });
-      await db.update(heartbeatRuns).set({ status: how === "cancelled" ? "cancelled" : "succeeded", finishedAt: new Date() })
+      await db.update(heartbeatRuns).set({ status: terminal.runTerminalState, finishedAt: new Date() })
         .where(eq(heartbeatRuns.id, run.runId));
       await beforeFinalize?.();
       await finalizeNativeRun({ db, runId: run.runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
@@ -225,6 +252,133 @@ describe.skipIf(!support.supported)("a run refused for the limit on writes to ot
     return { db, companyId, worker, peer, addTask, targets, task, start, comment, end, outcome, capRows, promote, cappedRun, personUpdates,
       writeUntilRefused };
   }
+
+  it.each(["the sender’s chat", "a primary agent"])("keeps one refusal but no delivery for a retried message to %s", async channel => {
+    const w = await world();
+    const t = await w.task();
+    const run = await w.start(t);
+    for (const target of w.targets.slice(0, LIMIT)) expect((await w.comment(run, target.id)).status).toBe(201);
+
+    let path = "/agents/me/chat/messages";
+    if (channel === "a primary agent") {
+      const recipient = randomUUID();
+      await w.db.insert(authUsers).values({ id: recipient, name: "Docs editor", email: `${recipient}@fixture.invalid`,
+        createdAt: new Date(), updatedAt: new Date() });
+      await w.db.insert(companyMemberships).values({ companyId: w.companyId, principalType: "user", principalId: recipient,
+        status: "active", membershipRole: "member" });
+      await w.db.insert(userCompanyPreferences).values([
+        { companyId: w.companyId, userId, primaryAgentId: w.worker.id, primaryAgentInitialized: true },
+        { companyId: w.companyId, userId: recipient, primaryAgentId: w.peer.id, primaryAgentInitialized: true },
+      ]);
+      path = `/companies/${w.companyId}/primary-agents/${recipient}/messages`;
+    }
+    const body = "Please check the release page before publication.";
+    const send = async () => {
+      const response = await fetch(`${server.apiUrl}/api${path}`, { method: "POST",
+        headers: { Authorization: `Bearer ${run.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ body, idempotencyKey: "release-page" }) });
+      expect(response.status, await response.clone().text()).toBe(429);
+      expect(await response.json()).toMatchObject({ details: { code: REFUSAL } });
+    };
+    await send();
+    expect.soft((await w.capRows(run.runId)).rejected).toHaveLength(1);
+    await send();
+    const rows = await w.capRows(run.runId);
+    expect(rows.observed).toHaveLength(LIMIT);
+    expect.soft(rows.rejected).toHaveLength(1);
+    expect(JSON.stringify(rows.rejected)).not.toContain(body);
+    expect(await w.db.select().from(issues).where(and(eq(issues.companyId, w.companyId), isNotNull(issues.conversationAgentId)))).toEqual([]);
+    expect(await w.db.select().from(issueComments).where(and(eq(issueComments.companyId, w.companyId), eq(issueComments.body, body)))).toEqual([]);
+    const actions = await w.db.select({ action: activityLog.action }).from(activityLog)
+      .where(and(eq(activityLog.companyId, w.companyId), eq(activityLog.runId, run.runId)));
+    expect(actions.filter(row => row.action === "issue.comment_added")).toHaveLength(LIMIT);
+    expect(actions).not.toContainEqual({ action: "issue.conversation_opened" });
+    const result = await w.end(t, run);
+    expect.soft(result.decision.reasonCode).toBe(CODE);
+    expect(result.retries).toMatchObject([{ scheduledRetryReason: CODE }]);
+  }, 120_000);
+
+  it.each(["both", "writes"])("stops after three mixed continuations when the last run hits %s", async last => {
+    const w = await world();
+    const t = await w.task();
+    let run = await w.start(t);
+    for (const limit of ["writes", "both", "tools"]) {
+      if (limit !== "tools") await w.writeUntilRefused(run);
+      if (limit !== "writes") await run.toolLimit();
+      const result = await w.end(t, run);
+      const reason = limit === "writes" ? CODE : TOOL_LIMIT;
+      expect(result.decision.reasonCode).toBe(reason);
+      expect(result.retries).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: reason }]);
+      const [next] = result.retries;
+      expect(await w.promote(next!)).toMatchObject({ outcome: "promoted" });
+      run = await w.start(t, next!.id);
+    }
+    await w.writeUntilRefused(run);
+    if (last === "both") await run.toolLimit();
+    const result = await w.end(t, run);
+    expect.soft(result.decision.reasonCode).toBe(last === "both" ? "pi_tool_call_limit_continuation_exhausted" : EXHAUSTED);
+    expect.soft(result.issue).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
+      action: expect.stringContaining(last === "both" ? "tool-call limit" : "limit on writes to other tasks") } });
+    expect(result.retries.map(row => row.scheduledRetryReason)).toEqual([]);
+  }, 180_000);
+
+  it("keeps the mixed limit across a workspace wait", async () => {
+    const w = await world();
+    const t = await w.task();
+    const run = await w.start(t, undefined, true);
+    await w.writeUntilRefused(run);
+    const result = await w.end(t, run);
+    expect(result.decision.reasonCode).toBe(EXHAUSTED);
+    expect(result.retries).toEqual([]);
+  }, 120_000);
+
+  it("does not treat a report with additional evidence as the Runner's plain reply", async () => {
+    const w = await world();
+    const result = await w.cappedRun(await w.task(), "extra evidence");
+    expect(result.decision.reasonCode).not.toBe(CODE);
+    expect(result.retries).toEqual([]);
+  }, 120_000);
+
+  it("keeps an unrelated current-track block after a refusal", async () => {
+    const w = await world();
+    const result = await w.cappedRun(await w.task(), { owner: { kind: "agent", name: w.worker.name },
+      scope: "current_track", reasonCode: "waiting_for_documents", unblockAction: "Review the missing release notes." });
+    expect(result.decision.reasonCode).toBe("current_track_blocker_waiting");
+    expect(result.retries).toEqual([]);
+  }, 120_000);
+
+  it.each([REFUSAL, CODE])("continues a system block that names %s", async reasonCode => {
+    const w = await world();
+    const result = await w.cappedRun(await w.task(), { owner: { kind: "system", name: "Runtime" }, scope: "task_wide", reasonCode,
+      unblockAction: "Continue the remaining writes in a new run." });
+    expect(result.decision.reasonCode).toBe(CODE);
+    expect(result.retries).toMatchObject([{ scheduledRetryReason: CODE }]);
+  }, 120_000);
+
+  it.each(["failed", "cancelled"] as const)("keeps the ordinary %s decision after a refusal", async state => {
+    const w = await world();
+    const t = await w.task();
+    const run = await w.start(t, undefined, state === "failed");
+    await w.writeUntilRefused(run);
+    const result = await w.end(t, run, state);
+    expect(result.decision.reasonCode).toBe(state === "failed" ? "run_failed_partial_evidence_preserved" : "cancellation_run_only");
+    expect(result.retries).toEqual([]);
+    if (state === "failed") {
+      const [wake] = await w.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, w.companyId),
+        eq(agentWakeupRequests.idempotencyKey, `native-status:${result.decision.id}:retry`)));
+      expect(wake?.payload).toMatchObject({ retryCause: "native_run_failed", _paperclipWakeContext: {
+        executionRetryAccounting: { toolCallLimitContinuations: 1, crossIssueCapContinuations: 2 } } });
+    }
+  }, 120_000);
+
+  it("saves a session-neutral retry and effect for a driver that starts fresh", async () => {
+    const w = await world("codex_app_server");
+    const { decision, retries } = await w.cappedRun(await w.task());
+    expect(retries).toMatchObject([{ scheduledRetryReason: CODE, contextSnapshot: {
+      forceFreshSession: true, livenessContinuationInstruction: HINT } }]);
+    expect.soft(retries[0]!.error).toBe("The run reached its per-run limit on writes to other tasks. Paperclip continues the task in a new run.");
+    expect(decision.decisionJson.effects).toMatchObject([{ kind: "schedule_retry", cause: CODE, summary: "Continue the task in a new run." }]);
+  }, 120_000);
 
   it("gives a capped run exactly one continuation on its own task, with the hint and a fresh count", async () => {
     const w = await world();

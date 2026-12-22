@@ -36,10 +36,8 @@ const UNCHARGED_RETRY_LANES: ReadonlySet<string> = new Set([
   "workspace_busy", "ai_connection_busy", "ai_connection_pool_wait", "provider_limit_wait", AGENT_DIRECTORY_WAIT_RETRY_REASON, RUNNER_REVISION_WAIT_RETRY_REASON,
   INTERRUPTED_PREPARATION_RETRY_REASON, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON, SERVER_RESTART_RETRY_REASON,
   ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, NATIVE_RESUME_REFUSED_CONTINUATION_CODE, RUNTIME_UPDATE_WAIT_RETRY_REASON,
-  // Fork: a run that reached the tool-call limit made progress; its continuations keep their own count, saved
-  // with the chain (toolCallLimitContinuations) so a resource wait in between never resets it.
+  // Productive continuations share a ceiling, not the failure budget.
   NATIVE_TOOL_CALL_LIMIT_CODE,
-  // Fork: the same for a run that reached the per-run limit on writes to other tasks (crossIssueCapContinuations).
   CROSS_ISSUE_CAP_REACHED_CODE,
 ]);
 
@@ -168,6 +166,13 @@ export function serverRestartBudgetSpent(run: RetryRun, now = new Date()): boole
 /** Resource waits, repairs and productive continuations do not spend failures. */
 export function executionFailureRetryCount(run: RetryRun): number {
   return executionRetryAccounting(run).failureRetries;
+}
+
+/** Keep the saved per-reason counters and attempt numbers readable across upgrades.
+ * A run that hits both limits schedules one successor and increments only its chosen reason. */
+export function runLimitContinuationCount(run: RetryRun): number {
+  const accounting = executionRetryAccounting(run);
+  return (accounting.toolCallLimitContinuations ?? 0) + (accounting.crossIssueCapContinuations ?? 0);
 }
 
 export function executionRetryAttemptCount(run: RetryRun, reason: string): number {

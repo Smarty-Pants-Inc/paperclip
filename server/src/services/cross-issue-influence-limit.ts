@@ -1,8 +1,8 @@
 import { and, count, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agents, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT, isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
-import { forbidden } from "../errors.js";
+import { forbidden, tooManyRequests } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
 
@@ -162,6 +162,44 @@ export function evaluateCrossIssueInfluenceLimit(input: {
   };
 }
 
+class ChatCapRejection extends Error {
+  constructor(
+    readonly row: typeof activityLog.$inferInsert & { runId: string },
+    readonly requestKey: string,
+    readonly denial: ReturnType<typeof crossIssueInfluenceLimitError>,
+  ) {
+    super(denial.error);
+  }
+}
+
+/**
+ * Both chat paths may have opened a conversation before checking the cap.
+ * Roll back that savepoint on refusal, then commit just the rejection before
+ * returning the 429. The existing company lock serializes same-key replays
+ * even when rolling back the chat releases its locks and discards its id.
+ */
+export async function chatDeliveryTransaction<T>(db: Db, companyId: string, deliver: (tx: Db) => Promise<T>): Promise<T> {
+  const result = await db.transaction(async tx => {
+    await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`);
+    try {
+      return await tx.transaction(inner => deliver(inner as unknown as Db));
+    } catch (error) {
+      if (!(error instanceof ChatCapRejection)) throw error;
+      const { row, requestKey } = error;
+      const [prior] = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.runId, row.runId),
+        eq(activityLog.action, CROSS_ISSUE_INFLUENCE_REJECTED_ACTIVITY),
+        sql`${activityLog.details}->>'chatRequestKey' = ${requestKey}`,
+      )).limit(1);
+      if (!prior) await tx.insert(activityLog).values({ ...row, details: { ...row.details, chatRequestKey: requestKey } });
+      return error;
+    }
+  });
+  if (result instanceof ChatCapRejection) throw tooManyRequests(result.denial.error, result.denial.details);
+  return result;
+}
+
 /**
  * Atomically observes one cross-issue influence attempt for a heartbeat run.
  *
@@ -183,6 +221,8 @@ export async function observeCrossIssueInfluence(
     targetIssueId: string;
     targetIssueIdentifier?: string | null;
     kind: CrossIssueInfluenceKind;
+    /** Inside chatDeliveryTransaction only. The key identifies a delivery without including the message. */
+    chat?: { requestKey: string; labels?: Parameters<typeof crossIssueInfluenceLimitError>[1] };
     /** An update that also carries a comment: one act, one slot, recorded on the update. */
     withComment?: boolean;
     /**
@@ -268,7 +308,7 @@ export async function observeCrossIssueInfluence(
       }),
     });
 
-    await tx.insert(activityLog).values({
+    const row = {
       companyId: input.companyId,
       actorType: "agent",
       actorId: input.agentId,
@@ -292,7 +332,7 @@ export async function observeCrossIssueInfluence(
         enforceAt: decision.enforceAt,
         allowed: decision.allowed,
       },
-    });
+    };
 
     const logContext = {
       event: "cross_issue_influence_cap",
@@ -309,12 +349,13 @@ export async function observeCrossIssueInfluence(
       enforceAt: decision.enforceAt,
       allowed: decision.allowed,
     };
-    if (decision.allowed) {
-      logger.info(logContext, "cross-issue influence observed");
-    } else {
+    if (!decision.allowed && input.chat) {
       logger.warn(logContext, "cross-issue influence cap exceeded");
+      throw new ChatCapRejection(row, input.chat.requestKey, crossIssueInfluenceLimitError(decision, input.chat.labels));
     }
-
+    await tx.insert(activityLog).values(row);
+    if (decision.allowed) logger.info(logContext, "cross-issue influence observed");
+    else logger.warn(logContext, "cross-issue influence cap exceeded");
     return decision;
   });
 }
