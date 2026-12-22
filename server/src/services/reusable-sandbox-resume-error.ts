@@ -1,4 +1,5 @@
-import { readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
+import { isRetryableEnvironmentHttpStatus, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
+import { TRANSIENT_SANDBOX_CAUSES } from "./continuation-cause.js";
 import { sandboxProviderFailureLabel } from "./remote-workspace-transport.js";
 
 /**
@@ -21,6 +22,8 @@ export class ReusableSandboxResumeError extends Error {
   readonly providerOutage: boolean;
   // Fork: the existing bounded retry can wait for an outstanding warm save.
   readonly retryNotBefore?: Date | null;
+  /** Fork: the refusal can pass by itself, so a task that waits for the provider goes on waiting. A denied access never does. */
+  readonly passing: boolean;
 
   constructor(input: {
     provider: string;
@@ -52,6 +55,8 @@ export class ReusableSandboxResumeError extends Error {
     this.providerLeaseId = input.providerLeaseId;
     // Only the closed status decides: a gateway page's text can also read as a timeout.
     this.providerOutage = failure?.status != null && failure.status >= 500 && failure.status <= 599;
+    this.passing = failure !== null && failure.status !== 401 && failure.status !== 403
+      && (isRetryableEnvironmentHttpStatus(failure.status) || (TRANSIENT_SANDBOX_CAUSES as readonly string[]).includes(failure.label));
   }
 }
 
