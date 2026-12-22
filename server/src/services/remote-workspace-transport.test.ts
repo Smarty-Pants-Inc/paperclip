@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { deflateSync } from "node:zlib";
+import { deflateRawSync, deflateSync, inflateRawSync } from "node:zlib";
 import net from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -1209,14 +1209,14 @@ return result};`);
       if (args[4]?.endsWith("archive.cjs") && args[5]) {
         // Hold the actual codec subprocesses until both captures have started.
         // The codec and all archive writes still run unchanged on real files.
-        const body = Buffer.from(args[5], "base64").toString("utf8");
+        const body = inflateRawSync(Buffer.from(args[5], "base64")).toString("utf8");
         const controlled = `const barrierFs=require('node:fs/promises');(async()=>{
           const barrier=${JSON.stringify(barrier)};await barrierFs.writeFile(barrier+'/'+process.pid,'ready');
           const until=Date.now()+10000;while((await barrierFs.readdir(barrier)).length<2){
             if(Date.now()>until)throw Error('capture barrier timed out');await new Promise(resolve=>setTimeout(resolve,5));}
           ${body}
         })().catch(error=>{process.stderr.write(error.message);process.exitCode=1});`;
-        return run({ ...input, args: [...args.slice(0, 5), Buffer.from(controlled).toString("base64")] });
+        return run({ ...input, args: [...args.slice(0, 5), deflateRawSync(controlled).toString("base64")] });
       }
       return run(input);
     });
