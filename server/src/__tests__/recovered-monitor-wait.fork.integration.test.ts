@@ -22,6 +22,7 @@ import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resumePreservedResultFinalization } from "../services/preserved-result-finalization.js";
+import { reconcileNativeFinalizations } from "../services/native-runtime/native-finalization-reconciler.js";
 import { finalizeNativeRun, recordNativeFinalizationFailure, recoverCommittedNativeChatResponse } from "../services/native-runtime/native-run-finalizer.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace } from "../services/remote-workspaces.js";
@@ -123,6 +124,33 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
         contextSnapshot: { issueId, source: "issue.comment", wakeCommentId: message.id, conversationSessionGeneration: 1 },
       }).where(eq(heartbeatRuns.id, runId));
     }
+    // A turn of the same task before this one. It also ended with a check, and its result is already settled.
+    const earlierRunId = scenario === "earlier run" ? randomUUID() : null;
+    if (earlierRunId) {
+      const [current] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      await db.insert(heartbeatRuns).values({ id: earlierRunId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running",
+        contextSnapshot: { issueId }, createdAt: new Date(Date.now() - 30 * 60_000), startedAt: new Date(Date.now() - 29 * 60_000),
+        responsibleUserId: current.responsibleUserId, activeIdentityContextId: current.activeIdentityContextId,
+        completionContractId: current.completionContractId, completionContractSha256: current.completionContractSha256 });
+      await db.update(issues).set({ executionRunId: earlierRunId, checkoutRunId: earlierRunId }).where(eq(issues.id, issueId));
+      await new PaperclipRunnerToolAuthority(db, { ...binding, runId: earlierRunId }).execute({ tool: "set_task_monitor", callId: randomUUID(),
+        arguments: { idempotencyKey: "earlier", monitor: { nextCheckAt: new Date(Date.now() + 60 * 60_000).toISOString(), notes: "Earlier check" } } });
+      const earlierJson = {
+        terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "yielded" },
+        result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: "Waiting for the earlier check.",
+          completionClaim: { contractRevision: native.completionContract.revision, objectiveSatisfied: false, criteria: [],
+            remainingWork: [{ description: "Check the result", blocksCompletion: true }] },
+          continuation: { kind: "monitor", summary: "Wait for the check", idempotencyKey: "earlier" },
+          evidence: [], verification: [], attentionRequests: [], artifacts: [] },
+      };
+      const canonicalSha256 = `sha256:${nativeSha256({ ...earlierJson, turnId: null })}`;
+      const serverFingerprint = `sha256:${nativeSha256({ runId: earlierRunId, completionContractSha256: current.completionContractSha256, canonicalSha256 })}`;
+      const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId: earlierRunId, completionContractId: current.completionContractId!,
+        serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson: earlierJson }).returning();
+      await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: earlierRunId, phase: "result_accepted", resultId: result.id });
+      await finalizeNativeRun({ db, runId: earlierRunId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+      await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    }
     const monitor = { nextCheckAt: new Date(Date.now() + 8 * 60_000).toISOString(), notes: "Check the result" };
     const response = scenario === "response_wake";
     if (!response && scenario !== "no monitor") await new PaperclipRunnerToolAuthority(db, binding).execute({
@@ -198,6 +226,8 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       await issueService(db).update(issueId, { status: "in_progress", actorUserId: userId });
       if (scenario === "person blocks") await issueService(db).update(issueId, { status: "blocked", actorUserId: userId });
     }
+    // The block makes the server judge the earlier result again. That decision is newer than the block, but it is not a new block.
+    if (earlierRunId) await reconcileNativeFinalizations(db, [earlierRunId]);
     await recoverRetainedWorkspace({ db, companyId, issueId, runId, actionId: action.id, environmentRuntime: runtime });
     const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(await verifiedWorkspaceRepairReceipt(db, saved)).toBeTruthy();
@@ -411,6 +441,20 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     await f.settle();
     expect(await f.decisions()).toEqual(settled);
     expect(await f.holds()).toHaveLength(0);
+  }, 60_000);
+
+  it("restores the check although an earlier run was judged again after the block", async () => {
+    const f = await recover("in_progress", "earlier run");
+    const decisions = await f.db.select({ runId: statusDecisions.runId, from: statusDecisions.fromStatus, to: statusDecisions.toStatus, reason: statusDecisions.reasonCode })
+      .from(statusDecisions).where(eq(statusDecisions.issueId, f.issueId)).orderBy(statusDecisions.createdAt);
+    expect(decisions.map(({ runId, ...decision }) => ({ ...decision, earlier: runId !== f.run.id }))).toEqual([
+      { from: "in_progress", to: "in_progress", reason: "scheduled_monitor_waiting", earlier: true },
+      { from: "blocked", to: "blocked", reason: "prior_status_terminal_preserved", earlier: true },
+      { from: "blocked", to: "in_progress", reason: "scheduled_monitor_preserved", earlier: false },
+    ]);
+    expect(await f.task()).toMatchObject({ status: "in_progress", monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
+    expect(await f.holds()).toHaveLength(0);
+    await checkDispatch(f, true, new Date(Date.parse(f.monitor.nextCheckAt) + 1));
   }, 60_000);
 
   it("keeps a person's block that lands while the recovered result settles", async () => {
