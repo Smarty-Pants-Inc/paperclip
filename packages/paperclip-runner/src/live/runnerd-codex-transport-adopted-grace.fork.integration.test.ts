@@ -6,7 +6,7 @@ import type { Duplex } from "node:stream";
 import { expect, it, vi } from "vitest";
 import { DurablePrpControlPlane } from "../control-plane/durable-prp-control-plane.js";
 import { codexSemanticToolSpecs } from "../drivers/codex/codex-app-server-driver.js";
-import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
+import { ADOPTED_RUNNER_POLL_MS, createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
 import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
 
 type AdoptedOverride = {
@@ -371,3 +371,24 @@ it("fails a waiting request when the grace ends with the Runner still unverified
     await fixture.cleanup();
   }
 }, 40_000);
+
+it("probes a Runner it cannot verify only at the monitor's pace, however many requests wait", async () => {
+  const { fixture, adopted, probe, reconnect } = await disconnectedAdoptedRunner();
+  try {
+    const waiting = ["First", "Second", "Third"].map((objective) =>
+      follow(adopted.transport.request("thread/goal/set", { objective, status: "paused" })));
+    await vi.waitFor(() => expect(probe.errors).toBeGreaterThan(0), { timeout: 5_000 });
+    const from = Date.now(), before = probe.errors;
+    await vi.waitFor(() => expect(Date.now() - from).toBeGreaterThanOrEqual(10_000), { timeout: 15_000 });
+    // The monitor's own probes, and at most one from each wait that was already under way.
+    const allowed = Math.ceil((Date.now() - from) / ADOPTED_RUNNER_POLL_MS) + waiting.length + 1;
+    expect(probe.errors - before).toBeLessThanOrEqual(allowed);
+    expect(waiting.map(({ state }) => state.settled)).toEqual([false, false, false]);
+    probe.mode = "alive";
+    await reconnect();
+    await Promise.all(waiting.map(({ done }) => done));
+    expect(waiting.map(({ state }) => state.ok)).toEqual([true, true, true]);
+  } finally {
+    await fixture.cleanup();
+  }
+}, 60_000);
