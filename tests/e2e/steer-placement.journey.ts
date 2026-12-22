@@ -158,17 +158,86 @@ for (const order of orders) {
       }
       await expect.poll(() => page.evaluate(() => Object.values((window as unknown as { placements: Frames }).placements)
         .filter((locations) => locations.length).length)).toBe(3);
-      const expected = { file: ["tray"], text: ["feed"], queued: ["tray"] };
+      // Every message stands in the chat, also the ones that wait for the next reply; none has a second place.
+      const expected = { file: ["feed"], text: ["feed"], queued: ["feed"] };
       expect(await placements(page)).toEqual(expected);
       if (starting) rmSync(join(chat.dir, "hold"));
       await chat.expectSteered();
-      // Pending and saved rows can have separate tray containers during the handoff.
-      const rows = page.getByTestId(/^task-chat-queued-message-/);
-      await expect(rows.filter({ hasText: file })).toBeVisible();
-      await expect(rows.filter({ hasText: queued })).toBeVisible();
+      const history = page.getByTestId("task-chat-history-content");
+      for (const waiting of [file, queued]) await expect(history.getByText(waiting, { exact: true }).first()).toBeVisible();
+      await expect(history.getByText("checklist.txt").first()).toBeVisible();
+      await expect(page.getByTestId(/^task-chat-queued-message-/)).toHaveCount(0);
       expect(await placements(page)).toEqual(expected);
     } finally {
       rmSync(join(chat.dir, "hold"), { force: true });
+      await chat.stop();
+    }
+  });
+}
+
+for (const ending of ["answer now", "into this reply", "Stop"]) {
+  test(`messages waiting for the next reply keep their place: ${ending}`, async ({ page }, info) => {
+    const next = "Then list the open points.";
+    const chat = await openChat(page, { queued, next });
+    const history = page.getByTestId("task-chat-history-content");
+    const waiting = page.getByRole("button", { name: "Delete message" });
+    const inOrder = async () => {
+      const drawn = (await history.innerText()).split("\n");
+      expect(drawn.indexOf(queued)).toBeGreaterThan(0);
+      expect(drawn.indexOf(next)).toBeGreaterThan(drawn.indexOf(queued));
+      expect(await placements(page)).toEqual({ queued: ["feed"], next: ["feed"] });
+    };
+    try {
+      await chat.send("Please review the plan.");
+      await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 60_000 });
+      for (const body of [queued, next]) {
+        if (ending === "answer now" && body === queued) await page.getByTestId("task-chat-composer-actions").locator('input[type="file"]').setInputFiles({
+          name: "checklist.txt", mimeType: "text/plain", buffer: Buffer.from("Check the dates."),
+        });
+        await chat.editor.fill(body);
+        await expect(page.getByTestId("task-chat-composer-send")).toBeEnabled();
+        await page.getByTestId("task-chat-composer-send-menu").click();
+        await page.getByTestId("task-chat-send-mode-queue").click();
+      }
+      await expect(waiting).toHaveCount(2, { timeout: 20_000 });
+      await history.getByText(queued, { exact: true }).first().hover();
+      await page.screenshot({ path: info.outputPath("waiting.png") });
+      if (ending === "Stop") {
+        // A hosted run proves its end when its computer is gone, moments after it ended; this local fixture has none, so the
+        // page is given that receipt then.
+        await page.route(/\/api\/heartbeat-runs\/[^/]+$/, async (route) => {
+          const response = await route.fetch();
+          const run = await response.json();
+          if (run.status === "cancelled" && Date.now() - Date.parse(run.finishedAt) > 3_000 && run.resultJson?.executionCancellation) {
+            run.resultJson.executionCancellation.state = "acknowledged";
+          }
+          await route.fulfill({ response, json: run });
+        });
+        await page.getByRole("button", { name: "Stop", exact: true }).first().click();
+        await expect(history.getByText(/^Stopped after/)).toBeVisible({ timeout: 30_000 });
+        // Nothing goes out by itself after Stop, and the page does not say so: the next message offers Send now.
+        const sendNow = page.getByRole("button", { name: "Send queued messages" });
+        await expect(sendNow).toBeVisible({ timeout: 20_000 });
+        await expect(page.getByText("Message on its way")).toHaveCount(0);
+        await expect(page.getByTestId("task-chat-composer-send")).toBeVisible();
+        await page.screenshot({ path: info.outputPath("stopped.png") });
+        await inOrder();
+        await sendNow.click();
+        await expect(history.getByText("Checking the plan now.")).toHaveCount(2, { timeout: 60_000 });
+      } else if (ending === "answer now") {
+        // A message with a file always waits for the next reply; it can end the running one.
+        await page.getByRole("button", { name: "Stop this reply and answer this message now" }).click();
+        await expect(history.getByText("Checking the plan now.")).toHaveCount(2, { timeout: 60_000 });
+        await expect(waiting).toHaveCount(1);
+      } else {
+        await page.getByRole("button", { name: "Send this message into the running reply" }).click();
+        await expect(waiting).toHaveCount(1, { timeout: 30_000 });
+        await expect(history.getByText("Checking the plan now.")).toHaveCount(1);
+      }
+      await page.waitForTimeout(3_000);
+      await page.screenshot({ path: info.outputPath("after.png") });
+      await inOrder();
+    } finally {
       await chat.stop();
     }
   });

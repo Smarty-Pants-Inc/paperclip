@@ -8,7 +8,8 @@ import {
 } from "@/lib/run-answer-visibility";
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
-import { TaskChatAgentIdentity, TaskChatNewestMessage, TaskChatQueuedLabel } from "./task-chat/TaskChatBubble";
+import { TaskChatAgentIdentity, TaskChatNewestMessage, TaskChatOwnMessageActions, TaskChatQueuedLabel } from "./task-chat/TaskChatBubble";
+import { TaskChatSendWaitingMessage, TaskChatWaitingMessageActions } from "./task-chat/TaskChatWaitingMessageActions";
 import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
 import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
@@ -803,6 +804,8 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
   );
 }
 
+const NONE_WAITING: ReadonlySet<string> = new Set();
+
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   composerInactive?: boolean; // the dock is drawn but inert until the task's pause state is known
   /** Existing host controls only; explicit server remedies still own visibility. */
@@ -824,6 +827,8 @@ export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
   chatDeliveryHeld?: boolean;
   hiddenThreadCommentIds?: ReadonlySet<string>;
   hiddenQueuedCommentIds?: ReadonlySet<string>;
+  /** Fork: a chat's saved messages that still wait for delivery; they stand in the log, not in the tray. */
+  waitingInLogCommentIds?: ReadonlySet<string>;
   /** Local send identities of queue discards confirmed by the server. */
   discardedQueuedRequestIds?: ReadonlySet<string>;
   onStopDeferredRun?: (runId: string) => Promise<void>;
@@ -1071,6 +1076,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     sentCommentIds,
     hiddenThreadCommentIds,
     hiddenQueuedCommentIds,
+    waitingInLogCommentIds: currentWaitingInLogCommentIds,
     onRetainedSubmissionChange,
     onRestoreReady,
     onEditQueuedComment,
@@ -2655,6 +2661,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A send is not a receipt. Keep unread mid-run input below the complete
   // rendered run (including its live tail and terminal notice). Recompute from
   // durable provenance on reload; never latch a browser-local delivery guess.
+  const waitingInLogCommentIds = useSameEntries(currentWaitingInLogCommentIds ?? NONE_WAITING);
+  // Fork: between two replies the queue can be read empty while the next message is on its way to the agent. A message seen
+  // waiting here keeps its place below until a run has it; after a reload the ordinary rules below decide.
+  const seenWaitingInLog = useRef(new Set<string>());
+  waitingInLogCommentIds.forEach(id => seenWaitingInLog.current.add(id));
   const pinnedInputIds = useMemo(() => {
     const acknowledged = new Set(inputHeardPoints.keys());
     const queuedTargets = new Map([
@@ -2672,6 +2683,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     let olderUnheard = false;
     for (const comment of [...comments].sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id))) {
       if (comment.deletedAt || comment.authorType !== "user" || comment.conversationSessionGeneration != null || returnedCommentIds.has(comment.id) || acknowledged.has(comment.id) || sealedHistoricalInputs.has(comment.id)) continue;
+      // Fork: a message that waits in the log stays below everything already delivered, in the order sent.
+      if (waitingInLogCommentIds.has(comment.id) ||
+        (seenWaitingInLog.current.has(comment.id) && !comment.consumedByRunId && !comment.steeredIntoRunId &&
+          !runs.some(run => openingInputsByRun.get(run.id)?.questionIds.has(comment.id)))) {
+        pinned.add(comment.id);
+        olderUnheard = true;
+        continue;
+      }
       const runId = comment.steeredIntoRunId ?? comment.queueTargetRunId ?? queuedTargets.get(comment.id) ?? inputRunIds.get(comment.id);
       // Without answer credit, a finished UNKNOWN run keeps ordinary time order.
       // Only a live UNKNOWN run can leave its unread input faded at the tail.
@@ -2698,7 +2717,15 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return pinned;
   }, [comments, runs, inputHeardPoints, inputRunIds, deliveryPointsByRun, openingInputsByRun, queuedMessageQueue, returnedCommentIds, sealedHistoricalInputs, finishedUnknownRunIds,
-    rawTranscriptByRun, nativeTranscriptByRun, replyCommentsByRun]);
+    rawTranscriptByRun, nativeTranscriptByRun, replyCommentsByRun, waitingInLogCommentIds]);
+
+  // Fork: a message that waited here is drawn at the start of the run that opens with it, also before the saved anchor that
+  // says the same arrives; without this it would jump above the reply it waited for.
+  const waitedInputRunStarts = useSameEntries(useMemo(() => new Map((conversationMode ? comments : []).flatMap(comment => {
+    if (!seenWaitingInLog.current.has(comment.id) || pinnedInputIds.has(comment.id) || comment.conversationAnchorAt || comment.steeredIntoRunId) return [];
+    const run = runs.find(run => openingInputsByRun.get(run.id)?.questionIds.has(comment.id));
+    return run ? [[comment.id, toMs(run.createdAt)] as const] : [];
+  })), [conversationMode, comments, runs, openingInputsByRun, pinnedInputIds]));
 
   const { steeringAnchorsByRun, steeringAnchorByCommentId: builtSteeringAnchorByCommentId, steeringSlotsByRun, steeringSlotByQuestionId, steeringOpeningSlotByCommentId } = useMemo(() => {
     type Slot = { id: string; atMs: number | undefined; readMs: number; afterEventSeq?: number };
@@ -3148,7 +3175,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           : (!isInput || useSavedAnchor) && comment.conversationAnchorAt
             ? toMs(comment.conversationAnchorAt)
             // A steered input sent before the opening read sits at the opening, after its work (rank).
-            : steeringOpeningSlotByCommentId.get(comment.id)?.ms ?? toMs(comment.createdAt),
+            : steeringOpeningSlotByCommentId.get(comment.id)?.ms ?? Math.max(toMs(comment.createdAt), (isInput && waitedInputRunStarts.get(comment.id)) || 0),
         rank: isInput ? steeringOpeningSlotByCommentId.get(comment.id)?.rank ?? 0 : 0,
         // A standalone opening reply can share its request's exact send time.
         // Input wins that tie even when the saved reply has no sequence yet.
@@ -3415,6 +3442,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     heldPaperclipRunnerRunId,
     heldPaperclipRunnerFinalText,
     tailOwnerStartedAtMs,
+    waitedInputRunStarts,
   ]);
 
   const legacyTimelineAnchorsByRun = useMemo(() => {
@@ -5453,11 +5481,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [queuedMessageQueue, commentsById]);
   // The words follow the delivery the send asked for: a Queue or Interrupt pick keeps its usual words.
   const queuedLabelFor = useCallback((item: TaskChatMessageItem) => {
+    // Fork: saved, this message is an ordinary one in the log; until then it is only being sent.
+    if (item.optimistic === "queued" && waitingInLogCommentIds.has(item.id)) return "Sending…";
     const requested = commentsById.get(item.id)?.chatDeliveryPreview;
     if (requested === "queue" || requested === "interrupt" || knownHeldMessage(item)) return undefined;
     return steersIntoLiveReply(item.id) || (item.optimistic === "pending" && plainSendSteersIntoLiveReply)
       ? "Sending into this reply" : undefined;
-  }, [commentsById, knownHeldMessage, steersIntoLiveReply, plainSendSteersIntoLiveReply]);
+  }, [commentsById, knownHeldMessage, steersIntoLiveReply, plainSendSteersIntoLiveReply, waitingInLogCommentIds]);
   // Before the agent's turn starts, the line names the run's startup step (run-startup-stage.ts), the words the run's
   // tail shows where no line owns the status. A computer the startup receipt says was reused is never named as starting.
   // Any receipt past the startup ones (the turn started, or later work) ends the startup words.
@@ -5486,7 +5516,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // follows is still one of those rows, the line says what the reply is doing, with the reply's clock, rather than
   // repeat the row: the line is the conversation's live state; the strip and the composer are where messages wait.
   const statusLineRepeatsQueuedRow = statusLineFreshTurn && Boolean(statusLineFollowup && showComposer && !composerPause &&
-    queuedCommentIds.has(statusLineFollowup.id));
+    (queuedCommentIds.has(statusLineFollowup.id) || waitingInLogCommentIds.has(statusLineFollowup.id)));
   const statusLineReplyItems = useMemo(() => statusLineRepeatsQueuedRow && statusLineRun
     ? transcriptToTaskChatItems(transcriptByRun.get(statusLineRun.id) ?? [], { runId: statusLineRun.id, running: true })
     : statusLineItems, [statusLineRepeatsQueuedRow, statusLineRun, transcriptByRun, statusLineItems]);
@@ -5811,9 +5841,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (requestRun ? !isUserStop(requestRun.id) && (requestStatus === "queued" ||
       // Only a run the server cancelled to reconcile is followed by another for the same message.
       (requestStatus === "cancelled" && linkedRunMetaById.get(requestRun.id)?.errorCode === "execution_reconciliation_required"))
-      : runnerSubmissionPending || (queuedCommentIds.has(latestUserComment.id) && !!queuedMessageQueue?.executionWait));
+      : runnerSubmissionPending || ((queuedCommentIds.has(latestUserComment.id) || waitingInLogCommentIds.has(latestUserComment.id)) && !!queuedMessageQueue?.executionWait));
   const requestExecution = requestRun?.id === liveRun?.id ? liveExecution : linkedRunMetaById.get(requestRun?.id ?? "")?.execution;
-  const requestWait = latestUserComment && queuedCommentIds.has(latestUserComment.id) ? queuedMessageQueue?.executionWait : null;
+  const executionRecoveryPending = Boolean(
+    (props.recoveryAction && !["resolved", "cancelled"].includes(props.recoveryAction.status)) ||
+    [...(linkedRuns ?? []).map(run => ({ ...run, id: run.runId })), ...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]
+      .some(run => run.execution?.phase === "recovery_needed" && !statusRelevance.isHistoricalRun(run.id)));
+  // Fork: the server's default words name a recovery also when a message only waits for the running reply to end. With no
+  // recovery under way, a message that stands in the log is not held: it is next.
+  const waitsForItsTurn = Boolean(latestUserComment && waitingInLogCommentIds.has(latestUserComment.id) &&
+    queuedMessageQueue?.executionWait?.reason === "execution_recovery" && !executionRecoveryPending);
+  const requestWait = latestUserComment && !waitsForItsTurn && (queuedCommentIds.has(latestUserComment.id) || waitingInLogCommentIds.has(latestUserComment.id)) ? queuedMessageQueue?.executionWait : null;
   // Submission tracks the interruption identity present at Send. An older
   // recovery cannot own the new reply; a matching new outcome ends submission.
   const recoveryOwnsStatus = !runnerSubmissionPending && (!tailRunId || tailChainIds.includes(observedRunId)) &&
@@ -5827,13 +5865,17 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     (!requestWait && !requestExecution?.cause && (!requestRun || requestStatus === "queued")));
   // A person's message the server holds behind a Stop's recovery is still on
   // its way: draw the working sign with the server's own words, not a blank.
-  const heldRequestVisible = isRequestHeld(queuedMessageQueue, latestUserComment?.id) && !composerPause;
+  const heldRequestVisible = isRequestHeld(queuedMessageQueue, latestUserComment?.id) && !composerPause && !waitsForItsTurn;
   const interruptionStarting = !isTerminalIssueStatus(issueStatus) &&
     ((props.interruption?.state === "working" && (!observedRunEnded || Boolean(props.interruption.recoveryStep))) ||
       props.interruption?.state === "retry_scheduled");
   const pendingWorkMessage = (conversationMode || issueStatus !== "cancelled") &&
     commentItems.some(item => item.kind === "message" && item.author === "human" && item.optimistic === "pending");
+  // Fork: after Stop the messages that waited go out when the person says so ("Send now" on the message): nothing is on its way.
+  const waitsForSendNow = Boolean(!liveRun && latestUserComment && waitingInLogCommentIds.has(latestUserComment.id) &&
+    queuedMessageQueue?.state === "deferred" && !queuedMessageQueue.targetRunId && isUserStop(newestLinkedRunId ?? ""));
   const optimisticRunnerStartup =
+    !waitsForSendNow &&
     hasAgentAssignee &&
     !startupBlocked &&
     !tailRunId &&
@@ -5901,7 +5943,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // Another device has no local submission. Only the server's admission for
   // this person's exact saved message can own the runless line. A comment by
   // itself is not a promise to start, and a named hold owns its notice instead.
-  const admittedStatusPending = !statusLineRun && (!liveRun || waitingAfterStop) && latestUserComment != null &&
+  const admittedStatusPending = !waitsForSendNow && !statusLineRun && (!liveRun || waitingAfterStop) && latestUserComment != null &&
     currentUserId != null && latestUserComment.authorUserId === currentUserId &&
     hasAgentAssignee && !startupBlocked && (!requestAnswered || waitingAfterStop) &&
     !latestUserComment.consumedByRunId && !latestUserComment.steeredIntoRunId &&
@@ -6750,6 +6792,61 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       setQueuedMessagesActivatedKey(queuedMessagesScopeKey);
     }
   }, [hasBacklog, queuedMessagesActivatedKey, queuedMessagesScopeKey]);
+  const discardQueuedComment = async (commentId: string, revision: string) => {
+    if (commentId.startsWith("optimistic-")) {
+      if (!onCancelQueued)
+        throw new Error("Discard is unavailable.");
+      onCancelQueued(commentId);
+      return;
+    }
+    if (!onDiscardQueuedComment)
+      throw new Error("Discard is unavailable.");
+    const target = queuedMessageQueue?.state === "deferred" && queuedMessageQueue.queueId
+      ? queuedMessageQueue.targetRunId : null;
+    const requestId = queuedMessageQueue?.entries.find(entry => entry.comment.id === commentId)?.comment.clientRequestId;
+    if (target && requestId && !liveRun) {
+      setStatusSend(current => current?.clientRequestId === requestId
+        ? { ...current, deferredRunId: target } : current);
+    }
+    await onDiscardQueuedComment(commentId, revision);
+    if (queuedEdit?.commentId === commentId)
+      setQueuedEdit(null);
+  };
+  // Fork: a message that waits in the log keeps its Edit and Delete on the message itself, until the agent has it. Null
+  // while nothing waits, so that a streaming reply redraws no message for this.
+  const discardQueuedCommentRef = useRef(discardQueuedComment);
+  discardQueuedCommentRef.current = discardQueuedComment;
+  const offersOwnMessageActions = Boolean(waitingInLogCommentIds.size) && !stopPending && !stoppingReply && !composerPause;
+  const ownMessageActions = useMemo(() => {
+    if (!offersOwnMessageActions || !queuedMessageQueue?.queueId) return null;
+    const { entries, revision, state, targetRunId, steeringDisposition } = queuedMessageQueue;
+    const next = entries[0];
+    const nextIsFree = Boolean(next && (!targetRunId || !queuedInterruptUnavailableReason(next.comment.chatDeliveryIntent)));
+    const interrupt = onInterruptQueued && nextIsFree
+      ? async () => { await onInterruptQueued(targetRunId, queuedInterruptWitness(queuedMessageQueue, next!.comment.id)); } : undefined;
+    // The next message in line keeps the one delivery action it had in the tray: Steer when the reply can take it,
+    // otherwise Interrupt. A message with a file always waits for the next reply, so it offers Interrupt.
+    const hasFiles = Boolean(next && attachments?.some(attachment => attachment.issueCommentId === next.comment.id));
+    const steer = targetRunId && steeringDisposition === "available" && onSteerQueuedComment && !hasFiles && !next?.source
+      ? () => onSteerQueuedComment(next!.comment.id, revision, false) : undefined;
+    return (item: TaskChatMessageItem) => {
+      const entry = waitingInLogCommentIds.has(item.id) ? entries.find(({ comment }) => comment.id === item.id) : undefined;
+      if (!entry || entry.comment.authorUserId !== currentUserId) return null;
+      const isNext = entry === next;
+      return {
+        always: isNext && interrupt && !targetRunId && state === "deferred" && !queuedMessageQueue.executionWait
+          ? <TaskChatSendWaitingMessage messageId={item.id} atOnce={isUserStop(newestLinkedRunId ?? "")}
+            // The stopped run's end changes the queue's revision under the button, so this reads the queue as it is now.
+            onSend={async () => { await onInterruptQueued?.(null); }} /> : undefined,
+        onHover: <TaskChatWaitingMessageActions messageId={item.id}
+          onSteer={isNext ? steer : undefined}
+          onInterrupt={isNext && !steer && targetRunId && steeringDisposition !== "temporarily_unavailable" ? interrupt : undefined}
+          onEdit={entry.canEdit && onEditQueuedComment ? () => beginQueuedEdit(item.id) : undefined}
+          onDelete={entry.canDiscard && onDiscardQueuedComment ? () => discardQueuedCommentRef.current(item.id, revision) : undefined} />,
+      };
+    };
+  }, [offersOwnMessageActions, queuedMessageQueue, waitingInLogCommentIds, currentUserId, attachments, onSteerQueuedComment, onEditQueuedComment,
+    onDiscardQueuedComment, onInterruptQueued, beginQueuedEdit, isUserStop, newestLinkedRunId]);
   const mountQueuedMessages =
     showComposer &&
     !composerPause &&
@@ -6774,7 +6871,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <TaskChatAnswerPlacementProvider answers={savedAnswerPlacements} boundaries={heardPoints} itemRuns={placementItemRuns} runIdentities={placementRunIdentities}>
     <TaskChatStatusContext.Provider value={statusLineRun?.id ?? null}>
     <TaskChatNewestMessage.Provider value={commentItems.findLast(item => item.kind === "message" && !item.optimistic)?.id}>
-    <TaskChatQueuedLabel.Provider value={queuedLabelFor}>
+    <TaskChatQueuedLabel.Provider value={queuedLabelFor}><TaskChatOwnMessageActions.Provider value={ownMessageActions}>
     <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
     <TaskChatSeenCardsContext.Provider value={seenCards}>
@@ -7080,11 +7177,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           stopPending={stopPending || stoppingReply}
                           conversationMode={conversationMode}
                           heldRequest={heldRequestVisible}
-                          executionRecoveryPending={Boolean(
-                            (props.recoveryAction && !["resolved", "cancelled"].includes(props.recoveryAction.status)) ||
-                            [...(linkedRuns ?? []).map(run => ({ ...run, id: run.runId })), ...(liveRuns ?? []), ...(activeRun ? [activeRun] : [])]
-                              .some(run => run.execution?.phase === "recovery_needed" && !statusRelevance.isHistoricalRun(run.id))
-                          )}
+                          executionRecoveryPending={executionRecoveryPending}
                           key={issueId}
                           queue={visibleQueuedMessageQueue}
                           hiddenCommentIds={hiddenQueuedCommentIds}
@@ -7120,26 +7213,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                 }
                               : undefined
                           }
-                          onDiscard={async (commentId, revision) => {
-                            if (commentId.startsWith("optimistic-")) {
-                              if (!onCancelQueued)
-                                throw new Error("Discard is unavailable.");
-                              onCancelQueued(commentId);
-                              return;
-                            }
-                            if (!onDiscardQueuedComment)
-                              throw new Error("Discard is unavailable.");
-                            const target = queuedMessageQueue?.state === "deferred" && queuedMessageQueue.queueId
-                              ? queuedMessageQueue.targetRunId : null;
-                            const requestId = queuedMessageQueue?.entries.find(entry => entry.comment.id === commentId)?.comment.clientRequestId;
-                            if (target && requestId && !liveRun) {
-                              setStatusSend(current => current?.clientRequestId === requestId
-                                ? { ...current, deferredRunId: target } : current);
-                            }
-                            await onDiscardQueuedComment(commentId, revision);
-                            if (queuedEdit?.commentId === commentId)
-                              setQueuedEdit(null);
-                          }}
+                          onDiscard={discardQueuedComment}
                         /> : null}
                       </Suspense>
                       <div className="relative z-10">
@@ -7229,7 +7303,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </TaskChatSeenCardsContext.Provider>
     </TaskChatQuestionInteractionsContext.Provider>
     </TaskChatRequestHistoryContext.Provider>
-    </TaskChatQueuedLabel.Provider>
+    </TaskChatOwnMessageActions.Provider></TaskChatQueuedLabel.Provider>
     </TaskChatNewestMessage.Provider>
     </TaskChatStatusContext.Provider>
     </TaskChatAnswerPlacementProvider>
