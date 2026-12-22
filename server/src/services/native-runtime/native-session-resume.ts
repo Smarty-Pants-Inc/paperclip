@@ -564,10 +564,10 @@ async function isUntouchedControllerLeaseFailure(db: Db, input: NativeSessionRes
 async function isUnstartedInheritedFollowUp(
   db: Db,
   input: NativeSessionResumeSelection,
-  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null; driverKind: string | null;
+  run: { id: string; runtimeMode: string | null; status: string; errorCode: string | null;
     supersededByFreshContinuation: boolean;
     processPid: number | null; processGroupId: number | null; processStartedAt: Date | null;
-    runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown } },
+    runnerProfileJson: { sessionCheckpoint: unknown; nativeControllerRecovery: unknown; driverKind?: string } },
 ): Promise<boolean> {
   if (run.supersededByFreshContinuation) return false;
   const checkpoint = record(run.runnerProfileJson.sessionCheckpoint);
@@ -583,7 +583,7 @@ async function isUnstartedInheritedFollowUp(
   if (!input.includeProgressBarrier && run.status === "failed" && identity.runId === run.id &&
       identity.companyId === input.companyId && identity.issueId === input.issueId && identity.agentId === input.agentId &&
       checkpoint.driverKind === "pi_rpc" && checkpoint.terminal == null && checkpoint.semanticResult == null &&
-      piModelRefusedBeforeTurn(run)) return true;
+      piModelRefusedBeforeTurn({ ...run, driverKind: run.runnerProfileJson.driverKind ?? null })) return true;
   // Upstream: a failed run that never opened its session left no provider work. Upstream takes this shortcut only for
   // a run with no process identity, its own session identity, no cursor and no controller recovery; any of those may
   // mean a turn started.
@@ -732,7 +732,6 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
       runnerInstanceId: heartbeatRuns.runnerInstanceId,
-      driverKind: heartbeatRuns.driverKind,
       nativeSessionId: heartbeatRuns.nativeSessionId,
       nativeIssueId: heartbeatRuns.nativeIssueId,
       runtimeMode: heartbeatRuns.runtimeMode,
@@ -748,6 +747,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         nativeExecutionInput: unknown;
         sessionCheckpoint: unknown;
         nativeControllerRecovery: unknown;
+        driverKind?: string;
         failedBeforeProviderTurn?: unknown;
         nativeProviderStateUnsaved?: unknown;
         nativeDeliveredAssignmentDigest?: unknown;
@@ -756,9 +756,10 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
         'nativeExecutionInput', ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput',
         'sessionCheckpoint', ${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint',
         'nativeControllerRecovery', ${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery',
-        'failedBeforeProviderTurn', ${heartbeatRuns.runnerProfileJson}->'failedBeforeProviderTurn',
         '${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}', ${heartbeatRuns.runnerProfileJson}->'${sql.raw(NATIVE_PROVIDER_STATE_UNSAVED_KEY)}'
       ) || jsonb_strip_nulls(jsonb_build_object(
+        'driverKind', ${heartbeatRuns.driverKind},
+        'failedBeforeProviderTurn', ${heartbeatRuns.runnerProfileJson}->'failedBeforeProviderTurn',
         'nativeDeliveredAssignmentDigest', ${heartbeatRuns.runnerProfileJson}->'nativeDeliveredAssignmentDigest'
       ))`,
       // The wake, the canonical brief, and a session control run's markers only when present (it submitted no brief).
