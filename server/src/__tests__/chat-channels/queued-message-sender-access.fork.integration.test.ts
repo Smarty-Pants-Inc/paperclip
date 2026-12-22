@@ -126,6 +126,44 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     }
   }, 240_000);
 
+  // None of these ends the sender's access, so none may drop the message.
+  it.each(["the connection is paused, then resumed", "another writer holds the connection", "another writer holds the sender's link"])(
+    "keeps a message at its run's start while %s", async change => {
+      const f = await slackChat();
+      const freeSlot = await fullServer(f.companyId, f.replacementAgentId, f.heartbeat, f.turn);
+      await f.say("500.1", "draft the notes");
+      const issueId = await f.issueId();
+      const [queued] = await runsOf(issueId);
+      expect(queued).toMatchObject({ status: "queued", startedAt: null });
+      if (change.startsWith("the connection")) {
+        const connection = (status: "active" | "paused") => h.db.update(chatEndpoints).set({ status }).where(eq(chatEndpoints.id, f.slack.endpoint.id));
+        await connection("paused");
+        await freeSlot();
+        await connection("active");
+      } else {
+        const held = Promise.withResolvers<void>(), done = Promise.withResolvers<void>();
+        const writer = h.db.transaction(async tx => {
+          if (change.endsWith("link")) await tx.select().from(chatIdentityLinks).where(eq(chatIdentityLinks.endpointId, f.slack.endpoint.id)).for("update");
+          else await tx.select().from(chatEndpoints).where(eq(chatEndpoints.id, f.slack.endpoint.id)).for("update");
+          held.resolve();
+          await done.promise;
+        });
+        await held.promise;
+        const freed = freeSlot();
+        // The claim either passes the held row or waits for it. Both show in the database.
+        await vi.waitFor(async () => {
+          const [run] = await h.readHeartbeatRunsById(queued!.id);
+          const waiting = await h.db.execute(sql`select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'`);
+          expect(run!.startedAt !== null || waiting.length > 0).toBe(true);
+        }, wait).finally(() => done.resolve());
+        await Promise.all([writer, freed]);
+      }
+      await f.heartbeat.resumeQueuedRuns();
+      await f.heartbeat.drainActiveRunExecutions();
+      expect((await runsOf(issueId)).map(run => [run.id, run.status])).toEqual([[queued!.id, "succeeded"]]);
+      expect(f.turn.executed().filter(id => id === queued!.id)).toHaveLength(1);
+    }, 240_000);
+
   it("messages merged behind a running turn: only the message of the sender who kept access runs", async () => {
     const f = await slackChat();
     await linkedSender(f.companyId, f.slack.endpoint.id, "UOTHER", `other-${randomUUID()}`);
@@ -148,7 +186,7 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     expect(later.flatMap(run => extractWakeCommentIds(run.contextSnapshot))).toEqual([kept.id]);
   }, 240_000);
 
-  it.each(["access kept", "link removed"])("a GitHub review request waiting for a server slot: %s", async change => {
+  it.each(["access kept", "saved labels no longer enough", "link removed"])("a GitHub review request waiting for a server slot: %s", async change => {
     const f = await reviews.reviewBotFixture(), turn = turns();
     vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
     const heartbeat = await company(f, turn.adapter);
@@ -170,11 +208,16 @@ describeEmbeddedPostgres("the sender of a queued chat message at the start of it
     const [queued] = await h.readHeartbeatRunsById((await wakes())[0]!.runId!);
     expect(queued).toMatchObject({ status: "queued", startedAt: null });
 
+    if (change === "saved labels no longer enough") {
+      const settings = await f.management.configuration(f.endpoint.id, "owner-user");
+      await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: settings.revision, configuration: { ...settings.configuration,
+        defaults: { ...settings.configuration.defaults, requiredLabels: ["ready"] } } }, "owner-user");
+    }
     if (change === "link removed") await f.service.revokeLink(f.endpoint.id, f.principal.id);
     await freeSlot();
 
     const [run] = await h.readHeartbeatRunsById(queued!.id);
-    if (change === "access kept") expect(turn.executed()).toContain(queued!.id);
+    if (change !== "link removed") expect(turn.executed()).toContain(queued!.id);
     else expect(run).toMatchObject({ status: "cancelled", startedAt: null, errorCode: DENIED });
   }, 240_000);
 });
