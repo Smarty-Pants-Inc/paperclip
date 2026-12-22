@@ -183,6 +183,7 @@ export const TASK_OWN_WAKE_FIELDS = new Set([
   "executionStage", "taskWatchdog", "skillTest", "continuationSummary", "commentIds", "latestCommentId",
   "carriedCommentIds", "comments", "annotationDeltas", "planReviewContext", "documentReviewContext", "commentWindow",
   "truncated", "fallbackFetchNeeded", "connectorSkillInstructions", "agentFilesNotice", "agentInstructionsUpdate",
+  "settingsChangeNotice", // Fork: names of the agent's own changed settings (settings-change-notice.fork.ts).
   "questionResponse",
 ]);
 
