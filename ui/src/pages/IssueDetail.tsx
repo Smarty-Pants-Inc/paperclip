@@ -2972,12 +2972,19 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         const fullOrder = serverEntries.map(entry =>
           hidden(entry.comment.id) ? entry.comment.id : orderedCommentIds[nextPosition++]!);
         // Fork: a chat's messages stand in the conversation, so they change places at once, as a dragged row does.
-        if (conversationMode && authoritativeQueuedCommentQueue?.queueId === queueId) setMovedQueue({ from: revision, queue: {
-          ...authoritativeQueuedCommentQueue, entries: fullOrder.flatMap((id, position) => {
-            const entry = serverEntries.find(({ comment }) => comment.id === id);
-            return entry ? [{ ...entry, position }] : [];
-          }),
-        } });
+        if (conversationMode && authoritativeQueuedCommentQueue?.queueId === queueId) {
+          // The list that also names the messages behind a /new keeps those where they are.
+          const waiting = authoritativeQueuedCommentQueue.waitingCommentIds;
+          const moved = fullOrder.filter(id => waiting?.includes(id));
+          let place = 0;
+          setMovedQueue({ from: revision, queue: {
+            ...authoritativeQueuedCommentQueue, entries: fullOrder.flatMap((id, position) => {
+              const entry = serverEntries.find(({ comment }) => comment.id === id);
+              return entry ? [{ ...entry, position }] : [];
+            }),
+            ...(waiting ? { waitingCommentIds: waiting.map(id => moved.includes(id) ? moved[place++]! : id) } : {}),
+          } });
+        }
         const queue = storeQueuedCommentQueue(
           await issuesApi.reorderQueuedComments(issueId, {
             orderedCommentIds: fullOrder,

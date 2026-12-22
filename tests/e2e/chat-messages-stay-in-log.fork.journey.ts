@@ -200,6 +200,43 @@ for (const width of [393, 1280]) test(`a waiting message can be moved before the
   }
 });
 
+// With a /new among the waiting messages the server names them all, also those behind it. A move shows at once there too.
+test("a waiting message moves at once also while messages wait behind a new session", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await send(page, { action: "hold" });
+    await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
+    const [first, second, third, after] = ["Sent first.", "Sent second.", "Sent third.", "Sent after the new session."] as const;
+    for (const text of [first, second, third, "/new", after]) await send(page, text);
+    const chat = await json(await request.get(f.chatPath));
+    const queue = async () => json(await request.get(`/api/issues/${chat.id}/queued-comments`));
+    await expect.poll(async () => (await queue()).waitingCommentIds?.length ?? 0, { timeout: 20_000 }).toBeGreaterThanOrEqual(4);
+    const bodies = new Map<string, string>((await json(await request.get(`/api/issues/${chat.id}/comments`))).map((c: { id: string; body: string }) => [c.id, c.body]));
+    const stored = async () => ((await queue()).waitingCommentIds as string[]).map(id => bodies.get(id)!).filter(body => body !== "/new");
+    const drawn = async () => {
+      const text = await log(page).innerText();
+      return [first, second, third, after].sort((a, b) => text.indexOf(a) - text.indexOf(b));
+    };
+    const up = page.getByRole("button", { name: "Move message up" });
+    await expect(up).toHaveCount(2, { timeout: 20_000 });
+    const order = /\/api\/issues\/[^/]+\/queued-comments\/order$/;
+    let answer = () => {};
+    const answered = new Promise<void>(resolve => { answer = resolve; });
+    await page.route(order, async route => { await answered; await route.continue(); });
+    await log(page).getByText(third).hover();
+    await up.last().click();
+    await expect.poll(drawn).toEqual([first, third, second, after]);
+    expect(await stored(), "the server has not been asked yet").toEqual([first, second, third, after]);
+    answer();
+    await expect.poll(stored).toEqual([first, third, second, after]);
+    await expect(up.first()).toBeEnabled();
+    expect(await drawn()).toEqual([first, third, second, after]);
+  } finally {
+    await f.restore();
+  }
+});
+
 test("waiting messages stand in the order the server delivers them", async ({ page, request }) => {
   const f = await setup(request);
   try {
