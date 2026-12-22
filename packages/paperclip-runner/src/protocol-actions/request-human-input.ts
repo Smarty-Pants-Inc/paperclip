@@ -169,7 +169,7 @@ export const requestHumanInputAction = {
             "maxLength": REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH
           },
           "payload": questionPayloadSchema,
-          "addresseeUserId": { "type": "string", "minLength": 1, "description": "The person who must answer; only they can. Omit in their own chat (it is addressed to them)." }, // Fork: optional user addressee.
+          "addresseeUserId": { "type": "string", "minLength": 1, "description": "User ID of the person who must answer; only they can. They must already have access to this task: naming someone never shares a private task, and the call is refused. Omit in a chat (its owner answers)." }, // Fork: optional user addressee.
           "resolverPolicy": {
             "const": "human_only",
             "description": "Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind \"questions\" (omit resolverPolicy for questions). Required output-quality bindings also enforce this server-side."

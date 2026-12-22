@@ -210,6 +210,7 @@ import {
   canonicalizeStoredResolverPolicy,
   issueThreadInteractionResolutionError,
   type IssueThreadInteractionResolverRestriction,
+  conversationInteractionResponderAllowed, // Fork: agents may name only a chat's owner.
 } from "./issue-thread-interaction-resolution.js";
 import {
   createPullRequestMergeStateResolver,
@@ -1031,19 +1032,11 @@ export async function assertInteractionAddresseeUserAvailable(
 ) {
   const [user] = await db.select({ id: authUsers.id }).from(authUsers)
     .where(eq(authUsers.id, userId));
-  const cloudManaged = isCloudManagedInstance();
-  // No-login installs have an implicit board, which need not have an
-  // auth row. Never infer this authority in authenticated/Cloud mode.
-  const localImplicit = userId === "local-board"
-    && !cloudManaged && resolveDeploymentMode() === "local_trusted";
+  const actor = interactionAddresseeActor(userId); // Fork: shared with the read check below.
   // Use the normal board mutation policy, including viewer restrictions,
   // local/instance-admin eligibility and Cloud's no-stale-admin rule.
-  const decision = user || localImplicit ? await authorizationService(db).decide({
-    actor: {
-      type: "board",
-      userId,
-      source: localImplicit ? "local_implicit" : cloudManaged ? "cloud_tenant" : "session",
-    },
+  const decision = user || actor.source === "local_implicit" ? await authorizationService(db).decide({ // Fork: shared actor.
+    actor,
     action: "issue:mutate",
     resource: { type: "issue", companyId: issue.companyId, issueId: issue.id, ...issueRow },
   }) : null;
@@ -1051,6 +1044,57 @@ export async function assertInteractionAddresseeUserAvailable(
     throw unprocessable("addresseeUserId must identify a user authorized to respond in this company", {
       code: "interaction_addressee_user_unavailable",
     });
+  }
+}
+
+/** Fork: the person a card names, as the authorization service sees them when they sign in themselves. */
+function interactionAddresseeActor(userId: string) {
+  const cloudManaged = isCloudManagedInstance();
+  // No-login installs have an implicit board, which need not have an
+  // auth row. Never infer this authority in authenticated/Cloud mode.
+  const localImplicit = userId === "local-board"
+    && !cloudManaged && resolveDeploymentMode() === "local_trusted";
+  return {
+    type: "board" as const,
+    userId,
+    source: localImplicit ? "local_implicit" as const : cloudManaged ? "cloud_tenant" as const : "session" as const,
+  };
+}
+
+/**
+ * Fork: in a chat, a card an agent makes may name only the chat's owner, whatever its kind: no one else can answer it.
+ * The runner tool and the agent's API route call this before create; a chat's owner never changes.
+ */
+export function assertAgentChatAddressee(
+  issue: { conversationAgentId?: string | null; conversationUserId?: string | null },
+  userId: string | null | undefined,
+) {
+  if (!userId || conversationInteractionResponderAllowed(issue, userId)) return;
+  throw unprocessable("Only the person in this chat can answer its cards, so no card was made. Omit addresseeUserId.", {
+    code: "interaction_chat_addressee_mismatch",
+  });
+}
+
+/**
+ * Fork: naming a person on a card never shares the task with them. An agent may name only someone who can already read
+ * the task, by the same decision that person's own read gets. Call in the insert transaction, under the task lock, so a
+ * refusal leaves no card and no grant.
+ */
+async function assertAgentNamedAddresseeAllowed(
+  tx: Db,
+  issue: { id: string; companyId: string },
+  issueRow: Record<string, unknown>,
+  userId: string,
+) {
+  await assertInteractionAddresseeUserAvailable(tx, issue, issueRow, userId);
+  const read = await authorizationService(tx).decide({
+    actor: interactionAddresseeActor(userId),
+    action: "issue:read",
+    resource: { type: "issue", companyId: issue.companyId, issueId: issue.id },
+  });
+  if (!read.allowed) {
+    throw unprocessable("The person in addresseeUserId may not read this private task. No card was made and nothing was shared. "
+      + "Ask your lead, or name someone who can already read the task.", { code: "interaction_addressee_task_private" });
   }
 }
 
@@ -5530,6 +5574,9 @@ export function issueThreadInteractionService(
       const data = normalizeCreateInteractionInput(
         createIssueThreadInteractionSchema.parse(input),
       );
+      // Fork: the person an agent chose, by the runner tool, the API or a plugin. A card a person or the server itself
+      // addresses, and a chat question's default owner, keep the ordinary path.
+      const agentNamedUserId = actor.agentId && !actor.systemId ? data.addresseeUserId ?? null : null;
       if (data.kind === "request_confirmation" && data.payload.projectGitAuthorization) {
         if (data.payload.toolAction || data.payload.secretProposal || data.payload.qualityReview || data.payload.target || data.addresseeAgentId)
           throw unprocessable("Project GitHub authorization requires its own human consent card");
@@ -5824,7 +5871,9 @@ export function issueThreadInteractionService(
           if (!issueRow || isTerminalIssueStatus(issueRow.status)) {
             throw conflict("Cannot create an interaction on a closed issue");
           }
-          if (data.addresseeUserId) {
+          if (agentNamedUserId) {
+            await assertAgentNamedAddresseeAllowed(tx as unknown as Db, issue, issueRow, agentNamedUserId); // Fork: an agent's card shares nothing.
+          } else if (data.addresseeUserId) {
             await assertInteractionAddresseeUserAvailable(tx as unknown as Db, issue, issueRow, data.addresseeUserId);
           }
           if (
@@ -5979,7 +6028,7 @@ export function issueThreadInteractionService(
             .returning();
 
           await options.afterInsertInTransaction?.(tx as unknown as Db, row);
-          if (row.addresseeAgentId || row.addresseeUserId) {
+          if (!agentNamedUserId && (row.addresseeAgentId || row.addresseeUserId)) { // Fork: a person an agent named already has access.
             const [privacyIssue] = await tx.select().from(issues).where(and(eq(issues.id, issue.id), eq(issues.companyId, issue.companyId)));
             await ensureAssignmentIssueAccessGrant(tx, { ...privacyIssue!,
               assigneeAgentId: row.addresseeAgentId, assigneeUserId: row.addresseeUserId,
