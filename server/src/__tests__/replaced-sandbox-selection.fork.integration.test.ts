@@ -12,6 +12,7 @@ import { createPluginWorkerManager } from "../services/plugin-worker-manager.js"
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { keepReplacedReusableSandboxLease } from "../services/reusable-sandbox-resume-replacement.js";
 import { prepareSandboxStopAndRetain, prepareSupersededWarmSandboxStop } from "../services/sandbox-stop-and-retain.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { buildNativeHarnessBackupManifest } from "../services/native-runtime/native-session-executor.js";
@@ -43,7 +44,7 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
   });
   afterAll(async () => { await manager.stopAll(); });
 
-  realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy", "rollback", "stale metadata", "active owner", "claimed stop", "failed", "expired", "other task"] as const)("next message: %s", async mode => {
+  realProcessIt.each(["late stop", "unmarked legacy", "single", "destroy", "rollback", "stale metadata", "active owner", "claimed stop", "prior keep", "failed", "expired", "other task"] as const)("next message: %s", async mode => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const db = createDb(fixture.current.temporary.connectionString);
     const svc = environmentService(db);
@@ -141,7 +142,9 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
         return;
       }
       const cleaner: { claim?: Awaited<ReturnType<typeof runtime.claimPredecessorStopOnly>> } = {};
-      if (mode === "claimed stop" || mode === "failed" || mode === "expired" || mode === "other task") {
+      const snapshot = await row(old.id);
+      const previousKeepId = randomUUID();
+      if (mode === "claimed stop" || mode === "prior keep" || mode === "failed" || mode === "expired" || mode === "other task") {
         // Pause after the provider returned its id but before lease attachment.
         const lock = Math.floor(Math.random() * 2 ** 30);
         await db.execute(sql.raw(`create function hold_creation() returns trigger language plpgsql as $$begin
@@ -160,6 +163,9 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
               expect(await prepareSupersededWarmSandboxStop(db, await row(old.id), {})).toBeTruthy();
               cleaner.claim = await runtime.claimPredecessorStopOnly({ companyId, leaseId: old.id, heartbeatRunId: old.heartbeatRunId! });
               expect(cleaner.claim).toBeTruthy();
+            } else if (mode === "prior keep") {
+              expect(await keepReplacedReusableSandboxLease({ db, lease: old, companyId, heartbeatRunId: old.heartbeatRunId!,
+                replacementLeaseId: previousKeepId })).toBe(true);
             } else if (mode === "other task") {
               const [other] = await db.insert(issues).values({ companyId, title: "Other task" }).returning();
               await db.update(environmentLeases).set({ issueId: other!.id }).where(scope(old.id));
@@ -176,6 +182,18 @@ describeEmbeddedPostgres("messages after sandbox replacement", () => {
       expect(living.providerLeaseId).not.toBe(old.providerLeaseId);
       expect(living.metadata?.sandboxLeaseAcquisition).toMatchObject({ outcome: "replacement", reason: "resume_failed" });
       const retired = await row(old.id);
+      if (mode === "prior keep") {
+        expect(retired.status).toBe("retained");
+        expect(retired.metadata?.reusableSandboxKeptAfterReplacement).toMatchObject({ replacementLeaseId: previousKeepId });
+        expect(retired.metadata?.reusableSandboxKeptAfterReplacement).not.toHaveProperty("disposition");
+        // A stale stop-intent write cannot wipe out a keep. A current read can still stop the box.
+        expect(await prepareSupersededWarmSandboxStop(db, snapshot, {})).toBeNull();
+        expect(await prepareSupersededWarmSandboxStop(db, retired, {})).toBeTruthy();
+        await heartbeat.sweepPendingCleanupLeases();
+        expect(await row(old.id)).toMatchObject({ status: "released", cleanupStatus: "success", lastUsedAt: snapshot.lastUsedAt,
+          metadata: { reusableSandboxKeptAfterReplacement: { replacementLeaseId: previousKeepId } } });
+        return;
+      }
       expect(retired.status).toBe(mode === "failed" || mode === "expired" ? mode : "pending_cleanup");
       if (mode !== "unmarked legacy") expect.soft(retired.metadata?.reusableSandboxKeptAfterReplacement).toMatchObject({
         runId: living.heartbeatRunId, replacementLeaseId: living.id, disposition: "retire" });
