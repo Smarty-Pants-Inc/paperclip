@@ -5,7 +5,7 @@ import { execFileSync, fork, spawn, spawnSync, type ChildProcess } from "node:ch
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { createRequire } from "node:module";
-import { chmod, cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import https from "node:https";
 import { createConnection, type Socket } from "node:net";
 import { dirname, join } from "node:path";
@@ -65,6 +65,7 @@ const { randomUUID } = require("node:crypto");
 const { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync } = require("node:fs");
 const { createInterface } = require("node:readline");
 const shared = ${JSON.stringify(shared)};
+process.on("uncaughtException", error => { appendFileSync(shared + "/model-died", String(error.stack) + "\\n"); process.exit(1); });
 const log = entry => appendFileSync(shared + "/model.jsonl", JSON.stringify(entry) + "\\n");
 const home = process.env.PAPERCLIP_PI_RUNTIME_DIR + "/pi-sessions/model", transcript = home + "/session.jsonl";
 mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -324,10 +325,13 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
       .orderBy(desc(completionContracts.revision)).limit(1);
     if (!contract) return;
     const { criteria } = contract.contractJson as { criteria: { id: string }[] };
-    await writeFile(join(shared, "result.json"), JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
+    // In one step: the model reads this file while the server goes on calling the box, and must never find it half written.
+    const next = join(shared, `result-${randomUUID()}.json`);
+    await writeFile(next, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done",
       summary: "Checked.", completionClaim: { contractRevision: String(contract.revision), objectiveSatisfied: true,
         criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
       evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+    await rename(next, join(shared, "result.json"));
   }
   const supportedMethods = ["environmentAcquireLease", "environmentResumeLease", "environmentReleaseLease", "environmentDestroyLease",
     "environmentStopLease", "environmentInspectLease", "environmentRealizeWorkspace", "environmentExecute", "environmentSyncIn",
@@ -482,6 +486,14 @@ export async function refusingSandboxTask(fixture: ReturnType<typeof nativeResta
     heard: async (words: string) => (await model()).filter(e => e.event === "turn" && e.text!.includes(words)).length,
     holds: () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)),
     async close() {
+      if (existsSync(join(shared, "model-died"))) process.stdout.write(`MODEL-DIED ${readFileSync(join(shared, "model-died"), "utf8")}\n`);
+      for (const box of boxes.values()) try {
+        const network = readlinkSync(`/proc/${box.pid}/ns/net`);
+        const running = readdirSync("/proc").filter(id => /^\d+$/.test(id)).flatMap(id => {
+          try { return readlinkSync(`/proc/${id}/ns/net`) === network ? [readFileSync(`/proc/${id}/cmdline`, "utf8").replaceAll("\0", " ").slice(-80)] : []; } catch { return []; }
+        });
+        process.stdout.write(`BOX-PROCESSES ${JSON.stringify(running)}\n`);
+      } catch { /* the box is gone */ }
       provider.refuse = () => false;
       for (const child of others) if (child.exitCode === null && child.signalCode === null) {
         const ended = new Promise(resolve => child.once("exit", resolve));
