@@ -169,6 +169,8 @@ async function sessionHadGoal(
   const events = await db
     .selectDistinct({
       type: heartbeatRunEvents.eventType,
+      probeFailed: sql<boolean>`(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,error}' = 'codex_goal_probe_failed'
+        or ${heartbeatRunEvents.payload} ->> 'error' = 'codex_goal_probe_failed') is true`,
       present: sql<boolean>`coalesce(jsonb_typeof(${goal}), 'null') <> 'null'`,
       status: sql<string | null>`${goal} ->> 'status'`,
       completedAt: sql<string | null>`${goal} ->> 'completedAt'`,
@@ -179,7 +181,8 @@ async function sessionHadGoal(
       eq(heartbeatRunEvents.runId, run.id),
       inArray(heartbeatRunEvents.eventType, ["session.goal.updated", "session.goal.snapshot", "session.goal.cleared"]),
     ));
-  return events.some(({ type, present, status, completedAt }) => type === "session.goal.cleared"
+  return events.some(({ type, probeFailed, present, status, completedAt }) => type === "session.goal.cleared"
+    || (type === "session.goal.snapshot" && probeFailed)
     || (type === "session.goal.updated" && !present)
     || (present && !endedBefore(status, completedAt)));
 }
