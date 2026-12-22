@@ -12,7 +12,7 @@ import { and, eq, like, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { activityLog, agentConfigRevisions, agents, authUsers, companies, companyMemberships, connectionGrants, createDb, environmentLeases, environments,
-  heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections,
+  heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections,
   toolMcpGateways, toolMcpGatewayTokens, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import type { NativeSession } from "@paperclipai/paperclip-runner";
 import { logger } from "../middleware/logger.js";
@@ -24,7 +24,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { LIVE_APP_CONTRACT } from "../services/native-runtime/app-tool-contract.js";
 import { getAssignedMcpGateway, registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
-import { HINDSIGHT_PAGES_FIRST_INPUT_MS, HINDSIGHT_PAGES_GATEWAY_CALL_MS, HINDSIGHT_PAGES_LINE, prepareHindsightPagesTurnInput } from "../services/native-runtime/hindsight-pages-controller.js";
+import { HINDSIGHT_PAGES_LINE, HINDSIGHT_PAGES_LONGEST_WAIT } from "../services/native-runtime/hindsight-pages-controller.js";
 import * as controllerRecovery from "../services/native-runtime/native-controller-recovery.js";
 import { closeIdleWarmNativeSessionsForRestart } from "../services/native-runtime/native-session-executor.js";
 import { removeNativeHarnessBackup } from "../services/native-runtime/native-harness-backup-cleanup.js";
@@ -32,7 +32,7 @@ import * as workspaceSync from "../services/native-runtime/native-workspace-sync
 import * as runtimeContext from "../services/native-runtime/runtime-context.js";
 import { completingBackend } from "./helpers/completing-native-backend.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { hindsightPagesBox } from "./helpers/hindsight-pages-box.fork.js";
+import { hindsightPagesBox, SILENT_DETAIL } from "./helpers/hindsight-pages-box.fork.js";
 import { createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -182,6 +182,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     const said = (runId: string, message: string) => logged.map(([fields, text]) => text === message
       ? (fields as { hindsightPages: { runId: string } & Record<string, unknown> }).hindsightPages : null).find(fields => fields?.runId === runId);
 
+    const begun: string[] = [];
     let turn: { runId: string; prompt: string; environment: string; begunAt: number; heldAtStart: string[] } | null = null;
     const complete = completingBackend(db);
     const heartbeat = heartbeatService(db, { environmentRuntime: runtime, nativeSessionBackendFactory: (execution, context) => {
@@ -194,10 +195,11 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       }, interrupt: async () => closed.reject(new Error("provider stopped")), startTurn: async input => {
         turn = { runId, prompt: JSON.stringify(input), environment: JSON.stringify(context?.runnerEnvironment?.() ?? {}),
           begunAt: performance.now(), heldAtStart: box.held() };
+        begun.push(runId);
         await onFirstInput();
         // The turn lasts until the Pages step has said what it did, its background part included, or until it is stopped.
         await Promise.race([closed.promise, vi.waitFor(() =>
-          expect(said(runId, "hindsight_pages.skipped") ?? said(runId, "hindsight_pages.background")).toBeTruthy(), { timeout: 20_000 })]);
+          expect(said(runId, "hindsight_pages.skipped") ?? said(runId, "hindsight_pages.background")).toBeTruthy(), { timeout: 60_000 })]);
         await onTurn(runId).catch(error => { failed = error; }); // the test fails with it, not the run
         return session.startTurn(input);
       } });
@@ -225,7 +227,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       onFirstInput = firstInput;
       failed = undefined;
       const runId = await send();
-      await vi.waitFor(() => expect(heartbeat.getTaskDrainStatus().quiescent).toBe(true), { timeout: 30_000 });
+      await vi.waitFor(() => expect(heartbeat.getTaskDrainStatus().quiescent).toBe(true), { timeout: 90_000 });
       const [settled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       if (failed) throw failed;
       expect({ status: settled!.status, error: settled!.error }).toEqual({ status: "succeeded", error: null });
@@ -234,7 +236,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
       const { configFreshness } = (settled!.resultJson ?? {}) as { configFreshness?: { session?: unknown } };
       return { run: settled!, freshness: configFreshness?.session, contract: nativeExecutionInput.runtimeContext.mcp.assignmentSetId, ...turn!, receipt: said(runId, "hindsight_pages.receipt"), skipped: said(runId, "hindsight_pages.skipped") };
     };
-    return { companyId, agentId, issueId: issue!.id, box, listing, pages, other, keys, offered, logged, heartbeat, send, say };
+    return { companyId, agentId, issueId: issue!.id, box, listing, pages, other, keys, offered, logged, begun: () => [...begun], said, heartbeat, send, say };
   }
 
   /** The run's keys for a tool gateway, as the database holds them (hashed). */
@@ -256,6 +258,17 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     cleanups.push(() => spy.mockRestore());
     return () => spy.mockRestore();
   };
+  /** A server with a public address writes a turn's opening once the session is open; a run that fails there is tried again. */
+  const deployedServer = () => {
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "https://paperclip.example.test");
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", "a secret of this test");
+    cleanups.push(() => { vi.stubEnv("PAPERCLIP_PUBLIC_URL", undefined); vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", undefined); });
+  };
+  /** Everything the server wrote about the company's runs and boxes: log lines, run rows, run events and leases. */
+  const recordedOf = async (f: { companyId: string; logged: unknown[][] }) => text([f.logged,
+    await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)),
+    await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, f.companyId)),
+    await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, f.companyId))]);
   const text = (value: unknown) => JSON.stringify(value, (_key, entry) => entry instanceof Error ? `${entry.stack} ${entry.message}` : entry);
 
   it("publishes the pages of an agent whose live apps hold the page tools", async () => {
@@ -343,6 +356,118 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     expect(await keysOf(after.runId)).toEqual([]);
   });
 
+  it.each(["live", "assigned gateway"])("begins no turn with pages the agent lost while the publisher does not answer (first run: %s)", async form => {
+    const f = await conversation();
+    await f.pages.give();
+    const restore = form === "live" ? () => {} : assignedGatewayForm();
+    await f.say();
+    expect(f.box.held()).toEqual(["We write short."]);
+    restore();
+    await f.pages.take();
+    f.box.silence.of = "publisher";
+    const after = await f.say();
+    expect(after.contract).toBe(LIVE_APP_CONTRACT);
+    expect(after.heldAtStart).toEqual([]);
+    expect(f.box.readable()).toBeNull();
+    expect(after.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+    // Every later turn on this box asks the same: the publisher never vouches for it again, and its silence says nothing.
+    expect((await f.say()).heldAtStart).toEqual([]);
+    expect(await recordedOf(f)).not.toContain(SILENT_DETAIL);
+  });
+
+  it("brings the pages back to a box once its publisher answers again and the agent may read them", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    await f.say();
+    await f.pages.take();
+    f.box.silence.of = "publisher";
+    await f.say();
+    f.box.silence.of = "none";
+    await f.pages.give();
+    pageText = "We write again.";
+    const back = await f.say(keysEnded);
+    expect(back.heldAtStart).toEqual([]); // the box is taken into use again behind the turn, so the start waits for nothing
+    expect(back.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+    expect(back.receipt).toMatchObject({ unavailable: null, without_line: true });
+    expect(Object.values(f.box.readable() ?? {})).toEqual(["We write again."]);
+    expect((await f.say()).prompt).toContain(HINDSIGHT_PAGES_LINE);
+  });
+
+  describe.each(["before", "after"])("while nothing can take the lost pages off the box (opening written %s the session opens)", when => {
+    const waiting = async () => {
+      if (when === "after") deployedServer();
+      const f = await conversation();
+      await f.pages.give();
+      const first = await f.say();
+      await f.pages.take();
+      f.box.silence.of = "folder";
+      const runId = await f.send();
+      // Asked more than once, and still no turn beside the old pages.
+      await vi.waitFor(() => {
+        expect(f.begun()).toEqual([first.runId]);
+        expect(f.box.commands.filter(command => command.command === "/bin/sh").length).toBeGreaterThan(1);
+      }, { timeout: 15_000 });
+      expect(f.box.held()).toEqual(["We write short."]);
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]).toMatchObject({ status: "running" });
+      expect(f.said(runId, "hindsight_pages.waiting_for_box")).toBeTruthy();
+      return { f, first, runId };
+    };
+    const newSessions = (issueId: string) => db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId), like(issueComments.body, "%New session%")));
+
+    it("holds the turn back, and begins it in the same run and conversation once the box answers", async () => {
+      const { f, first, runId } = await waiting();
+      f.box.silence.of = "publisher";
+      await vi.waitFor(async () => expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0])
+        .toMatchObject({ status: "succeeded", nativeSessionId: first.run.nativeSessionId }), { timeout: 30_000 });
+      expect(f.begun()).toEqual([first.runId, runId]);
+      expect(f.box.held()).toEqual([]);
+      expect(await newSessions(f.issueId)).toEqual([]);
+      expect(await recordedOf(f)).not.toContain(SILENT_DETAIL);
+    });
+
+    it("gives the start up after the longest wait, without a turn and without a new conversation", async () => {
+      const { f, first, runId } = await waiting();
+      const { ms } = HINDSIGHT_PAGES_LONGEST_WAIT;
+      cleanups.push(() => { HINDSIGHT_PAGES_LONGEST_WAIT.ms = ms; });
+      const events = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "hindsight_pages.waiting_for_box")));
+      expect(events.map(event => event.message)).toEqual([expect.stringMatching(/^Waiting for the computer to answer/)]);
+      HINDSIGHT_PAGES_LONGEST_WAIT.ms = 1;
+      const row = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0]!);
+      await vi.waitFor(async () => expect((await row()).status).toBe("failed"), { timeout: 30_000 });
+      await vi.waitFor(() => expect(f.heartbeat.getTaskDrainStatus().quiescent).toBe(true), { timeout: 30_000 });
+      expect(await row()).toMatchObject({ error: expect.stringMatching(/^The sandbox did not answer/), nativeSessionId: first.run.nativeSessionId });
+      expect(f.begun()).toEqual([first.runId]);
+      expect(f.box.held()).toEqual(["We write short."]);
+      if (when === "after") { // a start that ends here is tried again by the server, in the same run
+        f.box.silence.of = "publisher";
+        await vi.waitFor(async () => {
+          await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) })
+            .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.phase, "retryable_failure")));
+          await f.heartbeat.recoverNativeRunsAfterRestart(new Date(), [runId], { trigger: "same_run_retry" });
+          expect(await row()).toMatchObject({ status: "succeeded", nativeSessionId: first.run.nativeSessionId });
+        }, { timeout: 60_000, interval: 500 });
+        expect(f.begun()).toEqual([first.runId, runId]);
+        expect(f.box.held()).toEqual([]);
+      }
+      expect(await newSessions(f.issueId)).toEqual([]);
+      expect(await recordedOf(f)).not.toContain(SILENT_DETAIL);
+    }, 120_000);
+
+    it("ends the wait when the run is stopped, without a turn and without a new conversation", async () => {
+      const { f, first, runId } = await waiting();
+      await f.heartbeat.cancelRun(runId);
+      await vi.waitFor(async () => expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.status).toBe("cancelled"), { timeout: 30_000 });
+      await vi.waitFor(() => expect(f.heartbeat.getTaskDrainStatus().quiescent).toBe(true), { timeout: 30_000 });
+      expect(f.begun()).toEqual([first.runId]);
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.nativeSessionId).toBe(first.run.nativeSessionId);
+      // Nobody asks the box any more.
+      const asked = f.box.commands.length;
+      await closeIdleWarmNativeSessionsForRestart();
+      expect(f.box.commands.length).toBe(asked);
+      expect(await newSessions(f.issueId)).toEqual([]);
+    });
+  });
+
   it("replaces the pages a kept box holds from before live discovery, and follows the source from there", async () => {
     const f = await conversation();
     await f.pages.give();
@@ -392,6 +517,7 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     cleanups.push(() => db.execute(sql`alter table tool_profile_entries drop constraint if exists fixture_reject_new_profile_entries`));
     const turn = await f.say();
     expect(turn.receipt).toMatchObject({ published: null, unavailable: "gateway_unavailable" });
+    expect(f.said(turn.runId, "hindsight_pages.gateway_not_opened")).toEqual({ runId: turn.runId, reason: "23514" }); // the kind, never the message
     expect(turn.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
     expect(f.box.held()).toEqual([]);
   });
@@ -471,39 +597,65 @@ describe.skipIf(!support.supported)("memory pages for an agent whose apps are co
     expect(f.box.readable()).toBeNull();
   });
 
-  describe("the step's own gateway", () => {
-    type StepInput = Parameters<typeof prepareHindsightPagesTurnInput>[0];
-    const step = (openGateway: StepInput["openGateway"], overrides: Partial<StepInput> = {}) => prepareHindsightPagesTurnInput({
-      db, providerKind: "pi_rpc", assignedMcp: {}, openGateway, providers: new Set(["pages-box"]), loadProgram: () => ({ text: PROGRAM, sha256: "" }),
-      gateway: () => ({ listToolsForNamedGateway: async () => PAGE_TOOLS.map(name => ({ name, connectionId: "memory", upstreamToolName: name })),
-        executeTool: async () => { throw new Error("nothing is read"); } }),
-      target: { kind: "remote", transport: "sandbox", providerKey: "pages-box", environmentId: randomUUID(), leaseId: randomUUID(),
-        sandboxLeaseAcquisition: { providerLeaseId: "box" }, runner: hindsightPagesBox(PROGRAM).runner },
-      binding: { companyId: randomUUID(), agentId: randomUUID(), runId: randomUUID() }, log: { info() {}, warn() {} }, ...overrides,
-    });
-    const opened = () => ({ url: "https://paperclip.example.test/mcp/gateways/gw_1", token: "key", close: vi.fn(async () => {}),
-      tools: PAGE_TOOLS.map(toolName => ({ connectionId: "memory", toolName })) });
+  it("ends the step's key after the listing when nothing will be published through it", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "fixture/model" } }).where(eq(agents.id, f.agentId));
+    const turn = await f.say(keysEnded);
+    expect(turn.skipped).toMatchObject({ skipped: "provider_kind" });
+    expect(f.offered).toEqual([[...PAGE_TOOLS].sort()]);
+    expect(calls).toEqual([]); // listed, and nothing read
+    expect(await keysOf(turn.runId)).toHaveLength(1);
+  });
 
-    it("is closed as it comes when it opens after the step gave up on it", async () => {
-      const late = Promise.withResolvers<ReturnType<typeof opened>>(), gateway = opened();
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      cleanups.push(() => vi.useRealTimers());
-      const line = step(() => late.promise);
-      await vi.advanceTimersByTimeAsync(HINDSIGHT_PAGES_FIRST_INPUT_MS);
-      expect(await line).toBeNull();
-      await vi.advanceTimersByTimeAsync(HINDSIGHT_PAGES_GATEWAY_CALL_MS - HINDSIGHT_PAGES_FIRST_INPUT_MS);
-      vi.useRealTimers();
-      expect(gateway.close).not.toHaveBeenCalled();
-      late.resolve(gateway);
-      await vi.waitFor(() => expect(gateway.close).toHaveBeenCalledOnce());
+  it("ends the step's key with the run when the step could not end it, and logs the kind of that failure only", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    await db.execute(sql`alter table tool_mcp_gateway_tokens add constraint fixture_reject_revocation check (revoked_at is null) not valid`);
+    const restore = () => db.execute(sql`alter table tool_mcp_gateway_tokens drop constraint if exists fixture_reject_revocation`);
+    cleanups.push(restore);
+    const turn = await f.say(async runId => {
+      await vi.waitFor(() => expect(f.said(runId, "hindsight_pages.gateway_close_failed")).toEqual({ runId, reason: "23514" }), { timeout: 5_000 });
+      expect((await keysOf(runId)).map(key => key.revokedAt)).toEqual([null]);
+      await restore();
     });
+    expect(turn.receipt).toMatchObject({ unavailable: null });
+    expect((await keysOf(turn.runId)).map(key => key.revokedAt)).toEqual([expect.any(Date)]);
+  });
 
-    it("is closed after the listing for a harness that gets no pages, and never opened on a box without them", async () => {
-      const gateway = opened(), open = vi.fn(async () => gateway);
-      expect(await step(open, { providerKind: "codex" })).toBeNull();
-      expect(gateway.close).toHaveBeenCalledOnce();
-      expect(await step(open, { providers: new Set() })).toBeNull();
-      expect(open).toHaveBeenCalledOnce();
+  it("ends the step's key as it comes when it opens after the step gave up on it", async () => {
+    const f = await conversation();
+    await f.pages.give();
+    // Another transaction holds the table of the keys, so the opening waits for it.
+    const locked = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const holding = db.transaction(async tx => {
+      await tx.execute(sql`lock table tool_mcp_gateway_tokens in share mode`);
+      locked.resolve();
+      await release.promise;
     });
+    cleanups.push(async () => { release.resolve(); await holding; });
+    await locked.promise;
+    const turn = await f.say(async runId => {
+      const none = await keysOf(runId);
+      release.resolve();
+      expect(none).toEqual([]);
+      await keysEnded(runId);
+      expect(f.said(runId, "hindsight_pages.gateway_not_opened")).toEqual({ runId, reason: "gateway_timeout" });
+    });
+    expect(turn.prompt).not.toContain(HINDSIGHT_PAGES_LINE);
+    expect(turn.receipt).toMatchObject({ published: null, unavailable: "gateway_unavailable" });
+    expect(f.offered).toEqual([]);
+    expect(await keysOf(turn.runId)).toHaveLength(1);
+  }, 120_000);
+
+  it("opens nothing on a box whose provider carries no pages", async () => {
+    vi.stubEnv("PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS", "another-box");
+    cleanups.push(() => vi.stubEnv("PAPERCLIP_HINDSIGHT_PAGES_PROVIDERS", "pages-box"));
+    const f = await conversation();
+    await f.pages.give();
+    const turn = await f.say();
+    expect(turn.skipped).toMatchObject({ skipped: "provider_not_enabled" });
+    expect(await gatewaysOf(f.companyId)).toEqual([]);
+    expect(await keysOf(turn.runId)).toEqual([]);
   });
 });

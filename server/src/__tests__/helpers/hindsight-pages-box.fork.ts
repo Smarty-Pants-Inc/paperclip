@@ -1,11 +1,18 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import type { PagesGuestRunner } from "../../services/native-runtime/hindsight-pages-controller.js";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { HINDSIGHT_PAGES_BASE, type PagesGuestRunner } from "../../services/native-runtime/hindsight-pages-controller.js";
 
+/** Stands in an error's message only, as a provider's own text would: no log line and no event may carry it. */
+export const SILENT_DETAIL = "sandbox-provider-diagnostic-text";
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 
 /**
  * One sandbox box that answers the Pages publisher program in memory: retire, stage, switch, recover, cleanup and readback
  * as the program documents them. Every command the controller sends is kept, so a test can look for what must not be there.
+ * A shell command that names the pages folder is really run, on a copy of the folder, and the box then holds what it left.
  */
 export function hindsightPagesBox(program: string) {
   let base = false, epoch = 0, homeLink = false, selected: string | null = null;
@@ -49,16 +56,32 @@ export function hindsightPagesBox(program: string) {
     }
     return { ok: true, readback: readback() };
   };
+  const shell = (command: string, args: string[]) => {
+    const root = mkdtempSync(join(tmpdir(), "pages-box-")), folder = join(root, "pages");
+    try {
+      if (base) mkdirSync(folder);
+      for (const gen of generations.keys()) { mkdirSync(join(folder, gen)); writeFileSync(join(folder, gen, "page.md"), "kept"); }
+      if (selected) writeFileSync(join(folder, "current"), selected);
+      execFileSync(command, args.map(arg => arg.replaceAll(HINDSIGHT_PAGES_BASE, folder)), { stdio: "ignore" });
+      for (const gen of [...generations.keys()]) if (!existsSync(join(folder, gen, "page.md"))) generations.delete(gen);
+      if (!existsSync(join(folder, "current"))) selected = null;
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  };
+  const silence: { of: "none" | "publisher" | "folder" } = { of: "none" };
   const runner: PagesGuestRunner = {
     async execute(input) {
       commands.push(input);
-      const at = (input.args ?? []).indexOf(program);
+      const at = (input.args ?? []).indexOf(program), pages = at < 0 && input.args.some(arg => arg.includes(HINDSIGHT_PAGES_BASE));
+      if (silence.of !== "none" && (at >= 0 || (pages && silence.of === "folder"))) throw new Error(`no answer to ${SILENT_DETAIL}`);
+      if (pages) shell(input.command, input.args);
       const stdout = at < 0 ? "" : `${JSON.stringify(run(input.args[at + 1]!, input.args.slice(at + 2), input.stdin))}\n`;
       return { exitCode: 0, stdout, stderr: "", timedOut: false };
     },
   };
   return {
     runner, commands,
+    /** What of the box answers no more: the publisher program alone, or every command about the pages folder. */
+    silence,
     /** What the box user can read at ~/hindsight-pages: path to text, or null when nothing is selected. */
     readable: () => selected === null ? null : generations.get(selected) ?? null,
     /** Every page text still on the box, selected or not. */
