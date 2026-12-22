@@ -312,8 +312,8 @@ export function healthRoutes(
       ? { userId: requestedHandoffUserId, email: requestedHandoffUserEmail }
       : null;
 
-    // Fork: signed-in pages print the model that answers. Absent while the operator names none.
-    const answers = exposeFullDetails ? getModelAnswerNames(runtimeEnv) : [];
+    // Fork: a signed-in person's pages print the model that answers. Absent while the operator names none.
+    const answers = actorType === "board" ? getModelAnswerNames(runtimeEnv) : [];
     const modelAnswers = answers.length ? { modelAnswers: answers } : {};
     const processIdentity = exposeFullDetails
       ? {

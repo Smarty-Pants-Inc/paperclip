@@ -23,6 +23,17 @@ export function modelAnswer(answers: readonly ModelAnswerName[], model: string |
 
 export const savedNameNote = (answer: ModelAnswerName) => `Saved name: ${answer.savedLabel}`;
 
+/** Settings and pickers name the model that answers and the saved name, because a choice there saves the latter. */
+export function modelSettingLabel(answers: readonly ModelAnswerName[], model: string | null | undefined): string | undefined {
+  const answer = modelAnswer(answers, model);
+  return answer && `${answer.shown} (saved name: ${answer.savedLabel})`;
+}
+
+/** The same list of choices with those labels. The ids stay as they are. */
+export function withAnswerNames<T extends { id: string; label: string }>(answers: readonly ModelAnswerName[], models: readonly T[]): T[] {
+  return models.map(model => ({ ...model, label: modelSettingLabel(answers, model.id) ?? model.label }));
+}
+
 /** Totals can cover both sides of the change, so they name both. */
 export function modelTotalsLabel(answers: readonly ModelAnswerName[], model: string): string {
   const answer = modelAnswer(answers, model);
