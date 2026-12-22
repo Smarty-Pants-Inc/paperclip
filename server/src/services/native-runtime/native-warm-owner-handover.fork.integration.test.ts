@@ -44,6 +44,7 @@ import { closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession, r
 import { deferNativeControllerRecovery, warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { liveWarmSessionOwnerRetryAt } from "./native-restart-recovery.js";
+import { nativeSessionDiagnostics } from "./native-session-diagnostics.js";
 import { logger } from "../../middleware/logger.js";
 
 // The hand-over of an idle warm session between controllers. The session's next run is claimed by another controller,
@@ -55,7 +56,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
   afterAll(async () => { state.storage = null; await rm(root, { recursive: true, force: true }); });
 
   async function idleOwnerWithWaitingSuccessor(label: string, idleTimeoutMs: number,
-    turnEnd: "stays_warm" | "agent_files_unsaved" | "turn_failed" | "close_unproven" | "second_attempt" = "stays_warm") {
+    turnEnd: "stays_warm" | "agent_files_unsaved" | "turn_failed" | "close_unproven" | "second_attempt" | "stop_refused" = "stays_warm") {
     const fixture = await environment.seedRun(label);
     const { companyId, agentId } = environment.current;
     const [contract] = await fixture.db.select().from(completionContracts).where(eq(completionContracts.issueId, fixture.issueId));
@@ -85,15 +86,21 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
     const stop = { unconfirmed: turnEnd === "close_unproven" };
     transport.close = async () => {
       try {
+        // A refused stop comes back without a word from the Runner, which stays for the next owner.
+        if (turnEnd === "stop_refused") return;
         if (stop.unconfirmed) throw new Error("fixture: the Runner's stop stayed unconfirmed");
         await runnerdRecoveryInternals.releaseRunnerProcessOwnership({ runnerSettled: false,
           checkpoint: state.checkpoint, release: async () => {}, forceKill: async () => {} });
+        // What the Runner transport reports of a close that settled, and only of that (runnerd-codex-transport.ts, onCloseTimings).
+        if (opened.session) nativeSessionDiagnostics(opened.session)?.closeTimings({ totalMs: 1 });
       } catch (error) { closeFailures.push(String(error)); throw error; }
     };
+    const opened: { session?: object } = {};
     const failFirst = { turn: turnEnd === "second_attempt" };
     state.execute.mockReset().mockImplementation(async options => {
       const session = await options.backend.openSession({ identity: { companyId, agentId, issueId: fixture.issueId,
         runId: fixture.runId, sessionId: execution.session.normalizedSessionId }, workingDirectory: root });
+      opened.session = session;
       await options.onSession(session);
       if (failFirst.turn) { failFirst.turn = false; throw new Error("fixture: the first attempt's turn failed"); }
       await options.controlPlane.openRun({ identity: { companyId, agentId, issueId: fixture.issueId, runId: fixture.runId,
@@ -123,7 +130,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
           : command.args?.[2] === "paperclip-runner-port-holders"
             ? { exitCode: 0, timedOut: false, stdout: `END\t0\t${createHash("sha256").digest("hex")}\n`, stderr: "" }
             : { exitCode: 1, timedOut: false, stdout: "", stderr: "" }, syncIn: async () => {} } } as never,
-      instructionWorkingCopy: { runId: fixture.runId, root, checkpointWarm: async () => turnEnd !== "agent_files_unsaved", collectStopped: async () => {}, hasChanges: async () => false },
+      instructionWorkingCopy: { runId: fixture.runId, root, checkpointWarm: async () => turnEnd !== "agent_files_unsaved" && turnEnd !== "stop_refused", collectStopped: async () => {}, hasChanges: async () => false },
     });
     if (turnEnd === "second_attempt") {
       const [unstarted] = await fixture.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
@@ -137,7 +144,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       if (unstarted) await fixture.db.insert(nativeRunFinalizations).values(unstarted);
     }
     const owner = await attempt();
-    if (turnEnd !== "agent_files_unsaved" && turnEnd !== "turn_failed") {
+    if (turnEnd !== "agent_files_unsaved" && turnEnd !== "turn_failed" && turnEnd !== "stop_refused") {
       expect(owner.exitCode).toBe(0);
       expect(readNativeSessionIdleWork()).toBe("present");
     }
@@ -274,6 +281,18 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       expect(readNativeSessionIdleWork()).toBe("present");
       await vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 10_000, interval: 100 });
       expect(readNativeSessionIdleWork()).toBe("none");
+    } finally {
+      await owner.release();
+    }
+  }, 45_000);
+
+  it("does not call a session closed whose stop was refused: its Runner still lives for the next owner", async () => {
+    const owner = await idleOwnerWithWaitingSuccessor("WARM-STOP-REFUSED", 3_600_000, "stop_refused");
+    const { waiting } = owner;
+    try {
+      expect(readNativeSessionIdleWork()).toBe("none");
+      await waiting.waitOnOwner(waiting.ownerBootId);
+      await expect(vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 2_000, interval: 100 })).rejects.toThrow();
     } finally {
       await owner.release();
     }
