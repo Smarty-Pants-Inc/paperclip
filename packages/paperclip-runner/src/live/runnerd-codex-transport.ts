@@ -4651,6 +4651,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #lostWhileClosing: { handle: RunnerProcessHandle; at: number } | null = null;
   #closeReleasedRunner = false;
   #adoptedRunnerMonitor: NodeJS.Timeout | null = null;
+  /** Fork: a wait's liveness probe errored; only the monitor probes until one of its probes answers. */
+  #adoptedRunnerProbeFailing = false;
   #adoptedRunnerAuthenticated = false;
   /** The Runner reported a completed suspend or shutdown; it exits once that is acknowledged. */
   #runnerExitCommitted = false;
@@ -10628,13 +10630,17 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /**
    * Fork: a probe error on an adopted Runner proves neither exit nor life. While its monitor runs, that monitor alone
    * ends the transport, at the reconnect grace or on a proven exit. A wait goes on until then instead of telling its
-   * caller that a queued request failed when the reconnect may still deliver it.
+   * caller that a queued request failed when the reconnect may still deliver it. After an error the waits stop probing
+   * too, until the monitor's own probe answers: each probe is a call to the sandbox, and a wait polls every 10 ms.
    */
   async #runnerProvenExited(): Promise<boolean> {
+    const monitored = !this.#handle && Boolean(this.options.adoptExistingRunner) && this.#adoptedRunnerMonitor !== null;
+    if (monitored && this.#adoptedRunnerProbeFailing) return this.#evidence.runnerExited;
     try {
       return await this.#runnerHasExited();
     } catch (error) {
-      if (this.#handle || !this.options.adoptExistingRunner || this.#adoptedRunnerMonitor === null) throw error;
+      if (!monitored) throw error;
+      this.#adoptedRunnerProbeFailing = true;
       return false;
     }
   }
@@ -10656,6 +10662,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       void Promise.resolve(adoptedRunner.isAlive())
         .then((alive) => {
           unverifiedSince = null;
+          this.#adoptedRunnerProbeFailing = false;
           if (alive || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
           this.#evidence.runnerExited = true;
           this.#publish();
