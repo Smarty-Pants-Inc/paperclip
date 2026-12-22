@@ -1,9 +1,15 @@
 // Fork: run a real Runner against Pi's cancelled terminal frame; no controller requested a Stop.
 import { randomUUID } from "node:crypto";
+import express from "express";
+import { actorMiddleware } from "../../middleware/auth.js";
+import { errorHandler } from "../../middleware/error-handler.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createStorageService } from "../../storage/service.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { readFile } from "node:fs/promises";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, vi } from "vitest";
-import { agentTaskSessions, agentWakeupRequests, agents, approvals, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
+import { activityLog, agentTaskSessions, agentWakeupRequests, agents, approvals, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -113,6 +119,60 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     expect(await t.runs()).toHaveLength(2);
     expect(await board(t)).toHaveLength(1);
     expect((await t.cards()).map(c => c.sourceKind)).toContain("recovery_action");
+  }, 120_000);
+
+  realProcessIt.each(["checkout", "review", "person", "unknown"] as const)("a decision after turn acceptance: %s", async change => {
+    vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID());
+    const review = change === "review";
+    const t = await task("cut", review ? "chat" : undefined, undefined, review ? undefined : "todo",
+      async ({ db, companyId, agentId, issueId, runId, apiUrl, server, root }) => {
+        if (change === "unknown") {
+          // A transition with neither a status decision nor a route's activity.
+          await issueService(db).update(issueId, { status: "in_progress" });
+          return;
+        }
+        const app = express();
+        app.use(express.json());
+        app.use(actorMiddleware(db, { deploymentMode: change === "person" ? "local_trusted" : "authenticated" }));
+        app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(`${root}/assets`))));
+        app.use(errorHandler);
+        server.on("request", app);
+        try {
+          if (change === "person") {
+            const reply = await fetch(`${apiUrl}/api/issues/${issueId}`, { method: "PATCH", headers: { "content-type": "application/json" },
+              body: JSON.stringify({ status: "in_progress" }) });
+            expect(reply.status).toBe(200);
+          } else {
+            const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId, apiUrl, apiToolsEnabled: true });
+            if (review) await authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: {
+              idempotencyKey: "wait-for-review", monitor: { nextCheckAt: new Date(Date.now() + 600_000).toISOString(), notes: "Review on Friday." },
+            } });
+            const reply = await authority.execute({ tool: "call_api", callId: randomUUID(), arguments: {
+              operationId: review ? "PATCH /api/issues/{id}" : "POST /api/issues/{id}/checkout", pathParams: { id: issueId },
+              body: review ? { status: "in_review" } : { agentId, expectedStatuses: ["todo"] },
+            } });
+            // Entering review releases the execution lock, so verify the committed
+            // mutation, not the tool's permission to read back its HTTP response.
+            if (!review) expect(reply).toMatchObject({ status: 200, data: { status: "in_progress" } });
+            const [activity] = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+              eq(activityLog.companyId, companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issueId),
+              eq(activityLog.agentId, agentId), eq(activityLog.runId, runId), eq(activityLog.action, review ? "issue.updated" : "issue.checked_out")));
+            expect(activity?.details).toMatchObject({ status: review ? "in_review" : "in_progress",
+              _previous: { status: review ? "in_progress" : "todo" } });
+          }
+        } finally { server.off("request", app); }
+      });
+    await decision(t);
+    expect(Number(t.crashed.resultJson?.statusVersionAfter)).toBeGreaterThan(Number(t.crashed.resultJson?.piDispatchStatusVersion));
+    if (change === "checkout") {
+      expect(await board(t)).toHaveLength(0);
+      await exact(t);
+    } else {
+      await pass(t);
+      expect(await t.runs()).toHaveLength(2);
+      expect(await board(t)).toHaveLength(change === "unknown" ? 1 : 0);
+      expect(await t.status()).toBe(review ? "in_review" : change === "person" ? "in_progress" : "blocked");
+    }
   }, 120_000);
 
   realProcessIt("an older cancellation without statusVersionAfter stays visible", async () => {

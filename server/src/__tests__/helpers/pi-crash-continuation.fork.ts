@@ -26,7 +26,9 @@ export function piCrashFixture() {
   async function task(firstFault: "exit" | "timeout" | "policy" | "cut" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat",
     beforeCut?: (input: { db: ReturnType<typeof createDb>; companyId: string; agentId: string; issueId: string; owner: string; runId: string;
       heartbeat: ReturnType<typeof heartbeatService> }) => Promise<void>,
-    messageStatus?: "blocked" | "in_review" | "todo") {
+    messageStatus?: "blocked" | "in_review" | "todo",
+    afterAccepted?: (input: { db: ReturnType<typeof createDb>; companyId: string; agentId: string; issueId: string; owner: string;
+      runId: string; apiUrl: string; server: NonNullable<typeof fixture.current.server>; root: string }) => Promise<void>) {
     const chatStatus = duringCrash === "chat" ? messageStatus : undefined;
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
@@ -124,6 +126,8 @@ child.on('exit', code => process.exit(code ?? 0));
       assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner,
       ...(duringCrash === "chat" ? { conversationAgentId: agentId, conversationUserId: owner, conversationState: "active" } : {}) });
     let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
+    let changeError: unknown;
+    const needsChange = Boolean(afterAccepted);
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding;
@@ -169,6 +173,22 @@ child.on('exit', code => process.exit(code ?? 0));
       },
         recoverSession: async (session, options) => {
           const result = await (await backend).recoverSession!(session, options);
+          if (result.session && afterAccepted) {
+            // Hold the actual terminal frame until the status change has committed.
+            const events = result.session.events.bind(result.session);
+            result.session.events = async function* (input) {
+              for await (const event of events(input)) {
+                yield event;
+                if (event.eventType === "turn.accepted" && afterAccepted) {
+                  const change = afterAccepted;
+                  afterAccepted = undefined;
+                  const { apiUrl, server } = fixture.current;
+                  try { await change({ db, companyId, agentId, issueId, owner, runId: execution.binding.runId, apiUrl, server: server!, root }); }
+                  catch (error) { changeError = error; }
+                }
+              }
+            };
+          }
           if (result.recovered && beforeCut) {
             const hook = beforeCut;
             beforeCut = undefined;
@@ -251,6 +271,8 @@ child.on('exit', code => process.exit(code ?? 0));
         contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment.id, source: "issue.comment" } });
     }
     const [, crashed] = compaction || messageStatus ? await drain() : await wake();
+    if (changeError) throw changeError;
+    if (needsChange) expect(afterAccepted).toBeUndefined();
     if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
     expect(crashed?.nativeSessionId).toBe(first!.nativeSessionId);
     if (firstFault === "cut") {
