@@ -539,7 +539,7 @@ import {
   type IssueThreadInteractionResolverAudienceDecision,
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
-import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
+import { assertAgentChatAddressee, resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js"; // Fork: the chat addressee rule.
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import {
   crossIssueInfluenceLimitError,
@@ -20926,6 +20926,8 @@ export function issueRoutes(
         );
       }
 
+      if (req.actor.type === "agent") assertAgentChatAddressee(issue, req.body.addresseeUserId); // Fork: the same chat rule as the runner tool.
+
       // Plan-document confirmation targets are validated authoritatively inside
       // issueThreadInteractionService.create, which re-reads the plan document's
       // latest revision and rejects a stale/missing target under the same insert
@@ -20947,6 +20949,7 @@ export function issueRoutes(
           agentId: actor.agentId,
           userId: actor.actorType === "user" ? actor.actorId : null,
         },
+        { requireMemberAddressee: true }, // Fork: a person an agent names must be able to answer.
       );
 
       await logActivity(db, {
