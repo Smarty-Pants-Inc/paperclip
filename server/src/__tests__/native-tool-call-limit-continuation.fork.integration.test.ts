@@ -16,7 +16,7 @@ import { firstPiCrashSession } from "../services/native-runtime/native-terminal-
 import { materializeNativeResumeRefusedContinuation } from "../services/native-runtime/native-provider-capacity-retry.js";
 import { reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
 import { recoveryService } from "../services/recovery/service.js";
-import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
+import { continueHeldExecutions, ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -42,6 +42,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL, type PrpEvent, type PrpStructuredRunResult, type PrpTerminalState } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
+import { NativePredecessorRetirementUnprovenError } from "../services/native-runtime/predecessor-retirement.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { createHeartbeatRunState, shouldResetTaskSessionForWake } from "../services/heartbeat/run-state.js";
@@ -1432,4 +1433,134 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(JSON.stringify(issue.unblockDescriptor)).toContain("The task needed more than 4 runs at the per-run tool-call limit.");
     expect(retries).toHaveLength(0);
   }, 120_000);
+
+  // The server's own start of a run, up to the hand-off to the Runner: there the previous run's Runner on the
+  // reused box cannot be retired. The next attempt of an ordinary run then takes a fresh box by itself.
+  it.each(["an ordinary retry", "quiet", "person Retry", "blocked while it waits", "blocked as its session opens",
+    "approval as its session opens", "blocked during the start", "second start fails too", "second start fails too, then blocked",
+    "second start fails too, then approval"])(
+    "gives a cap continuation that only its old box stopped the same second try: %s", async order => {
+      const { worker, issueId, runId, cap, due, routes, wakes, runs, processWorker } = await pendingCap(`old box, ${order}`);
+      await db.update(agents).set({ adapterConfig: { provider: "pi_rpc", model: "anthropic/claude-opus-5-5" } }).where(eq(agents.id, worker));
+      await release(runId);
+      const box = { companyId, issueId, provider: "sandbox", leasePolicy: "reuse_by_environment", providerLeaseId: `box-${worker}` };
+      await db.insert(environmentLeases).values({ ...box, heartbeatRunId: runId, status: "retained", cleanupStatus: "success" });
+      if (order === "an ordinary retry") await db.update(heartbeatRuns).set({ scheduledRetryReason: "transient_failure",
+        contextSnapshot: { issueId, taskId: issueId, taskKey: issueId, wakeReason: "transient_failure_retry" } }).where(eq(heartbeatRuns.id, cap.id));
+      const block = () => issueService(db).updateForCompany(issueId, companyId,
+        { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
+      const linkApproval = async () => {
+        const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+          requestedByAgentId: worker, payload: { title: "Proceed?" } }).returning();
+        await issueApprovalService(db).link(issueId, approval!.id, { userId });
+      };
+      expect(await due()).toMatchObject({ outcome: "promoted" });
+      let previous = runId;
+      const starting = heartbeatService(db, { beforeRunAttempt: async id => {
+        await db.insert(environmentLeases).values({ ...box, heartbeatRunId: id, status: "active" });
+        if (order === "blocked during the start") await block();
+      }, nativeSessionBackendFactory: () => {
+        throw new NativePredecessorRetirementUnprovenError(previous, box.providerLeaseId, new Error("the transfer was refused"));
+      } });
+      await starting.resumeQueuedRunsForAgent(companyId, worker);
+      await starting.drainActiveRunExecutions();
+      const later = async () => (await runs()).filter(row => ![runId, cap.id].includes(row.id));
+      const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+      const cards = async () => (await attentionService(db).list(companyId, { userId, view: "all" })).items
+        .filter(item => item.sourceKind === "blocker_attention" && item.subject.id === issueId);
+      if (order === "blocked during the start") {
+        expect(await later()).toEqual([]);
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
+        return;
+      }
+      expect((await runs()).find(row => row.id === cap.id)).toMatchObject({ status: "failed",
+        resultJson: { failureCause: "native_predecessor_retirement_unproven", predecessorRetirementFallback: { providerWorkStarted: false } } });
+      expect.soft(await cards()).toEqual([]);
+      expect.soft(await task()).toMatchObject({ status: "in_progress", unblockDescriptor: null });
+      const [second] = await later();
+      expect(second).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "interrupted_preparation", retryOfRunId: cap.id });
+      if (order === "an ordinary retry") return;
+      // The second try spends no new continuation and forgets none.
+      expect(second!.contextSnapshot).toMatchObject({ livenessContinuationReason: CAP, executionRetryAccounting: { toolCallLimitContinuations: 1 } });
+      // The box's provider has settled the failed start's hold on it; this fixture has no provider.
+      await db.update(environmentLeases).set({ status: "retained", cleanupStatus: "success" }).where(and(
+        eq(environmentLeases.heartbeatRunId, cap.id), eq(environmentLeases.provider, "sandbox")));
+      if (order.startsWith("second start fails too")) {
+        previous = cap.id;
+        await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: second!.id, now: second!.scheduledRetryAt! });
+        await starting.resumeQueuedRunsForAgent(companyId, worker);
+        await starting.drainActiveRunExecutions();
+        await db.update(environmentLeases).set({ status: "retained", cleanupStatus: "success" }).where(and(
+          eq(environmentLeases.heartbeatRunId, second!.id), eq(environmentLeases.provider, "sandbox")));
+        await processWorker();
+        // Recovery decides while the agent's only place is taken. The task changes before that place is free again.
+        const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker, responsibleUserId: userId,
+          status: "running", startedAt: new Date(), contextSnapshot: {} }).returning();
+        const recover = async (now: Date) => {
+          await reconcileSafeNativeReplacements(db, now);
+          await settleUnrecoverableExecutions(db, now);
+          await continueHeldExecutions(db, now);
+          await deliverReconciledExecutions(db, routes.heartbeat.wakeup);
+        };
+        await recover(new Date());
+        if (order.endsWith("then blocked")) await block();
+        if (order.endsWith("then approval")) await linkApproval();
+        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, other!.id));
+        await recover(new Date(Date.now() + 600_000));
+        await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+        await routes.heartbeat.drainActiveRunExecutions();
+        expect.soft((await later()).map(row => [row.id, row.status])).toEqual([[second!.id, "failed"]]);
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
+          action: order.endsWith("then blocked") ? "Wait for the release owner." : externalBlocker.unblockAction } });
+        return;
+      }
+      if (!order.endsWith("as its session opens")) await processWorker();
+      if (order === "blocked while it waits") await block();
+      const request = order === "person Retry" ? await routes.boardRetry(issueId, second!.id, randomUUID()) : null;
+      await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: second!.id, now: second!.scheduledRetryAt! });
+      const ended = async () => (await later()).find(row => row.id === second!.id);
+      if (order.endsWith("as its session opens")) {
+        // The task changes while the box is ready and the session opens, before the turn is reserved.
+        const turns: string[] = [];
+        const opening = heartbeatService(db, { nativeSessionBackendFactory: ({ binding, session: { normalizedSessionId } }) => {
+          const identity = { ...binding, sessionId: normalizedSessionId! };
+          const capabilities = { steering: false, goals: false, threadLineage: false } as never;
+          return { descriptor: async () => ({ kind: "runner", name: "opening", version: "1", capabilities,
+              runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }) as never,
+            openSession: async () => {
+              if (order.startsWith("blocked")) await block();
+              else await linkApproval();
+              return { identity: () => identity, capabilities: async () => capabilities,
+                events: () => ({ [Symbol.asyncIterator]: () => ({ next: async () => ({ done: true, value: undefined }) }) }),
+                startTurn: async () => { turns.push(binding.runId); return { turnId: "turn-1" }; }, steer: async () => {}, interrupt: async () => {},
+                snapshot: async () => ({ identity, sessionId: identity.sessionId, backendKind: "mock" }), result: async () => null,
+                cancel: () => ({ settled: Promise.resolve() }), close: async () => {} } as never;
+            } };
+        } });
+        await opening.resumeQueuedRunsForAgent(companyId, worker);
+        await opening.drainActiveRunExecutions();
+        expect(turns).toEqual([]);
+        expect(await ended()).toMatchObject({ status: "cancelled", errorCode: "pi_tool_call_limit_start_refused" });
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board",
+          action: order.startsWith("blocked") ? "Wait for the release owner." : externalBlocker.unblockAction } });
+        return;
+      }
+      await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+      await routes.heartbeat.drainActiveRunExecutions();
+      if (order === "blocked while it waits") {
+        expect(await later()).toMatchObject([{ id: second!.id, status: "cancelled", startedAt: null }]);
+        expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for the release owner." } });
+        return;
+      }
+      // Exactly one run starts. A person's Retry gets its own run, and the waiting second try stands down for it.
+      if (request) {
+        expect(await ended()).toMatchObject({ status: "cancelled", startedAt: null });
+        expect((await wakes()).find(row => row.id === request)?.runId).not.toBe(second!.id);
+      }
+      const started = (await later()).filter(row => row.startedAt).sort((x, y) => x.startedAt!.getTime() - y.startedAt!.getTime());
+      expect(started[0]).toMatchObject({ status: "succeeded", ...(request ? {} : { id: second!.id }) });
+      if (request) expect(started[0]!.contextSnapshot).toMatchObject({ taskRetryRequestId: request });
+      // The bare process leaves the task open, so its ordinary follow-ups come only after that run has ended.
+      expect(started.slice(1).every(row => row.startedAt! >= started[0]!.finishedAt!)).toBe(true);
+    }, 120_000);
 });
