@@ -336,9 +336,13 @@ describe("a task on hold after a failed setup", () => {
       await f.later(90);
     }
     expect((await f.continuations()).map(run => run.errorCode)).toEqual(Array(12).fill("setup_failed"));
-    // One notice for the whole wait, and it names the latest try.
+    // One notice for the whole wait. It says that the task goes on by itself, and it names the latest try.
     const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
-    expect(notices.map(notice => [notice.authorType, notice.metadata?.sourceRunId])).toEqual([["system", (await f.runs()).at(-1)!.id]]);
+    expect(notices[0]!.authorType).toBe("system");
+    expect(notices.map(notice => notice.presentation?.title)).toEqual(["Waiting for a machine"]);
+    expect(notices[0]!.body).toContain("It tries again by itself");
+    expect(notices[0]!.metadata?.sourceRunId).toBe((await f.runs()).at(-1)!.id);
+    expect(notices[0]!.updatedAt.getTime()).toBeGreaterThan(notices[0]!.createdAt.getTime());
     f.machines.available = true;
     expect(await f.sweep(13 * 90)).toMatchObject({ outcome: "repaired" });
     expect((await f.continuations()).at(-1)).toMatchObject({ status: "succeeded" });
