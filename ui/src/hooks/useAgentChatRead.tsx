@@ -79,9 +79,17 @@ export function AgentChatReadProvider({
       while (scope.active && scope.pending) {
         const next = scope.pending;
         let receipt: { id?: string; lastReadAt?: Date | string } | undefined;
+        // The list shows the read before the receipt is sent: the server's live event for it can arrive ahead
+        // of the answer, and a list that already shows the chat read is not asked for again.
+        client.setQueryData<Issue[]>(queryKeys.agentChats.list(companyId, userId), (previous) =>
+          previous?.map((chat) => chat.id === issueId && !(parseReadTimestamp(chat.lastExternalCommentAt) > next.at)
+            ? { ...chat, isUnreadForMe: false, unreadMessageCount: 0 } : chat),
+        );
         try {
           receipt = await issuesApi.markRead(issueId, next.id);
         } catch (cause) {
+          // The server may not hold the read shown above.
+          void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
           if (!scope.active) return;
           const retryable = !(cause instanceof ApiError) || cause.status === 408 || cause.status === 429 || cause.status >= 500;
           const delay = READ_RETRY_DELAYS[scope.failures];

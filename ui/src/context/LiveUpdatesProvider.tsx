@@ -2655,7 +2655,9 @@ function invalidateActivityQueries(
     const chatListKey = queryKeys.agentChats.list(companyId, currentActor.userId);
     const knownChat = entityId && queryClient.getQueryData<Issue[]>(chatListKey)?.some(chat => chat.id === entityId);
     const ownChatDelivery = readString(details?.conversationUserId) === (currentActor.userId ?? "local-board");
-    if (knownChat || ownChatDelivery || action === "issue.conversation_opened" && ownActorActivity) {
+    // A run's receipts for its own tool calls. What a call changed has its own activity.
+    const toolReceipt = /^(runner\.|tool_gateway\.(discovery|session_created|call_(allowed|completed|denied|failed))$)/.test(action ?? "");
+    if (!toolReceipt && (knownChat || ownChatDelivery || action === "issue.conversation_opened" && ownActorActivity)) {
       queryClient.invalidateQueries({ queryKey: chatListKey });
       queryClient.invalidateQueries({ queryKey: ["agent-chat", companyId, currentActor.userId] });
     }
