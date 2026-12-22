@@ -1,4 +1,4 @@
-import { dashboardConversationCondition, dashboardConversationReadable, ownerRuleCoversTask, ownerRuleCoversTaskCondition } from "./responsibility-privacy.js";
+import { withRunLinkThread, dashboardConversationCondition, dashboardConversationReadable, ownerRuleCoversTask, ownerRuleCoversTaskCondition } from "./responsibility-privacy.js";
 import { readOncePerAuthorizationCheck, readOncePerRequest } from "./authorization-read-scope.js";
 import {
   readCachedActiveMembership,
@@ -97,7 +97,7 @@ export type AuthorizationActor =
     /**
      * Fork: for a call of an agent, the link thread its run works on, or null when that run works on something else or there is none.
      * A link thread opens to its agent only in a run on that very thread: what a run reads stands in its own record, which every
-     * reader of the run's task may open. Unset inside the server, where a run is prepared.
+     * reader of the run's task may open. Left out, the stored run (`runId`) is asked; without a run the thread stays closed.
      */
     linkThreadId?: string | null;
     onBehalfOfUserId?: string | null;
@@ -4294,7 +4294,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                 .from(issues)
                 .where(and(eq(issues.id, resource.issueId!), eq(issues.companyId, resource.companyId)))
                 .then((rows) => rows[0] ?? null);
-        if (dashboardIssue && !dashboardConversationReadable(input.actor, dashboardIssue)) {
+        if (dashboardIssue && !dashboardConversationReadable(await withRunLinkThread(db, input.actor, dashboardIssue), { ...dashboardIssue, id: resource.issueId })) {
           return deny({
             action: input.action,
             reason: "deny_dashboard_conversation_private",
@@ -4320,7 +4320,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
         .from(issues)
         .where(and(eq(issues.id, resource.issueId!), eq(issues.companyId, resource.companyId)))
         .then((rows) => rows[0] ?? null);
-      if (issue && !dashboardConversationReadable(input.actor, issue)) {
+      if (issue && !dashboardConversationReadable(await withRunLinkThread(db, input.actor, issue), issue)) {
         return deny({
           action: input.action,
           reason: "deny_dashboard_conversation_private",

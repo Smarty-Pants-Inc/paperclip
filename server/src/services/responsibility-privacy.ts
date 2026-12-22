@@ -1,6 +1,6 @@
-import { sql, type SQL } from "drizzle-orm";
-import { activityLog, issueComments, issueDocuments, issues } from "@paperclipai/db";
-import { PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
+import { and, eq, sql, type SQL } from "drizzle-orm";
+import { activityLog, heartbeatRuns, issueComments, issueDocuments, issues, type Db } from "@paperclipai/db";
+import { isUuidLike, PRIMARY_AGENT_LINK_ORIGIN_KIND } from "@paperclipai/shared";
 import { textAsUuid } from "../database-id-filter.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { isCloudSupportSession, isSkillTestTaskHiddenFrom } from "./cloud-support-session.js";
@@ -27,6 +27,35 @@ export function ownerRuleCoversTask(issue: { originKind?: string | null } | null
 }
 export const ownerRuleCoversTaskCondition = sql<boolean>`${issues.originKind} is distinct from ${sql.raw(`'${PRIMARY_AGENT_LINK_ORIGIN_KIND}'`)}`;
 
+const contextTaskId = (key: "issueId" | "taskId") => sql`case when ${heartbeatRuns.contextSnapshot}->>${sql.raw(`'${key}'`)}
+  ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${heartbeatRuns.contextSnapshot}->>${sql.raw(`'${key}'`)})::uuid end`;
+/**
+ * Fork: the link thread a stored run works on, or null when its task is no such thread. Only a run on a link thread reads it
+ * (`linkThreadId` in responsibility-privacy.ts). A run's task stands in one of four places, asked in the order a send asks them.
+ */
+export const runLinkThreadId = sql<string | null>`(select t.id from ${issues} t where t.company_id = ${heartbeatRuns.companyId}
+  and t.id = coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId}, ${contextTaskId("issueId")}, ${contextTaskId("taskId")})
+  and t.origin_kind = ${sql.raw(`'${PRIMARY_AGENT_LINK_ORIGIN_KIND}'`)})`;
+
+/** Fork: the stored run an agent acts in, when the actor names one of this agent's; its link thread is the only one that agent reads. */
+const storedRunOf = (actor: AuthorizationActor) => actor.runId && isUuidLike(actor.runId) && actor.agentId && isUuidLike(actor.agentId)
+  ? and(eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.agentId, actor.agentId)) : undefined;
+
+/** Fork: an agent that is asked about a link thread, with the thread its run works on. Every other question costs nothing here. */
+export async function withRunLinkThread(db: Pick<Db, "select">, actor: AuthorizationActor, issue: { originKind?: string | null }): Promise<AuthorizationActor> {
+  if (actor.type !== "agent" || actor.linkThreadId !== undefined || ownerRuleCoversTask(issue)) return actor;
+  const stored = storedRunOf(actor);
+  const [run] = stored ? await db.select({ linkThreadId: runLinkThreadId }).from(heartbeatRuns).where(stored) : [];
+  return { ...actor, linkThreadId: run?.linkThreadId ?? null };
+}
+
+/** The same in SQL: the link thread this agent's run works on, or null when there is none to ask about. */
+function agentLinkThread(actor: AuthorizationActor): SQL | null {
+  if (actor.linkThreadId !== undefined) return actor.linkThreadId ? sql`${actor.linkThreadId}::uuid` : null;
+  const stored = storedRunOf(actor);
+  return stored ? sql`(select ${runLinkThreadId} from ${heartbeatRuns} where ${stored})` : null;
+}
+
 export type DashboardConversationFields = {
   id?: string | null;
   originKind?: string | null;
@@ -48,7 +77,7 @@ export function dashboardConversationReadable(actor: AuthorizationActor, issue: 
   if (!ownerId) return false;
   if (actor.type === "board") return actor.userId === ownerId && (ownerRuleCoversTask(issue) || !actsForThePerson(actor));
   return actor.type === "agent" && !!issue.assigneeAgentId && actor.agentId === issue.assigneeAgentId
-    && (ownerRuleCoversTask(issue) || actor.linkThreadId === undefined || (!!issue.id && actor.linkThreadId === issue.id))
+    && (ownerRuleCoversTask(issue) || (!!issue.id && actor.linkThreadId === issue.id))
     && (!actor.onBehalfOfUserId || actor.onBehalfOfUserId === ownerId)
     && (!actor.authorizingUserId || actor.authorizingUserId === ownerId);
 }
@@ -64,10 +93,10 @@ export function dashboardConversationCondition(actor: AuthorizationActor | { typ
     return sql<boolean>`(${dashboardConversationCondition(person)} and (${ownerRuleCoversTaskCondition} or ${dashboardConversationCondition(inboxDelegate)}))`;
   }
   const owner = sql`case when ${issues.originKind} = 'responsibility_dashboard' then ${issues.originId} else ${issues.responsibleUserId} end`;
+  const linkThread = actor.type === "agent" ? agentLinkThread(actor) : null;
   const allowed = actor.type === "board" ? sql`${owner} = ${actor.userId ?? null} and ${actsForThePerson(actor) ? ownerRuleCoversTaskCondition : sql`true`}`
     : actor.type === "agent" ? sql`${issues.assigneeAgentId} = ${actor.agentId ?? null}
-      and ${actor.linkThreadId === undefined ? sql`true` : actor.linkThreadId === null ? ownerRuleCoversTaskCondition
-        : sql`(${ownerRuleCoversTaskCondition} or ${issues.id} = ${actor.linkThreadId}::uuid)`}
+      and ${linkThread ? sql`(${ownerRuleCoversTaskCondition} or ${issues.id} = ${linkThread})` : ownerRuleCoversTaskCondition}
       and ${actor.onBehalfOfUserId ? sql`${owner} = ${actor.onBehalfOfUserId}` : sql`true`}
       and ${actor.authorizingUserId ? sql`${owner} = ${actor.authorizingUserId}` : sql`true`}` : sql`false`;
   // Strictly true or false: callers like approvalReadSqlCondition and
