@@ -6,24 +6,25 @@ import https from "node:https";
 import { createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { expect, vi } from "vitest";
 import { PAPERCLIP_RUNNER_INGRESS_PORT } from "@paperclipai/adapter-utils";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { completionContracts, environmentLeases, environments, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { completionContracts, environmentLeases, environments, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { createRunnerTestTlsTunnel } from "../../__tests__/helpers/docker-command-runner.js";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt, waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { canonicalNativeRuntimeContextDigest, defaultCapabilityRunnerdBinary, DurablePrpControlPlane,
   inspectDurablePrpCheckpointHeader, PROVIDER_PACK_COMPATIBILITY } from "../../vendor/paperclip-runner/index.js";
 import { logger } from "../../middleware/logger.js";
+import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { warmOwnerHandoverHint } from "./native-controller-recovery.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { loadNativeRunnerCheckpoint, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
-import { buildNativeHarnessBackupManifestStreamed, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
+import { buildNativeHarnessBackupManifestStreamed, cancelNativeSession, closeWarmNativeSessionsForEnvironment, executePaperclipNativeSession,
   idleWarmNativeSessionOwners, readNativeSessionIdleWork, resolveNativeHarnessPersistenceProfile,
   scopedRunnerdStateRoot, syncRemoteRunnerDirectoryOut, verifyNativeHarnessBackupStreamed, WARM_IDLE_CLOSE_RETRY_MS } from "./native-session-executor.js";
 import { verifyNativeHarnessBackupStampAsync } from "./native-harness-backup-stamp.js";
@@ -39,7 +40,7 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 // The Runner speaks the app-server protocol to the Pi facade. Only that external process is a fixture.
-async function installProvider(pack: string, workspace: string, history: string, mapped: boolean, failTurn: boolean) {
+async function installProvider(pack: string, workspace: string, history: string, mapped: boolean, turnOption: string) {
   const nodePath = "node_modules/node/bin/node", lock = "pnpm-lock.yaml";
   await mkdir(join(pack, "dist/cli"), { recursive: true });
   await mkdir(dirname(join(pack, nodePath)), { recursive: true });
@@ -49,7 +50,7 @@ async function installProvider(pack: string, workspace: string, history: string,
     `#!/bin/sh\nset -eu\nmkdir -p '${dirname(history)}'\nprintf '%s\\n' '{"turn":1}' > '${history}'\n` +
     `cd '${dirname(history)}'\nmkdir -p empty\nchmod 600 session.jsonl\nln -sf session.jsonl latest\ncd - >/dev/null\n` +
     (mapped ? `chmod 755 '${dirname(history)}/empty'\nprintf 'fixture' > '${dirname(history)}/notes'\nchmod 644 '${dirname(history)}/notes'\n` : "") +
-    `exec '${fakeCodexAppServer}' --state-file '${workspace}/provider.json' --terminal-result-file '${workspace}/result.json' --durable-turn-ids${failTurn ? " --fail-turn-immediately" : ""}\n`, { mode: 0o755 });
+    `exec '${fakeCodexAppServer}' --state-file '${workspace}/provider.json' --terminal-result-file '${workspace}/result.json' --durable-turn-ids${turnOption}\n`, { mode: 0o755 });
   const artifact = async (path: string) => ({ path, sha256: await sha256FileStreamed(join(pack, path)) });
   const distDigest = await sha256DirectoryTreeStreamed(join(pack, "dist"), path => new Error(path));
   const dist = { path: "dist", sha256: distDigest };
@@ -96,7 +97,7 @@ async function treeBytes(root: string) {
   return bytes;
 }
 
-function sandbox(runnerPort: number, refuseChecksum: boolean, applyFileMode: boolean,
+function sandbox(runnerPort: number, refuseChecksum: boolean, applyFileMode: boolean, gone: () => boolean,
   copied: (target: string) => Promise<void>, reserve: (source: string) => Promise<void>): CommandManagedRuntimeRunner {
   const sync: NonNullable<CommandManagedRuntimeRunner["syncOut"]> = async operations => {
     const results = [];
@@ -124,6 +125,7 @@ function sandbox(runnerPort: number, refuseChecksum: boolean, applyFileMode: boo
   };
   return { syncIn: sync, syncOut: sync, async execute({ command, args = [], cwd, env, stdin, timeoutMs }) {
     const startedAt = new Date().toISOString();
+    if (gone()) throw new Error("sandbox is not running");
     if (refuseChecksum && args[2] === "paperclip-handover-checksum") throw new Error("checksum command unavailable");
     // Each sandbox has its own ingress port. Give this local one an unused loopback port.
     if (args[2] === "paperclip-runner-launch") args = args.map((value, i) => args[i - 1] === "--listen-port" ? String(runnerPort) : value);
@@ -147,11 +149,13 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
   const environment = nativeRestartFixture();
   realProcessIt.each(["overlap", "changed journal", "changed history", "changed mode", "changed link", "new empty directory",
     "checksum unavailable", "new owner", "after", "mapped overlap", "mapped changed mode", "mapped after",
-    "one transfer capacity", "slow cleanup", "turn failed", "agent files unsaved", "opened again", "Runner lost at the turn's end"])(
+    "one transfer capacity", "slow cleanup", "turn failed", "agent files unsaved", "opened again", "Runner lost at the turn's end",
+    "stopped", "stopped as its Runner was lost", "stopped with its sandbox"])(
     "hands over the exact suspended tree: %s", async variant => {
     const mapped = variant.startsWith("mapped "), scenario = variant.replace(/^mapped /, "");
     // These sessions close at the end of their own turn, before the run is settled, and are never idle.
-    const closesWithTurn = ["turn failed", "agent files unsaved", "opened again", "Runner lost at the turn's end"].includes(scenario);
+    const stopped = scenario.startsWith("stopped");
+    const closesWithTurn = stopped || ["turn failed", "agent files unsaved", "opened again", "Runner lost at the turn's end"].includes(scenario);
     const providerKey = mapped ? "boat" : "test-container";
     const { companyId, agentId, runtimeRoot } = environment.current;
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(randomUUID());
@@ -161,7 +165,8 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
     const remoteState = join(runtime, "sessions", hash(native.normalizedSessionId), "runner");
     const environmentId = randomUUID(), leaseId = randomUUID(), providerLeaseId = randomUUID();
     const history = join("pi-sessions", hash(native.normalizedSessionId), "session.jsonl");
-    await installProvider(pack, workspace, join(remoteState, history), mapped, scenario === "turn failed");
+    await installProvider(pack, workspace, join(remoteState, history), mapped,
+      scenario === "turn failed" ? " --fail-turn-immediately" : stopped ? " --hold-turn" : "");
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
     const runtimeContext = nativeRuntimeContextFixture();
@@ -192,7 +197,8 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
     let release!: () => void, staged: string | undefined, watcher: FSWatcher | undefined;
     let capacity = 0, rejectedCopies = 0, advancedDuringCleanup = false;
     const proceed = new Promise<void>(resolve => { release = resolve; });
-    const runner = sandbox(tunnel.runnerPort, scenario === "checksum unavailable", mapped, async target => {
+    let sandboxGone = false;
+    const runner = sandbox(tunnel.runnerPort, scenario === "checksum unavailable", mapped, () => sandboxGone, async target => {
       const warm = target.includes("/warm/.pending-");
       captures.push(warm ? "warm" : "suspended");
       if (warm) { staged = target; await proceed; }
@@ -220,7 +226,7 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
       const run = (turn: typeof execution, runnerInstanceId: string) => executePaperclipNativeSession({ db, execution: turn, useRunnerd: true, runnerInstanceId,
         runnerIngressAuthorized: true, runnerRemoteBinaryPath: defaultCapabilityRunnerdBinary(), runnerRemoteProviderPackPath: pack,
         runnerEnvironment: { PATH: process.env.PATH! }, runnerExecutionTarget: target, turnTimeoutMs: 30_000,
-        instructionWorkingCopy: closesWithTurn && scenario !== "turn failed" ? {
+        instructionWorkingCopy: closesWithTurn && !stopped && scenario !== "turn failed" ? {
           hasChanges: async () => turn === execution, collectStopped: async () => {},
           checkpointWarm: async () => {
             if (turn !== execution) return true;
@@ -272,7 +278,19 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         const lost = scenario === "Runner lost at the turn's end";
         await db.update(heartbeatRuns).set({ startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
         const turn = run(execution, native.runnerInstanceId);
-        if (lost) await expect(turn).rejects.toThrow("runner did not durably suspend before checkpoint");
+        if (stopped) {
+          // A person stops the run in its turn. The runtime closes this session itself, without a warm close.
+          const ended = turn.then(() => undefined, () => undefined);
+          await waitForCondition("the turn", async () => (await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+            .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.started")))).length > 0, 20_000);
+          const runnerPid = Number((await readFile(join(remoteState, "runner-process.identity"), "utf8")).split("\n")[1]);
+          if (scenario !== "stopped") process.kill(runnerPid, "SIGKILL");
+          if (scenario === "stopped with its sandbox") sandboxGone = true;
+          await cancelNativeSession(runId, "Stopped by a person").catch(() => undefined);
+          await ended;
+          await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+          expect(idleWarmNativeSessionOwners().some(owner => owner.runId === runId)).toBe(false);
+        } else if (lost) await expect(turn).rejects.toThrow("runner did not durably suspend before checkpoint");
         else {
           expect(await turn).toMatchObject({ exitCode: scenario === "turn failed" ? 1 : 0, timedOut: false });
           // Settlement clears what the coordinator row said of the close, and only then does a waiting run ask for it.
@@ -283,14 +301,16 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
         // last run that succeeded. After a failed turn or a lost Runner that is an earlier one.
         const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
         const [settled] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-        const askedId = lost || scenario === "turn failed" ? randomUUID() : runId;
+        const askedId = lost || stopped || scenario === "turn failed" ? randomUUID() : runId;
         const row = { ...ended!, wakeupRequestId: null, errorCode: null, error: null };
         const thread = (ended!.runnerProfileJson as { sessionCheckpoint?: { providerSessionId?: string } }).sessionCheckpoint?.providerSessionId;
         if (askedId !== runId) {
           const earlier = new Date(Date.now() - 60_000);
           await db.insert(heartbeatRuns).values({ ...row, id: askedId, status: "succeeded", createdAt: earlier, startedAt: earlier, finishedAt: new Date() });
           await db.insert(nativeRunFinalizations).values({ runId: askedId, companyId, issueId, phase: "committed", controllerBootId: settled!.controllerBootId,
-            controllerPid: settled!.controllerPid, controllerHostHash: settled!.controllerHostHash, controllerProcessStartedAt: settled!.controllerProcessStartedAt });
+            controllerPid: settled!.controllerPid, controllerHostHash: settled!.controllerHostHash, controllerProcessStartedAt: settled!.controllerProcessStartedAt,
+            // Before a stopped run, that session was closed with a record: only the stopped run's own can still be open.
+            ...(stopped ? { failureDetail: { warmSessionClosed: { controllerBootId: settled!.controllerBootId, at: new Date().toISOString() } } } : {}) });
         }
         // This process stands for both servers, so the session's rows carry another boot while the waiting run reads them.
         const waitsOn = async () => {
@@ -308,6 +328,21 @@ describeEmbeddedPostgres("warm Pi capture during hand-over", () => {
           return owner;
         };
         const waitEnds = (ms: number) => waitForCondition("the end of the wait", async () => await waitsOn() === null, ms);
+        if (stopped) {
+          if (scenario === "stopped with its sandbox") {
+            // Nobody can look into a sandbox that is gone. The provider's receipt that it stopped is the proof, once it is there.
+            expect(await waitsOn()).toBe(runId);
+            await requestHandover(runId);
+            await expect(waitEnds(1_000)).rejects.toThrow("Timed out waiting for the end of the wait");
+            const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+            await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success", metadata: { ...lease!.metadata,
+              remoteExecutionTermination: remoteTerminationReceipt(lease!, { providerLeaseId, state: "stopped" }) } }).where(eq(environmentLeases.id, leaseId));
+            await requestHandover(runId);
+          }
+          // The person's next message needs no question to this server: the run's own row says that its session is over.
+          await waitEnds(2_000);
+          return;
+        }
         expect(await waitsOn()).toBe(askedId);
         await requestHandover(askedId);
         // A lost Runner saved nothing, so nobody may take the session for closed.

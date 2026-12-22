@@ -10,16 +10,16 @@ import { defaultCapabilityRunnerdBinary, expectTurnStarted, fakeCodex, fakeCodex
 
 // The receipt of a close (onCloseSettled) lets another controller take the conversation up at once, so it may only be given
 // when the Runner suspended, the settled checkpoint is saved and the Runner is gone. Real Runner, real PRP socket; the provider
-// is a fixture.
+// is a fixture. A close without it may still say that the Runner is gone (onRunnerGone), unless its checkpoint can be saved again.
 const closes = {
-  "after a completed turn": { provider: [], receipts: 1 },
-  "after a failed turn": { provider: ["--fail-turn-immediately"], receipts: 1 },
-  "after a checkpoint that was saved only the second time": { provider: [], receipts: 1 },
-  "after a checkpoint that was never saved": { provider: [], receipts: 0 },
-  "after the Runner was lost in its turn": { provider: ["--linger-after-turn-start"], receipts: 0 },
-  "after a Runner that stopped answering, whose stop was refused": { provider: [], receipts: 0 },
-  "that keeps the state in the caller's directory, without checkpoints": { provider: [], receipts: 1 },
-  "that keeps the state only in its own temporary directory, which it removes": { provider: [], receipts: 0 },
+  "after a completed turn": { provider: [], receipts: 1, gone: 0 },
+  "after a failed turn": { provider: ["--fail-turn-immediately"], receipts: 1, gone: 0 },
+  "after a checkpoint that was saved only the second time": { provider: [], receipts: 1, gone: 0 },
+  "after a checkpoint that was never saved": { provider: [], receipts: 0, gone: 0 },
+  "after the Runner was lost in its turn": { provider: ["--linger-after-turn-start"], receipts: 0, gone: 1 },
+  "after a Runner that stopped answering, whose stop was refused": { provider: [], receipts: 0, gone: 0 },
+  "that keeps the state in the caller's directory, without checkpoints": { provider: [], receipts: 1, gone: 0 },
+  "that keeps the state only in its own temporary directory, which it removes": { provider: [], receipts: 0, gone: 1 },
 } as const;
 const refusedStop: keyof typeof closes = "after a Runner that stopped answering, whose stop was refused";
 
@@ -44,6 +44,7 @@ it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeo
       };
     },
     onCloseSettled: () => { steps.push("receipt"); },
+    onRunnerGone: () => { steps.push("gone"); },
     onCloseTimings: () => { steps.push("timings"); },
   });
   const { transport } = bundle;
@@ -79,6 +80,9 @@ it.skipIf(process.platform === "win32").each(Object.keys(closes) as (keyof typeo
       else expect(second).toBe("closed");
     } else expect(first).toBe("closed");
     expect(receipts()).toBe(closes[close].receipts);
+    // Told just after the close, which does not wait for it.
+    if (closes[close].gone) await vi.waitFor(() => expect(steps).toContain("gone"), { timeout: 5_000, interval: 10 });
+    else expect(steps).not.toContain("gone");
     if (receipts() && checkpoints) expect(steps.slice(0, steps.indexOf("receipt"))).toContain("saved settled");
     else expect(steps).not.toContain("saved settled");
     // What a crash stop reports as well, and why it is no receipt.
@@ -139,7 +143,7 @@ it.skipIf(process.platform === "win32").each(Object.keys(takenOver) as (keyof ty
         if (suspended && end === "that cannot be probed any more") throw new Error("fixture: probe unavailable");
         return alive();
       } },
-      onCloseSettled: () => { steps.push("receipt"); } });
+      onCloseSettled: () => { steps.push("receipt"); }, onRunnerGone: () => { steps.push("gone"); } });
     await adopted.transport.request("thread/read", {});
     expect(takenOverBy).not.toBeNull();
     steps.length = 0;

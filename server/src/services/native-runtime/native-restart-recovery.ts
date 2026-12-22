@@ -188,6 +188,8 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
  * Fork: `closedBy` names the run that held the session when it closed, if that is not the run the record stands on.
  */
 export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string;
+  /** The claim that held the session. A later claim of the same run may open it again. */
+  controllerGeneration?: number;
   closedBy?: { runId: string; at: Date } }) {
   const { closedBy } = input;
   const closed = { controllerBootId: input.controllerBootId, at: (closedBy?.at ?? new Date()).toISOString(),
@@ -195,7 +197,8 @@ export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: s
   await db.update(nativeRunFinalizations)
     .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
-      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
+      input.controllerGeneration === undefined ? undefined : eq(nativeRunFinalizations.controllerGeneration, input.controllerGeneration)));
 }
 
 /** True when the live controller that holds this run's warm session has recorded that it closed it. */
