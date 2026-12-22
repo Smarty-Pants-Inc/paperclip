@@ -1001,6 +1001,7 @@ export type {
   CompanySecretProviderConfig,
   SecretProviderConfigPayload,
   SecretProviderConfigHealthDetails,
+  OnePasswordProviderHealthFacts,
   SecretProviderConfigHealthResponse,
   SecretProviderConfigDiscoveryCandidate,
   SecretProviderConfigDiscoveryPreviewResult,
