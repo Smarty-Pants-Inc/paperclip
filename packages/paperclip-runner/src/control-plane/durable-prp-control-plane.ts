@@ -60,7 +60,7 @@ import {
   type DurableWarmRunTransition,
 } from "./prp-transport-types.js";
 import { crashPoint } from "../crash-point.js";
-import { interruptedToolCallbackOutcome, toolCallbackOwnedByThisProcess } from "./orphaned-tool-callback.js";
+import { interruptedToolCallbackOutcome, unansweredToolCallbackOutcome, toolCallbackOwnedByThisProcess } from "./orphaned-tool-callback.js";
 import { runnerVersionCanResume } from "../contracts/runner-version.js";
 
 const protocol = "paperclip.runner";
@@ -3388,11 +3388,15 @@ export class DurablePrpControlPlane {
   #runnerDisconnectedAt: number | null = null;
   #connectionProcessing = new Map<AuthorityConnection, Promise<void>>();
   #connectionLeaseFailure: DurablePrpConnectionLeaseFailure | null = null;
-  #pendingSemanticCalls = new Set<string>();
+  /** Fork: each running callback with the run identity that admitted it. A warm Runner's next run replaces
+   * `#identity`; the Runner has then expired the earlier run's open calls, so they are not this run's debt. */
+  #pendingSemanticCalls = new Map<string, DurableRecoveryIdentity>();
   /** Result command ids whose callback this instance dispatched live and has
    * not journaled a result for. A queued result removes its id, so only
    * in-flight and failed dispatches remain. */
   #liveDispatchedSemanticCalls = new Set<string>();
+  /** Fork: calls this controller journaled as unanswered at close; a late answer to one is dropped. */
+  #settledUnansweredCalls = new Set<string>();
   #semanticCallbacksRetired = false;
   #queuedCommandResults = new Map<string, { count: number; queuedAt: number }>();
   #inboundFrameSettledAt = 0;
@@ -4219,7 +4223,7 @@ export class DurablePrpControlPlane {
       if (typeof semantic.callId !== "string" || typeof semantic.operationId !== "string") continue;
       const commandId = semanticToolCommandId(identity.runId, semantic.callId);
       if (this.#pendingSemanticCalls.has(commandId) || this.#getCommand(commandId)) continue;
-      this.#pendingSemanticCalls.add(commandId);
+      this.#pendingSemanticCalls.set(commandId, identity);
       try {
         // The result's digest is taken from the journal input before the callback runs. The callback gets
         // a copy, so it cannot edit the journal record the checkpoint holds, and an edit to its copy cannot
@@ -4361,11 +4365,72 @@ export class DurablePrpControlPlane {
     return Math.max(0, now - this.#runnerDisconnectedAt);
   }
 
+  /** Fork: callbacks still running for the current run. */
+  #runningSemanticCallCount(): number {
+    let count = 0;
+    for (const owner of this.#pendingSemanticCalls.values()) if (owner === this.#identity) count += 1;
+    return count;
+  }
+
+  /**
+   * Fork: the current run's calls that nothing can use an answer to any more: this controller dispatched them, no
+   * result is journaled, and the provider turn that issued them has closed. Empty while anything else is unsettled
+   * (an open turn's call, a result on its way to the Runner, a failed dispatch), which keeps its own wait.
+   */
+  #unansweredClosedTurnCalls(): Array<{ commandId: string; event: PrpEvent; semantic: Record<string, unknown> & { callId: string; operationId: string } }> {
+    if (this.#semanticResultPersistenceFailed || this.#semanticCallbacksRetired || this.#retainsSourceInputs()) return [];
+    if (this.#store.state.commands.some(command => command.type === "semantic_tool.result" && command.status !== "completed")) return [];
+    const events = this.#store.state.committedEvents;
+    const lastTurnStart = events.findLastIndex(event => event.eventType === "turn.started");
+    const lastTurnEnd = events.findLastIndex(event =>
+      ["turn.completed", "turn.failed", "turn.interrupted", "turn.cancelled"].includes(event.eventType));
+    const calls: Array<{ commandId: string; event: PrpEvent; semantic: Record<string, unknown> & { callId: string; operationId: string } }> = [];
+    for (const [index, saved] of events.entries()) {
+      if (!unsettledSemanticInput(saved, this.#store.state)) continue;
+      const event = saved.envelope.payload as PrpEvent;
+      const semantic = (event.payload as Record<string, unknown> | undefined)?.semantic_tool as Record<string, unknown> | undefined;
+      if (lastTurnStart > lastTurnEnd || index > lastTurnEnd
+        || typeof semantic?.callId !== "string" || typeof semantic.operationId !== "string") return [];
+      const commandId = semanticToolCommandId(this.#identity.runId, semantic.callId);
+      if (this.#pendingSemanticCalls.get(commandId) !== this.#identity || this.#getCommand(commandId)) return [];
+      calls.push({ commandId, event, semantic: semantic as Record<string, unknown> & { callId: string; operationId: string } });
+    }
+    return calls;
+  }
+
+  /** Fork: true when the only thing between this run and settled tool results is calls a closed turn left unanswered. */
+  awaitsOnlyClosedTurnCalls(): boolean {
+    return this.#unansweredClosedTurnCalls().length > 0;
+  }
+
+  /**
+   * Fork: at close, journal each such call as unanswered, its outcome unknown. The Runner does the same when the next
+   * run attaches (`expire_closed_turn_calls`); a close that retires the Runner never gets there. The callback is not
+   * stopped or repeated, and its late answer is dropped. Returns how many calls it settled.
+   */
+  settleUnansweredClosedTurnCalls(): number {
+    const calls = this.#unansweredClosedTurnCalls();
+    const identity = this.#identity;
+    for (const { commandId, event, semantic } of calls) {
+      const outcome = unansweredToolCallbackOutcome();
+      this.queueCommand("semantic_tool.result", {
+        callId: semantic.callId, operationId: semantic.operationId,
+        sourceEventId: event.sourceEventId, sourceEventType: event.eventType,
+        correlation: { runId: identity.runId, normalizedSessionId: identity.normalizedSessionId,
+          turnId: identity.turnId, itemId: event.itemId ?? identity.itemId },
+        inputDigest: canonicalDigest(semantic.input), result: outcome.result, isError: true,
+      }, commandId, true);
+      this.#settledUnansweredCalls.add(commandId);
+      this.#pendingSemanticCalls.delete(commandId);
+    }
+    return calls.length;
+  }
+
   /** A reusable close requires every admitted callback's exact durable result. */
   semanticToolResultsSettled(): boolean {
     return (
       !this.#semanticResultPersistenceFailed &&
-      this.#pendingSemanticCalls.size === 0 &&
+      this.#runningSemanticCallCount() === 0 &&
       !this.#store.state.commands.some(
         (command) =>
           command.type === "semantic_tool.result" &&
@@ -4385,6 +4450,7 @@ export class DurablePrpControlPlane {
     return {
       persistenceFailed: this.#semanticResultPersistenceFailed,
       failures: this.#semanticResultFailures,
+      callbacksRunning: this.#runningSemanticCallCount(),
       pending: pending.map((entry) => {
         const event = entry.envelope.payload as Record<string, unknown>;
         const payload = event.payload as Record<string, unknown>;
@@ -6713,7 +6779,7 @@ export class DurablePrpControlPlane {
     // Reserve the original callback before exposing its checkpoint wait to
     // recovery. A missing saved outcome must never suppress first dispatch.
     if (ownsLiveDispatch) {
-      this.#pendingSemanticCalls.add(liveCommandId!);
+      this.#pendingSemanticCalls.set(liveCommandId!, identity);
       this.#liveDispatchedSemanticCalls.add(liveCommandId!);
     }
     let dispatched = false;
@@ -6749,6 +6815,12 @@ export class DurablePrpControlPlane {
         };
         const queueResult = (result: unknown, isError: boolean): void => {
           if (this.#semanticCallbacksRetired) return;
+          // Fork: an answer that comes after its run was replaced, or after the close journaled this call as
+          // unanswered, has no waiter. Queued, it would fail in the Runner and block every later close.
+          if (this.#identity !== identity || this.#settledUnansweredCalls.has(commandId)) {
+            this.#liveDispatchedSemanticCalls.delete(commandId);
+            return;
+          }
           try {
             // Retain the full input once in its canonical event. Copying a
             // large write into its result command can exceed the wire bound

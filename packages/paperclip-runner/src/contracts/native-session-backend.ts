@@ -191,6 +191,9 @@ export function isSemanticToolOutcomeUnknownError(error: unknown): error is Sema
   return error instanceof Error && "code" in error && error.code === "semantic_tool_outcome_unknown";
 }
 
+/** Fork: the four proofs a close needs before a checkpoint. A refusal carries the first one missing, in this order. */
+export type NativeSessionCloseProof = "suspended" | "tool_results_settled" | "provider_drained" | "final_provider_state";
+
 /** The exact close owner has torn down its controller without proving suspension. */
 export class NativeSessionCloseUnrecoverableError extends Error {
   readonly code = "native_session_close_unrecoverable";
@@ -199,6 +202,8 @@ export class NativeSessionCloseUnrecoverableError extends Error {
     readonly settlement?: Record<string, unknown>,
     /** Exact durable results exist for every admitted Core tool callback. */
     readonly semanticToolsSettled = false,
+    /** Fork: a fixed word, never provider output. The message stays as it is: saved run errors are matched on it. */
+    readonly missingProof?: NativeSessionCloseProof,
   ) {
     super(
       "provider_transport_failed: runner did not durably suspend before checkpoint",

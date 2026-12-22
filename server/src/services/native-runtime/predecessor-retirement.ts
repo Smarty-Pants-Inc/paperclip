@@ -1,3 +1,5 @@
+import { NativeSessionCloseUnrecoverableError } from "../../vendor/paperclip-runner/index.js";
+
 /**
  * A new run on a reused sandbox must first retire the previous run's warm
  * Runner there. When that retirement stays unproven (its close failed, or its
@@ -20,8 +22,10 @@ export class NativePredecessorRetirementUnprovenError extends Error {
     readonly providerLeaseId: string | null,
     cause: unknown,
   ) {
+    // Fork: a refused close says which of its four proofs was missing, as one fixed word.
+    const missing = cause instanceof NativeSessionCloseUnrecoverableError && cause.missingProof ? `; missing proof: ${cause.missingProof}` : "";
     super(`The previous run's session on this sandbox could not be retired (${
-      cause instanceof Error ? cause.message : String(cause)}).`, { cause });
+      cause instanceof Error ? cause.message : String(cause)}${missing}).`, { cause });
     this.name = "NativePredecessorRetirementUnprovenError";
   }
 }

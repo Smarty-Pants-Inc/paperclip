@@ -93,6 +93,25 @@ export function interruptedToolCallbackOutcome(): CallbackOutcome {
   };
 }
 
+/** Fork: the code the Runner itself gives a call that a closed provider turn left unanswered (`provider_bridge.rs`). */
+export const TOOL_RESULT_EXPIRED_CODE = "semantic_tool_result_expired";
+
+/** Fork: the result journaled at close for a call whose provider turn ended before its answer came. It claims no outcome. */
+export function unansweredToolCallbackOutcome(): CallbackOutcome {
+  return {
+    isError: true,
+    result: {
+      error: {
+        code: TOOL_RESULT_EXPIRED_CODE,
+        outcome: "unknown",
+        retryable: false,
+        message: "The turn ended before this Paperclip tool call was answered. "
+          + "It may or may not have taken effect. Check the current state before you repeat it.",
+      },
+    },
+  };
+}
+
 /**
  * Resolve a saved callback that has no journaled result.
  *

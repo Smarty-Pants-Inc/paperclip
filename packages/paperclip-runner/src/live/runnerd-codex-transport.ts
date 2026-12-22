@@ -1678,6 +1678,17 @@ function runnerProcessReconnectGraceMs(options: CapabilityRunnerdCodexTransportO
   return options.runnerProcessReconnectGraceMs ?? options.runnerReconnectGraceMs;
 }
 
+/** Fork: whether this provider's Runner backend accepts a tool result after the turn that asked for it has closed
+ * (`settled_after_turn` in `provider_backend.rs`). The ACPX and managed backends keep their own rules. */
+function providerSettlesCallsAfterTurn(provider: CapabilityRunnerdCodexTransportOptions["provider"]): boolean {
+  return provider === undefined || provider === "codex" || provider === "pi_rpc" || provider === "opencode";
+}
+
+/** Fork: the last third of the preparation budget, at most 2.5 s, stays free for the settlement and the drain. */
+function closedTurnAnswerDeadline(closeStartedAt: number, preparationDeadline: number): number {
+  return preparationDeadline - Math.min(2_500, Math.ceil((preparationDeadline - closeStartedAt) / 3));
+}
+
 function runnerCloseDeadlines(
   startedAtMs: number,
   graceMs: number,
@@ -6791,11 +6802,21 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // Let an already-admitted tool result reach its original provider
         // before turn.stop can retire that tool-call identity. This shares the
         // close preparation deadline; a stuck callback never stalls cleanup.
+        // Fork: a call whose provider turn has already closed can reach no provider. Its wait ends early enough to
+        // journal it as unanswered, for the Runner to acknowledge that, and for the drain below to be asked at all:
+        // a tool that never answered used to spend this whole budget and leave a cleanly suspended Runner refused.
+        const answerDeadline = closedTurnAnswerDeadline(closeStartedAt, preparationDeadline);
+        let unansweredSettled = !providerSettlesCallsAfterTurn(this.options.provider);
         while (
           !preStartupConnectedFailure &&
           !this.#core.semanticToolResultsSettled() && !cleanupProviderStopConfirmed &&
           Date.now() < preparationDeadline
         ) {
+          if (!unansweredSettled && Date.now() >= answerDeadline && this.#core.awaitsOnlyClosedTurnCalls()) {
+            unansweredSettled = true;
+            const settled = this.#core.settleUnansweredClosedTurnCalls();
+            this.#diagnostic(`closed provider turn left ${settled} tool call(s) unanswered; journaled with an unknown outcome before runner suspension`);
+          }
           this.#pumpEventsSafely();
           await new Promise((resolveWait) => setTimeout(resolveWait, 5));
         }
@@ -7057,8 +7078,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }
         // Sample after ingress retirement and its drain. A result observed before
         // that barrier cannot rule out one last admitted tool callback.
-        throw new NativeSessionCloseUnrecoverableError(
-          settlement, this.#core?.semanticToolResultsSettled() === true,
+        const semanticToolsSettled = this.#core?.semanticToolResultsSettled() === true;
+        throw new NativeSessionCloseUnrecoverableError(settlement, semanticToolsSettled,
+          // Fork: name the proof the others wait on. Unsettled tool results also leave the provider undrained.
+          !runnerSuspended ? "suspended"
+            : !semanticToolsSettled && !cleanupProviderStopConfirmed ? "tool_results_settled"
+              : !providerDrained || !preparationConfirmed ? "provider_drained" : "final_provider_state",
         );
       }
       if (!preparationConfirmed) {

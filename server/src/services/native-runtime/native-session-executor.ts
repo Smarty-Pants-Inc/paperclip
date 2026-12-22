@@ -1444,11 +1444,13 @@ const WARM_CLOSE_FAILURE_CODES = new Set([
 
 /** A close failure for a log line: an allowlisted code and the recovery stage and reason, never its text
  * (which can carry paths or provider output). */
-export function warmCloseFailureFields(error: unknown): { failureCode: string; closeStage: string | null; closeReason: string | null } {
+export function warmCloseFailureFields(error: unknown): { failureCode: string; closeStage: string | null; closeReason: string | null; closeMissingProof?: string } {
   const remote = readRemoteRunnerRecoveryError(error);
   const message = error instanceof Error ? error.message : "";
   return { failureCode: WARM_CLOSE_FAILURE_CODES.has(message) ? message : "unknown",
-    closeStage: remote?.stage ?? null, closeReason: remote?.reason ?? null };
+    closeStage: remote?.stage ?? null, closeReason: remote?.reason ?? null,
+    // Fork: which of the close's four proofs was missing: one fixed word.
+    ...(error instanceof NativeSessionCloseUnrecoverableError && error.missingProof ? { closeMissingProof: error.missingProof } : {}) };
 }
 
 export function describeWarmCloseFailure(error: unknown): string {
