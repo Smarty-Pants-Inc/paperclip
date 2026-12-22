@@ -12,7 +12,7 @@ import { pipeline as streamPipeline, Readable, Transform } from "node:stream";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { companyMemberships, executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
-import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
+import { createLocalEncryptedCipher, localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
 import type { StoredSecretVersionMaterial } from "../secrets/types.js";
 import type { StorageService } from "../storage/types.js";
 import { abortSnapshotAttemptUploads, notifyRemoteWorkspaceSnapshots, snapshotAttemptKeys, REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS } from "./remote-workspace-snapshot-retention.js";
@@ -94,7 +94,11 @@ async function verifyStoredSize(storage: StorageService, ref: WorkspaceSnapshotR
 
 /** Whether a save's stored object is there with its recorded size, and its key opens. Throws when the store can't answer. */
 export async function storedWithKey(storage: StorageService, ref: WorkspaceSnapshotRef): Promise<boolean> {
-  if (!await snapshotKey(ref).catch(() => null)) return false;
+  try { await snapshotKey(ref, BASE_INVALID); }
+  catch (error) {
+    if (error instanceof Error && error.message === BASE_INVALID) return false;
+    throw error;
+  }
   const head = await storage.headObject(ref.companyId, ref.objectKey);
   return head.exists && head.contentLength === ref.byteSize;
 }
@@ -523,13 +527,20 @@ async function uploadVerifiedWorkspaceSnapshot(input: WorkspaceSnapshotUpload, v
   } finally { await rm(scratch, { recursive: true, force: true }); }
 }
 
-async function snapshotKey(ref: WorkspaceSnapshotRef) {
+async function snapshotKey(ref: WorkspaceSnapshotRef, invalid?: string) {
   validateReference(ref);
-  const wrapped = JSON.parse(await localEncryptedProvider.resolveVersion({ material: ref.key, externalRef: null }));
-  if (wrapped.schema !== KEY_SCHEMA || wrapped.companyId !== ref.companyId || wrapped.workspaceId !== ref.workspaceId
-    || wrapped.id !== ref.id || wrapped.generation !== ref.generation || !/^[a-f0-9]{64}$/.test(wrapped.plaintextSha256 ?? "")
-    || !Number.isSafeInteger(wrapped.plaintextBytes) || wrapped.plaintextBytes < 0) failure("key_binding_invalid");
-  return wrapped;
+  // Loading the server's key can fail independently of both saves. Only classify damage after that I/O succeeds.
+  const cipher = createLocalEncryptedCipher("read");
+  try {
+    const wrapped = JSON.parse(cipher.decrypt(ref.key));
+    if (wrapped.schema !== KEY_SCHEMA || wrapped.companyId !== ref.companyId || wrapped.workspaceId !== ref.workspaceId
+      || wrapped.id !== ref.id || wrapped.generation !== ref.generation || !/^[a-f0-9]{64}$/.test(wrapped.plaintextSha256 ?? "")
+      || !Number.isSafeInteger(wrapped.plaintextBytes) || wrapped.plaintextBytes < 0) failure("key_binding_invalid");
+    return wrapped;
+  } catch (cause) {
+    if (!invalid) throw cause;
+    throw new Error(invalid, { cause });
+  }
 }
 
 export async function assertWorkspaceSnapshotKeyReadable(reference: WorkspaceSnapshotRef): Promise<void> {
@@ -936,7 +947,7 @@ async function assertDeltaComplete(input: WorkspaceSnapshotUpload, row: Snapshot
  * download that a store cut short looks the same. Everything else, such as an outage or a cancel, keeps its own error.
  */
 export async function unlessDamaged<T>(name: string, reference: WorkspaceSnapshotRef, read: () => Promise<T>): Promise<T> {
-  await snapshotKey(reference).catch(cause => { throw new Error(name, { cause }); });
+  await snapshotKey(reference, name);
   for (let attempt = 1; ; attempt++) {
     try { return await read(); } catch (error) {
       const missing = (error as { status?: unknown } | null)?.status === 404;

@@ -351,6 +351,85 @@ describe("a save that leaves out what the workspace's last whole save has", () =
     expect(await fs.readFile(path.join((await work.start()).root, "b"), "utf8")).toBe("b");
   }, 180_000);
 
+  it.each(["box", "folder"])("keeps an uploaded delta when its base disappears and the %s is gone", async missing => {
+    const work = await wholeSaved(), run = await work.start(work.box);
+    await fs.writeFile(path.join(run.root, "b"), "only in the upload");
+    const row = async () => (await db.select().from(snapshots).where(eq(snapshots.sourceRunId, run.runId)))[0]!;
+    await expect(run.save({ allowDelta: true, assertOwned: async () => {
+      if ((await row())?.status === "uploaded") throw new Error("publication interrupted");
+    } })).rejects.toThrow("publication interrupted");
+    const uploaded = await row(), file = await objectPath(work.base);
+    expect(uploaded.format).toBe(DELTA_WORKSPACE_ARCHIVE_FORMAT);
+    await fs.rename(file, file + ".away");
+    const source = missing === "box" ? path.dirname(path.dirname(run.root)) : run.root;
+    await fs.rename(source, source + ".away");
+    await expect(run.save({ allowDelta: true })).rejects.toThrow();
+    expect(await row()).toMatchObject({ status: "uploaded", baseSnapshotId: work.base, objectKey: uploaded.objectKey });
+    await fs.rename(file + ".away", file);
+    const { snapshotId } = await run.save({ allowDelta: true });
+    expect(await save(snapshotId)).toMatchObject({ status: "committed", baseSnapshotId: work.base, objectKey: uploaded.objectKey });
+    expect(await fs.readFile(path.join((await work.start()).root, "b"), "utf8")).toBe("only in the upload");
+  }, 180_000);
+
+  it("retries a key file read failure without declaring the base damaged", async () => {
+    const work = await deltaSaved();
+    // The test store normally uses an in-memory key. A directory in place of its key file gives a real read error.
+    const directory = await fs.mkdtemp(path.join(boxes.directory, "key-"));
+    const original = process.env.PAPERCLIP_SECRETS_MASTER_KEY, previous = process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+    try {
+      delete process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+      process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = directory;
+      const error = await refusedStart(work);
+      expect(error.message).not.toContain("_invalid");
+      expect(error.retryable).toBe(true);
+    } finally {
+      process.env.PAPERCLIP_SECRETS_MASTER_KEY = original!;
+      if (previous === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE;
+      else process.env.PAPERCLIP_SECRETS_MASTER_KEY_FILE = previous;
+    }
+    const restored = (await work.start()).root;
+    expect(await fs.readFile(path.join(restored, "notes.md"), "utf8")).toBe("new here\n".repeat(500));
+    expect(await objectNames(path.join(restored, "repo"))).toBe(await objectNames(work.repo));
+  }, 180_000);
+
+  it("retries an interrupted Git inventory instead of blaming the repository", async () => {
+    const work = await deltaSaved(), bin = await fs.mkdtemp(path.join(boxes.directory, "interrupt-"));
+    const original = process.env.PATH!;
+    // Deliver a real signal only to the inventory command. No exit status or Git output is fabricated.
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+case " $* " in *" --batch-all-objects "*) kill -TERM $$;; esac
+PATH=\${PATH#*:}
+exec git "$@"
+`, { mode: 0o755 });
+    try {
+      process.env.PATH = bin + path.delimiter + original;
+      const error = await refusedStart(work);
+      expect(error.message).toContain("step=sandbox_restore");
+      expect(error.message).not.toContain("invalid_git_repository");
+      expect(error.retryable).toBe(true);
+    } finally { process.env.PATH = original; }
+    const restored = await work.start();
+    expect(await git(path.join(restored.root, "repo"), "show", `${work.stash}:code.ts`)).toBe("a change that was stashed and dropped");
+  }, 180_000);
+
+  it("recovers a finished whole upload when the next attempt allows deltas", async () => {
+    const work = await wholeSaved(), run = await work.start(work.box);
+    await fs.writeFile(path.join(run.root, "b"), "whole");
+    // Interrupt the pending-to-uploaded transaction, after the real store has accepted the object.
+    await db.execute(sql`alter table execution_workspace_snapshots add constraint interrupt_upload
+      check (status <> 'uploaded') not valid`);
+    try { await expect(run.save()).rejects.toThrow(); }
+    finally { await db.execute(sql`alter table execution_workspace_snapshots drop constraint interrupt_upload`); }
+    const [pending] = await db.select().from(snapshots).where(eq(snapshots.sourceRunId, run.runId));
+    expect(pending).toMatchObject({ status: "pending", baseSnapshotId: null, metadata: { uploads: [{}] } });
+    const [attempt] = pending!.metadata!.uploads as { objectKey: string }[];
+    expect((await fs.stat(path.join(boxes.objects, attempt!.objectKey))).isFile()).toBe(true);
+    const { snapshotId } = await run.save({ allowDelta: true });
+    expect(await save(snapshotId)).toMatchObject({ status: "committed", format: WORKSPACE_ARCHIVE_FORMAT,
+      baseSnapshotId: null, objectKey: attempt!.objectKey });
+    expect(await fs.readFile(path.join((await work.start()).root, "b"), "utf8")).toBe("whole");
+  }, 180_000);
+
   it("is published after a lost reply, and is saved whole when its base was lost meanwhile", async () => {
     for (const lostBase of [false, true]) {
       const work = await wholeSaved(), run = await work.start(work.box);

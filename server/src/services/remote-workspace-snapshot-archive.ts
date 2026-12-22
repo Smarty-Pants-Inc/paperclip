@@ -78,7 +78,8 @@ export async function workspaceArchive(input: {
   countGitObjects?: boolean;
 }): Promise<{ schema: "paperclip.remote-workspace-archive.v1" | "paperclip.remote-workspace-archive.v2" | "paperclip.remote-workspace-archive.v3"; manifestDigest: string; byteSize: number; sha256: string; entries: number }> {
   const fs = await import("node:fs/promises");
-  const { createReadStream } = await import("node:fs");
+  // The sandbox can be older than the server. Early Node 18 has these flags only on node:fs.
+  const { constants, createReadStream } = await import("node:fs");
   const path = await import("node:path");
   const os = await import("node:os");
   const crypto = await import("node:crypto");
@@ -133,7 +134,7 @@ export async function workspaceArchive(input: {
   check();
   const hashFile = async (file: string) => {
     check();
-    const handle = await fs.open(file, fs.constants.O_RDONLY);
+    const handle = await fs.open(file, constants.O_RDONLY);
     try {
       const hash = crypto.createHash("sha256"), buffer = Buffer.allocUnsafe(1024 * 1024);
       let size = 0;
@@ -188,7 +189,15 @@ export async function workspaceArchive(input: {
     const names = gitCommand(repo, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"],
       (file, argv, options) => child.spawn(file, argv, { ...options, stdio: ["ignore", "pipe", "ignore"] }),
       { PATH: process.env.PATH, HOME: process.env.HOME });
-    const closed = new Promise<number | null>((resolve, reject) => { names.once("error", reject); names.once("close", resolve); });
+    const closed = new Promise<number>((resolve, reject) => {
+      names.once("error", reject);
+      names.once("close", (code, signal) => {
+        // Only Git's own verdict can reject a repository. A timeout or signal interrupted the check.
+        if (code === null || signal || names.killed) {
+          reject(Object.assign(new Error("Git inventory interrupted"), { signal, killed: names.killed }));
+        } else resolve(code);
+      });
+    });
     closed.catch(() => undefined);
     const digest = crypto.createHash("sha256"); let count = 0;
     for await (const bytes of names.stdout as AsyncIterable<Buffer>) {
@@ -316,7 +325,7 @@ export async function workspaceArchive(input: {
     // A non-blocking open never waits on a named pipe; only a regular file is read.
     const readSmall = async (file: string) => {
       check();
-      const handle = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK).catch(() => null);
+      const handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => null);
       if (!handle) return null;
       try {
         if (!(await handle.stat()).isFile()) return null;
@@ -416,7 +425,7 @@ export async function workspaceArchive(input: {
     const changed = (check: string, key: string) => failChanged(check, key, logicalPath ?? path.relative(captureRoot, source));
     check();
     if (!verifySource) {
-      const handle = await fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      const handle = await fs.open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = await handle.stat();
         if (!stat.isFile()) changed("file_open", "type");
@@ -434,7 +443,7 @@ export async function workspaceArchive(input: {
       } finally { await handle.close(); }
     }
     const original = await fs.lstat(source, { bigint: true });
-    const handle = await fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    const handle = await fs.open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const before = await handle.stat({ bigint: true });
       if (!before.isFile()) changed("file_open", "type");

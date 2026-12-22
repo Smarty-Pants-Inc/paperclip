@@ -825,13 +825,13 @@ export async function stageInitialWorkspaceCapture(target: RemoteWorkspaceTarget
 let archiveHelperProgram: string | undefined;
 const packedArchiveHelper = () => archiveHelperProgram ??= Buffer.from(packedNodeProgram(remoteWorkspaceArchiveScript())).toString("base64");
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
-  options: { measureTree?: boolean } = {}) {
+  options: { measureTree?: boolean; requireExistingRoot?: boolean } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
   const directory = path.posix.join(remoteCwd, ".paperclip-runtime", "workspace-snapshots", operationId);
   const helper = path.posix.join(directory, "archive.cjs");
   const install = String.raw`const fs=require('node:fs/promises'),path=require('node:path');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${TREE_SIZE_SCRIPT}(async()=>{
    const [root,dir,file,body,limitText]=process.argv.slice(1);let p='/';
-   for(const s of root.split('/').filter(Boolean)){p=path.join(p,s);await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
+   for(const s of root.split('/').filter(Boolean)){p=path.join(p,s);if(!${Boolean(options.requireExistingRoot)})await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
    for(const s of path.relative(root,dir).split('/')){p=path.join(p,s);await fs.mkdir(p,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const st=await fs.lstat(p);if(st.isSymbolicLink()||!st.isDirectory())throw Error('unsafe');}
    const existing=await fs.lstat(file).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(existing&&(!existing.isFile()||existing.isSymbolicLink()))throw Error('unsafe');
    const temp=file+'.'+require('node:crypto').randomUUID()+'.tmp';
@@ -922,6 +922,8 @@ export async function captureRemoteWorkspaceArchive(input: {
    */
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
   delta?: WorkspaceDeltaCapture;
+  /** Never create an empty source when replacing an uploaded archive. */
+  requireExistingRoot?: boolean;
 }) {
   try { return await captureSandboxWorkspaceArchive(input); }
   catch (error) {
@@ -1050,6 +1052,7 @@ async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
   delta?: WorkspaceDeltaCapture;
+  requireExistingRoot?: boolean;
 }) {
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
@@ -1071,7 +1074,8 @@ async function captureSandboxWorkspaceArchive(input: {
       await manifest.cleanup();
     }
   }
-  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, { measureTree: true });
+  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId,
+    { measureTree: true, requireExistingRoot: input.requireExistingRoot });
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
   const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}(async()=>{
