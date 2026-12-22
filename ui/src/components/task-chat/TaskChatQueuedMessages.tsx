@@ -941,7 +941,10 @@ function TaskChatQueuedMessageQueue({
   const unshownHeldText = useMemo(() => unshownStatusText(retryInstructionText(heldSource, false), `${text.top} ${text.footer}`), [heldSource, text.top, text.footer]);
   // A failed-delivery row already owns the hold; don't echo it in the strip.
   const statusMessage = failedEntries.length ? null : held ? unshownHeldText
-    : entries.length && !waitingForRun ? queue.executionWait?.message ?? deferredStatus?.message ?? null : null;
+    : entries.length && !waitingForRun ? queue.executionWait?.message ?? deferredStatus?.message ?? null
+    // Fork: the messages stand in the log; what holds them is still said, once.
+    : queue.entries.length && !entries.length && presentation !== "conversation" && queue.executionWait?.reason !== "first_turn_pending" &&
+      (queue.executionWait?.reason !== "execution_recovery" || executionRecoveryPending) ? queue.executionWait?.message ?? null : null;
   const heldStatusVisible = heldRequest && held && Boolean(heldSource);
   useLayoutEffect(() => {
     reportHeld(holdOwner, heldStatusVisible);
