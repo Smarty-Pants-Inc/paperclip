@@ -447,6 +447,13 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
         and continuation_wake.payload->>'issueId' = ${issueIdFromContext}
     )
   )`;
+  // Fork: this news of a run, if it is published. It is looked up for each run and chat; the key is unique in a company.
+  // As a plain join PostgreSQL could read all publications of the company to check the few runs of one task.
+  const published = db.select({ id: chatPublications.id }).from(chatPublications).where(and(
+    eq(chatPublications.companyId, heartbeatRuns.companyId),
+    sql`${chatPublications.endpointId} = ${chatRunMilestoneEndpointId}`,
+    eq(chatPublications.idempotencyKey, chatRunMilestoneKey(chatRunMilestoneEndpointId)),
+  )).limit(1).as("published");
   return (pageSize: number, pageCursor: ChatRunMilestoneCursor | null): Promise<ChatRunMilestoneCandidate[]> => {
     return db
       .select({
@@ -464,21 +471,14 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
       })
       .from(chatRunMilestoneSweepSource(since, scope, true))
       .innerJoin(agents, eq(agents.id, heartbeatRuns.agentId))
-      .leftJoin(
-        chatPublications,
-        and(
-          eq(chatPublications.companyId, heartbeatRuns.companyId),
-          sql`${chatPublications.endpointId} = ${chatRunMilestoneEndpointId}`,
-          eq(chatPublications.idempotencyKey, chatRunMilestoneKey(chatRunMilestoneEndpointId)),
-        ),
-      )
+      .leftJoinLateral(published, sql`true`)
       .where(
         and(
           inArray(heartbeatRuns.status, [...CHAT_MILESTONE_RUN_STATUSES]),
           or(chatRunMilestoneAllowsAutomaticRunPublication,
             inArray(heartbeatRuns.status, ["succeeded", "interrupted", "failed", "timed_out", "cancelled"])),
           // Reject existing publications before lineage work or reading a large result.
-          sql`case when ${chatPublications.id} is not null then false
+          sql`case when ${published.id} is not null then false
           when (${or(
             and(
               sql`${run.contextSource} like 'chat:%'`,
@@ -588,7 +588,7 @@ function lifecycleMilestonePages(db: Db, since: Date, scope?: ChatRunMilestoneSc
           scope ? eq(heartbeatRuns.companyId, scope.companyId) : undefined,
           scope?.issueId ? sql`${chatRunMilestoneBoundIssueId} = ${scope.issueId}::uuid` : undefined,
           gte(heartbeatRuns.updatedAt, since),
-          isNull(chatPublications.id),
+          isNull(published.id),
           pageCursor
             ? sql`(${heartbeatRuns.updatedAt}, ${heartbeatRuns.id}, ${chatRunMilestoneConversationId}) >
                 (${pageCursor.updatedAt}::timestamptz, ${pageCursor.runId}::uuid, ${pageCursor.conversationId}::uuid)`

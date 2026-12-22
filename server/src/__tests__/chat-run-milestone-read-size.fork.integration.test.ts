@@ -12,7 +12,7 @@ const support = await getEmbeddedPostgresTestSupport();
 describe.skipIf(!support.supported)("the company-wide search for news in open chats", () => {
   type Plan = { "Node Type": string; "Relation Name"?: string; "CTE Name"?: string; "Actual Loops": number; "Actual Rows": number;
     "Rows Removed by Filter"?: number; "Rows Removed by Index Recheck"?: number; Plans?: Plan[] };
-  const chats = 300, reviewerRuns = 900, otherRuns = 3_000;
+  const chats = 300, reviewerRuns = 900, otherRuns = 3_000, publications = 30_000;
   const id = (kind: string, number: string) => `('${kind}0000000-0000-4000-8000-' || lpad((${number})::text, 12, '0'))::uuid`;
   const companyId = "10000000-0000-4000-8000-000000000001";
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -44,6 +44,10 @@ describe.skipIf(!support.supported)("the company-wide search for news in open ch
           else jsonb_build_object('issueId', ${id("a", `case when agent = 1 then 1 + n % ${chats} else 1 + n % 1000 end`)}) end
       from (select n, case when n <= ${reviewerRuns} then 1 when n % 3 > 0 then 2 + n % 20 else 22 + n / 3 % 1000 end as agent
         from generate_series(1, ${reviewerRuns + otherRuns}) n) run`);
+    // News of earlier runs, long published.
+    await run(`insert into chat_publications (company_id, endpoint_id, conversation_id, issue_id, idempotency_key, payload, state)
+      select '${companyId}', ${id("5", "1")}, c.id, c.issue_id, 'run:' || gen_random_uuid() || ':failed:' || c.endpoint_id, '{}', 'published'
+      from chat_conversations c, generate_series(1, ${publications / chats}) n`);
     await run("vacuum analyze");
     db.$client.options.debug = (_connection, query, params) => { sent.push({ query, params: [...params] }); };
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
@@ -52,9 +56,9 @@ describe.skipIf(!support.supported)("the company-wide search for news in open ch
   const nodes = (node: Plan): Plan[] => [node, ...(node.Plans ?? []).flatMap(nodes)];
   const looked = (plan: Plan, match: (node: Plan) => boolean) => nodes(plan).filter(match).reduce((sum, node) => sum + node["Actual Loops"]
     * (node["Actual Rows"] + (node["Rows Removed by Filter"] ?? 0) + (node["Rows Removed by Index Recheck"] ?? 0)), 0);
-  async function plan() {
+  async function plan(scope: { companyId: string; issueId?: string } = { companyId }) {
     sent.length = 0;
-    await loadChatRunLifecycleMilestoneScopes(db, { companyId });
+    await loadChatRunLifecycleMilestoneScopes(db, scope);
     const search = sent.find(({ query }) => query.includes("chat_milestone_runs"))!;
     const [row] = await db.$client.unsafe(`explain (analyze, format json) ${search.query}`, search.params as never[]);
     return (row!["QUERY PLAN"] as [{ Plan: Plan }])[0].Plan;
@@ -66,5 +70,11 @@ describe.skipIf(!support.supported)("the company-wide search for news in open ch
 
   it("does not compare each chat with each run whose news is not published", async () => {
     expect(looked(await plan(), node => node["CTE Name"] === "active_conversations")).toBeLessThan(3 * chats);
+  });
+
+  it("does not read all published news of the company to check one task", async () => {
+    // Task 6 has an open chat and three runs of the reviewer in the last 24 hours.
+    const [{ issueId }] = await db.execute(sql.raw(`select ${id("a", "6")} as "issueId"`)) as unknown as [{ issueId: string }];
+    expect(looked(await plan({ companyId, issueId }), node => node["Relation Name"] === "chat_publications")).toBeLessThan(publications / 10);
   });
 });
