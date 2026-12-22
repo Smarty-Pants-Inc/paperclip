@@ -8,7 +8,7 @@ import { accessService } from "../services/access.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { primaryAgentService } from "../services/primary-agent.js";
-import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, hasCompanyAccess, isProfileLockedBoardKey } from "./authz.js";
 
 /** Sign-up saves the email as the display name when none is given: never show that, or an address-like name. */
 function displayNameOrNull(name: string | null, email: string | null): string | null {
@@ -69,12 +69,16 @@ export function primaryAgentRoutes(db: Db) {
   // People only: the owner must be an ACTIVE 'user' member of this company with a user record (a former member's
   // preference outlives their membership), and not the implicit local board account (the product marks no other
   // setup or service account). An email is never returned as a name, and an agent the actor may not read is left out.
-  // Same audience as the company user directory: assertCompanyAccess also refuses a restricted integration key.
+  // Audience: a signed-in company member or a full board key. assertCompanyAccess refuses a channel-scoped or
+  // action-restricted key; a profile-locked key is refused here, with or without a wildcard action.
   // When the operator has set experimental.principalAgentIds, only the listed agents are other people's Smarties.
   router.get("/companies/:companyId/primary-agents", async (req, res) => {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    if (isProfileLockedBoardKey(req)) {
+      throw forbidden("Profile-locked board API keys cannot list other people's primary agents", { code: "scope_denied" });
+    }
     const listed = (await instanceSettingsService(db).getExperimental()).principalAgentIds;
     // Two people can pick the same agent: leave out the caller's own agent, not only the caller's own row.
     const mine = req.actor.userId ? await svc.get(companyId, req.actor.userId) : null;
@@ -108,6 +112,9 @@ export function primaryAgentRoutes(db: Db) {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    if (isProfileLockedBoardKey(req)) {
+      throw forbidden("Profile-locked board API keys cannot list principals' agents", { code: "scope_denied" });
+    }
     const listed = (await instanceSettingsService(db).getExperimental()).principalAgentIds;
     if (!listed) {
       res.json({ agentIds: null });
