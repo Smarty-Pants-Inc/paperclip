@@ -452,11 +452,19 @@ function settlementReason(value: string | null): string | null {
   return /^[a-z0-9_]{1,64}$/.test(value) ? value : PRIMARY_AGENT_LINK_PEER_CODE_UNRECOGNIZED;
 }
 
+/** Whether a waiting message may still leave the task it was written in: the rule its sender passed, on the task as it is now. */
+async function sourceStillAllowed(tx: Db, row: MessageRow, link: PrimaryAgentLinkRow) {
+  if (!row.sourceTaskId || !row.senderAgentId) return false;
+  const [source] = await tx.select().from(issues).where(issueIn(row.companyId, row.sourceTaskId));
+  return !!source && primaryAgentLinkSourceAllowed(tx, { source, link, agentId: row.senderAgentId });
+}
+
 /**
  * One attempt to hand a waiting message to the other half. It is sent only while its half is usable and the two
  * generations it was accepted on are still the confirmed ones; moved generations end it, unconfirmed ones first say `hello`.
  * One that got no answer before is asked about once more on its old generations when the new ones are confirmed: the other
  * server answers `delivered` if it has it, and otherwise refuses it as stale, so it cannot arrive late.
+ * One whose task may no longer be shared does not leave: it ends, or stays unknown if it left before.
  */
 async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "id">, options: { helloFirst?: boolean; due?: boolean } = {}): Promise<MessageRow | null> {
   const prepared = await db.transaction(async (rawTx) => {
@@ -492,6 +500,10 @@ async function attemptDelivery(db: Db, target: Pick<MessageRow, "companyId" | "i
     }
     const moved = link.stopGeneration !== row.localGeneration || (link.peerGeneration !== null && link.peerGeneration !== row.peerGeneration);
     if (moved && !unanswered) return { row: await settleOutbound(tx, row, link, "cancelled", "stop_generation_changed") };
+    // The task the message came from may have become private while it waited. Asked before anything leaves, also a hello.
+    if (!await sourceStillAllowed(tx, row, link)) {
+      return { row: unanswered ? await leaveUnanswered(tx, row) : await settleOutbound(tx, row, link, "cancelled", CODES.sourcePrivate) };
+    }
     if (!evaluation.pairConfirmed) return { row, link, hello: true };
     const [comment] = row.commentId
       ? await tx.select({ body: issueComments.body }).from(issueComments).where(and(eq(issueComments.companyId, row.companyId), eq(issueComments.id, row.commentId)))

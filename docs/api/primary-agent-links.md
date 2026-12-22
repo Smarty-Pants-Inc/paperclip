@@ -236,11 +236,15 @@ that person, with a standard credential.
   A stop does not change that one to `cancelled`. While the link rests nothing is sent;
   when it is open again the other server is asked once more, and then both sides read the
   same. A message that server does not have is refused then and does not arrive late.
-  After 24 hours, or when the sender's own copy was edited or deleted, it is no longer
-  tried and keeps saying so. `undelivered`: 24 hours passed and it never left this server.
+  After 24 hours, when the sender's own copy was edited or deleted, or when the task it
+  was sent from has become private, it is no longer tried and keeps saying so.
+  `undelivered`: 24 hours passed and it never left this server.
   One exception: when a proxy between the servers repeats a call by itself after the
   message was taken, and the other server's links were paused in that moment, the sender
   can read `refused` for a message the other server has.
+- **A waiting message is checked again before it leaves.** When the task it was sent from
+  has become private meanwhile, nothing is sent: it ends `cancelled` with the reason
+  `source_private`, unless it may have arrived already (see above).
 - **An agent answers from the thread at most ten times without a word from its person.**
   Then its send gets `409 waits_for_person`, and the person's page shows
   `waitsForPerson: true`. It goes on once the person writes in the thread, or has the

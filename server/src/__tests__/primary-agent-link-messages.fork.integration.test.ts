@@ -1363,6 +1363,47 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await sides(p, id)).toMatchObject({ copies: 1, wakes: 1 });
   });
 
+  it.each(["a message that never left", "one that may have arrived"])("sends nothing from a task that became private while the message waited: %s", async (which) => {
+    const left = which === "one that may have arrived";
+    const p = await linkedPerson(left ? "sven" : "runa");
+    const input = { body: "The offer for the new office is ready.", idempotencyKey: "became-private" };
+    if (left) s2.beforeAnswer(async (kind) => kind === "message");
+    else await s2.close();
+    let sent;
+    try { sent = await send(s1, p.run, p.link1, input); } finally { if (left) s2.beforeAnswer(null); else await s2.reopen(); }
+    const id = sent.body.messageId as string;
+    expect(await outboxRow(s1, id)).toMatchObject({ state: "not_confirmed", reason: left ? "may_have_arrived" : null });
+    const closed = await request(s1.origin).patch(`/api/issues/${p.run.issueId}`).set(asPerson(p.one)).send({ visibility: "private" });
+    expect([closed.status, closed.body.visibility], JSON.stringify(closed.body)).toEqual([200, "private"]);
+    const calls: string[] = [];
+    s2.beforeAnswer(async (kind) => { calls.push(kind); return false; });
+    const dueAgain = async () => {
+      await s1.db.update(primaryAgentLinkMessages).set({ nextAttemptAt: new Date(0) }).where(eq(primaryAgentLinkMessages.messageId, id));
+      await workOnce(s1);
+    };
+    // Whether the other server has it is known only there: that one is never called cancelled.
+    const end = left ? { state: "not_confirmed", reason: "may_have_arrived", nextAttemptAt: null, inFlightAt: null }
+      : { state: "cancelled", reason: "source_private", nextAttemptAt: null, inFlightAt: null };
+    try {
+      await dueAgain();
+      expect(await outboxRow(s1, id)).toMatchObject(end);
+      const again = await send(s1, p.run, p.link1, input);
+      expect([again.status, again.body.code]).toEqual([403, "source_private"]);
+      expect(calls).toEqual([]);
+      // Also after a stop and a restart, when the other server would be asked once more. Only those two are told to it.
+      if (left) {
+        expect((await own(s1, w.a1, p.one, p.link1, "stop")).status).toBe(200);
+        expect((await own(s1, w.a1, p.one, p.link1, "restart")).status).toBe(200);
+        await dueAgain();
+        expect(await outboxRow(s1, id)).toMatchObject(end);
+        expect(calls).not.toContain("message");
+      }
+    } finally { s2.beforeAnswer(null); }
+    const copy = (await threadComments(s1, p.link1)).find((comment) => marker(comment)?.messageId === id);
+    expect(marker(copy!)).toMatchObject({ state: end.state });
+    expect(await sides(p, id)).toMatchObject(left ? { receiver: "delivered", copies: 1, wakes: 1 } : { receiver: null, copies: 0, wakes: 0 });
+  });
+
   it("greets a server that does not confirm ever more rarely while a message waits for it", async () => {
     const p = await linkedPerson("quinn");
     // The message waits because the other server is down. Then this side has to greet that server first, and gets no answer.
