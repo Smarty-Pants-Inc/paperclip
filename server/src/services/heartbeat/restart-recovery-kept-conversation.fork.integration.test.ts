@@ -732,6 +732,29 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect((await opens()).slice(1)).toEqual([`${author === owner ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
   }, 60_000);
 
+  realProcessIt("a board re-block after Send joins a queued restart still wins", async () => {
+    const f = await interrupted({ actor: owner, writer: owner, hold: true });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const browser = await openBoard(owner, true);
+    const release = await occupySlot();
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier.status).toBe("queued");
+    const sent = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: "Check the bronze ledger." }).expect(201);
+    await waitForCondition("Send joins the queued restart", async () => (await taskWakes(f.issueId))
+      .some(w => w.payload?.commentId === sent.body.id && w.runId === carrier.id));
+    const [joined] = (await runs(f.issueId)).filter(r => r.id === carrier.id);
+    expect(joined?.contextSnapshot?.freshContinuationDecision).toMatchObject({ wakeId: carrier.wakeupRequestId, sourceRunId: f.runId });
+    await issueService(db).update(f.issueId, { companyGuard: companyId, actorUserId: owner, status: "blocked",
+      unblockDescriptor: { owner: { userId: owner }, action: "Wait for the owner." } });
+    await release();
+    await drain();
+    expect((await runs(f.issueId)).at(-1)).toMatchObject({ id: carrier.id, status: "cancelled" });
+    expect((await db.select({ status: issues.status }).from(issues).where(taskWhere(f.issueId)))[0]?.status).toBe("blocked");
+    expect(await opens()).toEqual([`thread/start:thread-${f.prior.nativeSessionId}`]);
+  }, 60_000);
+
   realProcessIt.each(["same person", "second person", "second person, personal accounts", "same person joins queued", "second person joins queued", "mixed authors"])(
     "only the interrupted person's Send keeps a recorded restart: %s", async order => {
     const mixed = order === "mixed authors";
