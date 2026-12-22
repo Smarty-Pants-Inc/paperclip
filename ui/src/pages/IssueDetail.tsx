@@ -7891,8 +7891,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const goToInboxShortcutTimeoutRef = useRef<number | null>(null);
   const canQuickArchiveFromInbox = !issue?.hiddenAt;
 
+  // Fork: a task held until the identity answer takes no single-letter keys: its composer is not on screen,
+  // so a word typed there would act on the task.
   useEffect(() => {
-    if (!issue?.id || !canQuickArchiveFromInbox) return;
+    if (!issue?.id || !canQuickArchiveFromInbox || holdSavedPaint) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       const action = resolveInboxQuickArchiveKeyAction({
         armed: canQuickArchiveFromInbox,
@@ -7917,9 +7919,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     return () => {
       document.removeEventListener("keydown", handleKeyDown, true);
     };
-  }, [archiveFromInbox, canQuickArchiveFromInbox, issue?.id]);
+  }, [archiveFromInbox, canQuickArchiveFromInbox, holdSavedPaint, issue?.id]);
 
   useEffect(() => {
+    if (holdSavedPaint) return;
     const clearArmTimeout = () => {
       if (goToInboxShortcutTimeoutRef.current !== null) {
         window.clearTimeout(goToInboxShortcutTimeoutRef.current);
@@ -8008,6 +8011,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     };
   }, [
     fileViewerEnabled,
+    holdSavedPaint,
     navigate,
     sourceBreadcrumb.href,
   ]);
