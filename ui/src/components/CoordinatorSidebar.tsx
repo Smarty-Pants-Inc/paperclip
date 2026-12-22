@@ -177,7 +177,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   // project name reaches the rows below. The main-agents section holds its own names, and needs the
   // agents to keep the right number of loading rows.
   const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, "sidebar");
-  const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
+  const { companyId, userId, agents, chats, session, chatFilter } = useAgentChatNavigation({ principalFilter: true });
   const pinnedNavigation = usePinnedNavigation(userId);
   const pinnedTaskIds = useMemo(() => {
     if (!companyId || !session.isSuccess) return [];
@@ -250,15 +250,25 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const primaryPresentation = usePrimaryAgentPresentation(companyId);
   const ownPrimaryAgentId = primaryPresentation?.primaryAgentId ?? null;
   const otherPrimaryAgents = useOtherPrimaryAgents(companyId, userId).data;
+  // Chats with agents the operator does not mark as principals' agents stay out of pins and Recents. A failed refresh
+  // keeps the last good filter; only a failed first read falls back to the ordinary roster. Pending rows must not flash.
+  const markedIds = chatFilter?.agentIds;
+  const filterFailed = chatFilter?.failed === true;
+  const chatAgents = useMemo(() => {
+    if (!chatFilter || markedIds === null) return agentList;
+    if (markedIds === undefined) return filterFailed ? agentList : NO_AGENTS;
+    const marked = new Set(markedIds);
+    return agentList.filter(agent => marked.has(agent.id));
+  }, [agentList, markedIds, filterFailed, chatFilter]);
   // Keep agents in the primary section out of both pins and Recents.
   const primaryAgentIdsShown = useMemo(() => {
     const ids = new Set(otherPrimaryAgents?.map(entry => entry.agentId));
     if (ownPrimaryAgentId) ids.add(ownPrimaryAgentId);
     return ids;
   }, [ownPrimaryAgentId, otherPrimaryAgents]);
-  const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
+  const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, chatAgents, destinations,
     pinnedTasksShown, session.isSuccess ? projectList : undefined, primaryAgentIdsShown, unreadChatAgentIds),
-    [pinnedNavigation.pins, agentList, destinations, pinnedTasksShown, projectList, session.isSuccess, primaryAgentIdsShown, unreadChatAgentIds]);
+    [pinnedNavigation.pins, chatAgents, destinations, pinnedTasksShown, projectList, session.isSuccess, primaryAgentIdsShown, unreadChatAgentIds]);
   const pinnedKeys = useMemo(() => new Set(orderedPins.map(item => item.key)), [orderedPins]);
   // Only project IDs and activity timestamps are kept in memory. Labels and task lists
   // always come from the authorized API, scoped to the current person/company.
@@ -272,7 +282,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   }, [location.pathname, projectList, scope]);
   const recentTasksShown = holdSavedPaint ? NO_RECENT_TASKS : recentTasks;
   const recents = useMemo(() => buildCoordinatorRecents({
-    agents: agentList,
+    agents: chatAgents,
     chats: chatList,
     recentTasks: recentTasksShown,
     projects: projectList,
@@ -280,9 +290,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     scope,
     pinnedKeys,
     excludeAgentIds: primaryAgentIdsShown,
-  }), [agentList, chatList, recentTasksShown, projectList, projectVisits, scope, pinnedKeys, primaryAgentIdsShown]);
+  }), [chatAgents, chatList, recentTasksShown, projectList, projectVisits, scope, pinnedKeys, primaryAgentIdsShown]);
   // Primary rows, pins and Recents are disjoint. A colleague's row never opens the viewer's chat.
-  // Count that chat and any hidden behind a collapsed section in one link to the viewer's list.
+  // Count that chat, a chat with an agent the operator does not mark, and any hidden behind a collapsed section
+  // in one link to the viewer's list.
   const ownRowId = smartiesOpen ? primaryPresentation?.primaryAgent?.id : undefined;
   const recentsVisible = !holdSavedPaint && session.isSuccess && recentTasksSettled && recentsOpen;
   const unreadWithoutMark = useMemo(() => {
@@ -351,6 +362,9 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         </Flyout>
       </div>
       </SidebarSection>
+      {filterFailed && <p role="alert" className="px-4 py-2 text-xs text-destructive">
+        Couldn't load the chat filter. <button type="button" className="underline" disabled={chatFilter?.retrying} onClick={chatFilter?.retry}>Retry</button>
+      </p>}
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
       {!holdSavedPaint && session.isSuccess && recentTasksSettled && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
         <RecentNavigationList hasMore={hasMoreRecentTasks} onLoadMore={loadMoreRecentTasks}>
