@@ -11,13 +11,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { RunnerIngressEndpoint } from "@paperclipai/adapter-utils/runner-connectivity";
 import { createCapabilityRunnerdCodexTransport } from "@paperclipai/paperclip-runner/live";
-import { connectSyntheticRunner } from "../../__tests__/helpers/synthetic-prp-runner.js";
-import type { DurablePrpControlPlane, RunnerExecutionDriver } from "../../vendor/paperclip-runner/index.js";
-import { createNativeRunnerExecutionDriver } from "./native-runner-execution-driver.js";
+import { connectSyntheticRunner } from "./helpers/synthetic-prp-runner.js";
+import type { DurablePrpControlPlane, RunnerExecutionDriver } from "../vendor/paperclip-runner/index.js";
+import { createNativeRunnerExecutionDriver } from "../services/native-runtime/native-runner-execution-driver.js";
 
 type Register = NonNullable<RunnerExecutionDriver["controlPlaneRegistration"]>;
 
-const debugDir = resolve(import.meta.dirname, "../../../../packages/paperclip-runner/runner/target/debug");
+const debugDir = resolve(import.meta.dirname, "../../../packages/paperclip-runner/runner/target/debug");
 const runnerBinary = join(debugDir, "paperclip-runnerd"), fakeCodex = join(debugDir, "fake-codex-app-server");
 
 describe.skipIf(!existsSync(runnerBinary) || !existsSync(fakeCodex))("the sign-in ticket of a launched Runner", () => {
