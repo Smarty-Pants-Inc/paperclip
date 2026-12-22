@@ -8790,9 +8790,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     // Fork: opt in at attachment, not from saved run input. Without the switch,
     // keep the ordinary deadline and leave the timeout unclassified.
-    this.codexResumeTimeoutRecovery = Boolean(runAttachment && (this.options.provider ?? "codex") === "codex" &&
-      this.options.resumeProviderSession?.driverSessionId.trim() && this.options.resumeProviderSession.providerSessionId?.trim() &&
-      await this.options.codexResumeTimeoutEnabled?.());
+    this.codexResumeTimeoutRecovery = false;
+    if (runAttachment && (this.options.provider ?? "codex") === "codex" &&
+        this.options.resumeProviderSession?.driverSessionId.trim() && this.options.resumeProviderSession.providerSessionId?.trim()) {
+      try {
+        this.codexResumeTimeoutRecovery = await this.options.codexResumeTimeoutEnabled?.() === true;
+      } catch {
+        // Fork: an unavailable opt-in is OFF, not a failed provider attachment.
+      }
+    }
     const admissionDeadline = this.#sourceAttachmentDeadline === null
       ? this.#coldAdmissionDeadline(adoptedRunner === undefined, this.codexResumeTimeoutRecovery)
       : Math.min(this.#waitNow() + 30_000, this.#onWaitClock(this.#sourceAttachmentDeadline));

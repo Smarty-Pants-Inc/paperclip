@@ -17883,7 +17883,19 @@ async function executePaperclipNativeSessionAttempt(
           const stateLossCheckpoint = !requireSameSession && priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
             : null;
+          // Fork: setup and the resume itself can each outlast Reset, a board edit
+          // or a withdrawn release. Do not hold the task lock across provider I/O.
+          const checkCodexRelease = automaticCodexResume ? async () => {
+            const binding = input.execution.binding;
+            const allowed = await input.db.transaction(async tx => {
+              const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
+                eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running")));
+              return current && savedDecision(current)?.kind === "codex" && await savedRunCurrent(tx as unknown as Db, current, "dispatch");
+            });
+            if (!allowed) throw new NativeCheckpointResumeRefusedError("codex_resume_refused", "The saved Codex conversation changed before Runner launch.");
+          } : undefined;
           return executeNativeSession({
+            beforeSessionReplacement: checkCodexRelease,
             ...(clippedChatWakeComment && !input.restartRecovery && !scheduledResumeContinuation
               ? { clippedChatWakeComment } : {}),
             resumeInterruptedTurn: input.restartRecovery?.kind === "resume_dead_runner"
@@ -17963,17 +17975,7 @@ async function executePaperclipNativeSessionAttempt(
               issueId: input.execution.binding.issueId,
             }),
             onSessionAdmission: async () => {
-              if (automaticCodexResume) {
-                // Fork: backend setup can outlast Reset Sessions or a board edit.
-                // Recheck under the task lock, including a retained Runner. No I/O under it.
-                const binding = input.execution.binding;
-                const allowed = await input.db.transaction(async tx => {
-                  const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, binding.runId),
-                    eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running")));
-                  return current && savedDecision(current)?.kind === "codex" && await savedRunCurrent(tx as unknown as Db, current, "dispatch");
-                });
-                if (!allowed) throw new NativeCheckpointResumeRefusedError("codex_resume_refused", "The saved Codex conversation changed before Runner launch.");
-              }
+              if (checkCodexRelease) await checkCodexRelease();
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
               // A new Runner receives the consumed environment now, not at the gate: re-admit it first.
               else await input.admitFreshRunnerLaunch?.();

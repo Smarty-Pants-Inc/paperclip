@@ -379,6 +379,8 @@ export interface ExecuteNativeSessionOptions {
   getUnreadSteeredMessages?: () => Promise<Array<{ id: string; text: string }>>;
   /** Durable launch intent, after cleanup admission and before provider calls. */
   onSessionAdmission?: () => Promise<void>;
+  /** Fork: revalidate a revocable recovery before archiving or replacing its session. */
+  beforeSessionReplacement?: () => Promise<void>;
   input: NativeExecutionInput;
   backend: NativeSessionBackend;
   controlPlane: ControlPlanePort;
@@ -3090,7 +3092,12 @@ export async function executeNativeSession(
       session = await runAbortableOperationWithin({
         timeoutMs: recoveryTimeoutMs,
         timeoutMessage: `native session replacement bootstrap timed out after ${recoveryTimeoutMs}ms`,
-        operation: (signal) => {
+        operation: async (signal) => {
+          // Fork: the failed resume may have outlasted the decision authorizing this run.
+          if (options.beforeSessionReplacement) {
+            await options.beforeSessionReplacement();
+            signal.throwIfAborted();
+          }
           const abortableReplacementInput = { ...replacementInput, signal };
           return options.backend.openReplacementSession
             ? options.backend.openReplacementSession(
