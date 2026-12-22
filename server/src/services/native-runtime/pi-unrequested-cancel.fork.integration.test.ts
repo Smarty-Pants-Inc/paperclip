@@ -1,8 +1,8 @@
 // Fork: run a real Runner against Pi's cancelled terminal frame; no controller requested a Stop.
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
-import { expect } from "vitest";
-import { agentTaskSessions, agentWakeupRequests, agents, issues, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { expect, vi } from "vitest";
+import { agentTaskSessions, agentWakeupRequests, agents, heartbeatRuns, issues, nativeRunFinalizations, personStopReceipts, statusDecisions } from "@paperclipai/db";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piCrashFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
@@ -61,14 +61,15 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     expect(await t.runs()).toHaveLength(2);
   }, 120_000);
 
-  realProcessIt("a scheduled monitor supplies the next turn at its own deadline, not twice", async () => {
-    const at = new Date(Date.now() + 600_000);
-    const t = await task("cut", undefined, async ({ db, companyId, issueId, agentId, runId }) => {
+  const monitored = (at: Date) => task("cut", undefined, async ({ db, companyId, issueId, agentId, runId }) => {
       const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
       await authority.execute({ tool: "set_task_monitor", callId: randomUUID(), arguments: {
         idempotencyKey: "check-april", monitor: { nextCheckAt: at.toISOString(), notes: "Check April." },
       } });
-    });
+  });
+  realProcessIt("a scheduled monitor supplies the next turn at its own deadline, not twice", async () => {
+    const at = new Date(Date.now() + 600_000);
+    const t = await monitored(at);
     await decision(t);
     t.edits.holdClaim = true;
     await pass(t);
@@ -78,6 +79,58 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     expect((await t.heartbeat.tickIssueMonitors(new Date(at.getTime() + 1))).triggered).toBe(1);
     expect((await t.runs())[2]).toMatchObject({ status: "queued", contextSnapshot: { wakeReason: "issue_monitor_due" } });
     await exact(t);
+  }, 120_000);
+
+  realProcessIt("an overdue check missed by the scheduler is consumed by the one fallback", async () => {
+    const at = new Date(Date.now() + 600_000);
+    const t = await monitored(at);
+    t.edits.holdClaim = true;
+    await settleUnrecoverableExecutions(t.db, new Date());
+    // Advance only the delivery worker clock past the saved due time.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(at.getTime() + 60_000);
+      await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
+      expect((await t.runs())[2]).toMatchObject({ status: "queued", retryOfRunId: t.crashed.id });
+      expect((await t.heartbeat.tickIssueMonitors()).triggered).toBe(0);
+      const [row] = await t.db.select({ at: issues.monitorNextCheckAt }).from(issues)
+        .where(and(eq(issues.companyId, t.companyId), eq(issues.id, t.issueId)));
+      expect(row?.at).toBeNull();
+    } finally { vi.useRealTimers(); }
+    await exact(t);
+  }, 120_000);
+
+  realProcessIt("one more cut on the automatic turn reaches the board once", async () => {
+    const t = await task("cut");
+    const runs = await t.recover("cut");
+    expect(runs[2]?.status).toBe("cancelled");
+    await pass(t);
+    await pass(t);
+    expect((await t.holds()).filter(h => h.ownerType === "board")).toMatchObject([
+      { status: "active", nextAction: expect.stringContaining("automatic follow-up") },
+    ]);
+    expect(await t.runs()).toHaveLength(3);
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+  }, 120_000);
+
+  realProcessIt.each(["person", "control"] as const)("a %s stop still vetoes an otherwise unknown cut", async who => {
+    const t = await task("cut", undefined, async ({ db, companyId, agentId, runId }) => {
+      if (who === "person") await db.insert(personStopReceipts).values({ runId });
+      else await db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+        '{"executionCancellation":{"state":"requested"}}'::jsonb` }).where(and(eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, runId)));
+    });
+    await pass(t);
+    expect(await t.runs()).toHaveLength(2);
+    if (who === "person") {
+      await decision(t);
+      expect(await board(t)).toEqual(["native_continuation_requires_reconciliation"]);
+      expect((await t.cards()).map(c => c.sourceKind)).toContain("recovery_action");
+    } else {
+      // The request stops this run before it can produce a turn result.
+      expect(t.crashed.resultJson).toHaveProperty("executionCancellation");
+      expect((await t.holds()).some(h => h.evidence.piCutDecisionId)).toBe(false);
+    }
   }, 120_000);
 
   realProcessIt("the cut does not wake the parent as blocker stalled", async () => {
@@ -97,6 +150,7 @@ describeEmbeddedPostgres("Pi cancelled the turn without a Stop", () => {
     expect(stalls).toEqual([]);
     await pass(t);
     expect((await t.runs())[2]?.status).toBe("queued");
+    await exact(t);
   }, 120_000);
 
   realProcessIt.each(["blocked", "backlog", "reset"] as const)("a later %s wins before delivery", async change => {
