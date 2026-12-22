@@ -20,6 +20,7 @@ import { offlineMigrationExecutionWhere } from "../offline-migration-execution.j
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
   NATIVE_WARM_OWNER_WEDGED } from "./native-recovery-wait-codes.js";
+import { endSaidWait, sayOwnerWait } from "./owner-wait-line.fork.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
@@ -144,6 +145,7 @@ export async function deferNativeControllerRecovery(db: Db, input: {
   companyId: string; agentId: string; issueId: string; runId: string;
   leaseOwner?: string; retryAt: Date; waitingForOwner?: NativeRetainedOwnerWait;
 }): Promise<void> {
+  let since = Date.now();
   const timedOut = await db.transaction(async (tx): Promise<NativeWarmOwnerHandoverTimeoutError | null> => {
     const [task] = await tx.select({ executionRunId: issues.executionRunId }).from(issues)
       .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId))).for("update");
@@ -205,6 +207,7 @@ export async function deferNativeControllerRecovery(db: Db, input: {
       && priorWait.controllerBootId === input.waitingForOwner.controllerBootId && typeof priorWait.since === "string"
       ? priorWait.since : new Date(clock.now).toISOString();
     const waitedMs = new Date(clock.now).getTime() - Date.parse(waitingSince);
+    since = Date.now() - waitedMs;
     if (input.waitingForOwner && waitedMs >= WARM_OWNER_HANDOVER_TIMEOUT_MS) {
       return endOwnerWaitAtBound(tx, { ...input, waitingForOwner: input.waitingForOwner, run, waitingSince, waitedMs, now: clock.now });
     }
@@ -226,6 +229,7 @@ export async function deferNativeControllerRecovery(db: Db, input: {
     return null;
   });
   if (timedOut) throw timedOut;
+  sayOwnerWait(db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId }, since); // Fork
 }
 
 
@@ -320,6 +324,8 @@ async function endOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[
   }).where(eq(nativeRunFinalizations.runId, input.runId));
   await tx.update(heartbeatRuns).set({ nativePhase: "terminal_failure", nativePhaseUpdatedAt: new Date() })
     .where(eq(heartbeatRuns.id, input.runId));
+  // Fork: only where the person had read that the run waits.
+  await endSaidWait(tx as unknown as Db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId }, "save_not_finished");
   await appendHeartbeatRunEvent(tx as unknown as Db, { companyId: input.companyId, runId: input.runId, agentId: input.agentId,
     eventType: "lifecycle", stream: "system", level: "error",
     message: `native continuation stopped waiting: the controller holding this session did not hand it over in ${
