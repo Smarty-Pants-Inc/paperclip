@@ -167,15 +167,32 @@ export async function retainedIssueWorkspaceForRetry(db: Db, input: {
       eq(heartbeatRuns.agentId, input.agentId)))
     .where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId), eq(issues.assigneeAgentId, input.agentId))).limit(1);
   const reference = remoteWorkspaceRunReferenceSchema.safeParse(remote?.reference);
-  if (remote && reference.success) {
+  // Fork: a failed lease acquisition reserved the clean folder but never
+  // reached preparation. A person's Retry takes the same committed folder
+  // as the scheduled retry, not a fresh empty workspace.
+  const reservation = remote && !reference.success && remote.reference == null ? readRemoteWorkspaceAuthority(remote.workspace.metadata) : null;
+  let missedLease = false;
+  if (reservation?.location && !reservation.dirty && reservation.writerRunId === input.source.id && remote.headOwned) {
+    const { preTurnFailure } = await import("./native-runtime/pre-turn-session.js");
+    const failed = await preTurnFailure(db, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId, runId: input.source.id });
+    const pin = failed?.contextSnapshot?.preTurnRetrySession as Record<string, unknown> | undefined;
+    if (failed?.mode === "legacy" && pin?.receivingRunId === input.source.id && pin.driverKind === "pi_rpc") {
+      const [held] = await db.select({ id: environmentLeases.id }).from(environmentLeases).where(and(
+        eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.issueId, input.issueId),
+        eq(environmentLeases.executionWorkspaceId, remote.workspace.id), eq(environmentLeases.providerLeaseId, reservation.location.providerLeaseId),
+        eq(environmentLeases.status, "released"), sql`${environmentLeases.metadata}#>>'{replaceBeforeReuse,predecessorRunId}' = ${pin.lastRunId}`)).limit(1);
+      missedLease = !!held;
+    }
+  }
+  if (remote && (reference.success || missedLease)) {
     const { workspace } = remote;
     // A workspace choice queued for the next admission applies after this decision; keep stock's fresh attempt.
     if (remote.pendingSelection) return keepFresh("remote_workspace_selection_pending");
     if (remote.nativeSync !== null && remote.nativeSync !== undefined) return keepFresh("remote_workspace_mixed_profile");
     const authority = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!authority?.snapshotId) return keepFresh("remote_workspace_has_no_save");
-    if (authority.dirty || authority.writerRunId) return keepFresh("remote_workspace_unsaved");
-    if (reference.data.workspaceId !== workspace.id || workspace.sourceIssueId !== input.issueId
+    if (authority.dirty || (authority.writerRunId && !missedLease)) return keepFresh("remote_workspace_unsaved");
+    if ((reference.success && reference.data.workspaceId !== workspace.id) || workspace.sourceIssueId !== input.issueId
       || (workspace.mode === "shared_workspace" && workspace.projectWorkspaceId)
       || !reusableWorkspaceStatuses.includes(workspace.status)
       || !remote.headOwned || remote.otherBinding) return keepFresh("remote_workspace_not_task_owned");
