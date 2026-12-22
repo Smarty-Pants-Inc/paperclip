@@ -155,6 +155,7 @@ function createProcessRunDispatch(db: Db) {
     async claim<T>(scope: DispatchScope, canClaim: () => boolean, attempt: () => Promise<T>) {
       if (cap === null) return { full: false as const, result: canClaim() ? await attempt() : null };
       const reserved = (await readReservedRunIds(db, [scope.id])).has(scope.id);
+      const memberOwnKey = `${scope.companyId}:${scope.id}`; // Fork: the deadline below belongs to one run of one company.
       // Fork: a member-own-agent run rides the active start ramp too; other
       // reserved runs still pass, and a member-own run passes the cap once the
       // ramp has reached it.
@@ -163,7 +164,7 @@ function createProcessRunDispatch(db: Db) {
           .where(and(eq(heartbeatRuns.id, scope.id), memberOwnAgentSql(heartbeatRuns.companyId, heartbeatRuns.agentId))).limit(1)).length > 0;
       // A reserved run (reservedRunSql) passes whether or not there is room, so it does not wait behind other claims.
       if (reserved && !memberOwn) {
-        memberOwnDeadlines.delete(scope.id);
+        memberOwnDeadlines.delete(memberOwnKey);
         const result = canClaim() ? await attempt() : null;
         // Fork: every start since boot counts, including a reserved run that passes.
         if (ramp !== null && result !== null && result !== undefined) startsSinceBoot++;
@@ -177,18 +178,18 @@ function createProcessRunDispatch(db: Db) {
         if (memberOwn) {
           if (!binding) {
             // Fork: once the ramp reaches the owned cap, member-own runs pass as reserved.
-            memberOwnDeadlines.delete(scope.id);
+            memberOwnDeadlines.delete(memberOwnKey);
             const result = canClaim() ? await attempt() : null;
             if (result !== null && result !== undefined) startsSinceBoot++;
             return { full: false as const, result };
           }
-          const deadline = memberOwnDeadlines.get(scope.id);
+          const deadline = memberOwnDeadlines.get(memberOwnKey);
           if (deadline !== undefined && now >= deadline) {
             // Fork: a member-own run the ramp refused is admitted at its next
             // step deadline whatever the start count.
             const result = canClaim() ? await attempt() : null;
             if (result !== null && result !== undefined) {
-              memberOwnDeadlines.delete(scope.id);
+              memberOwnDeadlines.delete(memberOwnKey);
               startsSinceBoot++;
             }
             return { full: false as const, result };
@@ -217,7 +218,7 @@ function createProcessRunDispatch(db: Db) {
               if (memberOwn) {
                 // Fork: a member-own run the ramp refuses gets the next step
                 // boundary as its deadline.
-                memberOwnDeadlines.set(scope.id, rampStepEndsAt(now));
+                memberOwnDeadlines.set(memberOwnKey, rampStepEndsAt(now));
               }
               addRampRefusal(hint);
               armRampWake(now);
@@ -230,7 +231,7 @@ function createProcessRunDispatch(db: Db) {
         const result = canClaim() ? await attempt() : null;
         if (result !== null && result !== undefined) {
           startsSinceBoot++;
-          memberOwnDeadlines.delete(scope.id);
+          memberOwnDeadlines.delete(memberOwnKey);
         }
         return { full: false as const, result };
       });
