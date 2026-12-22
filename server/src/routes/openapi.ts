@@ -79,6 +79,7 @@ import {
   // Agent
   submitAgentCommentarySchema,
   sendChatMessageSchema,
+  sendPrimaryAgentLinkMessageSchema,
   markIssueReadSchema,
   agentCommentaryQuerySchema,
   AGENT_PALETTE_IDS,
@@ -1883,6 +1884,7 @@ function resolveOperationAuthLevel(
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
   if (key === "POST /api/companies/{companyId}/primary-agents/{userId}/messages") return "agent_heartbeat";
+  if (key === "GET /api/agents/me/primary-agent-links" || key === "POST /api/agents/me/primary-agent-links/{linkId}/messages") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
@@ -2610,12 +2612,12 @@ registry.registerPath({
 registry.registerPath({
   method: "post", path: "/api/primary-agent-link-exchange", tags: ["primary-agent-links"],
   summary: "A call from the other server of a primary agent link",
-  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation; for account_link also the ids of the half and of the claim, and the state can be stopped or paused. For every kind: 400 or 422 envelope_invalid, 401 assertion_invalid, 404 no_link, 409 paused while links or the company's setting are off here, 413 body_too_large, 503 server_error while the sender's link key set cannot be read. For hello also 409 stopped or paused by this half's own state. For hello and stop also 409 stale_generation or statement_replayed, 429 statement_limit (more current statements for one half than its cap of 20). For account_link also 403 or 404 claim_invalid, 409 claim_replayed, claim_expired, peer_conflict or link_limit, 422 links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or no_public_origin, 429 link_change_limit.",
+  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation; for account_link also the ids of the half and of the claim, and the state can be stopped or paused; for message, whether it is new here. For every kind: 400 or 422 envelope_invalid, 401 assertion_invalid, 404 no_link, 409 paused while links or the company's setting are off here, 413 body_too_large, 503 server_error while the sender's link key set cannot be read. For hello also 409 stopped or paused by this half's own state. For hello and stop also 409 stale_generation or statement_replayed, 429 statement_limit (more current statements for one half than its cap of 20). For account_link also 403 or 404 claim_invalid, 409 claim_replayed, claim_expired, peer_conflict or link_limit, 422 links_disabled, kill_switch_on, company_setting_off, member_inactive, no_primary_agent or no_public_origin, 429 link_change_limit. For message also 409 stopped or paused by this half's own state, stale_generation, message_id_conflict or link_limit, 429 link_rate_limited.",
   request: { body: jsonBody(primaryAgentLinkExchangeEnvelopeSchema) },
   responses: {
     200: r.ok(), 400: { ...r.badRequest, description: "envelope_invalid: the body could not be read" }, 401: r.unauthorized,
     403: { ...r.forbidden, description: "claim_invalid" }, 404: r.notFound, 409: r.conflict, 413: r.payloadTooLarge, 422: r.unprocessable,
-    429: { ...r.tooManyRequests, description: "statement_limit (no free or reusable statement slot on this half) or link_change_limit (a person's code would open an ended half again that has had 60 changes in the last hour)" },
+    429: { ...r.tooManyRequests, description: "statement_limit (no free or reusable statement slot on this half), link_change_limit (a person's code would open an ended half again that has had 60 changes in the last hour) or link_rate_limited (its messages of the last hour)" },
     503: { ...r.serverError, description: "server_error: the sender's link key set cannot be read now; the same call may be tried again" },
   },
 });
@@ -6813,6 +6815,25 @@ registry.registerPath({
   request: { body: jsonBody(sendChatMessageSchema) },
   responses: { 200: r.ok(), 201: { ...r.ok(), description: "Message saved" }, 400: r.badRequest,
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agents/me/primary-agent-links", tags: ["agents"],
+  summary: "List your links to your person's primary agents in other companies",
+  description: "Requires the calling primary agent's live, task-bound run, with standard credentials issued for the run's one responsible person, whose current primary agent the caller is. Returns that person's links in this company: the link id, the label the instance admin gave the other company, the state and the person's thread here. Workers and other people's primary agents are refused 403.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agents/me/primary-agent-links/{linkId}/messages", tags: ["agents"],
+  summary: "Send a message to your person's primary agent in another company",
+  description: "Text only, at most 20,000 characters. Others in the company may read what you send from an open task or from the chat; send something private from this link's thread. The same live-run, person and credential checks as the list (403 not_a_primary_agent, responsible_person_mismatch, run_not_task_bound or scoped_credential), plus: the link belongs to that person (403 not_link_person); the source task is public, the person's own chat with you, or this link's thread (403 source_private otherwise); the run's responsible person is the link's person (403 responsible_person_mismatch). The message is saved in the person's private thread here, then sent once; the receipt says delivered, refused, cancelled, undelivered or not_confirmed (the other server has not answered yet; it is retried). The same idempotencyKey from the same task returns the same message id and tries a waiting one again; with other text it is refused 409 idempotency_conflict. A stopped or paused link answers 409 link_stopped, link_paused or needs_reissue; 409 waits_for_person after ten answers without a word from the person, 409 link_limit at 100,000 messages of one half, 429 link_rate_limited at 120 in an hour, 413 message_too_long, 422 message_holds_secret when the text holds a whole value registered as secret for the run, or one of many kinds of keys by its shape (nothing is saved, nothing leaves; the answer names the place); keys of other shapes, and a password told in words or as `password: …`, are not found. A repeated call tries a waiting message again at most 50 times in all; after that it only says where the message stands.",
+  request: {
+    params: z.object({ linkId: z.string().uuid() }),
+    body: jsonBody(sendPrimaryAgentLinkMessageSchema),
+  },
+  responses: { 200: r.ok(), 201: { ...r.ok(), description: "Message saved" }, 400: r.badRequest,
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 413: { ...r.payloadTooLarge, description: "message_too_long" }, 422: { ...r.unprocessable, description: "message_holds_secret" }, 429: r.tooManyRequests },
 });
 
 const agentCommentaryAcknowledgementSchema = z.object({
