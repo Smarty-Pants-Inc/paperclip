@@ -445,7 +445,6 @@ describe("previous session on a fresh native turn", () => {
     return { reached, async remove() { await rm(path); await (await reached).close(); } };
   }
 
-
   async function company(provider: Provider | "legacy" = "pi_rpc", chat = false) {
     const companyId = (await api("POST", "/companies", { name: "Bridge inspection" })).id;
     const invite = await api<{ inviteUrl: string }>("POST", "/companies/" + companyId + "/invites", { allowedJoinTypes: "human", humanRole: "operator" });
@@ -522,7 +521,7 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
         expect(first.nativeSessionId).toBeTruthy();
       }
       await reset();
-      if (provider !== "pi_rpc") await db.update(agents).set(native("pi_rpc")).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+      if (provider !== "pi_rpc") await api("PATCH", "/agents/" + agentId, native("pi_rpc"));
       return first;
     }
     return { companyId, agentId, issueId, agent, native, environment, audits, backups, firstTurn, runs, events, disposition, comment, reset, ended };
@@ -799,6 +798,32 @@ console.log(JSON.stringify({ role: "assistant", content: "Inspection complete." 
     expect(await c.backups(lost.id)).toHaveLength(0);
     expect(during.lost).toBeTruthy();
     expect(input.includes(during.lost!) || JSON.stringify(follow.reads).includes(during.lost!)).toBe(false);
+  }, CASE_MS);
+
+  it("another person's first input after a lost Runner", async () => {
+    const c = await company(), a = server!, turn = await gate("turn");
+    await c.comment("HOLD-TURN at the first span.");
+    await turn.reached;
+    const lost = (await c.runs(c.issueId)).at(-1)!, during = await records(lost.id), [provider] = during.processes;
+    await start();
+    await kill(a);
+    process.kill(provider!.runner!, "SIGKILL");
+    await gone([provider!.runner!, provider!.pid!]);
+    await turn.remove();
+    const retry = await c.ended(c.issueId, 2);
+    await c.reset();
+    await c.comment("Check the second span.", secondUser);
+    const next = await c.ended(c.issueId, 3), { inputs, opens } = await records(next.id), input = inputs[0]!.raw!, text = inputs[0]!.text!;
+    expect(next.responsibleUserId).toBe(secondUser.id);
+    const handoff = text.slice(0, text.indexOf("## Paperclip Wake Payload"));
+    expect(handoff.startsWith("## Fresh session handoff")).toBe(true);
+    expect(handoff.split(refusal)).toHaveLength(2);
+    for (const run of [lost, retry]) expect(handoff.includes(run.id) || handoff.includes(run.nativeSessionId!)).toBe(false);
+    expect(opens.map(open => open.offered)).toEqual([false]);
+    expect(input.includes(tool) || input.includes(during.lost!)).toBe(false);
+    expect(next.runnerProfileJson).not.toHaveProperty("previousSessionRead");
+    expect(await c.audits(next.id)).toHaveLength(0);
+    console.info("another person after a lost Runner", { lost: lost.id, next: next.id, reader: opens[0]!.offered, inHandoff: handoff.split(lost.id).length - 1 });
   }, CASE_MS);
 
   it("checks the whole conversation after a second person joined it", async () => {
