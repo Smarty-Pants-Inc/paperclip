@@ -117,7 +117,7 @@ import {
 } from "@/hooks/useSharedPolling";
 import { api, ApiError } from "../api/client";
 import { pluginsApi } from "../api/plugins";
-import { issuesApi, type QueuedInterruptWitness } from "../api/issues";
+import { issuesApi, queuedInterruptWitness, type QueuedInterruptWitness } from "../api/issues";
 import { classifySendFailure } from "../lib/pending-send";
 import { startConfirmedIssueTextRead, useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "../hooks/useTaskCancellation";
@@ -2764,12 +2764,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   }, [deferredMessageId, queryClient, issueQueryRef]);
   const [retainedSubmissionId, setRetainedSubmissionId] = useState<string | null>(null);
   // Retain committed rows independently of queue/history refresh order.
-  const showPausedQueueInThread = Boolean(composerPause) && !classicTaskInterfaceEnabled;
+  const showPausedQueueInThread = !conversationMode && Boolean(composerPause) && !classicTaskInterfaceEnabled;
   const paintedComments = useRef({ issueId, rows: [] as IssueDetailComment[] });
   if (paintedComments.current.issueId !== issueId) paintedComments.current = { issueId, rows: [] };
   // Keep transport entries for auto-steer, without letting either child infer
   // placement from clientStatus. Only this owner retains committed thread rows.
-  const { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds } = useMemo(() => {
+  const { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds, waitingCommentIds } = useMemo(() => {
     // Stop asks for restoration; only the box's durable receipt hides a row.
     const returnedIds = new Set<string>();
     const deliveredIds = new Set(resolvedLinkedRuns.flatMap(run => Object.keys(run.resultJson?.queuedSteeringAcknowledgements ?? {})));
@@ -2794,6 +2794,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (restoredStoppedCommentIds.has(`${issueId}:${comment.id}`)) returnedIds.add(comment.id);
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
+    // A chat draws every waiting message of a person in the session: the queue's next group, and the later ones the
+    // server names. A saved card answer is not one: its answered bubble is already there.
+    const heldChatIds = new Set(conversationMode && !classicTaskInterfaceEnabled
+      ? [...queuedIds, ...authoritativeQueuedCommentQueue?.waitingCommentIds ?? []] : []);
+    for (const { source, comment } of queueEntries) if (source) heldChatIds.delete(comment.id);
     const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
@@ -2802,6 +2807,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     const byId = new Map(canonicalComments.map(comment => [comment.id, comment]));
     const sentCommentIds = new Set<string>();
     const hiddenThreadCommentIds = new Set<string>();
+    const waitingCommentIds = new Set<string>();
     const resetReceipts = new Map<string, { runId: string; anchorAt: string }>();
     if (conversationMode) for (const event of resolvedActivity) {
       if (event.action !== "issue.conversation_session_started" || !event.runId || !event.createdAt) continue;
@@ -2844,12 +2850,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       const pendingPlacement = stagedSend || expectedSteer || localSteeringPlacements.has(comment.id);
       if (inThread) sentCommentIds.add(comment.id);
       const heldForResume = showPausedQueueInThread && comment.authorType === "user" && !comment.deletedAt && queuedIds.has(comment.id);
-      if (inThread || pendingPlacement || heldForResume) hiddenQueuedCommentIds.add(comment.id);
+      // A chat message is part of the session from the first frame, whatever it still waits for. Its footer says so.
+      const waiting = !inThread && !pendingPlacement && comment.authorType === "user" && !comment.deletedAt && heldChatIds.has(comment.id);
+      if (waiting) waitingCommentIds.add(comment.id);
+      if (inThread || pendingPlacement || heldForResume || waiting) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
       if (returnedIds.has(comment.id) || (!hiddenQueuedCommentIds.has(comment.id) && queuedIds.has(comment.id)) ||
         (comment.id.startsWith("optimistic-") && comment.clientRequestId === retainedSubmissionId)) hiddenThreadCommentIds.add(comment.id);
       if (!inThread) return [pendingPlacement ? { ...comment, clientStatus: "pending", queueState: undefined,
-        ...(steering ? { deliveryPreview: "steer" as const } : {}) } : comment];
+        ...(steering ? { deliveryPreview: "steer" as const } : {}) }
+        : waiting ? { ...comment, clientStatus: comment.id.startsWith("optimistic-") ? "pending" : undefined,
+          queueState: comment.id.startsWith("optimistic-") ? undefined : "queued", queueTargetRunId: null } : comment];
       const placement = sent ? localInterruptPlacements.get(comment.id) : undefined;
       const receipt = comment.steeredIntoRunId ? undefined : steerReceipts.get(comment.id);
       return [{ ...comment,
@@ -2874,7 +2885,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         entries: effectiveQueuedCommentQueue.pendingQueue.entries.filter(keepEntry),
       } : null,
     } : null;
-    return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds };
+    return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds, waitingCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments, showPausedQueueInThread,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
     classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity,
@@ -2890,7 +2901,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const storeQueuedCommentQueue = useCallback(
     (value: unknown) => {
       const queue = normalizeIssueQueuedCommentQueue(value, issueId);
-      queryClient.setQueryData(queryKeys.issues.queuedComments(issueId), queue);
+      // A change's reply may not name the held messages: the last read's names stand until the next one.
+      queryClient.setQueryData<IssueQueuedCommentQueue>(queryKeys.issues.queuedComments(issueId),
+        previous => ({ waitingCommentIds: previous?.waitingCommentIds, ...queue }));
       return queue;
     },
     [issueId, queryClient],
@@ -3054,18 +3067,53 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ],
   );
 
+  // The server names every held message in delivery order; the entries are only its next group, and are newer than the
+  // names after a move. An entry it does not name is being taken by a starting reply, so it comes first. Read from the
+  // server's queue itself: the page's own queue is gone while a message is delivered.
+  const serverQueueOrder = useMemo(() => {
+    if (!conversationMode) return [];
+    const next = [...(authoritativeQueuedCommentQueue?.entries ?? [])].sort((a, b) => a.position - b.position).map(entry => entry.comment.id);
+    const named = authoritativeQueuedCommentQueue?.waitingCommentIds ?? [];
+    const moved = next.filter(id => named.includes(id));
+    let place = 0;
+    return [...next.filter(id => !named.includes(id)), ...named.map(id => moved.includes(id) ? moved[place++]! : id)];
+  }, [authoritativeQueuedCommentQueue, conversationMode]);
   const interruptQueuedComments = useCallback(
     async (runId: string | null, expected?: QueuedInterruptWitness) => {
-      const queuedComments = effectiveQueuedCommentQueue?.targetRunId === runId
+      const queuedComments = (effectiveQueuedCommentQueue?.targetRunId === runId
         ? effectiveQueuedCommentQueue.entries.map((entry) => entry.comment)
         : commentsWithRunMeta.filter(
             (comment) => comment.queueState === "queued" && comment.queueTargetRunId === runId,
-          );
+          ))
+        // A chat sends the one message pressed; the others keep waiting, and go on saying so.
+        .filter((comment) => !conversationMode || !expected || comment.id === expected.target.commentId);
       const ids = queuedComments.map((comment) => comment.id);
       const anchorAt = new Date().toISOString();
       setClassicQueuedDeliveryError(null);
       try {
-        const updatedQueue = expected ? await onInterruptQueued(runId, expected) : await onInterruptQueued(runId);
+        // The stopped run's end changes the queue's revision under the button, so read the queue as it is now. Send
+        // only if the pressed message is still next, with the words on the page, and no reply has started. A later
+        // change moves the revision again and the server refuses it.
+        let witness = expected;
+        if (conversationMode && expected && runId === null) {
+          const pressed = expected.target.commentId;
+          const current = await issuesApi.getQueuedComments(issueId);
+          const next = current.entries[0];
+          witness = next?.comment.id === pressed ? queuedInterruptWitness(current, pressed) : undefined;
+          const shown = next?.source ? next.comment.body : commentsForThread.find(comment => comment.id === pressed)?.body;
+          if (!witness || current.state !== "deferred" || current.targetRunId ||
+            witness.target.revision !== expected.target.revision || next!.comment.body !== shown) {
+            storeQueuedCommentQueue(current);
+            // The activity is what takes a message deleted elsewhere off the page.
+            await Promise.all([queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) }),
+              invalidateIssueActivity(queryClient, [issueQueryRef, issueId])]);
+            // A message no longer waiting has no line left to say so on.
+            if (!current.entries.some(entry => entry.comment.id === pressed))
+              pushToast({ title: "Send now did nothing", body: "That message is no longer waiting.", tone: "error" });
+            throw new ApiError("The waiting message changed.", 409, { code: "queued_comment_revision_conflict" });
+          }
+        }
+        const updatedQueue = witness ? await onInterruptQueued(runId, witness) : await onInterruptQueued(runId);
         setConsumedQueuedCommentIds((current) => new Set([...current, ...ids]));
         setLocalInterruptPlacements((current) => {
           const next = new Map(current);
@@ -3108,6 +3156,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       storeQueuedCommentQueue,
       refreshQueueAfterConflict,
       classicTaskInterfaceEnabled,
+      conversationMode,
+      commentsForThread,
+      issueId,
+      issueQueryRef,
+      queryClient,
+      pushToast,
     ],
   );
 
@@ -3428,6 +3482,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             sentCommentIds={sentCommentIds}
             hiddenThreadCommentIds={hiddenThreadCommentIds}
             hiddenQueuedCommentIds={hiddenQueuedCommentIds}
+            waitingCommentIds={waitingCommentIds}
+            serverQueueOrder={serverQueueOrder}
             onRetainedSubmissionChange={setRetainedSubmissionId}
             onRestoreReady={onRestoreReady}
             onEditQueuedComment={editQueuedComment}

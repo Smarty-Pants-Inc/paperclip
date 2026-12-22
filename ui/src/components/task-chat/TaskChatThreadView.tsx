@@ -745,7 +745,12 @@ export function TaskChatThreadView({
   }, [groupedItems, pinnedInputIds, inputHeardPoints, runOutputRuns, fastReplies]);
   const visibleItems = useSharedRows(builtItems, item => `${item.kind}:${item.id}`);
   const tail = typeof renderTail === "function" ? renderTail(tailOpening) : renderTail;
-  const pinnedItems = useMemo(() => groupedItems.filter(item => pinnedInputIds?.has(item.id)), [groupedItems, pinnedInputIds]);
+  // In a chat the set's own order: messages that wait are drawn in the order they will be read.
+  const pinnedItems = useMemo(() => {
+    if (transcriptKind !== "agent") return groupedItems.filter(item => pinnedInputIds?.has(item.id));
+    const byId = new Map(groupedItems.map(item => [item.id, item]));
+    return [...pinnedInputIds ?? []].flatMap(id => byId.get(id) ?? []);
+  }, [groupedItems, pinnedInputIds, transcriptKind]);
   const pluginEmbedRunByItemId = useMemo(() => {
     const drawnByRunnerSegment = new Set<string>();
     for (const item of visibleItems) {

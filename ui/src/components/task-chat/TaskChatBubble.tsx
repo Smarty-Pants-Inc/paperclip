@@ -257,7 +257,7 @@ function TaskChatBubbleContent({
   const answerTarget = useTaskChatAnswerTarget(item.id, item.author === "agent" && footer !== undefined);
   const coordinator = useCoordinatorPresentation();
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
-  const timestamp = coordinator && recordedTimestamp && !item.optimistic
+  const timestamp = coordinator && recordedTimestamp && (!item.optimistic || item.waiting)
     ? <CoordinatorRelativeTime value={recordedTimestamp} /> : item.timestamp;
   const { enabled: artifactsV1 } = useArtifactsV1Enabled();
   const openText = useContext(TextAttachmentContext);
@@ -533,6 +533,7 @@ function TaskChatBubbleContent({
       {!item.hasContinuation && footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
       {footer !== undefined || (item.hasContinuation && !attachedTurn) ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
+          {item.waiting && item.optimistic === "queued" && timestamp ? <><span>{timestamp}</span><span aria-hidden>·</span></> : null}
           <span>{queuedLabelFor?.(item) ?? (item.optimistic === "queued" ? queuedLabel : "Sending…")}</span>
           {item.optimistic === "queued" ? queuedAction : null}
         </span>
