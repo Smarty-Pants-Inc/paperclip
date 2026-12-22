@@ -13,6 +13,9 @@ import { agentRoutes } from "../../routes/agents.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { registerEnvironmentCleanupWork } from "../environment-cleanup-work.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass } from "../recovery/ownership-invariant-report.js";
+import { UNCHANGED_BASELINE_KEY } from "../remote-workspace-unchanged-baseline.js";
+import { runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { registerWorkspaceRecoveryWork } from "../workspace-recovery-work.js";
 import { warmIdleCloseRetryTiming } from "./native-session-executor.js";
 
@@ -167,29 +170,76 @@ describeEmbeddedPostgres("a person's Stop before the run's Runner was launched",
     await expectKept(first, "Only April, please.", 2);
   }), 240_000);
 
+  /** A start that is stopped while the server still prepares it: its row says legacy, and it has written nothing. */
+  async function stoppedWhilePrepared() {
+    await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"idleTimeoutMs":12000}'::jsonb` }).where(eq(agents.id, t.agentId));
+    const first = await firstTurn();
+    let refusing = true, refused = 0;
+    letGo = () => { refusing = false; };
+    warmIdleCloseRetryTiming.retryMs = 10 * 60_000;
+    t.provider.refuse = transfer => refusing && isSave(transfer) && ++refused > 0;
+    await expect.poll(() => refused, { timeout: 60_000 }).toBeGreaterThan(0);
+    const idle = refused;
+    await t.say("Check April too.");
+    const draining = t.drain();
+    await expect.poll(() => refused, { timeout: 60_000 }).toBeGreaterThan(idle);
+    const run = (await t.runs()).at(-1)!;
+    expect(run).toMatchObject({ status: "running", runtimeMode: "legacy", executionStage: "preparing" });
+    expect((await stop(run.id)).status).toBe(200);
+    return { first, run, draining };
+  }
+
   // The warm session's idle close could not save it. The next start puts it away while it is still being prepared: the run has
   // not chosen its runtime then, and its row still says so.
   boxIt.each(["at once", "once the stopped run has wound down"] as const)(
     "keeps folder and conversation when the start was still being prepared and the person writes on %s", when => onTask(true, async () => {
-      await t.db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"idleTimeoutMs":12000}'::jsonb` }).where(eq(agents.id, t.agentId));
-      const first = await firstTurn();
-      let refusing = true, refused = 0;
-      letGo = () => { refusing = false; };
-      warmIdleCloseRetryTiming.retryMs = 10 * 60_000;
-      t.provider.refuse = transfer => refusing && isSave(transfer) && ++refused > 0;
-      await expect.poll(() => refused, { timeout: 60_000 }).toBeGreaterThan(0);
-      const idle = refused;
-      await t.say("Check April too.");
-      const draining = t.drain();
-      await expect.poll(() => refused, { timeout: 60_000 }).toBeGreaterThan(idle);
-      const run = (await t.runs()).at(-1)!;
-      expect(run).toMatchObject({ status: "running", runtimeMode: "legacy", runtimeModeResolvedAt: null, executionStage: "preparing" });
-      expect((await stop(run.id)).status).toBe(200);
+      const { first, draining } = await stoppedWhilePrepared();
       if (when !== "at once") await draining;
       await t.say("Only April, please.");
       letGo();
       await draining;
       expect.soft(await answered("Only April, please."), "ms until the message was heard").toBeLessThan(28_000);
       await expectKept(first, "Only April, please.", 2);
+    }), 240_000);
+
+  /** The half-minute pass over what an ended owner left behind, as index.ts runs it. Its report on the unsaved folders. */
+  const ownershipPass = async () => (await runOwnershipReconciliationPass(t.db, { state: createOwnershipReportState(), record: true }))
+    .kinds.find(kind => kind.kind === "remote_workspace_unsaved_files")!;
+  const ownerAtWork = async (runId: string) => (await t.db.select({ held: runOwnerFenceHeldSql() }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!.held;
+  const folder = async () => (await workspace()).metadata as { remoteWorkspace: { dirty: boolean; writerRunId: string | null }; remoteWorkspaceAbandonedEpochs?: unknown };
+
+  // The pass comes every half minute, whatever a stopped run is still doing. With a slow provider that takes longer than one round.
+  boxIt("keeps folder and conversation when the ownership pass comes while the stopped run still winds down", () => onTask(true, async () => {
+    const { first, run, draining } = await stoppedWhilePrepared();
+    const { verdicts, settled } = await ownershipPass();
+    expect(await ownerAtWork(run.id), "the pass came while its owner was still at work").toBe(true);
+    expect.soft({ gone: verdicts.gone, settled }).toEqual({ gone: 1, settled: 0 });
+    expect.soft((await folder()).remoteWorkspaceAbandonedEpochs, "the folder was given up").toBeUndefined();
+    letGo();
+    await draining;
+    // The next rounds, once it is done.
+    await ownershipPass();
+    expect.soft((await folder()).remoteWorkspaceAbandonedEpochs, "the folder was given up").toBeUndefined();
+    await t.say("Only April, please.");
+    expect.soft(await answered("Only April, please."), "ms until the message was heard").toBeLessThan(28_000);
+    await expectKept(first, "Only April, please.", 2);
+    expect(await ownershipPass(), "nothing is left to settle").toMatchObject({ inProgress: 0, settled: 0 });
+  }), 240_000);
+
+  // As before. A server that died in the middle leaves exactly this: the run still being prepared, and a fence that ran out.
+  boxIt.each([["hands a folder on that is proven to be as it was saved", true], ["gives a folder up that is not proven to be as it was saved", false]] as const)(
+    "still %s once nobody is at work there", (_what, proven) => onTask(true, async () => {
+      const { run, draining } = await stoppedWhilePrepared();
+      letGo();
+      await draining;
+      await expect.poll(() => ownerAtWork(run.id), { timeout: 60_000 }).toBe(false);
+      await t.db.update(heartbeatRuns).set({ executionStage: "preparing", controllerLeaseExpiresAt: new Date(Date.now() - 1_000) }).where(eq(heartbeatRuns.id, run.id));
+      const { id, metadata } = await workspace(), { [UNCHANGED_BASELINE_KEY]: proof, ...unproven } = metadata as Record<string, unknown>;
+      expect(proof).toMatchObject({ runId: run.id });
+      if (!proven) await t.db.update(executionWorkspaces).set({ metadata: unproven }).where(eq(executionWorkspaces.id, id));
+      expect(await ownershipPass()).toMatchObject({ settled: 1 });
+      const { remoteWorkspace, remoteWorkspaceAbandonedEpochs } = await folder();
+      expect(remoteWorkspace).toMatchObject({ dirty: false, writerRunId: null });
+      expect(remoteWorkspaceAbandonedEpochs === undefined).toBe(proven);
     }), 240_000);
 });
