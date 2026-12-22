@@ -462,7 +462,8 @@ export function CoordinatorNeedsYou() {
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
   }, [currentItems, groupBy, renderLimit]);
   // 40 cards keep a phone busy for seconds, so the page draws the first ones and adds more as the person scrolls.
-  // Going back draws as many as that visit had, so the page has its height when the reading position is restored.
+  // Going back draws as many of the first 40 as that visit had, so the page has its height when the reading position is restored.
+  // Cards added with "Show more decisions" are not restored: renderLimit starts at 40 again.
   // The count is kept per history entry, as the position is: a later visit must not replace it.
   const cardIds = useMemo(() => allGroups.flatMap(([, items]) => items.map(item => item.id)), [allGroups]);
   const navigationType = useNavigationType();
