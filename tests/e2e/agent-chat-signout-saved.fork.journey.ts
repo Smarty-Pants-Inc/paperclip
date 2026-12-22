@@ -123,24 +123,22 @@ async function storageAudit(tab: Page, args: { userId: string; text: string; cha
 }
 
 /**
- * The member writes to the agent and the agent's own run answers through the API, as in a person's
- * real chat. Returns the reply's text, which the member's message does not contain.
+ * An agent-only chat, as a person's agent opens it: the member assigns the agent a task, and the
+ * agent's own run posts its digest into the member's chat through the API. Returns the digest's title.
  */
-async function agentReply(request: APIRequestContext, origin: string, chatId: string): Promise<string> {
-  const seed = `Saved agent-only chat ${randomUUID()}`;
-  const body = `fixture:${Buffer.from(JSON.stringify({ action: "reply", text: seed })).toString("base64url")}`;
-  const sent = await request.post(`${origin}/api/issues/${chatId}/comments`, {
-    headers: { Origin: origin }, data: { body, clientRequestId: randomUUID() },
+async function agentDigest(request: APIRequestContext, origin: string, scope: string, agentId: string, chatId: string): Promise<string> {
+  const title = "Morning PR digest";
+  const task = await request.post(`${origin}/api/${scope}/issues`, {
+    headers: { Origin: origin },
+    data: { title: "Daily review", description: "proactive-digest-fixture", status: "todo", priority: "medium", assigneeAgentId: agentId },
   });
-  expect(sent.ok(), `member message: ${sent.status()}`).toBe(true);
-  let reply = "";
+  expect(task.ok(), `digest task: ${task.status()}`).toBe(true);
   await expect.poll(async () => {
     const listed = await (await request.get(`${origin}/api/issues/${chatId}/comments?order=asc`)).json();
     const comments: { authorAgentId?: string | null; body: string }[] = Array.isArray(listed) ? listed : listed.comments ?? [];
-    reply = comments.find(comment => comment.authorAgentId && comment.body.includes(seed))?.body ?? "";
-    return reply.length;
-  }, { timeout: 60_000 }).toBeGreaterThan(0);
-  return reply;
+    return comments.length > 0 && comments.every(comment => comment.authorAgentId) && comments.some(comment => comment.body.includes(title));
+  }, { timeout: 60_000 }).toBe(true);
+  return title;
 }
 
 test.setTimeout(300_000);
@@ -196,7 +194,7 @@ test("agent-only saved chat clears and never shows saved text after server-side 
     await signUp(memberPage.request, "User A");
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
-    const text = await agentReply(memberPage.request, origin, chat.id);
+    const text = await agentDigest(memberPage.request, origin, scope, agent.id, chat.id);
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
@@ -345,7 +343,7 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
     await signUp(memberPage.request, "User A");
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
-    const text = await agentReply(memberPage.request, origin, chat.id);
+    const text = await agentDigest(memberPage.request, origin, scope, agent.id, chat.id);
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
@@ -459,7 +457,7 @@ test("explicit sign-out removes the agent-only saved chat records from browser s
     await signUp(memberPage.request, "User A");
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
-    const text = await agentReply(memberPage.request, origin, chat.id);
+    const text = await agentDigest(memberPage.request, origin, scope, agent.id, chat.id);
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
@@ -543,7 +541,7 @@ test("account switch never shows the previous account's saved agent-only chat", 
     await signUp(memberPage.request, "User A");
     await accept(memberPage.request, join.inviteUrl);
     const chat = await post(memberPage.request, `${scope}/chats/${agent.id}`, {});
-    const text = await agentReply(memberPage.request, origin, chat.id);
+    const text = await agentDigest(memberPage.request, origin, scope, agent.id, chat.id);
     const session = await (await memberPage.request.get(`${origin}/api/auth/get-session`)).json();
     const userId = session.user.id as string;
     const url = `${origin}/${company.issuePrefix}/chats/${agent.id}`;
