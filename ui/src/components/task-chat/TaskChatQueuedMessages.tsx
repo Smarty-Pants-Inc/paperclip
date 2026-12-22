@@ -913,6 +913,7 @@ function TaskChatQueuedMessageQueue({
       const code = queueActionErrorCode(error);
       if (inLog) {
         if (action === "steer" && code === "queued_comment_order_mismatch") return "An earlier message is waiting. Send or delete it first.";
+        if (action !== "discard" && code === "queued_comment_revision_conflict") return "This message changed. Read it again, then send it.";
         return queueRowActionErrorMessage(action, code, Boolean(queue.targetRunId));
       }
       if (action === "steer" && code === "queued_comment_order_mismatch") {

@@ -2752,26 +2752,23 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const inputOrder = useSameEntries(useMemo(() => {
     if (!conversationMode) return NO_INPUT_ORDER;
     const openedAt = new Map(runs.flatMap(run => [...(openingInputsByRun.get(run.id)?.questionIds ?? [])].map(id => [id, toMs(run.createdAt)] as const)));
-    // The waiting ones as last known. The server can list only the one it is delivering, so the others keep their place.
+    // The waiting ones as last known: one that just left the queue keeps its place until its run is named.
     const listed = [...new Set([...(serverQueueOrder ?? []), ...(queuedMessageQueue?.entries ?? []).map(({ comment }) => comment.id)])];
     const known = new Set(waitingOrder.current);
     const moved = listed.filter(id => known.has(id));
     const listedNow = new Set(listed);
     waitingOrder.current = [...waitingOrder.current.map(id => listedNow.has(id) ? moved.shift()! : id), ...listed.filter(id => !known.has(id))];
     const place = new Map(waitingOrder.current.map((id, index) => [id, index]));
-    const delivering = queuedMessageQueue?.executionWait?.reason === "interrupt_handoff";
-    const lastOpenedAt = Math.max(0, ...openedAt.values());
     const messages = comments.filter(comment => !comment.deletedAt && comment.authorType === "user" && !returnedCommentIds.has(comment.id))
       .map(comment => {
         const sentAt = toMs(comment.createdAt);
         const steered = Boolean(comment.steeredIntoRunId) || inputHeardPoints.has(comment.id) && !openedAt.has(comment.id);
         const opened = openedAt.get(comment.id) ?? (comment.consumedByRunId
           ? toMs(comment.conversationAnchorAt ?? linkedRunMetaById.get(comment.consumedByRunId)?.createdAt ?? comment.createdAt) : undefined);
-        // Delivered ones first, by their reply; then the waiting ones in their order; then one still on its way into the
-        // queue, or left out of the server's list while it delivers another.
+        // Delivered ones first, by their reply; then the waiting ones in their order; then one still on its way into the queue.
         const turn: [number, number] | null = steered ? null : opened !== undefined ? [0, opened]
           : place.has(comment.id) ? [1, place.get(comment.id)!]
-          : waitingInLogCommentIds.has(comment.id) || (delivering && sentAt > lastOpenedAt) ? [2, 0] : null;
+          : waitingInLogCommentIds.has(comment.id) ? [2, 0] : null;
         return { id: comment.id, sentAt, turn };
       }).sort((a, b) => a.sentAt - b.sentAt || a.id.localeCompare(b.id));
     const byTurn = messages.filter(message => message.turn).sort((a, b) => a.turn![0] - b.turn![0] || a.turn![1] - b.turn![1] || a.sentAt - b.sentAt);

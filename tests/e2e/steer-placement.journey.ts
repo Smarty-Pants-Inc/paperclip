@@ -195,7 +195,7 @@ for (const order of orders) {
   });
 }
 
-for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the first is deleted elsewhere"]) {
+for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the first is deleted elsewhere", "Stop, and the first is edited elsewhere"]) {
   test(`messages waiting for the next reply keep their place: ${ending}`, async ({ page }, info) => {
     const next = "Then list the open points.";
     const chat = await openChat(page, { queued, next });
@@ -243,7 +243,9 @@ for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the fi
         await page.screenshot({ path: info.outputPath("stopped.png") });
         await inOrder();
         if (ending !== "Stop") {
-          // Between the press and the read of the queue another window deletes the message. The one behind it is never sent.
+          // Between the press and the read of the queue another window deletes or edits the message. The one behind it is
+          // never sent, nor words that did not stand on this page when the person pressed.
+          const edited = "Check the dates, not the names.";
           const listed = /\/api\/issues\/[^/]+\/queued-comments$/;
           await page.route(listed, async (route) => {
             await page.unroute(listed);
@@ -251,15 +253,27 @@ for (const ending of ["answer now", "into this reply", "Stop", "Stop, and the fi
             const queue = await json(await page.request.get(url));
             const [first] = queue.entries;
             expect(first.comment.body).toBe(queued);
-            await json(await page.request.delete(`${url}/${first.comment.id}`, { data: { queueId: queue.queueId, revision: queue.revision } }));
+            const change = { queueId: queue.queueId, revision: queue.revision };
+            await json(ending.includes("deleted") ? await page.request.delete(`${url}/${first.comment.id}`, { data: change })
+              : await page.request.patch(`${url}/${first.comment.id}`, { data: { ...change, body: edited } }));
             await route.continue();
           });
           await sendNow.click();
           await expect(history.getByText(queued, { exact: true })).toHaveCount(0, { timeout: 30_000 });
           await page.waitForTimeout(3_000);
           await expect(history.getByText("Checking the plan now.")).toHaveCount(1);
-          await expect(waiting).toHaveCount(1);
           await expect(history.getByText(next, { exact: true })).toBeVisible();
+          if (ending.includes("deleted")) {
+            await expect(waiting).toHaveCount(1);
+            return;
+          }
+          // The new words stand there now, and the person can send them.
+          await expect(waiting).toHaveCount(2);
+          await expect(history.getByText(edited, { exact: true })).toBeVisible();
+          await expect(page.getByRole("alert").filter({ hasText: "This message changed." })).toBeVisible();
+          await page.screenshot({ path: info.outputPath("edited.png") });
+          await sendNow.click();
+          await expect(history.getByText("Checking the plan now.")).toHaveCount(2, { timeout: 60_000 });
           return;
         }
         await sendNow.click();

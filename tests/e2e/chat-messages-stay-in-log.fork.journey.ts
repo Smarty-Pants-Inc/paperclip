@@ -153,9 +153,9 @@ test("waiting messages stand in the order the server delivers them", async ({ pa
     await page.goto(f.route);
     await send(page, { action: "hold" });
     await expect(log(page).getByText("Provider is streaming and ready to stop.")).toBeVisible({ timeout: 60_000 });
-    const texts = ["Sent first.", "Sent second."];
+    const texts = ["Sent first.", "Sent second.", "Sent third."];
     for (const text of texts) await send(page, text);
-    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(2, { timeout: 20_000 });
+    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(3, { timeout: 20_000 });
     await inOrder(page, texts);
     const chat = await json(await request.get(f.chatPath));
     const queue = await json(await request.get(`/api/issues/${chat.id}/queued-comments`));
@@ -164,18 +164,28 @@ test("waiting messages stand in the order the server delivers them", async ({ pa
       queueId: queue.queueId, revision: queue.revision, orderedCommentIds: [...ids].reverse(),
     } }));
     await page.reload();
-    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(2, { timeout: 30_000 });
+    await expect(page.getByRole("button", { name: "Delete message" })).toHaveCount(3, { timeout: 30_000 });
     const served = [...texts].reverse();
     await inOrder(page, served);
-    // Delivery changes the bubble, not its place: the first of the two is answered now, the other one still waits.
+    // Delivery changes the bubble, not its place: the first one is answered now, the others still wait.
     const places = await watchPlaces(page, served);
     await log(page).getByText(served[0]!, { exact: true }).hover();
     await page.getByRole("button", { name: "Stop this reply and answer this message now" }).click();
-    await page.waitForTimeout(6_000);
+    const handingOver = async () => (await json(await request.get(`/api/issues/${chat.id}/queued-comments`))).executionWait?.reason === "interrupt_handoff";
+    await expect.poll(handingOver, { timeout: 20_000 }).toBe(true);
+    await page.waitForTimeout(3_000);
     await inOrder(page, served);
     expect(await places()).toEqual(Object.fromEntries(served.map(text => [text, ["log"]])));
+    // A page opened while the first one is on its way says the same: this order, and that the agent has none of them yet.
+    await page.goto(`/${f.company.issuePrefix}/issues`);
+    await page.goto(f.route);
+    await expect(log(page).getByText(served[2]!, { exact: true })).toBeVisible({ timeout: 30_000 });
+    const unheard = page.locator('[data-delivery-state="unheard"]');
+    for (const text of served) await expect(unheard.filter({ hasText: text })).toHaveCount(1, { timeout: 10_000 });
+    await inOrder(page, served);
+    expect(await handingOver(), "the first one was still on its way").toBe(true);
     await page.reload();
-    await expect(log(page).getByText(served[1]!, { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(log(page).getByText(served[2]!, { exact: true })).toBeVisible({ timeout: 30_000 });
     await page.waitForTimeout(2_000);
     await inOrder(page, served);
   } finally {

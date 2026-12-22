@@ -2794,6 +2794,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       if (restoredStoppedCommentIds.has(`${issueId}:${comment.id}`)) returnedIds.add(comment.id);
     }
     const queuedIds = new Set(queueEntries.map(entry => entry.comment.id));
+    // Fork: also those behind a head that goes out alone or is held; the queue has no entry for them.
+    const waitingIds = new Set([...queuedIds, ...(authoritativeQueuedCommentQueue?.waitingCommentIds ?? [])]);
     const afterStopCommentIds = messagesAfterStop(deferredQueue, resolvedLinkedRuns);
     const incomingIds = new Set(queueEntries.filter(({ source, comment }) => !source &&
       comment.presentation?.kind !== "system_notice" && comment.authorType !== "system" &&
@@ -2848,7 +2850,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       // Fork: in a chat, a person's message stands in the log from the moment it is sent, whatever its delivery waits for.
       // The queue still delivers it; it has no second place on the page.
       const waitsInLog = conversationMode && !classicTaskInterfaceEnabled && !inThread && comment.authorType === "user" && !comment.deletedAt &&
-        queuedIds.has(comment.id) && !returnedIds.has(comment.id);
+        waitingIds.has(comment.id) && !comment.consumedByRunId && !returnedIds.has(comment.id);
       if (waitsInLog) waitingInLogCommentIds.add(comment.id);
       if (inThread || pendingPlacement || heldForResume || waitsInLog) hiddenQueuedCommentIds.add(comment.id);
       if (discardedQueuedComments.has(comment.id)) return [];
@@ -3061,8 +3063,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     ],
   );
 
-  const serverQueueOrder = useMemo(() => [...(authoritativeQueuedCommentQueue?.entries ?? [])].sort((a, b) => a.position - b.position)
-    .map(entry => entry.comment.id), [authoritativeQueuedCommentQueue]);
+  const serverQueueOrder = useMemo(() => authoritativeQueuedCommentQueue?.waitingCommentIds ??
+    [...(authoritativeQueuedCommentQueue?.entries ?? [])].sort((a, b) => a.position - b.position).map(entry => entry.comment.id),
+  [authoritativeQueuedCommentQueue]);
   const interruptQueuedComments = useCallback(
     async (runId: string | null, expected?: QueuedInterruptWitness) => {
       const queuedComments = effectiveQueuedCommentQueue?.targetRunId === runId
@@ -3077,14 +3080,18 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       setClassicQueuedDeliveryError(null);
       try {
         // Fork: after Stop the end of the stopped run changes the queue's revision under the button, so the queue is read as
-        // it is now. The person pressed on one message, as they saw it: it must still be the next one, unchanged, with
-        // nothing running. Never send the one behind it.
+        // it is now. The person pressed on one message, as they saw it: it must still be the next one, with the words that
+        // stood on the page, and nothing running. Never send the one behind it, nor other words. An edit after this read
+        // changes the revision the request carries, and the server refuses it.
         const current = conversationMode && expected && runId === null ? await issuesApi.getQueuedComments(issueId) : null;
         const next = current?.entries[0]?.comment;
         const witness = current && next?.id === expected!.target.commentId ? queuedInterruptWitness(current, next.id) : expected;
-        if (current && (witness === expected || witness!.target.revision !== expected!.target.revision || current.targetRunId)) {
+        const shown = commentsForThread.find(comment => comment.id === expected?.target.commentId);
+        if (current && (witness === expected || next?.body !== shown?.body || witness!.target.revision !== expected!.target.revision ||
+          current.targetRunId)) {
           storeQueuedCommentQueue(current);
-          throw new Error("The waiting message changed. Look at it again before you send it.");
+          await queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueId) });
+          throw Object.assign(new Error("The waiting message changed."), { body: { code: "queued_comment_revision_conflict" } });
         }
         const updatedQueue = witness ? await onInterruptQueued(runId, witness) : await onInterruptQueued(runId);
         setConsumedQueuedCommentIds((current) => new Set([...current, ...ids]));
@@ -3130,6 +3137,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       refreshQueueAfterConflict,
       classicTaskInterfaceEnabled,
       conversationMode,
+      commentsForThread,
+      issueId,
+      queryClient,
     ],
   );
 
