@@ -1066,6 +1066,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0594_task_redaction_indexes.sql",
   "0599_held_interrupted_preparation_index.sql",
   "0601_human_assignment_wake_index.sql",
+  "0602_github_response_indexes.sql",
 ]);
 
 async function applyPendingMigrationsManually(

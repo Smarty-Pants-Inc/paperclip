@@ -813,6 +813,17 @@ export const chatActions = pgTable(
     index("chat_actions_github_terminal_work_idx").on(table.id).where(sql`${table.kind} = 'github_response_comment'
       and ${table.status} = 'processed' and ${table.deliveryId} is not null
       and coalesce(${table.result}->>'final', 'false') <> 'true'`),
+    // Every GitHub response request the terminal sweep can still act on: not yet
+    // final, or settled by a status notice that a later run may replace. The
+    // sweep's statement repeats this condition so that it can use the index.
+    index("chat_actions_github_response_open_idx").on(table.id).where(sql`${table.kind} = 'github_response_comment'
+      and ${table.status} = 'processed' and ${table.deliveryId} is not null
+      and (coalesce(${table.result}->>'final', 'false') <> 'true'
+        or (coalesce(${table.result}->>'statusNotice', 'true') <> 'false' and ${table.result}->>'versionAt' is not null))`)
+      .concurrently(),
+    index("chat_actions_github_response_conversation_idx").on(table.conversationId)
+      .where(sql`${table.kind} = 'github_response_comment'`)
+      .concurrently(),
     index("chat_actions_github_ack_work_idx").on(table.id).where(sql`${table.kind} = 'github_response_comment'
       and ${table.deliveryId} is not null and coalesce(${table.result}->>'final', 'false') <> 'true'
       and (${table.status} = 'received' or (${table.status} = 'failed' and ${table.result}->>'retryable' = 'true'))`),
