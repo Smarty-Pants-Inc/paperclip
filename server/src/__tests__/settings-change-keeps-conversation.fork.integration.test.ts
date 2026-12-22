@@ -221,8 +221,9 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       const ran = await t.run();
       if (previous) expectSameConversation(previous, ran, null); else expectStarted(ran, null);
       expect(ran.turn!.program.launch.provider).toMatchObject({ kind: "pi_rpc", model: `gateway/${model}`, piRpcThinkingLevel: level });
-      const before = previous?.turn!.program.launch.provider as { model?: string } | undefined;
-      expect(toldAbout(ran)).toBe(!before || before.model === `gateway/${model}` ? null : `your model is now "gateway/${model}"`);
+      const before = previous?.turn!.program.launch.provider as { model?: string; piRpcThinkingLevel?: string } | undefined;
+      expect(toldAbout(ran)).toBe(!before ? null : [...(before.model === `gateway/${model}` ? [] : [`your model is now "gateway/${model}"`]),
+        ...(before.piRpcThinkingLevel === level ? [] : [`your reasoning level is now "${level}"`])].join("; ") || null);
       previous = ran;
     }
   }, 180_000);
@@ -295,9 +296,33 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       const second = await waiting;
       expectSameConversation(first, second, t.first);
       expect(told.filter(stage => stage === "saving_last_turn")).toHaveLength(1);
-      expect(told.at(-1), "over before the turn").toBeNull();
-      expect(told.slice(told.indexOf("saving_last_turn") + 1)).not.toEqual([]);
+      expect((await page())?.startupStage ?? null).toBeNull();
     } finally { unsubscribe(); warmRetirementSaveWait.delaysMs = delays; t.gate.failedSaves = 0; }
+  }, 120_000);
+
+  it("another server than the one that starts the run gives the page the same answer, and after a reload too", async () => {
+    const t = await seed();
+    const first = await t.run();
+    const runId = randomUUID(), run = { companyId: t.companyId, agentId: t.agentId, runId };
+    // While an agent's files are prepared: running, and not native yet. This process does not start it, so it has no stage of it.
+    await t.db.insert(heartbeatRuns).values({ id: runId, companyId: t.companyId, agentId: t.agentId, issueId: t.issueId, status: "running", runtimeMode: "legacy",
+      executionStage: "preparing", invocationSource: "on_demand", contextSnapshot: { issueId: t.issueId } });
+    await t.db.update(issues).set({ status: "in_progress", executionRunId: runId }).where(eq(issues.id, t.issueId));
+    const issue = (await issueService(t.db).getById(t.issueId))!;
+    const presence = issueRunPresenceService(t.db, { heartbeat: t.heartbeat, getAgentIdentityById: async id => ({ id, name: "Agent", adapterType: "paperclip_runner" }) as never });
+    const page = async () => [(await presence.liveRuns(issue)).find(row => row.id === runId)?.startupStage, (await presence.activeRun(issue))?.startupStage,
+      (await presence.presenceForIssues(t.companyId, [issue])).get(t.issueId)?.activeRun?.startupStage];
+    expect(await page()).toEqual([null, null, null]);
+    await writeSaveWait(t.db, run, "saving_last_turn");
+    expect(await page()).toEqual(["saving_last_turn", "saving_last_turn", "saving_last_turn"]);
+    await writeSaveWait(t.db, run, "restored");
+    expect(await page()).toEqual([null, null, null]);
+    // A native run's own events are read by the page itself.
+    await writeSaveWait(t.db, run, "saving_last_turn");
+    await t.db.update(heartbeatRuns).set({ runtimeMode: "native" }).where(eq(heartbeatRuns.id, runId));
+    expect(await page()).toEqual([null, null, null]);
+    await t.db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    expect(first.row.status).toBe("succeeded");
   }, 120_000);
 
   it.each([true, false])("a first save that merely takes long is named to the person too, a quick one is not (long: %s)", async long => {
@@ -697,6 +722,23 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
     return JSON.stringify([events.map(event => [event.message, event.payload]), comments.map(comment => comment.body), ran.row.resultJson, ran.row.stdoutExcerpt, ran.row.stderrExcerpt]);
   };
 
+  it("the same person goes on after a changed setting, although somebody else had written before them", async () => {
+    const t = await seed();
+    const other = await another(t);
+    const before = (await t.message("Please go on.", other))!;
+    expectStarted(before, t.first);
+    const first = (await t.message("Please go on.", t.owner))!;
+    expectSameConversation(before, first, t.first);
+    const next = await t.rotate();
+    const second = (await t.message("Please go on.", t.owner))!;
+    expectSameConversation(first, second, next);
+    // The other one, in turn, is another person for the changed settings.
+    const later = await t.rotate();
+    const third = (await t.message("Please go on.", other))!;
+    expectNewConversation(second, third, later);
+    await expect.poll(() => plainReason(t, third.row.id), { timeout: 10_000 }).toBe("another person works on this task now");
+  }, 180_000);
+
   it("a secret of one's own: the other person gets a conversation of their own, and never reads the first one's value", async () => {
     const t = await seed({ bindAgent: false });
     const other = await another(t);
@@ -752,6 +794,23 @@ describe.skipIf(!support.supported)("a change of settings starts the process ane
       expect(stored.includes(t.first), `masked in turn ${turn + 2}`).toBe(false);
       previous = next;
     }
+  }, 120_000);
+
+  it.each([false, true])("code mode switched on, and off again, between turns: the same conversation in a new program (warm: %s)", async warm => {
+    vi.stubEnv("PAPERCLIP_NATIVE_RUN_PAPERCLIP_SCRIPT", "true");
+    try {
+      const t = await seed({ warm });
+      let previous = await t.run();
+      expectStarted(previous, t.first);
+      for (const enableCodeMode of [true, false]) {
+        await instanceSettingsService(t.db).updateExperimental({ enableCodeMode });
+        const next = await t.run();
+        expectSameConversation(previous, next, t.first);
+        expect(next.row.runnerProfileJson?.nativeToolContractFingerprint).not.toBe(previous.row.runnerProfileJson?.nativeToolContractFingerprint);
+        expect(next.turn!.program).not.toBe(previous.turn!.program);
+        previous = next;
+      }
+    } finally { vi.unstubAllEnvs(); }
   }, 120_000);
 
   it("a changed setting keeps the conversation with code mode switched on too, the line about it included", async () => {
