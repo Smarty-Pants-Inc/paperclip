@@ -1,4 +1,5 @@
 import pino from "pino";
+import { newPrivateRootsDisabled } from "../services/new-private-root.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Logger } from "pino";
 import { pinoHttp } from "pino-http";
@@ -164,6 +165,20 @@ function contentFreeErrorCause(error: unknown): { name: string; code?: string | 
     }
   }
   return { name, ...(code !== undefined ? { code } : {}), ...(frames ? { stack: frames } : {}) };
+}
+
+/**
+ * A task write error can come back from a worker through a job, a gateway call or the SDK's
+ * event log. Keep the reply intact. Only the log gets diagnostics instead of the task text.
+ */
+export function logPluginFailure(log: Logger, fields: Record<string, unknown>, message: string) {
+  if (!newPrivateRootsDisabled()) return log.error(fields, message);
+  if (typeof fields.eventType === "string") {
+    // The SDK repeats the message in its metadata stack. Keep neither.
+    return log.error({ pluginLogLevel: "error", eventType: fields.eventType }, "[plugin] Event handler failed");
+  }
+  const { err, ...context } = fields;
+  log.error({ ...context, errorContext: contentFreeErrorCause(err) }, message);
 }
 
 export function createHttpLogger(baseLogger: Logger) {

@@ -91,10 +91,10 @@ export async function startServerProcess(databaseUrl: string, home: string, port
         read();
       });
     },
-    async api(cookie: string | null, method: string, path: string, body?: unknown) {
+    async api(cookie: string | null, method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
       const response = await fetch(`${origin}/api${path}`, {
         method,
-        headers: { origin, ...(cookie ? { cookie } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }) },
+        headers: { origin, ...headers, ...(cookie ? { cookie } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }) },
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: "manual",
       });
@@ -206,6 +206,39 @@ export async function withFailures(db: ReturnType<typeof createDb>, run: (marker
   });
   try { await run(marker); }
   finally { await db.execute(sql`drop function fail_test_write() cascade`); }
+}
+
+// A job and an event use the SDK's actual error propagation, not the synchronous action response.
+export async function installReporter(api: Api, home: string, name: string, companyId: string, projectId: string, actorUserId: string, title: string) {
+  const root = join(home, name);
+  await mkdir(root);
+  await writeFile(join(root, "package.json"), JSON.stringify({
+    name, version: "1.0.0", type: "module", paperclipPlugin: { manifest: "./manifest.js", worker: "./worker.js" },
+  }));
+  const manifest = {
+    id: name, apiVersion: 1, version: "1.0.0", displayName: "Reports", description: "File reports",
+    author: "Example", categories: ["automation"], entrypoints: { worker: "./worker.js" },
+    capabilities: ["issues.create", "events.subscribe", "jobs.schedule"],
+    jobs: [{ jobKey: "report", displayName: "File report", schedule: "0 0 1 1 *" }],
+  };
+  await writeFile(join(root, "manifest.js"), "export default " + JSON.stringify(manifest));
+  const sdk = new URL("../../../node_modules/@paperclipai/plugin-sdk/dist/index.js", import.meta.url);
+  await writeFile(join(root, "worker.js"), `
+    import { definePlugin, runWorker } from ${JSON.stringify(sdk.href)};
+    runWorker(definePlugin({ async setup(ctx) {
+      const file = () => ctx.issues.create(${JSON.stringify({ companyId, projectId, title, actor: { actorUserId } })});
+      ctx.jobs.register("report", file);
+      let sent = false;
+      ctx.events.on("issue.created", async event => {
+        if (sent || event.companyId !== ${JSON.stringify(companyId)}) return;
+        sent = true;
+        await file();
+      });
+    } }), import.meta.url);
+  `);
+  const result = await api("POST", "/plugins/install", { packageName: root, isLocalPath: true });
+  expect(result.status, JSON.stringify(result.body)).toBe(200);
+  expect(result.body.status).toBe("ready");
 }
 
 // The SDK has no create visibility option. Exercise an installed worker speaking the host protocol

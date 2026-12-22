@@ -12,7 +12,7 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import {
-  acceptPlan, expectRefused, freePort, hold, installWriter, requestLog, signUp, startServerProcess,
+  acceptPlan, expectRefused, freePort, hold, installReporter, installWriter, requestLog, signUp, startServerProcess,
   STARTUP_DEADLINE_MS, untilDatabase, waitForBlocker, withFailures, type Api, type ServerProcess,
 } from "./helpers/private-work-switch.js";
 
@@ -47,6 +47,7 @@ describe("private work across concurrent requests and restarts", () => {
   let port: number;
   let owner: Awaited<ReturnType<typeof signUp>>;
   let reader: typeof owner;
+  let editor: typeof owner;
   let outsider: typeof owner;
   const password = randomUUID();
   let company: string;
@@ -104,8 +105,13 @@ describe("private work across concurrent requests and restarts", () => {
     outsider = await signUp(server, "outsider");
     await db.insert(instanceUserRoles).values({ userId: owner.id, role: "instance_admin" });
     company = ok(await api("POST", "/companies", { name: "Race tests" }), 201).id;
-    await db.insert(companyMemberships).values({ companyId: company, principalType: "user", principalId: reader.id,
-      status: "active", membershipRole: "member" });
+    editor = await signUp(server, "editor");
+    ok(await api("POST", `/admin/users/${editor.id}/promote-instance-admin`, {}));
+    // The second administrator belongs to the company, not to the private project.
+    await db.insert(companyMemberships).values([reader, editor].map(person => ({
+      companyId: company, principalType: "user" as const, principalId: person.id,
+      status: "active" as const, membershipRole: "member" as const,
+    })));
     await new Promise<void>(resolve => desk.listen(0, "127.0.0.1", resolve));
     ok(await api("PATCH", companyPath(), { requireBoardApprovalForNewAgents: false }));
     const worker = async (name: string, adapterConfig: object) => (await create("agents", { name, role: "general", adapterType: "process", adapterConfig })).id;
@@ -250,8 +256,10 @@ describe("private work across concurrent requests and restarts", () => {
     const id = projects.edit!;
     const members = () => db.select().from(projectAccessMembers).where(and(eq(projectAccessMembers.companyId, company), eq(projectAccessMembers.projectId, id)));
     const before = await members();
+    expect(before.some(member => member.subjectId === editor.id)).toBe(false);
     const path = `/projects/${id}`;
-    const [opened, edit] = await race(row("projects", id), opening(id), () => api("PATCH", path, { ...privateMark, description: "Private description" }));
+    ok(await server.api(editor.cookie, "GET", path), 200);
+    const [opened, edit] = await race(row("projects", id), opening(id), () => server.api(editor.cookie, "PATCH", path, { ...privateMark, description: "Private description" }));
     ok(opened, 200);
     expect.soft(edit.status).toBe(403);
     expect.soft(ok(await api("GET", path))).toMatchObject({ description: null, ...publish });
@@ -350,6 +358,65 @@ describe("private work across concurrent requests and restarts", () => {
     }
   }, 60_000);
 
+  // The agent waits on a local HTTP response so the session is opened against a live run.
+  async function gatewayWrites(name: string, failure: string) {
+    const gate = createServer();
+    await new Promise<void>(resolve => gate.listen(0, "127.0.0.1", resolve));
+    let release: (() => void) | undefined;
+    const arrival = new Promise<string>(resolve => gate.once("request", (req, res) => {
+      release = () => res.writeHead(204).end();
+      resolve(req.url!.slice(1));
+    }));
+    try {
+      const { id: agentId } = await create("agents", {
+        name: "Correspondent", role: "general", adapterType: "process",
+        adapterConfig: { command: process.execPath, args: ["-e",
+          `fetch("http://127.0.0.1:${(gate.address() as AddressInfo).port}/" + process.env.PAPERCLIP_RUN_ID)`] },
+      });
+      const { connectionId } = await create("tools/apps/connect", {
+        galleryKey: `plugin-${Buffer.from(name).toString("hex")}-default`, connectionMethodKey: "default",
+      });
+      const { catalog } = ok(await api("GET", `/tool-connections/${connectionId}/catalog`));
+      expect(catalog).toHaveLength(1);
+      await create(`tools/apps/${connectionId}/finish`, { enabledCatalogEntryIds: [catalog[0].id], access: { agentIds: [agentId] } });
+      const issueId = await task("Write the column", { status: "todo", assigneeAgentId: agentId });
+      const session = await api("POST", "/tool-gateway/sessions", { companyId: company, agentId, issueId, runId: await arrival });
+      expect(session.status).toBe(201);
+      const write = (title: string, visibility?: string) => server.api(null, "POST", "/tool-gateway/tools/call", {
+        tool: `${name}:file`, parameters: { companyId: company, actorUserId: owner.id, title, visibility },
+      }, { "x-paperclip-tool-gateway-token": session.body.token });
+      ok(await write("Public column"), 200);
+      const title = "Personal column";
+      const refused = await write(title, "private");
+      expect.soft(refused.status, "agent gateway refusal").toBe(403);
+      expect.soft(refused.body.code).toBe("settings_operator_managed");
+      expect.soft(await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, company), eq(issues.title, title)))).toHaveLength(0);
+      const from = server.log.length;
+      expect((await write(failure)).status).toBe(500);
+      const logged = await server.readLog(from, line => line.includes("Tool gateway request failed"));
+      expect.soft(logged.includes(failure), "gateway error log").toBe(false);
+    } finally {
+      release?.();
+      gate.close();
+    }
+  }
+
+  async function backgroundWrites(failure: string) {
+    const name = "example.background";
+    await installReporter(api, home, name, company, closed, owner.id, failure);
+    const path = `/plugins/${name}`;
+    ok(await api("POST", `${path}/config`, { companyId: company, configJson: {} }));
+    const [job] = ok(await api("GET", `${path}/jobs`)) as unknown as { id: string }[];
+    const start = server.log.length;
+    ok(await api("POST", `${path}/jobs/${job!.id}/trigger`, {}));
+    const jobLog = await server.readLog(start, line => line.includes("plugin job failed"));
+    expect.soft(jobLog.includes(failure), "job error log").toBe(false);
+    const from = server.log.length;
+    await task("Request a report");
+    const eventLog = await server.readLog(from, line => line.includes("Event handler") && line.includes("issue.created"));
+    expect.soft(eventLog.includes(failure), "event error log").toBe(false);
+  }
+
   it("N16 failed writes keep the route and status, never the request text", async () => {
     const c = companyPath();
     const name = "example.scribe";
@@ -408,6 +475,8 @@ describe("private work across concurrent requests and restarts", () => {
       await action(failure, "open", 502);
       const host = await server.readLog(from, line => line.includes("host handler error") && line.includes("issues.create"));
       expect.soft(host.includes("P0707")).toBe(true);
+      await backgroundWrites(failure);
+      await gatewayWrites(name, failure);
     });
     const written = server.log.slice(start).join("\n");
     expect(markers.filter(word => written.includes(word))).toEqual([]);
