@@ -7,6 +7,7 @@ import { agentsApi, type AdapterModel } from "@/api/agents";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { agentConnection, agentDefaultModel, bulkAgentHarness, bulkConnectionName, mapBulkAgents, resolveBulkConnection, sameBinding } from "@/lib/bulk-agent-settings";
+import { modelSettingLabel, useModelAnswers } from "@/lib/model-answers";
 import { nativeTaskModelCatalogOptions } from "@/lib/native-model-catalog";
 import { queryKeys } from "@/lib/queryKeys";
 import { AgentIdentityChipContent, agentIdentityChipClass } from "./AgentIdentityChip";
@@ -100,6 +101,7 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
   const updateCount = changed.length || agents.length;
   const otherSelected = totalSelected - agents.length;
   const currentConnections = [...new Set(agents.map(a => bulkConnectionName(agentConnection(a), rows.find(r => r.agent.id === a.id)?.accounts)))];
+  const modelAnswers = useModelAnswers();
   const currentModels = [...new Set(agents.map(a => agentDefaultModel(a) ?? "Harness default"))];
   const close = () => { if (!savingRef.current) onClose(updatedIds); };
 
@@ -146,7 +148,7 @@ export function AgentBulkSettingsSheet({ companyId, agents, totalSelected, onClo
             setSelectionError(""); setBinding(value);
           }} /></div>}
         </section>
-        <section className="space-y-3"><label className="flex cursor-pointer items-start gap-3"><Checkbox checked={changeModel} onCheckedChange={value => setChangeModel(value === true)} aria-label="Change default model" className="mt-0.5" /><span className="space-y-1"><span className="block text-sm font-medium">Change default model</span><span className="block text-xs text-muted-foreground">{currentModels.length === 1 ? currentModels[0] : `${currentModels.length} different models`}{!changeModel && " · Keep current"}</span></span></label>
+        <section className="space-y-3"><label className="flex cursor-pointer items-start gap-3"><Checkbox checked={changeModel} onCheckedChange={value => setChangeModel(value === true)} aria-label="Change default model" className="mt-0.5" /><span className="space-y-1"><span className="block text-sm font-medium">Change default model</span><span className="block text-xs text-muted-foreground">{currentModels.length === 1 ? modelSettingLabel(modelAnswers, currentModels[0]) ?? currentModels[0] : `${currentModels.length} different models`}{!changeModel && " · Keep current"}</span></span></label>
           {changeModel && <div className="pl-7"><ModelDropdown models={availableModels} value={model} onChange={setModel} open={modelOpen} onOpenChange={setModelOpen} allowDefault={false} required groupByProvider={false} preserveOrder creatable={allowManualModel} /><p className="pt-2 text-xs text-muted-foreground">{allowManualModel ? "Choose a suggested model or enter a model ID supported by your harness." : `Available on every selected agent’s ${changeConnection ? "new connection" : "current connection"}.`}</p></div>}
         </section>
       </fieldset>

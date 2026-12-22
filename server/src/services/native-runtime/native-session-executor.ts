@@ -48,6 +48,7 @@ import { publishNativeHarnessBackup } from "./native-harness-backup-publication.
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
+import { resolveRunnerAuthorityCollision } from "./runner-authority-collision.fork.js";
 import { restartRecoveryMeasurementFor, speedBudgetAdapter } from "./native-speed-budgets.js";
 import { getStartupRecoveryState } from "../../startup-recovery-state.js";
 import { assertNativeHarnessBackupOwner, durableNativeHarnessStorage, NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS, NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS,
@@ -77,7 +78,8 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
 import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
-import { readColdPiLaunch } from "./pi-pack-successor.fork.js";
+// Fork (pi_rpc): a declared successor pack, and the driver it runs.
+import { piPackDriver, readColdPiLaunch, readPiDriverCommandCapability } from "./pi-pack-successor.fork.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
 import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
@@ -4298,6 +4300,14 @@ function savePluginRunnerCheckpoint(root: string, state: Record<string, unknown>
   writeFileSync(temporary, JSON.stringify({ schema: state.schema, lifecycle: state.lifecycle,
     ...Object.fromEntries(fields.map(key => [key, state[key]])) }), { flag: "wx", mode: 0o600 });
   renameSync(temporary, path);
+}
+
+/** Fork: names a shut-out in the run's own log, as the execution driver does for its own ingress. */
+function refusedDialLog(onLog: ((stream: "stdout" | "stderr", chunk: string) => Promise<void>) | undefined): Parameters<typeof createPluginRunnerTaskOwner>[0]["onDialRefused"] {
+  return ({ httpStatus, refusals, redialInMs }) => {
+    void onLog?.("stderr", `[paperclip-runner] transport mode=plugin_task dial_refused http_status=${
+      httpStatus ?? "none"} refusals=${refusals} redial_in_ms=${redialInMs ?? "none"}\n`);
+  };
 }
 
 async function logPostTerminalEvents(root: string, onLog: ((stream: "stdout" | "stderr", chunk: string) => Promise<void> | void) | undefined) {
@@ -17410,6 +17420,7 @@ async function executePaperclipNativeSessionAttempt(
           },
           onDispatched: input.onTaskDispatched,
           mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
+          onDialRefused: refusedDialLog(input.onLog),
         });
       }
       const connectorAssignments = input.execution.provider.kind !== "muse"
@@ -21792,6 +21803,67 @@ export const REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT =
   'elif test -f "$1" && test ! -L "$1" && test -f "$3" && test ! -L "$3" && command -v cmp >/dev/null 2>&1 && cmp -s "$1" "$3"; then rm -f -- "$1"; ' +
   'else exit 1; fi; base64 < "$3"';
 
+// Fork: keep ordinary rotations on the existing script. A collision may need
+// the kept Pi decision, not permission to replace the prior conversation.
+export async function archiveRemoteRunnerAuthorityState(input: {
+  runner: Pick<CommandManagedRuntimeRunner, "execute">;
+  remoteStateDirectory: string;
+  remoteSessionRoot: string;
+  archiveKey: string;
+  priorIdentity?: DurableRecoveryIdentity;
+  current?: { db: Db; execution: NativeExecutionInput };
+}): Promise<Record<string, unknown>> {
+  if (!/^[0-9a-f]{24}$/.test(input.archiveKey)) {
+    throw new Error("runner_remote_authority_archive_invalid");
+  }
+  const sourcePath = posix.join(
+    input.remoteStateDirectory,
+    "runner-state.json",
+  );
+  const archiveDirectory = posix.join(
+    input.remoteSessionRoot,
+    "authority-epochs",
+    `epoch-${input.archiveKey}`,
+  );
+  const archivedStatePath = posix.join(
+    archiveDirectory,
+    "runner-state.json",
+  );
+  const result = await input.runner.execute({
+    command: "sh",
+    args: [
+      "-c",
+      REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT,
+      "paperclip-runner-authority-archive",
+      sourcePath,
+      archiveDirectory,
+      archivedStatePath,
+    ],
+    bypassSession: true,
+    timeoutMs: 10_000,
+  });
+  if (result.exitCode === 1 && !result.timedOut && input.priorIdentity) {
+    const resolved = await resolveRunnerAuthorityCollision({ ...input, sourcePath, archivedStatePath,
+      priorIdentity: input.priorIdentity }).catch(() => null);
+    if (resolved) return resolved;
+  }
+  if (result.exitCode !== 0 || result.timedOut) {
+    throw new Error("runner_remote_authority_archive_failed");
+  }
+  try {
+    return record(
+      JSON.parse(
+        Buffer.from(
+          result.stdout.replace(/\s+/g, ""),
+          "base64",
+        ).toString("utf8"),
+      ),
+    );
+  } catch {
+    throw new Error("runner_remote_authority_archive_failed");
+  }
+}
+
 /**
  * A detached remote runnerd has no controller-side stderr. Its stderr goes to
  * this file in its private diagnostics directory instead of /dev/null, so the
@@ -21999,6 +22071,25 @@ const remoteRunnerChildLaunchScript = (cut?: IdleTurnCut | RetiredAttachCut) =>
   'identity_tmp="${identity_path}.tmp.$$"; printf "%s\\n%s\\n%s\\n%s\\n%s\\n" "$identity_nonce" "$$" "$started_at" "$runner_instance_id" "$process_fingerprint" > "$identity_tmp"; chmod 0600 "$identity_tmp"; mv -f -- "$identity_tmp" "$identity_path"; exec "$@" 2>>"$stderr_log"';
 
 export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT = remoteRunnerChildLaunchScript();
+
+// Fork: the end of the launch command, run in the sandbox beside the Runner it just started. It returns once that Runner
+// listens on its --listen-port, so the server's first dial finds a listener: a sandbox provider's edge can count every dial
+// to a closed port and then shut this server out of all its sandboxes for a minute. The identity file must name this launch
+// first, because the child removes a stale Runner before writing it. It ends early when the Runner has exited, and at once
+// where the port table or the clock can't be read. It never fails the launch, and gives up after 2 to 3 s by the sandbox's
+// own clock, however slow the sandbox is: the command's own limit is 20 s, and a launch fence holds locks while it runs.
+const RUNNER_LISTEN_WAIT_MS = 2_000;
+const REMOTE_RUNNER_LISTEN_WAIT_SCRIPT =
+  '; child=$!; listen_port=; previous=; for argument in "$@"; do if test "$previous" = --listen-port; then listen_port=$argument; fi; previous=$argument; done; ' +
+  'case "$listen_port" in ""|*[!0-9]*) exit 0 ;; esac; port_hex=$(printf "%04X" "$listen_port"); ends=; ' +
+  'while test -r /proc/net/tcp && test -r /proc/uptime; do ' +
+  'seen=; if test -f "$identity_path"; then IFS= read -r seen < "$identity_path" || :; fi; ' +
+  'if test "$seen" = "$identity_nonce" && grep -Eqs "^ *[0-9]+: [0-9A-F]+:$port_hex [0-9A-F]+:[0-9A-F]+ 0A " /proc/net/tcp /proc/net/tcp6; then exit 0; fi; ' +
+  'state=; if test -r "/proc/$child/stat"; then IFS= read -r state < "/proc/$child/stat" || :; fi; case "$state" in ""|*") Z "*) exit 0 ;; esac; ' +
+  'now=; read -r now rest < /proc/uptime || :; now=${now%%.*}; case "$now" in ""|*[!0-9]*) exit 0 ;; esac; ' +
+  `test -n "$ends" || ends=$((now + ${RUNNER_LISTEN_WAIT_MS / 1_000 + 1})); ` +
+  'if test "$now" -ge "$ends"; then echo "[paperclip-runner] launch listen_wait=expired" >&2; exit 0; fi; ' +
+  'sleep 0.02 || exit 0; done; exit 0';
 
 const REMOTE_RUNNER_FAILED_IDENTITY_CLEANUP_SCRIPT =
   'set -eu; identity_path=$1; expected_nonce=$2; expected_runner_id=$3; marker_wait=0; while { test ! -f "$identity_path" || test -L "$identity_path"; } && test "$marker_wait" -lt 50; do marker_wait=$((marker_wait + 1)); sleep 0.1; done; test -f "$identity_path" && test ! -L "$identity_path" || exit 3; { IFS= read -r nonce; IFS= read -r pid; IFS= read -r started_at; IFS= read -r runner_id; } < "$identity_path"; test "$nonce" = "$expected_nonce" && test "$runner_id" = "$expected_runner_id" && test -n "$started_at" || exit 4; case "$pid" in ""|*[!0-9]*) exit 4 ;; esac; test "$pid" -gt 0 || exit 4; if kill -0 "$pid" 2>/dev/null; then if test -r "/proc/$pid/cmdline"; then command_line=$(tr "\\000" "\\n" < "/proc/$pid/cmdline"); printf "%s\\n" "$command_line" | grep -Fqx -- "--runner-id" || exit 4; printf "%s\\n" "$command_line" | grep -Fqx -- "$expected_runner_id" || exit 4; fi; signal_target=$pid; if command -v ps >/dev/null 2>&1; then session_id=$(ps -o sid= -p "$pid" 2>/dev/null | tr -d " ") || true; if test "$session_id" = "$pid"; then signal_target="-$pid"; fi; fi; kill -TERM -- "$signal_target" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true; term_wait=0; while kill -0 "$pid" 2>/dev/null && test "$term_wait" -lt 50; do term_wait=$((term_wait + 1)); sleep 0.1; done; if kill -0 "$pid" 2>/dev/null; then kill -KILL -- "$signal_target" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true; kill_wait=0; while kill -0 "$pid" 2>/dev/null && test "$kill_wait" -lt 50; do kill_wait=$((kill_wait + 1)); sleep 0.1; done; fi; kill -0 "$pid" 2>/dev/null && exit 5; fi; test -f "$identity_path" && test ! -L "$identity_path" || exit 4; { IFS= read -r final_nonce; IFS= read -r final_pid; IFS= read -r final_started_at; IFS= read -r final_runner_id; } < "$identity_path"; test "$final_nonce" = "$nonce" && test "$final_pid" = "$pid" && test "$final_started_at" = "$started_at" && test "$final_runner_id" = "$runner_id" || exit 4; rm -f -- "$identity_path"';
@@ -22845,7 +22936,9 @@ export function createRemoteRunnerProcessLauncher(input: {
       if (pendingSignal) return cancelledBeforeDispatch();
       const fence = input.idleTurnFence?.();
       const attachFence = fence ? undefined : input.retiredAttachFence?.();
-      if (!fence && !attachFence) input.onRunnerProcessSpawned?.();
+      // Fork: a Runner that listens is dialled when its launch command returns, not when it is sent (see dispatchRunner).
+      const listens = spec.args.includes("--listen-port");
+      if (!fence && !attachFence && !listens) input.onRunnerProcessSpawned?.();
       if (pendingSignal) return cancelledBeforeDispatch();
       const identityNonce = randomUUID();
       const remoteArgs = [...spec.args];
@@ -22869,14 +22962,19 @@ export function createRemoteRunnerProcessLauncher(input: {
       // fence holds the claim's coordinator, publication and run locks that Stop and lease renewal need.
       const dispatchRunner = async (cut?: IdleTurnCut | RetiredAttachCut) => {
         if (pendingSignal) return false;
-        if (cut) input.onRunnerProcessSpawned?.();
+        if (cut && !listens) input.onRunnerProcessSpawned?.();
         if (pendingSignal) return false;
         launchDispatched = true;
+        // Fork: some providers answer only when the background process ends, so an answer that is late is not waited for.
+        let mayDial = listens;
+        const allowDial = () => { if (mayDial) { mayDial = false; input.onRunnerProcessSpawned?.(); } };
+        const dialTimer = listens ? setTimeout(allowDial, RUNNER_LISTEN_WAIT_MS) : undefined;
         const launchResult = await runner.execute({
           command: "sh",
           args: [
             "-c",
-            'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi',
+            'set -eu; node -e "process.kill(process.pid, 0)"; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; child_script=$4; shift 4; umask 077; identity_dir=$(dirname -- "$identity_path"); mkdir -p -- "$identity_dir"; if command -v setsid >/dev/null 2>&1; then nohup setsid sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & else nohup sh -c "$child_script" paperclip-runner-child "$identity_path" "$identity_nonce" "$runner_instance_id" "$@" </dev/null >/dev/null 2>&1 & fi' +
+              (listens ? REMOTE_RUNNER_LISTEN_WAIT_SCRIPT : ""),
             "paperclip-runner-launch",
             input.processIdentityPath,
             identityNonce,
@@ -22894,7 +22992,7 @@ export function createRemoteRunnerProcessLauncher(input: {
         }).catch((error: unknown) => {
           if (isPluginRpcTimeout(error)) return null;
           throw error;
-        });
+        }).finally(() => { clearTimeout(dialTimer); allowDial(); });
         if (launchResult && (launchResult.exitCode !== 0 || launchResult.timedOut)) {
           throw new Error(
             launchResult.timedOut
@@ -24278,6 +24376,7 @@ async function createRunnerdBackendWithinSessionClaim(
         });
       }, onDispatched: input.onTaskDispatched,
       mapReattachmentError: error => withRemoteRunnerTurnProof(error, root),
+      onDialRefused: refusedDialLog(input.onLog),
     };
     if (input.remoteWarmRecovery?.releasedSource && description.releaseResumeVersion !== 1) throw new Error("Plugin Runner release/resume unavailable");
     if (input.execution.session.lifecyclePolicy.mode === "warm" && (!credentials.accountIdentity || description.warmTaskVersion !== 1)) throw new Error("Plugin warm task capability or account unavailable");
@@ -26658,55 +26757,24 @@ async function createRunnerdBackendWithinSessionClaim(
       : undefined;
   const archiveExternalRunnerState =
     remoteCommandRunner && remoteStateDirectory && remoteSessionRoot
-      ? async (archive: { archiveKey: string }) => {
-          if (!/^[0-9a-f]{24}$/.test(archive.archiveKey)) {
-            throw new Error("runner_remote_authority_archive_invalid");
-          }
-          const sourcePath = posix.join(
+      // Fork: the server, not the sandbox file, supplies the admitted run.
+      ? async (archive: { archiveKey: string; priorIdentity?: DurableRecoveryIdentity }) => {
+          const archivedState = await archiveRemoteRunnerAuthorityState({
+            runner: remoteCommandRunner,
             remoteStateDirectory,
-            "runner-state.json",
-          );
-          const archiveDirectory = posix.join(
+            remoteSessionRoot,
+            archiveKey: archive.archiveKey,
+            priorIdentity: archive.priorIdentity,
+            current: { db: input.db, execution: input.execution },
+          });
+          // A resumed rotation never prepared the host before this move, so
+          // the launch's host preparation must find the state here.
+          archivedRotationRunnerStatePath = posix.join(
             remoteSessionRoot,
             "authority-epochs",
             `epoch-${archive.archiveKey}`,
-          );
-          const archivedStatePath = posix.join(
-            archiveDirectory,
             "runner-state.json",
           );
-          const result = await remoteCommandRunner.execute({
-            command: "sh",
-            args: [
-              "-c",
-              REMOTE_RUNNER_AUTHORITY_ARCHIVE_SCRIPT,
-              "paperclip-runner-authority-archive",
-              sourcePath,
-              archiveDirectory,
-              archivedStatePath,
-            ],
-            bypassSession: true,
-            timeoutMs: 10_000,
-          });
-          if (result.exitCode !== 0 || result.timedOut) {
-            throw new Error("runner_remote_authority_archive_failed");
-          }
-          let archivedState: Record<string, unknown>;
-          try {
-            archivedState = record(
-              JSON.parse(
-                Buffer.from(
-                  result.stdout.replace(/\s+/g, ""),
-                  "base64",
-                ).toString("utf8"),
-              ),
-            );
-          } catch {
-            throw new Error("runner_remote_authority_archive_failed");
-          }
-          // A resumed rotation never prepared the host before this move, so
-          // the launch's host preparation must find the state here.
-          archivedRotationRunnerStatePath = archivedStatePath;
           return archivedState;
         }
       : undefined;
@@ -27276,6 +27344,8 @@ async function createRunnerdBackendWithinSessionClaim(
           : {}),
         ...(input.execution.provider.kind === "pi_rpc" && expectedProviderPackManifest?.payload.pi_rpc && activeRemoteProviderPackRoot ? {
           piProxyPath: posix.join(activeRemoteProviderPackRoot, "dist/cli/pi-rpc-command.sh"),
+          // Fork (pi_rpc): a conversation that moved to a successor pack starts that pack's driver, when this runnerd can.
+          runnerTakesPiDriverCommand: () => remoteNativeArtifacts?.takesPiDriverCommand() === true,
           piResourcesDirectory: posix.join(activeRemoteProviderPackRoot, expectedProviderPackManifest.payload.pi_rpc.resources.path),
         } : {}),
         ...(openCodeLaunchArtifacts ? {
@@ -27528,7 +27598,10 @@ async function createRunnerdBackendWithinSessionClaim(
     } else if (providerPackVerified && providerPackAuthority && expectedProviderPackManifest) {
       rememberAdmittedNativeProviderPack(session, { identity, manifest: expectedProviderPackManifest,
         runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
-        predecessor: providerPackAuthority.predecessor });
+        predecessor: providerPackAuthority.predecessor,
+        // Fork (pi_rpc): the command of the attachment runnerd accepted, not the one this launch wished for.
+        driver: input.execution.provider.kind === "pi_rpc"
+          ? piPackDriver(runnerControlPlane?.store.state.runAttachTemplate, activeRemoteProviderPackRoot) : undefined });
     }
     if (providerPackVerified && providerPackAuthority) {
       await recordAdmittedRemoteProviderPack(providerPackAuthority, message => input.onLog?.("stderr", message));
@@ -27894,6 +27967,8 @@ export function createRemoteNativeArtifactPreparation(input: {
   const remoteCodexNpmSpec = input.runnerRemoteCodexNpmSpec?.trim() || null;
   if (explicitRemoteCodex && remoteCodexNpmSpec) throw new Error("runner_remote_codex_source_conflict");
   let providerPackInventory: ProviderPackInstallation[] = [];
+  // Fork (pi_rpc): the last checked runnerd is the one this launch runs. Unknown means it cannot.
+  let takesPiDriverCommand = false;
   const packMetadataArgs = () => (input.providerPackRoots ?? []).flatMap(root => ["--provider-pack-root", root]);
   const verifyRemoteRunner = async (
     requiredMode: RemoteRunnerTransportMode,
@@ -27932,6 +28007,8 @@ export function createRemoteNativeArtifactPreparation(input: {
       });
     }
     assertRemoteRunnerBuildMetadata(metadata, requiredMode);
+    // Fork (pi_rpc): see readPiDriverCommandCapability.
+    takesPiDriverCommand = readPiDriverCommandCapability(metadata);
     if (inspectProviderPacks) {
       providerPackInventory = Array.isArray(metadata.providerPacks)
         ? metadata.providerPacks.filter((pack): pack is ProviderPackInstallation =>
@@ -28367,5 +28444,7 @@ export function createRemoteNativeArtifactPreparation(input: {
       await prepareHarness();
     }
   };
-  return { prepare, verifyRemoteRunner, verifyRemoteCodex, providerPackInventory: () => providerPackInventory };
+  return { prepare, verifyRemoteRunner, verifyRemoteCodex, providerPackInventory: () => providerPackInventory,
+    // Fork (pi_rpc): asked when a kept Pi session's cold run.attach is written.
+    takesPiDriverCommand: () => takesPiDriverCommand };
 }
