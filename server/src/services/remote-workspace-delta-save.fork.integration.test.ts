@@ -1,0 +1,443 @@
+// test-budget:allow-standalone-db: a delta needs the real ledger, its triggers, the object store and both sandbox scripts together.
+import { execFile } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+import { and, desc, eq, sql } from "drizzle-orm";
+import { beforeAll, describe, expect, it } from "vitest";
+import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots as snapshots, heartbeatRuns, issueRecoveryActions, workspaceOperations } from "@paperclipai/db";
+import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { sandboxedTasks, type BoxTarget } from "../__tests__/helpers/sandboxed-workspace-tasks.js";
+import { DELTA_WORKSPACE_ARCHIVE_FORMAT, WORKSPACE_ARCHIVE_FORMAT } from "./remote-workspace-archive-io.js";
+import { heartbeatService } from "./heartbeat.js";
+import { passiveRemoteWorkspace } from "./remote-workspace-idle-proof.js";
+import { createSavedWorkspaceArchiveOpener } from "./saved-workspace-archive.js";
+import { attachPreservedRemoteWorkspaceSnapshots } from "./remote-workspace-recovery-attachments.js";
+import { remoteWorkspaceSnapshotRetentionService } from "./remote-workspace-snapshot-retention.js";
+import { beginWorkspaceSnapshot, configureWorkspaceSnapshotArchiveCacheForTests, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive } from "./remote-workspace-snapshot-storage.js";
+import { createSavedWorkspaceLoader } from "./remote-workspaces.js";
+
+const exec = promisify(execFile), DAY = 86_400_000;
+const git = async (cwd: string, ...args: string[]) => (await exec("git", ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "-c", "gc.auto=0", "-C", cwd, ...args])).stdout.trim();
+const objectNames = (repo: string) => git(repo, "cat-file", "--batch-all-objects", "--batch-check=%(objectname)");
+const read = async (stream: AsyncIterable<Buffer>) => { const parts: Buffer[] = []; for await (const part of stream) parts.push(part); return Buffer.concat(parts); };
+
+/** Every path below a folder with its kind, mode and content, except the server's own runtime folder. */
+async function tree(root: string) {
+  const seen: Record<string, string> = {};
+  const visit = async (relative: string) => {
+    for (const name of (await fs.readdir(path.join(root, relative))).sort()) {
+      const next = relative ? `${relative}/${name}` : name, file = path.join(root, next), stat = await fs.lstat(file);
+      if (next === ".paperclip-runtime") continue;
+      if (stat.isDirectory()) { seen[next] = "folder"; await visit(next); }
+      else if (stat.isSymbolicLink()) seen[next] = `link ${await fs.readlink(file)}`;
+      // Git writes its object files read-only, and a save has never kept that.
+      else seen[next] = `${next.includes(".git/") ? "" : (stat.mode & 0o777).toString(8)} ${createHash("sha256").update(await fs.readFile(file)).digest("hex")}`;
+    }
+  };
+  await visit("");
+  return seen;
+}
+
+type Row = { how: number; body: Buffer };
+type Parts = { list: { entries: Array<{ path: string; type: string; size?: number; sha256?: string }> }; rows: Row[]; notes: Record<string, unknown> };
+/** Opens an archive that needs a base, lets `change` alter it, and writes it again in good order. */
+async function rewrite(file: string, change: (parts: Parts) => void) {
+  const bytes = await fs.readFile(file);
+  expect(bytes.subarray(0, 6).toString()).toBe("PCWS3\n");
+  let at = 10 + bytes.readUInt32BE(6);
+  const list = JSON.parse(bytes.subarray(10, at).toString()) as Parts["list"], files = list.entries.filter(entry => entry.type === "file");
+  const table = bytes.subarray(at + 8, at += 8 + 7 * files.length);
+  const notes = JSON.parse(bytes.subarray(at + 4, at += 4 + bytes.readUInt32BE(at)).toString()) as Parts["notes"];
+  const parts: Parts = { list, notes, rows: files.map((_, index) => {
+    const size = table.readUIntBE(7 * index + 1, 6), body = bytes.subarray(at, at += size); return { how: table[7 * index]!, body }; }) };
+  change(parts);
+  const kept = parts.list.entries.filter(entry => entry.type === "file"), listed = Buffer.from(JSON.stringify(parts.list)), noted = Buffer.from(JSON.stringify(parts.notes));
+  const number = (value: number) => { const buffer = Buffer.alloc(4); buffer.writeUInt32BE(value); return buffer; };
+  const rows = Buffer.alloc(8 + 7 * kept.length); rows.writeBigUInt64BE(BigInt(kept.reduce((sum, entry) => sum + entry.size!, 0)));
+  parts.rows.forEach((row, index) => { rows[8 + 7 * index] = row.how; rows.writeUIntBE(row.body.length, 9 + 7 * index, 6); });
+  const whole = Buffer.concat([Buffer.from("PCWS3\n"), number(listed.length), listed, rows, number(noted.length), noted, ...parts.rows.map(row => row.body)]);
+  await fs.writeFile(file, whole);
+  return { manifestDigest: createHash("sha256").update(listed).digest("hex"), sha256: createHash("sha256").update(whole).digest("hex"), byteSize: whole.length };
+}
+/** The agent is root in its box: between the capture and the download it can change what the box made. */
+const changedInTheBox = (change: (parts: Parts) => void) => (target: BoxTarget): BoxTarget => ({ ...target, runner: { ...target.runner!,
+  execute: async input => {
+    const result = await target.runner!.execute(input), args = input.args ?? [], published = args.indexOf("captured-delta");
+    if (published < 0 || result.exitCode !== 0) return result;
+    const changed = await rewrite(path.join(args[published - 2]!, "captured-delta", "workspace.pcws"), change);
+    return { ...result, stdout: JSON.stringify({ ...JSON.parse(result.stdout), ...changed }) };
+  } } });
+const dropFile = (match: RegExp) => (parts: Parts) => {
+  const files = parts.list.entries.filter(entry => entry.type === "file"), index = files.findIndex(entry => match.test(entry.path));
+  expect(index).toBeGreaterThanOrEqual(0);
+  parts.rows.splice(index, 1); parts.list.entries.splice(parts.list.entries.indexOf(files[index]!), 1);
+};
+
+describe("a save that leaves out what the workspace's last whole save has", () => {
+  const boxes = sandboxedTasks("delta-save-"), { task, save, lease, objectPath } = boxes;
+  let db: typeof boxes.db;
+  beforeAll(() => { ({ db } = boxes); });
+  const listOf = (root: string) => path.join(root, ".paperclip-runtime", "workspace-save-base", "list.json");
+
+  /** A task with one whole save: a repository with a dropped stash, a large file and a small one. */
+  async function wholeSaved() {
+    const work = await task(), run = await work.start(), repo = path.join(run.root, "repo");
+    await fs.mkdir(repo); await git(repo, "init", "-q", "-b", "main");
+    await fs.writeFile(path.join(repo, "code.ts"), "export const answer = 41;\n".repeat(200));
+    await git(repo, "add", "."); await git(repo, "commit", "-qm", "first");
+    await fs.writeFile(path.join(run.root, "large.bin"), randomBytes(3 * 1024 * 1024));
+    await fs.writeFile(path.join(run.root, "small.txt"), "only in the first save\n");
+    const base = await run.save({ allowDelta: true });
+    expect(await save(base.snapshotId)).toMatchObject({ format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
+    return { ...work, base: base.snapshotId, box: run.providerLeaseId, root: run.root, repo };
+  }
+  /** The next run in the same box: it changes, removes and adds, commits, and drops a stash that no reference names any more. */
+  async function deltaSaved(tamper?: (stash: string) => (target: BoxTarget) => BoxTarget) {
+    const work = await wholeSaved(), run = await work.start(work.box);
+    await fs.writeFile(path.join(work.repo, "code.ts"), "export const answer = 42;\n".repeat(200));
+    await git(work.repo, "commit", "-qam", "second");
+    await fs.writeFile(path.join(work.repo, "code.ts"), "a change that was stashed and dropped\n");
+    await git(work.repo, "stash", "-q"); const stash = await git(work.repo, "rev-parse", "stash@{0}"); await git(work.repo, "stash", "drop", "-q");
+    await fs.rm(path.join(work.root, "small.txt")); await fs.writeFile(path.join(work.root, "notes.md"), "new here\n".repeat(500));
+    const before = await tree(work.root), saved = await run.save({ allowDelta: true, target: tamper?.(stash) });
+    return { ...work, before, stash, delta: saved.snapshotId };
+  }
+  /** A start that has to fail. Then the run ends and its box stops, as on the server, and the workspace is free for the next one. */
+  async function refusedStart(work: Awaited<ReturnType<typeof wholeSaved>>) {
+    const boxesNow = async () => (await fs.readdir(boxes.directory)).filter(name => name.startsWith("box-")), before = await boxesNow();
+    const error = await work.start().then(() => { throw new Error("the start was not refused"); }, (failure: Error) => failure);
+    // Nothing of the save is in the new box, not even a part.
+    for (const name of await boxesNow()) if (!before.includes(name)) {
+      expect((await fs.readdir(path.join(boxes.directory, name), { recursive: true })).filter(file => /notes\.md|large\.bin|code\.ts/.test(file))).toEqual([]);
+    }
+    const [run] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.nativeIssueId, work.issueId), eq(heartbeatRuns.status, "running"))).returning({ id: heartbeatRuns.id });
+    await work.runtime.releaseRunLeases(run!.id, "released", undefined, "stop_and_retain");
+    expect(readRemoteWorkspaceAuthority((await work.workspace()).metadata)).toMatchObject({ dirty: false, snapshotId: expect.any(String) });
+    return error as Error & { retryable?: boolean };
+  }
+
+  it("restores in a new box exactly what was there, unreachable Git objects included", async () => {
+    const work = await deltaSaved(), [base, delta] = [await save(work.base), await save(work.delta)];
+    expect(delta).toMatchObject({ status: "committed", format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: work.base });
+    expect(delta.byteSize!).toBeLessThan(base.byteSize! / 20);
+    const next = await work.start();
+    expect(next.root).not.toBe(work.root);
+    expect(Object.keys(await tree(next.root)).filter(file => !file.includes(".git/"))).toEqual(Object.keys(work.before).filter(file => !file.includes(".git/")));
+    const restored = await tree(next.root);
+    for (const [file, content] of Object.entries(work.before)) if (!file.includes(".git/") || file.includes(".git/objects/")) expect([file, restored[file]]).toEqual([file, content]);
+    const repo = path.join(next.root, "repo");
+    expect(await objectNames(repo)).toBe(await objectNames(work.repo));
+    expect(await git(repo, "show", `${work.stash}:code.ts`)).toBe("a change that was stashed and dropped");
+    expect(await git(repo, "status", "--porcelain")).toBe("");
+    // The list has the digest that a whole save of this folder has, and a box made from a delta starts with a whole save.
+    const whole = await next.save({ allowDelta: true });
+    expect(await save(whole.snapshotId)).toMatchObject({ format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null });
+  }, 180_000);
+
+  it("keeps one base for all its deltas, and carries again what was changed or removed once", async () => {
+    const work = await wholeSaved(), large = await fs.readFile(path.join(work.root, "large.bin")), size = async (id: string) => (await save(id)).byteSize!;
+    const second = await work.start(work.box);
+    await fs.rm(path.join(work.root, "large.bin"));
+    const without = (await second.save({ allowDelta: true })).snapshotId;
+    expect(await size(without)).toBeLessThan(100_000);
+    expect(await fs.readFile(listOf(work.root), "utf8")).not.toContain("large.bin");
+    const third = await work.start(work.box);
+    await fs.writeFile(path.join(work.root, "large.bin"), large);
+    const again = (await third.save({ allowDelta: true })).snapshotId;
+    expect(await save(again)).toMatchObject({ format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: work.base });
+    expect(await size(again)).toBeGreaterThan(large.length);
+    // The box is the agent's: it can put the removed file back on the list. The server knows better, and has it saved whole.
+    const fourth = await work.start(work.box), list = JSON.parse(await fs.readFile(listOf(work.root), "utf8")) as { files: unknown[] };
+    list.files.push(["large.bin", large.length, createHash("sha256").update(large).digest("hex")]);
+    await fs.writeFile(listOf(work.root), JSON.stringify(list)); await fs.writeFile(path.join(work.root, "turn"), "4");
+    expect(await save((await fourth.save({ allowDelta: true })).snapshotId)).toMatchObject({ format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, status: "committed" });
+    const next = await work.start();
+    expect((await fs.readFile(path.join(next.root, "large.bin"))).equals(large)).toBe(true);
+  }, 180_000);
+
+  it("saves whole when the box holds another save's list, and when its list says what the base does not have", async () => {
+    const work = await wholeSaved(), kept = JSON.parse(await fs.readFile(listOf(work.root), "utf8")) as { files: unknown[] };
+    for (const wrong of [{ ...kept, snapshotId: randomUUID() }, { ...kept, manifestDigest: "0".repeat(64) }]) {
+      const run = await work.start(work.box);
+      await fs.writeFile(listOf(work.root), JSON.stringify(wrong)); await fs.writeFile(path.join(work.root, "turn"), randomUUID());
+      expect(await save((await run.save({ allowDelta: true })).snapshotId)).toMatchObject({ format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, status: "committed" });
+    }
+    // The right names on a wrong list: the box leaves a file out that the base never had. The server finds it and has it saved whole.
+    const run = await work.start(work.box), secret = Buffer.from("not in the base\n"), list = JSON.parse(await fs.readFile(listOf(work.root), "utf8")) as { files: unknown[] };
+    await fs.writeFile(path.join(work.root, "claimed"), secret);
+    list.files.push(["claimed", secret.length, createHash("sha256").update(secret).digest("hex")]);
+    await fs.writeFile(listOf(work.root), JSON.stringify(list));
+    const saved = await save((await run.save({ allowDelta: true })).snapshotId);
+    expect(saved).toMatchObject({ format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, status: "committed", metadata: { savesWhole: true } });
+    expect(await fs.readFile(path.join((await work.start()).root, "claimed"), "utf8")).toBe("not in the base\n");
+  }, 240_000);
+
+  it("refuses the start when one dropped stash is missing from the delta", async () => {
+    // Nothing refers to it, so Git's own check of the restored repository would pass.
+    const work = await deltaSaved(stash => changedInTheBox(dropFile(new RegExp(`/objects/${stash.slice(0, 2)}/${stash.slice(2)}$`))));
+    const error = await refusedStart(work);
+    expect(error.message).toBe("remote_workspace_restore_failed: step=sandbox_restore; remote_workspace_snapshot_delta_invalid");
+    expect(error.retryable).toBe(false);
+    expect(await save(work.delta)).toMatchObject({ status: "committed" });
+  }, 180_000);
+
+  it("names a base that is missing, damaged or locked, writes nothing, and starts again when the base is back", async () => {
+    // The server keeps checked copies for a while. Without them every start reads the store.
+    await configureWorkspaceSnapshotArchiveCacheForTests(boxes.storage, { maxBytes: 0, clear: true });
+    const work = await deltaSaved(), file = await objectPath(work.base), good = await fs.readFile(file), row = await save(work.base);
+    const damaged = Buffer.from(good); damaged[damaged.length - 40]! ^= 1;
+    const named = "remote_workspace_restore_failed: step=snapshot_download; remote_workspace_snapshot_base_invalid";
+    for (const spoil of [() => fs.rm(file), () => fs.writeFile(file, damaged),
+      () => db.update(snapshots).set({ key: { ...(row.key as Record<string, unknown>), ciphertext: "AAAA" } as typeof row.key }).where(eq(snapshots.id, work.base))]) {
+      await spoil();
+      const error = await refusedStart(work);
+      expect(error.message).toBe(named); expect(error.retryable).toBe(false);
+      await fs.writeFile(file, good); await db.update(snapshots).set({ key: row.key }).where(eq(snapshots.id, work.base));
+    }
+    // An outage has its own name and may be tried again. The base is not called invalid for it.
+    await fs.rename(file, `${file}.away`); await fs.symlink(file, file);
+    const outage = await refusedStart(work);
+    expect(outage.message).not.toContain("invalid"); expect(outage.retryable).toBe(true);
+    await fs.rm(file); await fs.rename(`${file}.away`, file);
+    const own = await objectPath(work.delta), delta = await fs.readFile(own);
+    delta[delta.length - 40]! ^= 1; await fs.writeFile(own, delta);
+    const broken = await refusedStart(work);
+    expect(broken.message).toBe("remote_workspace_restore_failed: step=snapshot_download; remote_workspace_snapshot_delta_invalid");
+    delta[delta.length - 40]! ^= 1; await fs.writeFile(own, delta);
+    expect(await fs.readFile(path.join((await work.start()).root, "notes.md"), "utf8")).toContain("new here");
+    await configureWorkspaceSnapshotArchiveCacheForTests(boxes.storage, { maxBytes: 4 * 1024 ** 3 });
+  }, 300_000);
+
+  it("shows both Files views, each file from the save that has it", async () => {
+    const work = await deltaSaved(), { companyId } = work, workspaceId = (await work.workspace()).id, ref = { companyId, workspaceId, snapshotId: work.delta };
+    const open = createSavedWorkspaceArchiveOpener(db, boxes.storage), archive = await open(ref);
+    const content = async (name: string) => { const entry = archive.entry(name)!; return read(await archive.read(entry, 0, entry.size)); };
+    expect(archive.entry("large.bin")).toMatchObject({ inBase: true }); expect(archive.entry("notes.md")!.inBase).toBeUndefined();
+    for (const name of ["large.bin", "notes.md", "repo/code.ts"]) expect((await content(name)).equals(await fs.readFile(path.join(work.root, name)))).toBe(true);
+    // The base's other files are not the chosen save's.
+    expect(archive.entry("small.txt")).toBeUndefined();
+    archive.close();
+    const loaded = await createSavedWorkspaceLoader(db, boxes.storage)(ref);
+    try { expect((await tree(loaded.root))["large.bin"]).toBe(work.before["large.bin"]); expect(await tree(loaded.root)).not.toHaveProperty(["small.txt"]); }
+    finally { await loaded.cleanup(); }
+    // An idle workspace with this save lets the server sleep, as long as its base is on record.
+    const idle = async () => (await db.execute<{ idle: boolean }>(sql`select ${sql.raw(passiveRemoteWorkspace("w"))} as idle from execution_workspaces w where w.id = ${workspaceId}`))[0]!.idle;
+    // Its box is not the question here, so the workspace has none.
+    await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,location}', 'null'::jsonb)` }).where(eq(executionWorkspaces.id, workspaceId));
+    await db.update(snapshots).set({ deleteAfter: null, lastError: null }).where(eq(snapshots.id, work.delta));
+    expect(await idle()).toBe(true);
+    // Without its base the save's own files can still be opened, and no other.
+    await fs.rm(await objectPath(work.base));
+    const alone = await createSavedWorkspaceArchiveOpener(db, boxes.storage)(ref), notes = alone.entry("notes.md")!, large = alone.entry("large.bin")!;
+    expect((await read(await alone.read(notes, 0, notes.size))).toString()).toContain("new here");
+    await expect(alone.read(large, 0, large.size)).rejects.toThrow("remote_workspace_snapshot_base_invalid");
+    alone.close();
+    // A copy that the server checked and still has would do. A server without one refuses.
+    await expect(createSavedWorkspaceLoader(db, { ...boxes.storage })(ref)).rejects.toThrow("remote_workspace_snapshot_base_invalid");
+  }, 180_000);
+
+  it("is published after a lost reply, and is saved whole when its base was lost meanwhile", async () => {
+    for (const lostBase of [false, true]) {
+      const work = await wholeSaved(), run = await work.start(work.box);
+      await fs.writeFile(path.join(work.root, "notes.md"), "written before the server went away\n");
+      const row = async () => (await db.select().from(snapshots).where(eq(snapshots.sourceRunId, run.runId)))[0];
+      await expect(run.save({ allowDelta: true, assertOwned: async () => { if ((await row())?.status === "uploaded") throw new Error("the server went away"); } })).rejects.toThrow("the server went away");
+      expect(await row()).toMatchObject({ status: "uploaded", format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: work.base });
+      const uploaded = (await row())!, file = path.join(boxes.objects, uploaded.objectKey!);
+      if (lostBase) await fs.rm(await objectPath(work.base));
+      const { snapshotId } = await run.save({ allowDelta: true });
+      expect(snapshotId).toBe(uploaded.id);
+      expect(await save(snapshotId)).toMatchObject(lostBase
+        ? { status: "committed", format: WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: null, metadata: { savesWhole: true, uploads: [{ objectKey: uploaded.objectKey }, {}] } }
+        : { status: "committed", format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: work.base, objectKey: uploaded.objectKey });
+      // The upload that was refused is still there for cleanup, and no longer the save.
+      expect((await fs.stat(file)).isFile()).toBe(true);
+      expect(await fs.readFile(path.join((await work.start()).root, "notes.md"), "utf8")).toBe("written before the server went away\n");
+    }
+  }, 240_000);
+
+  it("is recovered into another workspace as the chosen save alone, or left out when its base is lost", async () => {
+    const work = await deltaSaved(), saved = await save(work.delta), workspace = await work.workspace(), runId = randomUUID();
+    const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, saved.sourceRunId!));
+    const remote = source!.runnerProfileJson!.remoteWorkspace as Record<string, unknown>, agentId = source!.agentId;
+    // What the server records when it has saved the files of a failed run.
+    const [action] = await db.insert(issueRecoveryActions).values({ companyId: work.companyId, sourceIssueId: work.issueId, kind: "workspace_restore", ownerType: "board",
+      cause: "workspace_restore", fingerprint: randomUUID(), nextAction: "none", evidence: { workspaceRecovery: {
+        schema: "paperclip.workspace-recovery.v1", runId: source!.id, status: "recovered", stage: "saving_receipts", attempt: 1, requestIds: [] } } }).returning();
+    await db.insert(workspaceOperations).values({ companyId: work.companyId, executionWorkspaceId: workspace.id, heartbeatRunId: source!.id, issueId: work.issueId,
+      phase: "workspace_recovery", status: "succeeded", metadata: { storage: "remote_workspace", recoveryActionId: action!.id, snapshotId: saved.id, sha256: saved.sha256,
+        generation: saved.generation, leaseId: remote.leaseId, providerLeaseId: remote.providerLeaseId, epoch: remote.epoch } });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: work.companyId, agentId, nativeIssueId: work.issueId, runtimeMode: "native", status: "running" });
+    const attach = async (storage: typeof boxes.storage) => { const cwd = await fs.mkdtemp(path.join(boxes.directory, "other-"));
+      return { cwd, files: await attachPreservedRemoteWorkspaceSnapshots({ db, storage, companyId: work.companyId, issueId: work.issueId, runId, workspaceId: randomUUID(), sourceRunIds: [source!.id], cwd }) }; };
+    const attached = await attach(boxes.storage);
+    expect(attached.files).toMatchObject([{ sourceRunId: source!.id }]);
+    const files = await tree(path.join(attached.files[0]!.path, "files"));
+    expect(files["large.bin"]).toBe(work.before["large.bin"]); expect(files["notes.md"]).toBe(work.before["notes.md"]); expect(files).not.toHaveProperty(["small.txt"]);
+    await fs.rm(await objectPath(work.base));
+    const without = await attach({ ...boxes.storage });
+    expect(without.files).toEqual([]);
+    expect(await fs.readdir(path.join(without.cwd, ".paperclip-recovered"))).toEqual([]);
+  }, 180_000);
+
+  it("reads a base only for the workspace that made it", async () => {
+    const [mine, other] = [await deltaSaved(), await wholeSaved()], ref = await getWorkspaceSnapshot(db, { companyId: mine.companyId, workspaceId: (await mine.workspace()).id, snapshotId: mine.delta });
+    const strange = (await getWorkspaceSnapshot(db, { companyId: other.companyId, workspaceId: (await other.workspace()).id, snapshotId: other.base }))!;
+    const targetPath = path.join(boxes.directory, `${randomUUID()}.pcws`);
+    await expect(loadWorkspaceSnapshotArchive({ storage: boxes.storage, reference: { ...ref!, base: strange }, targetPath })).rejects.toThrow("remote_workspace_snapshot_base_invalid");
+    await expect(fs.stat(targetPath)).rejects.toMatchObject({ code: "ENOENT" });
+  }, 180_000);
+
+  /** The cleanup worker, switched on, at a time of its own. */
+  async function cleanUp(at = new Date()) {
+    const worker = remoteWorkspaceSnapshotRetentionService(db, { storage: boxes.storage, mode: "on", now: () => at });
+    let result = await worker.tick(); while (result.truncated) result = await worker.tick();
+  }
+  /** The next save of the same box, whole or not. */
+  async function nextSave(work: Awaited<ReturnType<typeof wholeSaved>>, allowDelta: boolean) {
+    const run = await work.start(work.box);
+    await fs.writeFile(path.join(work.root, "turn"), randomUUID());
+    return (await run.save({ allowDelta })).snapshotId;
+  }
+
+  it("proves nothing to cleanup without its base", async () => {
+    const work = await wholeSaved(), base = await nextSave(work, false), run = await work.start(work.box), row = await save(base);
+    await fs.writeFile(path.join(work.root, "two"), "2");
+    const list = JSON.parse(await fs.readFile(listOf(work.root), "utf8")) as object;
+    await fs.writeFile(listOf(work.root), JSON.stringify({ ...list, snapshotId: base, manifestDigest: row.manifestDigest }));
+    const delta = (await run.save({ allowDelta: true })).snapshotId;
+    expect(await save(delta)).toMatchObject({ format: DELTA_WORKSPACE_ARCHIVE_FORMAT, baseSnapshotId: base });
+    const due = () => db.update(snapshots).set({ status: "superseded", deleteAfter: new Date(0) }).where(eq(snapshots.id, work.base));
+    const file = await objectPath(base);
+    await fs.rename(file, `${file}.away`); await due(); await cleanUp();
+    expect((await fs.stat(await objectPath(work.base))).isFile()).toBe(true);
+    await fs.rename(`${file}.away`, file);
+    // Both objects sound, but the save doesn't fit the base it names: still no proof.
+    const { manifestDigest } = await save(delta);
+    await db.update(snapshots).set({ manifestDigest: "0".repeat(64) }).where(eq(snapshots.id, delta)); await due(); await cleanUp();
+    expect((await fs.stat(await objectPath(work.base))).isFile()).toBe(true);
+    await db.update(snapshots).set({ manifestDigest }).where(eq(snapshots.id, delta)); await due(); await cleanUp();
+    expect((await save(work.base)).status).toBe("deleted");
+    expect((await save(base)).status).toBe("superseded");
+  }, 180_000);
+
+  describe("its base", () => {
+    const name = (dependent: string, base: string | null) => db.update(snapshots).set({ baseSnapshotId: base }).where(eq(snapshots.id, dependent));
+    const refused = (constraint: string) => expect.objectContaining({ cause: expect.objectContaining({ message: constraint }) });
+
+    it("stays in every state of the save that needs it, and keeps its first deadline", async () => {
+      const work = await wholeSaved(), first = await nextSave(work, true), due = new Date(Date.now() + DAY), workspaceId = (await work.workspace()).id;
+      // Cleanup workers from before the base's own column keep it for this entry.
+      expect((await save(first)).metadata).toMatchObject({ importedWorkspaceChildren: [{ workspaceId, snapshotId: work.base }] });
+      // The next whole save replaces both; only the base's own deadline is due. One other save still names the base.
+      const { generation } = await save(await nextSave(work, false));
+      const { id: delta } = await beginWorkspaceSnapshot(db, { companyId: work.companyId, workspaceId, operationId: randomUUID(), parentSnapshotId: first, generation: generation + 1, epoch: 1 });
+      await name(delta, work.base);
+      await db.update(snapshots).set({ status: "deleted" }).where(eq(snapshots.id, first));
+      await db.update(snapshots).set({ status: "superseded", deleteAfter: due }).where(eq(snapshots.id, work.base));
+      for (const status of ["pending", "uploaded", "committed", "superseded", "delete_requested"] as const) {
+        await db.update(snapshots).set({ status, deleteAfter: new Date(due.getTime() + DAY) }).where(eq(snapshots.id, delta));
+        await cleanUp(new Date(due.getTime() + 1));
+        expect(await save(work.base), status).toMatchObject({ status: "superseded", metadata: { retentionDueAt: due.toISOString(),
+          retentionPin: { kind: "child", snapshotId: delta } } });
+        for (const claim of ["delete_requested", "deleted"] as const) {
+          await expect(db.update(snapshots).set({ status: claim }).where(eq(snapshots.id, work.base))).rejects.toEqual(refused("remote_workspace_snapshot_base_in_use"));
+        }
+      }
+      await db.update(snapshots).set({ status: "deleted" }).where(eq(snapshots.id, delta));
+      await cleanUp(new Date(due.getTime() + 1));
+      expect((await save(work.base)).status).toBe("deleted");
+    }, 180_000);
+
+    it("stays with a replaced save that is still inside its own grace, and goes with it", async () => {
+      const work = await wholeSaved(), delta = await nextSave(work, true), next = await nextSave(work, false);
+      const hour = 3_600_000, now = Date.now(), grace = 48 * hour, file = await objectPath(work.base);
+      // The base was replaced three days ago, and its last delta one hour ago. A newer whole save is current.
+      await db.update(snapshots).set({ status: "superseded", deleteAfter: new Date(now - 72 * hour + grace) }).where(eq(snapshots.id, work.base));
+      await db.update(snapshots).set({ status: "superseded", deleteAfter: new Date(now - hour + grace) }).where(eq(snapshots.id, delta));
+      const states = async () => [(await save(work.base)).status, (await save(delta)).status, (await save(next)).status];
+      await cleanUp(new Date(now));
+      expect(await states()).toEqual(["superseded", "superseded", "committed"]);
+      expect((await fs.stat(file)).isFile()).toBe(true);
+      // The base gets no second grace of its own once nothing needs it.
+      await cleanUp(new Date(now - hour + grace + 1));
+      expect(await states()).toEqual(["deleted", "deleted", "committed"]);
+      await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    }, 180_000);
+
+    it("is checked with the save that needs it, before a box is given up", async () => {
+      const work = await wholeSaved(); await nextSave(work, true);
+      const file = await objectPath(work.base), [box] = await db.select().from(environmentLeases).where(and(eq(environmentLeases.issueId, work.issueId), eq(environmentLeases.providerLeaseId, work.box)))
+        .orderBy(desc(environmentLeases.createdAt)).limit(1);
+      await fs.rename(file, `${file}.away`);
+      await work.finish(); await heartbeatService(db).sweepPendingCleanupLeases();
+      expect(await lease(box!.id)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
+      await fs.rename(`${file}.away`, file);
+      // The box is asked about again at the time its hold names.
+      await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata}, '{savedCopyHold,nextCheckAt}',
+        ${JSON.stringify(new Date(Date.now() - 1000).toISOString())}::jsonb)` }).where(eq(environmentLeases.id, box!.id));
+      await work.finish();
+      expect(await lease(box!.id)).toMatchObject({ status: "expired", cleanupStatus: "success" });
+    }, 180_000);
+
+    /** A committed whole save, and reservations of later saves of the same workspace. */
+    async function pair() {
+      const kept = await task(), run = await kept.start(), base = (await run.save()).snapshotId;
+      const { id: workspaceId } = await kept.workspace(), { generation } = await save(base);
+      const reserve = async (offset = 1) => (await beginWorkspaceSnapshot(db, { companyId: kept.companyId, workspaceId,
+        operationId: randomUUID(), parentSnapshotId: base, generation: generation + 10 + offset, epoch: 1 })).id;
+      return { base, reserve };
+    }
+
+    it("is a whole, committed save of the same workspace, chosen once", async () => {
+      const mine = await pair(), other = await pair();
+      const dependent = await mine.reserve();
+      await expect(name(dependent, other.base)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+      await expect(name(dependent, randomUUID())).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+      await name(dependent, mine.base);
+      const second = await mine.reserve(2);
+      await expect(name(second, dependent)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+      await db.update(snapshots).set({ status: "committed" }).where(eq(snapshots.id, dependent));
+      // A committed save can't drop its base, and a save that needs a base is never one itself.
+      await expect(name(dependent, null)).rejects.toEqual(refused("remote_workspace_snapshot_base_fixed"));
+      await expect(name(second, dependent)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+      // An unfinished one may start over as a whole save. Then it no longer holds the base.
+      await name(second, mine.base);
+      await name(second, null);
+      await db.update(snapshots).set({ status: "deleted" }).where(eq(snapshots.id, dependent));
+      await db.update(snapshots).set({ status: "delete_requested" }).where(eq(snapshots.id, mine.base));
+      await expect(name(second, mine.base)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+    }, 120_000);
+
+    it("is either named or deleted when both happen at once", async () => {
+      const waits = async (work: Promise<unknown>) => {
+        for (;;) {
+          const [row] = await db.execute<{ waiting: boolean }>(sql`select exists (select 1 from pg_stat_activity
+            where wait_event_type = 'Lock' and query like '%execution_workspace_snapshots%') as waiting`);
+          if (row?.waiting) return;
+          if (await Promise.race([work.then(() => true, () => true), new Promise(resolve => setImmediate(() => resolve(false)))])) return;
+        }
+      };
+      const pinFirst = await pair(), dependent = await pinFirst.reserve();
+      let deletion!: Promise<unknown>;
+      await db.transaction(async tx => {
+        await tx.update(snapshots).set({ baseSnapshotId: pinFirst.base }).where(eq(snapshots.id, dependent));
+        deletion = db.update(snapshots).set({ status: "delete_requested" }).where(eq(snapshots.id, pinFirst.base)).then(() => "deleted", error => error);
+        await waits(deletion);
+      });
+      expect(await deletion).toEqual(refused("remote_workspace_snapshot_base_in_use"));
+
+      const deleteFirst = await pair(), late = await deleteFirst.reserve();
+      let pin!: Promise<unknown>;
+      await db.transaction(async tx => {
+        await tx.update(snapshots).set({ status: "delete_requested" }).where(eq(snapshots.id, deleteFirst.base));
+        pin = name(late, deleteFirst.base).then(() => "named", error => error);
+        await waits(pin);
+      });
+      expect(await pin).toEqual(refused("remote_workspace_snapshot_base_unavailable"));
+    }, 120_000);
+  });
+});

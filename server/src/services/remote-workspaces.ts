@@ -39,11 +39,12 @@ import {
   captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, pendingRepositoryCause, hasRemoteRecoveryAttachment,
   requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
-  type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
+  type RemoteWorkspaceSavePhaseTiming, type WorkspaceDeltaCapture, syncRemoteWorkspaceRecoveryDirectory,
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
 } from "./remote-workspace-transport.js";
 import {
-  beginWorkspaceSnapshot, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, uploadWorkspaceSnapshot,
+  assertBaseReadable, beginWorkspaceSnapshot, dropWorkspaceSnapshotBase, findUnchangedWorkspaceSnapshot, getWorkspaceSnapshot, isUnresolvableDelta,
+  loadWorkspaceSnapshotArchive, newWorkspaceSnapshotStorageTiming, reserveWorkspaceSnapshotBase, uploadWorkspaceSnapshot,
   type WorkspaceSnapshotStorageTiming,
 } from "./remote-workspace-snapshot-storage.js";
 import { savedWorkspaceExpandedBytes } from "./saved-workspace-archive.js";
@@ -729,7 +730,8 @@ export async function prepareRemoteWorkspace(input: {
         let retryable = false;
         const movedOffFullSandbox = step === "sandbox_restore" && isRemoteWorkspaceRestoreDiskFull(error)
           && await retireFullReusableSandbox(input.db, input.lease, input.runId);
-        const refused = error instanceof Error && / (?:reason|archive)=[a-z_]+/.test(error.message) && !movedOffFullSandbox
+        // So does a save that can't be put together from its two parts: it is refused by name, and never replaced by an empty folder.
+        const refused = error instanceof Error && (/ (?:reason|archive)=[a-z_]+/.test(error.message) || isUnresolvableDelta(error)) && !movedOffFullSandbox
           && !(step === "sandbox_restore" && /; remote_workspace_restore_failed: stage=restore_lock reason=restore_lock_busy$/.test(error.message));
         if (step !== "snapshot_lookup" && !refused) {
           const [latest] = await input.db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
@@ -1116,6 +1118,29 @@ export async function committedRemoteWorkspaceFinalSave(db: Db, input: { company
     savedAt: row.snapshot.updatedAt.toISOString() };
 }
 
+/**
+ * Names the base of a reserved save: the workspace's own last whole save. The workspace's row is locked first, then the
+ * save, then the base. The store is asked before that. With no usable base the box only keeps its list, for a later save.
+ */
+async function reserveDeltaBase(db: Db, storage: StorageService, save: { companyId: string; workspaceId: string; snapshotId: string }): Promise<WorkspaceDeltaCapture> {
+  return savedCopyTransaction(db, async (tx, savedCopies) => {
+    const whole = { saveId: save.snapshotId, base: null };
+    await currentWorkspace(tx, save.companyId, save.workspaceId);
+    const ledger = (id: string) => and(eq(executionWorkspaceSnapshots.id, id), eq(executionWorkspaceSnapshots.companyId, save.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, save.workspaceId));
+    const [row] = await tx.select().from(executionWorkspaceSnapshots).where(ledger(save.snapshotId)).for("update");
+    if (row?.status !== "pending" || row.metadata?.savesWhole === true || !row.parentSnapshotId) return whole;
+    const [parent] = await tx.select().from(executionWorkspaceSnapshots).where(ledger(row.parentSnapshotId));
+    const baseId = row.baseSnapshotId ?? parent?.baseSnapshotId ?? parent?.id;
+    if (!parent || !baseId || await savedCopies?.state(tx, { ...save, snapshotId: parent.id }) !== "there") return whole;
+    const [base] = await tx.select({ id: executionWorkspaceSnapshots.id, manifestDigest: executionWorkspaceSnapshots.manifestDigest })
+      .from(executionWorkspaceSnapshots).where(ledger(baseId));
+    if (!base?.manifestDigest) return whole;
+    if (!row.baseSnapshotId) await reserveWorkspaceSnapshotBase(tx as unknown as Db, { ...save, baseSnapshotId: base.id });
+    return { saveId: save.snapshotId, base: { snapshotId: base.id, manifestDigest: base.manifestDigest } };
+  }, { storage });
+}
+
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
@@ -1124,6 +1149,8 @@ export async function saveRemoteWorkspace(input: {
   stoppedWriter?: { assertQuiet: () => Promise<void>; assertBinding: (tx: Db) => Promise<void> };
   /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
   initialSeed?: InitialWorkspaceSeed;
+  /** Lets this save leave out what the workspace's last whole save has. No caller in the product sets it, and no setting does. */
+  allowDelta?: boolean;
 }) {
   const saveStarted = performance.now();
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
@@ -1252,7 +1279,7 @@ export async function saveRemoteWorkspace(input: {
   }, { storage: input.storage }).catch(error => { liveSaveInvocationIds.delete(invocationId); throw error; });
   if (reserved.kind === "unchanged") { liveSaveInvocationIds.delete(invocationId); return reserved.saved; }
   const { operation } = reserved;
-  let captured: Awaited<ReturnType<typeof captureRemoteWorkspaceArchive>> | null = null;
+  let captured = null as Awaited<ReturnType<typeof captureRemoteWorkspaceArchive>> | null;
   let publicationScratch: string | undefined;
   let failure: { code: string; cause?: string } | undefined;
   const timing: RemoteWorkspaceSaveTiming & { startedAt: number } = { startedAt: saveStarted };
@@ -1294,7 +1321,7 @@ export async function saveRemoteWorkspace(input: {
           savedAt: completed.finishedAt.toISOString(), unchanged: true as const };
       }
     }
-    const existingUpload = snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
+    let existingUpload = snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
       workspaceId: input.workspace.id, snapshotId: snapshot.id }) : null;
     if (existingUpload) timing.reusedUpload = true;
     const seed = operation.metadata?.initialSeed === undefined ? null : readInitialWorkspaceSeed(operation.metadata.initialSeed);
@@ -1311,18 +1338,33 @@ export async function saveRemoteWorkspace(input: {
         archiveSha256: receipt.sha256, archiveBytes: receipt.byteSize, timing: storageTiming });
     };
     const reusable = readSaveWork(operation.metadata)?.unknown === false;
-    captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
-      // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
-      target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
-    await input.assertOwned();
-    const uploadStarted = performance.now();
-    if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
-    if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
-    const saved = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, snapshotId: snapshot.id,
-      companyId: input.workspace.companyId, workspaceId: input.workspace.id, archivePath: captured?.archivePath ?? "",
-      manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,
-      ...(captured ? { expectedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } } : {}) });
+    const saveIdentity = { companyId: input.workspace.companyId, workspaceId: input.workspace.id, snapshotId: snapshot.id };
+    let uploadStarted = performance.now();
+    const captureAndUpload = async (delta: WorkspaceDeltaCapture | undefined) => {
+      captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location!.remoteCwd,
+        // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
+        target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
+        operationId: operation.id, timing, delta, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
+      await input.assertOwned();
+      uploadStarted = performance.now();
+      if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
+      if (captured && "archiveBodySkipped" in captured && !unchanged) throw new Error("remote_workspace_snapshot_publication_changed");
+      const uploaded = unchanged ?? await uploadWorkspaceSnapshot({ db: input.db, storage, ...saveIdentity, archivePath: captured?.archivePath ?? "",
+        manifestDigest: existingUpload?.manifestDigest ?? captured!.manifestDigest, timing: storageTiming,
+        ...(captured ? { expectedArchive: { sha256: captured.sha256, byteSize: captured.byteSize } } : {}) });
+      // The last look before this save replaces the one before it: its base must still be there.
+      if (!unchanged) await assertBaseReadable(input.db, storage, uploaded);
+      return uploaded;
+    };
+    const delta = input.allowDelta && !existingUpload && !seed ? await reserveDeltaBase(input.db, storage, saveIdentity) : undefined;
+    const saved = await captureAndUpload(delta).catch(async (error: unknown) => {
+      if (!isUnresolvableDelta(error)) throw error;
+      // The server can't put the two together, so nothing of this upload counts. The box still has every file: save it whole.
+      await captured?.cleanup();
+      await dropWorkspaceSnapshotBase(input.db, saveIdentity);
+      existingUpload = null;
+      return captureAndUpload(delta && { ...delta, base: null });
+    });
     timing.uploadMs = Math.max(0, Math.round(performance.now() - uploadStarted));
     await input.assertOwned();
     const publishStarted = performance.now();
@@ -1520,7 +1562,8 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
     if (expandedBytes > limits.maxArchiveBytes) throw unprocessable("Saved workspace is too large for Files", { code: "too_large" });
     // Decryption can hold ciphertext, plaintext, and its atomic publication at
     // once. Bound filesystem allocation overhead even for many tiny entries.
-    const reservation = 3 * expandedBytes + limits.maxEntries * 16 * 1024;
+    // A save that needs a base has the base beside it until the two are one archive.
+    const reservation = 3 * expandedBytes + (saved.base ? 3 * saved.base.byteSize : 0) + limits.maxEntries * 16 * 1024;
     if (savedWorkspaceFileOpen >= limits.maxOpen || reservation > limits.maxScratchBytes - savedWorkspaceFileReservedBytes) {
       throw unprocessable("Saved workspace file extraction capacity is unavailable", { code: "workspace_unavailable" });
     }

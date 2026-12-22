@@ -524,8 +524,40 @@ its hash before it writes anything. A file that fails is
 `remote_workspace_archive_file_hash_mismatch`; Files answers `file_changed`. An
 archive of an unknown format is `remote_workspace_archive_invalid_header`. The
 limits of Files and the time budget of a restore count the expanded size. On the
-server's own disk, an archive that would leave less than 256 MiB free is refused
+server's own disk, an archive that would leave less than a twentieth of the disk, or
+less than 256 MiB, free is refused
 before anything is written (`remote_workspace_archive_no_room_to_expand`).
+
+A save can also need another one, its base (`paperclip.remote-workspace-archive.v3`).
+Nothing in the product writes such a save yet, and no setting does. It has the
+full list of the folder, so the list's digest is the one that a whole save of the
+same folder has. A file that the base has with the same bytes at the same path is
+only marked, and everything else is in the save itself. The base is the last whole
+save of the same workspace. `base_snapshot_id` names it while the save is reserved,
+and never another one after that. Migration 0602 refuses a base from another
+workspace, a base that needs a base itself, and the deletion of a base that a save
+which isn't deleted still names. The base keeps its first deadline.
+
+- **When it is received,** the server checks that each file is in the save, whole,
+  or is in the base's list and was still taken from the base by the save before it.
+  A file that was changed or removed once is not taken from the base again. If the
+  check fails, or the base can't be read back, the same save is captured once more
+  as a whole one (`savesWhole`). After that no upload that needs the base can win.
+- **When it is read,** the server puts the two together in private scratch as one
+  full archive, checks every file against the list, and hands that to the ordinary
+  restore. At most 16 GiB of expanded files, 15 minutes, and a twentieth of the
+  disk stays free. No Git runs on the server for this.
+- **Before the restored folder is put in place,** the sandbox counts the Git objects
+  of each repository again, unreachable ones included. The save recorded the number
+  and one digest of all names.
+- **Files** reads one file from the save or the base, and only one that the chosen
+  save's own list names. If the base is lost, the save's own files can still be
+  opened.
+
+`remote_workspace_snapshot_base_invalid` says that the base is missing, damaged, or
+its key doesn't open. `remote_workspace_snapshot_delta_invalid` says that the save
+itself is damaged or doesn't match. Neither is retried, and neither ever starts the
+task in an empty folder. A storage outage and a full disk keep their own names.
 
 The current snapshot and active run/restore/recovery/unfinished-operation
 references pin saved data, including Retry and retained recovery predecessors.

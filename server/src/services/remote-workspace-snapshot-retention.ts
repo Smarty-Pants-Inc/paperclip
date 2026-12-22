@@ -248,7 +248,10 @@ async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, signal
   const { verifyRetentionSnapshot } = await import("./remote-workspace-snapshot-storage.js");
   async function verified(save: Snapshot, role: "candidate" | "successor") {
     try {
-      await verifyRetentionSnapshot(storage, save, role, signal);
+      // A successor that needs a base proves nothing without it.
+      const [base] = role === "successor" && save.baseSnapshotId ? await tx.select().from(snapshot).where(and(eq(snapshot.companyId, save.companyId),
+        eq(snapshot.executionWorkspaceId, save.executionWorkspaceId), eq(snapshot.id, save.baseSnapshotId))).for("share") : [];
+      await verifyRetentionSnapshot(storage, save, role, signal, base);
       return true;
     } catch (error) {
       signal?.throwIfAborted();

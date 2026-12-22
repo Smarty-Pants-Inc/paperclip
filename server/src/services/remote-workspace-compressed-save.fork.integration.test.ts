@@ -369,7 +369,7 @@ describe.skipIf(process.platform === "win32")("saves whose ordinary files are co
       ["a large file that expands past its listed size", "large.log", () => deflateRawSync("0".repeat(40_000_000)), "file_size_exceeded"],
       ["an archive that claims far less than it holds", null, whole => {
         const claimed = Buffer.from(whole); claimed.writeBigUInt64BE(1n, 10 + whole.readUInt32BE(6)); return claimed; }, "size_mismatch"],
-      ["a format that this build does not know", null, whole => Buffer.concat([Buffer.from("PCWS3\n"), whole.subarray(6)]), "invalid_header"],
+      ["a format that this build does not know", null, whole => Buffer.concat([Buffer.from("PCWS9\n"), whole.subarray(6)]), "invalid_header"],
     ];
     for (const [index, [what, name, change, reasons]] of cases.entries()) {
       // The store and the encryption are sound: the sandbox itself sent a bad file.

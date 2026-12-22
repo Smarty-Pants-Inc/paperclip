@@ -1,27 +1,18 @@
 // test-budget:allow-standalone-db: cleanup scans every company, and the real ledger, triggers and object store must hold together.
-import { execFile } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
-import { desc, eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agents, closeCheckpointDb, companies, createDb, environmentLeases, environments, executionWorkspaces,
-  executionWorkspaceSnapshots as snapshots, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints,
-  startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { eq, sql } from "drizzle-orm";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { companies, environmentLeases, environments, executionWorkspaces, executionWorkspaceSnapshots as snapshots, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, type EnvironmentLease } from "@paperclipai/shared";
-import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { sandboxedTasks } from "../__tests__/helpers/sandboxed-workspace-tasks.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { createStorageService } from "../storage/service.js";
 import type { StorageService } from "../storage/types.js";
 import { nextRetainedOrphanDueAt, settleRetainedOrphanSandbox } from "./environment-retained-orphan-settlement.js";
-import { environmentRuntimeService } from "./environment-runtime.js";
-import { environmentService } from "./environments.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { heartbeatService } from "./heartbeat.js";
 import { preserveNativeFailedWorkspace } from "./native-runtime/native-failed-workspace-recovery.js";
@@ -32,118 +23,14 @@ import { readSavedCopyHold } from "./remote-workspace-saved-copy-hold.js";
 import { savedWorkspaceCopy } from "./remote-workspace-saved-copy.js";
 import { REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY } from "./reusable-sandbox-kept-marker.js";
 import { prepareSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
-import { beginWorkspaceSnapshot, reserveWorkspaceSnapshotBase, uploadWorkspaceSnapshot } from "./remote-workspace-snapshot-storage.js";
-import { createSavedWorkspaceLoader, prepareRemoteWorkspace, reserveRemoteWorkspace,
-  saveRemoteWorkspace } from "./remote-workspaces.js";
+import { createSavedWorkspaceLoader } from "./remote-workspaces.js";
 
-const exec = promisify(execFile);
 const DAY = 86_400_000;
 
-/** A box that is a private folder: the shipped helpers really run in it. */
-function box(remoteCwd: string, lease: EnvironmentLease): AdapterExecutionTarget {
-  const transfer: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => ({ operations: await Promise.all(
-    operations.map(async ({ operationId, files }) => {
-      let bytesTransferred = 0;
-      for (const file of files) {
-        await fs.mkdir(path.dirname(file.targetPath), { recursive: true });
-        await fs.cp(file.sourcePath, file.targetPath, { recursive: file.kind === "directory" });
-        if (file.kind === "file") bytesTransferred += (await fs.stat(file.targetPath)).size;
-      }
-      return { operationId, filesTransferred: files.length, bytesTransferred };
-    })) });
-  const runner: CommandManagedRuntimeRunner = { syncIn: transfer, syncOut: transfer, execute: async input => {
-    const receipt = { pid: process.pid, startedAt: new Date().toISOString(), signal: null, timedOut: false };
-    try {
-      const { stdout, stderr } = await exec(input.command, input.args ?? [], { cwd: input.cwd ?? remoteCwd,
-        env: { PATH: process.env.PATH, HOME: remoteCwd, TMPDIR: os.tmpdir(), ...input.env }, timeout: input.timeoutMs });
-      return { ...receipt, stdout, stderr, exitCode: 0 };
-    } catch (error) {
-      const { code, stdout, stderr } = error as { code?: number; stdout?: string; stderr?: string };
-      return { ...receipt, exitCode: typeof code === "number" ? code : 1, stdout: stdout ?? "", stderr: stderr ?? "" };
-    }
-  } };
-  return { kind: "remote", transport: "sandbox", remoteCwd, runner, provider: lease.provider, leaseId: lease.id,
-    sandboxId: lease.providerLeaseId!, timeoutMs: 120_000 } as Extract<AdapterExecutionTarget, { transport: "sandbox" }>;
-}
-
 describe("a workspace's save, before its box is given up", () => {
-  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
-  let db: ReturnType<typeof createDb>;
-  let directory: string, objects: string;
-  let storage: StorageService;
-  beforeAll(async () => {
-    directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "saved-copy-")));
-    objects = path.join(directory, "objects");
-    vi.stubEnv("PAPERCLIP_HOME", directory);
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
-    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
-    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", objects);
-    database = await startEmbeddedPostgresTestDatabase("saved-copy-", { localOnly: true });
-    vi.stubEnv("DATABASE_URL", database.connectionString);
-    db = createDb(database.connectionString);
-    // Remote workspaces need a shared store. This is the folder the server itself is configured with.
-    storage = { ...createStorageService(createLocalDiskStorageProvider(objects)), provider: "s3" };
-  }, 120_000);
-  afterAll(async () => {
-    if (db) await closeCheckpointDb(db, 1);
-    await db?.$client.end();
-    await database?.cleanup();
-    vi.unstubAllEnvs();
-    if (directory) await fs.rm(directory, { recursive: true, force: true });
-  });
-
-  /** One task whose agent works in its own box, saves, and ends. */
-  async function task() {
-    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), environmentId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "TEST saves", issuePrefix: `S${companyId.slice(0, 7)}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "TEST worker", adapterType: "paperclip_runner" });
-    const config = { provider: "fake", image: "test", reuseLease: true };
-    await db.insert(environments).values({ id: environmentId, name: `sandbox-${environmentId}`, driver: "sandbox", config });
-    await db.insert(issues).values({ id: issueId, companyId, title: "Work", status: "in_progress", assigneeAgentId: agentId });
-    const folders = new Map<string, string>();
-    let workspaceId: string | null = null;
-    const start = async (providerLeaseId = `sandbox://fake/${randomUUID()}`) => {
-      const runId = randomUUID();
-      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
-      const reused = folders.has(providerLeaseId), folder = folders.get(providerLeaseId) ?? await fs.mkdtemp(path.join(directory, "box-"));
-      folders.set(providerLeaseId, folder);
-      const leases = environmentService(db), [previous] = !reused ? [] : await db.select().from(environmentLeases)
-        .where(eq(environmentLeases.providerLeaseId, providerLeaseId)).orderBy(desc(environmentLeases.createdAt)).limit(1);
-      // The server's own way to hand a box on: the earlier run released it, and its row expires with the new one.
-      if (previous?.status === "active") await leases.releaseLease(previous.id, "released", { cleanupStatus: "success" });
-      const row = await leases.acquireLease({ companyId, environmentId, heartbeatRunId: runId, issueId, provider: "fake", providerLeaseId,
-        leasePolicy: "reuse_by_environment", metadata: { driver: "sandbox", ...config, agentId },
-        ...(previous ? { replacesReusableLeaseId: previous.id, executionWorkspaceId: previous.executionWorkspaceId } : {}) });
-      const workspace = await reserveRemoteWorkspace({ db, storage, companyId, issueId, runId, agentId, environmentId,
-        projectId: null, projectWorkspaceId: null, existingWorkspaceId: null, source: { kind: "empty" } });
-      workspaceId = workspace.id;
-      const ready = await prepareRemoteWorkspace({ db, storage, workspace, runId, lease: row! as EnvironmentLease,
-        target: box(folder, row! as EnvironmentLease) });
-      return { runId, providerLeaseId, leaseId: ready.lease.id, root: ready.remoteRoot, save: async () => {
-        const saved = await saveRemoteWorkspace({ db, storage, workspace: ready.workspace, runId, lease: ready.lease,
-          target: box(folder, ready.lease), assertOwned: async () => undefined });
-        await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
-        return saved;
-      } };
-    };
-    const runtime = environmentRuntimeService(db);
-    /** What the server does first for a new run: take the workspace over. */
-    const reserve = async (store: StorageService) => {
-      const runId = randomUUID();
-      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
-      return reserveRemoteWorkspace({ db, storage: store, companyId, issueId, runId, agentId, environmentId,
-        projectId: null, projectWorkspaceId: null, existingWorkspaceId: null, source: { kind: "empty" } });
-    };
-    return { companyId, issueId, start, reserve, runtime, workspace: async () =>
-      (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId!)))[0]!,
-    finish: async () => {
-      await db.update(issues).set({ status: "done" }).where(eq(issues.id, issueId));
-      return runtime.destroyReusableSandboxLeases({ companyId, issueId, failureReason: "issue_done" });
-    } };
-  }
-  const lease = async (id: string) => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]!;
-  const save = async (id: string) => (await db.select().from(snapshots).where(eq(snapshots.id, id)))[0]!;
-  const objectPath = async (id: string) => path.join(objects, (await save(id)).objectKey!);
+  const boxes = sandboxedTasks("saved-copy-"), { task, lease, save, objectPath } = boxes;
+  let db: typeof boxes.db, storage: StorageService, objects: string;
+  beforeAll(() => { ({ db, storage, objects } = boxes); });
   const sweep = () => heartbeatService(db).sweepPendingCleanupLeases();
   /** The store answers neither yes nor no for this save until the returned function is called. */
   async function outage(snapshotId: string) {
@@ -356,144 +243,4 @@ describe("a workspace's save, before its box is given up", () => {
     expect(ended!.resultJson ?? {}).not.toHaveProperty("workspaceRestoreFailure");
     expect(readRemoteWorkspaceAuthority((await kept.workspace()).metadata)).toMatchObject({ dirty: false, writerRunId: null, snapshotId });
   }, 120_000);
-
-  describe("a save that another save needs", () => {
-    /** A committed whole save, and the reservation of the next save of the same workspace. */
-    async function pair() {
-      const kept = await task(), run = await kept.start();
-      const base = (await run.save()).snapshotId;
-      const { id: workspaceId } = await kept.workspace();
-      const generation = (await save(base)).generation;
-      const reserve = async (offset = 1) => (await beginWorkspaceSnapshot(db, { companyId: kept.companyId, workspaceId,
-        operationId: randomUUID(), parentSnapshotId: base, generation: generation + 10 + offset, epoch: 1 })).id;
-      return { ...kept, base, workspaceId, reserve };
-    }
-    const name = (dependent: string, base: string | null) => db.update(snapshots).set({ baseSnapshotId: base }).where(eq(snapshots.id, dependent));
-    const refused = (constraint: string) => expect.objectContaining({ cause: expect.objectContaining({ message: constraint }) });
-
-    it("stays, in every state of the save that needs it, and keeps its first deadline", async () => {
-      const { base, reserve, companyId, workspaceId } = await pair();
-      const dependent = await reserve();
-      await db.transaction(tx => reserveWorkspaceSnapshotBase(tx as never, { companyId, workspaceId, snapshotId: dependent, baseSnapshotId: base }));
-      // Cleanup workers from before the base's own column keep it for this entry.
-      expect((await save(dependent)).metadata).toMatchObject({ importedWorkspaceChildren: [{ workspaceId, snapshotId: base }] });
-      const due = new Date(Date.now() + DAY);
-      // The next whole save replaces both; only the base's own deadline is due.
-      const next = await wholeSave(base, companyId, workspaceId);
-      await db.update(snapshots).set({ status: "superseded", deleteAfter: due }).where(eq(snapshots.id, base));
-      await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,snapshotId}', ${JSON.stringify(next)}::jsonb)` })
-        .where(eq(executionWorkspaces.id, workspaceId));
-      for (const status of ["pending", "uploaded", "committed", "superseded", "delete_requested"] as const) {
-        await db.update(snapshots).set({ status, deleteAfter: new Date(due.getTime() + DAY) }).where(eq(snapshots.id, dependent));
-        await cleanUpAll(new Date(due.getTime() + 1));
-        expect(await save(base), status).toMatchObject({ status: "superseded", metadata: { retentionDueAt: due.toISOString(),
-          retentionPin: { kind: "child", snapshotId: dependent } } });
-        for (const claim of ["delete_requested", "deleted"] as const) {
-          await expect(db.update(snapshots).set({ status: claim }).where(eq(snapshots.id, base)))
-            .rejects.toEqual(refused("remote_workspace_snapshot_base_in_use"));
-        }
-      }
-      await db.update(snapshots).set({ status: "deleted" }).where(eq(snapshots.id, dependent));
-      await cleanUpAll(new Date(due.getTime() + 1));
-      expect((await save(base)).status).toBe("deleted");
-    }, 120_000);
-
-    /** Another committed save of the same workspace, with its own stored object. */
-    async function wholeSave(id: string, companyId: string, workspaceId: string, baseSnapshotId?: string) {
-      const row = await beginWorkspaceSnapshot(db, { companyId, workspaceId, operationId: randomUUID(), parentSnapshotId: id, generation: 90, epoch: 1 });
-      if (baseSnapshotId) await db.transaction(tx => reserveWorkspaceSnapshotBase(tx as never, { companyId, workspaceId, snapshotId: row.id, baseSnapshotId }));
-      const archivePath = path.join(directory, randomUUID());
-      await fs.writeFile(archivePath, randomBytes(64));
-      await uploadWorkspaceSnapshot({ db, storage, companyId, workspaceId, snapshotId: row.id, archivePath, manifestDigest: "a".repeat(64) });
-      await db.update(snapshots).set({ status: "committed", deleteAfter: null }).where(eq(snapshots.id, row.id));
-      return row.id;
-    }
-
-    it("stays with a replaced save that is still inside its own grace, and goes with it", async () => {
-      const { base, reserve, companyId, workspaceId } = await pair();
-      const hour = 3_600_000, now = Date.now(), grace = 48 * hour;
-      const delta = await reserve();
-      await db.transaction(tx => reserveWorkspaceSnapshotBase(tx as never, { companyId, workspaceId, snapshotId: delta, baseSnapshotId: base }));
-      const next = await wholeSave(base, companyId, workspaceId);
-      // The base was replaced three days ago, and its last delta one hour ago. A newer whole save is current.
-      await db.update(snapshots).set({ status: "superseded", deleteAfter: new Date(now - 72 * hour + grace) }).where(eq(snapshots.id, base));
-      await db.update(snapshots).set({ status: "superseded", deleteAfter: new Date(now - hour + grace) }).where(eq(snapshots.id, delta));
-      await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,snapshotId}', ${JSON.stringify(next)}::jsonb)` })
-        .where(eq(executionWorkspaces.id, workspaceId));
-      const file = await objectPath(base);
-      await cleanUpAll(new Date(now));
-      expect([(await save(base)).status, (await save(delta)).status]).toEqual(["superseded", "superseded"]);
-      expect((await fs.stat(file)).isFile()).toBe(true);
-      // The base gets no second grace of its own once nothing needs it.
-      await cleanUpAll(new Date(now - hour + grace + 1));
-      expect([(await save(base)).status, (await save(delta)).status, (await save(next)).status]).toEqual(["deleted", "deleted", "committed"]);
-      await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
-    }, 120_000);
-
-    it("is checked with the save that needs it, before a box is given up", async () => {
-      const kept = await task(), run = await kept.start();
-      await fs.writeFile(path.join(run.root, "work"), "in the box");
-      const base = (await run.save()).snapshotId, { id: workspaceId } = await kept.workspace();
-      // A committed save that is there itself, but needs that base.
-      const current = await wholeSave(base, kept.companyId, workspaceId, base);
-      await db.update(executionWorkspaces).set({ metadata: sql`jsonb_set(${executionWorkspaces.metadata}, '{remoteWorkspace,snapshotId}', ${JSON.stringify(current)}::jsonb)` })
-        .where(eq(executionWorkspaces.id, workspaceId));
-      const file = await objectPath(base);
-      await fs.rename(file, `${file}.away`);
-      await kept.finish();
-      await sweep();
-      expect(await lease(run.leaseId)).toMatchObject({ status: "released", metadata: { remoteExecutionTermination: { state: "stopped" } } });
-      await fs.rename(`${file}.away`, file);
-      await kept.finish();
-      expect(await lease(run.leaseId)).toMatchObject({ status: "expired", cleanupStatus: "success" });
-    }, 120_000);
-
-    it("is a whole, committed save of the same workspace, chosen once", async () => {
-      const mine = await pair(), other = await pair();
-      const dependent = await mine.reserve();
-      await expect(name(dependent, other.base)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
-      await expect(name(dependent, randomUUID())).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
-      await name(dependent, mine.base);
-      const second = await mine.reserve(2);
-      await expect(name(second, dependent)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
-      await db.update(snapshots).set({ status: "committed" }).where(eq(snapshots.id, dependent));
-      // A committed save can't drop its base, and a save that needs a base is never one itself.
-      await expect(name(dependent, null)).rejects.toEqual(refused("remote_workspace_snapshot_base_fixed"));
-      await expect(name(second, dependent)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
-      // An unfinished one may start over as a whole save. Then it no longer holds the base.
-      await name(second, mine.base);
-      await name(second, null);
-      await db.update(snapshots).set({ status: "deleted" }).where(eq(snapshots.id, dependent));
-      await db.update(snapshots).set({ status: "delete_requested" }).where(eq(snapshots.id, mine.base));
-      await expect(name(second, mine.base)).rejects.toEqual(refused("remote_workspace_snapshot_base_unavailable"));
-    }, 120_000);
-
-    it("is either named or deleted when both happen at once", async () => {
-      const waits = async (work: Promise<unknown>) => {
-        for (;;) {
-          const [row] = await db.execute<{ waiting: boolean }>(sql`select exists (select 1 from pg_stat_activity
-            where wait_event_type = 'Lock' and query like '%execution_workspace_snapshots%') as waiting`);
-          if (row?.waiting) return;
-          if (await Promise.race([work.then(() => true, () => true), new Promise(resolve => setImmediate(() => resolve(false)))])) return;
-        }
-      };
-      const pinFirst = await pair(), dependent = await pinFirst.reserve();
-      let deletion!: Promise<unknown>;
-      await db.transaction(async tx => {
-        await tx.update(snapshots).set({ baseSnapshotId: pinFirst.base }).where(eq(snapshots.id, dependent));
-        deletion = db.update(snapshots).set({ status: "delete_requested" }).where(eq(snapshots.id, pinFirst.base)).then(() => "deleted", error => error);
-        await waits(deletion);
-      });
-      expect(await deletion).toEqual(refused("remote_workspace_snapshot_base_in_use"));
-
-      const deleteFirst = await pair(), late = await deleteFirst.reserve();
-      let pin!: Promise<unknown>;
-      await db.transaction(async tx => {
-        await tx.update(snapshots).set({ status: "delete_requested" }).where(eq(snapshots.id, deleteFirst.base));
-        pin = name(late, deleteFirst.base).then(() => "named", error => error);
-        await waits(pin);
-      });
-      expect(await pin).toEqual(refused("remote_workspace_snapshot_base_unavailable"));
-    }, 120_000);
-  });
 });
