@@ -8,7 +8,7 @@ import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
 import {
-  heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db,
+  agentTaskSessions, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db,
 } from "@paperclipai/db";
 import type {
   NativeExecutionInput,
@@ -732,12 +732,22 @@ async function currentRunMayUseNewerOwnCheckpoint(
       where ${nativeRunFinalizations.companyId} = ${input.companyId} and ${nativeRunFinalizations.runId} = ${current.id}
         and (${nativeRunFinalizations.attempt} > 0 or ${nativeRunFinalizations.controllerBootId} is not null
           or ${nativeRunFinalizations.leaseOwner} is not null))`,
-  }).from(heartbeatRuns).where(eq(heartbeatRuns.id, current.id)).limit(1);
-  return !extra?.result && !extra?.checkpoint && !extra?.claimed;
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.id, current.id))).limit(1);
+  return !!extra && !extra.result && !extra.checkpoint && !extra.claimed;
 }
 
 async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResumeSelection, skippedRunIds: string[],
-  allowNewerOwnCheckpoint = false) {
+  allowNewerOwnCheckpoint?: boolean) {
+  // Fork: queue insertion is not execution order. Only a proven unused consumer
+  // ranks by claim in both stages. Discovery and the exact upload pin retain
+  // their creation window. Later bookkeeping updates never rank a writer.
+  const executionOrder = allowNewerOwnCheckpoint
+    ? sql<Date>`greatest(${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt})` : sql<Date>`${heartbeatRuns.createdAt}`;
+  const scope = and(input.currentRunId ? ne(heartbeatRuns.id, input.currentRunId) : undefined,
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+    eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId));
+  const hasCheckpoint = sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`;
   const candidates = db.$with("native_resume_candidates").as(db
     .select({
       id: heartbeatRuns.id,
@@ -746,22 +756,16 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       errorCode: heartbeatRuns.errorCode,
       sessionIdAfter: heartbeatRuns.sessionIdAfter,
       createdAt: heartbeatRuns.createdAt,
+      startedAt: heartbeatRuns.startedAt,
+      executionOrder: executionOrder.as("execution_order"),
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
-      hasCheckpoint: sql<boolean>`coalesce(${heartbeatRuns.runnerProfileJson}->'sessionCheckpoint' <> 'null'::jsonb, false)`.as("has_checkpoint"),
+      hasCheckpoint: hasCheckpoint.as("has_checkpoint"),
     })
     .from(heartbeatRuns)
-    .where(
-      and(
-        input.currentRunId ? ne(heartbeatRuns.id, input.currentRunId) : undefined,
-        eq(heartbeatRuns.companyId, input.companyId),
-        eq(heartbeatRuns.agentId, input.agentId),
-        eq(heartbeatRuns.nativeIssueId, input.issueId),
-        eq(heartbeatRuns.nativeSessionId, input.normalizedSessionId),
-      ),
-    )
-    .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
+    .where(scope)
+    .orderBy(desc(executionOrder), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
     .limit(NATIVE_RESUME_CANDIDATE_WINDOW));
   const terminalStatuses = [...LEGACY_RETRY_SOURCE_TERMINAL_STATUSES];
   const barrier = db.$with("native_resume_barrier").as(db
@@ -784,10 +788,23 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
           inArray(heartbeatRunEvents.eventType, NATIVE_SESSION_PROVIDER_EVENT_TYPES),
         ))),
     )))
-    .orderBy(desc(candidates.createdAt), desc(candidates.id))
+    .orderBy(desc(candidates.executionOrder), desc(candidates.createdAt), desc(candidates.id))
     .limit(1));
-  const [run] = await db.with(candidates, barrier)
+  // When claims overlap the later starter cannot replace the published
+  // pointer (taskSessionLinkReplaceable). Read both in this same snapshot.
+  // The outer query is scoped by indexed keys even for the two-row tie.
+  const overlap = allowNewerOwnCheckpoint ? and(
+    eq(barrier.status, "succeeded"), eq(heartbeatRuns.status, "succeeded"), eq(heartbeatRuns.runtimeMode, "native"),
+    sql`${heartbeatRuns.startedAt} <= ${barrier.startedAt} and ${heartbeatRuns.finishedAt} > ${barrier.startedAt}`,
+    inArray(heartbeatRuns.id, db.select({ id: candidates.id }).from(candidates)),
+    inArray(heartbeatRuns.id, db.select({ id: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+      eq(agentTaskSessions.companyId, input.companyId), eq(agentTaskSessions.agentId, input.agentId),
+      eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, input.issueId),
+      sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${input.normalizedSessionId}`))),
+  ) : undefined;
+  const [first, pointed] = await db.with(candidates, barrier)
     .select({
+      primary: sql<boolean>`${heartbeatRuns.id} = ${barrier.id}`,
       id: heartbeatRuns.id,
       companyId: heartbeatRuns.companyId,
       agentId: heartbeatRuns.agentId,
@@ -838,8 +855,13 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       ))`,
     })
     .from(heartbeatRuns)
-    .innerJoin(barrier, eq(heartbeatRuns.id, barrier.id))
+    .innerJoin(barrier, and(scope, or(eq(heartbeatRuns.id, barrier.id), overlap)))
     .where(and(
+      // Even an older queue entry can have written *after* a started consumer.
+      // Its creation can be outside the window. It may veto, never supply state.
+      allowNewerOwnCheckpoint === false && input.currentRunId && !input.includeProgressBarrier
+        ? not(exists(db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(scope, hasCheckpoint,
+            sql`date_trunc('milliseconds', ${heartbeatRuns.startedAt}) > ${input.beforeCreatedAt.toISOString()}::timestamptz`)))) : undefined,
       ...(input.includeProgressBarrier ? [] : [
         eq(barrier.runtimeMode, "native"),
         inArray(barrier.status, terminalStatuses),
@@ -856,16 +878,50 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       sql`${heartbeatRuns.agentId}::text = ${input.agentId}`,
       sql`${heartbeatRuns.nativeIssueId}::text = ${input.issueId}`,
       sql`${heartbeatRuns.nativeSessionId}::text = ${input.normalizedSessionId}`,
-    ));
-  // TEST build only (smarty-dev#4605): the unchanged query cannot distinguish a
-  // refused newest-progress barrier from an empty search; found stays unknown.
-  try {
-    if (!run) {
-      warnNativeCheckpointNotAccepted("barrier_or_empty_search", input.currentRunId, input.normalizedSessionId, "present", "unknown");
-    }
-  } catch { /* measuring only */ }
-  return run ?? null;
+    )).orderBy(desc(sql`${heartbeatRuns.id} = ${barrier.id}`));
+  // Never substitute the pointer when the barrier failed admission, or
+  // select the other writer around an incompatible published checkpoint.
+  if (!first?.primary || (pointed && !overlappingWritersMatch(first, pointed))) {
+    try { warnNativeCheckpointNotAccepted("barrier_or_empty_search", input.currentRunId, input.normalizedSessionId, "present", "unknown"); }
+    catch { /* measuring only */ }
+    return null;
+  }
+  const { primary: _primary, ...run } = pointed ?? first;
+  return run;
 }
+
+// Fork: publication breaks a tie, never a missing or incompatible barrier.
+function overlappingWritersMatch(a: ResumeWriter, b: ResumeWriter) {
+  const left = record(a.runnerProfileJson.sessionCheckpoint), right = record(b.runnerProfileJson.sessionCheckpoint);
+  if (INHERITED_CHECKPOINT_SOURCE_FIELDS.some(key => typeof left[key] !== "string" || !left[key] || left[key] !== right[key]) ||
+      left.workingDirectory !== right.workingDirectory ||
+      a.runnerProfileJson.nativeToolContractFingerprint !== b.runnerProfileJson.nativeToolContractFingerprint) return false;
+  // A different execution contract is not a tie. Check both bindings; the
+  // selected writer still has to rebind to the actual new execution below.
+  try {
+    const x = parseNativeExecutionInput(a.runnerProfileJson.nativeExecutionInput);
+    const y = parseNativeExecutionInput(b.runnerProfileJson.nativeExecutionInput);
+    if (!isDeepStrictEqual(x.provider, y.provider) || x.schema !== y.schema || x.task.workMode !== y.task.workMode ||
+        record(x).executionMode !== record(y).executionMode || record(x).homeMode !== record(y).homeMode ||
+        !sameWorkspaceScope({ previousExecution: x, previousRunId: a.id, currentExecution: y }) ||
+        record(record(x).runtimeContext).aggregateDigest !== record(record(y).runtimeContext).aggregateDigest) return false;
+    return ([[a, x], [b, y]] as const).every(([row, execution]) => {
+      const saved = record(row.runnerProfileJson.sessionCheckpoint), identity = record(saved.identity);
+      return !row.errorCode && !row.supersededByFreshContinuation && !isNativeProviderStateUnsaved(row.runnerProfileJson) &&
+        !hasRetiredCaseHandoffContinuation(saved.semanticResult) && execution.session.driverKind === saved.driverKind &&
+        execution.session.normalizedSessionId === row.nativeSessionId && identity.sessionId === row.nativeSessionId &&
+        execution.binding.runId === row.id && identity.runId === row.id && execution.binding.companyId === row.companyId &&
+        identity.companyId === row.companyId && execution.binding.issueId === row.nativeIssueId && identity.issueId === row.nativeIssueId &&
+        execution.binding.agentId === row.agentId && identity.agentId === row.agentId;
+    });
+  } catch { return false; }
+}
+
+type ResumeWriter = {
+  id: string; companyId: string; agentId: string; nativeIssueId: string | null; nativeSessionId: string | null;
+  errorCode: string | null; supersededByFreshContinuation: boolean;
+  runnerProfileJson: { sessionCheckpoint: unknown; nativeToolContractFingerprint: unknown; nativeExecutionInput: unknown };
+};
 
 /** A preassigned session id may rotate only before immutable native admission. */
 export function nativeSessionIdForBootstrapPersistence(input: {

@@ -17,7 +17,11 @@ import {
 } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "../../__tests__/helpers/route-test-harness.js";
-import type { NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import type { NativeExecutionInput, PrpEvent } from "../../vendor/paperclip-runner/index.js";
+import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
+import { applyRunnerGoalPrpEvent } from "../runner-goals.js";
+import { finalizeNativeRun } from "./native-run-finalizer.js";
+import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
 import { createHeartbeatRunPreparation } from "../heartbeat/run-preparation.js";
 import { selectHeartbeatRuntime } from "../heartbeat/runtime-selection.js";
@@ -307,6 +311,132 @@ describeEmbeddedPostgres("a queued run past a newer checkpoint of the same task 
     expect(delivered).toContain(m1!.id);
     const opening = openingPrompt(selected.nativeExecution);
     expect(opening.split(queuedMessage).length - 1).toBe(1);
+  }, 120_000);
+
+  // Unlike the selection-only cases, publish both checkpoints and follow
+  // the pointer through the next consumer. Keep one provider thread; its
+  // lineage nickname distinguishes the writes after the identity is rebound.
+  async function publish(f: Fixture, runId: string, selected: Awaited<ReturnType<typeof select>>, nickname: string, pointerId = runId) {
+    if (!selected.selected || !selected.nativeExecution) throw new Error("expected native selection");
+    const db = ctx.db, { companyId, agentId, issueId } = f;
+    const [row] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    const runner = row!.runnerInstanceId!, sessionId = selected.nativeExecution.session.normalizedSessionId!;
+    const providerSessionId = `provider-${sessionId}`;
+    const identity = { companyId, agentId, issueId, runId, sessionId };
+    const owner = { companyId, issueId, runId, authorityRunId: runId, bootId: randomUUID(), generation: 1, leaseOwner: randomUUID() };
+    const coordinator = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId));
+    await db.update(nativeRunFinalizations).set({ phase: "observed", controllerBootId: owner.bootId,
+      controllerGeneration: 1, leaseOwner: owner.leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) }).where(coordinator);
+    const adapterType = "paperclip_runner";
+    const observe = async (event: PrpEvent) => { await applyRunnerGoalPrpEvent(db, { companyId, agentId, issueId, adapterType },
+      { eventType: event.eventType, sourceRunId: runId, sourceInstanceId: runner, sourceSeq: event.sourceSeq, payload: event.payload }); };
+    const port = new PaperclipControlPlanePort(db, { ...identity, sourceInstanceId: runner, controlPlaneSourceInstanceId: randomUUID(),
+      completionContractId: row!.completionContractId!, completionContractSha256: row!.completionContractSha256! }, {
+      taskSessionPublicationOwner: owner, taskSessionPublication: { adapterType, taskKey: issueId, sessionParamsJson: null },
+      onCommittedEvent: observe, onDuplicateEvent: observe,
+    });
+    await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity, sourceInstanceId: runner });
+    const append = (sourceSeq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>) =>
+      port.appendEvent({ schema: "paperclip.prp.event.v2", schemaVersion: 2, sourceEventId: `${runner}:${sourceSeq}`,
+        sourceInstanceId: runner, sourceSeq, sourceKind: "runner", runId, normalizedSessionId: sessionId,
+        turnId: "turn", eventType, priority: 0, emittedAt: new Date().toISOString(), payload });
+    await append(1, row!.runnerProfileJson?.sessionCheckpoint ? "session.resumed" : "session.started", { providerSessionId });
+    await append(2, "turn.started", {});
+    await append(3, "turn.completed", { status: "completed" });
+    const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT, summary: `Completed ${nickname}.`, completionClaim: {
+      ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim!, contractRevision: selected.nativeExecution.completionContract.contract.revision,
+      criteria: selected.nativeExecution.completionContract.contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied" as const, evidenceRefs: ["event:2"] })),
+    } };
+    await port.completeRun({ result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: "turn" });
+    await port.checkpointSession({ backendKind: "runner", identity, driverKind: selected.nativeExecution.session.driverKind,
+      sessionId, providerSessionId, activeTurnId: null, pendingRuntimeRequests: [], goal: null,
+      lineage: [{ threadId: providerSessionId, providerSessionId, parentThreadId: null, depth: 0, nickname, role: null, status: "completed" }],
+      semanticResult: result, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL });
+    await db.update(nativeRunFinalizations).set({ leaseOwner: null, leaseExpiresAt: null }).where(coordinator);
+    await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+    const [done] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+    expect(done).toMatchObject({ status: "succeeded", runnerProfileJson: { nativeTaskSessionPublication: {
+      outcome: pointerId === runId ? "published" : "suppressed_newer", runId } } });
+    const [pointer] = await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
+      eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
+    expect(pointer).toMatchObject({ lastRunId: pointerId, sessionParamsJson: { sessionId } });
+    return sessionId;
+  }
+
+  it.each(["normal", "32 unused bootstraps", "already started", "later claim", "later claim outside window",
+    "overlap", "overlap incompatible", "overlap pointer incompatible"])("selects by publication on the third turn: %s", async order => {
+    const f = await seed();
+    const { companyId, issueId } = f, waiting = randomUUID(), earlier = randomUUID(), next = randomUUID();
+    const task = and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+    const context = { issueId, taskId: issueId };
+    const overlap = order.startsWith("overlap");
+    await insertRun(f, { id: waiting, createdAt: at(overlap ? -11 : -48), status: "queued", context });
+    await insertRun(f, { id: earlier, createdAt: at(-12), status: "running", context });
+    await ctx.db.update(issues).set({ executionRunId: earlier }).where(task);
+    const sessionId = await publish(f, earlier, await select(f, earlier, { taskResumeSessionId: null }), "earlier");
+    // The current run's pre-launch proof cannot come from another company.
+    const other = await seed(), foreign = randomUUID();
+    await insertRun(other, { id: foreign, createdAt: at(-48), status: "queued", context: { issueId: other.issueId } });
+    const scope = { companyId, agentId: f.agentId, issueId, normalizedSessionId: sessionId };
+    expect(await findNativeSessionResumeRun(ctx.db, { ...scope, currentRunId: foreign, beforeCreatedAt: at(-48) })).toBeNull();
+    const count = order === "32 unused bootstraps" || order === "later claim outside window" ? 32 : 0;
+    for (let n = 0; n < count; n++) {
+      await ctx.db.insert(heartbeatRuns).values({ companyId, agentId: f.agentId, issueId, createdAt: at(-46 + n),
+        runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: sessionId, status: "cancelled", contextSnapshot: context });
+    }
+    async function follow(id: string, session: string, text: string) {
+      const [comment] = await ctx.db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: f.userId, body: text }).returning();
+      await ctx.db.update(issues).set({ status: "in_progress", executionRunId: id }).where(task);
+      // Overlap: the second claim came before the first writer finished. Let
+      // the actual publisher refuse that pointer update rather than pre-seeding it.
+      await ctx.db.update(heartbeatRuns).set({ status: "running", startedAt: overlap && id === waiting ? at(-10) : new Date(), contextSnapshot: {
+        ...context, wakeReason: "issue_commented", wakeCommentId: comment!.id, wakeCommentIds: [comment!.id], source: "issue.comment",
+      } }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)));
+      const selected = await select(f, id, { taskResumeSessionId: session });
+      if (!selected.selected || !selected.nativeExecution) throw new Error("expected native selection");
+      const [row] = await ctx.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id)));
+      if (id === next && order.endsWith("incompatible")) {
+        expect(selected.nativeExecution.session.normalizedSessionId).not.toBe(session);
+        expect(row!.runnerProfileJson?.sessionCheckpoint).toBeFalsy();
+        return selected;
+      }
+      expect.soft(selected.nativeExecution.session.normalizedSessionId).toBe(session);
+      expect.soft(row!.runnerProfileJson?.sessionCheckpoint).toMatchObject({ identity: { runId: id },
+        lineage: [{ nickname: id === waiting || overlap ? "earlier" : "waiting" }] });
+      expect.soft(Object.keys(row!.runnerProfileJson?.nativeDeliveredContinuationMessages ?? {})).toContain(comment!.id);
+      return selected;
+    }
+    const resumed = await follow(waiting, sessionId, "Check the waiting entry.");
+    const published = await publish(f, waiting, resumed, "waiting", overlap ? earlier : waiting);
+    if (order === "already started" || order.startsWith("later claim")) {
+      // In the second ordering BOTH writers were created before the consumer,
+      // but the waiting writer still started after it. Never import that progress.
+      const cutoff = at(order === "already started" ? -24 : -6);
+      await insertRun(f, { id: next, createdAt: cutoff, status: "running", nativeSessionId: published, context });
+      await ctx.db.insert(heartbeatRunEvents).values({ companyId, agentId: f.agentId, runId: next,
+        eventType: PROCESS_START_REQUESTED, seq: 1 });
+      const source = await findNativeSessionResumeRun(ctx.db, { ...scope, normalizedSessionId: published,
+        currentRunId: next, beforeCreatedAt: cutoff });
+      expect(source?.id ?? null).toBeNull();
+      return;
+    }
+    if (order.endsWith("incompatible")) {
+      const where = and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, order === "overlap incompatible" ? waiting : earlier));
+      const [writer] = await ctx.db.select().from(heartbeatRuns).where(where);
+      await ctx.db.update(heartbeatRuns).set({ runnerProfileJson: { ...writer!.runnerProfileJson,
+        nativeToolContractFingerprint: "incompatible" } }).where(where);
+    }
+    await insertRun(f, { id: next, createdAt: new Date(), status: "queued", context });
+    await follow(next, published, "Check the third entry.");
+    if (order.endsWith("incompatible")) return;
+    // A later run with real progress but no checkpoint still bars the way.
+    const barrier = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({ companyId, agentId: f.agentId, id: barrier, issueId,
+      runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: published, status: "failed", contextSnapshot: context });
+    await ctx.db.insert(heartbeatRunEvents).values({ companyId, agentId: f.agentId, runId: barrier,
+      eventType: "turn.started", seq: 1, payload: {} });
+    expect(await findNativeSessionResumeRun(ctx.db, { ...scope, normalizedSessionId: published,
+      currentRunId: next, beforeCreatedAt: new Date() })).toBeNull();
   }, 120_000);
 
   it("does not take a newer run on a different session", async () => {
