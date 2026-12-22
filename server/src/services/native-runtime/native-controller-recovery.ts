@@ -22,6 +22,8 @@ import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RETAINED_OWNER_WAIT, NATIVE_WA
   NATIVE_WARM_OWNER_WEDGED } from "./native-recovery-wait-codes.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { logger } from "../../middleware/logger.js";
+import { piModelRefusalOwners } from "./pi-model-refusal.fork.js";
+import { suspendedModelRefusal } from "./startup-refusal-follower.js";
 import { stoppedFollowerDidNoProviderWork } from "./stopped-follower.js";
 import { refusedTurnFollowerDidNoProviderWork } from "./refused-turn-follower.js";
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-run-payload-too-large.js";
@@ -80,6 +82,7 @@ export function readNativeControllerRecovery(value: unknown, snapshot: unknown):
 }
 
 export type NativeControllerRecoveryOutcome =
+  | { kind: "suspended_model_follower"; checkpoint: DurablePrpCheckpoint }
   | { kind: "recoverable"; snapshot: PersistedNativeSession; metadata: NativeControllerRecovery; checkpoint: DurablePrpCheckpoint }
   | { kind: "waiting_for_owner"; deadline: Date }
   | { kind: "missing_evidence" | "unsupported" | "dependency_unavailable"; reason: string; cause?: unknown }
@@ -477,7 +480,7 @@ function warnRetainedSandboxBindingRefusal(cond: string, priorRunId: string,
 export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   companyId: string; issueId: string; runId: string;
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
-}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" }> {
+}): Promise<{ remoteCwd: string; admittedBy: "committed_result" | "start_failure_stopped" | "stopped_follower" | "refused_turn_follower" | "model_refusal" }> {
   const { target } = input;
   if (target.transport !== "sandbox" || target.sandboxLeaseAcquisition?.outcome !== "resumed"
     || !target.providerKey || !target.environmentId || !target.leaseId) {
@@ -516,7 +519,10 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
     && owner.phase === "terminal_failure" && owner.failureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
     && (!owner.recoveryState || owner.recoveryState === "blocked")
     && await refusedTurnFollowerDidNoProviderWork(db, { companyId: input.companyId, runId: input.runId }));
-  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower;
+  // Fork: the failed attachment owns the suspension, not a result. The lease,
+  // allocation and Runner's own settled identity must still match below.
+  const modelRefusal = owner?.failureCode === "native_provider_model_rejected" && Boolean(await suspendedModelRefusal(db, input));
+  const stoppedWithoutResult = startFailureStopped || stoppedFollower || refusedTurnFollower || modelRefusal;
   if (!owner || (!stoppedWithoutResult && (!owner.resultId || owner.recoveryState)) || typeof recordedCwd !== "string"
     || !sameSandboxWorkspaceAllocation(recordedCwd, target.remoteCwd)
     || !["active", "released", "expired"].includes(leases[0].status)) {
@@ -536,7 +542,7 @@ export async function assertNativeRetainedSandboxBinding(db: Db, input: {
   }
   return { remoteCwd: recordedCwd,
     admittedBy: startFailureStopped ? "start_failure_stopped" : stoppedFollower ? "stopped_follower"
-      : refusedTurnFollower ? "refused_turn_follower" : "committed_result" };
+      : refusedTurnFollower ? "refused_turn_follower" : modelRefusal ? "model_refusal" : "committed_result" };
 }
 
 /** Only the existing bounded selector chooses history. Never search backwards
@@ -582,6 +588,13 @@ export async function resolveNativeControllerRecovery(db: Db, input: {
   if (identity.companyId !== input.companyId || identity.agentId !== input.agentId
     || identity.issueId !== input.issueId || identity.runId !== source.id || identity.sessionId !== input.normalizedSessionId) {
     return { kind: "missing_evidence", reason: "snapshot_binding" };
+  }
+  // Fork: no session opened, so there is no new supervisor snapshot. Restore
+  // just the settled command journal. The provider checkpoint comes from the
+  // last writer selected at admission, never from a fabricated recovery record.
+  if (source.errorCode === "native_provider_model_rejected" && profile.nativeControllerRecovery == null) {
+    const owners = await piModelRefusalOwners(db, { ...input, runId: input.currentRunId }, source.id);
+    if (owners) return { kind: "suspended_model_follower", checkpoint: owners.checkpoint };
   }
   if (record(profile.nativeControllerRecovery).schema !== "paperclip.native-controller-recovery.v1") {
     return { kind: "unsupported", reason: "metadata_format" };
