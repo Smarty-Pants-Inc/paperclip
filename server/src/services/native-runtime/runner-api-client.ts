@@ -57,7 +57,8 @@ export interface RunnerApiIo {
   /** Revalidate server-owned authority after asynchronous file preparation. */
   beforeDispatch?(): Promise<void>;
   /** Reserve before spilling. Settle completed bytes; failed captures retain their reservation. */
-  reserveResponseCapture?(wait?: RunnerApiCaptureWait): Promise<(completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>>;
+  // Fork: completedBytes is the size of a completed tool's result, which waits for its place within bounds of its own.
+  reserveResponseCapture?(wait?: RunnerApiCaptureWait, completedBytes?: number): Promise<(completedBytes?: number, cleanupSucceeded?: boolean) => Promise<void>>;
   readFile(file: RunnerApiFile): Promise<{ bytes: Buffer; filename: string; contentType: string }>;
   /** Retain evidence of an action that already happened, even under storage pressure. */
   saveResponse(bytes: RunnerApiResponseBody, contentType: string, options?: { retain?: boolean }): Promise<Record<string, unknown>>;

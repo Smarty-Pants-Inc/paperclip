@@ -132,6 +132,7 @@ import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_
 import { and, desc, eq, getTableColumns, inArray, isNull, ne, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
+import { whileRunContinues } from "./waiting-result-runs.fork.js";
 import { enqueueWake } from "./status-decision-committer.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -2481,9 +2482,9 @@ export class PaperclipRunnerToolAuthority {
     let reservationId: string | undefined;
     let storageAttempted = false;
     return {
-      reserveResponseCapture: async (wait) => {
+      reserveResponseCapture: async (wait, resultBytes) => {
         // Fork: an assigned tool has already run when its result is saved, so it waits for its slot.
-        const reservation = await this.#reserveApiResponseCapture(wait, source === "runner.assigned_tool");
+        const reservation = await this.#reserveApiResponseCapture(wait, resultBytes);
         reservationId = reservation.id;
         return (completedBytes, cleaned) => reservation.settle(completedBytes, cleaned, storageAttempted);
       },
@@ -2535,20 +2536,12 @@ export class PaperclipRunnerToolAuthority {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${this.binding.companyId}`}, 0))`);
   }
 
-  /** Fork: ends at the limit, when the run is stopped or no longer runs, and when this authority closes. */
-  async #waitForCompletedResultSlot(): Promise<() => void> {
-    const ended = new AbortController();
-    let poll: ReturnType<typeof setInterval> | undefined;
-    try {
-      return await waitForRunnerApiResponseSlot(this.binding.companyId, AbortSignal.any([this.#scriptAbortController.signal, ended.signal]), () => {
-        poll = setInterval(() => void this.#scriptRunState().catch((error: unknown) => ended.abort(error)), 1_000);
-      }, true);
-    } finally { clearInterval(poll); }
-  }
-
-  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, completedAction = false) {
+  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, completedBytes?: number) {
     let waited = false;
-    const release = completedAction ? await this.#waitForCompletedResultSlot() : wait
+    // Fork: the wait for a completed result also ends when the run is stopped or replaced, and when this authority closes.
+    const release = completedBytes !== undefined
+      ? await whileRunContinues(this.db, this.binding.runId, signal => waitForRunnerApiResponseSlot(this.binding.companyId, AbortSignal.any([this.#scriptAbortController.signal, signal]), undefined, completedBytes))
+      : wait
       ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal, () => { waited = true; })
       : acquireRunnerApiResponseSlot(this.binding.companyId);
     let id: string | undefined;
@@ -2564,6 +2557,8 @@ export class PaperclipRunnerToolAuthority {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
           const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
           const resultJson = record(locked.run.resultJson);
+          // Fork: the run may have been stopped while its completed result waited. Then nothing more is saved.
+          if (completedBytes !== undefined && nativeRunHasStopRequest(resultJson)) throw forbidden("The run was requested to stop.");
           const used = resultJson.apiResponseCaptureBytes ?? 0;
           if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0
             || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {

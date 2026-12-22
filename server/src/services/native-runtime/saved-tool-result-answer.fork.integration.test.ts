@@ -4,18 +4,20 @@ import { chmod, readFile, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { agents, assets, heartbeatRuns, runnerApiResponseReservations } from "@paperclipai/db";
+import { agents, assets, heartbeatRuns, issues, projects, runnerApiResponseReservations, type Db } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { createRunnerdNativeSessionBackend } from "../../../../packages/paperclip-runner/src/backends/codex-native-backend.js";
 import { startRunnerApiTestServer } from "../../__tests__/helpers/runner-api-server.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
+import type { StorageService } from "../../storage/types.js";
 import { createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
 import { buildPaperclipRuntimeMcpServers } from "../heartbeat/run-preparation.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
-import { acquireRunnerApiResponseSlot, RUNNER_API_CAPTURE_BUSY, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_COMPLETED_RESULT_WAIT_MS,
-  waitForRunnerApiResponseSlot } from "./runner-api-response-limits.js";
+import { acquireRunnerApiResponseSlot, RUNNER_API_CAPTURE_BUSY, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_COMPLETED_RESULT_LIMITS } from "./runner-api-response-limits.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 
 // A tool call whose large result must first be saved is always answered. The server, its tool gateway, its file
@@ -75,11 +77,22 @@ describe.skipIf(!existsSync(defaultCapabilityRunnerdBinary()))("a large result o
     vi.stubEnv("PAPERCLIP_AGENT_JWT_SECRET", randomUUID());
     vi.stubEnv("PAPERCLIP_API_URL", server.apiUrl);
   });
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); });
+
+  type Fixture = Awaited<ReturnType<typeof server.fixture>>;
+  /** A second task of the same agent, with a run of its own. */
+  async function anotherRun(fixture: Fixture): Promise<Fixture> {
+    const { companyId, agentId, projectId } = fixture;
+    const issueId = randomUUID(), runId = randomUUID();
+    await server.db.insert(issues).values({ id: issueId, companyId, projectId, title: "Read more files", status: "in_progress", assigneeAgentId: agentId });
+    await server.db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId, contextSnapshot: { issueId } });
+    await server.db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    return { ...fixture, issueId, runId };
+  }
 
   /** A running task whose agent holds a connection to the file server, with the tools the run gets from it. */
-  async function task(presentation?: "claude") {
-    const fixture = await server.fixture({ apiToolsEnabled: false });
+  async function task(options: { presentation?: "claude"; storage?: StorageService; db?: Db; apiToolsEnabled?: boolean; colleague?: Fixture } = {}) {
+    const fixture = options.colleague ? await anotherRun(options.colleague) : await server.fixture({ apiToolsEnabled: options.apiToolsEnabled ?? false });
     const api = async (method: string, path: string, body?: unknown) => {
       const response = await fetch(`${server.apiUrl}/api${path}`, { method, headers: { "content-type": "application/json" },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
@@ -87,13 +100,16 @@ describe.skipIf(!existsSync(defaultCapabilityRunnerdBinary()))("a large result o
       expect(response.ok, `${method} ${path}: ${text.slice(0, 500)}`).toBe(true);
       return JSON.parse(text);
     };
-    const connection = await api("POST", `/companies/${fixture.companyId}/tools/connections`, { name: "Files", transport: "mcp_remote",
-      authKind: "none", transportConfig: { url: `http://127.0.0.1:${(files.address() as AddressInfo).port}/mcp` } });
-    await api("POST", `/tool-connections/${connection.id}/catalog/refresh`);
-    const { catalog } = await api("GET", `/tool-connections/${connection.id}/catalog`) as { catalog: Array<{ id: string; status: string }> };
-    await api("POST", `/companies/${fixture.companyId}/tools/apps/${connection.id}/finish`, { access: { agentIds: [fixture.agentId] },
-      enabledCatalogEntryIds: catalog.map((entry) => entry.id),
-      reviewedCatalogEntryIds: catalog.filter((entry) => entry.status === "quarantined").map((entry) => entry.id) });
+    // Another run of the same agent has the connection already.
+    if (!options.colleague) {
+      const connection = await api("POST", `/companies/${fixture.companyId}/tools/connections`, { name: "Files", transport: "mcp_remote",
+        authKind: "none", transportConfig: { url: `http://127.0.0.1:${(files.address() as AddressInfo).port}/mcp` } });
+      await api("POST", `/tool-connections/${connection.id}/catalog/refresh`);
+      const { catalog } = await api("GET", `/tool-connections/${connection.id}/catalog`) as { catalog: Array<{ id: string; status: string }> };
+      await api("POST", `/companies/${fixture.companyId}/tools/apps/${connection.id}/finish`, { access: { agentIds: [fixture.agentId] },
+        enabledCatalogEntryIds: catalog.map((entry) => entry.id),
+        reviewedCatalogEntryIds: catalog.filter((entry) => entry.status === "quarantined").map((entry) => entry.id) });
+    }
     const [agent] = await server.db.select().from(agents).where(eq(agents.id, fixture.agentId));
     const [gateway] = await buildPaperclipRuntimeMcpServers({ db: server.db, agent: agent!, runId: fixture.runId });
     const assignedMcpTools = await createAssignedMcpTools({
@@ -101,13 +117,49 @@ describe.skipIf(!existsSync(defaultCapabilityRunnerdBinary()))("a large result o
       bearerToken: /pcgw_[\w.-]+/.exec(JSON.stringify(gateway))![0], companyId: fixture.companyId, agentId: fixture.agentId,
       issueId: fixture.issueId, discoveryAdmission: { wait: true },
     });
-    const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, assignedMcpTools,
-      ...(presentation ? { assignedToolResultPresentation: presentation } : {}) });
+    const authority = new PaperclipRunnerToolAuthority(options.db ?? server.db, { ...fixture.authority.binding, issueId: fixture.issueId, runId: fixture.runId, assignedMcpTools,
+      ...(options.storage ? { storage: options.storage } : {}),
+      ...(options.presentation ? { assignedToolResultPresentation: options.presentation } : {}) });
+    // The calls that have ended, answered or not. A result is in memory from its arrival until then.
+    const ended: string[] = [];
+    const execute = authority.execute.bind(authority);
+    authority.execute = (call) => execute(call).finally(() => ended.push(call.callId));
     const named = (tool: string) => String(assignedMcpTools.definitions().find((definition) => String(definition.name).includes(tool))!.name);
-    return { fixture, authority, read: named("read_file"), write: named("write_file") };
+    return { fixture, authority, ended, read: named("read_file"), write: named("write_file") };
   }
 
-  /** One turn in which the provider sends `calls` at once. Fails with the calls that got no answer by the deadline. */
+  /** A file store that takes an upload at once and finishes it only when it is opened. */
+  function lateStore() {
+    const uploads: string[] = [];
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => { open = resolve; });
+    const disk = createLocalDiskStorageProvider(join(server.root, "late"));
+    const storage = createStorageService({ ...disk, putObject: async (input) => {
+      uploads.push(input.objectKey);
+      await opened;
+      return disk.putObject(input);
+    } });
+    /** Checks something while the store is late, then opens it and gives the answers. */
+    const during = async <T>(turns: Promise<T>, check: () => Promise<void>) => {
+      const settled = Promise.allSettled([turns]);
+      try { await check(); } finally { open(); await settled; }
+      return turns;
+    };
+    return { storage, uploads, open, during };
+  }
+
+  /** The server's database, with the time of each query that an authority sends outside a transaction. */
+  function watchedDb() {
+    const queries: number[] = [];
+    const db = new Proxy(server.db, { get: (target, key) => {
+      const value = Reflect.get(target, key) as unknown;
+      if (key === "select") queries.push(performance.now());
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+    return { db, queries };
+  }
+
+  /** One turn in which the provider sends `calls` at once. Fails with the calls that got no answer by the deadline, or two. */
   async function turn(run: Awaited<ReturnType<typeof task>>, calls: Array<{ tool: string } & FileCall>): Promise<Answer[]> {
     const id = randomUUID().slice(0, 8);
     const provider = join(server.root, `provider-${id}.mjs`), answersFile = join(server.root, `answers-${id}.jsonl`);
@@ -122,9 +174,8 @@ const open = new Set();
 for await (const line of createInterface({ input: process.stdin })) {
   const message = JSON.parse(line);
   if (!message.method) {
-    if (!open.delete(message.id)) continue;
     appendFileSync(${JSON.stringify(answersFile)}, JSON.stringify({ id: message.id, success: message.result.success, text: message.result.contentItems[0].text }) + '\\n');
-    if (open.size) continue;
+    if (!open.delete(message.id) || open.size) continue;
     send({ method: 'item/completed', params: { ...params, item: { id: 'answer', type: 'agentMessage', text: 'All calls are answered.' } } });
     send({ method: 'turn/completed', params: { ...params, turn: { id: params.turnId, status: 'completed' } } });
   } else if (message.method === 'initialize') send({ id: message.id, result: { userAgent: 'scripted-files-provider' } });
@@ -159,8 +210,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     };
     const backend = createRunnerdNativeSessionBackend(input, { runnerInstanceId: `runner-${id}`, transportFactory: () => bundle.transport,
       dynamicTools: run.authority.definitions(), dynamicToolHandler: (call) => run.authority.execute(call) });
-    const answers = async () => new Map((await readFile(answersFile, "utf8")).split("\n").filter(Boolean)
-      .map((line) => JSON.parse(line) as Answer & { id: string }).map((answer) => [answer.id, answer]));
+    const lines = async () => (await readFile(answersFile, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line) as Answer & { id: string });
+    const answers = async () => new Map((await lines()).map((answer) => [answer.id, answer]));
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const session = await backend.openSession({ identity, workingDirectory: workspace });
     let ended = "", given = new Map<string, Answer>();
@@ -176,8 +227,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       given = await answers();
       // A call without an answer also makes this fail: the Runner's state then cannot be saved.
       const closed = await session.close({ reason: "finished" }).then(() => "closed", (error: Error) => `close failed: ${error.message}`);
-      expect({ unanswered: calls.map((_, index) => `call-${index}`).filter((call) => !given.has(call)), ended, closed })
-        .toEqual({ unanswered: [], ended: "turn.completed", closed: "closed" });
+      const repeated = (await lines()).map((answer) => answer.id).filter((call, index, all) => all.indexOf(call) !== index);
+      expect({ unanswered: calls.map((_, index) => `call-${index}`).filter((call) => !given.has(call)), repeated, ended, closed })
+        .toEqual({ unanswered: [], repeated: [], ended: "turn.completed", closed: "closed" });
     }
     return calls.map((_, index) => given.get(`call-${index}`)!);
   }
@@ -205,7 +257,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }, 90_000);
 
   it("answers three results read at once by a Claude agent, whose limit for one result is 24,000 bytes", async () => {
-    const run = await task("claude");
+    const run = await task({ presentation: "claude" });
     const calls = Array.from({ length: 3 }, (_, n) => ({ tool: run.read, bytes: 10_000, n }));
     for (const [index, answer] of (await turn(run, calls)).entries()) {
       const page = JSON.parse(answer.text) as { data: string; responseText: { nextOffsetBytes: number } };
@@ -259,24 +311,119 @@ for await (const line of createInterface({ input: process.stdin })) {
     expect(result.content === fileText(small) && result.data.content[0]!.text === fileText(small)).toBe(true);
   }, 90_000);
 
-  it("lets a completed action's result wait beside the reads that may wait, and only up to its limit", async () => {
-    expect(RUNNER_COMPLETED_RESULT_WAIT_MS).toBe(30_000);
-    vi.useFakeTimers();
-    const held = [acquireRunnerApiResponseSlot("busy"), acquireRunnerApiResponseSlot("busy")];
-    try {
-      const { signal } = new AbortController();
-      const results = Array.from({ length: 12 }, () => waitForRunnerApiResponseSlot("busy", signal, undefined, true));
-      const settled = Promise.allSettled(results.slice(1));
-      const read = waitForRunnerApiResponseSlot("busy", signal);
-      held.shift()!();
-      held.push(await results[0]!);
-      const expired = expect(read).rejects.toMatchObject({ code: RUNNER_API_CAPTURE_BUSY });
-      await vi.advanceTimersByTimeAsync(RUNNER_COMPLETED_RESULT_WAIT_MS);
-      await expired;
-      expect((await settled).map((result) => result.status === "rejected" && result.reason.code)).toEqual(Array(11).fill(RUNNER_API_CAPTURE_BUSY));
-    } finally {
-      for (const release of held) release();
-      vi.useRealTimers();
+  /** Several runs of one company, each with its own share of the calls: the Runner passes on at most ten open calls of a session. */
+  async function burst(count: number, runs: number, bytes: number, storage: StorageService) {
+    const first = await task({ storage });
+    const tasks = [first];
+    while (tasks.length < runs) tasks.push(await task({ storage, colleague: first.fixture }));
+    const calls = tasks.map((run, part) => Array.from({ length: count / runs }, (_, index) => {
+      const n = part * (count / runs) + index;
+      return { tool: n % 2 ? run.write : run.read, bytes, n };
+    }));
+    return { calls: calls.flat(), held: () => count - tasks.reduce((sum, run) => sum + run.ended.length, 0),
+      start: () => Promise.all(tasks.map((run, part) => turn(run, calls[part]!))).then((answers) => answers.flat()) };
+  }
+
+  // A result of a 314,000 byte file has 837,489 bytes, one of a 740,000 byte file 1,973,489: near the most the gateway lets through.
+  it.each([
+    { count: 40, runs: 4, bytes: 314_000, waiting: 16, bound: "number" },
+    { count: 16, runs: 2, bytes: 740_000, waiting: 12, bound: "size" },
+  ])("holds only a bounded $bound of $count large results while the file store is late, and answers the others at once", async ({ count, runs, bytes, waiting }) => {
+    const store = lateStore();
+    const { calls, held, start } = await burst(count, runs, bytes, store.storage);
+    const answers = await store.during(start(), async () => {
+      await vi.waitFor(() => expect(ran).toHaveLength(count), { timeout: 10_000 });
+      // Two are being saved, the others wait.
+      await vi.waitFor(() => expect({ held: held(), uploads: store.uploads.length }).toEqual({ held: 2 + waiting, uploads: 2 }), { timeout: 5_000 });
+    });
+    const saved = answers.filter((answer) => JSON.parse(answer.text).artifact);
+    expect({ saved: saved.length, uploads: store.uploads.length }).toEqual({ saved: 2 + waiting, uploads: 2 + waiting });
+    for (const [index, answer] of answers.entries()) {
+      expect(answer.success).toBe(true);
+      if (saved.includes(answer)) continue;
+      expect(JSON.parse(answer.text)).toMatchObject({ responseCaptureError: RUNNER_API_CAPTURE_BUSY,
+        guidance: expect.stringMatching(calls[index]!.tool.includes("write_file") ? /^The action has been carried out.*Do not repeat it/ : /^The tool completed.*read it again later/) });
     }
-  });
+    // Every call ran once.
+    expect(ran.map((call) => call.n).sort((a, b) => a - b)).toEqual(calls.map((call) => call.n));
+  }, 90_000);
+
+  it("saves the results of one company while another company's burst fills its own share", async () => {
+    const store = lateStore();
+    const { held, start } = await burst(40, 4, 314_000, store.storage), other = await task({ storage: store.storage });
+    
+    let otherAnswers: Answer[] = [];
+    await store.during(start(), async () => {
+      await vi.waitFor(() => expect({ held: held() }).toEqual({ held: 18 }), { timeout: 12_000 });
+      const answers = turn(other, files314(other.read, 3));
+      otherAnswers = await store.during(answers, async () => {
+        await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 43, uploads: 4 }), { timeout: 5_000 });
+      });
+    });
+    expect(otherAnswers.map((answer) => Boolean(JSON.parse(answer.text).artifact))).toEqual([true, true, true]);
+  }, 90_000);
+
+  it("looks at all runs whose results wait with one query a second", async () => {
+    const store = lateStore();
+    const { db, queries } = watchedDb();
+    const runs = [await task({ storage: store.storage, db }), await task({ storage: store.storage, db })];
+    await store.during(Promise.all(runs.map((run) => turn(run, files314(run.read, 6)))), async () => {
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 12, uploads: 4 }), { timeout: 10_000 });
+      queries.length = 0;
+      await vi.waitFor(() => expect(queries.at(-1)! - queries[0]!).toBeGreaterThan(1_500), { timeout: 8_000 });
+      expect(queries.length).toBeLessThanOrEqual(4);
+    });
+    expect(store.uploads).toHaveLength(12);
+  }, 90_000);
+
+  it.each(["stopped", "taken over"])("saves nothing more for results that wait when their run is %s", async (how) => {
+    const store = lateStore();
+    const { db, queries } = watchedDb();
+    const run = await task({ storage: store.storage, db });
+    const { companyId, agentId, issueId, runId } = run.fixture;
+    const answers = await store.during(turn(run, files314(run.write, 5)), async () => {
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 5, uploads: 2 }), { timeout: 10_000 });
+      // Right after a look at the run, so that a place becomes free before the next look.
+      queries.length = 0;
+      await vi.waitFor(() => expect(queries.length).toBeGreaterThan(0), { timeout: 5_000 });
+      if (how === "stopped") {
+        await server.db.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"cancelledByUserId":"a-person"}'::jsonb` }).where(eq(heartbeatRuns.id, runId));
+      } else {
+        const [next] = await server.db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", runtimeMode: "native", nativeIssueId: issueId, contextSnapshot: { issueId } }).returning();
+        await server.db.update(issues).set({ executionRunId: next!.id }).where(eq(issues.id, issueId));
+      }
+    });
+    expect(store.uploads).toHaveLength(2);
+    expect(await server.db.select().from(runnerApiResponseReservations).where(eq(runnerApiResponseReservations.runId, runId))).toHaveLength(2);
+    const unsaved = answers.map((answer) => JSON.parse(answer.text)).filter((answer) => !answer.artifact);
+    expect(unsaved).toHaveLength(3);
+    for (const answer of unsaved) expect(answer).toMatchObject({ responseCaptureError: "tool_result_not_saved", guidance: expect.stringMatching(/^The action has been carried out/) });
+  }, 90_000);
+
+  it("answers a result that waits in vain when its time is over", async () => {
+    const store = lateStore();
+    const run = await task({ storage: store.storage });
+    const { waitMs } = RUNNER_COMPLETED_RESULT_LIMITS;
+    RUNNER_COMPLETED_RESULT_LIMITS.waitMs = 500;
+    const answers = await store.during(turn(run, files314(run.read, 4)), async () => {
+      await vi.waitFor(() => expect(run.ended).toHaveLength(2), { timeout: ANSWER_DEADLINE_MS });
+    }).finally(() => { RUNNER_COMPLETED_RESULT_LIMITS.waitMs = waitMs; });
+    expect(answers.map((answer) => JSON.parse(answer.text).responseCaptureError ?? "saved").sort()).toEqual([RUNNER_API_CAPTURE_BUSY, RUNNER_API_CAPTURE_BUSY, "saved", "saved"]);
+  }, 90_000);
+
+  it("lets a read of the API wait beside more results than reads may wait", async () => {
+    const store = lateStore();
+    const run = await task({ storage: store.storage, apiToolsEnabled: true });
+    const { projectId } = run.fixture;
+    await server.db.update(projects).set({ description: "x".repeat(32 * 1024) }).where(eq(projects.id, projectId));
+    const network = vi.spyOn(globalThis, "fetch");
+    let read: Promise<unknown> | undefined;
+    await store.during(turn(run, files314(run.read, 6)), async () => {
+      await vi.waitFor(() => expect({ ran: ran.length, uploads: store.uploads.length }).toEqual({ ran: 6, uploads: 2 }), { timeout: 10_000 });
+      read = run.authority.execute({ tool: "call_api", callId: randomUUID(), arguments: { operationId: "GET /api/projects/{id}", pathParams: { id: projectId } } });
+      const sent = () => network.mock.calls.findIndex(([url]) => String(url).endsWith(`/api/projects/${projectId}`));
+      await vi.waitFor(() => expect(network.mock.settledResults[sent()]?.type).toBe("fulfilled"), { timeout: 1_500, interval: 10 });
+    });
+    expect(await read).toMatchObject({ ok: true, artifact: { artifactId: expect.any(String) } });
+  }, 90_000);
 });
