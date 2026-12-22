@@ -47,6 +47,13 @@ import { liveWarmSessionOwnerRetryAt } from "./native-restart-recovery.js";
 import { nativeSessionDiagnostics } from "./native-session-diagnostics.js";
 import { logger } from "../../middleware/logger.js";
 
+/** Every different answer `read` gave until `ms` had passed: for a state that has to stay as it is. */
+async function readFor<T>(ms: number, read: () => Promise<T>) {
+  const until = Date.now() + ms, answers = new Set<T>();
+  await vi.waitFor(async () => { answers.add(await read()); expect(Date.now()).toBeGreaterThanOrEqual(until); }, { timeout: ms + 5_000, interval: 50 });
+  return [...answers];
+}
+
 // The hand-over of an idle warm session between controllers. The session's next run is claimed by another controller,
 // which waits on the live controller that holds the session warm; that holder must hand the session over within seconds.
 describeEmbeddedPostgres("idle warm owner whose session another controller's run waits on", () => {
@@ -56,8 +63,8 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
   afterAll(async () => { state.storage = null; await rm(root, { recursive: true, force: true }); });
 
   async function idleOwnerWithWaitingSuccessor(label: string, idleTimeoutMs: number,
-    turnEnd: "stays_warm" | "agent_files_unsaved" | "turn_failed" | "turn_failed_after_success" | "close_unproven" | "second_attempt" | "stop_refused"
-      | "stop_refused_after_rejected_transport" | "second_attempt_left_unclosed" | "closed_before_it_started" = "stays_warm") {
+    turnEnd: "stays_warm" | "agent_files_unsaved" | "turn_failed" | "turn_failed_after_success" | "turn_cancelled" | "close_unproven" | "second_attempt" | "stop_refused"
+      | "stop_refused_after_rejected_transport" | "second_attempt_left_unclosed" | "closed_before_it_started" | "crash_stopped" = "stays_warm") {
     const fixture = await environment.seedRun(label);
     const { companyId, agentId } = environment.current;
     const [contract] = await fixture.db.select().from(completionContracts).where(eq(completionContracts.issueId, fixture.issueId));
@@ -93,8 +100,10 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
         if (stop.unconfirmed) throw new Error("fixture: the Runner's stop stayed unconfirmed");
         await runnerdRecoveryInternals.releaseRunnerProcessOwnership({ runnerSettled: false,
           checkpoint: state.checkpoint, release: async () => {}, forceKill: async () => {} });
-        // What the Runner transport reports of a close that settled, and only of that (runnerd-codex-transport.ts, onCloseTimings).
+        // The transport's reports of a close (runnerd-codex-transport.ts): its timings also after a crash stop, whose processes
+        // are only proven gone; its receipt only when the Runner suspended and the settled checkpoint is saved.
         if (opened.session) nativeSessionDiagnostics(opened.session)?.closeTimings({ totalMs: 1 });
+        if (opened.session && turnEnd !== "crash_stopped") nativeSessionDiagnostics(opened.session)?.closeSettled();
       } catch (error) { closeFailures.push(String(error)); throw error; }
     };
     const opened: { session?: object } = {};
@@ -105,14 +114,16 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       await options.onSession(session);
       if (turnEnd.startsWith("second_attempt") && ++attempts.count === 1) throw new Error("fixture: the first attempt's turn failed");
       // A first transport given up while the session opened (its catalog was refused) reported its close on the same channel.
-      if (turnEnd === "stop_refused_after_rejected_transport") nativeSessionDiagnostics(session)?.closeTimings({ totalMs: 0 });
+      if (turnEnd === "stop_refused_after_rejected_transport") nativeSessionDiagnostics(session)?.closeSettled();
       await options.controlPlane.openRun({ identity: { companyId, agentId, issueId: fixture.issueId, runId: fixture.runId,
         sessionId: execution.session.normalizedSessionId }, backendKind: "mock", sourceInstanceId: fixture.native.runnerInstanceId });
       const result = { ...CONTROL_PLANE_CONFORMANCE_RESULT,
         completionClaim: { ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: execution.completionContract.contract.revision } };
       const terminal = turnEnd.startsWith("turn_failed")
         ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed" as const, runTerminalState: "failed" as const }
-        : CONTROL_PLANE_CONFORMANCE_TERMINAL;
+        : turnEnd === "turn_cancelled"
+          ? { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "cancelled" as const, runTerminalState: "cancelled" as const }
+          : CONTROL_PLANE_CONFORMANCE_TERMINAL;
       await options.controlPlane.completeRun({ result, terminal, turnId: fixture.native.turnId });
       // The last save failed: the session leaves here without a warm close, and its stop is refused.
       if (turnEnd === "second_attempt_left_unclosed") { await options.onSession(null); await session.close({ reason: "fixture: last save failed" }); }
@@ -135,7 +146,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
           : command.args?.[2] === "paperclip-runner-port-holders"
             ? { exitCode: 0, timedOut: false, stdout: `END\t0\t${createHash("sha256").digest("hex")}\n`, stderr: "" }
             : { exitCode: 1, timedOut: false, stdout: "", stderr: "" }, syncIn: async () => {} } } as never,
-      instructionWorkingCopy: { runId: fixture.runId, root, checkpointWarm: async () => turnEnd !== "agent_files_unsaved" && turnEnd !== "closed_before_it_started" && !turnEnd.startsWith("stop_refused"), collectStopped: async () => {}, hasChanges: async () => false },
+      instructionWorkingCopy: { runId: fixture.runId, root, checkpointWarm: async () => turnEnd !== "agent_files_unsaved" && turnEnd !== "closed_before_it_started" && turnEnd !== "crash_stopped" && !turnEnd.startsWith("stop_refused"), collectStopped: async () => {}, hasChanges: async () => false },
     });
     if (turnEnd.startsWith("second_attempt")) {
       const [unstarted] = await fixture.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, fixture.runId));
@@ -269,9 +280,9 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
   }, 45_000);
 
   // Fork: a session also closes at the end of its own turn: its agent files could not be saved while it was warm, or the
-  // turn failed. The close comes before the run's settlement, which clears the field a close is recorded in, so the
+  // turn failed or was cancelled (a missed save of the conversation cancels it, without anybody's Stop). The close comes before the run's settlement, which clears the field a close is recorded in, so the
   // waiting run found a live owner and no close, and waited out the idle timeout or its own ten minutes.
-  it.each(["agent_files_unsaved", "turn_failed", "turn_failed_after_success"] as const)(
+  it.each(["agent_files_unsaved", "turn_failed", "turn_failed_after_success", "turn_cancelled"] as const)(
     "tells another controller's waiting run that a session is closed when it closed at the end of its turn (%s)", async turnEnd => {
     const owner = await idleOwnerWithWaitingSuccessor(`WARM-TURN-END-${turnEnd}`, 3_600_000, turnEnd);
     const { waiting } = owner;
@@ -295,7 +306,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       expect(readNativeSessionIdleWork()).toBe("present");
       await waiting.waitOnOwner(waiting.ownerBootId);
       // Asked, this process first closes the session it holds (a second later) and only then records a close.
-      await expect(vi.waitFor(async () => expect(await recorded()).not.toBeNull(), { timeout: 700, interval: 25 })).rejects.toThrow();
+      expect(await readFor(700, recorded)).toEqual([null]);
       expect(readNativeSessionIdleWork()).toBe("present");
       await vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 10_000, interval: 100 });
       expect(readNativeSessionIdleWork()).toBe("none");
@@ -306,15 +317,16 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
 
   // Nothing is held here any more, and the last word this process has of the conversation is not a settled close of it:
   // the stop was refused, so its Runner lives for the next owner; a transport given up earlier reported its own close; a
-  // later session of the conversation left without a warm close; or the close is from before the named run started.
-  it.each(["stop_refused", "stop_refused_after_rejected_transport", "second_attempt_left_unclosed", "closed_before_it_started"] as const)(
+  // later session of the conversation left without a warm close; the close is from before the named run started; or the
+  // Runner was lost and only its processes are proven gone, not its conversation saved.
+  it.each(["stop_refused", "stop_refused_after_rejected_transport", "second_attempt_left_unclosed", "closed_before_it_started", "crash_stopped"] as const)(
     "does not call a session closed without a settled close of its own (%s)", async turnEnd => {
     const owner = await idleOwnerWithWaitingSuccessor(`WARM-${turnEnd}`, 3_600_000, turnEnd);
     const { waiting } = owner;
     try {
       expect(readNativeSessionIdleWork()).toBe("none");
       await waiting.waitOnOwner(waiting.ownerBootId);
-      await expect(vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 2_000, interval: 100 })).rejects.toThrow();
+      expect(await readFor(2_000, async () => await waiting.waitFromOtherController() === null ? "stopped waiting" : "waits")).toEqual(["waits"]);
     } finally {
       await owner.release();
     }
@@ -329,7 +341,7 @@ describeEmbeddedPostgres("idle warm owner whose session another controller's run
       // The waiting run's next re-check asks again, after the failed close.
       await waiting.db.update(nativeRunFinalizations).set({ phase: "observed" }).where(eq(nativeRunFinalizations.runId, waiting.successorRunId));
       await waiting.waitOnOwner(waiting.ownerBootId);
-      await expect(vi.waitFor(async () => expect(await waiting.waitFromOtherController()).toBeNull(), { timeout: 2_000, interval: 100 })).rejects.toThrow();
+      expect(await readFor(2_000, async () => await waiting.waitFromOtherController() === null ? "stopped waiting" : "waits")).toEqual(["waits"]);
     } finally {
       await owner.release();
     }
