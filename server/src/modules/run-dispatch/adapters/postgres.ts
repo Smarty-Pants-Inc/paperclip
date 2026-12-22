@@ -19,6 +19,7 @@ import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } fro
 import { beforeCapTurn, capStart } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
+import { flagRetryHeld } from "../../../services/native-runtime/native-provider-failure.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
@@ -850,7 +851,8 @@ export function createPostgresRunDispatchAdapter(
         : issue && context.workspaceWaitIssueId === issueId && await hasPendingLinkedApproval(dbOrTx as unknown as Db, input.companyId, issueId)
           ? "approval" : null,
       issueFound: issue !== null,
-      continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))),
+      continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))
+        || (issue && !wakeCommentId && !isInteractionWake && flagRetryHeld(context, issue.status))),
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
