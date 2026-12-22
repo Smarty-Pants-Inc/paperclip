@@ -17,6 +17,7 @@ export const REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS = 7 * 86400_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS = 15 * 60_000;
 export const REMOTE_WORKSPACE_SNAPSHOT_COALESCE_MS = 1_000;
 const SNAPSHOT_ABORT_CONCURRENCY = 8;
+const MAX_RESTORES_PER_CHECK = 2;
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type ReadDb = Pick<Db, "select" | "execute"> | Pick<Tx, "select" | "execute">;
@@ -233,7 +234,7 @@ async function explicitlyRetired(tx: Tx, row: Snapshot) {
   return !!receipt;
 }
 
-/** Leaves a transaction that has changed nothing yet: this compressed replacement must restore before it counts. */
+/** Leaves a transaction that has changed nothing yet: the replacement must restore before it counts. */
 class RestoreFirst extends Error {
   constructor(readonly save: Snapshot) { super("workspace_save_restore_first"); }
 }
@@ -277,7 +278,7 @@ async function canRelease(tx: Tx, storage: StorageService, row: Snapshot, restor
   if (retired) return true;
   for (const successor of successors) {
     if (await explicitlyRetired(tx, successor)) continue;
-    if (successor.format !== WORKSPACE_ARCHIVE_FORMAT) {
+    if (row.format !== WORKSPACE_ARCHIVE_FORMAT || successor.format !== WORKSPACE_ARCHIVE_FORMAT) {
       const proof = restored.get(restoreKey(successor));
       if (!proof) throw new RestoreFirst(successor);
       if (!proof.passed) continue;
@@ -307,7 +308,7 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
   let scanning = false;
   let rescanRequested = false;
   // A restore can take many seconds, and every save on the server can start a pass. So its answer, a refusal too,
-  // holds for the saves that this replacement releases until the usual retry is due.
+  // can serve other candidates. Expire answers at page entry; this cache does not schedule a retry.
   const restored = new Map<string, { passed: boolean; until: number }>();
   async function tick(signal?: AbortSignal) {
     scanning = true;
@@ -382,12 +383,14 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
       .limit(batch + 1);
     result.truncated = rows.length > batch;
     // The restore runs between two transactions, so that the workspace's next save, which updates the row that
-    // canRelease locks, does not wait for it.
+    // canRelease locks, does not wait for it. Allow one change of replacement. A further
+    // miss defers this candidate, whether we're trying to claim it or rechecking a claim.
     const transact = async <T>(work: (tx: Tx) => Promise<T>): Promise<T> => {
-      for (;;) {
+      for (let restores = 0; ; restores++) {
         try { return await db.transaction(work); }
         catch (error) {
           if (!(error instanceof RestoreFirst)) throw error;
+          if (restores >= MAX_RESTORES_PER_CHECK) throw new Error("remote_workspace_snapshot_restore_limit");
           restored.set(restoreKey(error.save), { passed: await passes(options.storage, error.save, "restore", signal),
             until: at.getTime() + REMOTE_WORKSPACE_SNAPSHOT_RETRY_MS });
         }

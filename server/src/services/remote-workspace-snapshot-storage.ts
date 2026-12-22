@@ -145,7 +145,11 @@ export async function verifyRetentionSnapshot(storage: StorageService, row: Snap
   await verifyStoredSize(storage, ref, signal);
   const wrapped = await snapshotKey(ref);
   if (role === "candidate") return;
-  const scratch = await mkdtemp(path.join(os.tmpdir(), "pc-retention-"));
+  // Both restores stage under .workspace-restore-XXXXXX in the target's parent.
+  // Give the proof at least as long a parent as a standard sandbox's <root>.restoring-XXXXXX.
+  // Leave six bytes for mkdtemp in a 255-byte component. Locked reads need no padding.
+  const prefix = "pc-retention-";
+  const scratch = await mkdtemp(path.join(os.tmpdir(), role === "restore" ? prefix.padEnd(255 - 6, "-") : prefix));
   try {
     const archivePath = path.join(scratch, "archive");
     await downloadDecryptAndVerifyToFile({ storage, ref, wrapped, outputPath: archivePath, signal });
