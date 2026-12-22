@@ -163,11 +163,12 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     return join(t.boxes.get(path.providerLeaseId)!.outside(path.remoteCwd), "month.txt");
   }
 
-  async function unsavedWarmTurn(word?: string) {
-    const first = await firstTurn();
+  async function unsavedWarmTurn(word?: string, noBackup = false) {
+    const isSave = ({ direction, to }: { direction: string; to: string }) => direction === "out" && to.includes("/failover-backups/");
+    if (noBackup) t.provider.refuse = isSave;
+    const first = noBackup ? (await t.wake())[0]! : await firstTurn();
     if (word) await writeFile(wordPath(first), word);
     // The second turn is the conversation's newest, and its save is refused: only its own box holds it.
-    const isSave = ({ direction, to }: { direction: string; to: string }) => direction === "out" && to.includes("/failover-backups/");
     let unsaved = 0;
     t.provider.refuse = transfer => isSave(transfer) && ++unsaved > 0;
     await t.say("Check May.");
@@ -176,16 +177,18 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     await expect.poll(() => unsaved, { timeout: 15_000 }).toBeGreaterThan(0);
     const saves = () => t.db.select({ runId: nativeHarnessBackups.runId, status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
       .where(eq(nativeHarnessBackups.issueId, t.issueId));
-    expect(await saves(), "only the first turn is saved").toEqual([{ runId: first.id, status: "current" }]);
+    expect(await saves()).toEqual(noBackup ? [] : [{ runId: first.id, status: "current" }]);
     const [box] = t.boxes.keys();
     // The server's periodic pass comes before the idle owner tries to save again, as it may at any refusal.
     warmIdleCloseRetryTiming.retryMs = 10 * 60_000;
     return { first, second, box, isSave };
   }
 
-  boxIt.each(["expired", "refused", "unknown", "mismatch"] as const)("a marked box whose resume is %s waits at most until the first mark's deadline", async mode => {
+  boxIt.each(["expired", "expired without a backup", "refused", "unknown", "mismatch"] as const)("a marked box whose resume is %s waits at most until the first mark's deadline", async failure => {
+    const noBackup = failure === "expired without a backup";
+    const mode = noBackup ? "expired" : failure;
     const word = `May-${randomUUID()}`;
-    const { box, second } = await unsavedWarmTurn(word);
+    const { box, second } = await unsavedWarmTurn(word, noBackup);
     expect(await readFile(wordPath(second), "utf8")).toBe(word);
     expect(second.runnerProfileJson?.remoteWorkspace).toMatchObject({ state: "saved" });
     await t.say(WORDS, { refreshTools: true });
@@ -196,7 +199,8 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     const [marked] = await t.db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
       '{warmCloseOwed,since}', to_jsonb(${since}::text))` }).where(eq(environmentLeases.heartbeatRunId, refused.id)).returning();
     expect(marked?.metadata?.replaceBeforeReuse).toMatchObject({ predecessorRunId: second.id });
-    expect(marked?.metadata?.nativeHarnessBackup).toBeDefined();
+    if (noBackup) expect(marked?.metadata?.nativeHarnessBackup).toBeUndefined();
+    else expect(marked?.metadata?.nativeHarnessBackup).toBeDefined();
     await t.heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId: t.companyId });
     await t.heartbeat.sweepPendingCleanupLeases({ backoffMs: 0 });
     let calls = 0;
@@ -254,6 +258,14 @@ describeEmbeddedPostgres("a transfer the sandbox provider refuses before a turn"
     expect.soft(t.boxes.size).toBe(2);
     expect.soft(runs.at(-1)!.status).toBe("succeeded");
     expect.soft(await t.heard(WORDS)).toBe(1);
+    if (noBackup) {
+      t.provider.resume = undefined;
+      t.provider.refuse = () => false;
+      const word = "Check June as well.";
+      await t.say(word);
+      expect((await t.drain()).at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: last.nativeSessionId });
+      expect(await t.heard(word)).toBe(1);
+    }
     // A refused resume can leave a scheduled retry. Close the task and
     // stop its retry before another case advances this database's clock.
     await t.db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, t.issueId));
