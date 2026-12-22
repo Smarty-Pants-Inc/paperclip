@@ -174,14 +174,20 @@ its place, so a server stop during the move loses nothing.
 
 A session save is stored in three steps: a `pending` row, the upload, and a check that
 makes the save `current`. If the server stops between the upload and the check, the
-session's next run finishes the job before it restores. It reads the whole object and
-makes the save `current`, so the conversation continues with that turn.
+session's next run restores that save. It reads the whole object, and then makes the
+save `current`, so the conversation continues with that turn. The activity log gets
+`native_harness_backup_recovered`.
 
-- This happens only when the save is the last state of the session: its run finished
-  and its result is committed, no controller holds that run, the `current` save is from
-  an earlier run, and the session did no work after the save.
-- If the object is missing or damaged, the row stays `pending` and the run restores
-  the `current` save, as before. The server log says so.
+- Only the run that has the task does this, before its provider starts.
+- Only a run's own save qualifies. The row names the server and the generation that made
+  it, and both must still be the last owner of that run. A pre-copy, an offline migration
+  or a save of an older release does not qualify.
+- The save must be the last state of the session: its run finished and its result is
+  committed, no controller holds that run, the `current` save is from an earlier run, the
+  Runner in the save is suspended, and the session did no work after the save.
+- If the object is missing or damaged, or a condition is not met, the row stays `pending`
+  and the run restores the `current` save, as before.
+- If the storage does not answer, the restore ends with that error.
 
 ### Recovering a deploy blocked by missing process metadata
 

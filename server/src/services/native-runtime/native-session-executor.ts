@@ -11548,7 +11548,7 @@ async function restoreDurableHarnessForExecution(db: Db, execution: NativeExecut
   const completed = startupSignal?.aborted && startupSignal.reason instanceof Error
     && startupSignal.reason.message === "native_execution_startup_completed";
   const stop = completed ? undefined : startupSignal;
-  await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId,
+  await restoreDurableNativeHarnessBackup({ db, storage, companyId: execution.binding.companyId, currentRunId: execution.binding.runId,
     scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"),
     backupRoot: harnessBackupRoot(root), signal: stop,
     downloadIdleTimeoutMs: limits.idleMs, restoreMaxMs: limits.totalMs, replaceLocal: limits.replaceLocal,
