@@ -18,9 +18,10 @@ that has arrived the link stands, even when the answer is lost. When neither
 arrives, or when a link has ended because the person's primary agent changed or their membership came back,
 they make a new code and call again: a half that exists stays as it is, an ended
 one opens again, and a stop is never lifted. A success does not say
-that the link is open: read its `state`, which can be `stopped`. A refusal of the other server is
-passed on with its status; a code of its that this server does not know becomes
-`invalid_answer`, so its limit of changes arrives as `429 invalid_answer`. An instance admin may still make, stop, restart and re-issue
+that the link is open: read its `state`, which can be `stopped`. A `4xx` refusal of the other
+server is passed on with its status, and with its code when this server knows it, else as
+`invalid_answer`: so its limit of changes arrives as `429 invalid_answer`. When it gives
+no usable answer, a `5xx` included, the call answers `502`. An instance admin may still make, stop, restart and re-issue
 an administrative link. The person stops and restarts their own link. An
 instance admin may stop any one link. Three switches pause links while they are
 set, and are never written onto a link:
