@@ -34,6 +34,7 @@ import { sandboxProviderFailureLabel } from "../remote-workspace-transport.js";
 import { providerFailureFromError, providerStartupFailedStage, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
+import type { RunnerIngressSignInProgress } from "../../realtime/runner-prp-outbound.js";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
@@ -291,6 +292,7 @@ import {
   NativeProviderSideEffectPendingError,
   NativeProviderStateIncompatibleError,
   NativeProviderTerminalFailure,
+  NATIVE_ADOPTED_RUNNER_EXITED_CODE,
   NativeGovernedWaitSettlementPendingError,
   NativeRunnerSourceReconciliationRequiredError,
   NativeRunnerClosedBeforeAttachmentError,
@@ -425,7 +427,7 @@ import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
   piInstructionsOnlyChanged, piSkillVersionsAndInstructionsChanged,
-  nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piRuntimePromptRefreshMatches,
+  nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piLiveAppComparison, piRuntimePromptRefreshMatches,
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
 } from "./native-session-resume.js";
@@ -10112,6 +10114,7 @@ type NativeSessionContinuationMatchOptions = {
   codeModeEnabled: boolean;
   recordedPreviousToolContractFingerprint?: string;
   recordedCurrentToolContractFingerprint?: string;
+  piLegacyMcpDigest?: string;
   /** The checkpoint selection's verified notice or change in available connections. */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** The checkpoint selection's own authorizations for replay at the next launch. */
@@ -10127,6 +10130,8 @@ function matchesNativeSessionContinuation(
 ): boolean {
   if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
   const { executionTargetKind, toolRefreshOnResume, allowPiConnectionNotice } = options;
+  // Fork: the selection's proof permits cold continuation, not process reuse.
+  previous = piLiveAppComparison(previous, current, options);
   if (usesLiveApps(previous) !== usesLiveApps(current)) return false;
   // Same-run recovery can validate its recorded usage. A new turn needs fresh declarations.
   if (previous.binding.runId !== current.binding.runId && usesLiveApps(current) && !toolRefreshOnResume) return false;
@@ -10165,17 +10170,17 @@ function matchesNativeSessionContinuation(
     (piInstructionsOnlyChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume) ||
       piSkillVersionsAndInstructionsChanged(saved.runtimeContext, current.runtimeContext, toolRefreshOnResume)) &&
     nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
-  // Match the checkpoint selector against the original provider, not the model-normalized
-  // variant. Replaying a release prompt never makes the old process reusable.
+  // Fork: check the original provider, then compare the admitted selection's
+  // digest. The live-process reuse gate still compares exact, unmodified digests.
   if (previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
     piRuntimePromptRefreshMatches(previous, current, originalContext ? options : undefined) && "runtimeContext" in current &&
-    nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
+    nativeSessionConfigDigest({ ...saved, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
   // Use the same verified connection change as the checkpoint selector. Recheck everything else; this does not allow process reuse.
   if (allowPiConnectionNotice?.length && "runtimeContext" in saved && "runtimeContext" in current && saved.provider.kind === "pi_rpc" &&
     current.provider.kind === "pi_rpc" && previous.binding.runId !== current.binding.runId &&
     previous.binding.issueId === current.binding.issueId) {
     const moved = piConnectionNoticeMoved(saved.runtimeContext, current.runtimeContext, allowPiConnectionNotice);
-    if (moved && matchesNativeSessionContinuation({ ...saved, runtimeContext: moved } as NativeExecutionInput, current,
+    if (moved && matchesNativeSessionContinuation({ ...previous, runtimeContext: moved } as NativeExecutionInput, current,
       { ...options, allowPiConnectionNotice: undefined }, false)) return true;
   }
   return toolRefreshOnResume === true && "runtimeContext" in saved && "runtimeContext" in current &&
@@ -10229,12 +10234,19 @@ export function piPackPredecessorMatches(
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>,
   codeModeEnabled = false,
   allowPiInstructionChange?: boolean,
+  release: Pick<NativeSessionContinuationMatchOptions, "piLegacyMcpDigest" | "allowPiSkillVersionChange"> = {},
 ): boolean {
+  // Fork: only a release crossing can use the selector's prompt-composition
+  // authority. Same-release pack matching keeps its existing rules.
+  const crossing = "runtimeContext" in previous && "runtimeContext" in execution &&
+    previous.runtimeContext.prompt.revision !== execution.runtimeContext.prompt.revision;
   return previous.binding.runId === predecessorRunId && previous.binding.issueId === execution.binding.issueId &&
     previous.provider.kind === "pi_rpc" && previous.provider.model !== execution.provider.model &&
     previous.schema === execution.schema && nativeSessionProvidersMatchAcrossPiSelections(previous.provider, execution.provider) &&
     matchesNativeSessionContinuation(previous, execution,
-      { executionTargetKind: "remote", toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange });
+      { executionTargetKind: "remote", toolRefreshOnResume, allowPiConnectionNotice, codeModeEnabled, allowPiInstructionChange,
+        piLegacyMcpDigest: crossing ? release.piLegacyMcpDigest : undefined,
+        allowPiSkillVersionChange: crossing && release.allowPiSkillVersionChange });
 }
 
 async function recordedPiPredecessorProviderDigest(input: {
@@ -10243,6 +10255,9 @@ async function recordedPiPredecessorProviderDigest(input: {
   identity: RunnerdDurableIdentity;
   /** Already authenticated by inspectRemoteWarmSessionRecovery, for this identity only. */
   warmPreviousExecution?: NativeExecutionInput;
+  // Fork: carry only the checkpoint selection's verified assignment and replay authority.
+  piLegacyMcpDigest?: string;
+  allowPiSkillVersionChange?: boolean;
   toolRefreshOnResume?: boolean;
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
@@ -10280,7 +10295,9 @@ async function recordedPiPredecessorProviderDigest(input: {
       previous = parseNativeExecutionInput(prior.execution);
     }
     if (!piPackPredecessorMatches(previous, execution, identity.runId, input.toolRefreshOnResume, input.allowPiConnectionNotice,
-      input.codeModeEnabled === true, input.allowPiInstructionChange)) return undefined;
+      input.codeModeEnabled === true, input.allowPiInstructionChange, {
+        piLegacyMcpDigest: input.piLegacyMcpDigest, allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+      })) return undefined;
     // The exact source's persisted PRP header independently binds the Runner
     // and protocol lease. This bounded read does not restore or adopt state.
     const header = await loadNativeRunnerCheckpointHeader(input.db, previous.binding);
@@ -12850,6 +12867,30 @@ function runnerIngressConnectionFailure(error: unknown, depth = 0): boolean {
   return runnerIngressConnectionFailure(value.cause, depth + 1);
 }
 
+export function readRunnerIngressSignInProgress(error: unknown, depth = 0): RunnerIngressSignInProgress | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as { signInProgress?: unknown; cause?: unknown };
+  const candidate = value.signInProgress;
+  if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+    const raw = candidate as Record<string, unknown>;
+    const stage = raw.stage;
+    const outcome = raw.outcome;
+    const validStage = stage === null || stage === "endpoint_dialed" || stage === "auth_hello_received"
+      || stage === "challenge_sent" || stage === "auth_response_received" || stage === "welcome_sent";
+    const validOutcome = outcome === "deadline" || outcome === "rejected" || outcome === "unavailable" || outcome === "closed";
+    if (validStage && validOutcome) {
+      return {
+        stage: stage as RunnerIngressSignInProgress["stage"],
+        outcome,
+        ...(typeof raw.httpStatus === "number" && Number.isInteger(raw.httpStatus) && raw.httpStatus > 0 ? { httpStatus: raw.httpStatus } : {}),
+        ...(typeof raw.closeCode === "number" && Number.isInteger(raw.closeCode) ? { closeCode: raw.closeCode } : {}),
+        ...(typeof raw.attempts === "number" && Number.isInteger(raw.attempts) && raw.attempts >= 0 ? { attempts: raw.attempts } : {}),
+      };
+    }
+  }
+  return readRunnerIngressSignInProgress(value.cause, depth + 1);
+}
+
 const NATIVE_PROVIDER_PROCESS_CRASHED_ACTION =
   "The provider did not start on the saved conversation (it crashed, ended early or gave no answer in time), so no provider work began. Paperclip kept the conversation and did not replace it, and stopped the sandbox with its files kept, because the sandbox's machine can be the cause. Retry resumes the sandbox and the conversation; if it keeps failing to start in the same sandbox, a later run continues in a fresh provider conversation.";
 
@@ -14206,6 +14247,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  piLegacyMcpDigest?: string;
   db: Db;
   execution: NativeExecutionInput;
   /** Private server preparation proof; never persisted or accepted from a tool. */
@@ -15380,6 +15422,7 @@ async function executePaperclipNativeSessionAttempt(
             allowPiConnectionNotice: input.allowPiConnectionNotice,
             allowPiInstructionChange: input.allowPiInstructionChange,
             allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+            piLegacyMcpDigest: input.piLegacyMcpDigest,
           },
         ),
         loadCheckpoint: (previous, previousProfile) => loadWarmNativeCheckpoint(
@@ -15707,6 +15750,9 @@ async function executePaperclipNativeSessionAttempt(
           const leaseNow = new Date();
           confirmedLeaseDeadline = performance.now() + executionLeaseTtlMs;
           currentControllerProcessStamp();
+          const retainedRunnerIngressSignIn = readRunnerIngressSignInProgress({
+            signInProgress: record(coordinator.failureDetail).runnerIngressSignIn,
+          });
           const claimed = await tx
             .update(nativeRunFinalizations)
             .set({
@@ -15721,7 +15767,8 @@ async function executePaperclipNativeSessionAttempt(
               controllerProcessStartedAt: controller.processStartedAt,
               controllerGeneration: nextControllerGeneration,
               failureCode: null,
-              failureDetail: null,
+              failureDetail: retainedRunnerIngressSignIn
+                ? { runnerIngressSignIn: retainedRunnerIngressSignIn } : null,
               nextAttemptAt: null,
               updatedAt: leaseNow,
             })
@@ -18830,6 +18877,17 @@ async function executePaperclipNativeSessionAttempt(
         sourceFailureCode: initialSourceFailureCode,
         bootstrap,
       });
+      // Only the local Runner monitor's verified exit under our live adoption claim. An exit before
+      // authentication, a provider verdict, or a run without its own checkpoint stays terminal.
+      const adopted = input.restartRecovery?.kind === "reattach_existing_runner" && input.runnerExecutionTarget?.kind !== "remote"
+        && (input.execution.provider.kind === "codex" || (input.execution.provider.kind === "pi_rpc"
+          && input.restartRecovery.process.processGroupId === input.restartRecovery.process.pid))
+        && recoveryEvidence.recoveryMode === "exact_checkpoint_resume"
+        && initialSourceFailureCode === "native_provider_terminal_failed" && error instanceof NativeProviderTerminalFailure
+        && error.providerCode === "notification_transport_failed"
+        && error.transportCode === NATIVE_ADOPTED_RUNNER_EXITED_CODE
+        ? input.restartRecovery.process : null;
+      const classifiedSourceFailureCode = adopted ? "native_runner_process_exited" : initialSourceFailureCode;
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
         && input.restartRecovery?.kind === "reattach_remote_runner"
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);
@@ -18838,7 +18896,7 @@ async function executePaperclipNativeSessionAttempt(
         : nativeUnansweredRunnerReplacementDisposition(nativeSessionFailureDisposition(
         attempt,
         now,
-        initialSourceFailureCode,
+        classifiedSourceFailureCode,
         { freshBootstrap: bootstrap !== undefined },
       ), {
         attempt, now, adoptedRunnerUnanswered,
@@ -18851,7 +18909,7 @@ async function executePaperclipNativeSessionAttempt(
           disposition.phase === "terminal_failure");
       const sourceFailureCode = finalizationMissingTerminal
         ? ("native_provider_terminal_failed" as const)
-        : initialSourceFailureCode;
+        : classifiedSourceFailureCode;
       const plannedPhase =
         recoveryEvidence.recoveryMode === "ambiguous_state"
           ? ("terminal_failure" as const)
@@ -18967,6 +19025,7 @@ async function executePaperclipNativeSessionAttempt(
       const sanitizedStderrTail = originalMessage.slice(-4_096);
       const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
       const pluginTaskError = readPluginTaskError(error);
+      const runnerIngressSignIn = readRunnerIngressSignInProgress(error);
       // Set inside the transaction only when the write below genuinely
       // transitions the run into "failed". Read after the transaction
       // commits, so a rolled-back write never reports a false failure.
@@ -18997,8 +19056,15 @@ async function executePaperclipNativeSessionAttempt(
         const preResultFailureOwner = and(failureCoordinatorOwner, isNull(nativeRunFinalizations.resultId));
         // Issue → coordinator → run. Lock only our pre-result coordinator;
         // a current accepted-result owner is diagnosed separately with NOWAIT.
-        const [failureCoordinator] = await tx.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
+        const [failureCoordinator] = await tx.select({
+          phase: nativeRunFinalizations.phase,
+          failureDetail: nativeRunFinalizations.failureDetail,
+        }).from(nativeRunFinalizations)
           .where(preResultFailureOwner).for("update");
+        const priorRunnerIngressSignIn = readRunnerIngressSignInProgress({
+          signInProgress: record(failureCoordinator?.failureDetail).runnerIngressSignIn,
+        });
+        const failureRunnerIngressSignIn = runnerIngressSignIn ?? priorRunnerIngressSignIn;
         const rejectStaleFailureOwner = (): never => {
           // The remote Runner stays with the next owner; end as a hand-over.
           if (input.runnerExecutionTarget?.kind === "remote") {
@@ -19057,6 +19123,23 @@ async function executePaperclipNativeSessionAttempt(
         const accountRefusal = phase === "terminal_failure" && isAntigravityAccountRefusalFailure(providerFailure)
           ? providerFailure : null;
         const nextAttemptAt = capExit ? null : plannedRetryAt;
+        const failureHistoryEntry = {
+          at: now.toISOString(),
+          disposition: phase,
+          reason: sourceFailureCode,
+          controllerBootId: controller.bootId,
+          controllerGeneration:
+            input.restartRecovery?.controllerGeneration ?? null,
+          providerAttempt: attempt,
+          stderrTail: sanitizedStderrTail,
+          providerSessionEstablished:
+            recoveryEvidence.providerSessionEstablished,
+          checkpointExists: recoveryEvidence.checkpointExists,
+          ...(startupFailureSignature ? { startupFailureSignature } : {}),
+          ...(runnerIngressSignIn ? { runnerIngressSignIn } : {}),
+        };
+        const stripRunnerIngressSignIn = runnerIngressSignIn
+          ? sql` - 'runnerIngressSignIn'` : sql``;
         const recoveryProjection = nativeSessionRecoveryProjection({
           phase, failureCode, recoveryMode: recoveryEvidence.recoveryMode,
           agentId: input.execution.binding.agentId, sessionKeptOnContinuation: crashSession !== null,
@@ -19087,10 +19170,11 @@ async function executePaperclipNativeSessionAttempt(
               costAccountingPending: true,
             } : {}),
             error: message,
-            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError')
+            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError'${stripRunnerIngressSignIn})
               || ${JSON.stringify({
                 ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
                 ...(pluginTaskError ? { pluginTaskError } : {}),
+                ...(runnerIngressSignIn ? { runnerIngressSignIn } : {}),
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
@@ -19156,6 +19240,20 @@ async function executePaperclipNativeSessionAttempt(
             eq(heartbeatRuns.error, message),
           ),
         );
+        // The adoption requested a start (the attempt watermark), but did not spawn. Retain the exact
+        // local identity under this claim so the reaper can check the PID and group before clearing them.
+        // This is not stop evidence. In particular it cannot release a live or remote writer.
+        const lostAdoption = phase === "retryable_failure" && adopted !== null
+          && updatedRun.processPid === adopted.pid && updatedRun.processGroupId === adopted.processGroupId
+          && updatedRun.processStartedAt?.toISOString() === adopted.startedAt
+          && (!updatedRun.processHostHash || updatedRun.processHostHash === currentProcessSpaceHash());
+        if (lostAdoption) {
+          await appendHeartbeatRunEvent(tx as unknown as Db, { companyId, agentId, runId,
+            eventType: PROCESS_IDENTITY_RECORDED, stream: "system", level: "info",
+            message: "The adopted Runner exited. Verify its original process group before resuming.",
+            payload: { targetKind: "local", hostname: hostname(), processPid: adopted.pid,
+              processGroupId: adopted.processGroupId, processStartedAt: adopted.startedAt } });
+        }
         const [updated] = await tx.update(nativeRunFinalizations)
           .set({
             phase,
@@ -19175,14 +19273,17 @@ async function executePaperclipNativeSessionAttempt(
               ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
               ...(pluginTaskError ? { pluginTaskError } : {}),
               ...(error instanceof NativeRunnerIngressAcquisitionError ? { runnerIngressFailure: error.failure } : {}),
+              ...(failureRunnerIngressSignIn ? { runnerIngressSignIn: failureRunnerIngressSignIn } : {}),
               originalFailureCode:
                 error instanceof NativeProviderTerminalFailure
                   ? error.providerCode
                   : sourceFailureCode,
-              recoverable:
-                error instanceof NativeProviderTerminalFailure
-                  ? error.recoverable
-                  : phase === "retryable_failure",
+              // Stable failure cause for routing and admission. Process-ownership
+              // diagnostics may later overwrite heartbeatRuns.errorCode.
+              recoveryCause: sourceFailureCode,
+              // A closed notification stream cannot recover, but the verified checkpoint can.
+              recoverable: error instanceof NativeProviderTerminalFailure
+                ? lostAdoption || error.recoverable : phase === "retryable_failure",
               recoveryMode: recoveryEvidence.recoveryMode,
               providerSessionEstablished:
                 recoveryEvidence.providerSessionEstablished,
@@ -19269,38 +19370,12 @@ async function executePaperclipNativeSessionAttempt(
               select coalesce(jsonb_agg(item order by ordinal), '[]'::jsonb)
               from jsonb_array_elements(
                 coalesce(${nativeRunFinalizations.recoveryHistory}, '[]'::jsonb)
-                || jsonb_build_array(${JSON.stringify({
-                  at: now.toISOString(),
-                  disposition: phase,
-                  reason: sourceFailureCode,
-                  controllerBootId: controller.bootId,
-                  controllerGeneration:
-                    input.restartRecovery?.controllerGeneration ?? null,
-                  providerAttempt: attempt,
-                  stderrTail: sanitizedStderrTail,
-                  providerSessionEstablished:
-                    recoveryEvidence.providerSessionEstablished,
-                  checkpointExists: recoveryEvidence.checkpointExists,
-                  ...(startupFailureSignature ? { startupFailureSignature } : {}),
-                })}::jsonb)
+                || jsonb_build_array(${JSON.stringify(failureHistoryEntry)}::jsonb)
               ) with ordinality as history(item, ordinal)
               where ordinal > greatest(
                 jsonb_array_length(
                   coalesce(${nativeRunFinalizations.recoveryHistory}, '[]'::jsonb)
-                  || jsonb_build_array(${JSON.stringify({
-                    at: now.toISOString(),
-                    disposition: phase,
-                    reason: sourceFailureCode,
-                    controllerBootId: controller.bootId,
-                    controllerGeneration:
-                      input.restartRecovery?.controllerGeneration ?? null,
-                    providerAttempt: attempt,
-                    stderrTail: sanitizedStderrTail,
-                    providerSessionEstablished:
-                      recoveryEvidence.providerSessionEstablished,
-                    checkpointExists: recoveryEvidence.checkpointExists,
-                    ...(startupFailureSignature ? { startupFailureSignature } : {}),
-                  })}::jsonb)
+                  || jsonb_build_array(${JSON.stringify(failureHistoryEntry)}::jsonb)
                 ) - 20,
                 0
               )
@@ -23144,6 +23219,7 @@ export async function createRunnerdBackend(input: {
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  piLegacyMcpDigest?: string;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
@@ -23902,6 +23978,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
                   allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+                  piLegacyMcpDigest: input.piLegacyMcpDigest,
                 })
               : matchesNativeSessionContinuation(previous, input.execution, {
                   executionTargetKind: target.kind,
@@ -23910,6 +23987,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
                   allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+                  ...(input.piLegacyMcpDigest ? { piLegacyMcpDigest: input.piLegacyMcpDigest, toolRefreshOnResume: input.toolRefreshOnResume } : {}),
                 });
         },
       })
@@ -24546,7 +24624,8 @@ async function createRunnerdBackendWithinSessionClaim(
     ? await recordedPiPredecessorProviderDigest({ db: input.db, execution: input.execution,
         identity: piPackPredecessor, warmPreviousExecution: input.remoteWarmRecovery?.previousExecution,
         toolRefreshOnResume: input.toolRefreshOnResume, allowPiConnectionNotice: input.allowPiConnectionNotice,
-        allowPiInstructionChange: input.allowPiInstructionChange, codeModeEnabled: input.codeModeEnabled === true }) : undefined;
+        allowPiInstructionChange: input.allowPiInstructionChange, allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+        piLegacyMcpDigest: input.piLegacyMcpDigest, codeModeEnabled: input.codeModeEnabled === true }) : undefined;
   const providerPackAuthorityBinding = () => ({
     companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId,
     workspaceId: providerPackWorkspaceId(input.execution.binding.executionWorkspaceId, input.execution.binding.runId, effectiveEnvironmentLeaseId), sessionId: nativeSessionKey(input.execution),

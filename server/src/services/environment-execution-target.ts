@@ -481,12 +481,13 @@ export async function resolveEnvironmentExecutionTarget(input: {
       ...(effectiveCapabilities ? { effectiveCapabilities: Object.freeze({ ...effectiveCapabilities }) } : {}),
       ...(input.environmentRuntime?.getRunnerIngressEndpoint && input.lease
         ? {
-            getRunnerIngressEndpoint: ({ port, path }) =>
+            getRunnerIngressEndpoint: ({ port, path, runId }) =>
               input.environmentRuntime!.getRunnerIngressEndpoint({
                 environment: input.environment as Environment,
                 lease: input.lease!,
                 port,
                 path,
+                ...(runId ? { runId } : {}),
               }),
           }
         : {}),

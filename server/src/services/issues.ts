@@ -1,5 +1,6 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
+import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "./managed-ai-session-personal-use.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -4458,6 +4459,7 @@ export type PreloadedBlockerAttentionFacts = {
     ownerAgentId: string | null;
     ownerUserId: string | null;
     systemHeld: boolean;
+    fileHold: boolean;
     makerHeld: boolean;
     providerRunId: string | null;
   }[];
@@ -5870,7 +5872,7 @@ async function readIssueBlockerAttentionBatch(
           preloaded.activeRecoveryActions.filter(
             (row) =>
               row.companyId === companyId &&
-              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.systemHeld)) &&
+              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.fileHold)) &&
               nodeIdSet.has(row.sourceIssueId),
           ),
         )
@@ -5883,6 +5885,7 @@ async function readIssueBlockerAttentionBatch(
             ownerAgentId: string | null;
             ownerUserId: string | null;
             systemHeld: boolean;
+            fileHold: boolean;
             makerHeld: boolean;
             providerRunId: string | null;
           }> = [];
@@ -6045,7 +6048,8 @@ async function readIssueBlockerAttentionBatch(
     ));
     // A save covers the task itself, not its dependencies. Do not let it
     // short-circuit traversal or make an independently blocked path live.
-    const fileHolds = recoveryActionRows.filter(row => row.status === "resolved" && row.systemHeld).map(row => row.id);
+    // Fork: adopted exports, like resolved restore holds, need bounded, same-assignee coverage.
+    const fileHolds = recoveryActionRows.filter(row => row.fileHold).map(row => row.id);
     for (const chunk of chunkList(fileHolds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
       for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
     }
@@ -14225,6 +14229,12 @@ export function issueService(db: Db) {
           .returning()
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!updated) return null;
+        // The old path may become private after detachment. The new task alone cannot prove who may still read it.
+        // Fork: a replaced title is withdrawn too.
+        if (replacedTitleIsWithdrawn(receiptExisting, updated.title) || receiptExisting.channelId && (updated.channelId !== receiptExisting.channelId ||
+            (receiptExisting.visibility !== "private" && updated.visibility === "private"))) {
+          await recordTaskContentWithdrawn(tx, { companyId: updated.companyId, issueIds: [updated.id] });
+        }
         // A hiring manager's retirement of the new assignee cannot interleave (see the helper). It runs after
         // the write, so a caller that locked the task row first (an agent's PATCH with a comment) keeps one order.
         if (updated.assigneeAgentId && updated.assigneeAgentId !== receiptExisting.assigneeAgentId) {
@@ -14241,17 +14251,19 @@ export function issueService(db: Db) {
           // Creation and tree changes hold the same company lock. No child can
           // slip into the tree between discovering descendants and protecting them.
           const protectedRows = await tx.execute(sql`with recursive descendants as (
-            select i.id, i.parent_id, i.privacy_parent_issue_id from issues i
+            select i.id, i.channel_id is not null and i.visibility <> 'private' as withdraw_path from issues i
               where i.id = ${updated.id} and i.company_id = ${updated.companyId}
             union
-            select i.id, i.parent_id, i.privacy_parent_issue_id from issues i join descendants p
+            select i.id, i.channel_id is not null and i.visibility <> 'private' from issues i join descendants p
               on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
               where i.company_id = ${updated.companyId}
           ) update issues i set visibility = 'private',
               privacy_root_issue_id = ${updated.privacyRootIssueId ?? updated.id},
               privacy_parent_issue_id = coalesce(i.privacy_parent_issue_id, i.parent_id), updated_at = now()
-            from descendants d where i.id = d.id and i.id <> ${updated.id} returning i.id`);
+            from descendants d where i.id = d.id and i.id <> ${updated.id} returning i.id, d.withdraw_path`);
           if (protectedRows.length) {
+            await recordTaskContentWithdrawn(tx, { companyId: updated.companyId,
+              issueIds: protectedRows.map((row: { id: string; withdraw_path: boolean }) => row.withdraw_path ? row.id : null) });
             const descendants = await tx.select().from(issues).where(inArray(issues.id, protectedRows.map((row: { id: string }) => row.id)));
             for (const descendant of descendants) await ensureAssignmentIssueAccessGrant(tx, descendant, null, {
               agentId: actorAgentId ?? null, userId: actorUserId ?? null,

@@ -1,8 +1,10 @@
 import { sameRunResumeClaimEntry } from "./scheduled-resume-continuation.js";
+import { readRunnerIngressSignInProgress } from "./native-session-executor.js";
 import { liveNativeFinalizationReserved } from "./live-native-finalization.js";
 import {
   appendBoundedRecoveryHistory,
   persistedWarmLifecyclePolicy,
+  providerNeedsRestartOwner,
   PREDECESSOR_WARM_OWNER_DEFER_ROUTING,
   predecessorWarmOwner,
   predecessorWarmOwnerRetryAt,
@@ -313,9 +315,10 @@ export async function claimNativeSessionResumptions(input: {
       const persistedInput = profile.nativeExecutionInput;
       const checkpoint = profile.sessionCheckpoint;
       const failureDetail = record(row.coordinator.failureDetail);
-      // Enforce persisted restart-only routing under the row lock: runs deferred for a live
-      // predecessor warm owner belong exclusively to claimNativeRestartRecoveries.
-      if (failureDetail.restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING) {
+      // The timer can race the reaper after it clears the Runner PID. Leave a
+      // surviving provider or deferred predecessor exclusively to restart recovery.
+      if (failureDetail.restartOnlyRouting === PREDECESSOR_WARM_OWNER_DEFER_ROUTING
+        || await providerNeedsRestartOwner(run, coordinator.controllerHostHash, failureDetail)) {
         restartOnlyRouted = true;
         return false;
       }
@@ -525,6 +528,9 @@ export async function claimNativeSessionResumptions(input: {
       const controllerGeneration = crossProcessWorkEnabled() ? row.coordinator.controllerGeneration + 1 : undefined;
       const resumeClaim = sameRunResumeClaimEntry({ at: now, controllerBootId: stamp.bootId,
         providerAttempt: row.coordinator.attempt, failureDetail: row.coordinator.failureDetail, controllerGeneration });
+      const retainedRunnerIngressSignIn = readRunnerIngressSignInProgress({
+        signInProgress: record(row.coordinator.failureDetail).runnerIngressSignIn,
+      });
       const updated = await tx.update(nativeRunFinalizations).set({
         phase: "observed",
         leaseOwner,
@@ -536,7 +542,8 @@ export async function claimNativeSessionResumptions(input: {
         recoveryHistory: appendBoundedRecoveryHistory(recheckStall
           ? { ...resumeClaim, blockerStallWakeId: run.wakeupRequestId } : resumeClaim),
         failureCode: null,
-        failureDetail: null,
+        failureDetail: retainedRunnerIngressSignIn
+          ? { runnerIngressSignIn: retainedRunnerIngressSignIn } : null,
         nextAttemptAt: null,
         updatedAt: now,
       }).where(and(
