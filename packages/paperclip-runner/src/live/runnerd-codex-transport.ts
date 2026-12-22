@@ -10523,7 +10523,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /** Fork: whether events of the backlog that the connected Runner brought are still to be committed. */
   #backlogIsArriving(): boolean {
     const core = this.#core;
-    return core !== null && core.activeRunnerConnectionCount() > 0 && core.store.state.ackedSourceSeq < core.replayedThroughSourceSeq;
+    return core !== null && core.store.state.ackedSourceSeq < core.replayedThroughSourceSeq && core.activeRunnerConnectionCount() > 0;
   }
 
   /**
