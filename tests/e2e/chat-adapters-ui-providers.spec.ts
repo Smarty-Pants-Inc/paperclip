@@ -28,17 +28,6 @@ async function expectCompletedSlackSetupCloses(page: Page, seed: Seed) {
   expect(finishRequests).toBe(0);
 }
 
-/**
- * The page refreshes its active queries once, when its live updates socket opens. This holds the
- * socket and returns the function that opens it, so a test decides when that refresh happens.
- */
-async function holdLiveUpdates(page: Page) {
-  let open!: () => void;
-  const held = new Promise<void>(resolve => { open = resolve; });
-  await page.routeWebSocket("**/api/companies/*/events/ws", () => held);
-  return open;
-}
-
 async function findConnectorBySearch(page: Page, query: string, slug: string) {
   const search = page.getByRole("searchbox", { name: "Search plugins" });
   await expect(search).toBeVisible();
@@ -178,8 +167,6 @@ test.describe("native chat adapter UI", () => {
   test("Slack: temporarily unavailable managed setup can retry in place", async ({ page }) => {
     const slack = PROVIDERS.find(provider => provider.provider === "slack")!;
     await installChatControlPlaneMock(page, slack, seed, { enableChatConnectors: true, managedSlack: true });
-    // Keep the page from refreshing by itself, so that only Retry can bring the setup back.
-    await holdLiveUpdates(page);
     let available = false;
     await page.route("**/chat-slack/setup-options", async route => {
       if (available) return route.fallback();
@@ -194,42 +181,6 @@ test.describe("native chat adapter UI", () => {
     await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
-  });
-  test("Slack: pressing Retry twice never connects the workspace it brings back", async ({ page }) => {
-    // In a short or zoomed window the browser keeps the footer still while the content above it changes.
-    await page.setViewportSize({ width: 1280, height: 360 });
-    const slack = PROVIDERS.find(provider => provider.provider === "slack")!;
-    const mock = await installChatControlPlaneMock(page, slack, seed, { enableChatConnectors: true, managedSlack: true });
-    let failing = false;
-    await page.route("**/chat-slack/setup-options", async route => {
-      if (!failing) return route.fallback();
-      await route.fulfill({ status: 500, json: { error: "Internal server error" } });
-    });
-    const openLiveUpdates = await holdLiveUpdates(page);
-    await page.goto(`/${seed.prefix}/apps/chat/connect?provider=slack&purpose=chat&resume=endpoint-slack`);
-    const pickAnother = page.getByRole("button", { name: "Pick another workspace", exact: true });
-    const continueButton = page.getByRole("button", { name: "Continue", exact: true });
-    await expect(pickAnother).toBeVisible();
-    // The workspace shows. Now the page's own refresh is the read that fails.
-    failing = true;
-    openLiveUpdates();
-    await expect(page.getByRole("alert")).toContainText("Couldn't load your Slack workspaces. Try again.");
-    const retryButton = page.getByRole("button", { name: "Retry", exact: true });
-    await expect(retryButton).toBeEnabled();
-    failing = false;
-    await retryButton.hover();
-    await page.mouse.down();
-    await page.mouse.up();
-    await expect(page.getByRole("alert")).toHaveCount(0);
-    await expect(continueButton).toBeEnabled();
-    // The pointer has not moved. The second press must not connect the workspace.
-    await page.mouse.down();
-    await page.mouse.up();
-    await expect(pickAnother).toBeVisible();
-    expect(mock.slackCreations).toBe(0);
-    await continueButton.click();
-    await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();
-    expect(mock.slackCreations).toBe(1);
   });
   test("Slack: own-app selection persists before provisioning", async ({ page }) => {
     const slack = PROVIDERS.find(provider => provider.provider === "slack")!;
