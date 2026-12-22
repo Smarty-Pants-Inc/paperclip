@@ -4,9 +4,10 @@ import {
   DesktopSessionExpiredError,
   RateLimitExceededError,
   type Client,
+  type Item,
   type ItemField,
-  type ResolveReferenceError,
 } from "@1password/sdk";
+import { parseOnePasswordReference, type OnePasswordFieldIds } from "./reference.js";
 
 /**
  * The provider's own worker operations. They run only inside the provider's isolated worker, which holds the token;
@@ -41,7 +42,6 @@ export class OnePasswordOperationError extends Error {
 /** The SDK surface the operations use, typed from SDK 0.5.0 so a fake must match it. */
 export interface OnePasswordSdkClient {
   items: Pick<Client["items"], "get" | "list">;
-  secrets: Pick<Client["secrets"], "resolveAll">;
   vaults: Pick<Client["vaults"], "getOverview">;
 }
 
@@ -92,29 +92,10 @@ export type OnePasswordOperationResult =
   | OnePasswordHealthResult;
 
 /**
- * Each typed error `secrets.resolveAll` can return for one reference (SDK 0.5.0 `ResolveReferenceError`), mapped to
- * a safe code. The record is exhaustive: a type added or removed by another SDK version fails the typecheck.
+ * Maps any failure to a safe code. The SDK's own text is read here only to classify it; it is never returned. For an
+ * item that does not exist SDK 0.5.0 says "item couldn't be found", and for one that is archived or deleted "item is
+ * not in an active state"; 1Password's own Terraform provider reads both as not found.
  */
-export const ONEPASSWORD_RESOLVE_ERROR_CODES: Record<ResolveReferenceError["type"], OnePasswordSafeCode> = {
-  parsing: "invalid_request",
-  fieldNotFound: "not_found",
-  vaultNotFound: "not_found",
-  tooManyVaults: "invalid_request",
-  itemNotFound: "not_found",
-  tooManyItems: "invalid_request",
-  tooManyMatchingFields: "invalid_request",
-  noMatchingSections: "not_found",
-  incompatibleTOTPQueryParameterField: "provider_unavailable",
-  unableToGenerateTotpCode: "provider_unavailable",
-  sSHKeyMetadataNotFound: "provider_unavailable",
-  unsupportedFileFormat: "provider_unavailable",
-  incompatibleSshKeyQueryParameterField: "provider_unavailable",
-  unableToParsePrivateKey: "provider_unavailable",
-  unableToFormatPrivateKeyToOpenSsh: "provider_unavailable",
-  other: "provider_unavailable",
-};
-
-/** Maps any failure to a safe code. The SDK's own text is read here only to classify it; it is never returned. */
 export function onePasswordSafeCode(error: unknown): OnePasswordSafeCode {
   if (error instanceof OnePasswordOperationError) return error.code;
   if (error instanceof RateLimitExceededError) return "throttled";
@@ -122,7 +103,7 @@ export function onePasswordSafeCode(error: unknown): OnePasswordSafeCode {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
   if (/rate.?limit|too many requests|\b429\b/i.test(message)) return "throttled";
   if (/forbidden|permission|access denied|not authori[sz]ed|unauthori[sz]ed|\b40[13]\b/i.test(message)) return "access_denied";
-  if (/not found|no such|does not exist|\b404\b/i.test(message)) return "not_found";
+  if (/not found|couldn't be found|not in an active state|no such|does not exist|\b404\b/i.test(message)) return "not_found";
   if (/too many|more than one|ambiguous|invalid|malformed|parse|parsing/i.test(message)) return "invalid_request";
   return "provider_unavailable";
 }
@@ -131,23 +112,36 @@ function sectionOf(field: Pick<ItemField, "sectionId">): string | null {
   return typeof field.sectionId === "string" && field.sectionId.length > 0 ? field.sectionId : null;
 }
 
+/** The one field with exactly these ids: its own id and its section's id, never a label. */
+function fieldByIds(item: Item, ids: Pick<OnePasswordFieldIds, "sectionId" | "fieldId">): ItemField {
+  const fields = Array.isArray(item?.fields) ? item.fields : [];
+  const matches = fields.filter((field) => field?.id === ids.fieldId && sectionOf(field) === (ids.sectionId ?? null));
+  if (matches.length === 0) throw new OnePasswordOperationError("not_found");
+  if (matches.length > 1) throw new OnePasswordOperationError("invalid_request");
+  return matches[0]!;
+}
+
+/** A field's value as text; anything else counts as blank. */
+function valueOf(field: ItemField): string {
+  return typeof field.value === "string" ? field.value : "";
+}
+
+/** SDK 0.5.0 refuses to read an archived item. A version that returns one with its state is refused here. */
+function isArchived(item: Item): boolean {
+  return (item as unknown as { state?: unknown }).state === "archived";
+}
+
 function hasTag(tags: unknown, tag: string): boolean {
   return Array.isArray(tags) && tags.some((entry) => typeof entry === "string" && entry.trim().toLowerCase() === tag);
 }
 
 async function verify(client: OnePasswordSdkClient, input: Extract<OnePasswordOperationInput, { operation: "provider_verify" }>)
   : Promise<OnePasswordVerifyResult> {
-  // One read: the item by its vault and item ids. The field is found by its own id and its section's id, never by a label.
+  // One read: the item by its vault and item ids.
   const item = await client.items.get(input.vaultId, input.itemId);
-  const fields = Array.isArray(item?.fields) ? item.fields : [];
-  const matches = fields.filter((field) => field?.id === input.fieldId && sectionOf(field) === (input.sectionId ?? null));
-  if (matches.length === 0) throw new OnePasswordOperationError("not_found");
-  if (matches.length > 1) throw new OnePasswordOperationError("invalid_request");
-  const field = matches[0]!;
-  const value = typeof field.value === "string" ? field.value : "";
+  const field = fieldByIds(item, input);
+  const value = valueOf(field);
   const bytes = Buffer.from(value, "utf8");
-  // An archived item reports its state when the SDK gives one; the live test proves how an archived item reads.
-  const state = (item as unknown as { state?: unknown }).state;
   return {
     vaultId: String(item.vaultId ?? ""),
     itemId: String(item.id ?? ""),
@@ -157,7 +151,7 @@ async function verify(client: OnePasswordSdkClient, input: Extract<OnePasswordOp
     blank: value.trim() === "",
     byteLength: bytes.byteLength,
     sha256: createHash("sha256").update(bytes).digest("hex"),
-    archived: state === "archived",
+    archived: isArchived(item),
     carriesServiceTags: ONEPASSWORD_SERVICE_TAGS.every((tag) => hasTag(item.tags, tag)),
     fitsConnectorResultLimit: JSON.stringify(item).length <= ONEPASSWORD_CONNECTOR_RESULT_LIMIT,
   };
@@ -165,26 +159,30 @@ async function verify(client: OnePasswordSdkClient, input: Extract<OnePasswordOp
 
 async function resolve(client: OnePasswordSdkClient, input: Extract<OnePasswordOperationInput, { operation: "provider_resolve" }>)
   : Promise<OnePasswordResolveResult> {
-  const unique = [...new Set(input.references)];
-  if (unique.length === 0) return { results: [] };
-  // Always `resolveAll`, also for one reference: per reference it returns the value with its item and vault ids,
-  // or a typed error. A failure of the whole call throws and is mapped by the caller.
-  const response = await client.secrets.resolveAll(unique);
-  const individual = response?.individualResponses ?? {};
+  // The item is read and the field is picked by its ids, as verification does. Not `secrets.resolveAll`: it matches a
+  // field by its id or its label, so it refuses a field when another one's label equals its id, and once the linked
+  // field is gone it would serve that other field. Each item is read once per call.
+  const reads = new Map<string, Promise<Item | OnePasswordSafeCode>>();
+  const readItem = (vaultId: string, itemId: string) => {
+    const key = `${vaultId}/${itemId}`;
+    const started = reads.get(key) ?? client.items.get(vaultId, itemId).catch((error: unknown) => onePasswordSafeCode(error));
+    reads.set(key, started);
+    return started;
+  };
   return {
-    results: input.references.map((reference): OnePasswordResolvedReference => {
-      const entry = Object.prototype.hasOwnProperty.call(individual, reference) ? individual[reference] : undefined;
-      if (!entry) return { reference, ok: false, code: "provider_unavailable" };
-      if (entry.error) {
-        const code = ONEPASSWORD_RESOLVE_ERROR_CODES[entry.error.type as ResolveReferenceError["type"]] ?? "provider_unavailable";
-        return { reference, ok: false, code };
+    results: await Promise.all(input.references.map(async (reference): Promise<OnePasswordResolvedReference> => {
+      const ids = parseOnePasswordReference(reference);
+      if (!ids) return { reference, ok: false, code: "invalid_request" };
+      const item = await readItem(ids.vaultId, ids.itemId);
+      if (typeof item === "string") return { reference, ok: false, code: item };
+      try {
+        if (isArchived(item)) return { reference, ok: false, code: "not_found" };
+        const field = fieldByIds(item, ids);
+        return { reference, ok: true, value: valueOf(field), itemId: String(item.id ?? ""), vaultId: String(item.vaultId ?? "") };
+      } catch (error) {
+        return { reference, ok: false, code: onePasswordSafeCode(error) };
       }
-      const content = entry.content;
-      if (!content || typeof content.secret !== "string" || typeof content.itemId !== "string" || typeof content.vaultId !== "string") {
-        return { reference, ok: false, code: "provider_unavailable" };
-      }
-      return { reference, ok: true, value: content.secret, itemId: content.itemId, vaultId: content.vaultId };
-    }),
+    })),
   };
 }
 

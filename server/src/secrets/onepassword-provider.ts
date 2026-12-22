@@ -153,7 +153,7 @@ export type OnePasswordResolution =
   | { reference: string; ok: false; error: SecretProviderClientError };
 
 /**
- * Resolution (`provider_resolve`) of one or more stored references of one company, in one `secrets.resolveAll`.
+ * Resolution (`provider_resolve`) of one or more stored references of one company, each with one read of its item.
  * For each, the returned vault must be the company's mapped vault and the returned item the stored reference's item,
  * and the item must not be refused; only then is the value returned. A field that has become blank since it was linked
  * fails too, so a run never gets an empty value that counts as success.

@@ -215,7 +215,7 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
       expect(sha256(reply.body.value)).toBe(sha256(values.plain));
     }
     const inSection = await read(nested.body.key);
-    expect(inSection.status).toBe(200);
+    expect(inSection.status, codeOf(inSection)).toBe(200);
     expect(sha256(inSection.body.value)).toBe(sha256(values.nested));
 
     const events = await board("GET", `/secrets/${linked.body.id}/access-events`);
@@ -237,7 +237,7 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
     expect(linked.status, codeOf(linked)).toBe(201);
     expect((await bindToAgent([linked.body.id])).status).toBe(200);
     const reply = await read(linked.body.key);
-    expect(reply.status).toBe(200);
+    expect(reply.status, codeOf(reply)).toBe(200);
     expect(Buffer.byteLength(reply.body.value, "utf8")).toBe(LARGE_FIELD_BYTES);
     expect(sha256(reply.body.value)).toBe(sha256(values.large));
   }, 180_000);
@@ -247,18 +247,17 @@ describe.skipIf(!live)("onepassword secrets provider LIVE, through the real rout
     expect(linked.status, codeOf(linked)).toBe(201);
     expect((await bindToAgent([linked.body.id])).status).toBe(200);
     const reply = await read(linked.body.key);
-    // If this fails, provider_resolve must read the item and pick the field by id instead of using resolveAll.
-    expect(reply.status).toBe(200);
+    expect(reply.status, codeOf(reply)).toBe(200);
     expect(sha256(reply.body.value)).toBe(sha256(values.byId));
   }, 180_000);
 
   it("an archived item does not link, and a refused item is refused before any call", async () => {
+    const refused = await link(reference(ids.refused, "password"));
+    expect(refused.status, codeOf(refused)).toBe(403);
+    expect(refused.body).toMatchObject({ error: "This 1Password item is never served.", details: { code: "access_denied" } });
     const archived = await link(reference(ids.archived, "password"));
     expect(archived.status, codeOf(archived)).toBe(404);
     expect(archived.body).toMatchObject({ details: { code: "not_found", provider: "onepassword" } });
-    const refused = await link(reference(ids.refused, "password"));
-    expect(refused.status).toBe(403);
-    expect(refused.body).toMatchObject({ error: "This 1Password item is never served.", details: { code: "access_denied" } });
     const listed = await board("GET", `/companies/${companyId}/secrets`);
     const refs = (listed.body as Array<{ externalRef: string | null }>).map((secret) => secret.externalRef);
     expect(refs).not.toContain(reference(ids.archived, "password"));

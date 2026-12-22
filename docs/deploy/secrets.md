@@ -450,7 +450,9 @@ empty or holds only whitespace, is refused too. The stored reference is
 built from the ids verification returned. The import preview does not read
 items; an import's commit verifies each row.
 
-**Resolution** uses one `secrets.resolveAll` call. The value is used only if
+**Resolution** reads the item and picks the field by its ids, never by a label:
+another field whose label equals the id is never served in its place, also once
+the linked field is gone (`not_found`). The value is used only if
 the returned vault is the company's mapped vault and the returned item is the
 stored item. A provider vault that is turned off, missing or another company's
 answers `provider_unavailable`. A field that has become blank since it was linked
