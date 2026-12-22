@@ -153,8 +153,11 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
     actor?: ActorInfo,
     workspaceEndpoint?: string,
     unavailableServices: string[] = [],
-    /** `live` skips a fresh cached list: health checks must reach the server. */
-    listOptions: { live?: boolean } = {},
+    /**
+     * `live` skips a fresh cached list: health checks must reach the server. `trial` asks with a credential that is not stored: its
+     * answer says nothing about the connection, so nothing is saved on it, neither what was negotiated nor a sign-in the server offers.
+     */
+    listOptions: { live?: boolean; trial?: boolean } = {},
   ): Promise<McpToolDescriptor[]> {
     assertSupportedConnection(connection);
     await assertConnectorConnectionSetupEnabled(connection);
@@ -340,6 +343,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       const sessionRequiredChanged = !isModernMcpProtocolVersion(used) && usedInitializedSession && current.mcpSessionRequired !== true;
       const versionChanged = response.ok && current.mcpProtocolVersion !== used;
       if (response.ok) rememberMcpProtocolVersion(eraKey, used);
+      if (listOptions.trial) return;
       if (!sessionRequiredChanged && !versionChanged) return;
       const saved = await saveMcpNegotiation(db, connection, {
         ...(sessionRequiredChanged ? { mcpSessionRequired: true as const } : {}),
@@ -455,6 +459,7 @@ export function createToolCatalogDiscovery(db: Db, { now, audit, secrets, creden
       }
       if (
         response.status === 401 &&
+        !listOptions.trial &&
         (/bearer|oauth|authorization/i.test(authenticate) ||
           bareCredentialChallenge)
       ) {
