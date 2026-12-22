@@ -198,6 +198,7 @@ import {
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
 import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
+import { nativeRunOnlyWaitedForPredecessor } from "../native-local-process-stop.js";
 import { preTurnRetrySession, samePreTurnWriter } from "../native-runtime/pre-turn-session.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
@@ -7289,7 +7290,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const startupStopper = opts.requestedByActorType === "user" && opts.requestedByActorId
               && explicitContinuation.commentId && !explicitContinuation.taskRetryRequestId
               ? { userId: opts.requestedByActorId, commentId: explicitContinuation.commentId } : null;
-            if (!taskRetryKeepsSession && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
+            if (!taskRetryKeepsSession
+              // Fork: nor after a run that only waited until its last turn was saved. The next run tries that save again.
+              && !await nativeRunOnlyWaitedForPredecessor(tx as unknown as Db, { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
+              && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
               { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
               && !(startupStopper && await personStartupStopDidNoProviderWork(tx as unknown as Db,
                 { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper })))
