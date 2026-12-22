@@ -1,5 +1,9 @@
 // test-budget:allow-standalone-db: exercise the real routes with real rows, sessions, keys and stored files.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { WebSocket } from "ws";
 import { and, eq, sql, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -9,7 +13,9 @@ import {
 } from "@paperclipai/db";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { __clearIssueListResponseCacheForTests } from "../routes/issues.js";
+import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { canActorReadIssuePrivacy } from "../services/authorization.js";
+import { publishLiveEvent } from "../services/live-events.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { recoveryPostgresSupport } from "./helpers/recovery-postgres.js";
@@ -350,10 +356,40 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
     expect.soft({ from: "a key in the thread's run", ...await reads({ ...byKey, "x-paperclip-run-id": here }) }).toEqual({ from: "a key in the thread's run", ...all });
     expect.soft({ from: "a key alone", ...await reads(byKey) }).toEqual({ from: "a key alone", ...none });
     expect.soft({ from: "a key that names another agent's run", ...await reads({ ...byKey, "x-paperclip-run-id": theirs }) }).toEqual({ from: "a key that names another agent's run", ...none });
+    // A run that is over opens nothing: its id stands in the agent's own list of runs, and its token outlives it.
+    expect.soft({ from: "a finished run's token", ...await reads(asAgent(w.adasAgent, w.threadRun, w.ada)) }).toEqual({ from: "a finished run's token", ...none });
+    expect.soft({ from: "a key that names a finished run", ...await reads({ ...byKey, "x-paperclip-run-id": w.threadRun }) }).toEqual({ from: "a key that names a finished run", ...none });
     // It still sees its ordinary private work there, and the person sees the thread as before.
     expect.soft((await call(asAgent(w.adasAgent, inChat, w.ada), `/api/issues/${w.ordinary}`)).status).toBe(200);
     expect.soft(holds((await call(await signedIn(w.ada), `/api/issues/${w.thread}/comments`)).text)).toBe(true);
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(inArray(heartbeatRuns.id, [here, elsewhere, inChat, theirs]));
+  }, 60_000);
+
+  it("an agent that listens to the company's live events with its key hears its ordinary private runs, and nothing of a run on the thread", async () => {
+    const token = `agent-${randomUUID()}`, { db } = server;
+    await db.insert(agentApiKeys).values({ companyId: w.companyId, agentId: w.adasAgent, name: "Made-up key", keyHash: sha256(token), responsibleUserId: w.ada });
+    const here = await run(w.thread, "running"), elsewhere = await run(w.ordinary, "running");
+    const http = createServer(), sockets = setupLiveEventsWebSocketServer(http, db, { deploymentMode: "authenticated" });
+    http.listen(0, "127.0.0.1");
+    await once(http, "listening");
+    const socket = new WebSocket(`ws://127.0.0.1:${(http.address() as AddressInfo).port}/api/companies/${w.companyId}/events/ws`, { headers: { authorization: `Bearer ${token}` } });
+    let heard = "";
+    socket.on("message", (bytes) => { heard += bytes.toString(); });
+    try {
+      await once(socket, "open");
+      for (const [runId, chunk] of [[here, w.secret], [elsewhere, w.plain]] as const) {
+        publishLiveEvent({ companyId: w.companyId, type: "heartbeat.run.log", payload: { runId, agentId: w.adasAgent, chunk } });
+        publishLiveEvent({ companyId: w.companyId, type: "heartbeat.run.status", payload: { runId, agentId: w.adasAgent, status: "running" } });
+      }
+      // The ordinary run was published last: once it is here, the thread's would have been too.
+      await expect.poll(() => heard.includes(w.plain), { timeout: 10_000 }).toBe(true);
+      expect(heard.includes(w.secret) || heard.includes(here) || heard.includes(w.thread)).toBe(false);
+    } finally {
+      socket.terminate();
+      for (const client of sockets.clients) client.terminate();
+      http.close();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(inArray(heartbeatRuns.id, [here, elsewhere]));
+    }
   }, 60_000);
 
   it("an agent that is no longer the person's main agent does not see its old task list for some seconds more", async () => {

@@ -36,6 +36,13 @@ const agentRunAuthenticationStatement = preparedStatement(db => agentRunAuthenti
   agentId: sql.placeholder("agentId"),
 }).prepare("agent_run_authentication"));
 
+/**
+ * Fork: the link thread a caller's run works on. Only a run that is going opens it: a key names its run itself, and a run's
+ * token outlives the run, so a finished run of the thread would open it to every later one.
+ */
+export const callersLinkThread = (run: { status: string; linkThreadId: string | null } | null | undefined) =>
+  run?.status === "running" ? run.linkThreadId : null;
+
 export function loadAgentRunAuthentication(db: Db, input: {
   runId: string;
   companyId: string;

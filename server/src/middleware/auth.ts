@@ -27,7 +27,7 @@ import {
 } from "../services/issue-prefix.js";
 import { verifyLocalAgentJwt } from "../agent-auth-jwt.js";
 import { agentRunSupersededByFreshContinuation, agentRunWritesRevoked } from "../agent-run-cancellation.js";
-import { loadAgentRunAuthentication } from "./agent-run-authentication.js";
+import { callersLinkThread, loadAgentRunAuthentication } from "./agent-run-authentication.js";
 import { isUuidLike, normalizeAgentApiKeyScope, type DeploymentMode } from "@paperclipai/shared";
 import type { BetterAuthSessionResult } from "../auth/better-auth.js";
 import { logger } from "./logger.js";
@@ -316,7 +316,7 @@ const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 async function linkThreadOfRun(db: Db, input: { companyId: string; agentId: string; runId: string | undefined }): Promise<string | null> {
   if (!input.runId || !isUuidLike(input.runId)) return null;
   const [run] = await loadAgentRunAuthentication(db, { companyId: input.companyId, agentId: input.agentId, runId: input.runId });
-  return run?.linkThreadId ?? null;
+  return callersLinkThread(run);
 }
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
@@ -613,7 +613,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         ...(claims.authorizing_user_id ? { authorizingUserId: claims.authorizing_user_id } : {}),
         identityContextId: identityRun?.activeIdentityContextId ?? null,
         onBehalfOfMemberships,
-        linkThreadId: identityRun?.linkThreadId ?? null,
+        linkThreadId: callersLinkThread(identityRun),
         source: "agent_jwt",
       };
       next();
