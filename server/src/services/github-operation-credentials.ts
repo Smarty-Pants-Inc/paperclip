@@ -16,17 +16,23 @@ import {
   toolConnections,
   type Db,
 } from "@paperclipai/db";
-import { forbidden } from "../errors.js";
+import { forbidden, HttpError, unprocessable } from "../errors.js";
 import { connectionGrantCredentialRef } from "./connection-credentials.js";
+import { isGitHubAppConnection, resolveGitHubAppCredential, revokeGitHubAppToken } from "./github-app-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
 import { captureRunCompletionIdentity, captureRunIdentityWithRetry, type RunIdentityContext } from "./run-identity.js";
 import {
   buildGitAuthInvocation,
   GIT_CREDENTIAL_TOKEN_ENV_KEY,
+  gitHubRepositoryHint,
+  isSupportedGitHubRemoteUrl,
   resolveGitHubApiCredential,
   resolveManagedGitHubCredential,
+  resolveManagedGitHubIdentitySelection,
+  type GitAuthInvocation,
 } from "./git-credentials.js";
-import { normalizeProjectRepositoryUrl } from "./project-repositories.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { normalizeProjectRepositoryUrl, projectRepositoryIsPrivate } from "./project-repositories.js";
 import { secretService } from "./secrets.js";
 import { sharedAgentGrantIds } from "./tool-access/connections/agent-grant.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
@@ -300,6 +306,96 @@ async function allowsLowTrustWorkspacePrepareCheckout(
     if (!ws.repoUrl) return false;
     return normalizeGitHubRepositoryIdentity(ws.repoUrl) === normalizedRemote;
   });
+}
+
+const detailsOf = (error: unknown) =>
+  (error instanceof HttpError && error.details && typeof error.details === "object" ? error.details : {}) as { code?: string; retryable?: boolean };
+
+/** A new App token that can only read this repository, or why none can be made. A GitHub outage throws instead. */
+async function lowTrustCloneLogin(
+  db: Db,
+  input: { companyId: string; agentId: string; runId: string },
+  repository: string,
+): Promise<GitAuthInvocation | string> {
+  const { context } = await captureRunIdentityWithRetry(db, input, { readScope: "github_credentials" });
+  if (!context) return "This run predates managed GitHub credentials.";
+  const select = () => resolveManagedGitHubIdentitySelection(db, input.companyId, {
+    agentId: input.agentId,
+    responsibleUserId: context.cause === "company_default" ? null : (context.responsibleUserId ?? null),
+    allowStandingDelegation: false,
+    repository,
+  });
+  const { grant, connection } = await select();
+  if (!grant || !connection) return "No GitHub App connection of this run serves the repository.";
+  // Only an App installation can make a token for one repository. A person's login or a PAT cannot be narrowed.
+  if (grant.kind === "user" || !isGitHubAppConnection(connection))
+    return "This run's GitHub login cannot be limited to reading one repository.";
+  let token: string;
+  try {
+    ({ token } = await resolveGitHubAppCredential(db, connection, grant, { cloneRepository: repository }));
+  } catch (error) {
+    if (!(error instanceof HttpError) || detailsOf(error).retryable) throw error;
+    return "The GitHub App connection cannot make a login that only reads this repository.";
+  }
+  const release = () => revokeGitHubAppToken(connection.id, token);
+  try {
+    if ((await select()).grant?.id !== grant.id) throw new Error("The GitHub App audience changed during acquisition");
+  } catch (error) {
+    await release();
+    throw error;
+  }
+  return { ...buildGitAuthInvocation({ token, source: "managed_connection", secretName: null }, repository), release };
+}
+
+/**
+ * GitHub login for the controller's clone into a low-trust run's sandbox, or
+ * undefined when the clone signs in as usual (a standard run, or a remote that
+ * is not on GitHub).
+ *
+ * This clone runs inside the sandbox, so it never gets a connection's own
+ * token. Each clone gets a new token that can only read its one repository, and
+ * `release` ends that token with the clone. Two rules must both allow the
+ * repository: the run's trust boundary (`git.read`, and a project that has the
+ * repository), and the instance operator's `lowTrustCloneRepositories`, because
+ * a boundary changes in everyday work. A public repository outside these rules
+ * is cloned without a login. Every other one is refused here, before Git runs.
+ */
+export async function resolveLowTrustSandboxCloneAuth(
+  db: Db,
+  input: { companyId: string; agentId: string; runId: string; remoteUrl: string },
+): Promise<GitAuthInvocation | undefined> {
+  if (!isSupportedGitHubRemoteUrl(input.remoteUrl)) return undefined;
+  const [run] = await db
+    .select({
+      id: heartbeatRuns.id,
+      companyId: heartbeatRuns.companyId,
+      agentId: heartbeatRuns.agentId,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+    })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId)));
+  const trustContext = run ? await loadRunTrustContext(db, run) : null;
+  if (trustContext?.trust.kind === "standard") return undefined;
+  const repository = gitHubRepositoryHint(input.remoteUrl);
+  const inBoundary = repository && trustContext
+    && await allowsLowTrustWorkspacePrepareCheckout(db, run!, input.remoteUrl, trustContext);
+  // Read past the settings cache, so a repository taken off the list is refused at once.
+  const listed = inBoundary && (await instanceSettingsService(db).getExperimentalReadOnly())
+    .lowTrustCloneRepositories?.some(entry => entry.toLowerCase() === repository);
+  const login = listed ? await lowTrustCloneLogin(db, input, repository)
+    : inBoundary ? "The repository is not on this instance's list for low-trust clones."
+    : "The repository is not one that this run's trust boundary may read.";
+  if (typeof login !== "string") return login;
+  const isPrivate = !repository || await projectRepositoryIsPrivate(db, input.companyId,
+    { repoUrl: `https://github.com/${repository}`, metadata: null }).catch((error: unknown) => {
+    if (["github_repo_not_accessible", "github_auth_required"].includes(detailsOf(error).code ?? "")) return true;
+    throw error;
+  });
+  if (isPrivate) {
+    throw unprocessable(`${login} Paperclip did not start the clone.`, { code: "low_trust_clone_login_refused" });
+  }
+  return buildGitAuthInvocation({ token: "", source: "managed_connection", secretName: null });
 }
 
 export type GitHubPullRequestProposalCredentialResult =

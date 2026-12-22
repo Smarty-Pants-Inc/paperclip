@@ -28,7 +28,8 @@ import { getStorageService, type StorageService } from "../storage/index.js";
 import { loadConfig } from "../config.js";
 import { conflict, forbidden, HttpError, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
-import { createGitRemoteAuthProvider } from "./git-credentials.js";
+import { createGitRemoteAuthProvider, type GitRemoteAuthProvider } from "./git-credentials.js";
+import { resolveLowTrustSandboxCloneAuth } from "./github-operation-credentials.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { assertExecutionWorkspaceRecordAccess, assertTaskWorkspaceExecutionAccess } from "./task-workspace-access.js";
 import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, type RemoteWorkspaceWriter } from "./remote-workspace-writer-hold.js";
@@ -1544,9 +1545,10 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
   };
 }
 
-/** Bind credentials to the current run's identity, including shared workspace users. */
+/** Bind credentials to the current run's identity, including shared workspace users. A low-trust run's
+ * sandbox gets a login for the one clone instead, or none. */
 export async function createRemoteWorkspaceGitAuth(db: Db, companyId: string, runId: string,
-  create: typeof createGitRemoteAuthProvider = createGitRemoteAuthProvider) {
+  create: typeof createGitRemoteAuthProvider = createGitRemoteAuthProvider): Promise<GitRemoteAuthProvider> {
   const [run] = await db.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId,
     nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, status: heartbeatRuns.status,
     contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
@@ -1554,8 +1556,10 @@ export async function createRemoteWorkspaceGitAuth(db: Db, companyId: string, ru
   const issueId = run?.nativeIssueId ?? run?.issueId ?? run?.contextIssueId;
   if (!run || run.status !== "running" || typeof issueId !== "string"
     || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(issueId)) throw new Error("remote_workspace_git_run_unavailable");
-  return create(db, companyId, { issueId, heartbeatRunId: runId, agentId: run.agentId,
+  const signIn = create(db, companyId, { issueId, heartbeatRunId: runId, agentId: run.agentId,
     responsibleUserId: run.responsibleUserId === "local-board" ? null : run.responsibleUserId });
+  return async remoteUrl => await resolveLowTrustSandboxCloneAuth(db, { companyId, runId, agentId: run.agentId, remoteUrl })
+    ?? signIn(remoteUrl);
 }
 
 const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];

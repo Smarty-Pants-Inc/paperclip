@@ -68,6 +68,8 @@ export type GitAuthInvocation = {
   env: Record<string, string>;
   source: GitCredential["source"];
   secretName: string | null;
+  /** Ends a login made for one clone alone. The caller runs it when that clone ends, also when it fails. */
+  release?: () => Promise<void>;
 };
 
 /**
@@ -102,7 +104,7 @@ export function gitHubRepositoryHint(value: string, allowOwner = false): string 
   return (allowOwner ? /^[a-z0-9][a-z0-9-]*(?:\/[a-z0-9_.-]+)?$/i : /^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i).test(path) ? path.toLowerCase() : undefined;
 }
 
-function isSupportedGitHubRemoteUrl(remoteUrl: string): boolean {
+export function isSupportedGitHubRemoteUrl(remoteUrl: string): boolean {
   if (isGitHubHttpsRemoteUrl(remoteUrl)) return true;
   if (/^git@(?:www\.)?github\.com:[^\s]+$/i.test(remoteUrl)) return true;
   try {

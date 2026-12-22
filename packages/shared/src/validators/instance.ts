@@ -120,6 +120,9 @@ export const instanceExperimentalSettingsSchema = z.object({
   // Not a flag: the agents that are principals' agents, set by the instance operator (no product UI).
   // Unset (absent or null) keeps every member's main agent in the sidebar list.
   principalAgentIds: z.array(z.string().uuid()).max(100).nullable().optional(),
+  // Not a flag: the GitHub repositories (owner/name) that a low-trust run's sandbox may get a clone login for,
+  // set by the instance operator (no product UI). Unset (absent, null or empty) means none.
+  lowTrustCloneRepositories: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/i, "Use owner/name")).max(100).nullable().optional(),
   worktreeRunExecutionActivatedAt: z.string().datetime().nullable().default(null),
   worktreeRunExecutionActivationInstanceId: z.string().min(1).nullable().default(null),
 }).strict();

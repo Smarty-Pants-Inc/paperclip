@@ -41,7 +41,8 @@ export async function githubBotRequest<T>(
 ): Promise<T> {
   const deadline = Date.now() + GITHUB_INLINE_RETRY_WINDOW_MS;
   const safeToRetry = (options.method ?? "GET") === "GET" ||
-    (options.method === "POST" && /^\/app\/installations\/[1-9][0-9]*\/access_tokens$/.test(path));
+    (options.method === "POST" && /^\/app\/installations\/[1-9][0-9]*\/access_tokens$/.test(path)) ||
+    (options.method === "DELETE" && path === "/installation/token");
   for (let attempt = 1; ; attempt++) {
     try {
       return await githubBotRequestOnce<T>(fetchImpl, token, path, options, Math.min(25_000, Math.max(1, deadline - Date.now())));

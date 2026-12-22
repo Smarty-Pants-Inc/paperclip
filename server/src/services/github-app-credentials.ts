@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { connectionGrants, toolConnections, type Db } from "@paperclipai/db";
-import { unprocessable } from "../errors.js";
+import { HttpError, unprocessable } from "../errors.js";
 import { githubAppJwt, githubBotRequest } from "./chat-github-client.js";
 import { resolveConnectionGrantSecret } from "./connection-credentials.js";
 import { logger } from "../middleware/logger.js";
@@ -117,7 +117,7 @@ export async function resolveGitHubAppCredential(
   db: Db,
   connection: Connection,
   grant: Grant,
-  options: { forceRefresh?: boolean; allowDraft?: boolean; issueReadRepository?: string } = {},
+  options: { forceRefresh?: boolean; allowDraft?: boolean; issueReadRepository?: string; cloneRepository?: string } = {},
 ) {
   const config = connection.config.methodConfig as Record<string, unknown> | undefined;
   // The connect-time health check runs on the still-draft connection (seam 0169 follow-up).
@@ -138,6 +138,7 @@ export async function resolveGitHubAppCredential(
   } catch { throw unprocessable("The GitHub App permissions are invalid"); }
   let tokenRepositories = repositories;
   let issueReadRepository: string | undefined;
+  let cloneRepository: string | undefined;
   if (options.issueReadRepository !== undefined) {
     if (typeof options.issueReadRepository !== "string")
       throw unprocessable("The GitHub App issue-read repository is invalid");
@@ -149,6 +150,14 @@ export async function resolveGitHubAppCredential(
       throw unprocessable("The GitHub App connection does not allow issue reads");
     tokenRepositories = [issueReadRepository];
     permissions = { issues: "read" };
+  } else if (options.cloneRepository !== undefined) {
+    cloneRepository = options.cloneRepository.trim().toLowerCase();
+    if (!repositories.includes(cloneRepository))
+      throw unprocessable("The requested repository is not in the GitHub App repository selection");
+    if (!Object.hasOwn(permissions, "contents") || (permissions.contents !== "read" && permissions.contents !== "write"))
+      throw unprocessable("The GitHub App connection does not allow repository reads");
+    tokenRepositories = [cloneRepository];
+    permissions = { contents: "read" };
   }
   const ref = grant.credentialSecretRefs.find(ref => ref.configPath === "credentials.privateKey");
   if (!ref) throw unprocessable("The GitHub App private key is unavailable");
@@ -156,9 +165,10 @@ export async function resolveGitHubAppCredential(
   const key = createHash("sha256").update(JSON.stringify([
     connection.companyId, connection.id, grant, config, ref, secret.latestVersion, secret.value, issueReadRepository,
   ])).digest("hex");
-  const cached = cache.get(key);
+  // A clone's token is revoked when that clone ends, so it is neither taken from the cache nor kept in it.
+  const cached = cloneRepository === undefined ? cache.get(key) : undefined;
   if (!options.forceRefresh && cached && cached.expiresAt > Date.now() + margin) return cached;
-  cache.delete(key);
+  if (cloneRepository === undefined) cache.delete(key);
   let jwt: string;
   try { jwt = githubAppJwt(String(config.appId), secret.value); }
   catch { throw unprocessable("The GitHub App private key is invalid"); }
@@ -180,12 +190,30 @@ export async function resolveGitHubAppCredential(
     throw unprocessable("GitHub did not confirm a token scoped to this repository and issue reads");
   }
   const credential = { token: minted.token ?? "", expiresAt: Date.parse(minted.expires_at ?? ""), appSlug: installation.app_slug };
-  if (!credential.token.trim() || !Number.isFinite(credential.expiresAt) || credential.expiresAt <= Date.now() + margin)
-    throw unprocessable("GitHub returned an invalid installation access token");
+  const usable = Boolean(credential.token.trim()) && Number.isFinite(credential.expiresAt) && credential.expiresAt > Date.now() + margin;
+  if (cloneRepository !== undefined) {
+    if (usable && minted.permissions?.contents === "read"
+      && Object.entries(minted.permissions).every(([name, level]) => ["contents", "metadata"].includes(name) && level === "read")
+      && minted.repositories?.length === 1 && minted.repositories[0]?.full_name?.toLowerCase() === cloneRepository) return credential;
+    if (credential.token.trim()) await revokeGitHubAppToken(connection.id, credential.token);
+    throw unprocessable("GitHub did not confirm a token that can only read this repository");
+  }
+  if (!usable) throw unprocessable("GitHub returned an invalid installation access token");
   for (const [entry, value] of cache) if (value.expiresAt <= Date.now() + margin) cache.delete(entry);
   if (cache.size >= 128) cache.delete(cache.keys().next().value!);
   cache.set(key, credential);
   if (issueReadRepository === undefined)
     void gitHubAppBotIdentity(connection.id, credential.appSlug, credential.token); // warm-up, not awaited
   return credential;
+}
+
+/** Ends one installation token (`DELETE /installation/token`, 204). A 401 means GitHub no longer accepts it. Any other
+ * failure is logged, never with the token, and does not fail the caller: the token expires within an hour by itself. */
+export async function revokeGitHubAppToken(connectionId: string, token: string) {
+  try {
+    await githubBotRequest<void>(fetch, token, "/installation/token", { method: "DELETE" });
+  } catch (error) {
+    const status = error instanceof HttpError ? (error.details as { providerStatus?: number } | undefined)?.providerStatus : undefined;
+    if (status !== 401) logger.warn({ connectionId, status }, "GitHub App token not revoked; it expires within an hour");
+  }
 }
