@@ -42,7 +42,9 @@ const suite = process.platform === "linux" && existsSync(defaultCapabilityRunner
 suite("published idle turn after a failed transfer", () => {
   const environment = nativeRestartFixture();
 
-  it.each(["exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
+  it.each(["ready long foreign", "ready long matching", "ready short", "ready rewrite", "ready append",
+    "ready private newer", "ready published newer",
+    "exact", "stamp", "provider", "cursor", "newer work", "archive", "changed journal",
     "changed transcript", "truncated transcript", "foreign header", "one turn behind", "local setup error",
     "generation changed after admission", "reconnected", "reconnected with other work", "reconnect count regressed"])(
     "admits only the matching predecessor: %s", async fault => {
@@ -121,7 +123,9 @@ suite("published idle turn after a failed transfer", () => {
         completedProviderTurnId: randomUUID(), toolBridge: { pending: {}, turnClosed: true } };
       await put(join(stateDir, "codex-provider-state.json"), providerState);
       const transcript = join("pi-sessions", hash(normalizedSessionId), "session.jsonl");
-      const header = JSON.stringify({ type: "session", version: 3, id: fault === "foreign header" ? randomUUID() : thread });
+      const header = JSON.stringify({ type: "session", version: 3,
+        ...(fault.startsWith("ready long") ? { note: "x".repeat(70_000) + `\"id\":\"${thread}\"`, nested: [{ id: thread }] } : {}),
+        id: fault === "foreign header" || fault === "ready long foreign" ? randomUUID() : thread });
       const previousHistory = `${header}\n${JSON.stringify({ type: "message", message: { role: "assistant", content: "Previous" } })}\n`;
       const history = `${previousHistory}${JSON.stringify({ type: "message", message: { role: "assistant", content: "First" } })}\n`;
       const liveHistory = fault === "changed transcript" ? history.replace("First", "Other")
@@ -129,7 +133,8 @@ suite("published idle turn after a failed transfer", () => {
       await put(join(stateDir, transcript), history);
       const backupRoot = join(root, "failover-backups", "current"), captureRoot = join(root, "failover-backups", "warm", "current");
       await cp(stateDir, join(captureRoot, "runner"), { recursive: true });
-      if (fault === "one turn behind") {
+      const publishedBehind = fault === "one turn behind" || fault === "ready append" || fault === "ready private newer";
+      if (publishedBehind) {
         // A valid archive and receipt for this provider session, but for its previous turn.
         await put(join(captureRoot, "runner", transcript), previousHistory);
         await put(join(captureRoot, "runner", "codex-provider-state.json"), { ...providerState, completedProviderTurnId: randomUUID() });
@@ -141,6 +146,9 @@ suite("published idle turn after a failed transfer", () => {
         sessionScopeId: canonicalNativeJson({ schema: "paperclip.native-session-scope.v2", companyId, agentId,
           workspace: nativeSessionWorkspaceScope(prior), provider: { driverKind: "pi_rpc", identity: { kind: "pi_rpc" } }, normalizedSessionId }),
         authorizedProviderLeaseId: providerLeaseId, normalizedSessionId, runnerInstanceId, completedAt: manifest.completedAt });
+      // Either root can be one turn ahead of the other.
+      if (fault === "ready private newer") await put(join(captureRoot, "runner", transcript), history);
+      if (fault === "ready published newer") await put(join(captureRoot, "runner", transcript), previousHistory);
       if (fault.startsWith("reconnect")) {
         await put(join(stateDir, "runner-state.json"), { ...idle, reconnectCount: fault === "reconnect count regressed" ? 0 : 2,
           diagnostics: [...idle.diagnostics, "connection closed"],
@@ -206,6 +214,13 @@ suite("published idle turn after a failed transfer", () => {
             const file = operations[0].files[0];
             if (!resolve(file.sourcePath).startsWith(`${runtime}/`) ||
                 !resolve(file.targetPath).startsWith(`${root}/failover-backups/warm/.pending-`)) throw new Error("outside fixture");
+            if (fault.startsWith("ready ")) {
+              await cp(stateDir, file.targetPath, { recursive: true });
+              if (fault === "ready short") await put(join(file.targetPath, transcript), `${header}\n`);
+              if (fault.endsWith(" newer")) await put(join(file.targetPath, transcript), previousHistory);
+              if (fault === "ready rewrite") await put(join(file.targetPath, transcript), history.replace("First", "Other"));
+              return { operations: [] };
+            }
             if (fault === "archive") await put(join(backupRoot, "runner", "extra"), "unverified");
             if (fault === "changed journal") await put(join(stateDir, "codex-provider-state.json"), { ...providerState, completedProviderTurnId: randomUUID() });
             if (liveHistory !== history) await put(join(stateDir, transcript), liveHistory);
@@ -236,6 +251,15 @@ suite("published idle turn after a failed transfer", () => {
         remoteWarmRecovery: { ...recovery!, checkpoint: fault === "provider" ? { ...checkpoint, providerSessionId: randomUUID() } : checkpoint,
           launchOwner: { bootId: controller.bootId, leaseOwner, generation: 0 },
           revalidate: () => recovery!.revalidate(leaseOwner), onExitedIdlePredecessor: () => { admissions++; } } });
+      if (fault.startsWith("ready ")) {
+        const keep = fault === "ready append" || fault === "ready long matching";
+        if (keep) await expect(prepare).resolves.toHaveProperty("recoverSession");
+        else await expect(prepare).rejects.toThrow("runner_remote_process_identity_unavailable");
+        expect({ admissions, transfers }).toEqual({ admissions: keep ? 1 : 0, transfers: 1 });
+        expect(await readFile(join(captureRoot, "runner", transcript), "utf8")).toBe(fault === "ready published newer" ? previousHistory : history);
+        expect(await readFile(join(backupRoot, "runner", transcript), "utf8")).toBe(publishedBehind ? previousHistory : history);
+        return;
+      }
       if (fault === "generation changed after admission") {
         const backend = await prepare;
         const result = await backend.recoverSession!(checkpoint, { signal: new AbortController().signal });

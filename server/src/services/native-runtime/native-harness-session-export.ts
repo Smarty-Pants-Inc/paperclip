@@ -400,12 +400,19 @@ async function hasPiMember(root: string, session: string) {
 /** Only an idle archive may omit the stock member, and only if there was
  * no such member to preserve. This is not proof of a previously saved turn. */
 export async function idlePiHistory(input: PiHistoryInput, priorRoots: string[] = []) {
+  // Before rotating the private save, protect both it and the published
+  // save. They may be different lengths, and either may be the newer one.
+  const prefixes = input.prefix ? [input.prefix] : [];
+  for (const root of priorRoots) {
+    if (await hasPiMember(root, input.normalizedSessionId)) {
+      prefixes.push(await readPiHistory({ ...input, root }, true));
+    }
+  }
   if (!await hasPiMember(input.root, input.normalizedSessionId)) {
-    if (input.prefix) return refuse("export_session_missing");
-    for (const root of priorRoots) if (await hasPiMember(root, input.normalizedSessionId)) return refuse("export_session_missing");
+    if (prefixes.length) return refuse("export_session_missing");
     return undefined;
   }
-  return readPiHistory(input, true);
+  return readPiHistory(input, true, prefixes);
 }
 
 /** Read the same Pi member as export, without writing it anywhere. A successor must still contain
@@ -414,7 +421,57 @@ export function savedPiHistory(input: PiHistoryInput) {
   return readPiHistory(input, false);
 }
 
-async function readPiHistory(input: PiHistoryInput, idle: boolean) {
+// A Pi session header can have arbitrarily large metadata before or after
+// its identity. Project only the two top-level string fields while hashing.
+// Even a fully JSON-escaped UUID fits in 218 bytes including quotes. Do not
+// match an id in a nested object, quoted text, or a following message.
+function idleHeaderIdentity() {
+  let depth = 0, quoted = false, escaped = false, closed = false, ended = false, invalid = false;
+  let token = "", key: string | undefined, id: unknown, type: unknown;
+  const field = () => {
+    if (key === "id" || key === "type") {
+      if (key === "id") id = JSON.parse(token);
+      else type = JSON.parse(token);
+    }
+    key = undefined;
+    token = "";
+  };
+  return {
+    push(bytes: Buffer) {
+      if (ended || invalid) return;
+      try {
+        // JSON structure and both accepted strings are ASCII. Keep escapes
+        // intact, including escapes split across input buffers.
+        for (const c of bytes.toString("latin1")) {
+          if (closed && c === "\n") { ended = true; return; }
+          if (depth && c === "\n") { invalid = true; return; }
+          if (quoted) {
+            if (escaped) escaped = false;
+            else if (c === "\\") escaped = true;
+            else if (c === '"') quoted = false;
+          } else {
+            if (c === " " || c === "\t" || c === "\r" || c === "\n") continue;
+            if (closed || (!depth && c !== "{")) { invalid = true; return; }
+            if (c === '"') quoted = true;
+            else if (c === "{" || c === "[") { depth++; continue; }
+            else if (c === "}" || c === "]") {
+              if (--depth === 0) { field(); closed = c === "}"; if (!closed) { invalid = true; return; } }
+              continue;
+            } else if (depth === 1 && c === ":") {
+              key = token.length > 256 ? "" : JSON.parse(token);
+              token = "";
+              continue;
+            } else if (depth === 1 && c === ",") { field(); continue; }
+          }
+          if (depth === 1 && token.length <= 256) token += c;
+        }
+      } catch { invalid = true; }
+    },
+    matches(expected: string) { return !invalid && closed && type === "session" && isPiId(id) && id === expected; },
+  };
+}
+
+async function readPiHistory(input: PiHistoryInput, idle: boolean, prefixes = input.prefix ? [input.prefix] : []) {
   const member = join(await realpath(input.root), ...piMember(input.normalizedSessionId));
   if (await realpath(member) !== member) return refuse("export_archive_invalid");
   const file = await open(member, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -424,20 +481,20 @@ async function readPiHistory(input: PiHistoryInput, idle: boolean) {
     // Bound both the initial size and the running byte count by the backup limit.
     if (!before.isFile() || !before.size || before.size > MAX_NATIVE_HARNESS_BYTES) return refuse("export_archive_invalid");
     const observer = sessionObserver(MAX_NATIVE_HARNESS_BYTES);
-    const prefix = createHash("sha256");
-    let remaining = input.prefix?.bytes ?? 0;
+    const identity = idle ? idleHeaderIdentity() : undefined;
+    const checks = prefixes.map(({ bytes, sha256 }) => ({ remaining: bytes, sha256, hash: createHash("sha256") }));
     await pipeline(file.createReadStream({ autoClose: false }), observer.transform, new Writable({ write(chunk, _encoding, done) {
-      if (remaining > 0) {
-        const part = chunk.subarray(0, remaining);
-        prefix.update(part);
-        remaining -= part.length;
+      identity?.push(chunk);
+      for (const check of checks) if (check.remaining > 0) {
+        const part = chunk.subarray(0, check.remaining);
+        check.hash.update(part);
+        check.remaining -= part.length;
       }
       done();
     } }), { signal: input.signal });
     const after = await file.stat();
     const { head, bytes, sha256, entries } = observer.result();
-    // The idle save has its own journal identity. A long first entry may
-    // exceed the importer's header buffer; it is still hashed in full.
+    // Keep the importer's strict parser for every header within its buffer.
     let header = head;
     if (idle) {
       let start = 0;
@@ -445,9 +502,10 @@ async function readPiHistory(input: PiHistoryInput, idle: boolean) {
       header = head.subarray(start);
       if (bytes < HEADER_SCAN_BYTES && !header.includes(10)) header = Buffer.concat([header, Buffer.from("\n")]);
     }
-    const readable = !idle || header.includes(10);
-    if (bytes !== before.size || before.size !== after.size || before.ctimeMs !== after.ctimeMs || entries < (idle ? 1 : 2) ||
-        (readable && headerSessionId(header) !== input.providerSessionId) || remaining || (input.prefix && prefix.digest("hex") !== input.prefix.sha256)) {
+    const matches = identity && !header.includes(10) ? identity.matches(input.providerSessionId)
+      : headerSessionId(header) === input.providerSessionId;
+    if (bytes !== before.size || before.size !== after.size || before.ctimeMs !== after.ctimeMs || entries < (idle ? 1 : 2) || !matches ||
+        checks.some(check => check.remaining || check.hash.digest("hex") !== check.sha256)) {
       return refuse("export_session_identity_conflict");
     }
     return { bytes, sha256 };
