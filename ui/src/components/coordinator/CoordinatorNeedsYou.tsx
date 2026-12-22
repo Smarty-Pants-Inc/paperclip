@@ -462,12 +462,13 @@ export function CoordinatorNeedsYou() {
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
   }, [currentItems, groupBy, renderLimit]);
   // 40 cards keep a phone busy for seconds, so the page draws the first ones and adds more as the person scrolls.
-  // Going back draws as many as before, so the page has its height when the reading position is restored.
+  // Going back draws as many as that visit had, so the page has its height when the reading position is restored.
+  // The count is kept per history entry, as the position is: a later visit must not replace it.
   const cardIds = useMemo(() => allGroups.flatMap(([, items]) => items.map(item => item.id)), [allGroups]);
   const navigationType = useNavigationType();
   const { limit: cardLimit, hasMore: moreCards, sentinel: cardsEnd, loadMore: drawMoreCards, loadAll: drawRestOfCards } = useTaskRowBudget(cardIds, `inbox:${viewScopeKey}:${groupBy}`,
     // Without the observer nothing would add the later cards, so draw them all.
-    { initial: typeof IntersectionObserver === "undefined" ? Infinity : CARD_BATCH, batch: CARD_BATCH, ahead: "100%", restore: navigationType === "POP" });
+    { initial: typeof IntersectionObserver === "undefined" ? Infinity : CARD_BATCH, batch: CARD_BATCH, ahead: "100%", rememberAs: `inbox:${location.key}`, restore: navigationType === "POP" });
   // Cut in the order shown, so a later step never puts a card above one that is already on screen.
   const groups = useMemo(() => {
     let left = cardLimit;

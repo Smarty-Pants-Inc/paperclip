@@ -54,6 +54,17 @@ test("a long Inbox opens with its first cards and draws the rest as the person s
     await expect(page).toHaveURL(/\/decisions$/);
     await expect(page.locator(`[data-attention-card="${id}"]`)).toBeInViewport({ timeout: 30_000 });
 
+    // A second visit, opened from that task, starts with its own first cards. Back past it still returns to the same card of the first visit.
+    await page.locator(`[data-attention-card="${id}"]`).locator('a[href*="/issues/"]').first().click();
+    await expect(page).toHaveURL(/\/issues\//);
+    expect(await openInbox(page), "cards in the first frame").toBeLessThan(CARDS);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/issues\//);
+    await expect(page.locator(card)).toHaveCount(0);
+    await page.goBack();
+    await expect(page).toHaveURL(/\/decisions$/);
+    await expect(page.locator(`[data-attention-card="${id}"]`)).toBeInViewport({ timeout: 30_000 });
+
     // The previous-card key, pressed first, goes to the last card of the page, and the next-card key goes on to the first.
     await page.goto(f.route);
     await expect(page.getByRole("link", { name: /^Inbox/ }).first()).toBeVisible({ timeout: 30_000 });
