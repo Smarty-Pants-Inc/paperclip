@@ -17,6 +17,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useSidebar } from "../context/SidebarContext";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { isPlatformManagedEnvironment } from "../lib/managed-sandbox-environment";
+import { modelAnswer, savedNameNote, useModelAnswers } from "@/lib/model-answers";
 import { AgentStatusBadge } from "../components/StatusBadge";
 import { agentDisplayStatus } from "../lib/agent-status-presentation";
 import { LiveRunIndicator } from "../components/LiveRunIndicator";
@@ -657,15 +658,17 @@ function AgentMetaColumns({
   showEnvironment: boolean;
 }) {
   const model = getConfiguredModel(agent);
+  // Fork: print the model that answers; the saved name stays on hover.
+  const answer = modelAnswer(useModelAnswers(), model);
   const adapterLabel = getAdapterLabel(agentDisplayAdapterType(agent));
   return (
     <>
       <div className="w-44 min-w-0 leading-tight">
         <div
           className="truncate font-mono text-xs text-muted-foreground"
-          title={model ?? undefined}
+          title={answer ? savedNameNote(answer) : model ?? undefined}
         >
-          {model ?? "—"}
+          {answer?.shown ?? model ?? "—"}
         </div>
         <div className="truncate font-mono text-(length:--text-micro) text-muted-foreground/70" title={adapterLabel}>
           {adapterLabel}
