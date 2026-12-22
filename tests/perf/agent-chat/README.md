@@ -212,20 +212,31 @@ diagnostics omit URL credentials, queries and fragments.
   `afterbuild` is a new browser profile with no cache or storage; `nostore`
   keeps the build's own profile and its HTTP cache but clears site storage and
   the service worker; `saved` keeps everything. Each build gets its own kept
-  profile, primed by one open before the first round. One browser runs at a
-  time, and the build order rotates each round.
-- **Clocks** are milliseconds from navigation start. `seen` is the previous
-  visit's newest row painted in view. `wsOpen` is a 101 upgrade for the fixture
-  company's `/api/companies/<id>/events/ws` on this origin, not another socket.
+  profile, primed by one open before the first round. In every round the timer
+  also opens the chat once with that profile, unmeasured, before the build's
+  first `nostore` or `saved` open, and again if another kind added a row since.
+  So the profile has displayed the newest row, and both builds get the same
+  preparation. These visits type nothing, add no row and are not in the results.
+  One browser runs at a time, and the build order rotates each round.
+- **Clocks** are milliseconds from navigation start. For `nostore` and `saved`,
+  `seen` is the newest row that this kept profile displayed before, painted in
+  view again. A row that only another browser displayed does not count. A new
+  profile (`afterbuild`) has displayed nothing, so its `seen` is the newest row
+  that was in the chat before the timer added this open's row. `wsOpen` is a
+  101 upgrade for the fixture company's `/api/companies/<id>/events/ws` on this
+  origin, not another socket.
   `fresh` needs both the new row painted in view and that live socket. A row
   under the loading shell or hidden while the thread settles does not count.
   For `ready`, the same socket must stay open through the edit.
   Chrome must hit a visible, enabled, non-inert field, focus it, type `x` at
   the end and verify the text changed. The clock includes the input check, not
   the subsequent Backspace and verification that the original text returned.
-  The timer observes requests for two more seconds, within a 30-second open
-  window. A socket close after the verified edit does not undo `ready`. These
-  are open checks, not proof of sending or receiving a message.
+  The timer waits up to 30 seconds for the new row, the live socket and an
+  editable field. It types once, when all are there, then observes requests for
+  two more seconds within the same 30 seconds. An open that never gets that far
+  takes the full 30 seconds. A socket close after the verified edit does not
+  undo `ready`. These are open checks, not proof of sending or receiving a
+  message.
 - **Validity.** An invalid sample has `valid: false`, `ready: null` and all
   applicable `invalidReasons`: `wrongArtifact`, `missingNavigation`,
   `missingSeen`, `missingNewRow`, `socket`, `composer`, `failedRequest`,
@@ -253,7 +264,12 @@ diagnostics omit URL credentials, queries and fragments.
   The final line gives `opens`,
   `invalid` and `invalidByReason`; a sample can have several reasons. The CLI
   finishes collecting the rounds, then exits 1 if any measured open was invalid,
-  0 otherwise. Configuration errors also exit non-zero.
+  0 otherwise. Configuration errors and a failed cleanup also exit non-zero.
+- **Cleanup.** On success and on an error the timer closes its browsers and its
+  database client, and removes the temporary folder it made for the browser
+  profiles. It keeps the added chat rows, the UI link and the request log.
+  Stopping the timer with a signal (Ctrl-C) skips this cleanup: close its Chrome
+  and delete its `open-timer-*` folder in the temporary directory yourself.
 
 Run the black-box checks from the repo root with workspace dependencies installed:
 
