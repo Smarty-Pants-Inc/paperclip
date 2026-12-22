@@ -50,7 +50,9 @@ child.on("exit", code => process.exit(code ?? 1));
   return path;
 }
 
-async function warmSession(input: { handler: (call: number) => Promise<Reply>; calls?: number; holdTurn?: boolean }) {
+type Options = NonNullable<Parameters<typeof createCapabilityRunnerdCodexTransport>[0]>;
+
+async function warmSession(input: { handler: (call: number) => Promise<Reply>; calls?: number; holdTurn?: boolean; closeGraceMs?: number }) {
   const id = ++sessions;
   const root = await mkdtemp(join(tmpdir(), "runnerd-unanswered-tool-"));
   const sessionFile = join(root, "fake-codex-state.json");
@@ -63,11 +65,11 @@ async function warmSession(input: { handler: (call: number) => Promise<Reply>; c
   const sealed: string[] = [];
   const runnerState = async () => JSON.parse(await readFile(join(root, "runner", "runner-state.json"), "utf8")) as Record<string, unknown>;
   let handled = 0;
-  const bundle = createCapabilityRunnerdCodexTransport({
+  const options: Options = {
     provider: "pi_rpc", stateDirectory: root, runnerBinary: defaultCapabilityRunnerdBinary(),
     codexCommand: fakeCodex, codexArgs: fakeCodexArgs(root), piRpcModel: "example/model",
     piProxyPath: await writeProxy(root, input.calls ?? 1, input.holdTurn === true),
-    lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 }, runnerReconnectGraceMs: 30_000, closeGraceMs: 6_000,
+    lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 }, runnerReconnectGraceMs: 30_000, closeGraceMs: input.closeGraceMs ?? 6_000,
     prpIdentity: { runnerInstanceId: `runner-unanswered-${id}`, environmentLeaseId: `lease-unanswered-${id}`, runId: `run-unanswered-${id}`,
       normalizedSessionId: `session-unanswered-${id}`, turnId: `turn-unanswered-${id}`, itemId: `item-unanswered-${id}` },
     readRunnerState: runnerState,
@@ -84,19 +86,35 @@ async function warmSession(input: { handler: (call: number) => Promise<Reply>; c
           child.once("exit", (code, signal) => done({ code, signal, stdout: "", stderr: "" }));
         }) };
     },
-  });
+  };
+  let bundle = createCapabilityRunnerdCodexTransport(options);
   bundle.transport.setServerRequestHandler(() => input.handler(++handled));
   const ended = (runId: string) => authority!.store.state.committedEvents.some(event => event.eventType === "turn.completed" && event.envelope.runId === runId);
   const turn = async (runId: string, handledCalls: number, finishes = true) => {
     await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Work." }] });
     await vi.waitFor(() => { expect(handled).toBe(handledCalls); expect(ended(runId)).toBe(finishes); }, { timeout: 15_000, interval: 5 });
   };
-  await bundle.transport.request("thread/start", { cwd: root, model: "example/model", dynamicTools: tools });
+  const opened = (await bundle.transport.request("thread/start", { cwd: root, model: "example/model", dynamicTools: tools })).thread as { id: string; sessionId: string };
   return {
     runId: `run-unanswered-${id}`, core: () => authority!, turn, runnerState, sealed, handled: () => handled,
     sessionBytes: () => sha(sessionFile), runnerPid: () => children[0]!.pid!,
     attach: (runId: string) => (bundle.transport as unknown as { attachRun(next: { runId: string; turnId: string; itemId: string }): Promise<void> })
       .attachRun({ runId, turnId: `${runId}-turn`, itemId: `${runId}-item` }),
+    /** The controller goes away; a new one adopts the same Runner and looks up the receipts of the earlier one's calls. */
+    restart: async (recoverSemanticToolInput: NonNullable<Options["recoverSemanticToolInput"]>) => {
+      const { startedAt } = bundle.transport.processInfo!();
+      const pid = children[0]!.pid!;
+      await bundle.detachControllerForRestart();
+      bundle = createCapabilityRunnerdCodexTransport({
+        ...options, recoverSemanticToolInput, resumeDynamicTools: tools,
+        resumeProviderSession: { driverSessionId: opened.id, providerSessionId: opened.sessionId },
+        runnerProcessLauncher: () => { throw new Error("duplicate runner spawn attempted"); },
+        adoptExistingRunner: { pid, processGroupId: pid, startedAt, signal: () => true,
+          isAlive: () => children[0]!.exitCode === null && children[0]!.signalCode === null },
+      });
+      bundle.transport.setServerRequestHandler(() => input.handler(++handled));
+      await bundle.transport.request("thread/read", {});
+    },
     close: () => bundle.transport.close("managed agent files changed").then(() => null, (error: unknown) => error),
     toolResults: () => authority!.store.state.commands.filter(command => command.type === "semantic_tool.result")
       .map(command => ({ status: command.status, isError: command.payload.isError, code: (command.payload.result as { error?: { code?: string } }).error?.code ?? null })),
@@ -163,13 +181,61 @@ it.each([{ late: "never" }, { late: "answers" }, { late: "fails" }])("does not h
     await vi.waitFor(() => expect(session.toolResults()).toEqual([{ status: "completed", isError: false, code: null }]), { timeout: 5_000 });
     if (late === "answers") answer(answered);
     if (late === "fails") fail(new Error("too late"));
-    if (late !== "never") await new Promise(done => setTimeout(done, 100));
-    expect(session.core().activeRunnerConnectionCount()).toBe(1);
-    const startedAt = Date.now();
+    // The callback has no timer or I/O after its handler, so one turn of the event loop ends it; the count proves it.
+    await new Promise(done => setImmediate(done));
+    const beforeClose = { ...session.core().semanticToolSettlementDiagnostics(), settled: session.core().semanticToolResultsSettled(),
+      connections: session.core().activeRunnerConnectionCount() };
     expect(await session.close()).toBeNull();
-    // Nothing is owed, so nothing is waited for; the earlier run's answer never enters this run's journal.
-    expect(Date.now() - startedAt).toBeLessThan(1_500);
+    // The new run owes nothing when its close starts, whether the earlier run's callback still runs or has just ended.
+    expect(beforeClose).toMatchObject({ settled: true, callbacksRunning: 0, earlierRunCallbacksRunning: late === "never" ? 1 : 0,
+      persistenceFailed: false, failures: [], connections: 1 });
+    // The earlier run's answer never enters this run's journal, and the drain follows this run's own result.
     expect(session.toolResults()).toEqual([{ status: "completed", isError: false, code: null }]);
+    const order = session.core().store.state.commands.map(command => command.type).filter(type => ["semantic_tool.result", "runner.drain", "runner.suspend"].includes(type));
+    expect([...new Set(order)]).toEqual(["semantic_tool.result", "runner.drain", "runner.suspend"]);
+  } finally { await session.dispose(); }
+}, 60_000);
+
+it("keeps the real result of an earlier controller's call when the close starts while its receipt is still looked up", async () => {
+  // 12 s of grace: an unanswered call is given up 7 s into the close, and the preparation ends at 9.5 s.
+  const session = await warmSession({ handler: never, closeGraceMs: 12_000 });
+  let found!: (outcome: { result: unknown }) => void;
+  const lookups: Array<string | undefined> = [];
+  try {
+    await session.turn(session.runId, 1);
+    await session.restart(call => { lookups.push(call.admission); return new Promise(resolve => { found = resolve; }); });
+    await vi.waitFor(() => expect(lookups).toEqual(["earlier_controller"]), { timeout: 5_000 });
+    const closing = session.close();
+    await new Promise(done => setTimeout(done, 8_000));
+    const whileLookedUp = session.toolResults();
+    found({ result: { status: "accepted" } });
+    expect(await closing).toBeNull();
+    expect(whileLookedUp).toEqual([]);
+    expect(session.toolResults()).toEqual([{ status: "completed", isError: false, code: null }]);
+    expect(session.handled()).toBe(1);
+    expect(await session.runnerState()).toMatchObject({ lifecycle: "suspended", outbox: [], pendingTerminalDelivery: null });
+  } finally { await session.dispose(); }
+}, 60_000);
+
+it("goes on to suspend and refuse when the journal has no room for every unanswered call", async () => {
+  const session = await warmSession({ handler: never, calls: 4 });
+  try {
+    await session.turn(session.runId, 4);
+    // Fill the journal up to one free slot with settled finishes, which it never evicts. The first write takes that
+    // slot, the second takes the place of the one evictable command (session.open), and the third finds no room.
+    const { commands } = session.core().store.state;
+    while (commands.length < 499) commands.unshift({ ...commands[0]!, commandId: `command_filler_${commands.length}`, type: "semantic_tool.result",
+      status: "completed", payload: { callId: `filler-${commands.length}`, operationId: "paperclip_finish", result: {}, isError: false } });
+    const before = await session.sessionBytes();
+    const refusal = await session.close();
+    expect(refusal).toMatchObject({ code: "native_session_close_unrecoverable", semanticToolsSettled: false, missingProof: "tool_results_settled",
+      settlement: { runnerSuspended: true, semanticTools: { persistenceFailed: true, callbacksRunning: 2,
+        failures: [{ stage: "persist_result", code: "command_journal_full", operationId: "get_task_context" }] } } });
+    expect(session.toolResults().filter(result => result.isError)).toEqual(Array.from({ length: 2 }, () => ({ status: "completed", isError: true, code: "semantic_tool_result_expired" })));
+    // The rest of the close still ran: the Runner suspended, and its unsettled state and session file were sealed.
+    expect(await session.runnerState()).toMatchObject({ lifecycle: "suspended" });
+    expect(session.sealed).toEqual([before]);
+    expect(session.handled()).toBe(4);
   } finally { await session.dispose(); }
 }, 60_000);
 
