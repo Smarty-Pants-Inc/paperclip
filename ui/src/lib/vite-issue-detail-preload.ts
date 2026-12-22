@@ -7,11 +7,14 @@ import {
   EARLY_SESSION_BOOTSTRAP_GLOBAL,
   TASK_COLLECTION_PAINTED_EVENT,
 } from "./issue-detail-preload-events";
+import { DEVICE_STORAGE_KEYS } from "./device-storage";
 import {
   MINE_ROUTE_EVALUATION_CONSTANTS,
   evaluateMineRouteDecision,
 } from "./task-views";
 
+// Same value as the shared LOCAL_OPERATOR_FRAGMENT_KEY (a test compares them): the build config loads this file without the workspace.
+const LOCAL_OPERATOR_FRAGMENT_KEY = "paperclip-local-operator";
 const LAZY_EDITOR_CHUNK_FILE_RE =
   /(?:^|\/)(?:MarkdownEditor|CodeMirror|Lexical)(?:[-.]|$)|(?:codemirror|lexical|mdxeditor)/i;
 const LAZY_EDITOR_MODULE_RE =
@@ -81,8 +84,9 @@ export function preloadIssueDetail(): Plugin {
           };
           const publicRoute = pathname => {
             const parts = pathname.split("/").filter(Boolean);
-            const first = parts[0] ?? null;
-            return first !== null && [
+            // The app's router ignores letter case, so this does too.
+            const first = (parts[0] ?? "").toLowerCase();
+            return [
               "auth",
               "sign-in",
               "sign-up",
@@ -120,7 +124,16 @@ export function preloadIssueDetail(): Plugin {
             }
             for (const href of kind === "chats" ? ${JSON.stringify(chatDependencies)} : ${JSON.stringify(issueDependencies)}) append(href);
           };
+          // A browser signed in as this computer's operator sends its token with every read. These reads
+          // can't carry it, so the page throws them away and reads again: start none there.
+          const operatorSignedIn = () => {
+            try {
+              return Boolean(localStorage.getItem(${JSON.stringify(DEVICE_STORAGE_KEYS.localOperatorToken)}))
+                || new URLSearchParams((location.hash || "").replace(/^#/, "")).has(${JSON.stringify(LOCAL_OPERATOR_FRAGMENT_KEY)});
+            } catch { return false; }
+          };
           const startEarlyShellBootstrap = () => {
+            if (operatorSignedIn()) return;
             const startedAt = Date.now();
             const opts = { credentials: "include", headers: { Accept: "application/json" }, cache: "no-store" };
             window[${JSON.stringify(EARLY_HEALTH_BOOTSTRAP_GLOBAL)}] = {

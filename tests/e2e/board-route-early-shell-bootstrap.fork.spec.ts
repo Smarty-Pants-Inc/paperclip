@@ -1,8 +1,19 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 const BASE_URL = "http://127.0.0.1:3199";
+const SHELL_READS = ["/api/health", "/api/auth/get-session"];
 
-test("an agents board route starts the session read before the entry module finishes loading", async ({ browser, request }) => {
+/** Counts the page's shell reads: one each means that the page used the early answers, or read them itself, but not both. */
+function countShellReads(page: Page) {
+  const counts = Object.fromEntries(SHELL_READS.map((path) => [path, 0]));
+  page.on("request", (request) => {
+    const { pathname } = new URL(request.url());
+    if (pathname in counts) counts[pathname]! += 1;
+  });
+  return counts;
+}
+
+test("the Agents page starts the session read before the entry module finishes loading, and reads session and health once", async ({ browser, request }) => {
   test.setTimeout(120_000);
   let companyId: string | null = null;
   try {
@@ -31,6 +42,7 @@ test("an agents board route starts the session read before the entry module fini
     });
     try {
       const page = await context.newPage();
+      const shellReads = countShellReads(page);
       const cdp = await context.newCDPSession(page);
       await cdp.send("Network.enable");
       await cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
@@ -72,8 +84,27 @@ test("an agents board route starts the session read before the entry module fini
         timing.sessionStart!,
         `session started at ${timing.sessionStart} ms, after entry module ${timing.entrySrc} response ended at ${timing.entryResponseEnd} ms`,
       ).toBeLessThan(timing.entryResponseEnd!);
+      expect(shellReads).toEqual({ "/api/health": 1, "/api/auth/get-session": 1 });
     } finally {
       await context.close();
+    }
+
+    // A browser signed in as this computer's operator sends its token with each read, which the head script can't do.
+    const operator = await browser.newContext({
+      viewport: { width: 1280, height: 720 },
+      storageState: { cookies: [], origins: [{ origin: BASE_URL, localStorage: [
+        { name: "paperclip:browser-data-owner", value: "local-board" },
+        { name: "paperclip.localOperatorToken", value: "synthetic-operator-token" },
+      ] }] },
+    });
+    try {
+      const page = await operator.newPage();
+      const shellReads = countShellReads(page);
+      await page.goto(`${BASE_URL}/${company.issuePrefix}/agents`, { waitUntil: "domcontentloaded" });
+      await expect(page.locator('[data-canonical-toolbar="agents"]')).toBeVisible();
+      expect(shellReads).toEqual({ "/api/health": 1, "/api/auth/get-session": 1 });
+    } finally {
+      await operator.close();
     }
   } finally {
     if (companyId) {
