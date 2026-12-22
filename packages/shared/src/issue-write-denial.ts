@@ -257,9 +257,12 @@ export function describeIssueWriteDenial(
         description:
           `A single heartbeat run may make at most ${cap} writes to other agents' tasks: ` +
           `comments, task updates, card answers and chat messages, one count per act` +
-          `${attempt !== null ? `; this was attempt ${attempt}` : ""}. Comments and updates on ` +
-          `tasks assigned to ${actor}, or up to ${CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT} levels ` +
-          `under the task the run is working on, are free. The ` +
+          `${attempt !== null ? `; this was attempt ${attempt}` : ""}. Plain comments, and edits of ` +
+          `only the title, description or priority, are free on tasks assigned to ${actor} and on ` +
+          `tasks nobody holds up to ${CROSS_ISSUE_INFLUENCE_SUBTREE_WALK_LIMIT} levels under the task ` +
+          `the run is working on. Any other write there counts, such as a new status or assignee, a ` +
+          `policy or review-request change, a review decision, or an edit during a review. Every ` +
+          `write to the task the run is working on is free. The ` +
           `cap bounds runaway comment sprays and loops — it is a rate backstop, not a ` +
           `permission decision, so ${actor} is still allowed to write to ${issue}.`,
         whoCanAct:

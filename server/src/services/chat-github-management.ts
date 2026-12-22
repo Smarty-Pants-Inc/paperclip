@@ -33,6 +33,7 @@ import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } f
 import { toolAccessService } from "./tool-access.js";
 import { logActivity } from "./activity-log.js";
 import { notifyChatCompanyAuthorityChange } from "./chat-run-milestone-notifications.js";
+import { notifyGitHubReviewSweep } from "./chat-channels/configuration-work-notifications.js";
 import { githubBotRequest } from "./chat-github-client.js";
 import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -263,6 +264,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
           target: chatGitHubConfigurations.endpointId,
           set: values,
         });
+      await notifyGitHubReviewSweep(tx);
       // The list controls admission; this flag enables the existing restricted
       // guest execution path only when an explicit guest is present.
       await tx

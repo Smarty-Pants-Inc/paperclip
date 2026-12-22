@@ -121,7 +121,7 @@ import { CROSS_ISSUE_CAP_REACHED_CODE, NATIVE_TOOL_CALL_LIMIT_CODE, isRunLimitDe
 import { executionRetryAccounting, executionRetryAttemptCount, type ExecutionRetryAccounting } from "../execution-recovery-attempt.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
-import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
+import { NATIVE_PROVIDER_OVERLOADED_CODE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { restoreHeldOnClosedCards } from "../steered-wake-release.js";
@@ -1916,7 +1916,8 @@ export async function commitNativeStatusDecision(input: {
   if (reasonCode === "native_provider_model_rejected" && !input.requireModelRejectionOwner) {
     throw new Error("native_model_rejection_owner_required");
   }
-  if ((reasonCode.startsWith("native_provider_overloaded") || reasonCode === "native_run_failed_continuation_exhausted"
+  if ((reasonCode.startsWith("native_provider_overloaded") || reasonCode === PROVIDER_POLICY_REFUSAL
+      || reasonCode === "native_run_failed_continuation_exhausted"
       || reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
       || isRunLimitDecisionCode(reasonCode)
       || reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE || reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE

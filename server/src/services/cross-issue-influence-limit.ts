@@ -74,10 +74,11 @@ function matchesSourceIssue(sourceIssueId: string, issue: { id: string; identifi
 
 /**
  * Whether the target is the acting agent's own work: a task assigned to the
- * agent itself, or a task under the run's source task. Read inside the counter
- * transaction, before the write. Tasks the agent created but handed to another
- * agent are that agent's work and still count, and so does a chat: a message
- * there reaches a person, like a chat delivery.
+ * agent itself, or a task that nobody holds under the run's source task. Read
+ * inside the counter transaction, before the write. A task held by another
+ * agent or a person is their work and still counts, wherever it sits: a write
+ * there may wake them. So does a chat: a message there reaches a person, like
+ * a chat delivery. A write that is more than a plain note or edit never asks.
  */
 async function isActingAgentsOwnWork(
   tx: CrossIssueInfluenceTx,
@@ -86,6 +87,7 @@ async function isActingAgentsOwnWork(
   const target = await tx
     .select({
       assigneeAgentId: issues.assigneeAgentId,
+      assigneeUserId: issues.assigneeUserId,
       parentId: issues.parentId,
       conversationAgentId: issues.conversationAgentId,
     })
@@ -94,6 +96,9 @@ async function isActingAgentsOwnWork(
     .then((rows) => rows[0] ?? null);
   if (!target || target.conversationAgentId) return false;
   if (target.assigneeAgentId === input.agentId) return true;
+  // Under the source task only work that nobody holds is free: a peer's or a
+  // person's task there is theirs, and a write to it may wake them.
+  if (target.assigneeAgentId || target.assigneeUserId) return false;
   // A run with no source task (a timer run) has no subtree of its own.
   if (input.sourceIssueId === null) return false;
   let ancestorId = target.parentId;
@@ -181,9 +186,10 @@ export async function observeCrossIssueInfluence(
     /** An update that also carries a comment: one act, one slot, recorded on the update. */
     withComment?: boolean;
     /**
-     * Leave writes to the agent's own work uncounted: a task assigned to the
-     * agent, or a task under the run's source task. Issue comments and updates
-     * pass it; card answers and chat deliveries count wherever they land.
+     * Leave this write uncounted when it lands on the agent's own work: a task
+     * assigned to the agent, or a task that nobody holds under the run's source
+     * task. Callers pass it only for a plain note or a plain edit, which cannot
+     * reach anyone else; every other write counts wherever it lands.
      */
     exemptOwnWork?: boolean;
     now?: Date;
