@@ -368,7 +368,8 @@ describe.skipIf(!recoveryPostgresSupport.supported)("the ways around a private l
         }
         expect.soft((await change(former)).status).toBe(200);
       });
-      await begun;
+      // Its rows were read before the change, what is said about them after it: the thread is in the answer neither way.
+      expect.soft({ way: "the open one itself", ...await begun }).toEqual({ way: "the open one itself", status: 200, cache: "miss", thread: false, work: true });
       expect.soft({ way: "begun before", ...await list() }).toEqual({ way: "begun before", status: 200, cache: "miss", thread: false, work: true });
     }
   }, 60_000);

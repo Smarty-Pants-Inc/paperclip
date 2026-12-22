@@ -9712,6 +9712,18 @@ export function issueRoutes(
     };
   }
 
+  /**
+   * Fork: a list reads its rows first and what it says about them after. When a person's main agent changed in between, the former
+   * one gets neither the row of their link thread nor a word of what the next agent did in it. Asked last, and only for such a row.
+   */
+  async function withoutLinkThreadsLostMeanwhile<T extends { id: string; originKind?: string | null }>(req: Request, companyId: string, rows: T[]): Promise<T[]> {
+    const threads = rows.filter((row) => row.originKind === PRIMARY_AGENT_LINK_ORIGIN_KIND).map((row) => row.id);
+    if (threads.length === 0) return rows;
+    const readable = new Set((await db.select({ id: issueRows.id }).from(issueRows)
+      .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, threads), await issueReadSqlCondition(db, req.actor)))).map((row) => row.id));
+    return rows.filter((row) => row.originKind !== PRIMARY_AGENT_LINK_ORIGIN_KIND || readable.has(row.id));
+  }
+
   async function prepareIssueListForActor(
     req: Request,
     companyId: string,
@@ -9876,7 +9888,7 @@ export function issueRoutes(
       throw error;
     }
     if (view === "index") {
-      const body = result.map((issue) =>
+      const body = (await withoutLinkThreadsLostMeanwhile(req, companyId, result)).map((issue) =>
         toCompactIssue(issue, { listProjection: "index" }),
       );
       return {
@@ -9915,10 +9927,11 @@ export function issueRoutes(
         ),
       );
     }
+    const answered = await withoutLinkThreadsLostMeanwhile(req, companyId, result);
     if (compactView) {
       // A compact row omits the task's run settings (assigneeAdapterOverrides): label every row so a client
       // never mistakes it for the task detail (smarty-dev#22761).
-      const compactResult = result.map((issue) =>
+      const compactResult = answered.map((issue) =>
         toCompactIssue(issue, {
           activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
           interruption: interruptions.get(issue.id) ?? null,
@@ -9938,7 +9951,7 @@ export function issueRoutes(
     const resolvedChannelPaths = channelPaths ?? new Map<string, string>();
     return {
       kind: "full",
-      body: result.map((issue) => ({
+      body: answered.map((issue) => ({
         ...stripIssueClaimTokenHash(issue),
         channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
         successfulRunHandoff: handoffStates.get(issue.id) ?? null,
