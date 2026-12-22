@@ -192,6 +192,10 @@ test("a task page restored in an outage stays mounted, and another saved task wa
     await expect(editor).toContainText(draft);
     await page.goForward();
     await expect(heading(data.other.title)).toBeVisible();
+    // A chat that does not exist names itself, not the task left before it.
+    await open(`/${data.company.issuePrefix}/chats/${crypto.randomUUID()}`);
+    await expect(page.locator("main").getByText(/not found|could not|couldn.t/i).first()).toBeVisible({ timeout: 20_000 });
+    await expect.poll(() => page.title()).not.toContain(data.other.title);
   } finally {
     releaseSession();
     await request.patch(`/api/companies/${data.company.id}`, { data: { status: "archived" } });
@@ -212,7 +216,9 @@ test("a held saved task is marked read only after it is painted in front", async
     await expect(page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]')).toBeVisible({ timeout: 30_000 });
 
     const reads: string[] = [];
+    const archives: string[] = [];
     page.on("request", sent => {
+      if (new URL(sent.url()).pathname === `/api/issues/${data.issue.id}/inbox-archive`) archives.push(sent.method());
       if (sent.method() === "POST" && new URL(sent.url()).pathname === `/api/issues/${data.issue.id}/read`) reads.push(sent.url());
     });
     await page.addInitScript(() => {
@@ -241,6 +247,8 @@ test("a held saved task is marked read only after it is painted in front", async
     await expect.poll(() => Date.now() - heldAt, { timeout: 10_000 }).toBeGreaterThan(3_000);
     await expect(heading).toHaveCount(0);
     expect(reads, "read receipts while the task is held").toEqual([]);
+    // A word typed while the composer is not on screen does not act on the task: "y" archives an open one.
+    await page.keyboard.type("yes");
 
     await setBackground(true);
     releaseSession();
@@ -253,6 +261,7 @@ test("a held saved task is marked read only after it is painted in front", async
     await setBackground(false);
     await expect(content).toBeVisible();
     await expect.poll(() => reads.length, { timeout: 20_000 }).toBeGreaterThan(0);
+    expect(archives, "archive requests from a word typed while the task was held").toEqual([]);
   } finally {
     releaseSession();
     await page.unrouteAll({ behavior: "ignoreErrors" });
