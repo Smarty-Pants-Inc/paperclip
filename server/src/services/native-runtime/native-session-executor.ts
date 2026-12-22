@@ -10442,8 +10442,9 @@ async function archiveNeverOpenedRunnerdOwner(input: {
 /**
  * A controller writes its local marker just before its first Postgres record, and launches no Runner until that record
  * is committed. A server killed in between leaves this run's marker and no record. An incomplete-bootstrap claim, granted
- * only after that controller lost its lease, may then start as if this run had written no journal: what its start left
- * here is kept in the archive, and the backup and any earlier archive stay where they are.
+ * only after that controller lost its lease, may then start as if the server had died just before it wrote the marker:
+ * the marker alone moves into the archive. A folder that holds Runner state, a transition, cleanup or plugin evidence, an
+ * unknown entry or an unsettled source archive is left as it is, and the checks below keep their refusal.
  */
 async function setAsideOwnMarkerWithoutRecord(input: {
   db: Db; execution: NativeExecutionInput;
@@ -10453,12 +10454,23 @@ async function setAsideOwnMarkerWithoutRecord(input: {
 }, root: string): Promise<void> {
   const target = input.runnerExecutionTarget, claim = input.restartRecovery, { binding } = input.execution;
   if (claim?.kind !== "bootstrap_incomplete" || claim.runId !== binding.runId
-    || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask
-    || !isSafeNativeStateDirectory(root) || readRunnerdDurableIdentity(root)
-    || !durableIdentityMatchesExecution(readRunnerdDurableIdentity(root, true), input.execution)
-    || await hasNativeRunnerCheckpoint(input.db, binding)) return;
-  scrubRunnerdQuarantineLaunchState(root);
-  archiveRunnerdStateKeepingBackup(root);
+    || target?.kind !== "remote" || target.transport !== "sandbox" || target.runnerTask) return;
+  const holdsOnlyOwnMarker = () => {
+    if (!isSafeNativeStateDirectory(root) || !isSafeNativeStateDirectory(resolve(root, "control-plane"))
+      || readRunnerdDurableIdentity(root)) return false;
+    const marker = readRunnerdDurableIdentity(root, true);
+    return durableIdentityMatchesSession(marker, input.execution) && marker.runId === binding.runId
+      && runnerdAuthorityLifecycle(root, marker) === "absent" && !hasRetainedWarmTransitionEvidence(root)
+      && readdirSync(root).every(isKnownNativeSessionRootEntry);
+  };
+  if (!holdsOnlyOwnMarker() || await hasNativeRunnerCheckpoint(input.db, binding)) return;
+  await assertRetainedNativeSourceArchiveSettled(input.db, { companyId: binding.companyId, issueId: binding.issueId, stateKey: basename(root) });
+  if (!holdsOnlyOwnMarker()) return;
+  const archivedAt = Date.now(), archiveRoot = resolve(root, NATIVE_CONTINUITY_ARCHIVE_ENTRY, `${archivedAt}-${randomUUID()}`);
+  mkdirSync(archiveRoot, { recursive: true, mode: 0o700 });
+  if (!isSafeNativeStateDirectory(archiveRoot)) throw new Error("runner_state_directory_unsafe");
+  noteNativeRunnerEvidence(archivedAt);
+  renameSync(resolve(root, "control-plane"), resolve(archiveRoot, "control-plane"));
   await input.onLog?.("stdout", "[paperclip-runner] The interrupted start saved no controller record, so it never started its runner; starting it again.\n");
 }
 
