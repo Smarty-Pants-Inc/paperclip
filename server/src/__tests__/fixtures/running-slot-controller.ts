@@ -8,7 +8,7 @@ import { createRunStartHandover, registerRunStartHandover } from "../../services
 // in the background and make calls per start depend on notification timing.
 async function start(url: string) {
   const db = createDb(url, { prepare: true });
-  const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: fail });
+  const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: fail("background") });
   const starts = createRunStartHandover({ db, coordinator, crossProcessWork: true, canDispatch: () => true });
   registerRunStartHandover(starts);
   await starts.ready;
@@ -20,12 +20,14 @@ async function start(url: string) {
   const service = heartbeatService(db, { beforeRunAttempt: () => gate });
   process.on("message", (batch: Array<{ companyId: string; agentId: string }>) => {
     void Promise.all(batch.map(({ companyId, agentId }) => service.resumeQueuedRunsAfterDrain({ companyId, agentId })))
-      .then(() => process.send!({ done: true }), fail);
+      .then(() => process.send!({ done: true }), fail("drain"));
   });
   process.send!({ bootId: currentControllerBootId() });
 }
 
-function fail(error: unknown) {
-  process.send!({ error: error instanceof Error ? error.message : String(error) });
+// The parent reports this code in test output. Never forward exception text
+// because a database error can include query parameters.
+function fail(step: "start" | "background" | "drain") {
+  return () => { process.send!({ error: `controller_${step}_failed` }); };
 }
-process.once("message", (url: string) => { void start(url).catch(fail); });
+process.once("message", (url: string) => { void start(url).catch(fail("start")); });
