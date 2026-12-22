@@ -171,7 +171,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       const { personRetryCheckpoint } = await import("../native-runtime/person-retry-checkpoint.fork.js");
       const current = await personRetryCheckpoint(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id,
         sourceId: context.previousRunId, actor: input.config.responsibleUserId, runId: run.id });
-      if (current?.digest === retry.digest) verifiedRetrySourceId = context.previousRunId;
+      if (current?.digest === retry.digest) verifiedRetrySourceId = current.firstLossId;
     }
     if (await restartInputChangesPerson(db, { companyId: agent.companyId, agentId: agent.id,
       issueId: issueRef.id, runId: run.id, responsibleUserId: input.config.responsibleUserId ?? null, context, verifiedRetrySourceId })) {
