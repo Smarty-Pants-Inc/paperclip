@@ -5,7 +5,7 @@
 //
 // Usage (see README.md, "Open timer"):
 //   PAPERCLIP_OPEN_TIMER_ORIGIN=http://127.0.0.1:3199 \
-//   PAPERCLIP_OPEN_TIMER_DATABASE_URL=postgres://paperclip@127.0.0.1:54329/paperclip \
+//   PAPERCLIP_OPEN_TIMER_DATABASE_URL=postgres://paperclip@127.0.0.1:54329/chat_test \
 //   PAPERCLIP_OPEN_TIMER_FIXTURE=test-results/agent-chat/fixture-600.json \
 //   PAPERCLIP_OPEN_TIMER_CHAT_PATH=/LON/chats/history-fixture \
 //   PAPERCLIP_OPEN_TIMER_COOKIE_JAR=/tmp/board.jar \
@@ -32,6 +32,9 @@ const required = (name) => { const v = env(name); if (!v) throw new Error(`Set P
 function withSetting(name, read) {
   try { return read(); } catch { throw new Error(`Check PAPERCLIP_OPEN_TIMER_${name}`); }
 }
+function temporaryFolder(prefix) {
+  try { return mkdtempSync(prefix); } catch { throw new Error("Cannot create a temporary folder; check TMPDIR"); }
+}
 function loopbackUrl(name, protocols) {
   const url = URL.parse(required(name));
   if (!url || !protocols.includes(url.protocol) || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
@@ -42,7 +45,11 @@ const server = loopbackUrl("ORIGIN", ["http:", "https:"]);
 if (server.username || server.password || server.search || server.hash || server.pathname !== "/")
   throw new Error("PAPERCLIP_OPEN_TIMER_ORIGIN must be an origin without credentials, path, query or fragment");
 const origin = server.origin;
-const databaseUrl = loopbackUrl("DATABASE_URL", ["postgres:", "postgresql:"]).href;
+const database = loopbackUrl("DATABASE_URL", ["postgres:", "postgresql:"]);
+// The driver sends query parameters to PostgreSQL as connection settings, so ?database= replaces the database in the path.
+if (!database.pathname.endsWith("_test") || database.search || database.hash)
+  throw new Error("PAPERCLIP_OPEN_TIMER_DATABASE_URL must name a database ending in _test, with no query or fragment");
+const databaseUrl = database.href;
 const [CO, AG, ISSUE] = withSetting("FIXTURE", () => {
   const fixture = JSON.parse(readFileSync(required("FIXTURE"), "utf8"));
   return [fixture.company.id, fixture.agent.id, fixture.issue.id];
@@ -103,7 +110,7 @@ const cookies = jar.split("\n").filter(l => l.includes("\t")).map(l => {
 });
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const runId = Date.now().toString(36);
-const work = mkdtempSync(join(tmpdir(), "open-timer-"));
+const work = temporaryFolder(join(tmpdir(), "open-timer-"));
 
 // The server reads index.html per request and /assets/ names are hashed, so flipping the link switches builds.
 function pointAt(dist) {
@@ -115,8 +122,8 @@ function pointAt(dist) {
   });
 }
 
-async function launch(userDir = mkdtempSync(join(work, "cold-"))) {
-  withSetting("VARIANTS", () => mkdirSync(userDir, { recursive: true }));
+async function launch(userDir = temporaryFolder(join(work, "cold-"))) {
+  try { mkdirSync(userDir, { recursive: true }); } catch { throw new Error("Cannot create a browser profile; check TMPDIR"); }
   const port = 9300 + Math.floor(Math.random() * 500);
   const args = ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${userDir}`, "--no-first-run",
     "--no-default-browser-check", "--disable-gpu", "--no-sandbox", PHONE ? "--window-size=390,844" : "--window-size=1440,900", "about:blank"];
