@@ -77,7 +77,7 @@ import { createToolProfileResolver } from "./tool-access/profiles/resolution.js"
 import { toProfile, toProfileEntry, toProfileBinding } from "./tool-access/profiles/projection.js";
 import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "./tool-access/assignment-locks.js";
 export { lockToolConnectionRuntimeInputs } from "./tool-access/assignment-locks.js";
-import type { ActorInfo } from "./tool-access/types.js";
+import type { ActorInfo, ToolAccessMutationDb } from "./tool-access/types.js";
 import { normalizeKey, connectionUid } from "./tool-access/identifiers.js";
 import { createOAuthEndpointPolicy } from "./tool-access/oauth/endpoint-policy.js";
 import { createOAuthDiscovery } from "./tool-access/oauth/discovery.js";
@@ -2861,10 +2861,12 @@ export function toolAccessService(
       storedKeyPaths.every((path) => suppliedKeyPaths.includes(path))
     ) {
       const connection = requestedResumeConnection;
+      // Access taken away before this setup began is given back by it. Access taken away while the app is asked is the newer decision.
+      const accessBefore = await accessOf(db, connection);
       await assertAppAcceptsCredentials(connection, credentialValues, actor);
       const updated = await replaceStoredCredentials(connection, companyId, { credentialValues }, actor, {
         // Finishing the setup keeps the access that was saved for this app.
-        preserveAccess: retainedCustomMcpHasSavedProfile, agentInstructions: input.agentInstructions, setup: true,
+        preserveAccess: retainedCustomMcpHasSavedProfile, agentInstructions: input.agentInstructions, setup: { accessBefore },
       });
       forgetMcpHttpSessions(updated.id);
       emitConnectionUpdated(updated, connection, "gallery");
@@ -4339,6 +4341,15 @@ export function toolAccessService(
     }
   }
 
+  /** Who may use a connection, and with which stored credentials. */
+  const accessOf = async (client: ToolAccessMutationDb, connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">) => stableHash(
+    await client.select({
+      id: connectionGrants.id, kind: connectionGrants.kind, status: connectionGrants.status, isDefault: connectionGrants.isDefault,
+      subjectUserId: connectionGrants.subjectUserId, credentialSecretRefs: connectionGrants.credentialSecretRefs,
+    }).from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, connection.companyId), eq(connectionGrants.connectionId, connection.id)))
+      .orderBy(connectionGrants.id));
+
   /** What a new credential was entered, and tried, for. The address is compared where the connection is locked. */
   const signInOf = (connection: typeof toolConnections.$inferSelect | null | undefined) => connection && stableHash({
     archived: connection.status === "archived", authKind: connection.authKind, credentialPolicy: connection.credentialPolicy,
@@ -4380,8 +4391,8 @@ export function toolAccessService(
     alongside: {
       preserveAccess?: boolean;
       agentInstructions?: typeof toolConnections.$inferSelect["agentInstructions"];
-      /** Setting an app up again records a personal change, and gives the shared default access back if it had been revoked. */
-      setup?: boolean;
+      /** Setting an app up again records a personal change, and gives access back that had been revoked before it began. */
+      setup?: { accessBefore: string };
     } = {},
   ): Promise<typeof toolConnections.$inferSelect> {
     await assertCredentialDestination(db, connection);
@@ -4478,6 +4489,7 @@ export function toolAccessService(
         ? await tx.select({ refs: connectionGrants.credentialSecretRefs }).from(connectionGrants).where(eq(connectionGrants.id, personalIdentity.grant.id))
         : [];
       if (signInOf(locked) !== signInOf(connection)
+        || (alongside.setup && await accessOf(tx, connection) !== alongside.setup.accessBefore)
         || (personalIdentity?.grant && stableHash(lockedGrant?.refs ?? null) !== stableHash(personalIdentity.grant.credentialSecretRefs))) {
         throw conflict("Someone else changed this app's sign-in just now, so nothing was saved. Look at it again and retry.", {
           code: "connection_sign_in_changed", connectionId: connection.id, retryable: true,

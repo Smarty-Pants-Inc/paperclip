@@ -210,6 +210,23 @@ describe("Change sign-in method on a connected custom app", () => {
     expect(await row()).toMatchObject({ status: "archived", enabled: false });
   });
 
+  it.each(["organization", "user"] as const)("does not give %s access back that was taken away while the new key was tried", async (kind) => {
+    const { id, url, change } = await connect(kind);
+    const active = () => db.select({ id: connectionGrants.id }).from(connectionGrants)
+      .where(and(eq(connectionGrants.connectionId, id), eq(connectionGrants.status, "active")));
+    const [granted] = await active();
+    const app = hold(replacement);
+    const changing = change(replacement).then((response) => response);
+    try {
+      await app.asked;
+      await request(board).delete(`${url}/grants/${granted!.id}`).expect(200);
+      expect(await active()).toEqual([]);
+    } finally { app.answer(); }
+    const answer = await changing;
+    expect({ status: answer.status, code: answer.body.details?.code }).toEqual({ status: 409, code: "connection_sign_in_changed" });
+    expect(await active()).toEqual([]);
+  });
+
   it("keeps one key, the last one saved, when two people replace it at once", async () => {
     const { change, secret, secrets, versions, check } = await connect();
     const answers = await Promise.all([change(replacement), change(second)]);
